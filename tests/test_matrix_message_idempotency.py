@@ -15,11 +15,13 @@ import pytest
 from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.custom_tools import matrix_message_idempotency as durable
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
+from mindroom.delegation.lifecycle import child_run_context, start_child_turn
 from mindroom.matrix.state import MatrixState
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.conftest import make_latest_thread_event_id_mock, make_thread_reply_lookup
 from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
+from tests.test_background_delegation import _prepared_child
 from tests.test_matrix_agent_discovery import context as context  # noqa: PLC0414
 
 if TYPE_CHECKING:
@@ -895,3 +897,28 @@ async def test_untitled_receipts_omit_title_fields_for_v1_rollback_compatibility
         completed_row = next(iter(json.loads(state_path.read_text(encoding="utf-8"))["sends"].values()))
         assert "title" not in completed_row
         assert "title_event_id" not in completed_row
+
+
+async def test_subagent_cannot_replay_keyed_send_to_inherited_thread(
+    context: ToolRuntimeContext,
+    transport: MatrixTransport,
+) -> None:
+    """Hydrate the stored target before checking the child, not the retry's requested new thread."""
+    config, owner, child = _prepared_child(context.runtime_paths)
+    await start_child_turn(
+        child,
+        parent_run_id=None,
+        config=config,
+        runtime_paths=context.runtime_paths,
+        caller_execution_identity=owner,
+    )
+    tool = MatrixMessageTools()
+    with tool_runtime_context(context):
+        first = json.loads(await tool.matrix_message(action="send", message="original", idempotency_key="stored"))
+        assert first["status"] == "ok", first
+        async with child_run_context(child, config=config, runtime_paths=context.runtime_paths):
+            refused = json.loads(
+                await tool.matrix_message(action="send", message="retry", new_thread=True, idempotency_key="stored"),
+            )
+        assert "notify_parent" in refused["message"]
+        assert len(transport.attempts) == 1

@@ -20,6 +20,7 @@ from mindroom.active_runs import pause_current_active_run
 from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.background_tasks import run_coroutine_until_complete, wait_for_future_until_complete
 from mindroom.custom_tools.job import JobTools
+from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
 from mindroom.failure_text import failure_text
 from mindroom.llm.runs import denial_note_for
@@ -134,7 +135,7 @@ def approval_can_run_as_job(function: ToolFunction, toolkit: Toolkit) -> bool:
     """Whether a function of ``toolkit`` without a gate of its own can ask a rule's approval as its call's job."""
     return not (
         # A toolkit that prepares its calls' jobs is asked only once the call has its approval, as any call is.
-        isinstance(toolkit, JobTools | WorkflowPeerTools | ManagedJobToolkit)
+        isinstance(toolkit, JobTools | SubagentParentTools | WorkflowPeerTools | ManagedJobToolkit)
         or function.controls_run
         # Mid-turn compaction acts on the enclosing model loop, never from a detached job.
         or function.registered_toolkit == "compact_context"
@@ -166,7 +167,7 @@ def wait_mode(
     ``inline_only`` forces calls that could otherwise become managed jobs to stay inline.
     """
     if (
-        isinstance(tool.toolkit, JobTools | WorkflowPeerTools)
+        isinstance(tool.toolkit, JobTools | SubagentParentTools | WorkflowPeerTools)
         or tool.function.registered_toolkit == "compact_context"
         or _is_background_job_excluded(tool, context)
         # A connection opened for one run must finish its calls inside that run.

@@ -7,7 +7,11 @@ import json
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.active_runs import pause_current_active_run
-from mindroom.tool_jobs.consumption import StagedConsumptions, job_failure_text, job_outcome
+from mindroom.tool_jobs.consumption import (
+    StagedConsumptions,
+    job_failure_text,
+    job_outcome,
+)
 from mindroom.tool_jobs.control import waiting_on_jobs
 from mindroom.tool_jobs.conversation import current_approval_wait_timeout, current_ended_jobs
 from mindroom.tool_jobs.runtime import (
@@ -85,7 +89,7 @@ def _render_collected(
         if isinstance(value, ToolValue):
             collected.append(value)
             value = value.content
-        detail = job_failure_text(value, item.payload) if job.status == "failed" else value or ""
+        detail = value or "" if job.status == "completed" else job_failure_text(value, item.payload)
         sections.append(f"{describe_job(job)} {job.status}:\n{detail}".rstrip())
     content = "\n\n".join(sections)
     images = tuple(item for result in collected for item in result.images)

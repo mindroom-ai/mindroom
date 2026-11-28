@@ -16,6 +16,7 @@ from mindroom.constants import CONVERSATION_CONTENT_KEY, EXACT_MENTIONS_KEY
 from mindroom.contacts.parties import remote_target
 from mindroom.contacts.turns import contact_room
 from mindroom.custom_tools.job import JobTools
+from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.custom_tools.workflow import continued_workflow_job, stopped_workflow_job
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
 from mindroom.delegation.background import delegation_child, reconcile_delegation
@@ -29,6 +30,7 @@ from mindroom.delegation.lifecycle import (
     delegation_grant,
     workflow_runs_agent,
 )
+from mindroom.delegation.parent_updates import latest_blocker_seq
 from mindroom.delegation.recovery import interrupt_stopped_child
 from mindroom.delegation.storage import freeze_delegation_storage
 from mindroom.event_journal import turn_rows
@@ -42,7 +44,13 @@ from mindroom.requester_identity import is_human_requester_id
 from mindroom.tool_jobs.approvals import end_tool_call_approval, prune_job_approvals
 from mindroom.tool_jobs.authorization import locally_allowed, toolkit_offered
 from mindroom.tool_jobs.conversation import ConversationKey, unheld_jobs
-from mindroom.tool_jobs.follow_ups import follow_up_jobs, held_jobs, held_notice, next_follow_up_id
+from mindroom.tool_jobs.follow_ups import (
+    follow_up_jobs,
+    held_jobs,
+    held_notice,
+    next_blocker_follow_up_id,
+    next_follow_up_id,
+)
 from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
 from mindroom.tool_jobs.provenance import function_provenance
 from mindroom.tool_jobs.publication import JobStatePublisher
@@ -55,6 +63,7 @@ from mindroom.tool_jobs.runtime import (
     JobSpec,
     ToolJobRuntime,
     is_workflow_node_job,
+    parent_channel,
     register_background_runtime,
 )
 from mindroom.tool_system.catalog import ToolConfigOverrideError
@@ -452,10 +461,15 @@ class ToolJobRuntimeCoordinator:
             requester_id=owner.requester_id,
             requester_access=requester_access,
         )
-        if isinstance(tool.toolkit, WorkflowPeerTools):
-            # Runtime-attached to a workflow child; authorize by its bound run and node instead of config tools.
+        if isinstance(tool.toolkit, WorkflowPeerTools | SubagentParentTools):
+            # Runtime-attached to a live child; authorize its binding instead of config tools.
             if not (agent_configured and tool.toolkit.matches_caller(owner)):
-                _refuse_execution(owner, tool, constructed_toolkit=constructed_name, reason="workflow_peer_mismatch")
+                reason = (
+                    "workflow_peer_mismatch"
+                    if isinstance(tool.toolkit, WorkflowPeerTools)
+                    else "subagent_parent_mismatch"
+                )
+                _refuse_execution(owner, tool, constructed_toolkit=constructed_name, reason=reason)
             if caller_failure is not None:
                 _refuse_execution(owner, tool, constructed_toolkit=constructed_name, reason=caller_failure)
             return
@@ -694,6 +708,8 @@ class ToolJobRuntimeCoordinator:
             self._sent_notice_revisions.clear()
             self._follow_up_known_runtime = runtime
         due: set[str] = set()
+        blocker_keys = runtime.blocker_follow_up_candidate_keys()
+        ended_follow_ups: dict[FollowUpKey, str] = {}
         holds: dict[str, dict[str, bool]] = {}
         revisions = runtime.follow_up_candidate_revisions()
         for raw_key in sorted(revisions, key=lambda raw: _key_order(ConversationKey(*raw))):
@@ -702,6 +718,8 @@ class ToolJobRuntimeCoordinator:
             known = self._known_follow_up_ids(runtime, raw_key, key, revision)
             if not known or all(item in self._admitted_follow_ups or item in self._sent_notices for item in known):
                 due |= known
+                if admitted := known & self._admitted_follow_ups:
+                    ended_follow_ups[raw_key] = next(iter(admitted))
                 continue
             # The jobs the requester may still access decide between a follow-up and a notice of jobs the limit holds.
             ended = await runtime.ended_jobs(key, include_cancelled=False)
@@ -713,7 +731,9 @@ class ToolJobRuntimeCoordinator:
                 if follow_up_id not in self._admitted_follow_ups:
                     await bot.admit_job_follow_up(key, follow_up_id)
                     self._admitted_follow_ups.add(follow_up_id)
+                    blocker_keys.discard(raw_key)
                 due.add(follow_up_id)
+                ended_follow_ups[raw_key] = follow_up_id
             elif not key.silent and (held := held_jobs(ended)) and bot.client is not None:
                 notice_id, text = held_notice(key, held)
                 if notice_id in self._sent_notices or await _post_held_notice(
@@ -730,12 +750,35 @@ class ToolJobRuntimeCoordinator:
                 ):
                     self._sent_notices[notice_id] = frozenset(job.job_id for job in held)
                     self._sent_notice_revisions[notice_id] = (raw_key, revision)
+        await self._admit_blocker_follow_ups(runtime, blocker_keys, ended_follow_ups)
         # Forget follow-ups whose jobs were reported since, so a long-running process does not keep them all.
         self._admitted_follow_ups &= due
         remaining = runtime.follow_up_candidate_revisions()
-        if self._sent_notices or self._sent_notice_revisions:
-            self._prune_sent_notices(runtime, remaining)
+        self._prune_sent_notices(runtime, remaining)
         self._follow_up_known = {k: v for k, v in self._follow_up_known.items() if k in remaining}
+
+    async def _admit_blocker_follow_ups(
+        self,
+        runtime: ToolJobRuntime,
+        keys: set[FollowUpKey],
+        ended_follow_ups: dict[FollowUpKey, str],
+    ) -> None:
+        for raw_key in keys:
+            key = ConversationKey(*raw_key)
+            bot = self.bot_provider(key.recipient)
+            if bot is None or bot.has_active_response_for_target(
+                MessageTarget.resolve(key.room_id, key.thread_id, None),
+            ):
+                continue
+            principal = bot.journal_principal()
+            if (ended_id := ended_follow_ups.get(raw_key)) is not None and await principal.is_pending(ended_id):
+                continue
+            active = await runtime.wakeable_blocker_jobs(key)
+            jobs = follow_up_jobs(await unheld_jobs(active, principal.replies))
+            if jobs:
+                await bot.admit_job_follow_up(key, next_blocker_follow_up_id(key, jobs), subagent_update=True)
+                for job in jobs:
+                    await runtime.mark_blocker_woke(job.job_id, latest_blocker_seq(parent_channel(job)))
 
     def _prune_sent_notices(self, runtime: ToolJobRuntime, remaining: dict[FollowUpKey, int]) -> None:
         stale: list[str] = []

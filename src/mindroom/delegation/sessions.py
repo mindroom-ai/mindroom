@@ -7,11 +7,17 @@ import fcntl
 import json
 import re
 from contextlib import asynccontextmanager, contextmanager, suppress
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import subagent_sessions_dir
+from mindroom.delegation.parent_updates import (
+    PARENT_CHANNEL_KEY,
+    ParentChannelState,
+    parse_parent_channel,
+    serialize_parent_channel,
+)
 from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, DelegationChild
 from mindroom.delegation.storage import freeze_delegation_storage
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
@@ -30,6 +36,14 @@ _UNAVAILABLE = "Subagent ID is not available in this conversation."
 SUBAGENT_BUSY = "Subagent is busy or awaiting approval. Finish its current turn before sending a follow-up."
 _SUBAGENT_ID_PATTERN = re.compile(r"[a-f0-9]{32}")
 SUBAGENT_PREFIX_PATTERN = re.compile(r"[a-f0-9]{8,31}")
+
+
+@dataclass(frozen=True)
+class PausedChildTools:
+    """Primary-owned attachment grants and handoffs for one exact paused child turn."""
+
+    attachment_ids: tuple[str, ...] = ()
+    parent_channel: ParentChannelState = field(default_factory=ParentChannelState)
 
 
 class SubagentSessionError(ValueError):
@@ -145,6 +159,23 @@ async def load_retained_subagent_turn(child: DelegationChild, runtime_paths: Run
     return await asyncio.to_thread(read)
 
 
+async def load_paused_child_tools(child: DelegationChild, runtime_paths: RuntimePaths) -> PausedChildTools:
+    """Read tool state after reserving the caller's exact turn, never from agent run metadata."""
+    path = _path(child.subagent_id, runtime_paths)
+
+    def read() -> PausedChildTools:
+        if path.exists():
+            payload = json.loads(path.read_text())
+            if payload["child"]["delegation_id"] == child.delegation_id:
+                return PausedChildTools(
+                    tuple(payload.get("child_attachment_ids", ())),
+                    parse_parent_channel(payload.get(PARENT_CHANNEL_KEY)),
+                )
+        return PausedChildTools()
+
+    return await asyncio.to_thread(read)
+
+
 @contextmanager
 def subagent_recovery_lock(subagent_id: str, runtime_paths: RuntimePaths) -> Iterator[bool]:
     """Recover only while no process is executing or claiming a turn on this handle."""
@@ -226,12 +257,21 @@ async def reserve_subagent_turn(
     return await run_blocking_until_complete(reserve)
 
 
-async def update_subagent_turn(child: DelegationChild, runtime_paths: RuntimePaths) -> None:
+async def update_subagent_turn(
+    child: DelegationChild,
+    runtime_paths: RuntimePaths,
+    *,
+    paused_tools: PausedChildTools | None = None,
+) -> None:
     """Publish a turn snapshot before propagating cancellation."""
-    await run_blocking_until_complete(update_subagent_turn_sync, child, runtime_paths)
+    await run_blocking_until_complete(update_subagent_turn_sync, child, runtime_paths, paused_tools)
 
 
-def update_subagent_turn_sync(child: DelegationChild, runtime_paths: RuntimePaths) -> None:
+def update_subagent_turn_sync(
+    child: DelegationChild,
+    runtime_paths: RuntimePaths,
+    paused_tools: PausedChildTools | None = None,
+) -> None:
     """Retain the exact attempt before execution; never overwrite a newer follow-up."""
     path = _path(child.subagent_id, runtime_paths)
     with advisory_file_lock(path.with_suffix(".lock")):
@@ -241,4 +281,9 @@ def update_subagent_turn_sync(child: DelegationChild, runtime_paths: RuntimePath
         if payload["child"]["delegation_id"] != child.delegation_id:
             return
         payload["child"] = asdict(child)
+        if paused_tools is not None:
+            if paused_tools.attachment_ids:
+                payload["child_attachment_ids"] = paused_tools.attachment_ids
+            if paused_tools.parent_channel.next_seq > 1:
+                payload[PARENT_CHANNEL_KEY] = serialize_parent_channel(paused_tools.parent_channel)
         write_json_file_durable(path, payload, strict_atomic_replace=True)

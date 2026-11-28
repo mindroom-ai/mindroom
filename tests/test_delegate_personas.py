@@ -151,6 +151,10 @@ async def test_inline_persona_starts_self_child(tmp_path: Path, monkeypatch: pyt
 
     assert "Reply 0." in result
     assert authored_prompts(harness.model) == ["Inline {x} prompt"]
+    system = "\n".join(str(m.content) for m in harness.model.requests[0].messages if m.role == "system")
+    assert "subagent running for `leader`" in system
+    assert "notify_parent" in system
+    assert "in a Matrix chatroom" not in system
     child = harness.session_child()
     assert child["child_agent_name"] == "leader"
     assert child["persona"] == {
@@ -161,6 +165,19 @@ async def test_inline_persona_starts_self_child(tmp_path: Path, monkeypatch: pyt
         "skills": [],
         "knowledge": [],
     }
+
+
+@pytest.mark.asyncio
+async def test_standard_child_answers_its_caller_not_the_room(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ordinary delegated runs advertise their private parent tool instead of Matrix chat identity."""
+    harness = _Harness(tmp_path, monkeypatch, _config())
+    await harness.run(harness.toolkit.run_subagent(agent_name="child", task="Look at this"))
+    [request] = harness.model.requests
+    system = "\n".join(str(m.content) for m in request.messages if m.role == "system")
+    assert "subagent running for `leader`" in system
+    assert "notify_parent" in system
+    assert "in a Matrix chatroom" not in system
+    assert "notify_parent" in {tool.name for tool in request.tools}
 
 
 @pytest.mark.asyncio

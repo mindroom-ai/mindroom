@@ -130,6 +130,7 @@ def minimal_turn(
             toolkit_names=(),
             instructions=(),
             sandbox_note=_minimal_sandbox_note(build),
+            subagent_context=surface.subagent_context,
         )
         turn = join_sections((build.prompt.turn_context,))
         return MinimalTurn(
@@ -148,6 +149,7 @@ def minimal_turn(
         memory_root=surface.memory_root,
         runtime_context=surface.runtime_context,
         named_workers=surface.named_workers,
+        subagent_context=surface.subagent_context,
     )
     required = [item for item in system_enrichment if item.minimal_required]
     turn = join_sections((build.prompt.turn_context, render_system_enrichment_block(required) if required else None))

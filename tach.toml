@@ -1056,6 +1056,8 @@ visibility = [
 [[modules]]
 path = "mindroom.agents"
 depends_on = [
+    "mindroom.delegation.lifecycle",
+    "mindroom.custom_tools.subagent_parent",
     "mindroom.preload_cap",
     "mindroom.knowledge.search",
     "mindroom.agent_cli.cli_shell_window",
@@ -4256,6 +4258,7 @@ visibility = [
 [[modules]]
 path = "mindroom.custom_tools.matrix_message"
 depends_on = [
+    "mindroom.delegation.lifecycle",
     "mindroom.contacts.parties",
     "mindroom.contacts.turns",
     "mindroom.custom_tools.attachment_helpers",
@@ -11723,6 +11726,8 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.delegation.execution"
 depends_on = [
+    "mindroom.tool_jobs.runtime",
+    "mindroom.delegation.parent_updates",
     "mindroom.agent_loop.build",
     "mindroom.ai_run_metadata",
     "mindroom.delegation.job_approvals",
@@ -12219,6 +12224,7 @@ visibility = ["mindroom.config.agent"]
 [[modules]]
 path = "mindroom.delegation.sessions"
 depends_on = [
+    "mindroom.delegation.parent_updates",
     "mindroom.constants",
     "mindroom.delegation.state",
     "mindroom.delegation.storage",
@@ -12231,6 +12237,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.delegation.direct"
 depends_on = [
+    "mindroom.delegation.parent_updates",
     "mindroom.delegation.lifecycle",
     "mindroom.delegation.sessions",
     "mindroom.response_turn",
@@ -12246,6 +12253,7 @@ depends_on = ["mindroom.constants"]
 [[modules]]
 path = "mindroom.delegation.lifecycle"
 depends_on = [
+    "mindroom.delegation.parent_updates",
     "mindroom.agent_cli.session",
     "mindroom.config.models",
     "mindroom.agent_loop",
@@ -12280,6 +12288,9 @@ depends_on = [
     "mindroom.requester_identity",
 ]
 visibility = [
+    "mindroom.custom_tools.matrix_message",
+    "mindroom.agents",
+    "mindroom.custom_tools.subagent_parent",
     "mindroom.custom_tools.workflow",
     "mindroom.custom_tools.workflow_peers",
     "mindroom.ai",
@@ -13022,6 +13033,7 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_jobs.runtime"
 depends_on = [
+    "mindroom.delegation.parent_updates",
     "mindroom.tool_jobs.background_after",
     "mindroom.ai_runtime",
     "mindroom.approval.receipt_readers",
@@ -13039,6 +13051,9 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.delegation.execution",
+    "mindroom.tool_jobs.follow_ups",
+    "mindroom.custom_tools.subagent_parent",
     "mindroom.custom_tools.workflow",
     "mindroom.tool_jobs.publication",
     "mindroom.commands.handler",
@@ -13078,6 +13093,7 @@ visibility = [
 path = "mindroom.tool_jobs.control"
 depends_on = []
 visibility = [
+    "mindroom.custom_tools.subagent_parent",
     "mindroom.custom_tools.workflow",
     "mindroom.delegation.execution",
     "mindroom.delegation.lifecycle",
@@ -13100,6 +13116,8 @@ visibility = [
 [[modules]]
 path = "mindroom.orchestration.tool_job_runtime"
 depends_on = [
+    "mindroom.delegation.parent_updates",
+    "mindroom.custom_tools.subagent_parent",
     "mindroom.contacts.parties",
     "mindroom.tool_system.catalog",
     "mindroom.contacts.turns",
@@ -13139,6 +13157,7 @@ visibility = [
 [[modules]]
 path = "mindroom.delegation.continuation"
 depends_on = [
+    "mindroom.delegation.parent_updates",
     "mindroom.ai",
     "mindroom.ai_run_metadata",
     "mindroom.delegation.background",
@@ -13176,6 +13195,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.tool_jobs.execution"
 depends_on = [
+    "mindroom.custom_tools.subagent_parent",
     "mindroom.active_runs",
     "mindroom.agent_loop",
     "mindroom.custom_tools.job",
@@ -13222,6 +13242,7 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_jobs.consumption"
 depends_on = [
+    "mindroom.delegation.parent_updates",
     "mindroom.llm",
     "mindroom.tool_jobs.execution_authority",
     "mindroom.tool_jobs.results",
@@ -13550,6 +13571,7 @@ visibility = ["mindroom.orchestration.tool_job_runtime"]
 [[modules]]
 path = "mindroom.tool_jobs.notices"
 depends_on = [
+    "mindroom.delegation.parent_updates",
     "mindroom.hooks.types",
     "mindroom.tool_jobs.conversation",
     "mindroom.tool_jobs.runtime",
@@ -13577,6 +13599,8 @@ visibility = ["mindroom.delegation.execution"]
 [[modules]]
 path = "mindroom.tool_jobs.follow_ups"
 depends_on = [
+    "mindroom.tool_jobs.runtime",
+    "mindroom.delegation.parent_updates",
     "mindroom.event_journal",
     "mindroom.hooks.context",
     "mindroom.tool_jobs.conversation",
@@ -18163,3 +18187,27 @@ depends_on = [
 [[modules]]
 path = "mindroom.yaml_io"
 depends_on = ["mindroom.constants"]
+
+[[modules]]
+path = "mindroom.delegation.parent_updates"
+depends_on = [
+    "mindroom.tool_system.runtime_context",
+    "mindroom.redaction",
+    "mindroom.attachments.storage",
+]
+
+[[modules]]
+path = "mindroom.custom_tools.subagent_parent"
+depends_on = [
+    "mindroom.delegation.parent_updates",
+    "mindroom.tool_system.runtime_context",
+    "mindroom.tool_system.authoring",
+    "mindroom.tool_jobs.runtime",
+    "mindroom.tool_jobs.control",
+    "mindroom.delegation.state",
+    "mindroom.delegation.lifecycle",
+]
+
+[[interfaces]]
+from = ["mindroom.custom_tools.subagent_parent"]
+expose = ["SubagentParentTools"]

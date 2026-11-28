@@ -6,11 +6,13 @@ import hashlib
 import re
 from typing import TYPE_CHECKING
 
+from mindroom.delegation.parent_updates import latest_blocker_seq
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal import EventClass, EventKind, InboundEvent
 from mindroom.hooks.context import MessageEnvelope
 from mindroom.message_target import MessageTarget
 from mindroom.tool_jobs.conversation import ConversationKey
+from mindroom.tool_jobs.runtime import parent_channel
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 
 if TYPE_CHECKING:
@@ -30,7 +32,13 @@ def _digest(text: str) -> str:
 _FOLLOW_UP_ID_PREFIX = "job-follow-up:"
 
 
-def _follow_up_event_id(key: ConversationKey, jobs: Sequence[BackgroundJob], streak: int) -> str:
+def _follow_up_event_id(
+    key: ConversationKey,
+    jobs: Sequence[BackgroundJob],
+    streak: int,
+    *,
+    blockers: bool = False,
+) -> str:
     """Name the follow-up for one set of ended jobs, so admitting it again changes nothing.
 
     The name ends with ``streak``, how many follow-ups in a row it is, so a job its turn starts can count it from the
@@ -38,7 +46,8 @@ def _follow_up_event_id(key: ConversationKey, jobs: Sequence[BackgroundJob], str
     """
     parts = (key.recipient, key.room_id, key.thread_id or "", key.requester_id)
     conversation = "\n".join((*parts, "silent") if key.silent else parts)
-    jobs_digest = _digest(",".join(sorted(job.job_id for job in jobs)))
+    ids = (f"{job.job_id}/{latest_blocker_seq(parent_channel(job))}" if blockers else job.job_id for job in jobs)
+    jobs_digest = _digest(",".join(sorted(ids))) + (":blocker" if blockers else "")
     return f"{_FOLLOW_UP_ID_PREFIX}{_digest(conversation)}:{jobs_digest}:{streak}"
 
 
@@ -47,17 +56,30 @@ def next_follow_up_id(key: ConversationKey, jobs: Sequence[BackgroundJob]) -> st
     return _follow_up_event_id(key, jobs, 1 + max(_follow_up_streak(job.source_event_id) for job in jobs))
 
 
+def next_blocker_follow_up_id(key: ConversationKey, jobs: Sequence[BackgroundJob]) -> str:
+    """Name the follow-up for these jobs' latest blocker sequences."""
+    return _follow_up_event_id(
+        key,
+        jobs,
+        1 + max(_follow_up_streak(job.source_event_id) for job in jobs),
+        blockers=True,
+    )
+
+
 def follow_up_event(
     key: ConversationKey,
     follow_up_id: str,
     *,
     sender_id: str,
     now_ms: int,
+    subagent_update: bool = False,
 ) -> InboundEvent:
     """Return a follow-up's journal source, which is not a Matrix event."""
     source: dict[str, object] = {"requester_id": key.requester_id}
     if key.silent:
         source["silent"] = True
+    if subagent_update:
+        source["subagent_update"] = True
     return InboundEvent(
         event_id=follow_up_id,
         room_id=key.room_id,

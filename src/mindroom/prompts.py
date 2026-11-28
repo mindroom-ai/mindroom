@@ -57,7 +57,9 @@ __all__ = [
     "ROUTER_THREAD_CONTEXT_HEADER",
     "SKILLS_TOOL_USAGE_PROMPT",
     "SKILL_REVIEW_PROMPT",
+    "SUBAGENT_IDENTITY_CONTEXT_TEMPLATE",
     "SUBAGENT_RESTART_CONTINUATION_PROMPT",
+    "SUBAGENT_UPDATE_FOLLOW_UP_PROMPT",
     "TEAM_LEADER_IDENTITY_CONTEXT_TEMPLATE",
     "TEAM_MODE_SELECTION_PROMPT_TEMPLATE",
     "THREAD_FORK_CONTEXT_TEMPLATE",
@@ -92,6 +94,10 @@ Model: {{model_provider}} (`{{model_id}}`).
 {{openai_compat_history_guidance}}{_MATRIX_MENTION_GUIDE}
 MindRoom selects which messages reach you (explicit Matrix mentions, routing, single-responder rooms, thread continuation, or enabled automations); plain-text display names are not Matrix mentions. If asked why an earlier message went unanswered, note you may not have been dispatched for it.
 """
+
+SUBAGENT_IDENTITY_CONTEXT_TEMPLATE = (
+    "You are {display_name} ({agent_name}), a subagent running for {caller}. {guidance}"
+)
 
 # The team leader's identity: the team's name and purpose, and how conversation history reaches it.
 TEAM_LEADER_IDENTITY_CONTEXT_TEMPLATE = f"""## Your Identity
@@ -229,6 +235,10 @@ BACKGROUND_JOBS_SILENT_FOLLOW_UP_PROMPT = (
     "[RUNTIME UPDATE, NOT A USER MESSAGE] Background jobs a silent scheduled run started earlier in this conversation "
     'have ended; this turn\'s background jobs context lists them. Call job(action="collect") once to read their '
     "results; report findings or failures if any, otherwise follow the silent delivery instructions."
+)
+SUBAGENT_UPDATE_FOLLOW_UP_PROMPT = (
+    "[RUNTIME UPDATE, NOT A USER MESSAGE] A still-running subagent sent a blocker. Read the background_jobs "
+    "context and address what it needs. Do not collect a running job; let it continue if you can."
 )
 INLINE_MEDIA_FALLBACK_PROMPT = (
     "The model or provider adapter could not accept some inline attachments for this request. "
@@ -683,6 +693,7 @@ PROMPT_TEMPLATE_FIELDS = MappingProxyType(
                 "openai_compat_history_guidance",
             },
         ),
+        "SUBAGENT_IDENTITY_CONTEXT_TEMPLATE": frozenset({"display_name", "agent_name", "caller", "guidance"}),
         "TEAM_LEADER_IDENTITY_CONTEXT_TEMPLATE": frozenset({"display_name", "team_purpose"}),
         "OPENAI_COMPAT_TEAM_LEADER_IDENTITY_CONTEXT_TEMPLATE": frozenset(
             {"display_name", "team_purpose", "openai_compat_history_guidance"},

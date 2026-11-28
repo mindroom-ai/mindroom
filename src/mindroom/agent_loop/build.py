@@ -50,6 +50,7 @@ class AgentSurface:
     context_files: tuple[str, ...]
     knowledge_sources: tuple[KnowledgeSourceDescription, ...]
     identity: str | None = None
+    subagent_context: str = ""
     toolkit_names: tuple[str, ...] = ()
     memory_root: Path | None = None
     runtime_context: str = ""

@@ -31,9 +31,16 @@ from mindroom.delegation.audit import (
     start_child_record,
 )
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost, stored_receipts
+from mindroom.delegation.parent_updates import ParentChannelState, scoped_parent_attachment
 from mindroom.delegation.personas import caller_toolkit_names
 from mindroom.delegation.records import DelegationRecordLimitError
-from mindroom.delegation.sessions import reserve_subagent_turn, update_subagent_turn, update_subagent_turn_sync
+from mindroom.delegation.sessions import (
+    PausedChildTools,
+    load_paused_child_tools,
+    reserve_subagent_turn,
+    update_subagent_turn,
+    update_subagent_turn_sync,
+)
 from mindroom.delegation.state import (
     RESTART_INTERRUPTION_REASON,
     TERMINAL_CHILD_STATUSES,
@@ -54,7 +61,11 @@ from mindroom.shell.background_scope import shell_background_scope
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_system.progress import cap_report, report_tool_progress
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.runtime_context import get_detached_requester_context, get_tool_runtime_context
+from mindroom.tool_system.runtime_context import (
+    attachment_id_available_in_tool_runtime_context,
+    get_detached_requester_context,
+    get_tool_runtime_context,
+)
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 from mindroom.workers.placements import dedicated_worker_placement
@@ -98,6 +109,9 @@ class ChildRunObservation:
     child: DelegationChild
     audit: ChildAudit
     parent: ChildRunObservation | None = None
+    parent_channel: ParentChannelState = field(default_factory=ParentChannelState)
+    retained_attachment_ids: tuple[str, ...] = ()
+    tool_context: ToolRuntimeContext | None = None
     response: RunRecord | None = None
     # The live record of the child's own run that last reached a request, in which the loop counts each request that
     # ends, a cut-off one too; what an attempt that hands over no terminal record, such as a cancelled one, used is
@@ -171,7 +185,9 @@ def child_tool_runtime_context(
     """
     observation = _CHILD_RUN.get()
     assert observation is not None, "A child's tool context is built inside the child's run"
-    return replace(
+    # A model switch can rebuild the context without starting a new child turn.
+    previous = observation.tool_context
+    observation.tool_context = replace(
         context,
         agent_name=child.child_agent_name,
         config=config,
@@ -181,7 +197,30 @@ def child_tool_runtime_context(
         turn_id=observation.turn_id,
         parent_turn_id=context.turn_id,
         tool_calls_shown=False,
+        runtime_attachment_ids=(
+            previous.runtime_attachment_ids
+            if previous is not None
+            else list(dict.fromkeys((*context.runtime_attachment_ids, *observation.retained_attachment_ids)))
+        ),
+        runtime_media_attachments=(
+            previous.runtime_media_attachments if previous is not None else dict(context.runtime_media_attachments)
+        ),
     )
+    return observation.tool_context
+
+
+def _paused_child_tools(observation: ChildRunObservation, caller: ToolRuntimeContext | None) -> PausedChildTools:
+    context = observation.tool_context
+    ids = observation.retained_attachment_ids
+    if context is not None:
+        ids = tuple(
+            aid
+            for aid in context.runtime_attachment_ids
+            if (aid in ids or caller is None or not attachment_id_available_in_tool_runtime_context(caller, aid))
+            and aid not in context.runtime_media_attachments
+            and scoped_parent_attachment(context, aid) is not None
+        )
+    return PausedChildTools(ids, observation.parent_channel)
 
 
 async def reserve_child_turn(
@@ -257,6 +296,7 @@ async def settle_child_response(
     config: Config,
     runtime_paths: RuntimePaths,
     approval_calls: Sequence[ApprovalCall] = (),
+    paused_tools: PausedChildTools | None = None,
 ) -> None:
     """Derive operational state from one exact run, then publish its audit view.
 
@@ -288,7 +328,7 @@ async def settle_child_response(
     else:
         child.status = "paused" if response.status == RunStatus.paused else "running"
         child.result = None
-    await update_subagent_turn(child, runtime_paths)
+    await update_subagent_turn(child, runtime_paths, paused_tools=paused_tools)
     try:
         await record_child_response(
             child,
@@ -481,6 +521,7 @@ async def child_run_context(
     config: Config,
     runtime_paths: RuntimePaths,
     receipts: Mapping[str, float] | None = None,
+    resume: bool = False,
 ) -> AsyncIterator[ChildRunObservation]:
     """Observe and audit one child attempt, then settle it even when its last buffered output fails to record.
 
@@ -495,7 +536,16 @@ async def child_run_context(
     context = get_tool_runtime_context()
     previews = parent.previews if parent is not None else context is not None and context.tool_calls_shown
     received = SubagentCost(dict(receipts or {}), unknown=child.subagents_cost_unknown)
-    observation = ChildRunObservation(child, audit, parent=parent, previews=previews, subagent_cost=received)
+    retained = await load_paused_child_tools(child, runtime_paths) if resume else PausedChildTools()
+    observation = ChildRunObservation(
+        child,
+        audit,
+        parent=parent,
+        previews=previews,
+        subagent_cost=received,
+        parent_channel=retained.parent_channel,
+        retained_attachment_ids=retained.attachment_ids,
+    )
     _open_feed(observation, context)
     token = _CHILD_RUN.set(observation)
     # What an attempt that settles no outcome is published with; the text its caller is handed for the same exit.
@@ -522,7 +572,15 @@ async def child_run_context(
                 child.subagents_cost_usd, child.subagents_cost_unknown = received.usd, received.unknown
                 response = observation.current_record()
                 if response is not None:
-                    await settle_child_response(child, response, config=config, runtime_paths=runtime_paths)
+                    await settle_child_response(
+                        child,
+                        response,
+                        config=config,
+                        runtime_paths=runtime_paths,
+                        paused_tools=_paused_child_tools(observation, context)
+                        if response.status == RunStatus.paused
+                        else None,
+                    )
             finally:
                 _CHILD_RUN.reset(token)
                 # An attempt cancelled during a tool call reaches no further request and hands over no record.

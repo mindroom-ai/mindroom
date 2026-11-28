@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path  # noqa: TC003 - tool config sync evaluates constructor type hints at runtime.
 from threading import Lock
@@ -25,6 +25,7 @@ from mindroom.custom_tools.matrix_message_idempotency import (
     claim_matrix_message_send,
 )
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
+from mindroom.delegation.lifecycle import running_child_run
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.thread_summary.notices import ThreadSummaryWriteError, validate_thread_summary_text
 from mindroom.tool_system.authoring import Toolkit
@@ -78,6 +79,109 @@ def _contact_target_error(
     if report and personal_room_of(config, paths, record.party(side).local_owner) == (context.agent_name, room_id):
         return None
     return _CONTACT_TURN_ERROR
+
+
+def _subagent_parent_thread_error(
+    context: ToolRuntimeContext,
+    thread_id: str | None,
+    *,
+    new_thread: bool,
+    workflow: bool,
+) -> str | None:
+    """Refuse a child send only after its final destination is known."""
+    if new_thread or thread_id != context.resolved_thread_id:
+        return None
+    alternative = (
+        '`workflow_peers.send_peer_message(to="script", ...)`' if workflow else "`notify_parent` (toolkit `subagent`)"
+    )
+    return (
+        f"Subagents cannot send to the inherited conversation. Use {alternative} or return a final answer to your caller. "
+        "To post separately, use `new_thread=True`."
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _DispatchTarget:
+    thread_id: str | None
+    room_mode: bool
+    starts_thread: bool
+    recipient: str | None
+    recipient_user_id: str | None
+    title: str | None
+
+
+async def _resolve_dispatch_target(
+    context: ToolRuntimeContext,
+    room_id: str,
+    *,
+    recipient: str | None,
+    thread_id: str | None,
+    new_thread: bool,
+    title: str | None,
+    send_claim: MatrixMessageSendClaim | None,
+) -> _DispatchTarget | str:
+    """Resolve the actual destination, honoring an existing keyed send's stored intent."""
+    stored_intent = send_claim.intent if send_claim is not None else None
+    if stored_intent is not None:
+        recipient = stored_intent.recipient
+        thread_id = stored_intent.thread_id
+        new_thread = stored_intent.starts_thread
+        title = stored_intent.title
+    recipient_user_id = None
+    # A team member posts from the team's account, so its message follows the team's thread mode.
+    room_mode = (
+        context.config.get_entity_thread_mode(
+            context.recipient,
+            context.runtime_paths,
+            room_id=room_id,
+        )
+        == "room"
+    )
+    if recipient is not None:
+        candidates = await available_room_agents(context, room_id)
+        selected = next((candidate for candidate in candidates if candidate.name == recipient), None)
+        if selected is None:
+            names = ", ".join(candidate.name for candidate in candidates) or "none"
+            return f"Recipient '{recipient}' is not available in this room. Available recipients: {names}."
+        recipient_user_id = selected.matrix_user_id
+        if stored_intent is not None and recipient_user_id != stored_intent.recipient_user_id:
+            return "The original Matrix recipient is no longer available."
+        if recipient_user_id == context.client.user_id and not is_human_requester_id(
+            context.requester_id,
+            context.config,
+            context.runtime_paths,
+        ):
+            return "Self-messaging requires a human requester. Use run_subagent for a fresh self-run in this runtime."
+        room_mode = selected.thread_mode == "room"
+        if room_mode and (stored_intent is None or stored_intent.event_id is None):
+            if new_thread or thread_id not in {None, "room"}:
+                return f"Recipient '{recipient}' uses room conversations. Omit new_thread/thread_id or use thread_id=\"room\"."
+            thread_id = "room"
+    # A replayed keyed send delivers its stored target, so only a new request resolves its thread.
+    if stored_intent is None and thread_id is not None and thread_id != "room":
+        thread_id = await explicit_thread_root(context, room_id=room_id, thread_id=thread_id)
+    effective_thread_id = (
+        stored_intent.thread_id
+        if stored_intent is not None
+        else resolve_context_thread_id(
+            context,
+            room_id=room_id,
+            thread_id=thread_id,
+            allow_context_fallback=not new_thread,
+            room_timeline_sentinel="room",
+        )
+    )
+    starts_thread = new_thread or (
+        stored_intent is None and recipient is not None and not room_mode and effective_thread_id is None
+    )
+    return _DispatchTarget(
+        thread_id=effective_thread_id,
+        room_mode=(room_mode or thread_id == "room") and not new_thread,
+        starts_thread=starts_thread,
+        recipient=recipient,
+        recipient_user_id=recipient_user_id,
+        title=title,
+    )
 
 
 def _optional_string(value: str | None, name: str) -> str | None:
@@ -256,63 +360,36 @@ class MatrixMessageTools(Toolkit):
         limit: int | None,
         send_claim: MatrixMessageSendClaim | None = None,
     ) -> str:
-        stored_intent = send_claim.intent if send_claim is not None else None
-        if stored_intent is not None:
-            recipient = stored_intent.recipient
-            thread_id = stored_intent.thread_id
-            new_thread = stored_intent.starts_thread
-            title = stored_intent.title
-        if (rate_error := self._check_rate_limit(context, room_id, weight=1 + len(attachments))) is not None:
-            return self._payload("error", room_id=room_id, message=rate_error)
-        recipient_user_id = None
-        # A team member posts from the team's account, so its message follows the team's thread mode.
-        room_mode = (
-            context.config.get_entity_thread_mode(
-                context.recipient,
-                context.runtime_paths,
-                room_id=room_id,
-            )
-            == "room"
-        )
-        if recipient is not None:
-            candidates = await available_room_agents(context, room_id)
-            selected = next((candidate for candidate in candidates if candidate.name == recipient), None)
-            if selected is None:
-                names = ", ".join(candidate.name for candidate in candidates) or "none"
-                return self._payload(
-                    "error",
-                    message=f"Recipient '{recipient}' is not available in this room. Available recipients: {names}.",
-                )
-            recipient_user_id = selected.matrix_user_id
-            if stored_intent is not None and recipient_user_id != stored_intent.recipient_user_id:
-                return self._payload("error", message="The original Matrix recipient is no longer available.")
-            if recipient_user_id == context.client.user_id and not is_human_requester_id(
-                context.requester_id,
-                context.config,
-                context.runtime_paths,
-            ):
-                return self._payload(
-                    "error",
-                    message="Self-messaging requires a human requester. Use run_subagent for a fresh self-run in this runtime.",
-                )
-            room_mode = selected.thread_mode == "room"
-            if room_mode and (stored_intent is None or stored_intent.event_id is None):
-                if new_thread or thread_id not in {None, "room"}:
-                    return self._payload(
-                        "error",
-                        message=f"Recipient '{recipient}' uses room conversations. Omit new_thread/thread_id or use thread_id=\"room\".",
-                    )
-                thread_id = "room"
-        # A replayed keyed send delivers its stored target, so only a new request resolves its thread.
-        if stored_intent is None and thread_id is not None and thread_id != "room":
-            thread_id = await explicit_thread_root(context, room_id=room_id, thread_id=thread_id)
-        effective_thread_id = resolve_context_thread_id(
+        child = running_child_run() if action == "send" and room_id == context.room_id else None
+        rate_limit = partial(self._check_rate_limit, context, room_id, weight=1 + len(attachments))
+        # Keep the original rate-limit order except where a child's final target must be checked first.
+        if child is None and (error := rate_limit()) is not None:
+            return self._payload("error", room_id=room_id, message=error)
+        target = await _resolve_dispatch_target(
             context,
-            room_id=room_id,
+            room_id,
+            recipient=recipient,
             thread_id=thread_id,
-            allow_context_fallback=not new_thread,
-            room_timeline_sentinel="room",
+            new_thread=new_thread,
+            title=title,
+            send_claim=send_claim,
         )
+        if isinstance(target, str):
+            return self._payload("error", message=target)
+        if (
+            child is not None
+            and (
+                error := _subagent_parent_thread_error(
+                    context,
+                    target.thread_id,
+                    new_thread=target.starts_thread,
+                    workflow=child.child.workflow_run_id is not None,
+                )
+                or rate_limit()
+            )
+            is not None
+        ):
+            return self._payload("error", room_id=room_id, message=error)
         result = await self._operations.dispatch_action(
             context,
             action=action,
@@ -320,13 +397,13 @@ class MatrixMessageTools(Toolkit):
             attachments=attachments,
             room_id=room_id,
             event_id=event_id,
-            thread_id=effective_thread_id,
-            recipient_user_id=recipient_user_id,
-            room_mode=(room_mode or thread_id == "room") and not new_thread,
-            new_thread=new_thread or (recipient is not None and not room_mode and effective_thread_id is None),
+            thread_id=target.thread_id,
+            recipient_user_id=target.recipient_user_id,
+            room_mode=target.room_mode,
+            new_thread=target.starts_thread,
             send_claim=send_claim,
-            recipient_name=recipient,
-            title=title,
+            recipient_name=target.recipient,
+            title=target.title,
             read_limit=max(1, min(limit if limit is not None else self._DEFAULT_READ_LIMIT, self._MAX_READ_LIMIT)),
         )
         return self._payload(result.status, **result.fields)

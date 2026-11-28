@@ -1058,11 +1058,23 @@ class AgentBot:
         """Return the threads of one room in which this bot holds an active reply."""
         return self._response_runner.lifecycle_coordinator.active_thread_ids_for_room(room_id)
 
-    async def admit_job_follow_up(self, key: ConversationKey, follow_up_id: str) -> None:
-        """Admit a follow-up for jobs that ended in one of this bot's conversations, and wake the journal worker."""
+    async def admit_job_follow_up(
+        self,
+        key: ConversationKey,
+        follow_up_id: str,
+        *,
+        subagent_update: bool = False,
+    ) -> None:
+        """Admit a follow-up for ended jobs or subagent blockers, and wake the journal worker."""
         now_ms = int(time.time() * 1000)
         await self.journal_principal().admit(
-            follow_up_event(key, follow_up_id, sender_id=self.matrix_id.full_id, now_ms=now_ms),
+            follow_up_event(
+                key,
+                follow_up_id,
+                sender_id=self.matrix_id.full_id,
+                now_ms=now_ms,
+                subagent_update=subagent_update,
+            ),
         )
         self._journal_dispatcher.wake()
 

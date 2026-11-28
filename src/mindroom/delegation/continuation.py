@@ -18,6 +18,7 @@ from mindroom.delegation.lifecycle import (
     prepare_child_turn,
     workflow_call_prompt,
 )
+from mindroom.delegation.parent_updates import PARENT_CHANNEL_KEY
 from mindroom.delegation.personas import follow_up_refusal
 from mindroom.delegation.recovery import paused_for_approval, read_child_run, settled_subagent
 from mindroom.delegation.sessions import SubagentSessionError
@@ -207,6 +208,8 @@ def _record_continuation_adapter(
         spec.adapter.update({key: value for key, value in job.adapter.items() if key != "child"})
         return
     spec.adapter.update({_CONTINUATIONS_KEY: continuations, _PROMPT_KEY: prompt})
+    if PARENT_CHANNEL_KEY in job.adapter:
+        spec.adapter[PARENT_CHANNEL_KEY] = job.adapter[PARENT_CHANNEL_KEY]
     if child.workflow_run_id is not None:
         # The job stays the call of its workflow run, which reads what each run of the call used and did.
         spec.adapter[SPENT_RUNS_KEY] = [*dict.fromkeys([*job.adapter.get(SPENT_RUNS_KEY, ()), child.run_id])]

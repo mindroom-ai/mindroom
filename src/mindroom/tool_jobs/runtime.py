@@ -23,6 +23,19 @@ from mindroom.background_tasks import (
     run_coroutine_until_complete,
     wait_for_future_until_complete,
 )
+from mindroom.delegation.parent_updates import (
+    PARENT_CHANNEL_KEY,
+    can_wake_for_blocker,
+    grant_parent_attachments,
+    has_unseen_blocker,
+    latest_blocker_seq,
+    mark_blocker_woke,
+    mark_delivered,
+    parse_parent_channel,
+    record_parent_update,
+    serialize_parent_channel,
+    undelivered_updates,
+)
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal import (
     JOB_ENDED_REASON,
@@ -50,10 +63,11 @@ from mindroom.tool_system.progress import cap_progress, tool_progress_reporter
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, parse_tool_execution_identity_payload
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
     from contextlib import AbstractContextManager
 
     from mindroom.constants import RuntimePaths
+    from mindroom.delegation.parent_updates import ParentChannelState, ParentUpdate
     from mindroom.event_journal import EventJournalStore, SavedToolJob, ToolJobStore
     from mindroom.tool_jobs.conversation import ConversationKey
     from mindroom.tool_jobs.execution_authority import JobTool
@@ -327,8 +341,13 @@ def describe_job(job: BackgroundJob, *, short: bool = False) -> str:
     return f"`{job.job_id[:_SHORT_JOB_ID_LENGTH] if short else job.job_id}` ({tool})"
 
 
+def parent_channel(job: BackgroundJob) -> ParentChannelState:
+    """Read a subagent job's private handoff, empty for any job without one."""
+    return parse_parent_channel(job.adapter.get(PARENT_CHANNEL_KEY))
+
+
 def job_summary(job: BackgroundJob) -> dict[str, Any]:
-    """Describe a job for the model with its bounded outcome summary and, for a subagent, its reusable ID."""
+    """Describe a job for the caller, including unread notes and any artifact IDs it can open."""
     summary: dict[str, Any] = {
         "job_id": job.job_id,
         "tool": job.tool_name,
@@ -338,6 +357,13 @@ def job_summary(job: BackgroundJob) -> dict[str, Any]:
     }
     if job.kind == "delegation":
         summary["subagent_id"] = job.adapter["child"]["subagent_id"]
+        state = parent_channel(job)
+        if updates := undelivered_updates(state):
+            summary["parent_updates"] = [
+                {"seq": note.seq, "kind": note.kind, "message": note.message} for note in updates
+            ]
+        if ids := grant_parent_attachments(state.attachment_ids):
+            summary["attachment_ids"] = list(ids)
     if job.progress is not None and job.status not in TERMINAL_STATUSES:
         summary["progress"] = job.progress
     return summary
@@ -452,6 +478,25 @@ def _follow_up_candidate_key(job: BackgroundJob | None) -> FollowUpKey | None:
         or is_workflow_node_job(job)
     ):
         return None
+    return _follow_up_key(job)
+
+
+def _active_parent_entries(
+    entries: Iterable[_Entry],
+    include: Callable[[ParentChannelState], bool],
+) -> Iterator[_Entry]:
+    """Filter to running subagent jobs that can deliver the requested notes without competing with a waiter."""
+    return (
+        entry
+        for entry in entries
+        if entry.claim is None
+        and entry.job.status in _RUNNING_STATUSES
+        and PARENT_CHANNEL_KEY in entry.job.adapter
+        and include(parent_channel(entry.job))
+    )
+
+
+def _follow_up_key(job: BackgroundJob) -> FollowUpKey | None:
     owner = job.owner
     if owner.room_id is None or owner.requester_id is None:
         return None
@@ -888,6 +933,7 @@ class ToolJobRuntime:
         payload: EncodedResultPayload | None = None,
         *,
         accepted: bool = False,
+        parent_channel: ParentChannelState | None = None,
     ) -> None:
         """Durably save the job, with its new or still unsaved payload, then make it current.
 
@@ -898,7 +944,11 @@ class ToolJobRuntime:
             payload = entry.unsaved_payload
 
         async def publish() -> None:
-            job_json, payload_json = await asyncio.to_thread(_encoded, job, payload)
+            channel_patch = (
+                {} if parent_channel is None else {PARENT_CHANNEL_KEY: serialize_parent_channel(parent_channel)}
+            )
+            snapshot = replace(job, adapter=job.adapter | channel_patch) if channel_patch else job
+            job_json, payload_json = await asyncio.to_thread(_encoded, snapshot, payload)
             if accepted:
                 await self._store.accept(job.job_id, job_json)
             else:
@@ -908,6 +958,8 @@ class ToolJobRuntime:
                     payload_json,
                     approval_end_reason=_approval_end_reason(entry, job),
                 )
+            # Preserve the exact adapter mapping the live operation owns, but only after the save lands.
+            job.adapter.update(channel_patch)
             self._apply_published(entry, job)
             self.changed.set()
 
@@ -1199,6 +1251,90 @@ class ToolJobRuntime:
         entry = self._entries.get(job_id)
         return entry is not None and entry.job.adapter is adapter and entry.task is not None
 
+    async def record_parent_update(
+        self,
+        job_id: str,
+        *,
+        delegation_id: str,
+        message: str,
+        attachment_ids: Sequence[str],
+        kind: Literal["update", "blocker"],
+    ) -> ParentUpdate | None:
+        """Persist a notification only on the active job of this exact child turn."""
+        async with self._lock:
+            entry = self._live.get(job_id)
+            if (
+                entry is None
+                or entry.job.status not in _RUNNING_STATUSES
+                or job_delegation_id_from_payload(entry.job.kind, entry.job.adapter) != delegation_id
+            ):
+                return None
+            state, update = record_parent_update(
+                parent_channel(entry.job),
+                message=message,
+                attachment_ids=attachment_ids,
+                kind=kind,
+                created_at=datetime.now(UTC).isoformat(),
+            )
+            await self._publish(entry, entry.job, parent_channel=state)
+            return update
+
+    async def acknowledge_parent_updates(self, job_id: str, up_to_seq: int) -> None:
+        """Mark a private notice delivered without consuming the job outcome."""
+        async with self._lock:
+            if (entry := self._entries.get(job_id)) is not None:
+                state = parent_channel(entry.job)
+                if up_to_seq > state.delivered_seq:
+                    await self._publish(entry, entry.job, parent_channel=mark_delivered(state, up_to_seq))
+
+    async def mark_blocker_woke(self, job_id: str, up_to_seq: int) -> None:
+        """Count a journaled wake even if its turn has already read the blocker."""
+        async with self._lock:
+            if (entry := self._entries.get(job_id)) is not None:
+                state = parent_channel(entry.job)
+                if up_to_seq > state.woke_seq:
+                    await self._publish(
+                        entry,
+                        entry.job,
+                        parent_channel=mark_blocker_woke(state, up_to_seq),
+                    )
+
+    async def _active_parent_jobs(
+        self,
+        key: ConversationKey,
+        include: Callable[[ParentChannelState], bool],
+    ) -> tuple[BackgroundJob, ...]:
+        async with self._lock:
+            entries = self._by_conversation.get((key.recipient, key.room_id, key.thread_id, key.requester_id), {})
+            return tuple(
+                [
+                    await self._snapshot(entry)
+                    for entry in _active_parent_entries(entries.values(), include)
+                    if (entry.job.source_kind == SILENT_SCHEDULE_SOURCE_KIND) == key.silent
+                    and self._grant(entry.job) == "allowed"
+                ],
+            )
+
+    async def active_parent_update_jobs(self, key: ConversationKey) -> tuple[BackgroundJob, ...]:
+        """Return readable running subagent jobs with unacknowledged updates, excluding active waits."""
+        return await self._active_parent_jobs(key, lambda state: state.next_seq - 1 > state.delivered_seq)
+
+    async def active_blocker_jobs(self, key: ConversationKey) -> tuple[BackgroundJob, ...]:
+        """Return unread blockers, including those already admitted for a wake."""
+        return await self._active_parent_jobs(key, has_unseen_blocker)
+
+    async def wakeable_blocker_jobs(self, key: ConversationKey) -> tuple[BackgroundJob, ...]:
+        """Return jobs still eligible to wake their idle caller."""
+        return await self._active_parent_jobs(key, can_wake_for_blocker)
+
+    def blocker_follow_up_candidate_keys(self) -> set[FollowUpKey]:
+        """Return conversations that may have an idle blocker to admit."""
+        return {
+            key
+            for entry in _active_parent_entries(self._live.values(), can_wake_for_blocker)
+            if (key := _follow_up_key(entry.job)) is not None
+        }
+
     async def set_awaiting_approval(self, job_id: str, *, awaiting: bool) -> None:
         """Publish whether a running job waits for human decisions on the approval cards it posted."""
         async with self._lock:
@@ -1316,6 +1452,12 @@ class ToolJobRuntime:
             return job
         return replace(job, progress=entry.progress)
 
+    async def _wait_snapshot(self, entry: _Entry, *, readable: bool) -> BackgroundJob:
+        job = await self._snapshot(entry)
+        if not readable:
+            job.adapter.pop(PARENT_CHANNEL_KEY, None)
+        return job
+
     async def list_jobs(
         self,
         *,
@@ -1367,12 +1509,15 @@ class ToolJobRuntime:
         approval_deadline: float | None = None
         work = None if work_timeout is None else _WorkAllowance(work_timeout, started)
         retained = False
+        already_claimed = claim is not None
         async with self._lock:
             entry, readable = await self._waited_entry(job_id, owner, depth)
             job_id = entry.job.job_id
             claim = self._claim_waited_entry(entry, readable=readable, claim=claim)
             if claim is None:
-                return _JobWait(await self._snapshot(entry))
+                return _JobWait(await self._wait_snapshot(entry, readable=readable))
+            # A starting call owns its claim before entering this loop, so a blocker in that gap also releases it.
+            start_blocker_seq = 0 if already_claimed else latest_blocker_seq(parent_channel(entry.job))
         # A newer human message in the waiting reply's own conversation releases the wait unless the mid-turn judge
         # lets it wait; the job runs on.
         human = current_pending_human_messages()
@@ -1385,13 +1530,18 @@ class ToolJobRuntime:
                 async with self._lock:
                     _, readable = await self._waited_entry(job_id, owner, depth)
                     if not readable:
-                        return _JobWait(await self._snapshot(entry))
+                        return _JobWait(await self._wait_snapshot(entry, readable=False))
                     if entry.job.status in TERMINAL_STATUSES:
                         # A released claim can be taken again unless another waiter has claimed the outcome since.
                         claim = self._claim_for(entry, claim)
                         snapshot = await self._snapshot(entry)
                         retained = claim is not None
                         return _JobWait(snapshot, claim)
+                    state = parent_channel(entry.job)
+                    if has_unseen_blocker(state, after_seq=start_blocker_seq):
+                        snapshot = await self._snapshot(entry)
+                        await self._publish(entry, entry.job, parent_channel=mark_delivered(state, state.next_seq - 1))
+                        return _JobWait(snapshot)
                     now = asyncio.get_running_loop().time()
                     approval_deadline = _approval_deadline(entry.job, approval_timeout, approval_deadline, now)
                     work_deadline = None if work is None else work.deadline(entry.job, now)
