@@ -25,6 +25,7 @@ from mindroom.config.personal_agents import (
     PersonalAgentRoster,
     personal_agent_roster_path,
 )
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.custom_tools.self_config import SelfConfigTools
 from mindroom.message_target import MessageTarget
@@ -74,7 +75,7 @@ def _make_config(
     config_path = config_dir / "config.yaml"
     runtime_paths = resolve_runtime_paths(config_path=config_path)
     write_config_yaml(config, config_path)
-    bound = Config.validate_with_runtime(config.authored_model_dump(), runtime_paths)
+    bound = validate_config_with_runtime(config.authored_model_dump(), runtime_paths)
     persist_entity_accounts(bound, runtime_paths)
     _BOUND_RUNTIME_PATHS[id(bound)] = runtime_paths
     return bound, config_path
@@ -156,7 +157,7 @@ def _plugin_tool_config_path(tmp_path: Path) -> Path:
     )
     # Startup publishes the configured plugins before any agent can call the tool.
     runtime_paths = resolve_runtime_paths(config_path=config_path, process_env={})
-    config = Config.validate_with_runtime(yaml.safe_load(config_path.read_text(encoding="utf-8")), runtime_paths)
+    config = validate_config_with_runtime(yaml.safe_load(config_path.read_text(encoding="utf-8")), runtime_paths)
     publish_test_plugins(config, runtime_paths)
     return config_path
 

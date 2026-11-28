@@ -12,6 +12,7 @@ from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.calls import CallsConfig, RealtimeCallProfile
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ROUTER_AGENT_NAME, resolve_runtime_paths
 from mindroom.entity_resolution import (
     DuplicateManagedEntityIdentityError,
@@ -335,7 +336,7 @@ def test_entity_identity_registry_requires_prepared_entity_accounts(tmp_path: Pa
         storage_path=tmp_path / "mindroom_data",
         process_env={},
     )
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         Config(
             agents={"general": AgentConfig(display_name="General", role="General agent")},
             models={"default": ModelConfig(provider="openai", id="test-model")},

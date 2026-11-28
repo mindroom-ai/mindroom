@@ -16,7 +16,7 @@ from structlog.testing import capture_logs
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.credentials.manager import CredentialsManager, get_runtime_credentials_manager
 from mindroom.room_agent_access import room_execution_identity
@@ -52,6 +52,8 @@ from tests.test_kubernetes_worker_backend import _answer_worker_setup, _backend,
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+
+    from mindroom.config.main import Config
 
 ALICE = "@alice:example.org"
 BOB = "@bob:example.org"
@@ -106,7 +108,7 @@ def paths(tmp_path: Path) -> RuntimePaths:
 @pytest.fixture
 def config(paths: RuntimePaths) -> Config:
     """Alice's own agent, a private agent everyone has an instance of, and an agent without tailnet SSH."""
-    return bind_runtime_paths(Config.validate_with_runtime(deepcopy(_DATA), paths), paths)
+    return bind_runtime_paths(validate_config_with_runtime(deepcopy(_DATA), paths), paths)
 
 
 def _key(requester: str, agent: str, scope: str = "user_agent") -> str:
@@ -874,7 +876,7 @@ async def test_unknown_shell_exclusion_does_not_mask_another_route_to_same_worke
         "broken": {**healthy, "tools": [{"shell": {"exclude_tools": ["stale_function"]}}]},
         "mine": healthy,
     }
-    config = bind_runtime_paths(Config.validate_with_runtime(data, paths), paths)
+    config = bind_runtime_paths(validate_config_with_runtime(data, paths), paths)
     worker_key = _key(ALICE, "mine", "user")
     manager = _manager(monkeypatch, _handle(worker_key, tmp_path / "ssh"))
     monkeypatch.setattr(sandbox_proxy, "lease_worker_manager", lambda *_: manager)

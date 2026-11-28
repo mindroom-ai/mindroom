@@ -17,6 +17,7 @@ from fastapi import FastAPI
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api.app_state import ensure_app_state
 from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.custom_tools.triggers import TriggersTools
 from mindroom.delivery_replay import DeliveryReplayStore, DeliveryReplayStoreError
@@ -923,9 +924,9 @@ def test_retired_slack_watch_approval_rules_fail_closed(
     }
     if should_reject:
         with pytest.raises((ToolConfigOverrideError, ValueError), match=r"slack_watch.*triggers"):
-            Config.validate_with_runtime(cfg, test_runtime_paths(tmp_path))
+            validate_config_with_runtime(cfg, test_runtime_paths(tmp_path))
     else:
-        Config.validate_with_runtime(cfg, test_runtime_paths(tmp_path))
+        validate_config_with_runtime(cfg, test_runtime_paths(tmp_path))
 
 
 @pytest.mark.parametrize("key", ["include_tools", "exclude_tools"])
@@ -937,7 +938,7 @@ def test_retired_slack_watch_tool_override_fails_closed(tmp_path: Path, key: str
         "agents": {"assistant": {"display_name": "Assistant", "tools": [{"slack": {key: ["slack_watch"]}}]}},
     }
     with pytest.raises((ToolConfigOverrideError, ValueError), match="subscribe_event"):
-        Config.validate_with_runtime(cfg, test_runtime_paths(tmp_path))
+        validate_config_with_runtime(cfg, test_runtime_paths(tmp_path))
 
 
 def test_room_triggers_api_hides_slack_trigger_from_non_owners_and_shows_paused_reason(tmp_path: Path) -> None:

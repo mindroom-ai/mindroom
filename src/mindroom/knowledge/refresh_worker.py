@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, cast
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.config.knowledge import KnowledgeBaseConfig
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.github_app_auth import GitHubAppTokenBinding, get_runtime_github_app_token_provider
 from mindroom.knowledge.file_listing import collected_oversized_files
@@ -39,6 +39,7 @@ from mindroom.logging_config import get_logger, setup_subprocess_logging
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
 
 if TYPE_CHECKING:
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.registry import PublishedIndexKey
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -250,7 +251,7 @@ async def _run_subprocess_refresh_request(payload: bytes) -> RefreshChildResult:
         storage_path=Path(request.storage_root),
         process_env=dict(os.environ),
     )
-    config = Config.validate_with_runtime(request.config_data, runtime_paths, tolerate_plugin_load_errors=True)
+    config = validate_config_with_runtime(request.config_data, runtime_paths, tolerate_plugin_load_errors=True)
     if request.runtime_knowledge_base is not None:
         base_config = KnowledgeBaseConfig.model_validate(request.runtime_knowledge_base)
         config = config.with_runtime_knowledge_base_overlay(request.base_id, base_config)

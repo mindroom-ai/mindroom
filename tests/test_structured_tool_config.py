@@ -9,7 +9,7 @@ import httpx
 import pytest
 import yaml
 
-from mindroom.config.main import load_config
+from mindroom.config.runtime import load_config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import CredentialsManager
 from mindroom.tool_system.agent_tools import resolve_agent_tools

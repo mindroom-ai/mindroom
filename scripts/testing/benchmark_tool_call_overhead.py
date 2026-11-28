@@ -200,7 +200,7 @@ async def _run_shell_benchmark(iterations: int, warmup: int) -> list[dict[str, o
 
 def _run_docker_shell_benchmark(image: str, iterations: int, warmup: int) -> list[dict[str, object]]:
     """Measure a disposable Docker worker with empty credentials and isolated storage."""
-    from mindroom.config.main import load_config  # noqa: PLC0415
+    from mindroom.config.runtime import load_config  # noqa: PLC0415
     from mindroom.constants import resolve_runtime_paths  # noqa: PLC0415
     from mindroom.tool_system.worker_proxy_client import (  # noqa: PLC0415
         WorkerProxyClientConfig,

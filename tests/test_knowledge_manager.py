@@ -57,6 +57,7 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig, AgentPrivateK
 from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeGitConfig
 from mindroom.config.main import Config
 from mindroom.config.resolution import memory_search
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import (
     DEFAULT_KNOWLEDGE_REFRESH_SUBPROCESS_TIMEOUT_SECONDS,
     KNOWLEDGE_REFRESH_SUBPROCESS_TIMEOUT_ENV,
@@ -6549,7 +6550,7 @@ async def test_subprocess_applies_runtime_knowledge_base_after_authored_validati
     thread_exports = workspace / "thread_exports"
     thread_exports.mkdir(parents=True)
     runtime_paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {},
             "knowledge_bases": {"threads": {"path": str(thread_exports)}},
@@ -6601,7 +6602,7 @@ async def test_subprocess_refresh_tolerates_broken_unused_plugin(tmp_path: Path)
     )
     (plugin_root / "tools.py").write_text("import definitely_missing_refresh_plugin_dependency\n", encoding="utf-8")
     runtime_paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "agents": {"helper": {"display_name": "Helper", "knowledge_bases": ["docs"]}},
             "models": {"default": {"provider": "openai", "id": "test-model"}},

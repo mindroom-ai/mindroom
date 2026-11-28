@@ -9,6 +9,7 @@ import duckdb
 import pytest
 
 from mindroom.config.main import Config, ConfigRuntimeValidationError
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.tool_approval_grants import grant_operation
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -187,7 +188,7 @@ def test_wave6_batch1_action_scoped_grants_and_fail_closed_migration(tmp_path: P
     runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
     for toolkit, retired in (("csv", "read_csv_file"), ("duckdb", "export_table_to_path")):
         with pytest.raises(ConfigRuntimeValidationError, match=retired):
-            Config.validate_with_runtime(
+            validate_config_with_runtime(
                 {
                     "models": {"default": {"provider": "openai", "id": "test-model"}},
                     "agents": {"analyst": {"display_name": "Analyst", "tools": [toolkit]}},

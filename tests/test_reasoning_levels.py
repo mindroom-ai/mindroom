@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.models import ModelConfig, ModelTable, ReasoningConfig, unsupported_level_message
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.providers.reasoning import apply_reasoning_level
 from mindroom.thread_summary.generation import _summary_provider
@@ -63,7 +64,7 @@ def test_a_route_that_takes_no_level_rejects_the_block(provider: str, runtime_pa
     data = {"models": {"fast": {"provider": provider, "id": "m", "reasoning": _LEVELS}}}
 
     with pytest.raises(ConfigRuntimeValidationError, match=rf"models\.fast: .*{provider}.*reasoning"):
-        Config.validate_with_runtime(data, runtime_paths)
+        validate_config_with_runtime(data, runtime_paths)
 
 
 def test_every_route_with_a_level_key_accepts_the_block_at_every_level(runtime_paths: RuntimePaths) -> None:
@@ -74,7 +75,7 @@ def test_every_route_with_a_level_key_accepts_the_block_at_every_level(runtime_p
     # Z.ai has no typed thinking setting to turn off, so it takes every level but ``off``.
     models["zai"] = {"provider": "zai", "id": "m", "reasoning": {**levels, "levels": levels["levels"][1:]}}
 
-    Config.validate_with_runtime({"models": models}, runtime_paths)
+    validate_config_with_runtime({"models": models}, runtime_paths)
 
 
 def test_zai_has_no_off_level(runtime_paths: RuntimePaths) -> None:
@@ -85,7 +86,7 @@ def test_zai_has_no_off_level(runtime_paths: RuntimePaths) -> None:
         ConfigRuntimeValidationError,
         match=r"models\.glm: provider zai has no off level; set extra_kwargs\.extra_body\.thinking yourself",
     ):
-        Config.validate_with_runtime(data, runtime_paths)
+        validate_config_with_runtime(data, runtime_paths)
 
 
 # --- References ---------------------------------------------------------------------------------------------
@@ -141,12 +142,12 @@ def test_a_model_reference_at_a_level_passes_every_model_reference_check(runtime
     def data(model: str) -> dict[str, Any]:
         return {"models": {"default": _sol()}, "agents": {"code": {"display_name": "Code", "model": model}}}
 
-    assert Config.validate_with_runtime(data("default@high"), runtime_paths).agents["code"].model == "default@high"
+    assert validate_config_with_runtime(data("default@high"), runtime_paths).agents["code"].model == "default@high"
     with pytest.raises(
         ConfigRuntimeValidationError,
         match=r"agents\.code\.model: unsupported level 'xhigh' for default; supported: low, medium, high",
     ):
-        Config.validate_with_runtime(data("default@xhigh"), runtime_paths)
+        validate_config_with_runtime(data("default@xhigh"), runtime_paths)
 
 
 def test_unsupported_level_message_names_the_supported_levels() -> None:
@@ -174,9 +175,9 @@ def test_runtime_validation_distinguishes_an_unsupported_level_from_an_unknown_m
         ConfigRuntimeValidationError,
         match=r"^agents\.code\.model: unsupported level 'high' for plain; supported: none$",
     ):
-        Config.validate_with_runtime(data("plain@high"), runtime_paths)
+        validate_config_with_runtime(data("plain@high"), runtime_paths)
     with pytest.raises(ConfigRuntimeValidationError, match=r"^Unknown model for agents\.code\.model: 'nope@high'\."):
-        Config.validate_with_runtime(data("nope@high"), runtime_paths)
+        validate_config_with_runtime(data("nope@high"), runtime_paths)
 
 
 @pytest.mark.parametrize(
@@ -314,7 +315,7 @@ def test_a_claude_output_config_that_is_no_mapping_fails_config_load(
         ConfigRuntimeValidationError,
         match=r"models\.m: extra_kwargs\.output_config must be a mapping",
     ):
-        Config.validate_with_runtime({"models": {"m": model}}, runtime_paths)
+        validate_config_with_runtime({"models": {"m": model}}, runtime_paths)
 
 
 def test_a_model_without_the_block_is_unchanged() -> None:

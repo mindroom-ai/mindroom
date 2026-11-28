@@ -28,6 +28,7 @@ from mindroom.config.personal_agents import (
     PersonalAgentRosterEntry,
     personal_agent_roster_path,
 )
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.tool_aliases import TOOL_ALIASES, canonical_tool_name
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.custom_tools.triggers import TriggersTools
@@ -1683,7 +1684,7 @@ def _load_trigger_approval_rules(tmp_path: Path, *rules: str | tuple[str, str]) 
         "agents": {"a": {"display_name": "A", "tools": ["triggers"]}},
         "tool_approval": {"rules": [{"match": match, "action": action} for match, action in pairs]},
     }
-    return Config.validate_with_runtime(data, runtime_paths)
+    return validate_config_with_runtime(data, runtime_paths)
 
 
 @pytest.mark.parametrize(
@@ -1766,7 +1767,7 @@ def test_declarative_trigger_approval_rules_enforce_retired_name_safety(tmp_path
             ],
         },
     ):
-        assert Config.validate_with_runtime({**base, "tool_approval": approval}, _runtime_paths(tmp_path))
+        assert validate_config_with_runtime({**base, "tool_approval": approval}, _runtime_paths(tmp_path))
 
     for approval in (
         {"rules": [{"match": ["delete_trigger", "slack_post"], "action": "require_approval"}]},
@@ -1791,7 +1792,7 @@ def test_declarative_trigger_approval_rules_enforce_retired_name_safety(tmp_path
         },
     ):
         with pytest.raises(ConfigRuntimeValidationError, match="triggers"):
-            Config.validate_with_runtime({**base, "tool_approval": approval}, _runtime_paths(tmp_path))
+            validate_config_with_runtime({**base, "tool_approval": approval}, _runtime_paths(tmp_path))
 
 
 @pytest.mark.parametrize(
@@ -1817,7 +1818,7 @@ def test_explicit_triggers_rule_with_delete_glob_loads_in_either_order(
         "agents": {"a": {"display_name": "A", "tools": ["filesystem", "triggers"]}},
         "tool_approval": {"rules": rules},
     }
-    loaded = Config.validate_with_runtime(data, _runtime_paths(tmp_path))
+    loaded = validate_config_with_runtime(data, _runtime_paths(tmp_path))
     assert [rule.match for rule in loaded.tool_approval.rules] == [rule["match"] for rule in rules]
 
 
@@ -1873,7 +1874,7 @@ def test_retired_trigger_approval_rule_fails_even_when_another_toolkit_offers_sa
         ConfigRuntimeValidationError,
         match=r"tool_approval\.rules\[0\]\.match 'delete_trigger' .*delete_trigger is now triggers",
     ):
-        Config.validate_with_runtime(data, runtime_paths)
+        validate_config_with_runtime(data, runtime_paths)
 
 
 @pytest.mark.parametrize("tool_name", ["triggers", "external_trigger_manager"])
@@ -1899,7 +1900,7 @@ def test_retired_trigger_include_exclude_overrides_fail_config_load(
         "agents": {"a": {"display_name": "A", "tools": [{tool_name: overrides}]}},
     }
     with pytest.raises(ConfigRuntimeValidationError, match=r"triggers\.(in|ex)clude_tools: .* was removed; .*triggers"):
-        Config.validate_with_runtime(data, _runtime_paths(tmp_path))
+        validate_config_with_runtime(data, _runtime_paths(tmp_path))
 
 
 @pytest.mark.asyncio
@@ -2225,7 +2226,7 @@ async def test_admin_cannot_update_another_owners_reactive_trigger_for_personal_
             "access": {"users": [alice]},
         },
     }
-    config = Config.validate_with_runtime(data, runtime_paths)
+    config = validate_config_with_runtime(data, runtime_paths)
     tool = TriggersTools()
 
     with tool_runtime_context(_context(tmp_path, requester_id=alice, config=config)):
@@ -2293,7 +2294,7 @@ def test_retired_trigger_approval_check_skips_configs_without_triggers(tmp_path:
             "rules": [{"match": "delete_*", "action": "require_approval"}],
         },
     }
-    loaded = Config.validate_with_runtime(data, _runtime_paths(tmp_path))
+    loaded = validate_config_with_runtime(data, _runtime_paths(tmp_path))
     assert loaded.tool_approval.rules[0].match == "delete_*"
 
 
@@ -2324,7 +2325,7 @@ def test_retired_trigger_approval_rule_weakening_require_approval_default_fails(
     }
     expected = rf"tool_approval\.rules\[0\]\.match {re.escape(repr(match))} .*triggers_(read|write).*watch_room"
     with pytest.raises(ConfigRuntimeValidationError, match=expected):
-        Config.validate_with_runtime(data, _runtime_paths(tmp_path))
+        validate_config_with_runtime(data, _runtime_paths(tmp_path))
 
     # A script rule matching a broad glob under default=require_approval also weakens the default
     script_path = tmp_path / "check_triggers.py"
@@ -2338,7 +2339,7 @@ def test_retired_trigger_approval_rule_weakening_require_approval_default_fails(
         },
     }
     with pytest.raises(ConfigRuntimeValidationError, match=expected):
-        Config.validate_with_runtime(script_data, _runtime_paths(tmp_path))
+        validate_config_with_runtime(script_data, _runtime_paths(tmp_path))
 
 
 def test_explicit_triggers_rule_and_same_decision_glob_load_under_require_approval_default(
@@ -2359,7 +2360,7 @@ def test_explicit_triggers_rule_and_same_decision_glob_load_under_require_approv
                 "rules": [{"match": match, "action": action}],
             },
         }
-        loaded = Config.validate_with_runtime(data, _runtime_paths(tmp_path))
+        loaded = validate_config_with_runtime(data, _runtime_paths(tmp_path))
         assert loaded.tool_approval.rules[0].match == match
 
 
@@ -2378,7 +2379,7 @@ def test_retired_trigger_approval_rule_changing_timeout_days_fails(tmp_path: Pat
         ConfigRuntimeValidationError,
         match=r"tool_approval\.rules\[0\]\.match 'delete_trigger' .*delete_trigger is now triggers",
     ):
-        Config.validate_with_runtime(data, _runtime_paths(tmp_path))
+        validate_config_with_runtime(data, _runtime_paths(tmp_path))
 
     same_timeout = {
         **data,
@@ -2388,7 +2389,7 @@ def test_retired_trigger_approval_rule_changing_timeout_days_fails(tmp_path: Pat
             "rules": [{"match": "delete_trigger", "action": "require_approval", "timeout_days": 7}],
         },
     }
-    assert Config.validate_with_runtime(same_timeout, _runtime_paths(tmp_path)).tool_approval.timeout_days == 7.0
+    assert validate_config_with_runtime(same_timeout, _runtime_paths(tmp_path)).tool_approval.timeout_days == 7.0
 
 
 @pytest.mark.asyncio

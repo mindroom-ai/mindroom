@@ -18,6 +18,7 @@ from mindroom.config.personal_agents import (
     PersonalAgentRosterEntry,
     personal_agent_roster_path,
 )
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.delivery_replay import DeliveryEventClaim
 from mindroom.external_triggers.auth import mint_trigger_capability
@@ -747,7 +748,7 @@ def _generated_agents_config(runtime_paths: RuntimePaths) -> Config:
     data["agents"]["watcher"]["created_agents_per_owner"] = 1
     data["personal_agents"] = {"mind": {"agent": {"display_name": "Mind", "model": "default", "rooms": ["lobby"]}}}
     data["teams"] = {"crew": {"display_name": "Crew", "role": "Crew", "agents": ["mind_owner"], "rooms": ["lobby"]}}
-    return Config.validate_with_runtime(data, runtime_paths)
+    return validate_config_with_runtime(data, runtime_paths)
 
 
 def _create_for(

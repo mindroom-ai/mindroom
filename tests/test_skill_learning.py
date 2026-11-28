@@ -30,6 +30,7 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import TURN_INTENT_RUN_METADATA_KEY, resolve_runtime_paths
 from mindroom.custom_tools.dynamic_tools import DynamicToolsToolkit
 from mindroom.custom_tools.skill_manage import SkillManageTools
@@ -1899,7 +1900,7 @@ def test_auto_injected_skill_manage_deferral_rules(tmp_path: Path) -> None:
         raw = config.model_dump(mode="python")
         if plugins:
             raw["plugins"] = plugins
-        config = bind_runtime_paths(Config.validate_with_runtime(raw, paths), paths)
+        config = bind_runtime_paths(validate_config_with_runtime(raw, paths), paths)
         provider = _model()
         if native_tool_search:
             provider.capabilities = Capabilities(native_tool_search=True)

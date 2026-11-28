@@ -6,6 +6,7 @@ import functools
 import io
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
 import httpx
@@ -18,9 +19,12 @@ from mindroom import constants as constants_mod
 from mindroom import managed_avatars
 from mindroom.access_policy import resolve_room_policy
 from mindroom.bounded_bytes import ByteLimitExceededError
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.logging_config import get_logger
 from mindroom.matrix import rooms as matrix_rooms
+
+if TYPE_CHECKING:
+    from mindroom.config.main import Config
 
 _PINNED_COMMIT = "f685f674404ebb9709d707f49298450211a7d603"
 # The suite-wide fixture in conftest.py disables stock downloads; keep the real one to test it directly.
@@ -74,7 +78,7 @@ def _config(runtime_paths: constants_mod.RuntimePaths, *, agents: dict, teams: d
         "agents": agents,
         "teams": teams or {},
     }
-    return Config.validate_with_runtime(raw, runtime_paths)
+    return validate_config_with_runtime(raw, runtime_paths)
 
 
 def _cache_path(runtime_paths: constants_mod.RuntimePaths, name: str) -> Path:
@@ -173,6 +177,33 @@ async def test_owner_account_wears_the_root_space_picture(
 
     assert path == await managed_avatars.root_space_avatar_path(runtime_paths)
     assert "router" not in downloads.names
+
+
+@pytest.mark.asyncio
+async def test_owner_account_uses_bundled_root_space_picture_unless_overridden(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The bundled root Space picture is the default, but an explicit owner avatar wins."""
+    workspace_avatars = tmp_path / "avatars"
+    monkeypatch.setattr(constants_mod, "_avatars_dir", lambda _runtime_paths: workspace_avatars)
+    runtime_paths = constants_mod.resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "data",
+    )
+    bundled_root_space = Path(__file__).resolve().parents[1] / "avatars" / "spaces" / "root_space.png"
+
+    path = await managed_avatars._entity_avatar_path("agents", constants_mod.ROUTER_AGENT_NAME, runtime_paths)
+
+    assert path == bundled_root_space
+
+    override = workspace_avatars / "agents" / "router.png"
+    override.parent.mkdir(parents=True)
+    override.write_bytes(_image_bytes())
+
+    assert (
+        await managed_avatars._entity_avatar_path("agents", constants_mod.ROUTER_AGENT_NAME, runtime_paths) == override
+    )
 
 
 @pytest.mark.asyncio

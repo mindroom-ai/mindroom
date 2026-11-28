@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING
 
 import httpx
 
-from mindroom.config.main import load_config
+from mindroom.config.runtime import load_config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.memory._file_backend import FileMemoryBackend
 from mindroom.memory._prompting import format_memories_as_context

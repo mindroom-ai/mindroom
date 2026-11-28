@@ -13,7 +13,8 @@ import pytest
 from pydantic import ValidationError
 
 import mindroom.constants as constants_mod
-from mindroom.config.main import Config, load_config
+from mindroom.config.main import Config
+from mindroom.config.runtime import load_config
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix_identifiers import managed_space_alias_localpart
 from tests.conftest import TEST_PASSWORD, load_config_yaml

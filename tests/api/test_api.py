@@ -36,6 +36,7 @@ from mindroom.api.credentials_target import RequestCredentialsTarget
 from mindroom.commands.config_commands import apply_config_change
 from mindroom.config.load_attempt import ConfigLoad
 from mindroom.config.main import Config, dashboard_config_schema, iter_config_validation_messages
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.credentials.manager import (
     get_runtime_credentials_manager,
     save_scoped_credentials,
@@ -182,7 +183,7 @@ def test_config_lifecycle_published_snapshot_owns_optional_runtime_fields(tmp_pa
         config_path=tmp_path / "second.yaml",
         process_env={},
     )
-    runtime_config = Config.validate_with_runtime(_authored_config_payload("old"), first_runtime)
+    runtime_config = validate_config_with_runtime(_authored_config_payload("old"), first_runtime)
     load_error = ValueError("broken source")
     snapshot = config_lifecycle.ApiSnapshot(
         generation=7,

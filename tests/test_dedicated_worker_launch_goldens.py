@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.config.main import load_config
+from mindroom.config.runtime import load_config
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths, sandbox_startup_manifest_path
 from mindroom.script_runs.models import script_worker_key_for_run
 from mindroom.tool_system.worker_routing import worker_dir_name

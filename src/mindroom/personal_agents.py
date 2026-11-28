@@ -27,6 +27,7 @@ from mindroom.config.personal_agents import (
     read_personal_agent_roster_file,
 )
 from mindroom.config.resolution import authored_tool_entries
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.tool_aliases import canonical_tool_names
 from mindroom.config.yaml_includes import load_yaml_config_source
 from mindroom.constants import RESERVED_ENTITY_NAMES, runtime_matrix_homeserver
@@ -75,7 +76,7 @@ def _refuse_unloadable(config: Config, runtime_paths: RuntimePaths, roster: Pers
     """Refuse a roster the next load would reject, because that load would leave out every generated agent."""
     try:
         authored = config.authored_model_dump()
-        config.validate_with_runtime(authored, runtime_paths, tolerate_plugin_load_errors=True, roster=roster)
+        validate_config_with_runtime(authored, runtime_paths, tolerate_plugin_load_errors=True, roster=roster)
     except ValueError as exc:  # Pydantic and runtime validation errors are both ValueErrors.
         msg = f"The agent would not load with this change, so nothing was stored: {config_validation_summary(exc)}"
         raise _GeneratedAgentError(msg) from exc

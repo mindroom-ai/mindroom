@@ -16,7 +16,7 @@ from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
 
-from mindroom.config.main import load_config
+from mindroom.config.runtime import load_config
 from mindroom.config.yaml_includes import load_yaml_config_source
 from mindroom.constants import exported_process_env, resolve_runtime_paths
 from mindroom.file_locks import advisory_file_lock

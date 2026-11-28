@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import (
     get_runtime_credentials_manager,
@@ -337,7 +337,7 @@ def test_custom_mcp_oauth_provider_id_keeps_generated_credential_services_mcp_sc
 def test_load_oauth_providers_includes_mcp_oauth_provider(tmp_path: Path) -> None:
     """The generic OAuth routes should see providers generated from MCP config."""
     runtime_paths = _runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "mcp_servers": {
                 "demo": _oauth_mcp_server_config().model_dump(exclude_none=True),

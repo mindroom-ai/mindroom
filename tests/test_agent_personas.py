@@ -13,8 +13,8 @@ from mindroom.agent_loop.build import prompt_for_turn, tool_owners_by_agent
 from mindroom.ai import ai_response
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
-from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.custom_tools.delegate import DelegateTools
@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.read_protocol import SearchHit
     from mindroom.llm.provider import ModelRequest
@@ -81,7 +82,7 @@ def _code_config(tmp_path: Path, tools: list[str], **env: str) -> Config:
         "models": {"default": {"provider": "openai", "id": "gpt-4o-mini"}},
     }
     runtime_paths = _code_runtime_paths(tmp_path, **env)
-    config = Config.validate_with_runtime(raw, runtime_paths)
+    config = validate_config_with_runtime(raw, runtime_paths)
     persist_entity_accounts(config, runtime_paths)
     return config
 
@@ -651,7 +652,7 @@ def test_persona_refuses_an_mcp_function_a_collision_hides(tmp_path: Path, monke
         },
     }
     runtime_paths = _code_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(raw, runtime_paths)
+    config = validate_config_with_runtime(raw, runtime_paths)
     persist_entity_accounts(config, runtime_paths)
 
     def build(tool_name: str, **_kwargs: object) -> Toolkit:
@@ -691,7 +692,7 @@ def test_persona_refuses_a_function_an_earlier_toolkit_takes(tmp_path: Path, mon
         "models": {"default": {"provider": "openai", "id": "gpt-4o-mini"}},
     }
     runtime_paths = _code_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(raw, runtime_paths)
+    config = validate_config_with_runtime(raw, runtime_paths)
     persist_entity_accounts(config, runtime_paths)
 
     def build(tool_name: str, **_kwargs: object) -> Toolkit:

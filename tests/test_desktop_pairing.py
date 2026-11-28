@@ -21,7 +21,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.commands.desktop_commands import DesktopCommandScope, desktop_room_agent, handle_desktop_command
 from mindroom.commands.handler import handle_command
 from mindroom.commands.parsing import Command, CommandType
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.desktop.credentials import load_desktop_credentials, save_desktop_credentials
 from mindroom.desktop.identity import DesktopIdentityError
@@ -66,6 +66,8 @@ from tests.identity_helpers import persist_entity_accounts
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from mindroom.config.main import Config
 
 
 def test_pairing_binds_claim_and_confirmation_to_requester_agent(tmp_path: Path) -> None:
@@ -359,7 +361,7 @@ async def test_pairing_claim_contains_database_errors(
 def test_pairing_receiver_registration_owns_desktop_enablement_check(tmp_path: Path) -> None:
     """The transport collaborator registers only concrete agents, skipping router/unknown entities."""
     runtime_paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "defaults": {"tools": []},
@@ -407,7 +409,7 @@ def test_setup_command_uses_public_homeserver_and_access_flag(
 ) -> None:
     """Hosted runtimes can print one reachable Desktop setup command."""
     runtime_paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "defaults": {"tools": []},
@@ -476,7 +478,7 @@ def test_confirmation_keeps_claim_retryable_when_controller_lookup_fails(
 ) -> None:
     """Startup-guidance failure must not consume a valid pairing claim."""
     runtime_paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "defaults": {"tools": []},
@@ -522,7 +524,7 @@ def test_chat_confirmation_saves_only_the_initiating_requester_agent_scope(
 ) -> None:
     """A normal agent stores each requester's Desktop separately from every other scope."""
     runtime_paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "defaults": {"tools": []},
@@ -785,7 +787,7 @@ def _olm_event(
 
 
 def _desktop_config(runtime_paths: object) -> Config:
-    return Config.validate_with_runtime(
+    return validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "defaults": {"tools": []},
@@ -1121,7 +1123,7 @@ async def test_slash_desktop_setup_named_agent_in_multi_agent_room_and_rejects_o
 ) -> None:
     """`/desktop setup <agent>` works in a multi-agent room with one human and refuses any second human."""
     runtime_paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "matrix_sync": {"mode": "classic"},
@@ -1553,7 +1555,7 @@ async def test_olm_pairing_receiver_rejects_unauthorized_senders_on_all_events(
             "MINDROOM_DESKTOP_CLOUDFLARE_ACCESS": "true",
         },
     )
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "defaults": {"tools": []},
@@ -1699,7 +1701,7 @@ async def test_legacy_dedicated_bridge_account_claim_accepted_by_receiver(
 ) -> None:
     """Dedicated bridge accounts outside access.users can still claim legacy manual pairings through the receiver."""
     runtime_paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "defaults": {"tools": []},
@@ -1758,7 +1760,7 @@ async def test_olm_pairing_receiver_authorizes_current_room_members_via_shared_r
 ) -> None:
     """Users authorized only via access.current_room_members in a verified shared room can pair over Olm."""
     runtime_paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "defaults": {"tools": []},
@@ -1882,7 +1884,7 @@ async def test_olm_pairing_receiver_authorizes_lazy_room_member_via_membership_i
 ) -> None:
     """Under Sliding Sync $LAZY membership, a joined member absent from room.users is still authorized via membership_index."""
     runtime_paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "defaults": {"tools": []},

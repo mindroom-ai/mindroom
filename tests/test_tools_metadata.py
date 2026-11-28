@@ -37,7 +37,8 @@ import mindroom.tools  # noqa: F401
 import mindroom.tools.custom_api as custom_api_module
 from mindroom import public_fetch
 from mindroom.config.authored_overrides import AUTHORED_OVERRIDE_INHERIT
-from mindroom.config.main import Config, ConfigRuntimeValidationError, load_config
+from mindroom.config.main import Config, ConfigRuntimeValidationError
+from mindroom.config.runtime import load_config, validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.public_fetch import PublicFetchError
 from mindroom.redaction import REDACTED
@@ -1705,7 +1706,7 @@ def test_config_load_rejects_unknown_tool_override_key(tmp_path: Path) -> None:
     )
 
     with pytest.raises(ConfigRuntimeValidationError) as exc_info:
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             {
                 "models": {
                     "default": {
@@ -2165,7 +2166,7 @@ def test_script_file_access_override_is_rejected_with_removal_hint(tmp_path: Pat
     runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
 
     with pytest.raises(ConfigRuntimeValidationError) as exc_info:
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             {
                 "models": {"default": {"provider": "openai", "id": "test-model"}},
                 "agents": {
@@ -2206,7 +2207,7 @@ def test_config_load_rejects_a_retired_add_instructions_setting(tmp_path: Path) 
     runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
 
     with pytest.raises(ConfigRuntimeValidationError) as exc_info:
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             {
                 "models": {"default": {"provider": "openai", "id": "test-model"}},
                 "agents": {
@@ -2275,7 +2276,7 @@ def test_config_load_rejects_workspace_file_access_on_shell(tmp_path: Path) -> N
     )
 
     def validate(value: str) -> None:
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             {
                 "models": {"default": {"provider": "openai", "id": "gpt-6-astra"}},
                 "router": {"model": "default"},

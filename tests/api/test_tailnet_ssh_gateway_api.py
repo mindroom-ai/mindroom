@@ -32,7 +32,7 @@ from mindroom.api.tailnet_ssh_gateway import (
     active_tailnet_ssh_worker_keys,
     serve_tailnet_ssh_gateway_listener,
 )
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import (
     RuntimePaths,
     is_workspace_env_overlay_name_allowed,
@@ -123,7 +123,7 @@ def api_app(paths: RuntimePaths) -> FastAPI:
     app = FastAPI()
     app.include_router(workers_api.router)
     state = ensure_app_state(app)
-    config = Config.validate_with_runtime(deepcopy(_DATA), paths)
+    config = validate_config_with_runtime(deepcopy(_DATA), paths)
     state.api_state = config_lifecycle.ApiState(
         threading.Lock(),
         config_lifecycle.ApiSnapshot(1, paths, runtime_config=config),

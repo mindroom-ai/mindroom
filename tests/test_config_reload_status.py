@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from mindroom.config.main import load_config
+from mindroom.config.runtime import load_config
 from mindroom.constants import resolve_runtime_paths
 from tests.conftest import make_config_reload_lifecycle
 

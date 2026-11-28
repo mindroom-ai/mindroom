@@ -20,8 +20,8 @@ from evals.memory_recall.arms import ARMS, replay
 from evals.memory_recall.judge import Verdict
 from evals.memory_recall.run import arm_metrics
 from evals.memory_recall.turns import Turn, write_turns
-from mindroom.config.main import load_config
 from mindroom.config.memory import MemorySearchConfig
+from mindroom.config.runtime import load_config
 from mindroom.constants import resolve_runtime_paths, runtime_paths_with_storage_root
 from mindroom.knowledge.file_memory_knowledge import resolve_agent_file_memory_knowledge
 from mindroom.knowledge.manager import KnowledgeManager

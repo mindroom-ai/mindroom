@@ -10,8 +10,8 @@ from pydantic import ValidationError
 from structlog.testing import capture_logs
 
 from mindroom.agents import create_agent, ensure_default_agent_workspaces
-from mindroom.config.main import Config
 from mindroom.config.personal_agents import PersonalAgentRosterEntry, personal_agent_username
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.personal_agents import _append_personal_agent_roster_entry
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
 STARTER_CONTEXT_FILES = ("SOUL.md", "AGENTS.md", "USER.md", "IDENTITY.md", "TOOLS.md", "HEARTBEAT.md")
@@ -66,7 +67,7 @@ def _data(**template: object) -> dict[str, Any]:
 
 def _onboarded_config(paths: RuntimePaths, data: dict[str, Any]) -> Config:
     _append_personal_agent_roster_entry(paths, _entry())
-    config = Config.validate_with_runtime(data, paths)
+    config = validate_config_with_runtime(data, paths)
     persist_entity_accounts(config, paths)
     return config
 
@@ -190,7 +191,7 @@ def test_template_directory_must_exist(tmp_path: Path) -> None:
     """A template directory that does not exist is refused when the config loads."""
     paths = test_runtime_paths(tmp_path)
     with pytest.raises(ValidationError, match=r"workspace_template is invalid: .* does not exist"):
-        Config.validate_with_runtime(_data(workspace_template="missing_dir"), paths)
+        validate_config_with_runtime(_data(workspace_template="missing_dir"), paths)
 
 
 def test_planted_link_is_never_followed_and_the_agent_still_builds(tmp_path: Path) -> None:
@@ -216,7 +217,7 @@ def test_planted_link_is_never_followed_and_the_agent_still_builds(tmp_path: Pat
 def test_agent_onboarded_on_a_running_runtime_gets_the_files(tmp_path: Path) -> None:
     """The reload that adds a newly onboarded user's agent scaffolds its workspace before its first turn."""
     paths = test_runtime_paths(tmp_path)
-    startup_config = Config.validate_with_runtime(_data(), paths)
+    startup_config = validate_config_with_runtime(_data(), paths)
     ensure_default_agent_workspaces(startup_config, paths)
     assert not _workspace(paths).exists()
 

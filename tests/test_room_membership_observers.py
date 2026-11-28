@@ -13,7 +13,7 @@ from structlog.testing import capture_logs
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.agent_reply_membership_sync import AgentReplyMembershipSync
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.event_journal import (
     DepartureSource,
@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
+    from mindroom.config.main import Config
 
 _A = "@mindroom_a:example.com"
 _B = "@mindroom_b:example.com"
@@ -82,7 +83,7 @@ def _config(tmp_path: Path, *, grant_room: bool = False, second_key: bool = Fals
         storage_path=tmp_path / "mindroom_data",
         process_env={"MATRIX_HOMESERVER": "https://example.com"},
     )
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "agents": {

@@ -97,10 +97,12 @@ from mindroom.bot import AgentBot
 from mindroom.coalescing.batch import PendingEvent
 from mindroom.coalescing.gate import CoalescingDrainResult
 from mindroom.command_turn_executor import CommandTurnExecutor
+from mindroom.config import runtime as config_runtime
 from mindroom.config.load_attempt import ConfigLoad
-from mindroom.config.main import Config, load_config
+from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.config.resolution import entity_model_name
+from mindroom.config.runtime import load_config, validate_config_with_runtime
 from mindroom.constants import ROUTE_EVENT_TYPE, ROUTER_AGENT_NAME, RuntimePaths, resolve_runtime_paths, safe_replace
 from mindroom.delivery_gateway import DeliveryGateway, EditTextRequest, FinalDeliveryRequest, SendTextRequest
 from mindroom.dispatch_handoff import (
@@ -2776,7 +2778,7 @@ def write_concurrent_edit_while_validating(monkeypatch: pytest.MonkeyPatch, conf
     concurrent = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     concurrent["agents"][agent_name]["display_name"] = "Saved from the dashboard"
     concurrent_source = yaml.safe_dump(concurrent, sort_keys=True)
-    validate = Config.validate_with_runtime
+    validate = config_runtime.validate_config_with_runtime
 
     def validate_after_concurrent_edit(data: object, runtime_paths: RuntimePaths, **kwargs: object) -> Config:
         if (
@@ -2786,7 +2788,7 @@ def write_concurrent_edit_while_validating(monkeypatch: pytest.MonkeyPatch, conf
             config_path.write_text(concurrent_source, encoding="utf-8")
         return validate(data, runtime_paths, **kwargs)
 
-    monkeypatch.setattr(Config, "validate_with_runtime", staticmethod(validate_after_concurrent_edit))
+    monkeypatch.setattr(config_runtime, "validate_config_with_runtime", validate_after_concurrent_edit)
     return concurrent_source
 
 
@@ -2867,7 +2869,7 @@ def bind_runtime_paths(
     data = config.authored_model_dump()
     if not data.get("models"):
         data["models"] = {"default": {"provider": "openai", "id": "test-model"}}
-    bound = Config.validate_with_runtime(data, runtime_paths)
+    bound = validate_config_with_runtime(data, runtime_paths)
     persist_entity_accounts(bound, runtime_paths)
     authored_coalescing = config.defaults.coalescing
     if "debounce_ms" not in authored_coalescing.model_fields_set:

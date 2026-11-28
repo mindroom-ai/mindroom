@@ -22,7 +22,7 @@ from mindroom.api import sandbox_runner_scripts as sandbox_runner_scripts_module
 from mindroom.api.sandbox_runner_app import app as sandbox_runner_app
 from mindroom.api.sandbox_runner_scripts import router as sandbox_runner_scripts_router
 from mindroom.api.sandbox_worker_prep import prepare_worker_request
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.script_runs import launch_contract
@@ -966,7 +966,7 @@ def _live_primary_script_snapshot(tmp_path: Path, *, private: bool) -> dict[str,
         storage_path=tmp_path / "primary" / "storage",
         process_env={"MINDROOM_WORKER_BACKEND": "kubernetes"},
     )
-    live_config = Config.validate_with_runtime(
+    live_config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "gpt-6-astra", "api_key": "sk-live-model-key"}},
             "router": {"model": "default"},

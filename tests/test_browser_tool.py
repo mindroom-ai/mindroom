@@ -29,7 +29,7 @@ from pydantic import ValidationError
 from structlog.testing import capture_logs
 
 from mindroom.browser import fetch_guard as browser_fetch_guard
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager, scoped_credentials_path
 from mindroom.custom_tools.browser import (
@@ -2859,7 +2859,7 @@ async def test_agent_browser_profiles_live_in_each_agent_state_root(
     """Signed-in host browser state never crosses agents or the requesters of a private agent."""
     _clear_proxy_env(monkeypatch)
     runtime_paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "defaults": {"tools": []},
@@ -2914,7 +2914,7 @@ async def test_agent_browser_profiles_live_in_each_agent_state_root(
 def test_agent_browser_artifacts_are_uploadable_only_by_their_agent(tmp_path: Path) -> None:
     """Screenshots and PDFs stay in the agent state root, so other agents and private requesters cannot upload them."""
     runtime_paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "defaults": {"tools": []},
@@ -4581,10 +4581,10 @@ def test_browser_runs_on_primary_and_offer_boundaries() -> None:
 
 def test_browser_split_approval_rule_fails_closed_while_include_tools_remains_valid() -> None:
     """browser_control in approval rules fails closed to prevent silent unapproved reads, while include_tools stays valid."""
-    from mindroom.config.main import Config, ConfigRuntimeValidationError  # noqa: PLC0415
+    from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
 
     models = {"default": {"provider": "openai", "id": "gpt-4o-mini"}}
-    valid = Config.validate_with_runtime(
+    valid = validate_config_with_runtime(
         {
             "models": models,
             "agents": {
@@ -4599,7 +4599,7 @@ def test_browser_split_approval_rule_fails_closed_while_include_tools_remains_va
     assert valid.agents["assistant"].tools
 
     with pytest.raises(ConfigRuntimeValidationError, match="read actions from browser_control moved to browser_read"):
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             {
                 "models": models,
                 "agents": {
@@ -4616,7 +4616,7 @@ def test_browser_split_approval_rule_fails_closed_while_include_tools_remains_va
             TEST_RUNTIME_PATHS,
         )
 
-    explicit = Config.validate_with_runtime(
+    explicit = validate_config_with_runtime(
         {
             "models": models,
             "agents": {
@@ -4645,7 +4645,7 @@ def test_browser_split_approval_rule_fails_closed_while_include_tools_remains_va
         {"match": "browser_*", "arguments": {"action": "open"}, "action": "require_approval"},
         {"match": "*", "arguments": {"action": "snapshot"}, "action": "require_approval"},
     ):
-        loaded = Config.validate_with_runtime(
+        loaded = validate_config_with_runtime(
             {
                 "models": models,
                 "agents": {"assistant": {"display_name": "Assistant", "tools": ["browser"]}},
@@ -4669,7 +4669,7 @@ def test_browser_split_approval_rule_fails_closed_while_include_tools_remains_va
             ConfigRuntimeValidationError,
             match="read actions from browser_control moved to browser_read",
         ):
-            Config.validate_with_runtime(
+            validate_config_with_runtime(
                 {
                     "models": models,
                     "agents": {"assistant": {"display_name": "Assistant", "tools": ["browser"]}},
@@ -4801,7 +4801,7 @@ def test_browser_exclude_browser_control_alone_fails_closed(
     should_fail: bool,
 ) -> None:
     """Excluding browser_control without browser_read fails closed in authored overrides and stored settings."""
-    from mindroom.config.main import Config, ConfigRuntimeValidationError  # noqa: PLC0415
+    from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
     from mindroom.credentials.manager import get_runtime_credentials_manager  # noqa: PLC0415
     from mindroom.tool_system.catalog import ToolConfigOverrideError, get_tool_by_name  # noqa: PLC0415
     from tests.conftest import test_runtime_paths  # noqa: PLC0415
@@ -4823,7 +4823,7 @@ def test_browser_exclude_browser_control_alone_fails_closed(
     if should_fail:
         pattern = r"exclude_tools: browser_control.*browser_read.*\['browser_control', 'browser_read'\].*include_tools: \['browser_read'\]"
         with pytest.raises(ConfigRuntimeValidationError, match=pattern):
-            Config.validate_with_runtime(config_data, runtime_paths)
+            validate_config_with_runtime(config_data, runtime_paths)
         with pytest.raises(ToolConfigOverrideError, match=pattern):
             get_tool_by_name(
                 "browser",
@@ -4833,7 +4833,7 @@ def test_browser_exclude_browser_control_alone_fails_closed(
                 worker_target=None,
             )
     else:
-        Config.validate_with_runtime(config_data, runtime_paths)
+        validate_config_with_runtime(config_data, runtime_paths)
         get_tool_by_name(
             "browser",
             runtime_paths,

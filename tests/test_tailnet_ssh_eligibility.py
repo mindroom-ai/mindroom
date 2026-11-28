@@ -9,7 +9,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.tailnet_ssh import _normalize_public_key
 from mindroom.tool_system import plugins
 from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess
@@ -22,6 +22,7 @@ from tests.conftest import test_runtime_paths
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
 ALICE = "@alice:example.org"
@@ -33,7 +34,7 @@ def _data() -> dict[str, Any]:
 
 
 def _load(paths: RuntimePaths, data: dict[str, Any]) -> Config:
-    return Config.validate_with_runtime(data, paths)
+    return validate_config_with_runtime(data, paths)
 
 
 def _public_key() -> str:

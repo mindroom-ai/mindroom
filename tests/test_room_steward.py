@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, cast
 
 import nio
 
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.room_steward import _pick_steward, room_poster, room_steward
@@ -179,7 +179,7 @@ def test_every_bot_gets_the_same_answer(tmp_path: Path) -> None:
     assert list(inspect.signature(room_poster).parameters) == ["bots", "room_id", "sender"]
 
     runtime_paths = orchestrator_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "agents": {"code": {"display_name": "Code"}, "helper": {"display_name": "Helper"}},

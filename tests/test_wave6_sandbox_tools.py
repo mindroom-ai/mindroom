@@ -11,6 +11,7 @@ import pytest
 from daytona_api_client import Configuration
 
 from mindroom.config.main import Config, ConfigRuntimeValidationError
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.tool_approval_grants import grant_operation
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -209,7 +210,7 @@ def test_wave6_batch4_action_scoped_grants_and_fail_closed_migration(tmp_path: P
         ("daytona", "delete_file"),
     ):
         with pytest.raises(ConfigRuntimeValidationError, match=retired):
-            Config.validate_with_runtime(
+            validate_config_with_runtime(
                 {
                     "models": {"default": {"provider": "openai", "id": "test-model"}},
                     "agents": {"ops": {"display_name": "Ops", "tools": [toolkit]}},

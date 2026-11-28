@@ -13,6 +13,7 @@ from pydantic import ValidationError
 
 from mindroom.config.main import Config, ConfigRuntimeValidationError, iter_config_validation_messages
 from mindroom.config.models import DebugConfig, ModelConfig
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.hooks import render_transient_context
 from mindroom.llm.messages import Message
@@ -949,7 +950,7 @@ def test_a_retired_agno_model_field_fails_config_load_and_names_the_model(
     data = {"models": {"default": {"provider": provider, "id": "m", "extra_kwargs": {field: True}}}}
 
     with pytest.raises(ConfigRuntimeValidationError) as exc_info:
-        Config.validate_with_runtime(data, _runtime_paths(tmp_path))
+        validate_config_with_runtime(data, _runtime_paths(tmp_path))
 
     assert str(exc_info.value).startswith(
         f"models.default: Unsupported extra_kwargs for provider '{provider}': {field}; remove or correct them. "
@@ -963,7 +964,7 @@ def test_a_retired_max_retries_fails_config_load_with_its_reason(tmp_path: Path,
     data = {"models": {"default": {"provider": provider, "id": "m", "extra_kwargs": {"max_retries": 3}}}}
 
     with pytest.raises(ConfigRuntimeValidationError) as exc_info:
-        Config.validate_with_runtime(data, _runtime_paths(tmp_path))
+        validate_config_with_runtime(data, _runtime_paths(tmp_path))
 
     assert str(exc_info.value) == (
         f"models.default: Unsupported extra_kwargs for provider '{provider}': max_retries was removed; "
@@ -978,7 +979,7 @@ def test_a_retired_role_map_fails_config_load_with_its_reason(tmp_path: Path, pr
     data = {"models": {"default": {"provider": provider, "id": "m", "extra_kwargs": {"role_map": role_map}}}}
 
     with pytest.raises(ConfigRuntimeValidationError) as exc_info:
-        Config.validate_with_runtime(data, _runtime_paths(tmp_path))
+        validate_config_with_runtime(data, _runtime_paths(tmp_path))
 
     assert str(exc_info.value) == (
         f"models.default: Unsupported extra_kwargs for provider '{provider}': role_map was removed; "
@@ -995,9 +996,9 @@ def test_a_claude_code_model_takes_only_its_cli_path_and_effort(tmp_path: Path) 
     accepted = {"models": {"default": {**model, "extra_kwargs": {"cli_path": "/opt/claude", "effort": "high"}}}}
     refused = {"models": {"default": {**model, "extra_kwargs": {"base_url": "https://proxy.example", "env": {}}}}}
 
-    Config.validate_with_runtime(accepted, runtime_paths)
+    validate_config_with_runtime(accepted, runtime_paths)
     with pytest.raises(ConfigRuntimeValidationError) as exc_info:
-        Config.validate_with_runtime(refused, runtime_paths)
+        validate_config_with_runtime(refused, runtime_paths)
 
     assert str(exc_info.value) == (
         "models.default: Unsupported extra_kwargs for provider 'claude_code': base_url, env; remove or correct them. "
@@ -1140,7 +1141,7 @@ def test_config_load_rejects_the_keys_the_model_build_rejects(
     data = {"models": {"default": {**model, "extra_kwargs": {**model.get("extra_kwargs", {}), "zzz": True}}}}
 
     with pytest.raises(ConfigRuntimeValidationError) as load_error:
-        Config.validate_with_runtime(data, runtime_paths)
+        validate_config_with_runtime(data, runtime_paths)
     with pytest.raises(ValueError, match="Unsupported extra_kwargs") as build_error:
         build_model_provider(Config.model_validate(data), runtime_paths)
 

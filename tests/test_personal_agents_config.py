@@ -24,6 +24,7 @@ from mindroom.config.personal_agents import (
     personal_agent_username,
     read_personal_agent_roster,
 )
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import tracking_dir
 from mindroom.personal_agents import _append_personal_agent_roster_entry
 from mindroom.tool_system.sandbox_proxy import runner_config_snapshot
@@ -238,7 +239,7 @@ def _runtime_config(
     paths = test_runtime_paths(tmp_path)
     for entry in roster:
         _append_personal_agent_roster_entry(paths, entry)
-    return Config.validate_with_runtime(deepcopy(BASE) if data is None else data, paths)
+    return validate_config_with_runtime(deepcopy(BASE) if data is None else data, paths)
 
 
 def test_runtime_config_contains_generated_agent(tmp_path: Path) -> None:
@@ -309,7 +310,7 @@ def test_edited_generated_agent_is_rejected_on_save(tmp_path: Path) -> None:
     authored = config.authored_model_dump()
     assert authored["agents"]["mind_alice_smith"]["display_name"] == "Edited"
     with pytest.raises(ConfigRuntimeValidationError, match=r"agents\.mind_alice_smith collides"):
-        Config.validate_with_runtime(authored, test_runtime_paths(tmp_path))
+        validate_config_with_runtime(authored, test_runtime_paths(tmp_path))
 
 
 def test_template_key_must_not_reuse_agent_key() -> None:
@@ -343,7 +344,7 @@ def test_pending_entry_generates_no_agent_but_keeps_its_name(tmp_path: Path) -> 
     assert config.personal_agent_name("mind", pending.user_id) is None
     data = deepcopy(BASE) | {"agents": {"mind_alice_smith": {"display_name": "Mine"}}}
     with pytest.raises(ConfigRuntimeValidationError, match=r"agents\.mind_alice_smith collides"):
-        Config.validate_with_runtime(data, test_runtime_paths(tmp_path))
+        validate_config_with_runtime(data, test_runtime_paths(tmp_path))
 
 
 def test_personal_rooms_must_not_name_a_generated_agent(tmp_path: Path) -> None:
@@ -360,7 +361,7 @@ def test_authored_dump_round_trips_template(tmp_path: Path) -> None:
     authored = config.authored_model_dump()
     assert "agents" not in authored
     assert authored["personal_agents"] == BASE["personal_agents"]
-    revalidated = Config.validate_with_runtime(authored, test_runtime_paths(tmp_path))
+    revalidated = validate_config_with_runtime(authored, test_runtime_paths(tmp_path))
     assert revalidated.agents == config.agents
 
 
@@ -392,7 +393,7 @@ def test_invalid_roster_error_names_the_file(tmp_path: Path, content: str) -> No
     with pytest.raises(ValueError, match=f"Personal agent roster {re.escape(str(path))} is invalid: "):
         read_personal_agent_roster(paths)
     with pytest.raises(ConfigRuntimeValidationError, match=r"Personal agent roster .* is invalid"):
-        Config.validate_with_runtime(deepcopy(BASE), paths)
+        validate_config_with_runtime(deepcopy(BASE), paths)
 
 
 _CALLS: dict[str, Any] = {

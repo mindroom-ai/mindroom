@@ -7,12 +7,14 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from mindroom.approval.tool_approval import evaluate_tool_approval
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.tool_system.automation_approval import build_automation_approval_config
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from mindroom.config.main import Config
 
 _DAY = 24 * 60 * 60
 _REQUEST = {"hostnames": ["unlisted.invalid"], "ttl_minutes": 5, "reason": "Need docs."}
@@ -32,7 +34,7 @@ def _config(tmp_path: Path, *, enabled: bool = True, **raw: Any) -> tuple[Config
         "models": {"default": {"provider": "openai", "id": "gpt-6-astra"}},
         **raw,
     }
-    return Config.validate_with_runtime(data, runtime_paths), runtime_paths
+    return validate_config_with_runtime(data, runtime_paths), runtime_paths
 
 
 @pytest.mark.asyncio

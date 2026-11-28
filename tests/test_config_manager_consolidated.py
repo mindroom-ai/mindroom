@@ -16,10 +16,11 @@ from pydantic import ValidationError
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.authored_overrides import AUTHORED_OVERRIDE_INHERIT
 from mindroom.config.knowledge import KnowledgeBaseConfig
-from mindroom.config.main import Config, load_config_or_user_error
+from mindroom.config.main import Config
 from mindroom.config.matrix import MindRoomUserConfig
 from mindroom.config.models import DefaultsConfig, ToolConfigEntry
 from mindroom.config.personal_agents import PersonalAgentRosterEntry
+from mindroom.config.runtime import load_config_or_user_error, validate_config_with_runtime
 from mindroom.constants import DEFAULT_WORKER_GRANTABLE_CREDENTIALS, RuntimePaths, resolve_runtime_paths
 from mindroom.credentials.policy import _UNSUPPORTED_WORKER_GRANTABLE_CREDENTIALS
 from mindroom.custom_tools.config_manager import (
@@ -150,7 +151,7 @@ def _plugin_tool_config_path(tmp_path: Path, *, tool_name: str = "config_manager
     )
     # Startup publishes the configured plugins before any agent can call the tool.
     runtime_paths = resolve_runtime_paths(config_path=config_path, process_env={})
-    config = Config.validate_with_runtime(yaml.safe_load(config_path.read_text(encoding="utf-8")), runtime_paths)
+    config = validate_config_with_runtime(yaml.safe_load(config_path.read_text(encoding="utf-8")), runtime_paths)
     publish_test_plugins(config, runtime_paths)
     return config_path
 
@@ -1783,7 +1784,7 @@ class TestConsolidatedConfigManager:
 
     def test_tool_config_entries_parse_and_merge(self) -> None:
         """Mixed string and mapping syntax should normalize and merge defaults with agent overrides."""
-        config = Config.validate_with_runtime(
+        config = validate_config_with_runtime(
             {
                 "models": {"default": {"provider": "openai", "id": "test-model"}},
                 "defaults": {
@@ -1818,7 +1819,7 @@ class TestConsolidatedConfigManager:
 
     def test_tool_config_inherit_sentinel_clears_required_default_override(self) -> None:
         """A per-agent sentinel should remove an inherited required override and fall back to lower layers."""
-        config = Config.validate_with_runtime(
+        config = validate_config_with_runtime(
             {
                 "models": {"default": {"provider": "openai", "id": "test-model"}},
                 "defaults": {
@@ -1882,7 +1883,7 @@ class TestConsolidatedConfigManager:
             process_env={"MINDROOM_APPROVED_EGRESS_ENABLED": str(enabled).lower()},
         )
 
-        config = Config.validate_with_runtime(data, runtime_paths)
+        config = validate_config_with_runtime(data, runtime_paths)
 
         assert list(config.resolve_agent("assistant").tools.tool_names) == expected_tools
         assert config.resolve_agent("standalone").tools.tool_names == ()
@@ -1966,7 +1967,7 @@ class TestConsolidatedConfigManager:
 
     def test_implied_tools_do_not_receive_preset_overrides(self) -> None:
         """Only explicit tool entries should carry overrides after preset expansion."""
-        config = Config.validate_with_runtime(
+        config = validate_config_with_runtime(
             {
                 "models": {"default": {"provider": "openai", "id": "test-model"}},
                 "agents": {
@@ -2038,7 +2039,7 @@ class TestConsolidatedConfigManager:
     ) -> None:
         """Runtime config validation should reject unknown tool names before agent construction."""
         with pytest.raises(ValueError, match=r"Unknown tool 'does_not_exist'") as exc_info:
-            Config.validate_with_runtime(
+            validate_config_with_runtime(
                 {
                     "models": {"default": {"provider": "openai", "id": "test-model"}},
                     "agents": {

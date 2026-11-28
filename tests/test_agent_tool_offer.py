@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from mindroom.agents import create_agent
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.delegation.state import SubagentPersona
 from mindroom.tool_system.plugins import config_plugins
@@ -50,7 +50,7 @@ def _offered(tmp_path: Path, agent: dict[str, Any], *, room: bool = True, depth:
         "models": {"default": {"provider": "openai", "id": "gpt-4o-mini"}},
         **raw,
     }
-    config = Config.validate_with_runtime(data, runtime_paths)
+    config = validate_config_with_runtime(data, runtime_paths)
     persist_entity_accounts(config, runtime_paths)
     build = create_agent(
         "code",
@@ -130,7 +130,7 @@ def test_one_build_offers_the_toolkits_config_and_turn_decide(
 def test_an_agent_only_tool_setting_reaches_the_toolkit_once_normalized(tmp_path: Path, authored: object) -> None:
     """A per-agent list override reaches the shell toolkit as the comma-joined text its constructor takes."""
     runtime_paths = _runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "defaults": {"tools": [], "allow_self_config": False},
             "agents": {"code": {"display_name": "Code", "tools": [{"shell": {"shell_path_prepend": authored}}]}},
@@ -191,7 +191,7 @@ def test_attachments_save_where_the_agents_workspace_tools_run(
     """Attachments go to the worker only when the agent's workspace-path tools run there."""
     runtime_paths = _docker_runtime_paths(tmp_path)
     persona_tools = agent.pop("_persona", None)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "defaults": {"tools": [], "allow_self_config": False},
             "agents": {"code": {"display_name": "Code", **agent}},

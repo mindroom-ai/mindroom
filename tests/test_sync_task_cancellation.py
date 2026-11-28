@@ -88,6 +88,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from mindroom.config.load_attempt import ConfigLoad
+from mindroom.config.runtime import validate_config_with_runtime
 from tests.conftest import (
     SETTLE_TIMEOUT_SECONDS,
     TEST_PASSWORD,
@@ -2355,7 +2356,7 @@ async def test_orchestrator_initialize_registers_router_and_agents_with_the_flee
 
         # Create config with one agent
         runtime_paths = orchestrator_runtime_paths(tmp_path)
-        config = Config.validate_with_runtime(
+        config = validate_config_with_runtime(
             {
                 "models": {"default": {"provider": "openai", "id": "gpt-6-luna"}},
                 "agents": {"test_agent": {"display_name": "Test Agent"}},

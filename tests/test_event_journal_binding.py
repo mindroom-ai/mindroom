@@ -22,7 +22,7 @@ import yaml
 from typer.testing import CliRunner
 
 from mindroom.cli.main import app
-from mindroom.config.main import load_config
+from mindroom.config.runtime import load_config
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.event_journal import EventJournalStore
 from mindroom.event_journal.opening import (

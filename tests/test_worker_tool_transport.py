@@ -16,7 +16,7 @@ import yaml
 
 from mindroom.agents import create_agent
 from mindroom.api import sandbox_runner, sandbox_runner_app, sandbox_worker_prep
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.custom_tools import openai_media
@@ -75,7 +75,7 @@ def worker_requests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[dic
         storage_path=tmp_path / "worker" / "storage",
         process_env={"MINDROOM_SANDBOX_RUNNER_MODE": "true"},
     )
-    config = Config.validate_with_runtime({}, runtime_paths)
+    config = validate_config_with_runtime({}, runtime_paths)
     client_type = httpx.Client
 
     def execute(request: httpx.Request) -> httpx.Response:
@@ -686,7 +686,7 @@ def _context_agent(
         storage_path=tmp_path / "storage",
         process_env=process_env,
     )
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "ollama", "id": "test-model"}},
             "administrators": ["@alice:example.test"],

@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from mindroom.config import slack as slack_config
 from mindroom.config.main import Config, ConfigRuntimeValidationError
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.slack import SlackAnsweringAgent, SlackConfig, has_personal_slack, slack_answering_agents
 from mindroom.constants import resolve_runtime_paths
 from mindroom.slack.api import SLACK_CHANNEL_ID_RE
@@ -249,7 +250,7 @@ def test_teams_and_defaults_tools_are_considered(tmp_path: Path) -> None:
         ConfigRuntimeValidationError,
         match=r"defaults\.tools\[0\]\.slack\.channels: unknown authored override field\(s\): channels",
     ):
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             {"defaults": {"tools": [{"slack": {"channels": ["C0123ABCD"]}}]}},
             runtime_paths,
         )

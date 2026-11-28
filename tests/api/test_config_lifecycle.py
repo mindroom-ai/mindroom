@@ -21,9 +21,11 @@ from starlette.requests import Request
 
 from mindroom import constants, yaml_io
 from mindroom.api import config_lifecycle
+from mindroom.config import runtime as config_runtime
 from mindroom.config.load_attempt import ConfigLoad
-from mindroom.config.main import Config, ConfigRuntimeValidationError, load_config
+from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.personal_agents import read_personal_agent_roster
+from mindroom.config.runtime import load_config
 from mindroom.event_journal.opening import record_opened_event_journal
 from mindroom.personal_agents import _append_personal_agent_roster_entry
 from tests.api.conftest import (
@@ -142,7 +144,7 @@ def test_save_refuses_a_name_a_personal_agent_reserved_after_validation(
     saved = paths.config_path.read_bytes()
     payload = copy.deepcopy(PERSONAL_AGENTS_BASE)
     payload["agents"] = {"mind_alice_smith": {"display_name": "Authored", "model": "default"}}
-    validate = Config.validate_with_runtime
+    validate = config_runtime.validate_config_with_runtime
 
     def validate_then_reserve(data: object, runtime_paths: constants.RuntimePaths, **kwargs: bool) -> Config:
         config = validate(data, runtime_paths, **kwargs)
@@ -151,7 +153,7 @@ def test_save_refuses_a_name_a_personal_agent_reserved_after_validation(
             _append_personal_agent_roster_entry(runtime_paths, personal_agent_entry(pending=True))
         return config
 
-    monkeypatch.setattr(Config, "validate_with_runtime", staticmethod(validate_then_reserve))
+    monkeypatch.setattr(config_runtime, "validate_config_with_runtime", validate_then_reserve)
     request = request_for(api_app)
     writers = {
         "tool": lambda: commit_tool_change(payload, paths),

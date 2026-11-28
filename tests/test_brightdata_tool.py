@@ -12,6 +12,7 @@ import pytest
 import requests
 
 from mindroom.config.main import Config, ConfigRuntimeValidationError
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.tool_approval_grants import grant_operation
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -294,7 +295,7 @@ def test_wave4_action_scoped_grants_and_fail_closed_migration(tmp_path: Path) ->
 
     runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
     # Separate Browserbase screenshot keeps its standalone approval rule boundary.
-    loaded_screenshot_rule = Config.validate_with_runtime(
+    loaded_screenshot_rule = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "agents": {"researcher": {"display_name": "Researcher", "tools": ["browserbase"]}},
@@ -315,7 +316,7 @@ def test_wave4_action_scoped_grants_and_fail_closed_migration(tmp_path: Path) ->
         ("spider", "search_web", "spider"),
     ):
         with pytest.raises(ConfigRuntimeValidationError, match=replacement):
-            Config.validate_with_runtime(
+            validate_config_with_runtime(
                 {
                     "models": {"default": {"provider": "openai", "id": "test-model"}},
                     "agents": {"researcher": {"display_name": "Researcher", "tools": [toolkit]}},
@@ -327,7 +328,7 @@ def test_wave4_action_scoped_grants_and_fail_closed_migration(tmp_path: Path) ->
                 runtime_paths,
             )
         with pytest.raises(ConfigRuntimeValidationError, match=replacement) as exc_info:
-            Config.validate_with_runtime(
+            validate_config_with_runtime(
                 {
                     "models": {"default": {"provider": "openai", "id": "test-model"}},
                     "agents": {
