@@ -5,6 +5,9 @@ from unittest.mock import patch
 
 import pytest
 import yaml
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
 from backend.entitlements import PAID_TIERS
 from backend.pricing import (
     PricingConfig,
@@ -15,6 +18,7 @@ from backend.pricing import (
     is_trial_enabled_for_plan,
     load_pricing_config_model,
 )
+from backend.routes.pricing import router as pricing_router
 from backend.services.provisioner_service import _RESOURCE_PROFILE_HELM_VALUES
 
 
@@ -51,6 +55,21 @@ def fixture_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "pricing-config.yaml"
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
     monkeypatch.setattr("backend.pricing.config_path", path)
+
+
+def test_hosted_seat_limits_are_public() -> None:
+    expected = {"free": 1, "byok": 1, "hobby": 5, "pro": 20, "enterprise": None}
+    assert {key: plan.max_members for key, plan in load_pricing_config_model().plans.items()} == expected
+
+    app = FastAPI()
+    app.include_router(pricing_router)
+    response = TestClient(app).get("/pricing/config")
+    assert response.status_code == 200
+    plans = response.json()["plans"]
+    assert {key: plan["max_members"] for key, plan in plans.items()} == expected
+    assert "Single user" in plans["byok"]["features"]
+    assert "Up to 5 members" in plans["hobby"]["features"]
+    assert "Up to 20 members" in plans["pro"]["features"]
 
 
 class TestPricingConfig:
@@ -134,7 +153,7 @@ class TestPricingConfig:
         """Test plan features configuration."""
         model = load_pricing_config_model()
 
-        assert len(model.plans["byok"].features) == 4
+        assert len(model.plans["byok"].features) == 5
         assert model.plans["free"].features == []
 
         hobby = model.plans["hobby"]
@@ -241,7 +260,7 @@ class TestPricingHelperFunctions:
         byok = get_plan_details("byok")
         assert byok is not None
         assert byok.name == "Bring Your Own Keys"
-        assert len(byok.features) == 4
+        assert len(byok.features) == 5
 
         # Hobby plan
         hobby = get_plan_details("hobby")

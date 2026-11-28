@@ -43,6 +43,7 @@ class Plan(BaseModel):
     included_ai_budget_usd: int = 0
     requires_customer_provider_keys: bool = False
     resource_profile: Literal["small", "pro"] = "small"
+    max_members: int | None = 1
 
 
 class Trial(BaseModel):

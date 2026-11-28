@@ -40,7 +40,8 @@ class SubscriptionOut(BaseModel):
 
     id: str
     account_id: str
-    tier: Literal["free", "byok", "hobby", "pro", "enterprise"]
+    tier: str
+    max_members: int | None = 1
     status: Literal[
         "active", "cancelled", "past_due", "trialing", "paused", "incomplete", "incomplete_expired", "unpaid"
     ]
@@ -186,6 +187,7 @@ class PublicPlan(BaseModel):
     included_ai_budget_usd: int
     requires_customer_provider_keys: bool
     resource_profile: Literal["small", "pro"]
+    max_members: int | None = 1
     stripe_price_id_monthly: str | None = None
     stripe_price_id_yearly: str | None = None
 

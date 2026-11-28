@@ -42,7 +42,7 @@ CREATE TABLE accounts (
     full_name TEXT,
     company_name TEXT,
     stripe_customer_id TEXT UNIQUE,
-    tier TEXT DEFAULT 'free' CHECK (tier IN ('free', 'byok', 'hobby', 'pro', 'enterprise')),
+    tier TEXT DEFAULT 'free' CHECK (tier <> ''),
     is_admin BOOLEAN DEFAULT FALSE,
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended', 'deleted', 'pending_verification')),
 
@@ -78,7 +78,7 @@ CREATE TABLE subscriptions (
     subscription_id TEXT UNIQUE, -- External subscription ID (e.g., from Stripe)
     stripe_subscription_id TEXT UNIQUE,
     stripe_price_id TEXT,
-    tier TEXT NOT NULL DEFAULT 'free' CHECK (tier IN ('free', 'byok', 'hobby', 'pro', 'enterprise')),
+    tier TEXT NOT NULL DEFAULT 'free' CHECK (tier <> ''),
     billing_cycle TEXT CHECK (billing_cycle IN ('monthly', 'yearly')), -- Billing cycle of stripe_price_id
     price_cents INTEGER, -- Amount stripe_price_id bills per billing cycle, in US cents
     status TEXT NOT NULL DEFAULT 'trialing' CHECK (status IN ('trialing', 'active', 'cancelled', 'past_due', 'paused', 'incomplete', 'incomplete_expired', 'unpaid')),
@@ -140,6 +140,7 @@ CREATE TABLE instances (
 
     -- Kubernetes sync tracking
     kubernetes_synced_at TIMESTAMPTZ,
+    multi_user_ready_at TIMESTAMPTZ NULL,
 
     -- Subscription lifecycle (set only when an inactive subscription stops the instance)
     lifecycle_stopped_at TIMESTAMPTZ,
@@ -158,6 +159,35 @@ CREATE INDEX idx_instances_status ON instances(status);
 CREATE INDEX idx_instances_subdomain ON instances(subdomain);
 CREATE INDEX idx_instances_instance_id ON instances(instance_id);
 CREATE INDEX idx_instances_kubernetes_synced_at ON instances(kubernetes_synced_at);
+
+-- ============================================================================
+-- INSTANCE MEMBERS TABLE (service role only)
+-- ============================================================================
+CREATE TABLE instance_members (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    instance_id INTEGER NOT NULL REFERENCES instances(instance_id) ON DELETE CASCADE,
+    account_id UUID NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    invited_email TEXT NOT NULL,
+    matrix_localpart TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('owner', 'member')),
+    status TEXT NOT NULL CHECK (status IN ('invited', 'active', 'revoked')),
+    invited_by UUID NULL REFERENCES accounts(id) ON DELETE SET NULL,
+    invited_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    joined_at TIMESTAMPTZ NULL,
+    revoked_at TIMESTAMPTZ NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (instance_id, matrix_localpart)
+);
+
+CREATE UNIQUE INDEX idx_instance_members_active_email
+    ON instance_members (instance_id, lower(invited_email)) WHERE status IN ('invited', 'active');
+CREATE UNIQUE INDEX idx_instance_members_active_account
+    ON instance_members (instance_id, account_id) WHERE account_id IS NOT NULL AND status IN ('invited', 'active');
+CREATE UNIQUE INDEX idx_instance_members_single_owner
+    ON instance_members (instance_id) WHERE role = 'owner' AND status = 'active';
+CREATE INDEX idx_instance_members_account_id ON instance_members (account_id);
+CREATE INDEX idx_instance_members_lower_email ON instance_members (lower(invited_email));
 
 -- ============================================================================
 -- PAYMENTS TABLE (with tenant isolation)
@@ -264,6 +294,9 @@ CREATE TRIGGER update_subscriptions_updated_at BEFORE UPDATE ON subscriptions
     FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
 
 CREATE TRIGGER update_instances_updated_at BEFORE UPDATE ON instances
+    FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+
+CREATE TRIGGER update_instance_members_updated_at BEFORE UPDATE ON instance_members
     FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
 
 -- Subdomain default trigger to mirror numeric instance_id
@@ -470,6 +503,7 @@ $$ LANGUAGE plpgsql SECURITY DEFINER;
 ALTER TABLE accounts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE subscriptions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE instances ENABLE ROW LEVEL SECURITY;
+ALTER TABLE instance_members ENABLE ROW LEVEL SECURITY;
 ALTER TABLE payments ENABLE ROW LEVEL SECURITY;
 ALTER TABLE webhook_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE audit_logs ENABLE ROW LEVEL SECURITY;
@@ -579,6 +613,8 @@ GRANT EXECUTE ON FUNCTION hard_delete_account TO service_role;
 GRANT ALL ON TABLE accounts TO service_role;
 GRANT ALL ON TABLE subscriptions TO service_role;
 GRANT ALL ON TABLE instances TO service_role;
+REVOKE ALL ON TABLE instance_members FROM PUBLIC, anon, authenticated;
+GRANT ALL ON TABLE instance_members TO service_role;
 GRANT ALL ON TABLE payments TO service_role;
 GRANT ALL ON TABLE webhook_events TO service_role;
 GRANT ALL ON TABLE audit_logs TO service_role;

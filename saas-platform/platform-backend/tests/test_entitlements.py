@@ -6,15 +6,30 @@ import pytest
 from fastapi import HTTPException
 
 from backend.entitlements import (
+    PAID_TIERS,
     assert_instance_entitlement,
+    decorate_subscription_for_response,
     is_stripe_subscription_ended,
     is_subscription_service_active,
     trial_days_remaining,
 )
+from backend.pricing import PRICING_CONFIG_MODEL
 
 
 def _subscription(*, tier: str, status: str, trial_ends_at: str | None = None) -> dict:
     return {"id": "sub_123", "tier": tier, "status": status, "trial_ends_at": trial_ends_at}
+
+
+def test_paid_tiers_match_configured_plans() -> None:
+    assert PAID_TIERS == PRICING_CONFIG_MODEL.plans.keys() - {"free"}
+
+
+@pytest.mark.parametrize(
+    "tier, max_members", [("free", 1), ("byok", 1), ("hobby", 5), ("pro", 20), ("enterprise", None)]
+)
+def test_subscription_response_includes_seat_limit(tier: str, max_members: int | None) -> None:
+    response = decorate_subscription_for_response(_subscription(tier=tier, status="active"))
+    assert response["max_members"] == max_members
 
 
 def test_active_paid_subscription_can_run_instances() -> None:
