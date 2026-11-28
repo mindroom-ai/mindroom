@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 from mindroom.agent_cli.lifetime import current_cli_lifetime
 from mindroom.agent_cli.response_owner import bind_response_owner, tool_catalog
 from mindroom.custom_tools.job import is_job_function
-from mindroom.delegation.state import is_delegation_function
+from mindroom.delegation.state import is_delegate_toolkit_function
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
 
@@ -35,7 +35,7 @@ def _cli_callable(function: ToolFunction) -> bool:
         function.gate is not None
         or is_job_function(function)
         or function.controls_run
-        or is_delegation_function(function)
+        or is_delegate_toolkit_function(function)
     )
 
 

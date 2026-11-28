@@ -2464,6 +2464,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.delegate"
 depends_on = [
+    "mindroom.delegation.steering",
+    "mindroom.delegation.storage",
     "mindroom.agent_cli.minimal_mode_preflight",
     "mindroom.agent_descriptions",
     "mindroom.delegation.direct",
@@ -11726,6 +11728,8 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.delegation.execution"
 depends_on = [
+    "mindroom.delegation.audit",
+    "mindroom.delegation.steering",
     "mindroom.tool_jobs.runtime",
     "mindroom.delegation.parent_updates",
     "mindroom.agent_loop.build",
@@ -11916,6 +11920,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.delegation.audit"
 depends_on = [
+    "mindroom.logging_config",
     "mindroom.ai_run_metadata",
     "mindroom.delegation.records",
     "mindroom.delegation.state",
@@ -11923,9 +11928,14 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.delegation.steering"
+depends_on = ["mindroom.redaction", "mindroom.tool_system.worker_routing"]
+
+[[modules]]
 path = "mindroom.delegation.storage"
 depends_on = ["mindroom.config.agent"]
 visibility = [
+    "mindroom.custom_tools.delegate",
     "mindroom.delegation.execution",
     "mindroom.delegation.sessions",
     "mindroom.delegation.lifecycle",
@@ -12228,7 +12238,7 @@ depends_on = [
     "mindroom.constants",
     "mindroom.delegation.state",
     "mindroom.delegation.storage",
-    "mindroom.tool_system.worker_routing",
+    "mindroom.delegation.steering",
     "mindroom.background_tasks",
     "mindroom.durable_write",
     "mindroom.file_locks",
@@ -12253,6 +12263,7 @@ depends_on = ["mindroom.constants"]
 [[modules]]
 path = "mindroom.delegation.lifecycle"
 depends_on = [
+    "mindroom.delegation.steering",
     "mindroom.delegation.parent_updates",
     "mindroom.agent_cli.session",
     "mindroom.config.models",
@@ -13195,6 +13206,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.tool_jobs.execution"
 depends_on = [
+    "mindroom.delegation.state",
     "mindroom.custom_tools.subagent_parent",
     "mindroom.active_runs",
     "mindroom.agent_loop",

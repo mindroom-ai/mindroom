@@ -14,6 +14,7 @@ from mindroom import ai
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.custom_tools.attachments import AttachmentTools
+from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.delegation.direct import run_direct_child_turn
@@ -33,6 +34,7 @@ from mindroom.tool_jobs.notices import JobNotices, job_notice_context, job_notic
 from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec, format_job_handle, register_background_runtime
 from mindroom.tool_system.runtime_context import register_tool_runtime_media_attachment, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolValue
+from tests.access_schema_support import with_responder_access
 from tests.delegation_helpers import ScriptedAgents, _runtime_paths, turn_tool_context
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
@@ -45,7 +47,6 @@ from tests.minimal_agent_fixtures import (
 )
 from tests.test_background_delegation import _prepared_child
 from tests.test_browser_mcp_outputs import PNG_BYTES
-from tests.test_delegation_direct_audit import _identity
 from tests.test_delegation_minimal_mode import _config, _live_context, _workspace
 from tests.test_tool_job_follow_ups import _admitting_bot
 from tests.tool_job_helpers import (
@@ -279,17 +280,18 @@ def test_follow_up_source_flag_is_independent_of_event_id() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-async def test_minimal_child_hands_off_png_to_a_fresh_parent_turn(  # noqa: PLR0915
+async def test_minimal_child_hands_off_png_and_accepts_steering_from_a_fresh_parent_turn(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The Bash-only child registers and hands off an image privately; fresh parent turns can open it."""
+    """The Bash-only child hands off an image privately and reads steering from a fresh parent turn."""
     config = _config(helper_tools=["shell", "attachments"])
     config.defaults.allow_shell_without_worker = True
     paths = _runtime_paths(tmp_path)
     entity_ids(config, paths)
-    owner = _identity()
     live = replace(_live_context(config, paths), storage_path=tmp_path)
+    owner = live.execution_identity
+    with_responder_access(config, "helper", users=[live.requester_id])
     workspace = _workspace(tmp_path, "helper")
     workspace.mkdir(parents=True)
     (workspace / "report.png").write_bytes(PNG_BYTES)
@@ -330,6 +332,7 @@ async def test_minimal_child_hands_off_png_to_a_fresh_parent_turn(  # noqa: PLR0
         [
             calls(tool_call("bash", "child-bash", command="register and notify")),
             [Await(hold_child), *answer("Finished")],
+            answer("Steered"),
         ],
     )
     ScriptedAgents({"helper": child}).install(monkeypatch)
@@ -388,8 +391,13 @@ async def test_minimal_child_hands_off_png_to_a_fresh_parent_turn(  # noqa: PLR0
             assert second.content == "step two"
             assert fresh.runtime_attachment_ids == [artifact]
             assert "See PNG" not in str(await JobTools(paths).job(action="list"))
+            delegate = DelegateTools("leader", paths, config, tmp_path, owner, calls_as_jobs=True)
+            steer = await delegate.steer_subagent(turn.subagent_id, "Describe the PNG too")
+            assert json.loads(steer)["status"] == "queued", steer
         finish.set()
         await wait_for_status(runtime, job.job_id, "completed")
+        assert child.requests[-1].messages[-1].meta.parent_steering
+        assert str(child.requests[-1].messages[-1].content).endswith("Describe the PNG too")
         with tool_runtime_context(replace(fresh, runtime_attachment_ids=[])):
             assert artifact in str(await JobTools(paths).job(action="collect"))
             opened = await AttachmentTools().attachment(action="get", attachment_id=artifact, view=True)

@@ -19,7 +19,13 @@ from mindroom.history.run_checkpoint import STOPPED_BY_USER_NOTE, is_recovered_r
 from mindroom.history.run_visibility import is_model_history_visible_run
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.hooks.enrichment import strip_enrichment_blocks
-from mindroom.llm.messages import Message, MessageMeta, is_media_follow_up, is_queued_notice_message
+from mindroom.llm.messages import (
+    Message,
+    MessageMeta,
+    is_media_follow_up,
+    is_parent_steering_message,
+    is_queued_notice_message,
+)
 from mindroom.prompt_message_tags import parse_msg_tags
 from mindroom.turn_origin import TurnIntent
 
@@ -142,6 +148,7 @@ def utterances(run: AnyRunRecord, *, agent_work: bool = False) -> list[Utterance
         mindroom_wrote = (
             runtime_prompt
             or is_queued_notice_message(message)
+            or is_parent_steering_message(message)
             or is_compaction_summary(message)
             or is_media_follow_up(message)
             or _is_thread_context_note(message)

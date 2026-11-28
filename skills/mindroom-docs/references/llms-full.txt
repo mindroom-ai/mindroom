@@ -16683,6 +16683,11 @@ Related tools documented elsewhere:
 `delegate` gives an agent `run_subagent` and `continue_subagent`, which run another configured agent in a fresh session and return its answer inside the same tool call.
 Use it when the caller needs a specialist's result before continuing; use [`matrix_message`](https://docs.mindroom.chat/tools/matrix-message/#agent-conversations) for a conversation that should be visible in Matrix.
 With [background jobs](#background-jobs) enabled, managed calls accept `background_after`, a child that needs approval posts its own cards from its job, and detached children may overlap.
+Use `steer_subagent(subagent_id, message)` to queue a redirection or new context for a running child from the same caller, requester, and conversation.
+Pass its Subagent ID (not the Job ID) or a unique prefix of at least eight lowercase hex characters.
+The call returns immediately; the child reads the update at its next model step, after any pending approval, without losing progress.
+A queued receipt does not confirm delivery: if the turn ends before the next step, a completed result notes the undelivered update.
+If the child has finished, use `continue_subagent` instead; use `job(action="cancel")` only to abort the job.
 
 ### Agent Delegation
 

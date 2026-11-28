@@ -78,6 +78,7 @@ class MessageMeta:
     media_msgtype: str | None = None
     queued_message_notice: bool | Literal["persisted"] = False
     queued_notice_turn_id: str | None = None
+    parent_steering: bool = False
     prompt_update: bool = False
     native_compaction: dict[str, Any] | InvalidStamp | None | Unset = UNSET
     encrypted_replay_reset: str | None = None
@@ -119,6 +120,7 @@ class MessageMeta:
             media_msgtype=_pop_str(pd, "mindroom_media_msgtype"),
             queued_message_notice=queued_message_notice,
             queued_notice_turn_id=_pop_str(pd, "mindroom_queued_message_notice_response_turn_id"),
+            parent_steering=_pop_true(pd, "mindroom_parent_steering"),
             prompt_update=_pop_true(pd, "mindroom_prompt_update"),
             native_compaction=native,
             encrypted_replay_reset=_pop_str(pd, "mindroom_encrypted_replay_reset"),
@@ -147,6 +149,7 @@ class MessageMeta:
                 ("mindroom_media_msgtype", self.media_msgtype),
                 ("mindroom_queued_message_notice", notice if notice is True or notice == "persisted" else None),
                 ("mindroom_queued_message_notice_response_turn_id", self.queued_notice_turn_id),
+                ("mindroom_parent_steering", True if self.parent_steering else None),
                 ("mindroom_prompt_update", True if self.prompt_update else None),
                 ("mindroom_encrypted_replay_reset", self.encrypted_replay_reset),
                 ("mindroom_compaction_summary", self.compaction_summary),

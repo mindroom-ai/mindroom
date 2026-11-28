@@ -55,7 +55,7 @@ from mindroom.history.tool_pruning import (
 )
 from mindroom.history.types import owner_scope
 from mindroom.hooks import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
-from mindroom.llm.messages import is_queued_notice_message
+from mindroom.llm.messages import is_parent_steering_message, is_queued_notice_message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.lanes import run_session_storage_operation
@@ -755,6 +755,7 @@ def _current_prompt(messages: Sequence[Message], prompt_id: str | None) -> Messa
             and not message.is_turn_context
             and not is_compaction_summary(message)
             and not is_queued_notice_message(message)
+            and not is_parent_steering_message(message)
             and not is_own_thread_message(message)
         ),
         None,

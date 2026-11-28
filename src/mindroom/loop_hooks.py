@@ -28,7 +28,11 @@ from mindroom.agent_loop.model_loop import LoopHooks, SendRequest
 from mindroom.agent_loop.output_limit import output_limit_policy
 from mindroom.agent_loop.tools import failed_answer
 from mindroom.approval.receipt import approval_receipt_hook
-from mindroom.delegation.lifecycle import child_usage_hook
+from mindroom.delegation.lifecycle import (
+    child_steering_before_request_hook,
+    child_steering_continue_hook,
+    child_usage_hook,
+)
 from mindroom.history.message_content import has_in_turn_fallback, prune_in_turn_tool_images
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
@@ -48,7 +52,13 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
-    from mindroom.agent_loop.model_loop import AnswerToolCalls, BeforeRequestHook, LoopState, TurnProgressHook
+    from mindroom.agent_loop.model_loop import (
+        AnswerToolCalls,
+        BeforeRequestHook,
+        ContinueAfterTextHook,
+        LoopState,
+        TurnProgressHook,
+    )
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.turn_recorder import TurnRecorder
@@ -132,6 +142,8 @@ def agent_loop_hooks(
         queued_notices=queued_notices,
         steering=steering,
         skill_review_capture=skill_review_capture,
+        before_checkpoint=(child_steering_before_request_hook(),),
+        continue_after_text=(child_steering_continue_hook(),),
     )
     # First, so a delegated child's usage shows before a compaction the request may wait for.
     hooks = replace(hooks, before_request=(child_usage_hook(turn.config), *hooks.before_request))
@@ -191,6 +203,8 @@ def _loop_hooks(
     queued_notices: bool,
     steering: bool,
     skill_review_capture: SkillReviewCapture | None,
+    before_checkpoint: tuple[BeforeRequestHook, ...] = (),
+    continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
 ) -> LoopHooks:
     """Return the hooks of one run or resume, in the order the loop applies them before each request.
 
@@ -231,6 +245,7 @@ def _loop_hooks(
             allow_tool_output_pruning=turn.allow_tool_output_pruning,
         ),
     )
+    before_request.extend(before_checkpoint)
     checkpoint = checkpoint_hooks(turn.storage, on_saved=acknowledge_saved_run) if turn.checkpoints else None
     if checkpoint is not None:
         before_request.append(checkpoint.before_request)
@@ -238,6 +253,7 @@ def _loop_hooks(
     notice_text = turn.config.get_prompt("QUEUED_MESSAGE_NOTICE_TEXT")
     return LoopHooks(
         before_request=tuple(before_request),
+        continue_after_text=continue_after_text,
         after_turn=(
             native_compaction_after_turn_hook(
                 config=turn.config,

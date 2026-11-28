@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY, MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.history.storage import run_folded_tool_call_ids
 from mindroom.history.summary_message import is_compaction_summary, mark_summary_follows, summary_follows
-from mindroom.llm.messages import Message, is_own_model_message, is_queued_notice_message
+from mindroom.llm.messages import Message, is_own_model_message, is_parent_steering_message, is_queued_notice_message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.redaction import redact_sensitive_text
@@ -74,7 +74,12 @@ def stored_turn_input(messages: Sequence[Message]) -> TurnInput:
 
 def _is_turn_input(message: Message) -> bool:
     """Return whether a stored message, read in order after the run's system messages, still belongs to its input."""
-    if message.is_turn_context or is_own_model_message(message) or is_queued_notice_message(message):
+    if (
+        message.is_turn_context
+        or is_own_model_message(message)
+        or is_queued_notice_message(message)
+        or is_parent_steering_message(message)
+    ):
         return False
     # LEGACY_COMPAT: Paused rows whose model answers name no model.
     # Legacy format: a paused run's row, or a minimal-mode checkpoint of it, whose assistant answers carry no

@@ -22,6 +22,7 @@ from mindroom.background_tasks import run_coroutine_until_complete, wait_for_fut
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
+from mindroom.delegation.state import STEER_SUBAGENT
 from mindroom.failure_text import failure_text
 from mindroom.llm.runs import denial_note_for
 from mindroom.logging_config import get_logger
@@ -169,6 +170,7 @@ def wait_mode(
     if (
         isinstance(tool.toolkit, JobTools | SubagentParentTools | WorkflowPeerTools)
         or tool.function.registered_toolkit == "compact_context"
+        or (tool.function.registered_toolkit == "delegate" and tool.function.name == STEER_SUBAGENT)
         or _is_background_job_excluded(tool, context)
         # A connection opened for one run must finish its calls inside that run.
         or requires_connect(tool.toolkit)

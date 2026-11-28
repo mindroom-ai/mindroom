@@ -6,7 +6,8 @@ Each turn runs independently and returns its response as the tool result.
 
 from __future__ import annotations
 
-from dataclasses import replace
+import json
+from dataclasses import asdict, replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_cli.minimal_mode_preflight import minimal_subagent_candidates
@@ -15,8 +16,18 @@ from mindroom.delegation.cost import receive_subagent_cost
 from mindroom.delegation.direct import run_direct_child_turn
 from mindroom.delegation.lifecycle import authorize_delegation, prepare_child_turn
 from mindroom.delegation.personas import list_profiles, render_profile_listing
-from mindroom.delegation.sessions import SubagentSessionError
-from mindroom.delegation.state import CONTINUE_SUBAGENT, RUN_SUBAGENT
+from mindroom.delegation.sessions import SubagentSessionError, load_subagent, resolve_subagent_id
+from mindroom.delegation.state import CONTINUE_SUBAGENT, RUN_SUBAGENT, STEER_SUBAGENT
+from mindroom.delegation.steering import (
+    MAX_PENDING_STEERS,
+    MAX_STEERING_CHARS,
+    MAX_TOTAL_STEERS_PER_TURN,
+    STEERING_ID_PATTERN,
+    STEERING_UNAVAILABLE,
+    SteeringReceipt,
+    find_owned_steering_channel,
+)
+from mindroom.delegation.storage import freeze_delegation_storage
 from mindroom.delegation.targets import minimal_mode_refusal, resolve_follow_up_target, resolve_fresh_target
 from mindroom.delegation.workers import (
     dedicated_worker_refusal,
@@ -25,7 +36,7 @@ from mindroom.delegation.workers import (
     validate_sandbox_target,
 )
 from mindroom.tool_jobs.runtime import ManagedJobToolkit, get_background_runtime
-from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.invocation import current_tool_call
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import (
@@ -44,6 +55,7 @@ if TYPE_CHECKING:
     from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import DelegationChild, DelegationExecutor, SubagentPersona
+    from mindroom.delegation.steering import SteeringChannel
     from mindroom.delegation.targets import DelegationTarget
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.tool_jobs.runtime import JobSpec, ToolJobRuntime
@@ -112,6 +124,9 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             instructions=self._build_instructions(),
             tools=[self.run_subagent, self.continue_subagent],
         )
+        # Toolkit discovers @tool methods independently of the explicit tools list.
+        if not self._background_jobs_available():
+            del self.functions[STEER_SUBAGENT]
 
     def _offers_minimal(self) -> bool:
         return bool(self._minimal_targets or self._minimal_sandbox)
@@ -156,6 +171,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
     def _background_jobs_available(self) -> bool:
         return (
             self._calls_as_jobs
+            and self._delegation_depth == 0
             and self._execution_identity is not None
             and self._execution_identity.channel == "matrix"
             and get_background_runtime(self._runtime_paths) is not None
@@ -334,6 +350,107 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
 
         """
         return await self._run_direct(CONTINUE_SUBAGENT, {"subagent_id": subagent_id, "message": message})
+
+    @tool(offer_background_after=False, offer_output_path=False)
+    async def steer_subagent(self, subagent_id: str, message: str) -> str:  # noqa: PLR0911
+        """Queue context or redirection for a running subagent's next model step without cancelling or losing progress.
+
+        Non-blocking. Requires an active subagent from this caller and conversation.
+
+        Args:
+            subagent_id: Subagent ID or a unique prefix of at least 8 lowercase hex characters.
+            message: The update for the subagent.
+
+        """
+        if not isinstance(subagent_id, str) or not isinstance(message, str):
+            return "Cannot steer: subagent_id and message must be strings."
+        message = message.strip()
+        if not message:
+            return "Cannot steer: message must not be empty."
+        if len(message) > MAX_STEERING_CHARS:
+            return f"Cannot steer: message exceeds {MAX_STEERING_CHARS} characters."
+        owner = self._caller_identity()
+        if not owner.session_id or not STEERING_ID_PATTERN.fullmatch(subagent_id):
+            return STEERING_UNAVAILABLE
+        root = self._runtime_paths.storage_root
+        match = find_owned_steering_channel(root, subagent_id, owner=owner, caller_depth=self._delegation_depth)
+        if isinstance(match, tuple):
+            return (
+                f'Subagent ID prefix "{subagent_id}" matches several active subagents in this conversation: '
+                f"{', '.join(match)}. Pass the full ID."
+            )
+        if match is not None and (receipt := self._enqueue_steering(match, message)) is not None:
+            return receipt
+        return await self._finished_steering(
+            match.subagent_id if match else subagent_id,
+            owner,
+            finishing=match is not None,
+        )
+
+    def _enqueue_steering(self, channel: SteeringChannel, message: str) -> str | None:
+        """Recheck live permissions and return a receipt or refusal; None means the turn is closing."""
+        auth = authorize_delegation(
+            self._agent_name,
+            channel.child_agent_name,
+            message,
+            config=self._config,
+            runtime_paths=self._runtime_paths,
+            execution_identity=self._execution_identity,
+            depth=self._delegation_depth,
+        )
+        if isinstance(auth, str):
+            return auth
+        bindings = channel.storage_bindings
+        if any(name not in auth.agents for name in bindings) or bindings != freeze_delegation_storage(auth, bindings):
+            return "Subagent storage scope changed; cannot steer this subagent."
+        outcome = channel.enqueue(message)
+        if isinstance(outcome, SteeringReceipt):
+            receipt = {"status": "queued", **asdict(outcome)}
+            if outcome.child_status == "awaiting_approval":
+                receipt["note"] = (
+                    'Delivered when the child resumes after approval. Use job(action="cancel") to abort instead.'
+                )
+            return json.dumps(receipt)
+        if outcome == "full":
+            return f"Cannot steer: subagent {channel.subagent_id} already has {MAX_PENDING_STEERS} pending steering messages."
+        if outcome == "limit":
+            return (
+                f"Cannot steer: subagent {channel.subagent_id} reached the limit of "
+                f"{MAX_TOTAL_STEERS_PER_TURN} steering messages for this turn."
+            )
+        return None
+
+    async def _finished_steering(
+        self,
+        subagent_id: str,
+        owner: ToolExecutionIdentity,
+        *,
+        finishing: bool = False,
+    ) -> str:
+        """Give follow-up guidance only for a retained child this caller owns."""
+        try:
+            resolved_id = await resolve_subagent_id(
+                subagent_id,
+                owner=owner,
+                runtime_paths=self._runtime_paths,
+                depth=self._delegation_depth,
+            )
+            child = await load_subagent(
+                resolved_id,
+                allow_workflow=False,
+                owner=owner,
+                config=self._config,
+                runtime_paths=self._runtime_paths,
+                depth=self._delegation_depth,
+            )
+        except SubagentSessionError as error:
+            return STEERING_UNAVAILABLE if error.unavailable else str(error)
+        status = "finishing" if finishing or child.status == "running" else child.status
+        return (
+            f"Subagent {resolved_id} is no longer running (status: {status}). "
+            'Collect its result with job(action="collect") or job(action="wait", ...), or send a follow-up with '
+            f'continue_subagent(subagent_id="{resolved_id}", message=...).'
+        )
 
     async def managed_job(
         self,

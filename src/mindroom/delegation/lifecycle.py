@@ -28,6 +28,8 @@ from mindroom.delegation.audit import (
     open_child_audit,
     record_child_event,
     record_child_response,
+    record_child_steering,
+    record_undelivered_child_steering,
     start_child_record,
 )
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost, stored_receipts
@@ -47,12 +49,14 @@ from mindroom.delegation.state import (
     DelegationChild,
     child_execution_identity,
 )
+from mindroom.delegation.steering import active_steering_channel, format_steering_message
 from mindroom.delegation.storage import freeze_delegation_storage
 from mindroom.delegation.workers import child_placement
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.failure_text import failure_text
 from mindroom.live_frames import subagents as subagent_frames
 from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.messages import Message, MessageMeta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
@@ -76,7 +80,7 @@ if TYPE_CHECKING:
 
     import nio
 
-    from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState
+    from mindroom.agent_loop.model_loop import BeforeRequestHook, ContinueAfterTextHook, LoopState
     from mindroom.agent_modes import AgentMode
     from mindroom.bot import AgentBot
     from mindroom.budgets.monitor import BudgetMonitor
@@ -84,6 +88,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.activity import SubagentSink
     from mindroom.delegation.state import DelegationTerminalStatus, SubagentPersona
+    from mindroom.delegation.steering import SteeringChannel
     from mindroom.event_journal import ApprovalCall
     from mindroom.llm.events import RunEvent
     from mindroom.llm.runs import AnyRunRecord
@@ -109,6 +114,7 @@ class ChildRunObservation:
     child: DelegationChild
     audit: ChildAudit
     parent: ChildRunObservation | None = None
+    steering: SteeringChannel | None = None
     parent_channel: ParentChannelState = field(default_factory=ParentChannelState)
     retained_attachment_ids: tuple[str, ...] = ()
     tool_context: ToolRuntimeContext | None = None
@@ -297,6 +303,7 @@ async def settle_child_response(
     runtime_paths: RuntimePaths,
     approval_calls: Sequence[ApprovalCall] = (),
     paused_tools: PausedChildTools | None = None,
+    undelivered_steers: int = 0,
 ) -> None:
     """Derive operational state from one exact run, then publish its audit view.
 
@@ -319,6 +326,11 @@ async def settle_child_response(
     elif response.status == RunStatus.completed:
         child.status = "completed"
         child.result = content or "Agent completed the task but returned no content."
+        if undelivered_steers:
+            child.result += (
+                f"\n\nNote: {undelivered_steers} parent steering message(s) arrived too late to be processed "
+                "before this turn ended."
+            )
     elif response.status == RunStatus.cancelled:
         child.status = "cancelled"
         child.result = content or "Delegation cancelled."
@@ -421,6 +433,45 @@ def child_usage_hook(config: Config) -> BeforeRequestHook:
         return SendRequest()
 
     return publish_usage
+
+
+def child_steering_before_request_hook() -> BeforeRequestHook:
+    """Append unread steering to the owning child run, after compaction and before checkpointing."""
+
+    async def inject(state: LoopState) -> SendRequest:
+        observation = _CHILD_RUN.get()
+        if observation is None or not observation.owns(state.record) or observation.steering is None:
+            return SendRequest()
+        if notes := observation.steering.drain():
+            state.messages.append(
+                Message(role="user", content=format_steering_message(notes), meta=MessageMeta(parent_steering=True)),
+            )
+            for note in notes:
+                await record_child_steering(
+                    observation.audit,
+                    seq=note.seq,
+                    caller_agent_name=note.caller_agent_name,
+                    message=note.message,
+                    created_at=note.created_at,
+                )
+        return SendRequest()
+
+    return inject
+
+
+def child_steering_continue_hook() -> ContinueAfterTextHook:
+    """Continue for pending steering, or atomically stop accepting it when the child is done."""
+
+    def continue_after_text(state: LoopState, can_request: bool) -> bool:
+        observation = _CHILD_RUN.get()
+        if observation is None or not observation.owns(state.record) or observation.steering is None:
+            return False
+        if not can_request:
+            observation.steering.seal()
+            return False
+        return not observation.steering.try_close_if_empty()
+
+    return continue_after_text
 
 
 def _publish_usage(observation: ChildRunObservation, config: Config) -> None:
@@ -537,10 +588,16 @@ async def child_run_context(
     previews = parent.previews if parent is not None else context is not None and context.tool_calls_shown
     received = SubagentCost(dict(receipts or {}), unknown=child.subagents_cost_unknown)
     retained = await load_paused_child_tools(child, runtime_paths) if resume else PausedChildTools()
+    steering = active_steering_channel(
+        runtime_paths.storage_root,
+        subagent_id=child.subagent_id,
+        delegation_id=child.delegation_id,
+    )
     observation = ChildRunObservation(
         child,
         audit,
         parent=parent,
+        steering=steering,
         previews=previews,
         subagent_cost=received,
         parent_channel=retained.parent_channel,
@@ -571,12 +628,24 @@ async def child_run_context(
             try:
                 child.subagents_cost_usd, child.subagents_cost_unknown = received.usd, received.unknown
                 response = observation.current_record()
+                # The record won't accept more events after terminal settlement. An approval pause keeps the mailbox open.
+                undelivered = ()
+                if steering is not None and (response is None or response.status != RunStatus.paused):
+                    undelivered = steering.close()
+                    await record_undelivered_child_steering(
+                        child,
+                        undelivered,
+                        config=config,
+                        runtime_paths=runtime_paths,
+                        audit=audit,
+                    )
                 if response is not None:
                     await settle_child_response(
                         child,
                         response,
                         config=config,
                         runtime_paths=runtime_paths,
+                        undelivered_steers=len(undelivered),
                         paused_tools=_paused_child_tools(observation, context)
                         if response.status == RunStatus.paused
                         else None,
