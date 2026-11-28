@@ -1,0 +1,338 @@
+"""Configuration, child environments, and backend command construction without kernel dependencies."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from pathlib import Path
+from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
+
+import pytest
+import yaml
+
+from mindroom.constants import resolve_runtime_paths
+from mindroom.shell import _bwrap, _seatbelt, local_sandbox, process, runner
+from mindroom.shell.local_sandbox import LocalSandboxError, LocalSandboxPolicy, local_sandbox_environment
+from mindroom.tool_system.registry import builtin_tool_registry
+from mindroom.tool_system.settings import (
+    ToolConfigOverrideError,
+    offered_functions,
+    resolve_tool_settings,
+    validate_authored_tool_entry_overrides,
+)
+from mindroom.tool_system.tool_environment import (
+    ToolEnvironment,
+    collected_primary_shell_broker_environment,
+    collected_tool_environment,
+)
+from mindroom.tool_system.tool_function import ToolOutcome
+from mindroom.tool_system.toolkits import toolkit_function
+from mindroom.tools import shell
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+
+def _policy(root: Path) -> LocalSandboxPolicy:
+    for path in (root / "home", root / "config", root / "storage" / "workspace"):
+        path.mkdir(parents=True, exist_ok=True)
+    return LocalSandboxPolicy(
+        mode="workspace_write",
+        network="off",
+        host_home=root / "home",
+        config_dir=root / "config",
+        storage_root=root / "storage",
+        workspace=root / "storage" / "workspace",
+    )
+
+
+@pytest.mark.parametrize(
+    ("authored", "error"),
+    [
+        ("local_sandbox: off", 'write "off" in quotes'),
+        ("local_sandbox: typo", "expected one of off, read_only, workspace_write"),
+        ("local_sandbox: 'off'\nlocal_sandbox_network: full", "local_sandbox_network must be"),
+        ("local_sandbox_network: 'online'", "expected one of off, broker_only, full"),
+    ],
+)
+def test_invalid_authored_select(authored: str, error: str) -> None:
+    """The YAML parser's bare-off coercion is reported alongside normal enum errors."""
+    with pytest.raises(ToolConfigOverrideError, match=error):
+        validate_authored_tool_entry_overrides(
+            "shell",
+            yaml.safe_load(authored),
+            tool_metadata=builtin_tool_registry().entries,
+        )
+
+
+def test_stored_select_and_effective_combination(tmp_path: Path) -> None:
+    """Stored invalid values fail, as does a non-off network on an effectively off shell."""
+    tools = builtin_tool_registry()
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "storage",
+        process_env={},
+    )
+    with pytest.raises(ToolConfigOverrideError, match="expected one of"):
+        resolve_tool_settings(
+            "shell",
+            paths,
+            tools=tools,
+            worker_target=None,
+            credential_overrides={"local_sandbox": "typo"},
+        )
+    with pytest.raises(ToolConfigOverrideError, match="local_sandbox_network must be"):
+        resolve_tool_settings(
+            "shell",
+            paths,
+            tools=tools,
+            worker_target=None,
+            credential_overrides={"local_sandbox_network": "full"},
+        )
+    settings = resolve_tool_settings(
+        "shell",
+        paths,
+        tools=tools,
+        worker_target=None,
+        credential_overrides={"local_sandbox": "read_only"},
+        tool_config_overrides={"local_sandbox_network": "full"},
+    )
+    assert settings.values["local_sandbox_network"] == "full"
+    metadata = tools.entries["shell"]
+    assert offered_functions(metadata, settings.values)[0] == {"run_shell_command", "run_unsandboxed_shell_command"}
+    assert offered_functions(metadata, {**settings.values, "enable_run_shell_command": False})[0] == set()
+    assert offered_functions(metadata, {})[0] == {"run_shell_command"}
+
+
+@pytest.mark.asyncio
+async def test_tool_ignores_every_untrusted_environment_overlay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise environment selection at the toolkit entrypoint, not just the pure helper."""
+    policy = _policy(tmp_path)
+    (policy.config_dir / ".env").write_text("EXTRA_DOTENV=not-exported\n")
+    bin_dir = tmp_path / "canonical-bin"
+    bin_dir.mkdir()
+    symlink = tmp_path / "profile-bin"
+    symlink.symlink_to(bin_dir, target_is_directory=True)
+    paths = resolve_runtime_paths(
+        config_path=policy.config_dir / "config.yaml",
+        storage_path=policy.storage_root,
+        process_env={
+            "HOME": str(policy.host_home),
+            "PATH": str(symlink),
+            "EXTRA_URL": "allowed",
+            "EXTRA_PROXY": "secret",
+            "HTTP_PROXY": "ambient",
+            "OPENAI_API_KEY": "ambient",
+            "MINDROOM_AGENT_CLI_TOKEN": "live grant",
+            "EXTRA_CA": "allowed",
+        },
+    )
+    monkeypatch.setenv("UNLISTED_SECRET", "ambient")
+    run = AsyncMock(return_value=runner.ShellRunResult("ok"))
+    monkeypatch.setattr(shell, "run_foreground", run)
+    toolkit = shell.shell_tools()(
+        base_dir=policy.workspace,
+        local_sandbox="workspace_write",
+        runtime_paths=paths,
+        extra_env_passthrough="EXTRA_*, MINDROOM_*, HTTP_PROXY",
+        allow_without_worker=True,
+    )
+    function = toolkit_function(toolkit, "run_shell_command")
+    assert function is not None
+    with (
+        collected_tool_environment(ToolEnvironment(values={"PLUGIN": "secret", "GIVEN": "secret"})),
+        collected_primary_shell_broker_environment(
+            ToolEnvironment(values={"HTTPS_PROXY": "broker", "SSL_CERT_FILE": "private"}),
+        ),
+    ):
+        assert await function.entrypoint(args="true") == "ok"
+    called = run.await_args.kwargs
+    child = called["env"]
+    assert child["HOME"] == child["MINDROOM_AGENT_WORKSPACE"] == str(policy.workspace)
+    assert child["PATH"] == str(bin_dir)
+    assert child["EXTRA_URL"] == child["EXTRA_CA"] == "allowed"
+    assert not child.keys() & {
+        "PLUGIN",
+        "GIVEN",
+        "UNLISTED_SECRET",
+        "OPENAI_API_KEY",
+        "MINDROOM_AGENT_CLI_TOKEN",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "MINDROOM_STORAGE_PATH",
+        "MINDROOM_CONFIG_PATH",
+        "EXTRA_DOTENV",
+        "EXTRA_PROXY",
+        "SSL_CERT_FILE",
+    }
+    assert called["sandbox"].broker_env is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_shell_refusal")
+async def test_local_sandbox_does_not_override_worker_requirement(tmp_path: Path) -> None:
+    """The primary's worker requirement is checked before even a sandboxed call prepares a command."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
+    toolkit = shell.shell_tools()(base_dir=tmp_path, local_sandbox="read_only", runtime_paths=paths)
+    for name, kwargs in [("run_shell_command", {}), ("run_unsandboxed_shell_command", {"justification": "test"})]:
+        function = toolkit_function(toolkit, name)
+        assert function is not None
+        result = await function.entrypoint(args="true", **kwargs)
+        assert isinstance(result, ToolOutcome)
+        assert "only in a worker" in result.content
+
+
+def test_bwrap_order_and_masks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep RO system trees, merged-usr symlinks, tmpfs, and sensitive masks in the right order."""
+    policy = _policy(tmp_path)
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    nested = policy.workspace / "private"
+    nested.mkdir()
+    nix_store = tmp_path / "nix" / "store"
+    nix_store.mkdir(parents=True)
+    usr = tmp_path / "usr"
+    (usr / "bin").mkdir(parents=True)
+    linked_bin = tmp_path / "bin"
+    linked_bin.symlink_to("usr/bin", target_is_directory=True)
+    monkeypatch.setattr(_bwrap, "_SYSTEM", (str(usr), str(linked_bin), str(nix_store)))
+    monkeypatch.setattr(_bwrap, "_SYSTEM_LINKS", ())
+    command = _bwrap.command(
+        ("/bin/bwrap", True),
+        ["echo", "ok"],
+        cwd=policy.workspace,
+        mounts=[(policy.workspace, True)],
+        deny=(nested,),
+        stage=stage,
+        temp=stage / "tmp",
+        network="off",
+        certs=(),
+        broker_socket=None,
+        interpreter="/absolute/python",
+    )
+    assert command[command.index("--symlink") + 1 :][:2] == ["usr/bin", str(linked_bin)]
+    assert command[command.index(str(nix_store)) - 1 :][:3] == ["--ro-bind", str(nix_store), str(nix_store)]
+    assert command.index("--tmpfs") < command.index(str(policy.workspace)) < command.index(str(nested))
+    assert command[command.index(str(nested)) - 2 :][:3] == ["--ro-bind", str(stage / "empty"), str(nested)]
+    assert command[-5:] == ["--chdir", str(policy.workspace), "--", "echo", "ok"]
+    assert {"--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-net"} <= set(command)
+    assert "--new-session" not in command
+    assert "/" not in command
+
+
+@pytest.mark.parametrize("network", ["off", "broker_only", "full"])
+def test_seatbelt_canonical_rules(tmp_path: Path, network: str) -> None:
+    """Missing deny targets, quoting, and last-match ordering all survive SBPL generation."""
+    root = tmp_path / 'dir"with\\escapes'
+    root.mkdir()
+    alias = tmp_path / "link"
+    alias.symlink_to(root, target_is_directory=True)
+    denied = alias / "missing" / "private"
+    profile = _seatbelt.profile(
+        mounts=[(root, True)],
+        deny=(denied,),
+        certs=(),
+        temp=tmp_path / "temp",
+        network=network,
+        broker_port=12345,
+    )
+    assert "(deny default)" in profile
+    assert "com.apple.securityd" not in profile
+    assert ("localhost:12345" in profile) == (network == "broker_only")
+    assert ("(allow network-outbound)" in profile) == (network == "full")
+    assert ("mDNSResponder" in profile) == (network == "full")
+    assert r"dir\"with\\escapes/missing/private" in profile
+    assert profile.index("(deny file-read* file-write*") > profile.rindex("(allow file-read* file-write*")
+    with pytest.raises(ValueError, match="control characters"):
+        _seatbelt.profile(mounts=[], deny=(root / "bad\n",), certs=(), temp=root, network="off", broker_port=None)
+
+
+@pytest.mark.parametrize("unsafe_root", ["root", "host_home", "storage_root", "config_dir", "outside"])
+def test_rejects_broad_roots_and_unconfined_cwd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unsafe_root: str,
+) -> None:
+    """Allow the normal workspace below storage, but reject mounting a containing root or using an external cwd."""
+    policy = _policy(tmp_path)
+    monkeypatch.setattr(local_sandbox, "_probe_backend", lambda: ("/bin/bwrap", True))
+    roots = {
+        "root": Path("/"),
+        "host_home": policy.host_home,
+        "storage_root": policy.storage_root,
+        "config_dir": policy.config_dir,
+    }
+    if unsafe_root != "outside":
+        policy = replace(policy, workspace=roots[unsafe_root])
+    with pytest.raises(LocalSandboxError, match=r"root|workdir"):
+        local_sandbox.prepare_local_sandbox(policy, ["true"], {}, str(tmp_path) if unsafe_root == "outside" else None)
+
+
+@pytest.mark.asyncio
+async def test_sandbox_wraps_inside_managed_idle_launchers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The final execution order is systemd-run → chrt → ionice → sandbox → command."""
+    cleanup = []
+    policy = _policy(tmp_path)
+    wrapped = ["/sandbox/bwrap", "--", "true"]
+    monkeypatch.setattr(
+        runner,
+        "prepare_local_sandbox",
+        lambda *_: local_sandbox.PreparedLocalSandbox(wrapped, {}, None, lambda: cleanup.append(True)),
+    )
+    monkeypatch.setattr(process.sys, "platform", "linux")
+    monkeypatch.setattr(process, "_find_program", lambda *_: wrapped[0])
+    monkeypatch.setattr(process, "_idle_launcher", lambda: "/idle/chrt")
+    monkeypatch.setattr(process, "_idle_io_launcher", lambda: "/idle/ionice")
+    monkeypatch.setattr(
+        process,
+        "_systemd_slice_launcher",
+        lambda: process._SystemdSliceLauncher(
+            prefix=("/idle/systemd-run",),
+            slice_name="work.slice",
+            slice_cgroup_dir=tmp_path,
+            bus_env=(),
+            env_bin="/idle/env",
+        ),
+    )
+    spawned: list[Sequence[str]] = []
+
+    async def record(*argv: str, **_kwargs: object) -> asyncio.subprocess.Process:
+        spawned.append(argv)
+        msg = "sandbox launcher missing"
+        raise FileNotFoundError(msg)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", record)
+    response = await runner.run_foreground(
+        argv=["true"],
+        env={},
+        cwd=None,
+        tail=100,
+        timeout=5,
+        sandbox=policy,
+        launch_failure_exits=True,
+    )
+    assert response.execution_error
+    assert response.return_code is None
+    assert cleanup == [True]
+    assert spawned[0][0] == "/idle/systemd-run"
+    assert list(spawned[0][3:]) == ["/idle/chrt", "-i", "0", "/idle/ionice", "-c", "3", "--", *wrapped]
+
+
+def test_broker_only_cannot_use_ambient_proxy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the broker ContextVar can grant access; no plug-in may point the host relay elsewhere."""
+    policy = replace(_policy(tmp_path), network="broker_only")
+    monkeypatch.setattr(local_sandbox, "_probe_backend", lambda: ("/bin/bwrap", True))
+    child = local_sandbox_environment(
+        {"HTTPS_PROXY": "http://127.0.0.1:1234"},
+        policy=policy,
+        extra_env_passthrough="*",
+        path_prepend=(),
+    )
+    for env in (None, {"HTTPS_PROXY": "http://fabricated-secret@external.invalid:1234"}):
+        with pytest.raises(LocalSandboxError, match="egress_credentials") as exc:
+            local_sandbox.prepare_local_sandbox(replace(policy, broker_env=env), ["true"], child, None)
+        assert "fabricated-secret" not in str(exc.value)

@@ -155,6 +155,8 @@ def _resolve_live_function(
         return f"`{tool_name}` now comes from another toolkit than the one the call was stored for"
     if is_delegation_function(function) or function.controls_run:
         return f"`{tool_name}` needs live input or conversation control, so it cannot run as a scheduled call"
+    if function.require_explicit_approval:
+        return f"`{tool_name}` requires explicit in-turn approval, so it cannot run as a scheduled call"
     return LiveFunction(
         function=function,
         authored_confirmation=function.gate is ToolGate.CONFIRM,

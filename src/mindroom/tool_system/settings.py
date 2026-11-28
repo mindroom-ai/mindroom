@@ -47,7 +47,7 @@ _MEDIA_MODEL_DEFAULT_FIELDS = {
 }
 
 _SAFE_TOOL_INIT_OVERRIDE_FIELDS = frozenset({"base_dir", "shell_path_prepend"})
-_TEXT_CONFIG_FIELD_TYPES = frozenset({"select", "string[]", "text", "url"})
+_TEXT_CONFIG_FIELD_TYPES = frozenset({"string[]", "text", "url"})
 _TOOLKIT_FILTER_CONFIG_FIELDS = (
     ConfigField(
         name="include_tools",
@@ -178,6 +178,16 @@ def _validate_text_authored_override_value(
     return value
 
 
+def _validate_select(field: ConfigField, value: object, path: str) -> None:
+    options = tuple(option["value"] for option in field.options or ())
+    if value is False and "off" in options:
+        msg = f'{path}: YAML reads a bare off as false; write "off" in quotes.'
+        raise ToolConfigOverrideError(msg)
+    if not isinstance(value, str) or value not in options:
+        msg = f"{path}: expected one of {', '.join(options)}."
+        raise ToolConfigOverrideError(msg)
+
+
 def _validate_authored_override_value(
     field: ConfigField,
     value: object,
@@ -187,6 +197,10 @@ def _validate_authored_override_value(
 ) -> object:
     """Validate one authored override value against its declared config field type."""
     if value is None or value == AUTHORED_OVERRIDE_INHERIT:
+        return value
+
+    if field.type == "select":
+        _validate_select(field, value, full_path)
         return value
 
     if field.type in _TEXT_CONFIG_FIELD_TYPES:
@@ -326,8 +340,21 @@ def _run_authored_override_validator(
     validator: ToolAuthoredOverrideValidator,
 ) -> None:
     """Run one tool-specific authored-override validator against normalized overrides."""
+    if tool_name == "shell":
+        _validate_shell_sandbox_options(overrides)
     if overrides and validator == ToolAuthoredOverrideValidator.MCP:
         validate_mcp_agent_overrides(tool_name, overrides)
+
+
+def _validate_shell_sandbox_options(settings: Mapping[str, object]) -> None:
+    # Authored entries can be partial; validate again after layering defaults and dashboard settings.
+    if settings.get("local_sandbox") == "off" and settings.get("local_sandbox_network") not in (
+        None,
+        "off",
+        AUTHORED_OVERRIDE_INHERIT,
+    ):
+        msg = 'shell.local_sandbox_network must be "off" when local_sandbox is "off".'
+        raise ToolConfigOverrideError(msg)
 
 
 def sanitize_tool_init_overrides(
@@ -440,6 +467,10 @@ def _apply_tool_config_init_values(
             value = _coerce_number_tool_config_value(tool_name, field.name, value)
             if value is None:
                 continue
+        elif field.type == "select":
+            if value is None:
+                continue
+            _validate_select(field, value, f"{tool_name}.{field.name}")
         elif field.type == "boolean":
             value = _coerce_boolean_tool_config_value(tool_name, field.name, value)
         init_kwargs[field.name] = value
@@ -497,6 +528,8 @@ def _build_tool_config_init_kwargs(
         fields=fields,
         values=_tool_env_values(fields, init_kwargs, runtime_paths),
     )
+    if tool_name == "shell":
+        _validate_shell_sandbox_options({"local_sandbox": "off", **init_kwargs})
     if "base_dir" in init_kwargs and isinstance(init_kwargs["base_dir"], str):
         init_kwargs["base_dir"] = Path(init_kwargs["base_dir"])
     return init_kwargs
@@ -603,6 +636,12 @@ def offered_functions(
         return frozenset(name for name in enabled if tool_name_allowed(name, include=include, exclude=exclude))
 
     available = metadata.function_names or include
+    if (
+        metadata.name == "shell"
+        and available is not None
+        and (values.get("local_sandbox") == "off" or not (values.get("all") or values.get("enable_run_shell_command")))
+    ):
+        available = tuple(name for name in available if name != "run_unsandboxed_shell_command")
     functions = None if available is None else offered(available, validate=validate_filters)
     if not metadata.workspace_writers:
         return functions, metadata.executes_code

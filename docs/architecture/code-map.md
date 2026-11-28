@@ -587,6 +587,7 @@ Matrix sync callback
 | `shell/spill_receipt.py` | SDK- and filesystem-free recognition of shell output spill receipts |
 | `shell/output_capture.py` | Workspace output-file destination policy, completion validation, and atomic publication composing `SpoolCapture` |
 | `shell/background_log.py` | Bounded live log files, rotation/sweeping, and status trailers for auto-backgrounded shell runs |
+| `shell/local_sandbox.py` | Primary-local shell policy, child environment, and per-command resources for bubblewrap (`shell/_bwrap.py`) and Seatbelt (`shell/_seatbelt.py`) |
 | `shell/runner.py` | Registry-free foreground shell execution (`run_foreground`) and the shared `ActiveCommand` lifecycle helper |
 | `shell/registry.py` | Background shell process ownership (`ProcessRegistry`, `BackgroundProcess`), handle reservations, limits, and structured status/signal results |
 | `shell/background_scope.py` | Turn-scoped shell auto-backgrounding and remote cleanup tracking |

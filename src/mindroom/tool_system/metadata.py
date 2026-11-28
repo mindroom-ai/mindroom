@@ -242,6 +242,7 @@ def get_tool_by_name(
         extra_env_passthrough = init_kwargs.get("extra_env_passthrough")
         proxy_tool_init_overrides = dict(settings.tool_init_overrides or {})
         if tool_name == "shell":
+            init_kwargs["runs_in_worker"] = routed
             shell_path_prepend = init_kwargs.get("shell_path_prepend")
             if isinstance(shell_path_prepend, str):
                 proxy_tool_init_overrides["shell_path_prepend"] = shell_path_prepend

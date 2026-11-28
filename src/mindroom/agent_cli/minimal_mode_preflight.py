@@ -83,7 +83,7 @@ def minimal_mode_problems(
     ).worker_target
     return [
         *_shell_problems(config, runtime_paths, agent_name, worker_target),
-        *minimal_shell_problems(config, runtime_paths, agent_name),
+        *minimal_shell_problems(config, runtime_paths, agent_name, worker_target=worker_target),
     ]
 
 

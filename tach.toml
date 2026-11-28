@@ -502,6 +502,7 @@ expose = [
 [[modules]]
 path = "mindroom.agent_cli.shell_access"
 depends_on = [
+    "mindroom.tool_system.settings",
     "mindroom.agent_cli.shell_contract",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.placement",
@@ -13111,6 +13112,7 @@ visibility = [
     "mindroom.custom_tools.job",
     "mindroom.secret_request_cards",
     "mindroom.shell.policy",
+    "mindroom.tools.shell",
 ]
 
 [[modules]]
@@ -15175,8 +15177,30 @@ depends_on = ["mindroom.shell.process"]
 visibility = ["mindroom.api.sandbox_runner"]
 
 [[modules]]
+path = "mindroom.shell._bwrap"
+depends_on = []
+visibility = ["mindroom.shell.local_sandbox"]
+
+[[modules]]
+path = "mindroom.shell._seatbelt"
+depends_on = []
+visibility = ["mindroom.shell.local_sandbox"]
+
+[[modules]]
+path = "mindroom.shell.local_sandbox"
+depends_on = [
+    "mindroom.constants",
+    "mindroom.runtime_env_policy",
+    "mindroom.shell._bwrap",
+    "mindroom.shell._seatbelt",
+    "mindroom.vendor_telemetry",
+]
+visibility = ["mindroom.shell.runner", "mindroom.shell.registry", "mindroom.tools.shell"]
+
+[[modules]]
 path = "mindroom.shell.runner"
 depends_on = [
+    "mindroom.shell.local_sandbox",
     "mindroom.shell.output",
     "mindroom.shell.output_capture",
     "mindroom.shell.process",
@@ -15238,6 +15262,9 @@ depends_on = [
 [[modules]]
 path = "mindroom.tools.shell"
 depends_on = [
+    "mindroom.shell.local_sandbox",
+    "mindroom.shared_directories.tool_roots",
+    "mindroom.tool_jobs.control",
     "mindroom.constants",
     "mindroom.path_confinement",
     "mindroom.shell.background_log",

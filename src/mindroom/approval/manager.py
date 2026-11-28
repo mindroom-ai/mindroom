@@ -260,6 +260,7 @@ class ApprovalManager:
         agent_name: str,
         thread_id: str | None,
         grant_operation: ApprovalOperation | None,
+        explicit_confirmation: bool = False,
     ) -> ApprovalCardReservation | None:
         """Prepare the frozen card payload of one paused-reply call without creating delivery debt."""
         return await self._prepare_approval_card(
@@ -274,8 +275,9 @@ class ApprovalManager:
             requester_id=requester_id,
             approver_user_id=approver_user_id,
             expires_at_ns=expires_at_ns,
-            grant_operation=grant_operation,
+            grant_operation=None if explicit_confirmation else grant_operation,
             target_fields={
+                **({"explicit_confirmation": True} if explicit_confirmation else {}),
                 "continuation_id": continuation_id,
                 "continuation_generation": continuation_generation,
                 "tool_call_id": tool_call_id,
@@ -1029,12 +1031,13 @@ class ApprovalManager:
         thread_id: str | None,
         approver_user_id: str,
     ) -> tuple[str, ...]:
-        """Return the unexpired, unanswered, approvable cards one approver has in one conversation, scheduled calls aside."""
+        """Return the unanswered cards eligible for an auto-approve window sweep in this conversation."""
         return tuple(
             [
                 cast("str", card.card_event_id)
                 async for card in self._waiting_cards(room_id)
                 if card.owner_kind != "scheduled"
+                and not card.explicit_confirmation
                 and card.thread_id == thread_id
                 and card.approver_user_id == approver_user_id
                 and card.approvable

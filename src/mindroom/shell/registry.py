@@ -25,6 +25,7 @@ from mindroom.shell.runner import POST_EXIT_READER_GRACE_SECONDS, ActiveCommand,
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from mindroom.shell.local_sandbox import LocalSandboxPolicy
     from mindroom.shell.output_capture import ShellOutputCapture, ShellOutputDestination, ShellSpillPolicy
     from mindroom.shell.process import ManagedProcess
 
@@ -73,6 +74,7 @@ class BackgroundProcess:
     log_file: BackgroundLogFile | None = field(default=None, repr=False)
     stop_reason: StopReason | None = field(default=None, repr=False)
     monitor_task: asyncio.Task[None] | None = field(default=None, repr=False)
+    sandbox_cleanup: Callable[[], None] | None = field(default=None, repr=False)
 
     @property
     def process(self) -> asyncio.subprocess.Process:
@@ -146,6 +148,8 @@ def _kill_record(record: BackgroundProcess, *, stop_reason: StopReason | None = 
         record.finished = True
         record.finished_at = time.monotonic()
         record.return_code = record.managed.returncode
+    if record.sandbox_cleanup is not None:
+        record.sandbox_cleanup()
     record._finish_log(with_trailer=stop_reason is not None and was_running)
     if record.monitor_task is not None:
         record.monitor_task.cancel()
@@ -161,6 +165,7 @@ class _LaunchOptions(TypedDict, total=False):
     launch_failure_exits: bool
     max_runtime_seconds: float | None
     background_log: BackgroundLogPolicy | None
+    sandbox: LocalSandboxPolicy | None
 
 
 class ProcessRegistry:
@@ -258,6 +263,7 @@ class ProcessRegistry:
                 stderr=options.get("stderr", asyncio.subprocess.PIPE),
                 kill_group_after_exit=kill_group_after_exit,
                 launch_failure_exits=options.get("launch_failure_exits", False),
+                sandbox=options.get("sandbox"),
             )
             if isinstance(started, ShellRunResult):
                 return started
@@ -274,6 +280,7 @@ class ProcessRegistry:
         finally:
             if isinstance(started, ActiveCommand):
                 started.close_spill()
+                started.close_captures()
             if handle is not None:
                 self._reservations.discard(handle)
 
@@ -454,7 +461,10 @@ class ProcessRegistry:
             spool=active.spool,
             max_runtime_seconds=max_runtime_seconds,
             log_file=log_file,
+            sandbox_cleanup=active.sandbox_cleanup,
         )
+        active.sandbox_cleanup = None
+        active.output_capture = None
         monitor_task = asyncio.create_task(self._monitor_process(record, active.stdout_reader, active.stderr_reader))
         record.monitor_task = monitor_task
         self._records[handle] = record
@@ -466,8 +476,7 @@ class ProcessRegistry:
             try:
                 await active.cancel_and_cleanup()
             finally:
-                if log_file is not None:
-                    log_file.finish()
+                _kill_record(record)
             with contextlib.suppress(asyncio.CancelledError):
                 await monitor_task
             raise
@@ -555,4 +564,6 @@ class ProcessRegistry:
                 record.finished_at = time.monotonic()
                 record.return_code = managed.returncode
             finally:
+                if record.sandbox_cleanup is not None:
+                    record.sandbox_cleanup()
                 record._finish_log()

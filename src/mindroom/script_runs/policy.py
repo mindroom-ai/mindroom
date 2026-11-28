@@ -226,4 +226,6 @@ def _grantable(context: ToolRuntimeContext, function: ToolFunction) -> bool:
     A script's call answers the script, never a run, so it cannot make one that stops the run.
     """
     run_filter = context.tool_function_filter
-    return not function.controls_run and (run_filter is None or run_filter(function))
+    return not (function.controls_run or function.require_explicit_approval) and (
+        run_filter is None or run_filter(function)
+    )

@@ -5949,6 +5949,58 @@
       "agent_override_fields": [
         {
           "authored_override": true,
+          "default": "off",
+          "description": "Limit a primary-local shell with bubblewrap on Linux or Seatbelt on macOS; worker shells are unchanged.",
+          "env": [],
+          "label": "Local OS Sandbox",
+          "name": "local_sandbox",
+          "options": [
+            {
+              "label": "Off",
+              "value": "off"
+            },
+            {
+              "label": "Read-only",
+              "value": "read_only"
+            },
+            {
+              "label": "Workspace write",
+              "value": "workspace_write"
+            }
+          ],
+          "placeholder": null,
+          "required": false,
+          "type": "select",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": "off",
+          "description": "Network access for the local OS sandbox. Broker-only requires egress_credentials and a running broker.",
+          "env": [],
+          "label": "Local Sandbox Network",
+          "name": "local_sandbox_network",
+          "options": [
+            {
+              "label": "Off",
+              "value": "off"
+            },
+            {
+              "label": "Egress broker only",
+              "value": "broker_only"
+            },
+            {
+              "label": "Full",
+              "value": "full"
+            }
+          ],
+          "placeholder": null,
+          "required": false,
+          "type": "select",
+          "validation": null
+        },
+        {
+          "authored_override": true,
           "default": null,
           "description": "Extra env var names or glob patterns exposed to shell execution for this agent only.",
           "env": [],
@@ -5977,6 +6029,58 @@
       "auth_provider": null,
       "category": "development",
       "config_fields": [
+        {
+          "authored_override": true,
+          "default": "off",
+          "description": "Limit a primary-local shell with bubblewrap on Linux or Seatbelt on macOS; worker shells are unchanged.",
+          "env": [],
+          "label": "Local OS Sandbox",
+          "name": "local_sandbox",
+          "options": [
+            {
+              "label": "Off",
+              "value": "off"
+            },
+            {
+              "label": "Read-only",
+              "value": "read_only"
+            },
+            {
+              "label": "Workspace write",
+              "value": "workspace_write"
+            }
+          ],
+          "placeholder": null,
+          "required": false,
+          "type": "select",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": "off",
+          "description": "Network access for the local OS sandbox. Broker-only requires egress_credentials and a running broker.",
+          "env": [],
+          "label": "Local Sandbox Network",
+          "name": "local_sandbox_network",
+          "options": [
+            {
+              "label": "Off",
+              "value": "off"
+            },
+            {
+              "label": "Egress broker only",
+              "value": "broker_only"
+            },
+            {
+              "label": "Full",
+              "value": "full"
+            }
+          ],
+          "placeholder": null,
+          "required": false,
+          "type": "select",
+          "validation": null
+        },
         {
           "authored_override": false,
           "default": null,
@@ -6052,7 +6156,8 @@
       "executes_code": true,
       "file_access": "unconfined",
       "function_names": [
-        "run_shell_command"
+        "run_shell_command",
+        "run_unsandboxed_shell_command"
       ],
       "helper_text": null,
       "icon": "Terminal",

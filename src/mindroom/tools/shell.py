@@ -27,8 +27,16 @@ from mindroom.runtime_env_policy import (
     SHELL_NON_INTERACTIVE_ENV_DEFAULTS,
     strip_authenticated_proxy_env,
 )
+from mindroom.shared_directories.tool_roots import no_shared_directory_roots
 from mindroom.shell.background_log import BackgroundLogPolicy
 from mindroom.shell.background_scope import current_shell_background_scope
+from mindroom.shell.local_sandbox import (
+    LocalSandboxError,
+    LocalSandboxMode,
+    LocalSandboxNetwork,
+    LocalSandboxPolicy,
+    local_sandbox_environment,
+)
 from mindroom.shell.output_capture import ShellOutputDestination, ShellSpillPolicy
 from mindroom.shell.policy import (
     default_run_timeout_seconds,
@@ -43,6 +51,7 @@ from mindroom.shell.supervisor import (
 )
 from mindroom.terminal.lines import PROMPT_COMMAND
 from mindroom.terminal.session import TerminalError, TerminalLaunch
+from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import (
     ConfigField,
@@ -61,8 +70,12 @@ from mindroom.tool_system.output_files import (
 )
 from mindroom.tool_system.progress import report_tool_metadata, report_tool_progress, structured_result_requested
 from mindroom.tool_system.registration import register_tool_with_metadata
-from mindroom.tool_system.tool_environment import ToolEnvironment, current_tool_environment
-from mindroom.tool_system.tool_function import ToolOutcome
+from mindroom.tool_system.tool_environment import (
+    ToolEnvironment,
+    current_primary_shell_broker_environment,
+    current_tool_environment,
+)
+from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
 from mindroom.tool_system.tool_schema import closed_parameters
 from mindroom.vendor_telemetry import vendor_telemetry_env_values
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
@@ -70,6 +83,7 @@ from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - t
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
+    from mindroom.shared_directories.tool_roots import SharedDirectoryRoot
     from mindroom.shell.background_scope import ShellBackgroundScope
     from mindroom.shell.runner import ShellRunResult
     from mindroom.tool_system.tool_function import ToolFunction
@@ -151,6 +165,40 @@ _NO_WORKER_ERROR = (
 
 # A stopped command registers no handle, so every call shares one namespace.
 _SHELL_NAMESPACE = "shell"
+_LOCAL_SANDBOX_FIELDS = (
+    ConfigField(
+        name="local_sandbox",
+        label="Local OS Sandbox",
+        type="select",
+        required=False,
+        default="off",
+        options=[
+            {"value": name, "label": label}
+            for name, label in (
+                ("off", "Off"),
+                ("read_only", "Read-only"),
+                ("workspace_write", "Workspace write"),
+            )
+        ],
+        description="Limit a primary-local shell with bubblewrap on Linux or Seatbelt on macOS; worker shells are unchanged.",
+    ),
+    ConfigField(
+        name="local_sandbox_network",
+        label="Local Sandbox Network",
+        type="select",
+        required=False,
+        default="off",
+        options=[
+            {"value": name, "label": label}
+            for name, label in (
+                ("off", "Off"),
+                ("broker_only", "Egress broker only"),
+                ("full", "Full"),
+            )
+        ],
+        description="Network access for the local OS sandbox. Broker-only requires egress_credentials and a running broker.",
+    ),
+)
 
 
 def _not_started(refusal: str) -> ToolOutcome:
@@ -379,6 +427,7 @@ def _shell_output_policies(*, allow_spill: bool) -> tuple[ShellOutputDestination
     icon="Terminal",
     icon_color="text-green-500",
     config_fields=[
+        *_LOCAL_SANDBOX_FIELDS,
         ConfigField(
             name="base_dir",
             label="Base Dir",
@@ -412,6 +461,7 @@ def _shell_output_policies(*, allow_spill: bool) -> tuple[ShellOutputDestination
         ),
     ],
     agent_override_fields=[
+        *_LOCAL_SANDBOX_FIELDS,
         ConfigField(
             name="extra_env_passthrough",
             label="Env Passthrough",
@@ -434,11 +484,12 @@ def _shell_output_policies(*, allow_spill: bool) -> tuple[ShellOutputDestination
     managed_init_args=(
         ToolManagedInitArg.RUNTIME_PATHS,
         ToolManagedInitArg.TOOL_OUTPUT_WORKSPACE_ROOT,
+        ToolManagedInitArg.SHARED_DIRECTORY_ROOTS,
         ToolManagedInitArg.IN_SANDBOX_REQUEST,
     ),
     dependencies=[],
     docs_url="https://docs.mindroom.chat/tools/execution-and-coding/#shell",
-    function_names=("run_shell_command",),
+    function_names=("run_shell_command", "run_unsandboxed_shell_command"),
 )
 def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its functions and its terminal
     """Return shell tools for command execution."""
@@ -453,13 +504,20 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             all: bool = False,  # noqa: A002
             extra_env_passthrough: str | None = None,
             shell_path_prepend: str | None = None,
+            local_sandbox: LocalSandboxMode = "off",
+            local_sandbox_network: LocalSandboxNetwork = "off",
             *,
             runtime_paths: RuntimePaths,
             tool_output_workspace_root: Path | None = None,
             allow_without_worker: bool = False,
             named_workers: bool = False,
             in_sandbox_request: bool = False,
+            runs_in_worker: bool = False,
+            shared_directory_roots: Callable[[], tuple[SharedDirectoryRoot, ...]] = no_shared_directory_roots,
         ) -> None:
+            if local_sandbox == "off" and local_sandbox_network != "off":
+                msg = 'local_sandbox_network must be "off" when local_sandbox is "off".'
+                raise ValueError(msg)
             self.base_dir: Path | None = Path(base_dir) if isinstance(base_dir, str) else base_dir
             # Beside a workdir, ``base_dir`` is the workdir; ``$MINDROOM_AGENT_WORKSPACE`` stays the workspace.
             self._beside_workdir = current_tool_workdir() is not None
@@ -475,10 +533,19 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             self._named_workers = named_workers
             self._in_worker = runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
             self._in_sandbox_request = in_sandbox_request
+            self._runs_in_worker = runs_in_worker
+            self._local_sandbox_active = (local_sandbox != "off") and not self._in_worker and not self._runs_in_worker
+            self._local_sandbox = local_sandbox
+            self._local_sandbox_network = local_sandbox_network
+            self._runtime_paths = runtime_paths
+            self._extra_env_passthrough = extra_env_passthrough
+            self._shared_directory_roots = shared_directory_roots
 
             tools: list[Callable[..., object]] = []
             if all or enable_run_shell_command:
                 tools.append(self.run_shell_command)
+                if self._local_sandbox_active:
+                    tools.append(self.run_unsandboxed_shell_command)
 
             super().__init__(name="shell_tools", tools=tools)
 
@@ -511,8 +578,27 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
 
         def offered_function(self, function: ToolFunction) -> ToolFunction:
             """Describe ``run_shell_command`` with where and how it runs, offering named workers only where it may."""
+            if function.name == "run_unsandboxed_shell_command":
+                return replace(
+                    function,
+                    gate=ToolGate.CONFIRM,
+                    require_explicit_approval=True,
+                    offer_background_after=False,
+                    offer_output_path=False,
+                    parameters=closed_parameters(self.run_unsandboxed_shell_command, function.parameters),
+                )
+            read_only = self._local_sandbox_active and self._local_sandbox == "read_only"
             cwd_note = _WORKDIR_CWD_NOTE if self._beside_workdir else _WORKSPACE_CWD_NOTE
+            if self._local_sandbox_active and not self._beside_workdir:
+                cwd_note = "CWD is your agent workspace (`$MINDROOM_AGENT_WORKSPACE`)."
             notes = (cwd_note, _WORKING_METHOD_NOTE) if self.base_dir is not None else (_WORKING_METHOD_NOTE,)
+            if self._local_sandbox_active:
+                notes = (
+                    *notes,
+                    f"Local sandbox: {self._local_sandbox}; network: {self._local_sandbox_network}. "
+                    "Keep servers in the command; sandbox resources end when it does. "
+                    "Request run_unsandboxed_shell_command with a clear justification only when wider host access is needed.",
+                )
             hidden = (
                 () if self._named_workers else ("worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only")
             )
@@ -524,7 +610,34 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 description="\n\n".join(
                     (function.description or "", *notes, *((_NAMED_WORKERS_NOTE,) if self._named_workers else ())),
                 ).strip(),
+                offer_output_path=not read_only,
                 parameters=closed_parameters(self.run_shell_command, {**function.parameters, "properties": properties}),
+            )
+
+        def _sandbox_policy(self) -> LocalSandboxPolicy:
+            paths = self._runtime_paths
+            if self._resolved_workspace_dir is None:
+                msg = "The local shell sandbox needs an agent workspace."
+                raise LocalSandboxError(msg)
+            deny = (paths.config_path, paths.env_path)
+            if paths.control_state_root is not None:
+                deny = (*deny, paths.control_state_root)
+            broker = (
+                current_primary_shell_broker_environment().applied({}, {})
+                if self._local_sandbox_network != "off"
+                else None
+            )
+            return LocalSandboxPolicy(
+                mode=self._local_sandbox,
+                network=self._local_sandbox_network,
+                workspace=self._resolved_workspace_dir,
+                host_home=Path(paths.process_env.get("HOME") or Path.home()),
+                storage_root=paths.storage_root,
+                config_dir=paths.config_dir,
+                workdir_root=self._resolved_base_dir if self._beside_workdir else None,
+                deny_paths=deny,
+                broker_env=broker,
+                shared_roots=tuple((root.path, root.writable) for root in self._shared_directory_roots()),
             )
 
         def _command_env(
@@ -589,6 +702,8 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             there, None for this one's.
             The shell marks each prompt, which ``terminal_write(action="run")`` waits for (``mindroom.terminal.lines``).
             """
+            if self._local_sandbox_active:
+                raise TerminalError(400, "A local sandboxed shell cannot start a persistent terminal.")
             env = self._command_env(process_environ, interactive=True)
             env.update(TERM="xterm-256color", PROMPT_COMMAND=PROMPT_COMMAND, INPUTRC="/dev/null")
             return TerminalLaunch(
@@ -609,6 +724,9 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             as raw bytes (`mindroom-agent workers run`) on pipes of its own. ``process_environ`` is as for
             ``terminal_launch``. Arguments the call cannot take raise ``ValueError`` or ``TypeError``.
             """
+            if self._local_sandbox_active:
+                msg = "Use run_shell_command to execute in the local sandbox."
+                raise ValueError(msg)
             call = inspect.signature(self.run_shell_command).bind(*args, **kwargs).arguments
             timeout = call.get("timeout")
             _validate_shell_timeout(timeout)
@@ -656,9 +774,10 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             bg_scope: ShellBackgroundScope | None,
             timeout: int | None,
             log_root: Path | None,
+            local_policy: LocalSandboxPolicy | None,
         ) -> Callable[..., Awaitable[ShellRunResult]]:
             background_log = self._background_log_policy(log_root) if bg_scope is not None else None
-            if self._supervisor_socket is not None:
+            if self._supervisor_socket is not None and local_policy is None:
                 return functools.partial(
                     run_command_via_supervisor,
                     self._supervisor_socket,
@@ -675,8 +794,9 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                     stdin=subprocess.DEVNULL,
                     max_runtime_seconds=timeout,
                     background_log=background_log,
+                    sandbox=local_policy,
                 )
-            return functools.partial(run_foreground, stdin=subprocess.DEVNULL)
+            return functools.partial(run_foreground, stdin=subprocess.DEVNULL, sandbox=local_policy)
 
         async def run_shell_command(
             self,
@@ -725,44 +845,158 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                     or mount_read_only is True
                 ),
             )
+            read_only = self._local_sandbox_active and self._local_sandbox == "read_only"
+            request = active_tool_output_file_request()
             if refusal is not None:
-                return _not_started(refusal)
-            subprocess_env = self._command_env(self._process_environ)
+                result = _not_started(refusal)
+                return ToolOutputFileHandled(result) if read_only and request is not None else result
+            if read_only and request is not None and request.path is not None:
+                return ToolOutputFileHandled(
+                    _not_started("Error: mindroom_output_path is not available in read_only mode."),
+                )
+            try:
+                policy = self._sandbox_policy() if self._local_sandbox_active else None
+                if policy is None:
+                    subprocess_env = self._command_env(self._process_environ)
+                else:
+                    subprocess_env = local_sandbox_environment(
+                        self._base_process_env,
+                        policy=policy,
+                        extra_env_passthrough=self._extra_env_passthrough,
+                        path_prepend=_shell_path_prepend_entries(self._shell_path_prepend),
+                    )
+            except (OSError, LocalSandboxError) as exc:
+                refusal = _not_started(f"Error: {exc}")
+                return ToolOutputFileHandled(refusal) if read_only and request is not None else refusal
+            result = await self._run_command(
+                args,
+                tail,
+                timeout,
+                workdir,
+                subprocess_env,
+                local_policy=policy,
+                no_workspace_writes=read_only,
+                named_worker=worker is not None,
+                mount_read_only=bool(mount_read_only),
+                inline_only=False,
+            )
+            if read_only and request is not None and not isinstance(result, ToolOutputFileHandled):
+                return ToolOutputFileHandled(result)
+            return result
+
+        async def run_unsandboxed_shell_command(
+            self,
+            args: str | list[str],
+            justification: str,
+            tail: int = 100,
+            timeout: int | None = None,  # noqa: ASYNC109
+            workdir: str | None = None,
+        ) -> str | ToolOutcome | ToolOutputFileHandled:
+            """Run one command with host access, only after the user explicitly approves this exact call.
+
+            Args:
+                args: Shell command string or argv list.
+                justification: Why this exact command needs host access outside the sandbox.
+                tail: Output lines to return.
+                timeout: Stop after this many seconds, bounded by the foreground limit.
+                workdir: Existing directory for this call.
+
+            Returns:
+                The command output or an error message.
+
+            """
+            if self._refuse_commands:
+                return _not_started(_NO_WORKER_ERROR)
+            if not self._local_sandbox_active or job_owns_execution():
+                return _not_started(
+                    "Error: Unsandboxed shell escalation is available only inline with a local sandbox.",
+                )
+            if not isinstance(justification, str) or not justification.strip():
+                return _not_started("Error: Provide a non-blank justification for unsandboxed execution.")
+            return await self._run_command(
+                args,
+                tail,
+                timeout,
+                workdir,
+                self._command_env(self._process_environ),
+                local_policy=None,
+                no_workspace_writes=False,
+                named_worker=False,
+                mount_read_only=False,
+                inline_only=True,
+            )
+
+        async def _run_command(
+            self,
+            args: str | list[str],
+            tail: int,
+            timeout: int | None,  # noqa: ASYNC109
+            workdir: str | None,
+            subprocess_env: dict[str, str],
+            *,
+            local_policy: LocalSandboxPolicy | None,
+            no_workspace_writes: bool,
+            named_worker: bool,
+            mount_read_only: bool,
+            inline_only: bool,
+        ) -> str | ToolOutcome | ToolOutputFileHandled:
             try:
                 command_args = normalize_shell_args(args)
                 _validate_shell_timeout(timeout)
-                cwd = self._resolve_workdir(workdir, subprocess_env)
+                # A sandboxed tilde never selects the host HOME as cwd.
+                cwd_env = {"HOME": str(local_policy.workspace)} if local_policy else subprocess_env
+                cwd = self._resolve_workdir(workdir, cwd_env)
             except ValueError as exc:
                 refused = _not_started(f"Error: {exc}")
                 # Structured workflow calls need the not-started metadata in the result.
-                if worker is not None and not structured_result_requested():
+                if named_worker and not structured_result_requested():
                     raise
                 return refused
             argv = _shell_subprocess_args(command_args, subprocess_env)
             log_root = self._resolved_workspace_dir or self._resolved_base_dir
-            read_only = mount_read_only or (log_root is not None and not _shell_directory_writable(log_root))
+            read_only = (
+                no_workspace_writes
+                or mount_read_only
+                or (log_root is not None and not _shell_directory_writable(log_root))
+            )
             output_destination, spill_policy = _shell_output_policies(allow_spill=not read_only)
-            scope = current_shell_background_scope()
+            scope = None if inline_only else current_shell_background_scope()
             wait_limit = default_run_timeout_seconds()
             bg_scope = scope if scope is not None and (timeout is None or timeout > wait_limit) else None
             if read_only or (bg_scope is not None and log_root is not None and not _shell_log_dirs_writable(log_root)):
                 log_root = None
-            result = await self._command_runner(bg_scope=bg_scope, timeout=timeout, log_root=log_root)(
+            runner = (
+                functools.partial(run_foreground, stdin=subprocess.DEVNULL, kill_group_after_exit=True)
+                if inline_only
+                else self._command_runner(
+                    bg_scope=bg_scope,
+                    timeout=timeout,
+                    log_root=log_root,
+                    local_policy=local_policy,
+                )
+            )
+            result = await runner(
                 argv=argv,
                 env=subprocess_env,
                 cwd=cwd,
                 tail=tail,
-                timeout=wait_limit if bg_scope is not None else shell_call_timeout(timeout),
+                timeout=(
+                    min(timeout or wait_limit, wait_limit)
+                    if inline_only
+                    else wait_limit
+                    if bg_scope is not None
+                    else shell_call_timeout(timeout)
+                ),
                 on_progress=report_tool_progress,
                 output_destination=output_destination,
                 spill_policy=spill_policy,
-                launch_failure_exits=worker is not None,
+                launch_failure_exits=named_worker,
             )
             if bg_scope is not None and result.handle is not None:
                 bg_scope.had_backgrounded = True
             if result.return_code is not None:
                 report_tool_metadata(exit_code=result.return_code)
-            if worker is not None and result.execution_error:
+            if named_worker and result.execution_error:
                 raise ValueError(result.message)
             value: str | ToolOutcome = (
                 ToolOutcome(

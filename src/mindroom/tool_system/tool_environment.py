@@ -92,6 +92,7 @@ def git_config_env(env: Mapping[str, str], entries: Iterable[tuple[str, str]]) -
     return block
 
 
+_PRIMARY_BROKER: ContextVar[ToolEnvironment | None] = ContextVar("primary_shell_broker", default=None)
 _COLLECTED: ContextVar[ToolEnvironment | None] = ContextVar("mindroom_tool_environment", default=None)
 
 
@@ -103,6 +104,21 @@ def collected_tool_environment(environment: ToolEnvironment) -> Iterator[None]:
         yield
     finally:
         _COLLECTED.reset(token)
+
+
+@contextmanager
+def collected_primary_shell_broker_environment(environment: ToolEnvironment) -> Iterator[None]:
+    """Keep the broker's trusted overlay separate from the rest of this call's environment."""
+    token = _PRIMARY_BROKER.set(environment)
+    try:
+        yield
+    finally:
+        _PRIMARY_BROKER.reset(token)
+
+
+def current_primary_shell_broker_environment() -> ToolEnvironment:
+    """Return only the primary egress broker's environment for this call."""
+    return _PRIMARY_BROKER.get() or ToolEnvironment()
 
 
 def current_tool_environment() -> ToolEnvironment:
