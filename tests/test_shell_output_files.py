@@ -28,7 +28,6 @@ from mindroom.shell import output_capture
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.shell.output import ShellOutputBuffer, SpoolCapture
 from mindroom.shell.output_capture import (
-    PublishedShellSpill,
     ShellOutputDestination,
     ShellOutputSpill,
     ShellSpillPolicy,
@@ -833,13 +832,13 @@ def test_would_cap_matches_first_buffer_loss(chunks: list[str], max_lines: int, 
     for chunk in chunks[:-1]:
         assert not buffer.would_cap(chunk)
         buffer.append(chunk)
-        assert not buffer.capped
+        assert not buffer._capped
     before = buffer.text()
     assert buffer.would_cap(chunks[-1])
-    assert not buffer.capped
+    assert not buffer._capped
     assert buffer.text() == before
     buffer.append(chunks[-1])
-    assert buffer.capped
+    assert buffer._capped
 
 
 @pytest.mark.asyncio
@@ -933,8 +932,8 @@ def test_tiny_spill_receipt_keeps_its_label_and_can_still_be_routed() -> None:
     """When only the mandatory receipt fits, retain the label so a worker can translate the path."""
     path = Path(f"mindroom_tool_outputs/shell-spill-{'a' * 32}.txt")
     status = "Exit code 7"
-    spill = PublishedShellSpill(path, threshold=1, truncated_at="64 MiB")
-    receipt = spill.bound_preview(f"{status}\n{'x' * 500}", status=status)
+    spill = output_capture._PublishedShellSpill(path, threshold=1, truncated_at="64 MiB")
+    receipt = spill.render_preview(f"{status}\n{'x' * 500}", status=status)
     assert receipt == f"{status}\n[First 64 MiB saved to {path}]"
     assert (
         format_named_shell_spill(
@@ -1054,7 +1053,7 @@ async def test_spill_cap_is_combined_and_does_not_split_utf8(tmp_path: Path) -> 
         receipt = await spill.publish()
         (saved,) = (tmp_path / "mindroom_tool_outputs").iterdir()
         assert receipt is not None
-        assert receipt.hint.startswith(f"First 18 bytes saved to mindroom_tool_outputs/{saved.name}")
+        assert receipt.render_preview("tail").startswith(f"[First 18 bytes saved to mindroom_tool_outputs/{saved.name}")
         assert saved.read_text() == "é\nx\nStderr:\nerr"
     finally:
         spill.close()
@@ -1273,7 +1272,7 @@ async def test_adoption_disables_spill_even_if_not_yet_active(
         assert record is not None
         assert record.monitor_task is not None
         await asyncio.wait_for(asyncio.shield(record.monitor_task), timeout=5)
-        assert record.stdout_buf.capped
+        assert record.stdout_buf._capped
         assert "y" in record.stdout_buf.text()
         assert len(files) == 2 * cap_before_adoption
         assert not (tmp_path / "mindroom_tool_outputs").exists()

@@ -61,7 +61,7 @@ class ShellOutputBuffer:
     last_append: int = 0
 
     @property
-    def capped(self) -> bool:
+    def _capped(self) -> bool:
         """Return whether the buffer has dropped output at either hard limit."""
         return self.bytes_capped or self.lines_capped
 
@@ -438,7 +438,7 @@ def _count_capped_read(
     capped_reads: int,
 ) -> tuple[int, int]:
     """Update rotating-stream counters once output is capped without an active capture."""
-    if buf.capped and (capture is None or capture.truncated) and not stream.at_eof():
+    if buf._capped and (capture is None or capture.truncated) and not stream.at_eof():
         capped_bytes += chunk_len
         if chunk_len < _CAPPED_STREAM_SMALL_READ_BYTES or capped_bytes >= _CAPPED_STREAM_BULK_FREE_BYTES:
             capped_reads += 1

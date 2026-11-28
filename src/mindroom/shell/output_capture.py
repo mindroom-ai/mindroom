@@ -198,7 +198,7 @@ def _utf8_size(text: str) -> int:
 
 
 @dataclass(frozen=True)
-class PublishedShellSpill:
+class _PublishedShellSpill:
     """A saved file whose receipt takes priority over output when bounding the inline preview."""
 
     path: Path
@@ -206,7 +206,7 @@ class PublishedShellSpill:
     truncated_at: str | None
 
     @property
-    def hint(self) -> str:
+    def _hint(self) -> str:
         """Link to complete or capped output, with suggestions for reading it."""
         return self._summary + _SPILL_INSPECT
 
@@ -218,9 +218,9 @@ class PublishedShellSpill:
     def render_preview(self, message: str, *, status: str = "") -> str:
         """Place the receipt before stdout/stderr and their notices, directly after any status."""
         prefix = f"{status}\n" if status else ""
-        return self.bound_preview(f"{prefix}[{self.hint}]\n{message.removeprefix(prefix)}", status=status)
+        return self._bound_preview(f"{prefix}[{self._hint}]\n{message.removeprefix(prefix)}", status=status)
 
-    def bound_preview(
+    def _bound_preview(
         self,
         message: str,
         *,
@@ -231,7 +231,7 @@ class PublishedShellSpill:
         if measure(message) <= self.threshold:
             return message
         prefix = f"{status}\n" if status else ""
-        header = f"{prefix}[Inline preview clipped. {self.hint}]"
+        header = f"{prefix}[Inline preview clipped. {self._hint}]"
         room = self.threshold - measure(header)
         if room <= 0:
             # The labeled receipt is mandatory, even for a budget smaller than the path itself.
@@ -297,7 +297,7 @@ class ShellOutputSpill:
             self._spool.close()
             self._spool = None
 
-    async def publish(self) -> PublishedShellSpill | None:
+    async def publish(self) -> _PublishedShellSpill | None:
         """Transfer finished spools to the publisher; cancellation can't close them during a copy."""
         self._closed = True
         spool, self._spool = self._spool, None
@@ -305,13 +305,13 @@ class ShellOutputSpill:
             return None
         return await asyncio.shield(asyncio.to_thread(self._publish_and_close, spool))
 
-    def _publish_and_close(self, spool: SpoolCapture) -> PublishedShellSpill | None:
+    def _publish_and_close(self, spool: SpoolCapture) -> _PublishedShellSpill | None:
         try:
             return self._publish(spool)
         finally:
             spool.close()
 
-    def _publish(self, spool: SpoolCapture) -> PublishedShellSpill | None:
+    def _publish(self, spool: SpoolCapture) -> _PublishedShellSpill | None:
         if spool.stdout.error or spool.stderr.error:
             return None
         try:
@@ -342,7 +342,7 @@ class ShellOutputSpill:
             cap = self._policy.max_bytes
             mib = 1024 * 1024
             limit = f"{cap // mib} MiB" if cap % mib == 0 else f"{cap} bytes"
-        return PublishedShellSpill(saved_path, self._policy.auto_save_threshold_bytes, limit)
+        return _PublishedShellSpill(saved_path, self._policy.auto_save_threshold_bytes, limit)
 
 
 def _write_spill(spool: SpoolCapture, target: BinaryIO) -> None:
@@ -370,14 +370,14 @@ def format_named_shell_spill(
         return None
     path = Path(mount_dir, _SPILL_DIRECTORY, match["name"]) if mount_dir is not None else Path(match["path"])
     text = f"{text[: match.start('path')]}{path}{text[match.end('path') :]}"
-    receipt = PublishedShellSpill(path, auto_save_threshold_bytes, match["limit"])
+    receipt = _PublishedShellSpill(path, auto_save_threshold_bytes, match["limit"])
     leading = f"{worker_header}\n{match['header']}".removesuffix("\n")
-    return receipt.bound_preview(f"{worker_header}\n{text}", status=leading)
+    return receipt._bound_preview(f"{worker_header}\n{text}", status=leading)
 
 
 def bound_shell_spill_preview(text: str, *, max_bytes: int, measure: Callable[[str], int]) -> str | None:
     """Return a labeled spill result fitted to the caller's encoding, or None for ordinary output."""
     if (match := _SPILL_HINT_PATH.match(text)) is None:
         return None
-    receipt = PublishedShellSpill(Path(match["path"]), max_bytes, match["limit"])
-    return receipt.bound_preview(text, status=match["header"].removesuffix("\n"), measure=measure)
+    receipt = _PublishedShellSpill(Path(match["path"]), max_bytes, match["limit"])
+    return receipt._bound_preview(text, status=match["header"].removesuffix("\n"), measure=measure)
