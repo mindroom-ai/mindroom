@@ -13,6 +13,7 @@ from mindroom.history.types import (
     HistoryScope,
     ResolvedHistorySettings,
     ResolvedReplayPlan,
+    history_scope_state_from_metadata,
     owner_scope,
     replayed_summary_text,
 )
@@ -22,7 +23,7 @@ from mindroom.native_compaction import native_checkpoint_id
 from mindroom.token_counting.counts import count
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider
@@ -68,15 +69,23 @@ def _added_tokens(model: ModelProvider, messages: Sequence[Message]) -> int:
     return with_messages - model.request_tokens(ModelRequest(messages=()))
 
 
-def prompt_visible_history(session: ConversationSession, history_settings: ResolvedHistorySettings) -> list[Message]:
+def prompt_visible_history(
+    session: ConversationSession,
+    history_settings: ResolvedHistorySettings,
+    *,
+    pruned_tool_outputs: Mapping[str, int] | None = None,
+) -> list[Message]:
     """Return the stored history a request under ``history_settings`` replays for the scope owning ``session``."""
     policy = history_settings.policy
+    if pruned_tool_outputs is None:
+        pruned_tool_outputs = history_scope_state_from_metadata(session.metadata).pruned_tool_output_map()
     return scope_history_messages(
         session.runs,
         scope=owner_scope(session),
         num_history_runs=policy.num_history_runs,
         num_history_messages=policy.num_history_messages,
         max_tool_calls_from_history=history_settings.max_tool_calls_from_history,
+        pruned_tool_outputs=pruned_tool_outputs,
     )
 
 

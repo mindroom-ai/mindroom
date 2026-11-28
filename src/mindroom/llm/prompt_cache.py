@@ -91,7 +91,7 @@ class PromptCacheState:
         return self.status is PromptCacheStatus.COLD
 
     @property
-    def allows_prefix_mutation(self) -> bool:  # privata: ignore
+    def allows_prefix_mutation(self) -> bool:
         """Whether changing the prefix cannot throw away a potentially reusable cache."""
         return self.status in {PromptCacheStatus.COLD, PromptCacheStatus.DISABLED}
 

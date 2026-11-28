@@ -29,7 +29,7 @@ from mindroom.agent_loop.output_limit import output_limit_policy
 from mindroom.agent_loop.tools import failed_answer
 from mindroom.approval.receipt import approval_receipt_hook
 from mindroom.delegation.lifecycle import child_usage_hook
-from mindroom.history.message_content import prune_in_turn_tool_images
+from mindroom.history.message_content import has_in_turn_fallback, prune_in_turn_tool_images
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
 from mindroom.history.run_checkpoint import checkpoint_hooks
@@ -265,14 +265,6 @@ def _loop_hooks(
     )
 
 
-def _has_in_turn_fallback(messages: Sequence[Message]) -> bool:
-    """Return whether a fallback model already answered inside the current turn."""
-    return any(
-        not message.from_history and message.role == "assistant" and message.meta.fallback_model is not None
-        for message in messages
-    )
-
-
 def _prune_in_turn_tool_images_hook(model: ModelProvider) -> BeforeRequestHook:
     """Return a pre-request hook that batch-prunes older seen in-turn tool images.
 
@@ -283,7 +275,7 @@ def _prune_in_turn_tool_images_hook(model: ModelProvider) -> BeforeRequestHook:
 
     async def prune(state: LoopState) -> SendRequest:
         strict_thinking_prefix = model.capabilities.strict_thinking_prefix
-        if (strict_thinking_prefix is not None and strict_thinking_prefix(state.request())) or _has_in_turn_fallback(
+        if (strict_thinking_prefix is not None and strict_thinking_prefix(state.request())) or has_in_turn_fallback(
             state.messages,
         ):
             return SendRequest()

@@ -12,7 +12,7 @@ agent's scope, read or write summary rows directly:
   between the runs by ``seq``; replay is the scope's latest summary row and the
   runs it does not cover, and ``session.summary`` is derived from that row on read
 - the database owner's history state under ``MINDROOM_HISTORY_METADATA_KEY``: whether its next run
-  compacts first
+  compacts first and which tool outputs replay as placeholders
 
 Nothing else the summary rows already know is stored: the event ids compacted
 history represents are derived from them when seen ids are read. A metadata change
@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.history.run_visibility import replays_in_scope, run_in_scope
+from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
 from mindroom.history.types import (
     HistoryScope,
     HistoryScopeState,
@@ -43,6 +44,7 @@ from mindroom.history.types import (
     replayed_summary_text,
     with_force_compaction,  # noqa: F401 - re-export the metadata helper
     with_force_compaction_flag,
+    with_pruned_tool_outputs,
 )
 from mindroom.session_storage import summary_rows
 from mindroom.session_storage.lanes import run_session_storage_operation
@@ -268,6 +270,27 @@ def set_force_compaction(
     storage.update_metadata(session, change)
 
 
+def update_pruned_tool_outputs(
+    storage: ConversationStore,
+    *,
+    session: ConversationSession,
+    add_ids: Collection[str],
+    live_ids: Collection[str] | None = None,
+    version: int = PRUNED_TOOL_OUTPUT_VERSION,
+) -> dict[str, int]:
+    """Merge replay marks atomically; only forget ids known to be gone, not those a summary temporarily covers."""
+
+    def change(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
+        previous = history_scope_state_from_metadata(metadata).pruned_tool_output_map()
+        pruned = {**dict.fromkeys(add_ids, version), **previous}
+        if live_ids is not None:
+            pruned = {key: kept for key, kept in pruned.items() if key in live_ids}
+        return metadata if pruned == previous else with_pruned_tool_outputs(metadata, pruned)
+
+    storage.update_metadata(session, change)
+    return read_scope_state(session).pruned_tool_output_map()
+
+
 def _latest_summary_row(storage: ConversationStore, session: ConversationSession) -> tuple[int | None, str | None]:
     """Return the id of the owner scope's latest summary row and its text as replay reads it, or ``None`` for each."""
     latest = summary_rows.latest_row(storage, session_id=session.session_id, scope_key=owner_scope(session).key)
@@ -337,6 +360,7 @@ class FoldBasis:
     summary: str | None
     runs: tuple[AnyRunRecord, ...]
     covered: tuple[summary_rows.CoveredRun, ...]
+    pruned_tool_outputs: dict[str, int]
 
 
 def read_fold_basis(storage: ConversationStore, session: ConversationSession) -> FoldBasis | None:
@@ -360,6 +384,7 @@ def read_fold_basis(storage: ConversationStore, session: ConversationSession) ->
         summary=latest_summary,
         runs=tuple(runs),
         covered=covered,
+        pruned_tool_outputs=read_scope_state(stored).pruned_tool_output_map() if stored is not None else {},
     )
 
 

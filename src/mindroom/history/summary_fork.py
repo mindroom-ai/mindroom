@@ -18,7 +18,7 @@ from mindroom.llm.provider import ModelRequest
 from mindroom.llm.request_identity import cache_routing_digest, message_digest
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
     from pathlib import Path
 
     from mindroom.history.request_size import RequestSizer
@@ -100,6 +100,7 @@ def build_scope_fork(
     scope: HistoryScope,
     summary: ScopeSummary | None,
     runs: Sequence[AnyRunRecord],
+    pruned_tool_outputs: Mapping[str, int] | None = None,
 ) -> SummaryFork:
     """Build a turn-less whole-history fork candidate covering ``summary`` and ``runs``."""
     history = scope_history_messages(
@@ -108,6 +109,7 @@ def build_scope_fork(
         num_history_runs=None,
         num_history_messages=None,
         max_tool_calls_from_history=None,
+        pruned_tool_outputs=pruned_tool_outputs,
     )
     messages = (*system_messages, *request_layout(summary=summary, history=history))
     return SummaryFork(
@@ -125,6 +127,7 @@ def holds_fold_basis(
     basis_summary: str | None,
     basis_runs: Sequence[AnyRunRecord],
     scope: HistoryScope,
+    pruned_tool_outputs: Mapping[str, int] | None = None,
 ) -> bool:
     """Return whether ``history`` carries the exact scope summary and messages of ``basis_runs``."""
     scope_summaries = [message for message in history if is_scope_summary(message)]
@@ -146,6 +149,7 @@ def holds_fold_basis(
         num_history_runs=None,
         num_history_messages=None,
         max_tool_calls_from_history=None,
+        pruned_tool_outputs=pruned_tool_outputs,
     )
     return len(non_summary) == len(expected) and all(
         (digest := message_digest(actual)) is not None and digest == message_digest(target)

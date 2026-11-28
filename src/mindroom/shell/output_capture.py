@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import json
 import os
-import re
 import shutil
 import uuid
 from bisect import bisect_right
@@ -18,6 +17,7 @@ from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.path_confinement import open_directory_within_root, open_regular_file_at
 from mindroom.shell.background_log import sweep_generated_output
 from mindroom.shell.output import SpoolCapture, format_shell_completion
+from mindroom.shell.spill_receipt import SPILL_DIRECTORY, SPILL_HINT_PATH, SPILL_INSPECT, SPILL_NAME
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -25,16 +25,7 @@ if TYPE_CHECKING:
 
     from mindroom.shell.output import ShellOutputBuffer
 
-_SPILL_DIRECTORY = "mindroom_tool_outputs"
-_SPILL_NAME = re.compile(r"shell-spill-[0-9a-f]{32}\.txt")
-_SPILL_INSPECT = " (inspect in parts with read_file offset/limit or grep/sed)."
 _SPILL_STDERR_HEADER = b"Stderr:\n"
-_SPILL_HINT_PATH = re.compile(
-    r"(?P<header>(?:\[worker: [^\n]*\]\n)?(?:(?:Exit code -?[0-9]+|Stopped after [0-9.e+-]+s\.)\n)?)"
-    r"\[(?:Inline preview clipped\. )?(?:Full output|First (?P<limit>[0-9]+ (?:MiB|bytes))) saved to "
-    rf"(?P<path>(?:[^\n]*/)?{_SPILL_DIRECTORY}/(?P<name>{_SPILL_NAME.pattern}))"
-    rf"(?:{re.escape(_SPILL_INSPECT)})?\](?=\n|\Z)",
-)
 
 
 @dataclass(frozen=True)
@@ -208,7 +199,7 @@ class _PublishedShellSpill:
     @property
     def _hint(self) -> str:
         """Link to complete or capped output, with suggestions for reading it."""
-        return self._summary + _SPILL_INSPECT
+        return self._summary + SPILL_INSPECT
 
     @property
     def _summary(self) -> str:
@@ -237,7 +228,7 @@ class _PublishedShellSpill:
             # The labeled receipt is mandatory, even for a budget smaller than the path itself.
             return f"{prefix}[{self._summary}]"
         output = message.removeprefix(prefix)
-        if match := _SPILL_HINT_PATH.match(output):
+        if match := SPILL_HINT_PATH.match(output):
             output = output[match.end() :].removeprefix("\n")
         # Both UTF-8 and JSON use at least one byte per character. Search for the longest whole-character suffix.
         count = bisect_right(
@@ -318,7 +309,7 @@ class ShellOutputSpill:
             root = Path(self._policy.workspace_root).expanduser().absolute()
         except (OSError, RuntimeError):
             return None
-        relative = Path(_SPILL_DIRECTORY, f"shell-spill-{uuid.uuid4().hex}.txt")
+        relative = Path(SPILL_DIRECTORY, f"shell-spill-{uuid.uuid4().hex}.txt")
         try:
             with open_directory_within_root(root, relative.parent, create=True) as directory_fd:
                 name = relative.name
@@ -333,7 +324,7 @@ class ShellOutputSpill:
                     raise
                 finally:
                     os.close(fd)
-                sweep_generated_output(directory_fd, name_pattern=_SPILL_NAME, active_names={name})
+                sweep_generated_output(directory_fd, name_pattern=SPILL_NAME, active_names={name})
         except (OSError, ValueError):
             return None
         saved_path = root / relative if self._policy.tools_use_workdir else relative
@@ -366,9 +357,9 @@ def format_named_shell_spill(
     auto_save_threshold_bytes: int,
 ) -> str | None:
     """Budget the preview again after a named worker adds its header and workspace path prefix."""
-    if (match := _SPILL_HINT_PATH.match(text)) is None:
+    if (match := SPILL_HINT_PATH.match(text)) is None:
         return None
-    path = Path(mount_dir, _SPILL_DIRECTORY, match["name"]) if mount_dir is not None else Path(match["path"])
+    path = Path(mount_dir, SPILL_DIRECTORY, match["name"]) if mount_dir is not None else Path(match["path"])
     text = f"{text[: match.start('path')]}{path}{text[match.end('path') :]}"
     receipt = _PublishedShellSpill(path, auto_save_threshold_bytes, match["limit"])
     leading = f"{worker_header}\n{match['header']}".removesuffix("\n")
@@ -377,7 +368,7 @@ def format_named_shell_spill(
 
 def bound_shell_spill_preview(text: str, *, max_bytes: int, measure: Callable[[str], int]) -> str | None:
     """Return a labeled spill result fitted to the caller's encoding, or None for ordinary output."""
-    if (match := _SPILL_HINT_PATH.match(text)) is None:
+    if (match := SPILL_HINT_PATH.match(text)) is None:
         return None
     receipt = _PublishedShellSpill(Path(match["path"]), max_bytes, match["limit"])
     return receipt._bound_preview(text, status=match["header"].removesuffix("\n"), measure=measure)

@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING
 
 from mindroom.history.replay import current_summary_text
 from mindroom.history.summary_message import compaction_summary_message
-from mindroom.history.types import NativeHistory
+from mindroom.history.tool_pruning import is_prunable_tool_output
+from mindroom.history.types import NativeHistory, history_scope_state_from_metadata
 from mindroom.native_compaction import recorded_native_settings, request_replay_basis
 
 if TYPE_CHECKING:
@@ -49,6 +50,7 @@ def configure_native_history(
         and threshold is not None
         and limit is not None
         and static_tokens < threshold < limit
+        and not _has_projected_tool_outputs(session, runs)
     )
     native = history_route.native_compaction_settings(
         threshold=threshold if enabled else None,
@@ -59,6 +61,15 @@ def configure_native_history(
         summary = current_summary_text(session) if session is not None else None
         native = replace(native, basis=request_replay_basis(summary, runs, native.route))
     return NativeHistory(native_compaction=native, portable_replay=limit is not None)
+
+
+def _has_projected_tool_outputs(session: ConversationSession | None, runs: Sequence[AnyRunRecord]) -> bool:
+    if session is None:
+        return False
+    pruned = history_scope_state_from_metadata(session.metadata).pruned_tool_output_map()
+    return bool(pruned) and any(
+        message.id in pruned and is_prunable_tool_output(message) for run in runs for message in run.messages
+    )
 
 
 def restore_native_history(
