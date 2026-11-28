@@ -41,8 +41,8 @@ def minimal_bash_toolkit(
     """Project the agent's shell function into one provider-visible Bash function.
 
     The required execution owner retains the canonical prepared call, approval
-    state, hooks, operation mutex and dispatch-window lifetimes. There is
-    intentionally no raw-worker or ordinary-proxy fallback here.
+    state, hooks, and dispatch-window lifetimes. There is intentionally no
+    raw-worker or ordinary-proxy fallback here.
     """
 
     async def bash(

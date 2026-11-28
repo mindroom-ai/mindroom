@@ -13286,7 +13286,6 @@ depends_on = [
     "mindroom.llm",
     "mindroom.tool_system.invocation",
     "mindroom.tool_system.tool_function",
-    "mindroom.background_tasks",
     "mindroom.workers.named",
 ]
 

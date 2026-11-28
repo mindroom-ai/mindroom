@@ -112,6 +112,7 @@ async def test_direct_delegation_does_not_infer_success_from_unretained_text(tmp
         result = await tools.run_subagent(agent_name="child", task="Do the work")
 
     run = _only_run(tmp_path)
+    assert run["parent_delegation_id"] is None
     assert run["status"] == "failed"
     assert run["output"] is None
     assert run["error"] == "Delegated run ended without a retained terminal outcome."
