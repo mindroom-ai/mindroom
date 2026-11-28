@@ -133,9 +133,11 @@ def _fitted_entry(entry: dict[str, object], *, bare: bool) -> dict[str, object]:
     return {**others, **kept, "clipped": True}
 
 
-@lru_cache(maxsize=2048)
-def _parse_job_handle(text: str, *, ensure_ascii: bool = True) -> str | None:
+def _extract_job_handle(text: str) -> dict[str, str] | None:
     if not text.lstrip().startswith("{"):
+        return None
+    # A JSON key can also be spelled with Unicode escapes.
+    if '"job_id"' not in text and "\\u" not in text:
         return None
     try:
         value = json.loads(text)
@@ -143,18 +145,28 @@ def _parse_job_handle(text: str, *, ensure_ascii: bool = True) -> str | None:
         return None
     if not isinstance(value, dict) or not all(isinstance(value.get(key), str) for key in ("job_id", "tool", "status")):
         return None
-    return json.dumps({key: value[key] for key in ("job_id", "tool", "status")}, ensure_ascii=ensure_ascii)
+    return {key: value[key] for key in ("job_id", "tool", "status")}
+
+
+@lru_cache(maxsize=2048)
+def _parse_job_handle(text: str) -> str | None:
+    """Cache handle projections only for the frame fitter's already-redacted previews."""
+    handle = _extract_job_handle(text)
+    return json.dumps(handle) if handle is not None else None
 
 
 def recover_job_handle(saved: str | None, result: str | None) -> str | None:
-    """Recover only a missing live handle, without decoding or caching oversized results."""
+    """Recover a missing live handle without caching recovery inputs."""
     if result is None or len(result) > _MAX_JOB_RESULT_CHARACTERS:
         return None
-    if saved is not None and (len(saved) > _MAX_JOB_RESULT_CHARACTERS or _parse_job_handle(saved) is not None):
+    if saved is not None and (len(saved) > _MAX_JOB_RESULT_CHARACTERS or _extract_job_handle(saved) is not None):
+        return None
+    handle = _extract_job_handle(result)
+    if handle is None:
         return None
     # Recovery goes through the preview redactor, so don't hide characters from it with ASCII escapes.
-    minimal = _parse_job_handle(result, ensure_ascii=False)
-    return minimal if minimal is not None and len(minimal) <= _FRAME_PREVIEW_CHARACTERS else None
+    minimal = json.dumps(handle, ensure_ascii=False)
+    return minimal if len(minimal) <= _FRAME_PREVIEW_CHARACTERS else None
 
 
 def _job_handle(text: str | None, *, whole: bool) -> str | None:
