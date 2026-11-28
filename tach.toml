@@ -5796,7 +5796,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.config.models"
 depends_on = [
-    "mindroom.tool_system.events",
     "mindroom.config.judgment",
     "mindroom.config.automations",
     "mindroom.constants",

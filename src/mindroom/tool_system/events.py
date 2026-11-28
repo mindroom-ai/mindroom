@@ -19,7 +19,9 @@ from mindroom.constants import (
     STREAM_VISIBLE_BODY_KEY,
     TOOL_TRACE_CONTENT_KEY,
 )
-from mindroom.redaction import redact_sensitive_data
+from mindroom.constants import DEFAULT_TOOL_TRACE_PREVIEW_LIMITS as DEFAULT_TOOL_TRACE_PREVIEW_LIMITS  # noqa: PLC0414
+from mindroom.constants import ToolTracePreviewLimits as ToolTracePreviewLimits  # noqa: PLC0414
+from mindroom.redaction import preview_redaction_input, redact_preview_args, redact_sensitive_data
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -39,6 +41,10 @@ _MAX_TOOL_ARGS_PREVIEW_CHARS = DEFAULT_MAX_TOOL_ARGS_PREVIEW_CHARS
 _MAX_TOOL_ARG_VALUE_PREVIEW_CHARS = DEFAULT_MAX_TOOL_ARG_VALUE_PREVIEW_CHARS
 _MAX_TOOL_RESULT_DISPLAY_CHARS = DEFAULT_MAX_TOOL_RESULT_DISPLAY_CHARS
 _TRUNCATABLE_RESULT_ITEM_FIELDS = frozenset({"body_preview"})
+# Screen for the array key, including JSON-escaped spellings, without decoding unrelated objects.
+_ROOM_THREADS_KEY_PATTERN = re.compile(
+    '"' + "".join(rf"(?:{letter}|\\u{ord(letter):04x})" for letter in "threads") + r'"[ \t\r\n]*+:[ \t\r\n]*+\[',
+)
 _TOOL_REF_ICON = "🔧"
 _TOOL_PENDING_MARKER = " ⏳"
 _VISIBLE_TOOL_MARKER_LINE_PATTERN = re.compile(r"^\s*🔧 `[^`]+` \[\d+\](?: ⏳)?\s*$")
@@ -53,18 +59,6 @@ _NON_BLANK_PATTERN = re.compile(r"[^ \t\n\r\f]")
 _StructuredResultDict = dict[str, object]
 _StructuredResultList = list[object]
 _MALFORMED_TRACE = "Durable tool trace contains a malformed event"
-
-
-@dataclass(frozen=True, slots=True)
-class ToolTracePreviewLimits:
-    """Character budgets for the previews of one tool call."""
-
-    max_arg_value_chars: int = _MAX_TOOL_ARG_VALUE_PREVIEW_CHARS
-    max_args_chars: int = _MAX_TOOL_ARGS_PREVIEW_CHARS
-    max_result_chars: int = _MAX_TOOL_RESULT_DISPLAY_CHARS
-
-
-DEFAULT_TOOL_TRACE_PREVIEW_LIMITS = ToolTracePreviewLimits()
 
 
 @dataclass(slots=True)
@@ -391,9 +385,11 @@ def _as_structured_result_list(value: object) -> _StructuredResultList | None:
 
 def _parse_structured_result(result: object) -> _StructuredResultDict | None:
     if isinstance(result, str):
+        if not result.lstrip().startswith("{") or _ROOM_THREADS_KEY_PATTERN.search(result) is None:
+            return None
         try:
             result = json.loads(result)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             return None
 
     parsed = _as_structured_result_dict(result)
@@ -413,7 +409,6 @@ def _parse_structured_result(result: object) -> _StructuredResultDict | None:
 
 
 def _redact_rendered_preview(text: str) -> str:
-    # Use the full, fail-closed scalar scan. A visible budget is not a redaction scan budget.
     return cast("str", redact_sensitive_data(text))
 
 
@@ -421,9 +416,9 @@ def _redact_rendered_preview(text: str) -> str:
 _redact_preview = lru_cache(maxsize=4096)(_redact_rendered_preview)
 
 
-def _truncate_preview(text: str, limit: int) -> tuple[str, bool]:
+def _truncate_preview(text: str, limit: int, *, cut: bool = False) -> tuple[str, bool]:
     """Fit already safe text without exposing a partial credential or expanding the budget."""
-    if len(text) <= limit:
+    if len(text) <= limit and not cut:
         return text, False
     if limit <= 1:
         return "…", True
@@ -626,13 +621,24 @@ def _format_tool_result_preview(
     *,
     preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
 ) -> tuple[str, bool]:
-    safe_result = redact_sensitive_data(result)
-    # Rendered mappings can expose credential-shaped keys or additional text context.
-    text = safe_result if isinstance(safe_result, str) else _redact_rendered_preview(_to_compact_text(safe_result))
-    structured_preview = _format_structured_result_preview(text, preview_limits=preview_limits)
-    if structured_preview is not None and _redact_preview(structured_preview[0]) == structured_preview[0]:
-        return structured_preview
-    return _truncate_preview(text, preview_limits.max_result_chars)
+    limit = preview_limits.max_result_chars
+    safe_result = result if isinstance(result, str) else redact_sensitive_data(result)
+    text = _to_compact_text(safe_result)
+    # Only real room-thread results need full redaction before fitting their entries and pagination.
+    if (parsed := _parse_structured_result(safe_result)) is not None:
+        redacted = _redact_rendered_preview(text)
+        # Reuse an unchanged JSON decode; changed text must be reparsed to fit the redacted keys and values.
+        payload = parsed if isinstance(safe_result, str) and redacted == text else redacted
+        try:
+            structured = _format_structured_result_preview(payload, preview_limits=preview_limits)
+        except (ValueError, RecursionError):
+            structured = None
+        if structured is not None and _redact_preview(structured[0]) == structured[0]:
+            return structured
+        return _truncate_preview(redacted, limit)
+
+    text, cut = preview_redaction_input(text, limit=limit)
+    return _truncate_preview(_redact_rendered_preview(text), limit, cut=cut)
 
 
 def _neutralize_mentions(text: str) -> str:
@@ -1101,22 +1107,40 @@ def _format_tool_args(
     value_limit = min(preview_limits.max_arg_value_chars, preview_limits.max_args_chars)
     parts: list[str] = []
     truncated = False
-    redacted_args = redact_sensitive_data(tool_args)
-    assert isinstance(redacted_args, dict)
+    redacted_args, clipped_values = redact_preview_args(tool_args, limit=value_limit)
     # Preserve insertion order for easier debugging of tool-call construction.
     for key, value in redacted_args.items():
-        value_text = _to_compact_text(value)
-        # Collapse newlines so previews stay single-line.
-        value_text = value_text.replace("\n", " ")
-        prefix = f"{_redact_rendered_preview(key)}="
-        part = _redact_rendered_preview(prefix + value_text)
-        part_limit = value_limit + (len(prefix) if part.startswith(prefix) else 0)
-        part, part_truncated = _truncate_preview(part, part_limit)
+        key_text, key_cut = preview_redaction_input(key, limit=preview_limits.max_args_chars)
+        safe_key = _redact_rendered_preview(key_text)
+        if key_cut:
+            # An omitted suffix may be a secret label. Do not attach its value to the shorter key.
+            parts.append(_truncate_preview(safe_key, preview_limits.max_args_chars, cut=True)[0])
+            truncated = True
+            continue
+        prefix = f"{safe_key}="
+        part_budget = min(preview_limits.max_args_chars, len(prefix) + value_limit)
+        value_text, value_cut = preview_redaction_input(
+            _to_compact_text(value),
+            limit=part_budget,
+        )
+        # Collapse newlines only after bounding the text; the rendered key and value can form new secret patterns.
+        part, part_cut = preview_redaction_input(
+            prefix + value_text.replace("\n", " "),
+            limit=part_budget,
+            cut=value_cut or key in clipped_values,
+        )
+        part = _redact_rendered_preview(part)
+        part_limit = min(part_budget, value_limit + (len(prefix) if part.startswith(prefix) else 0))
+        part, part_truncated = _truncate_preview(part, part_limit, cut=part_cut)
         parts.append(part)
         truncated = truncated or part_truncated
 
-    safe_args = _redact_rendered_preview(", ".join(parts))
-    args_preview, args_truncated = _truncate_preview(safe_args, preview_limits.max_args_chars)
+    args_text, args_cut = preview_redaction_input(", ".join(parts), limit=preview_limits.max_args_chars)
+    args_preview, args_truncated = _truncate_preview(
+        _redact_rendered_preview(args_text),
+        preview_limits.max_args_chars,
+        cut=args_cut,
+    )
     return args_preview, truncated or args_truncated
 
 

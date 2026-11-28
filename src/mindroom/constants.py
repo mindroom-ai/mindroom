@@ -46,6 +46,20 @@ DEFAULT_TOOL_OUTPUT_MAX_BYTES = 64 * 1024 * 1024
 DEFAULT_MAX_TOOL_ARG_VALUE_PREVIEW_CHARS = 2000
 DEFAULT_MAX_TOOL_ARGS_PREVIEW_CHARS = 2500
 DEFAULT_MAX_TOOL_RESULT_DISPLAY_CHARS = 2000
+
+
+@dataclass(frozen=True, slots=True)
+class ToolTracePreviewLimits:
+    """Character budgets for the previews of one tool call."""
+
+    max_arg_value_chars: int = DEFAULT_MAX_TOOL_ARG_VALUE_PREVIEW_CHARS
+    max_args_chars: int = DEFAULT_MAX_TOOL_ARGS_PREVIEW_CHARS
+    max_result_chars: int = DEFAULT_MAX_TOOL_RESULT_DISPLAY_CHARS
+
+
+DEFAULT_TOOL_TRACE_PREVIEW_LIMITS = ToolTracePreviewLimits()
+
+
 # Largest attachment MindRoom retains, received from Matrix or registered by a tool;
 # also the default inline primary-to-worker save cap, so every retained attachment can reach a worker.
 RETAINED_MEDIA_MAX_BYTES = 64 * 1024 * 1024

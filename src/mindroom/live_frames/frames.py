@@ -13,6 +13,8 @@ LIVE_CHECKPOINT_KEY = "io.mindroom.live_checkpoint"
 FRAME_VERSION = 1
 # Each tool preview a frame shows at most, so a long tool-heavy turn's trace fits; durable edits keep whole previews.
 _FRAME_PREVIEW_CHARACTERS = 200
+# Job summaries are small; do not decode or cache arbitrary multi-megabyte tool results on the streaming path.
+_MAX_JOB_RESULT_CHARACTERS = 64 * 1024
 _PREVIEW_KEYS = ("args_preview", "result_preview")
 
 
@@ -132,16 +134,27 @@ def _fitted_entry(entry: dict[str, object], *, bare: bool) -> dict[str, object]:
 
 
 @lru_cache(maxsize=2048)
-def _parse_job_handle(text: str) -> str | None:
+def _parse_job_handle(text: str, *, ensure_ascii: bool = True) -> str | None:
     if not text.lstrip().startswith("{"):
         return None
     try:
         value = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(value, dict) or not all(isinstance(value.get(key), str) for key in ("job_id", "tool", "status")):
         return None
-    return json.dumps({key: value[key] for key in ("job_id", "tool", "status")})
+    return json.dumps({key: value[key] for key in ("job_id", "tool", "status")}, ensure_ascii=ensure_ascii)
+
+
+def recover_job_handle(saved: str | None, result: str | None) -> str | None:
+    """Recover only a missing live handle, without decoding or caching oversized results."""
+    if result is None or len(result) > _MAX_JOB_RESULT_CHARACTERS:
+        return None
+    if saved is not None and (len(saved) > _MAX_JOB_RESULT_CHARACTERS or _parse_job_handle(saved) is not None):
+        return None
+    # Recovery goes through the preview redactor, so don't hide characters from it with ASCII escapes.
+    minimal = _parse_job_handle(result, ensure_ascii=False)
+    return minimal if minimal is not None and len(minimal) <= _FRAME_PREVIEW_CHARACTERS else None
 
 
 def _job_handle(text: str | None, *, whole: bool) -> str | None:
@@ -149,7 +162,7 @@ def _job_handle(text: str | None, *, whole: bool) -> str | None:
 
     With ``whole``, a result within the preview cap stays as it is; otherwise only those three fields are kept.
     """
-    if text is None or (minimal := _parse_job_handle(text)) is None:
+    if text is None or len(text) > _MAX_JOB_RESULT_CHARACTERS or (minimal := _parse_job_handle(text)) is None:
         return None
     return text if whole and len(text) <= _FRAME_PREVIEW_CHARACTERS else minimal
 

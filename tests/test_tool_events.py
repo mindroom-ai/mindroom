@@ -268,11 +268,59 @@ def test_format_tool_combined_truncates_long_result() -> None:
 
 def test_minified_file_write_keeps_the_start_of_the_content_at_default_limits() -> None:
     """A long unbroken argument still shows its label and the start of its value."""
-    contents = "[" + "0," * 35_000 + "0]"
+    contents = "[" + "0," * 850_000 + "0]"
     _, trace = format_tool_combined("write_file", {"path": "data.json", "content": contents}, "ok")
     (event,) = serialize_tool_trace([trace])
 
     assert event["args_preview"] == f"path=data.json, content={contents[:1999]}…"
+    assert event["truncated"] is True
+
+
+@pytest.mark.parametrize(
+    "credential",
+    [
+        f"https://alice:{'secretdemo' * 20_000}@host.test/path",
+        f"bearer {'secretdemo' * 20_000}9",
+        f'curl -u "{"secretdemo" * 20_000}":',
+        "echo -u '\ncurl -u \"secretdemo' " + "ordinary " * 20_000 + '":',
+        f"mrb1.{'secretdemo' * 20_000}.{'a' * 43}",
+    ],
+    ids=["url-userinfo", "bearer-prose-lookalike", "quoted-curl-user", "curl-after-quoted-line", "broker-token"],
+)
+def test_large_preview_cut_does_not_reveal_partial_credentials(credential: str) -> None:
+    """A delimiter outside the preview scan cannot turn a credential into displayed text."""
+    _, trace = format_tool_combined("fetch", {"payload": credential}, credential)
+    (event,) = serialize_tool_trace([trace])
+
+    for field in ("args_preview", "result_preview"):
+        assert "secretdemo" not in event[field]
+        assert "alice" not in event[field]
+    assert event["truncated"] is True  # even though the redacted text would fit
+
+
+def test_large_preview_redacts_a_secret_assignment_formed_by_newline_collapse() -> None:
+    """The second scan sees the assignment that the first scan could not."""
+    contents = 'password\n="preview-demonstration-value"\n' + "ordinary line\n" * 120_000
+    _, trace = format_tool_combined("write_file", {"content": contents}, "ok")
+    (event,) = serialize_tool_trace([trace])
+
+    assert event["args_preview"].startswith('content=password ="***redacted***" ordinary line ')
+    assert len(event["args_preview"]) == len("content=") + ToolTracePreviewLimits().max_arg_value_chars
+    assert event["truncated"] is True
+
+
+def test_large_preview_cut_does_not_split_url_userinfo_in_a_rendered_mapping_key() -> None:
+    """The same boundary guard applies after rendering structured values and their keys."""
+    payload = {f"https://alice:{'secretdemo' * 20_000}@host.test/path": "ok"}
+    (url,) = payload
+    args = {"payload": payload, f"{url} token": "unseen-key-secret-value"}
+    _, trace = format_tool_combined("fetch", args, payload)
+    (event,) = serialize_tool_trace([trace])
+
+    assert "alice" not in event["args_preview"]
+    assert "alice" not in event["result_preview"]
+    assert "secretdemo" not in str(event)
+    assert "unseen-key-secret-value" not in event["args_preview"]
     assert event["truncated"] is True
 
 
@@ -288,6 +336,36 @@ def test_oversized_multiline_tool_result_keeps_a_useful_redacted_prefix(limit: i
     redacted = contents.replace("example-do-not-display", "***redacted***")
     assert event["result_preview"] == f"{redacted[: limit - 1]}…"
     assert event["truncated"] is True
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [r'"label":"caf\u00e9"', '"label":"threads"', '"threads":[{"thread_id":"$incomplete"}]'],
+    ids=["unicode-escape", "threads-value", "invalid-thread-shape"],
+)
+def test_ordinary_json_uses_bounded_result_preview_even_if_redaction_would_make_it_fit(metadata: str) -> None:
+    """Only an actual room-thread result is redacted in full before fitting."""
+    result = f'{{{metadata},"api_key":"{"demo-value" * 170_000}"}}'
+    _, trace = format_tool_combined("fetch", {}, result)
+
+    assert trace.result_preview is not None
+    assert trace.result_preview.startswith(f"{{{metadata},")
+    assert "demo-value" not in trace.result_preview
+    assert trace.truncated is True
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["[" * 5_000 + "0" + "]" * 4_999, "1" * 5_000],
+    ids=["malformed-nesting", "integer"],
+)
+def test_undecodable_room_thread_candidate_gets_a_plain_result_preview(field: str) -> None:
+    """Decoder limits on otherwise plausible room-thread results do not abort formatting."""
+    result = f'{{"threads":[{{"thread_id":"$thread","body_preview":"ready","extra":{field}}}]}}'
+    _, trace = format_tool_combined("fetch", {}, result)
+
+    assert trace.result_preview == f"{result[: _MAX_TOOL_RESULT_DISPLAY_CHARS - 1]}…"
+    assert trace.truncated is True
 
 
 def test_structured_result_formatter_uses_default_or_supplied_limits_for_a_dict() -> None:
@@ -306,9 +384,12 @@ def test_structured_result_formatter_uses_default_or_supplied_limits_for_a_dict(
 
 
 @pytest.mark.parametrize("limit", [500, _MAX_TOOL_RESULT_DISPLAY_CHARS])
-def test_format_tool_combined_truncates_structured_room_threads_by_entry(limit: int) -> None:
+@pytest.mark.parametrize("escaped", [False, True])
+def test_format_tool_combined_truncates_structured_room_threads_by_entry(limit: int, *, escaped: bool) -> None:
     """Structured room-thread previews should drop whole entries and preserve metadata."""
     result, thread_ids = _room_threads_result(thread_count=4, body_len=1000)
+    if escaped:
+        result = result.replace('"threads":', r'"\u0074hr\u0065ads":')
 
     _text, trace = format_tool_combined(
         "matrix_room",

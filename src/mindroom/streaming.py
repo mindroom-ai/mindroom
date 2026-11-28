@@ -32,7 +32,7 @@ from mindroom.constants import (
 from mindroom.error_handling import describe_reply_error, model_error_labels
 from mindroom.final_delivery import StreamTransportOutcome
 from mindroom.legacy_streaming import has_legacy_terminal_suffix, strip_legacy_terminal_suffixes
-from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY, LiveDocs, utf16_length
+from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY, LiveDocs, recover_job_handle, utf16_length
 from mindroom.live_frames.publisher import LivePublisher
 from mindroom.live_frames.transport import homeserver_relays_live_frames
 from mindroom.llm.events import ReasoningDelta, RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
@@ -58,8 +58,6 @@ from mindroom.tool_system.events import (
     StructuredStreamChunk,
     append_stream_text,
     complete_pending_tool_block,
-    format_tool_completed_event,
-    format_tool_started_event,
     remap_visible_tool_marker_indices,
     serialize_tool_trace_entry,
     strip_visible_tool_markers,
@@ -339,9 +337,11 @@ def _tool_traces_match(
     )
 
 
-def _tool_entry_live_identity(entry: ToolTraceEntry) -> tuple[int, float | None]:
-    """Identify the ephemeral call and running timestamp without comparing raw arguments or results."""
-    return id(entry.call), entry.started_at if entry.type == "tool_call_started" else None
+def _tool_entry_live_identity(entry: ToolTraceEntry) -> tuple[str | None, float | None]:
+    """Return the recovered handle or running timestamp, the fields live frames add to the stored preview."""
+    if entry.type == "tool_call_started":
+        return None, entry.started_at
+    return recover_job_handle(entry.result_preview, entry.call.result if entry.call is not None else None), None
 
 
 def _copy_changed_tool_trace(
@@ -352,6 +352,7 @@ def _copy_changed_tool_trace(
     return [
         existing[index]
         if index < len(existing)
+        and existing[index].call is entry.call
         and _tool_trace_identity(existing[index]) == _tool_trace_identity(entry)
         and _tool_entry_live_identity(existing[index]) == _tool_entry_live_identity(entry)
         else replace(entry)
@@ -823,16 +824,21 @@ class StreamingResponse:
         """Replace entries after ``prefix_len`` with owned copies; return whether durable identity changed."""
         existing = self.tool_trace if prefix_len == 0 else self.tool_trace[prefix_len:]
         durable_changed = not _tool_traces_match(existing, incoming)
-        if not durable_changed and all(
-            _tool_entry_live_identity(a) == _tool_entry_live_identity(b)
+        live_changed = not durable_changed and any(
+            _tool_entry_live_identity(a) != _tool_entry_live_identity(b)
             for a, b in zip(existing, incoming, strict=True)
+        )
+        # Keep raw calls for continuation even when they do not change what a frame projects.
+        if (
+            durable_changed
+            or live_changed
+            or any(a.call is not b.call for a, b in zip(existing, incoming, strict=True))
         ):
-            return False
-        merged = _copy_changed_tool_trace(existing, incoming)
-        self.tool_trace = merged if prefix_len == 0 else [*self.tool_trace[:prefix_len], *merged]
+            merged = _copy_changed_tool_trace(existing, incoming)
+            self.tool_trace = merged if prefix_len == 0 else [*self.tool_trace[:prefix_len], *merged]
         if durable_changed:
             self._tool_trace_version += 1
-        else:
+        elif live_changed:
             self._tool_progress_version += 1
         return durable_changed
 
@@ -879,16 +885,8 @@ class StreamingResponse:
                 event.pop("progress", None)
                 event.pop("started_at", None)
             else:
-                live_entry = entry
-                if (call := entry.call) is not None:
-                    # The frame fitter owns the wire cap. Feed it redacted previews independent of the saved limits.
-                    formatted = format_tool_started_event(call)[1] if running else format_tool_completed_event(call)
-                    live_entry = replace(
-                        entry,
-                        args_preview=formatted.args_preview,
-                        result_preview=formatted.result_preview,
-                        truncated=formatted.truncated,
-                    )
+                handle, _ = live_identity
+                live_entry = replace(entry, result_preview=handle) if handle is not None else entry
                 event = serialize_tool_trace_entry(live_entry)
             if progress is not None:
                 event["progress"] = progress
