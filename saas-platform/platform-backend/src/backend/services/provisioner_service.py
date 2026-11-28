@@ -19,10 +19,14 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
 import anyio
+from fastapi import BackgroundTasks, HTTPException
+from supabase import PostgrestAPIError
+
 from backend.config import (
     INSTANCE_BASE_DOMAIN,
     INSTANCE_CREDENTIALS_ENCRYPTION_SECRET,
@@ -37,8 +41,8 @@ from backend.config import (
     INSTANCE_MINDROOM_IMAGE_PULL_POLICY,
     INSTANCE_STORAGE_CLASS_NAME,
     INSTANCE_TRUSTED_UPSTREAM_AUTH_ENABLED,
-    INSTANCE_TRUSTED_UPSTREAM_EMAIL_TO_MATRIX_USER_ID_TEMPLATE,
     INSTANCE_TRUSTED_UPSTREAM_EMAIL_DOMAIN,
+    INSTANCE_TRUSTED_UPSTREAM_EMAIL_TO_MATRIX_USER_ID_TEMPLATE,
     INSTANCE_TRUSTED_UPSTREAM_JWKS_URL,
     INSTANCE_TRUSTED_UPSTREAM_JWT_AUDIENCE,
     INSTANCE_TRUSTED_UPSTREAM_JWT_EMAIL_CLAIM,
@@ -88,12 +92,11 @@ from backend.services.instances_data import (
     update_instance,
     update_instance_status,
 )
-from fastapi import BackgroundTasks, HTTPException
-from supabase import PostgrestAPIError
 
 _MATRIX_LOCALPART_ALLOWED_CHARS = frozenset("_-./=+abcdefghijklmnopqrstuvwxyz0123456789")
 # Rooms created by the seeded instance config (cluster/k8s/instance/default-config.yaml).
-_HOSTED_MATRIX_AUTO_JOIN_ROOM_KEYS = ("personal",)
+_HOSTED_MATRIX_AUTO_JOIN_ROOM_KEYS = ("lobby",)
+_INSTANCE_CHART_PATH = Path("/app/k8s/instance/")
 
 _RESOURCE_PROFILE_HELM_VALUES = {
     "pro": {
@@ -136,13 +139,21 @@ def _env_flag_enabled(value: str) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _record_running(sb: Any, instance_id: str) -> None:
+def _chart_has_private_personal_migration() -> bool:
+    deployment = _INSTANCE_CHART_PATH / "templates/deployment-mindroom.yaml"
+    return deployment.is_file() and "name: migrate-hosted-personal-room" in deployment.read_text(encoding="utf-8")
+
+
+def _record_running(sb: Any, instance_id: str, *, multi_user_ready: bool = False) -> None:
     """Record a ready instance as running over its provisioning claim."""
     # A status another writer recorded meanwhile, such as an admin's stop, stands.
-    update_instance(sb, instance_id, {"status": "running"}, expected_status="provisioning")
+    fields = {"status": "running"}
+    if multi_user_ready:
+        fields["multi_user_ready_at"] = datetime.now(UTC).isoformat()
+    update_instance(sb, instance_id, fields, expected_status="provisioning")
 
 
-async def _background_mark_running_when_ready(instance_id: str) -> None:
+async def _background_mark_running_when_ready(instance_id: str, *, multi_user_ready: bool = False) -> None:
     """Background task: wait longer and mark instance running when ready, unless the lifecycle held it meanwhile."""
     try:
         if not await wait_for_deployment_ready(instance_id, namespace=INSTANCES_NAMESPACE, timeout_seconds=600):
@@ -150,7 +161,7 @@ async def _background_mark_running_when_ready(instance_id: str) -> None:
         sb = ensure_supabase()
         if not _held_by_lifecycle(sb, instance_id):
             try:
-                _record_running(sb, instance_id)
+                _record_running(sb, instance_id, multi_user_ready=multi_user_ready)
             except Exception:
                 logger.warning("Background update: failed to mark instance %s as running", instance_id)
     except Exception:
@@ -230,11 +241,6 @@ def matrix_localpart_from_email(email: str) -> str:
     return f"=5f{mapped[1:]}" if mapped.startswith("_") else mapped
 
 
-def _owner_matrix_user_id_from_email(email: str, *, instance_id: str, base_domain: str) -> str:
-    """Build the hosted tenant owner MXID from a platform account email."""
-    return f"@{matrix_localpart_from_email(email)}:{instance_id}.{base_domain}"
-
-
 def _owner_matrix_user_id_for_account(sb: Any, *, account_id: Any, instance_id: str, base_domain: str) -> str | None:
     """Return the MXID that should be authorized for the tenant owner.
 
@@ -255,7 +261,10 @@ def _owner_matrix_user_id_for_account(sb: Any, *, account_id: Any, instance_id: 
     if not isinstance(email, str) or not email.strip():
         msg = f"Account {normalized_account_id} needs an email before provisioning Matrix owner access"
         raise HTTPException(status_code=500, detail=msg)
-    return _owner_matrix_user_id_from_email(email, instance_id=instance_id, base_domain=base_domain)
+    from backend.services.members_service import ensure_owner_member
+
+    owner = ensure_owner_member(sb, instance_id=instance_id, owner_account_id=normalized_account_id, owner_email=email)
+    return f"@{owner['matrix_localpart']}:{instance_id}.{base_domain}"
 
 
 def _append_matrix_oidc_helm_args(helm_args: list[str]) -> None:
@@ -265,8 +274,6 @@ def _append_matrix_oidc_helm_args(helm_args: list[str]) -> None:
         helm_args += [
             "--set",
             "matrixOidc.enabled=true",
-            "--set",
-            "roomDefaults.joinPolicy=public",
             "--set",
             "roomDefaults.listed=false",
         ]
@@ -911,7 +918,7 @@ async def provision_instance(  # noqa: C901, PLR0912, PLR0915
             "upgrade",
             "--install",
             helm_release_name,
-            "/app/k8s/instance/",
+            str(_INSTANCE_CHART_PATH),
             "--namespace",
             namespace,
             "--create-namespace",
@@ -1047,6 +1054,8 @@ async def provision_instance(  # noqa: C901, PLR0912, PLR0915
         update_instance(sb, customer_id, {"status": "stopped", "tier": tier})
         return {**held_response, "message": "Instance redeployed and kept stopped"}
 
+    # Do not grant additional logins until the chart with the PVC migration has rolled out and bootstrapped rooms.
+    multi_user_ready = bool(owner_matrix_user_id) and _chart_has_private_personal_migration()
     # Optional readiness poll; if ready, mark running. Otherwise remain provisioning.
     ready = await wait_for_deployment_ready(customer_id, namespace=namespace, timeout_seconds=180)
     if _held_by_lifecycle(sb, customer_id, resuming=resume_lifecycle_hold):
@@ -1056,14 +1065,16 @@ async def provision_instance(  # noqa: C901, PLR0912, PLR0915
         # The tier is recorded only once deployed; the subscription lifecycle redeploys an instance whose tier differs.
         update_instance(sb, customer_id, {"tier": tier})
         if ready:
-            _record_running(sb, customer_id)
+            _record_running(sb, customer_id, multi_user_ready=multi_user_ready)
     except Exception:
         logger.warning("Failed to update instance status after readiness poll")
 
     if not ready and background_tasks is not None:
         # Fire-and-forget longer background wait to mark running later
         try:
-            background_tasks.add_task(_background_mark_running_when_ready, customer_id)
+            background_tasks.add_task(
+                _background_mark_running_when_ready, customer_id, multi_user_ready=multi_user_ready
+            )
         except Exception:
             logger.warning("Failed to schedule background readiness task for instance %s", customer_id)
 

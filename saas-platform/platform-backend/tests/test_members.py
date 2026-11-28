@@ -1,0 +1,157 @@
+"""Member management and the invitee's shared-workspaces view."""
+
+from datetime import UTC, datetime
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.deps import verify_user
+from backend.services import members_service
+from main import app
+from tests.fake_supabase import FakeSupabase
+
+OWNER = "00000000-0000-0000-0000-000000000001"
+GUEST = "00000000-0000-0000-0000-000000000002"
+MEMBERS = "/my/instances/42/members"
+
+
+@pytest.fixture
+def workspace(monkeypatch):
+    sb = FakeSupabase(
+        {
+            "accounts": [
+                {"id": OWNER, "email": "owner@example.com", "status": "active"},
+                {"id": GUEST, "email": "guest@example.com", "status": "active"},
+            ],
+            "instances": [
+                {
+                    "instance_id": 42,
+                    "name": "Workspace",
+                    "account_id": OWNER,
+                    "subscription_id": "sub",
+                    "status": "running",
+                    "frontend_url": "https://42.example.com",
+                    "multi_user_ready_at": datetime.now(UTC).isoformat(),
+                }
+            ],
+            "subscriptions": [{"id": "sub", "tier": "hobby", "status": "active"}],
+        }
+    )
+    user = {"account_id": OWNER, "email": "owner@example.com", "email_confirmed": True}
+    monkeypatch.setattr("backend.deps.supabase", sb)
+    monkeypatch.setitem(app.dependency_overrides, verify_user, lambda: user)
+    return TestClient(app), sb, user
+
+
+def test_manage_invites_and_seats(workspace):
+    client, sb, _ = workspace
+    listed = client.get(MEMBERS).json()
+    assert listed["active_seats"] == listed["seats_used"] == 1
+    assert listed["max_members"] == 5
+    owner = listed["members"][0]
+    assert owner["role"] == "owner"
+    assert client.delete(f"{MEMBERS}/{owner['id']}").status_code == 400
+    assert client.post(MEMBERS, json={"email": "not-an-email"}).status_code == 422
+
+    for email, localpart in [
+        (" Mindroom_Ops@EXAMPLE.COM ", "u.mindroom_ops"),
+        ("mind@example.com", "u.mind"),
+        ("alex@example.com", "alex"),
+        ("alex@example.org", "alex_2"),
+    ]:
+        response = client.post(MEMBERS, json={"email": email})
+        assert response.status_code == 200, response.text
+        member = response.json()
+        assert member["invited_email"] == email.strip().lower()
+        assert member["matrix_localpart"] == localpart
+        assert member["chat_login_url"] == listed["chat_login_url"]
+    assert client.get(MEMBERS).json()["seats_used"] == 5
+    assert client.post(MEMBERS, json={"email": "extra@example.com"}).status_code == 403
+
+    original = sb.row("instance_members", matrix_localpart="alex")
+    assert client.delete(f"{MEMBERS}/{original['id']}").json()["active_session_warning"] is None
+    assert original not in sb.tables["instance_members"]
+    replacement = client.post(MEMBERS, json={"email": "alex@example.net"}).json()
+    assert replacement["matrix_localpart"] == "alex"
+    assert replacement["id"] != original["id"]
+
+
+def test_invite_retries_if_localpart_is_taken_after_allocation(workspace, monkeypatch):
+    client, _, _ = workspace
+    assert client.post(MEMBERS, json={"email": "alex@example.com"}).status_code == 200
+    allocate = members_service.allocate_member_localpart
+    candidates = iter(["alex"])
+
+    def stale_once(sb, *, instance_id, email):
+        return next(candidates, None) or allocate(sb, instance_id=instance_id, email=email)
+
+    monkeypatch.setattr(members_service, "allocate_member_localpart", stale_once)
+    response = client.post(MEMBERS, json={"email": "alex@example.org"})
+    assert response.status_code == 200, response.text
+    assert response.json()["matrix_localpart"] == "alex_2"
+
+
+def test_revoked_member_reserves_localpart_and_reinvite_restores_it(workspace):
+    client, sb, _ = workspace
+    member = client.post(MEMBERS, json={"email": "guest@example.com"}).json()
+    stored = sb.row("instance_members", id=member["id"])
+    stored.update(status="active", account_id=GUEST, joined_at=datetime.now(UTC).isoformat())
+
+    assert client.delete(f"{MEMBERS}/{member['id']}").json()["active_session_warning"]
+    assert stored["status"] == "revoked"
+    assert stored["revoked_at"]
+    assert client.post(MEMBERS, json={"email": "guest@example.org"}).json()["matrix_localpart"] == "guest_2"
+
+    sb.row("accounts", id=GUEST)["email"] = "renamed@example.com"
+    reinvited = client.post(MEMBERS, json={"email": "renamed@example.com"}).json()
+    assert reinvited["id"] == member["id"]
+    assert reinvited["matrix_user_id"] == member["matrix_user_id"]
+    assert reinvited["revoked_at"] is None
+    assert reinvited["status"] == "active"
+
+
+def test_shared_workspace_requires_confirmed_email_and_exposes_no_admin_data(workspace):
+    client, _, user = workspace
+    member = client.post(MEMBERS, json={"email": "guest@example.com"}).json()
+    assert client.get("/my/memberships").json() == {"memberships": []}
+    user.update(account_id=GUEST, email="Guest@EXAMPLE.COM", email_confirmed=False)
+    assert client.get("/my/memberships").json() == {"memberships": []}
+    user["email_confirmed"] = True
+    memberships = client.get("/my/memberships").json()["memberships"]
+    assert memberships == [
+        {
+            "instance_id": 42,
+            "name": "Workspace",
+            "status": "running",
+            "matrix_server_url": memberships[0]["matrix_server_url"],
+            "matrix_localpart": "guest",
+            "matrix_user_id": member["matrix_user_id"],
+            "role": "member",
+            "membership_status": "invited",
+        }
+    ]
+    assert ".matrix." in memberships[0]["matrix_server_url"]
+    assert client.get(MEMBERS).status_code == 403
+    assert client.post(MEMBERS, json={"email": "extra@example.com"}).status_code == 403
+    assert client.delete(f"{MEMBERS}/{member['id']}").status_code == 403
+
+
+def test_inviting_requires_readiness_and_current_paid_seat_limit(workspace):
+    client, sb, _ = workspace
+    instance = sb.row("instances", instance_id=42)
+    instance["multi_user_ready_at"] = None
+    email = {"email": "guest@example.com"}
+    assert client.get(MEMBERS).json()["multi_user_ready"] is False
+    assert client.post(MEMBERS, json=email).status_code == 403
+    instance["multi_user_ready_at"] = datetime.now(UTC).isoformat()
+    subscription = sb.row("subscriptions", id="sub")
+    subscription["tier"] = "byok"
+    assert client.get(MEMBERS).json()["max_members"] == 1
+    assert client.post(MEMBERS, json=email).status_code == 403
+    subscription.update(tier="enterprise", status="cancelled")
+    assert client.post(MEMBERS, json=email).status_code == 402
+    subscription["status"] = "active"
+    assert client.get(MEMBERS).json()["max_members"] is None
+    assert client.post(MEMBERS, json=email).status_code == 200
+    sb.row("accounts", id=OWNER)["deleted_at"] = datetime.now(UTC).isoformat()
+    assert client.get(MEMBERS).status_code == 403

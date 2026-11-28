@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -31,7 +32,7 @@ SUPABASE_STANDINS = """
 DO $$ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon NOLOGIN; END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated NOLOGIN; END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role NOLOGIN; END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role NOLOGIN BYPASSRLS; END IF;
 END $$;
 CREATE SCHEMA auth;
 CREATE TABLE auth.users (id uuid PRIMARY KEY, email text, raw_user_meta_data jsonb DEFAULT '{}');
@@ -215,6 +216,73 @@ def test_every_incremental_migration_reruns_cleanly_on_the_baseline(postgres: Po
 
     assert applied.returncode == 0, applied.stderr
     assert postgres.run("rerun", DELETION_LIFECYCLE).returncode == 0
+
+
+def test_member_writes_enforce_seats_and_keep_rows_private(postgres: Postgres) -> None:
+    database = "members"
+    postgres.create_database(database)
+    applied = postgres.apply(database, BASELINE)
+    assert applied.returncode == 0, applied.stderr
+    setup = postgres.run(
+        database,
+        f"""
+        INSERT INTO auth.users (id, email) VALUES ('{ACCOUNT_A}', 'owner@example.com'), ('{ACCOUNT_B}', 'b@example.com');
+        UPDATE accounts SET tier = 'family' WHERE id = '{ACCOUNT_A}';
+        INSERT INTO subscriptions (id, account_id, tier, status)
+            VALUES ('10000000-0000-0000-0000-00000000000a', '{ACCOUNT_A}', 'family', 'active');
+        INSERT INTO instances (instance_id, account_id, subscription_id, multi_user_ready_at)
+            VALUES (42, '{ACCOUNT_A}', '10000000-0000-0000-0000-00000000000a', NOW());
+        INSERT INTO instance_members (instance_id, account_id, invited_email, matrix_localpart, role, status)
+            VALUES (42, '{ACCOUNT_A}', 'owner@example.com', 'owner', 'owner', 'active');
+        DO $$ BEGIN
+            ASSERT NOT has_table_privilege('anon', 'instance_members', 'SELECT');
+            ASSERT NOT has_table_privilege('authenticated', 'instance_members', 'INSERT');
+            ASSERT NOT has_function_privilege(
+                'authenticated', 'write_instance_member(integer,text,integer,jsonb,timestamptz)', 'EXECUTE'
+            );
+        END $$;
+    """,
+    )
+    assert setup.returncode == 0, setup.stderr
+
+    def invite(localpart: str) -> subprocess.CompletedProcess[str]:
+        return postgres.run(
+            database,
+            f"""
+            SET ROLE service_role;
+            SELECT id FROM write_instance_member(42, 'family', 2,
+                '{{"matrix_localpart":"{localpart}","invited_email":"{localpart}@example.com"}}');
+        """,
+        )
+
+    # Two requests competing for the one open seat cannot both reserve it.
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = list(workers.map(invite, ["first", "second"]))
+    assert sorted(result.returncode for result in results) == [0, 3], [result.stderr for result in results]
+    assert "seat limit" in next(result.stderr for result in results if result.returncode)
+
+    lifecycle = postgres.run(
+        database,
+        f"""
+        DO $$ DECLARE seat instance_members; BEGIN
+            SELECT * INTO STRICT seat FROM instance_members WHERE status = 'invited';
+            SELECT * INTO STRICT seat FROM write_instance_member(
+                42, 'family', 2, jsonb_build_object('id', seat.id, 'account_id', '{ACCOUNT_B}'), seat.invited_at
+            );
+            ASSERT seat.status = 'active' AND seat.joined_at IS NOT NULL;
+            UPDATE instance_members SET status = 'revoked', revoked_at = NOW() WHERE id = seat.id;
+            SELECT * INTO STRICT seat FROM write_instance_member(
+                42, 'family', 2, jsonb_build_object('id', seat.id, 'invited_email', 'b@example.com'), NOW()
+            );
+            ASSERT seat.status = 'active' AND seat.revoked_at IS NULL;
+            DELETE FROM auth.users WHERE id = '{ACCOUNT_B}';
+            ASSERT NOT EXISTS (SELECT 1 FROM instance_members WHERE id = seat.id);
+            DELETE FROM instances WHERE instance_id = 42;
+            ASSERT NOT EXISTS (SELECT 1 FROM instance_members);
+        END $$;
+    """,
+    )
+    assert lifecycle.returncode == 0, lifecycle.stderr
 
 
 def test_first_run_of_005_restarts_old_deletion_grace_periods_once(postgres: Postgres) -> None:

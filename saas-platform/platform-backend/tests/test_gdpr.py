@@ -10,12 +10,11 @@ import pytest
 import stripe
 from fastapi.testclient import TestClient
 
-from main import app
 from backend import auth_monitor, deps
 from backend.deps import verify_user, verify_user_allow_deleted
 from backend.routes import gdpr
 from backend.services.instance_lifecycle import ScheduledBillingEnd
-
+from main import app
 from tests.fake_supabase import FakeSupabase
 
 
@@ -156,46 +155,24 @@ class TestGDPREndpoints:
         response = client.get("/my/gdpr/export-data")
         assert response.status_code == 401
 
-    def test_export_data_success(self, client, mock_verify_user, mock_supabase):
-        """Test successful data export."""
-
-        # Mock database responses
-        mock_account = MagicMock()
-        mock_account.data = [
+    def test_export_data_success(self, client, mock_verify_user, mock_user):
+        """Export only the requesting account's memberships, including revoked rows."""
+        account_id = mock_user["account_id"]
+        membership = {"id": "own-membership", "account_id": account_id, "instance_id": 42, "status": "revoked"}
+        db = FakeSupabase(
             {
-                "email": "test@example.com",
-                "full_name": "Test User",
-                "company_name": "Test Company",
-                "created_at": "2025-01-01T00:00:00Z",
+                "accounts": [{"id": account_id, "email": "test@example.com", "full_name": "Test User"}],
+                "instance_members": [
+                    membership,
+                    {"id": "other-membership", "account_id": "other", "instance_id": 42, "status": "active"},
+                ],
+                "subscriptions": [{"id": "sub-1", "account_id": account_id, "tier": "pro", "status": "active"}],
+                "instances": [{"id": "inst-1", "account_id": account_id, "name": "test-instance"}],
             }
-        ]
+        )
 
-        mock_subscriptions = MagicMock()
-        mock_subscriptions.data = [{"id": "sub-1", "tier": "pro", "status": "active"}]
-
-        mock_instances = MagicMock()
-        mock_instances.data = [{"id": "inst-1", "name": "test-instance"}]
-
-        mock_audit_logs = MagicMock()
-        mock_audit_logs.data = [{"action": "login", "created_at": "2025-01-01T00:00:00Z"}]
-
-        mock_payments = MagicMock()
-        mock_payments.data = []
-
-        # Setup mock chain - need separate mocks for each table call
-        mock_table = MagicMock()
-        mock_supabase.table.return_value = mock_table
-        mock_table.select.return_value = mock_table
-        mock_table.eq.return_value = mock_table
-        mock_table.execute.side_effect = [
-            mock_account,
-            mock_subscriptions,
-            mock_instances,
-            mock_audit_logs,
-            mock_payments,
-        ]
-
-        response = client.get("/my/gdpr/export-data", headers={"Authorization": "Bearer test-token"})
+        with patch("backend.routes.gdpr.ensure_supabase", return_value=db):
+            response = client.get("/my/gdpr/export-data", headers={"Authorization": "Bearer test-token"})
 
         assert response.status_code == 200
         data = response.json()
@@ -206,6 +183,7 @@ class TestGDPREndpoints:
         assert "personal_data" in data
         assert "subscriptions" in data
         assert "instances" in data
+        assert data["memberships"] == [membership]
         assert "activity_history" in data
         assert "data_processing_purposes" in data
         assert "data_retention_periods" in data
@@ -496,28 +474,15 @@ class TestGDPREndpoints:
         assert update_call["consent_marketing"] is False
         assert update_call["consent_analytics"] is True
 
-    def test_export_data_with_empty_results(self, client, mock_verify_user, mock_supabase):
-        """Test export with no data."""
-
-        # Mock empty responses
-        mock_empty = MagicMock()
-        mock_empty.data = []
-
-        mock_table = MagicMock()
-        mock_supabase.table.return_value = mock_table
-        mock_table.select.return_value = mock_table
-        mock_table.eq.return_value = mock_table
-        mock_table.execute.return_value = mock_empty
-
-        response = client.get("/my/gdpr/export-data", headers={"Authorization": "Bearer test-token"})
+    def test_export_data_with_empty_results(self, client, mock_verify_user):
+        """Empty exports retain the same structure."""
+        with patch("backend.routes.gdpr.ensure_supabase", return_value=FakeSupabase()):
+            response = client.get("/my/gdpr/export-data", headers={"Authorization": "Bearer test-token"})
 
         assert response.status_code == 200
         data = response.json()
-
-        # Should still have structure even with no data
         assert data["personal_data"]["email"] is None
-        assert data["subscriptions"] == []
-        assert data["instances"] == []
+        assert data["subscriptions"] == data["instances"] == data["memberships"] == []
 
     def test_deletion_idempotent(self, client, mock_verify_user, mock_supabase, mock_lifecycle):
         """Test deletion request is idempotent."""

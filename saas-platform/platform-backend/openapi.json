@@ -734,6 +734,14 @@
             "title": "Instances",
             "type": "array"
           },
+          "memberships": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Memberships",
+            "type": "array"
+          },
           "payments": {
             "items": {
               "additionalProperties": true,
@@ -767,6 +775,7 @@
           "personal_data",
           "subscriptions",
           "instances",
+          "memberships",
           "activity_history",
           "payments",
           "data_processing_purposes",
@@ -908,6 +917,97 @@
           "stripe"
         ],
         "title": "HealthResponse",
+        "type": "object"
+      },
+      "InstanceMemberOut": {
+        "description": "An identity on the workspace's Matrix homeserver, visible to its owner.",
+        "properties": {
+          "account_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Id"
+          },
+          "chat_login_url": {
+            "title": "Chat Login Url",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "invited_at": {
+            "title": "Invited At",
+            "type": "string"
+          },
+          "invited_email": {
+            "title": "Invited Email",
+            "type": "string"
+          },
+          "joined_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Joined At"
+          },
+          "matrix_localpart": {
+            "title": "Matrix Localpart",
+            "type": "string"
+          },
+          "matrix_user_id": {
+            "title": "Matrix User Id",
+            "type": "string"
+          },
+          "revoked_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revoked At"
+          },
+          "role": {
+            "enum": [
+              "owner",
+              "member"
+            ],
+            "title": "Role",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "invited",
+              "active",
+              "revoked"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "role",
+          "status",
+          "invited_email",
+          "matrix_localpart",
+          "matrix_user_id",
+          "chat_login_url",
+          "invited_at"
+        ],
+        "title": "InstanceMemberOut",
         "type": "object"
       },
       "InstanceOut": {
@@ -1093,6 +1193,21 @@
         "title": "InstancesResponse",
         "type": "object"
       },
+      "InviteMember": {
+        "description": "The platform email address to invite to a workspace.",
+        "properties": {
+          "email": {
+            "format": "email",
+            "title": "Email",
+            "type": "string"
+          }
+        },
+        "required": [
+          "email"
+        ],
+        "title": "InviteMember",
+        "type": "object"
+      },
       "LifecycleInstanceOut": {
         "description": "An instance as seen by the subscription lifecycle.",
         "properties": {
@@ -1205,6 +1320,77 @@
           "status"
         ],
         "title": "LifecycleInstanceOut",
+        "type": "object"
+      },
+      "MembersOut": {
+        "description": "The owner roster and workspace seat limit.",
+        "properties": {
+          "active_seats": {
+            "title": "Active Seats",
+            "type": "integer"
+          },
+          "chat_login_url": {
+            "title": "Chat Login Url",
+            "type": "string"
+          },
+          "instance_id": {
+            "title": "Instance Id",
+            "type": "integer"
+          },
+          "max_members": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Members"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/InstanceMemberOut"
+            },
+            "title": "Members",
+            "type": "array"
+          },
+          "multi_user_ready": {
+            "title": "Multi User Ready",
+            "type": "boolean"
+          },
+          "seats_used": {
+            "title": "Seats Used",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "instance_id",
+          "max_members",
+          "seats_used",
+          "active_seats",
+          "multi_user_ready",
+          "chat_login_url",
+          "members"
+        ],
+        "title": "MembersOut",
+        "type": "object"
+      },
+      "MembershipsOut": {
+        "description": "The caller's shared workspaces, excluding workspaces they own.",
+        "properties": {
+          "memberships": {
+            "items": {
+              "$ref": "#/components/schemas/SharedWorkspace"
+            },
+            "title": "Memberships",
+            "type": "array"
+          }
+        },
+        "required": [
+          "memberships"
+        ],
+        "title": "MembershipsOut",
         "type": "object"
       },
       "PricingConfigResponse": {
@@ -1355,6 +1541,18 @@
             "title": "Included Ai Budget Usd",
             "type": "integer"
           },
+          "max_members": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": 1,
+            "title": "Max Members"
+          },
           "name": {
             "title": "Name",
             "type": "string"
@@ -1418,6 +1616,98 @@
           "resource_profile"
         ],
         "title": "PublicPlan",
+        "type": "object"
+      },
+      "RemoveMemberOut": {
+        "description": "Result of removing an invite or revoking a member.",
+        "properties": {
+          "active_session_warning": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active Session Warning"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "success": {
+            "title": "Success",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "success",
+          "message",
+          "active_session_warning"
+        ],
+        "title": "RemoveMemberOut",
+        "type": "object"
+      },
+      "SharedWorkspace": {
+        "description": "Only the Matrix entry point for a workspace shared with the caller.",
+        "properties": {
+          "instance_id": {
+            "title": "Instance Id",
+            "type": "integer"
+          },
+          "matrix_localpart": {
+            "title": "Matrix Localpart",
+            "type": "string"
+          },
+          "matrix_server_url": {
+            "title": "Matrix Server Url",
+            "type": "string"
+          },
+          "matrix_user_id": {
+            "title": "Matrix User Id",
+            "type": "string"
+          },
+          "membership_status": {
+            "enum": [
+              "invited",
+              "active"
+            ],
+            "title": "Membership Status",
+            "type": "string"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "role": {
+            "const": "member",
+            "title": "Role",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "instance_id",
+          "name",
+          "status",
+          "matrix_server_url",
+          "matrix_localpart",
+          "matrix_user_id",
+          "role",
+          "membership_status"
+        ],
+        "title": "SharedWorkspace",
         "type": "object"
       },
       "StatusResponse": {
@@ -1560,6 +1850,18 @@
             "title": "Id",
             "type": "string"
           },
+          "max_members": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": 1,
+            "title": "Max Members"
+          },
           "price_cents": {
             "anyOf": [
               {
@@ -1612,13 +1914,6 @@
             "title": "Stripe Subscription Id"
           },
           "tier": {
-            "enum": [
-              "free",
-              "byok",
-              "hobby",
-              "pro",
-              "enterprise"
-            ],
             "title": "Tier",
             "type": "string"
           },
@@ -3407,6 +3702,171 @@
         "summary": "Provision User Instance"
       }
     },
+    "/my/instances/{instance_id}/members": {
+      "get": {
+        "description": "Return the member roster and seat usage for an owned workspace.",
+        "operationId": "list_members_my_instances__instance_id__members_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "instance_id",
+            "required": true,
+            "schema": {
+              "title": "Instance Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "title": "Authorization",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MembersOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Members"
+      },
+      "post": {
+        "description": "Reserve a seat for an email address.",
+        "operationId": "invite_member_my_instances__instance_id__members_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "instance_id",
+            "required": true,
+            "schema": {
+              "title": "Instance Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "title": "Authorization",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InviteMember"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstanceMemberOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Invite Member"
+      }
+    },
+    "/my/instances/{instance_id}/members/{member_id}": {
+      "delete": {
+        "description": "Remove an invite or block a member's future Matrix sign-ins.",
+        "operationId": "remove_member_my_instances__instance_id__members__member_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "instance_id",
+            "required": true,
+            "schema": {
+              "title": "Instance Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "member_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Member Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "title": "Authorization",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemoveMemberOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Remove Member"
+      }
+    },
     "/my/instances/{instance_id}/restart": {
       "post": {
         "description": "Restart user's instance.",
@@ -3552,6 +4012,46 @@
           }
         },
         "summary": "Stop User Instance"
+      }
+    },
+    "/my/memberships": {
+      "get": {
+        "description": "Return only the caller's shared workspace Matrix sign-in information.",
+        "operationId": "list_memberships_my_memberships_get",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "title": "Authorization",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MembershipsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Memberships"
       }
     },
     "/my/sso-cookie": {

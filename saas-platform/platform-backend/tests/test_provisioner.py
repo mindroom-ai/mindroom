@@ -6,10 +6,10 @@ import json
 from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 
 import pytest
-from backend.openrouter import CreatedOpenRouterKey, OpenRouterError
-from backend.services import provisioner_service
 from fastapi.testclient import TestClient
 
+from backend.openrouter import CreatedOpenRouterKey, OpenRouterError
+from backend.services import provisioner_service
 from tests.fake_supabase import FakeSupabase
 
 
@@ -48,7 +48,12 @@ def _mock_owner_account_tables(mock_supabase: MagicMock) -> MagicMock:
     accounts_table.select.return_value.eq.return_value.limit.return_value.execute.return_value = Mock(
         data=[{"email": "Owner.User+Test@example.com"}]
     )
-    tables = {"accounts": accounts_table, "instances": instances_table, "subscriptions": MagicMock()}
+    tables = {
+        "accounts": accounts_table,
+        "instances": instances_table,
+        "subscriptions": MagicMock(),
+        "instance_members": FakeSupabase().table("instance_members"),
+    }
     mock_supabase.table.side_effect = tables.__getitem__
     return accounts_table
 
@@ -64,18 +69,10 @@ def _applied_instance_secret_data(apply_secret: AsyncMock) -> dict[str, str]:
     return bound.arguments["secret_data"]
 
 
-def test_owner_matrix_user_id_from_email_escapes_what_matrix_localparts_forbid() -> None:
+def test_matrix_localpart_from_email_escapes_what_matrix_localparts_forbid() -> None:
     """Hosted owner MXIDs lowercase the email localpart and escape characters Matrix forbids or reserves."""
-    from backend.services.provisioner_service import _owner_matrix_user_id_from_email
-
-    assert (
-        _owner_matrix_user_id_from_email("Owner.User+Test@Example.COM", instance_id="42", base_domain="mindroom.chat")
-        == "@owner.user+test:42.mindroom.chat"
-    )
-    assert (
-        _owner_matrix_user_id_from_email("_Owner=Test@example.com", instance_id="42", base_domain="mindroom.chat")
-        == "@=5fowner=3dtest:42.mindroom.chat"
-    )
+    assert provisioner_service.matrix_localpart_from_email("Owner.User+Test@Example.COM") == "owner.user+test"
+    assert provisioner_service.matrix_localpart_from_email("_Owner=Test@example.com") == "=5fowner=3dtest"
 
 
 @pytest.mark.parametrize("stored_limit", ["not-a-number", object()])
@@ -656,9 +653,9 @@ class TestProvisionerEndpoints:
         helm_args = mock_helm.call_args.args[0]
         set_args = _helm_args(helm_args, "--set")
         set_string_args = _helm_args(helm_args, "--set-string")
-        assert set_args["roomDefaults.joinPolicy"] == "public"
+        assert "roomDefaults.joinPolicy" not in set_args
         assert set_args["roomDefaults.listed"] == "false"
-        assert set_string_args["matrixAutoJoinRoomKeys[0]"] == "personal"
+        assert set_string_args["matrixAutoJoinRoomKeys[0]"] == "lobby"
         assert "matrixAutoJoinRoomKeys[1]" not in set_string_args
         assert set_string_args["administrators[0]"] == "@owner.user+test:123.mindroom.test"
         assert set_string_args["roomDefaults.inviteUsers[0]"] == "@owner.user+test:123.mindroom.test"

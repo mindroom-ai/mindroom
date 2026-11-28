@@ -7,13 +7,17 @@ from urllib.parse import parse_qs, urlparse
 
 import jwt
 import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+
 from backend import deps
 from backend.deps import Limiter, get_remote_address, limiter
 from backend.routes import matrix_oidc, sso
 from backend.services import provisioner_service
-from fastapi import HTTPException
-from fastapi.testclient import TestClient
 from main import app
+from tests.fake_supabase import FakeSupabase
+
+_get_owned_instance_from_db = sso.instances_data.get_owned_instance
 
 _OWNED_INSTANCE_ID = "1"
 
@@ -122,6 +126,22 @@ def test_instance_sso_refuses_instances_the_user_does_not_own() -> None:
 
     response = _authorize(client, "https://2.mindroom.chat/")
 
+    assert response.status_code == 403
+    assert "location" not in response.headers
+
+
+@pytest.mark.parametrize("status", ["invited", "active"])
+def test_shared_workspace_members_never_receive_dashboard_tickets(monkeypatch, status) -> None:
+    db = FakeSupabase(
+        {
+            "instances": [{"instance_id": 1, "account_id": "owner", "subscription_id": "sub"}],
+            "subscriptions": [{"id": "sub", "tier": "hobby", "status": "active"}],
+            "instance_members": [{"instance_id": 1, "account_id": "user-123", "role": "member", "status": status}],
+        }
+    )
+    monkeypatch.setattr(sso.instances_data, "get_owned_instance", _get_owned_instance_from_db)
+    monkeypatch.setattr(sso, "ensure_supabase", lambda: db)
+    response = _authorize(TestClient(app), "https://1.mindroom.chat/")
     assert response.status_code == 403
     assert "location" not in response.headers
 

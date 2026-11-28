@@ -13,26 +13,6 @@ from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-
-from backend.config import ALLOWED_ORIGINS, ENABLE_CLEANUP_SCHEDULER, ENVIRONMENT, PLATFORM_DOMAIN
-from backend.metrics import instrument_app
-from backend.deps import limiter
-from backend.middleware.audit_logging import AuditLoggingMiddleware
-from backend.tasks.cleanup import run_cleanup_job
-from backend.routes import (
-    accounts,
-    admin,
-    gdpr,
-    health,
-    instances,
-    matrix_oidc,
-    pricing,
-    provisioner,
-    sso,
-    stripe_routes,
-    subscriptions,
-    webhooks,
-)
 from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
@@ -44,6 +24,27 @@ from slowapi.middleware import SlowAPIMiddleware
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
+
+from backend.config import ALLOWED_ORIGINS, ENABLE_CLEANUP_SCHEDULER, ENVIRONMENT, PLATFORM_DOMAIN
+from backend.deps import limiter
+from backend.metrics import instrument_app
+from backend.middleware.audit_logging import AuditLoggingMiddleware
+from backend.routes import (
+    accounts,
+    admin,
+    gdpr,
+    health,
+    instances,
+    matrix_oidc,
+    members,
+    pricing,
+    provisioner,
+    sso,
+    stripe_routes,
+    subscriptions,
+    webhooks,
+)
+from backend.tasks.cleanup import run_cleanup_job
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -287,6 +288,7 @@ app.include_router(accounts.router)
 app.include_router(subscriptions.router)
 app.include_router(instances.router)
 app.include_router(matrix_oidc.router)
+app.include_router(members.router)
 app.include_router(provisioner.router)
 app.include_router(admin.router)
 app.include_router(pricing.router)

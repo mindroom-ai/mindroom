@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
-from unittest.mock import AsyncMock, MagicMock, Mock
 
 import jwt
 import pytest
-from backend.routes import sso
-from backend.services.provisioner_service import _owner_matrix_user_id_from_email
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
+
+from backend.routes import matrix_oidc, sso
+from backend.services.members_service import invite_instance_member, remove_instance_member
 from main import app
+from tests.fake_supabase import FakeSupabase
 
 
 def _test_private_key() -> str:
@@ -25,8 +27,6 @@ def _test_private_key() -> str:
 
 
 def _patch_oidc(monkeypatch):
-    import backend.routes.matrix_oidc as matrix_oidc
-
     monkeypatch.setattr(matrix_oidc, "MATRIX_OIDC_ENABLED", True)
     monkeypatch.setattr(matrix_oidc, "MATRIX_OIDC_CLIENT_ID", "mindroom-matrix")
     monkeypatch.setattr(matrix_oidc, "MATRIX_OIDC_CLIENT_SECRET", "client-secret")
@@ -134,91 +134,174 @@ def test_matrix_oidc_authorize_rejects_non_instance_callbacks(monkeypatch, redir
     assert response.status_code == 400
 
 
-def test_matrix_oidc_code_flow_maps_platform_user_to_owned_tenant(monkeypatch) -> None:
-    _patch_oidc(monkeypatch)
-    verify_user = AsyncMock(
-        return_value={
-            "user_id": "user-123",
-            "account_id": "account-123",
-            "email": "_Alice=Ops@Example.com",
-            "account": {"full_name": "Alice Example"},
+_CALLBACK = "https://1.matrix.mindroom.chat/_matrix/client/unstable/login/sso/callback/mindroom-matrix"
+
+
+@pytest.fixture
+def oidc_workspace(monkeypatch):
+    matrix_oidc = _patch_oidc(monkeypatch)
+    owner = {"id": "owner", "email": "_Alice=Ops@Example.com", "status": "active"}
+    guest = {"id": "guest", "email": "guest@example.com", "status": "active"}
+    sb = FakeSupabase(
+        {
+            "instances": [
+                {
+                    "instance_id": 1,
+                    "subscription_id": "sub",
+                    "account_id": "owner",
+                    "multi_user_ready_at": "2026-11-28T00:00:00Z",
+                }
+            ],
+            "accounts": [owner, guest],
+            "subscriptions": [{"id": "sub", "tier": "hobby", "status": "active"}],
         }
     )
-    monkeypatch.setattr(sso, "verify_user", verify_user)
+    user = {
+        "user_id": "owner",
+        "account_id": "owner",
+        "email": owner["email"],
+        "email_confirmed": True,
+        "account": {"full_name": "Alice Example"},
+    }
+    monkeypatch.setattr(sso, "verify_user", AsyncMock(return_value=user))
+    monkeypatch.setattr(matrix_oidc, "ensure_supabase", lambda: sb)
+    client = TestClient(app, headers={"host": "api.mindroom.chat"})
+    client.cookies.set(sso.SSO_COOKIE_NAME, "supabase-access-token")
+    return client, sb, user
 
-    instance_query = MagicMock()
-    instance_query.select.return_value = instance_query
-    instance_query.eq.return_value = instance_query
-    instance_query.limit.return_value = instance_query
-    instance_query.execute.return_value = Mock(
-        data=[{"instance_id": 1, "subscription_id": "sub-123", "account_id": "account-123"}]
-    )
 
-    subscription_query = MagicMock()
-    subscription_query.select.return_value = subscription_query
-    subscription_query.eq.return_value = subscription_query
-    subscription_query.limit.return_value = subscription_query
-    subscription_query.execute.return_value = Mock(data=[{"id": "sub-123", "tier": "byok", "status": "active"}])
-
-    supabase = MagicMock()
-    supabase.table.side_effect = [instance_query, subscription_query]
-    monkeypatch.setattr(sso, "ensure_supabase", lambda: supabase)
-
-    client = TestClient(app)
-    response = client.get(
+def _authorize(client):
+    return client.get(
         "/matrix-oidc/authorize",
         params={
             "response_type": "code",
             "client_id": "mindroom-matrix",
-            "redirect_uri": "https://1.matrix.mindroom.chat/_matrix/client/unstable/login/sso/callback/mindroom-matrix",
+            "redirect_uri": _CALLBACK,
             "scope": "openid profile email",
             "state": "state-123",
             "nonce": "nonce-123",
         },
-        cookies={sso.SSO_COOKIE_NAME: "supabase-access-token"},
-        headers={"host": "api.mindroom.chat"},
         follow_redirects=False,
     )
 
-    assert response.status_code == 307
+
+def _code(client):
+    response = _authorize(client)
+    assert response.status_code == 307, response.text
     redirect = urlparse(response.headers["location"])
     assert redirect.scheme == "https"
     assert redirect.netloc == "1.matrix.mindroom.chat"
     query = parse_qs(redirect.query)
     assert query["state"] == ["state-123"]
-    code = query["code"][0]
+    return query["code"][0]
 
-    token_response = client.post(
+
+def _exchange(client, code):
+    return client.post(
         "/matrix-oidc/token",
         data={
             "grant_type": "authorization_code",
             "code": code,
-            "redirect_uri": "https://1.matrix.mindroom.chat/_matrix/client/unstable/login/sso/callback/mindroom-matrix",
+            "redirect_uri": _CALLBACK,
             "client_id": "mindroom-matrix",
             "client_secret": "client-secret",
         },
-        headers={"host": "api.mindroom.chat"},
     )
 
-    assert token_response.status_code == 200
-    tokens = token_response.json()
+
+def _claims(client):
+    response = _exchange(client, _code(client))
+    assert response.status_code == 200, response.text
+    return jwt.decode(response.json()["id_token"], options={"verify_signature": False})
+
+
+def _invite_guest(sb, user, *, email_confirmed=True):
+    member = invite_instance_member(sb, instance_id=1, owner_account_id="owner", email="guest@example.com")
+    user.update(user_id="guest", account_id="guest", email="Guest@EXAMPLE.COM", email_confirmed=email_confirmed)
+    return member
+
+
+def test_matrix_oidc_owner_keeps_frozen_legacy_identity_without_multi_user_readiness(oidc_workspace) -> None:
+    client, sb, user = oidc_workspace
+    sb.row("instances", instance_id=1)["multi_user_ready_at"] = None
+    assert _claims(client)["preferred_username"] == "=5falice=3dops"
+
+    user.update(email="renamed@example.com", email_confirmed=False)
+    sb.row("accounts", id="owner")["email"] = user["email"]
+    response = _exchange(client, _code(client))
+    assert response.status_code == 200
+    tokens = response.json()
     claims = jwt.decode(tokens["id_token"], options={"verify_signature": False})
     assert claims["iss"] == "https://api.mindroom.chat/matrix-oidc"
     assert claims["aud"] == "mindroom-matrix"
-    assert claims["sub"] == "user-123"
-    assert claims["email"] == "_Alice=Ops@Example.com"
-    # The homeserver names the account after this, so it must be the owner the provisioner authorizes.
+    assert claims["sub"] == "owner"
+    assert claims["email"] == "renamed@example.com"
+    assert claims["email_verified"] is False
     assert claims["preferred_username"] == "=5falice=3dops"
-    assert f"@{claims['preferred_username']}:1.mindroom.chat" == _owner_matrix_user_id_from_email(
-        claims["email"], instance_id="1", base_domain="mindroom.chat"
-    )
     assert claims["name"] == "Alice Example"
     assert claims["nonce"] == "nonce-123"
 
-    userinfo_response = client.get(
-        "/matrix-oidc/userinfo",
-        headers={"authorization": f"Bearer {tokens['access_token']}", "host": "api.mindroom.chat"},
-    )
-    assert userinfo_response.status_code == 200
-    assert userinfo_response.json()["email"] == "_Alice=Ops@Example.com"
-    assert userinfo_response.json()["preferred_username"] == "=5falice=3dops"
+    userinfo = client.get("/matrix-oidc/userinfo", headers={"authorization": f"Bearer {tokens['access_token']}"})
+    assert userinfo.status_code == 200
+    assert userinfo.json()["preferred_username"] == "=5falice=3dops"
+    assert userinfo.json()["email_verified"] is False
+
+
+def test_matrix_oidc_claims_email_invite_only_when_confirmed_and_ready(oidc_workspace) -> None:
+    client, sb, user = oidc_workspace
+    member = _invite_guest(sb, user, email_confirmed=False)
+    row = sb.row("instance_members", id=member["id"])
+    assert _authorize(client).status_code == 403
+    assert row["status"] == "invited"
+    assert row.get("account_id") is None
+
+    user["email_confirmed"] = True
+    instance = sb.row("instances", instance_id=1)
+    ready_at = instance.pop("multi_user_ready_at")
+    assert _authorize(client).status_code == 403
+    instance["multi_user_ready_at"] = ready_at
+
+    code = _code(client)
+    code_claims = jwt.decode(code, options={"verify_signature": False})
+    assert code_claims["member_id"] == member["id"]
+    assert code_claims["user_email_confirmed"] is True
+    assert row["status"] == "invited"
+    exchanged = _exchange(client, code)
+    assert exchanged.status_code == 200
+    assert row["status"] == "active"
+    assert row["joined_at"]
+    assert row["account_id"] == "guest"
+    user.update(email="renamed@example.com", email_confirmed=False)
+    assert _claims(client)["preferred_username"] == member["matrix_localpart"]
+
+
+@pytest.mark.parametrize("reinvite", [False, True])
+def test_matrix_oidc_revocation_invalidates_in_flight_code(oidc_workspace, reinvite) -> None:
+    client, sb, user = oidc_workspace
+    member = _invite_guest(sb, user)
+    assert _claims(client)["email_verified"] is True
+    code = _code(client)
+    remove_instance_member(sb, instance_id=1, owner_account_id="owner", member_id=member["id"])
+    assert _authorize(client).status_code == 403
+    if reinvite:
+        invite_instance_member(sb, instance_id=1, owner_account_id="owner", email="guest@example.com")
+        assert _authorize(client).status_code == 307
+    response = _exchange(client, code)
+    assert response.status_code == 403
+    assert set(response.json()) == {"detail"}
+
+
+@pytest.mark.parametrize("already_joined", [False, True])
+def test_matrix_oidc_downgrade_blocks_member_but_not_owner(oidc_workspace, already_joined) -> None:
+    client, sb, user = oidc_workspace
+    _invite_guest(sb, user)
+    if already_joined:
+        _claims(client)
+    code = _code(client)
+    sb.row("subscriptions", id="sub")["tier"] = "byok"
+    assert _authorize(client).status_code == 403
+    response = _exchange(client, code)
+    assert response.status_code == 403
+    assert set(response.json()) == {"detail"}
+    user.update(user_id="owner", account_id="owner")
+    assert _claims(client)["sub"] == "owner"
