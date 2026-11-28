@@ -339,7 +339,7 @@ EOF
 
 ## [`code_execution`]
 
-Add `code_execution` to an agent’s `tools` to offer `run_code(code=...)`. Snippets run in the agent workspace in the foreground (60 seconds by default, 120 seconds maximum). Use `print()` for progress or results; the value of the last expression is printed automatically if it is not `None`. Use `mindroom_output_path` to save full stdout and stderr, or omit it to get the last `tail` lines and automatic spill files for large output.
+Add `code_execution` to an agent’s `tools` to offer `run_code(code=...)`. Snippets run in the agent workspace in the foreground (60 seconds by default, 120 seconds maximum). Use `print()` for captured stdout returned when the call ends; the value of the last expression is printed automatically if it is not `None`. Use `mindroom_output_path` to save full stdout and stderr, or omit it to get the last `tail` lines and automatic spill files for large output.
 
 In a standard Matrix turn with a reachable MindRoom API, Python can use `tool(toolkit, function, **arguments)`, `shell(command)`, `foreach(items, fn)`, and `parallel(fns)`. `list_tools()`, `search_tools(query)`, and `describe_tool(toolkit, function)` show the available tools and schemas. These helpers can also be imported from `mindroom.workflow`. Calls use the agent’s own permitted tools; approval-gated tools and subagent controls stay in the conversation. A structured tool result that exceeds the bridge’s 8 MiB per-call or 32 MiB live turn limit fails rather than returning a preview.
 

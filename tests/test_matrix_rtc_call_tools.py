@@ -221,7 +221,6 @@ def _build(
         history_settings=replay_settings(),
         surface=AgentSurface(
             mode="standard",
-            cli_shell=False,
             deferred=(),
             context_documents=(),
             context_files=(),

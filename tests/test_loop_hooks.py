@@ -61,7 +61,6 @@ def _agent_build(model: ScriptedModel) -> AgentBuild:
         history_settings=replay_settings(),
         surface=AgentSurface(
             mode="standard",
-            cli_shell=False,
             deferred=(),
             context_documents=(),
             context_files=(),

@@ -600,7 +600,6 @@ def _fake_voice_build(role: str = "Voice helper.", *, turn_context: str | None =
         history_settings=replay_settings(),
         surface=AgentSurface(
             mode="standard",
-            cli_shell=False,
             deferred=(),
             context_documents=(),
             context_files=(),

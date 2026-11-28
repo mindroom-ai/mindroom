@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from dataclasses import replace
 from typing import TYPE_CHECKING
@@ -15,11 +16,14 @@ from mindroom import agents
 from mindroom.agent_cli import turn as cli_turn
 from mindroom.agent_cli.cli_shell_agent import bind_standard_cli
 from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE
+from mindroom.agent_cli.events import stream_cli_events
 from mindroom.agent_cli.lifetime import response_cli_lifetime
+from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.session import CliTurnOwner
 from mindroom.agent_cli.shell_contract import AGENT_CLI_WINDOW_HEADER, AgentCliShellEnv
 from mindroom.config.models import ToolConfigEntry
 from mindroom.custom_tools.job import JobTools
+from mindroom.llm.events import ToolCompleted
 from mindroom.run_storage import RunStorage
 from mindroom.runtime_state import get_api_server_address
 from mindroom.tool_system.agent_tool_calls import DeferredAgentToolkit
@@ -40,7 +44,7 @@ from tests.test_agent_tool_calls import _catalog, _toolkit
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import AsyncIterator, Sequence
     from pathlib import Path
 
     from mindroom.agent_cli.session import TurnToolRegistry
@@ -90,6 +94,13 @@ async def test_standard_python_only_calls_deferred_calculator(
 import json
 from mindroom.workflow import tool as imported_tool
 assert imported_tool is tool
+for discover in (lambda: search_tools(""), lambda: list_tools(limit=0), lambda: search_tools("calculate", limit=-1)):
+    try:
+        discover()
+    except ToolError as exc:
+        assert exc.kind == "failed"
+    else:
+        raise AssertionError("invalid discovery was accepted")
 assert search_tools("calculate", toolkit="calculator")[0]["function"] == "calculate"
 assert describe_tool("calculator", "calculate")["input_schema"]["properties"]["action"]
 assert not any(item.get("function") == "run_code" for item in list_tools())
@@ -252,8 +263,8 @@ async def test_python_filters_large_result_and_gets_nonzero_shell_exit(
         functions=(with_output_files(adapted.functions[0], ToolOutputFilePolicy(tmp_path)),),
     )
     owner = await _owner(tmp_path, running_api, [_toolkit("rows", read_rows), saved_shell])
-    try:
-        result = await owner.run_native_shell(
+    async def command() -> AsyncIterator[object]:
+        yield await owner.run_native_shell(
             lambda: _python(
                 tmp_path,
                 """\
@@ -269,6 +280,13 @@ assert json.loads(receipt["output"])["mindroom_tool_output"]["path"] == "explici
             ),
             cancel_on_exit=True,
         )
+    try:
+        events = [event async for event in stream_cli_events(command())]
+        result = events[-1]
+        [row_trace] = [event.call.result for event in events if isinstance(event, ToolCompleted) and event.call.tool_name == "read_rows"]
+        assert isinstance(row_trace, str)
+        assert row_trace.endswith("[Tool result preview truncated]")
+        assert len(row_trace.encode()) <= 4096
         assert isinstance(result, str), result
         assert "False 7 True\n[999, 1000]" in result
         assert not owner._raw_results
@@ -380,7 +398,9 @@ async def test_timeout_kills_snippet_and_cancels_in_flight_rpc(
                 cancel_on_exit=True,
             )
         assert entered.is_set()
-        assert stopped.is_set()
+        async with asyncio.timeout(1):
+            await stopped.wait()
+            await asyncio.gather(*owner._active, return_exceptions=True)
         assert isinstance(result, ToolOutcome)
         assert result.is_error
         assert not result.counts_as_tool_failure
@@ -388,5 +408,75 @@ async def test_timeout_kills_snippet_and_cancels_in_flight_rpc(
         assert not owner._active
         assert not owner._windows
         assert {call.receipt.status for call in owner._calls.values()} == {"cancelled"}
+    finally:
+        await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_inline_deadline_does_not_join_a_started_sync_tool(
+    tmp_path: Path,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """Timeout returns while the sync body still owns the catalog; turn close joins it safely."""
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_tool() -> str:
+        started.set()
+        assert release.wait(10)
+        return "finished"
+
+    owner = await _owner(tmp_path, running_api, [_toolkit("test", slow_tool)])
+    before = time.monotonic()
+    try:
+        result = await owner.run_native_shell(
+            lambda: _python(tmp_path, 'tool("test", "slow_tool")', seconds=1), cancel_on_exit=True,
+        )
+        assert started.is_set()
+        assert time.monotonic() - before < 3
+        assert isinstance(result, ToolOutcome)
+        assert "Stopped after 1s" in result.content
+        assert not owner._windows
+        assert owner.catalog._active_calls == 1
+        [task] = owner._active
+        assert not task.done()
+    finally:
+        release.set()
+        await owner.close()
+    assert task.done()
+    assert owner.catalog._active_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_late_raw_result_is_not_retained_after_inline_window_closes(
+    tmp_path: Path,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """Even if a cancelled tool returns a value, the closed window cannot grow its result buffer."""
+    started = asyncio.Event()
+
+    async def finishes_on_cancel() -> str:
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            return "x" * 200_000
+        return "never reached"
+
+    owner = await _owner(tmp_path, running_api, [_toolkit("test", finishes_on_cancel)])
+    operation = ToolCallOperation(
+        operation="tools.call", call_id=uuid4(), toolkit="test", function="finishes_on_cancel", raw_result=True,
+    )
+    try:
+        async with asyncio.timeout(2):
+            async with owner._window("inline", cancel_on_exit=True):
+                await owner.operation(operation, window="inline")
+                await started.wait()
+                [task] = owner._active
+            await task
+        assert not owner._raw_results
+        call = owner._calls[str(operation.call_id)]
+        assert call.raw_size == 0
+        assert call.receipt.status == "cancelled"
     finally:
         await owner.close()

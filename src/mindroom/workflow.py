@@ -24,10 +24,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Self, cast
-from uuid import uuid4
 
-from mindroom.agent_cli.client import AgentCliClient, AgentCliRefusedError, AgentCliUnavailableError
-from mindroom.agent_cli.shell_contract import AGENT_CLI_TOKEN_ENV
 from mindroom.script_runs.launch_contract import RUN_ID_ENV
 from mindroom.script_runs.transport import (
     GatewayDecodeError,
@@ -38,6 +35,8 @@ from mindroom.script_runs.transport import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
+
+    from mindroom.agent_cli.workflow_bridge import CliBackend
 
 __all__ = [
     "AgentError",
@@ -67,6 +66,7 @@ __all__ = [
     "tool",
 ]
 
+_CLI_TOKEN_ENV = "MINDROOM_AGENT_CLI_TOKEN"  # noqa: S105 - environment variable name
 _NODE_WAIT_SECONDS = 25
 _HTTP_TIMEOUT_SECONDS = 40.0
 _RETRY_SECONDS = 1.0
@@ -110,7 +110,7 @@ class AgentError(WorkflowError):
 
 
 class ToolError(WorkflowError):
-    """kind: failed | denied | indeterminate (the call may have run; check its effect, then resume with rerun=[...])."""
+    """kind: failed | denied | cancelled | unavailable | indeterminate (the call may have run; check its effect)."""
 
 
 class PartialFailure(WorkflowError):  # noqa: N818 - the name the workflow's author catches.
@@ -170,7 +170,7 @@ def _durable_mode() -> bool:
 
 
 def _require_durable(function: str) -> None:
-    if not _durable_mode() and os.environ.get(AGENT_CLI_TOKEN_ENV):
+    if not _durable_mode() and os.environ.get(_CLI_TOKEN_ENV):
         msg = f"{function}() is only available inside durable workflows (use the workflow tool)."
         raise WorkflowError(msg)
 
@@ -718,109 +718,45 @@ def shell(
         )
         if value is not None
     }
-    result = cast(
-        "dict[str, object]",
-        tool("shell", "run_shell_command", cached=cached, args=command, timeout=timeout, tail=tail, **extra),
-    )
-    exit_code = cast("int", result["exit_code"])
-    return ShellResult(ok=exit_code == 0, exit_code=exit_code, output=str(result["output"]))
+    result = tool("shell", "run_shell_command", cached=cached, args=command, timeout=timeout, tail=tail, **extra)
+    if isinstance(result, dict) and type(exit_code := result.get("exit_code")) is int and "output" in result:
+        return ShellResult(ok=exit_code == 0, exit_code=exit_code, output=str(result["output"]))
+    msg = "The shell call did not report a final exit status; it may have started or continued in the background."
+    raise ToolError(msg, kind="indeterminate")
 
 
 def tool(toolkit: str, function: str, /, *, cached: bool = True, **arguments: object) -> object:
     """Call one of the owner's tools and return its JSON result; raises ToolError when the call fails."""
     if _durable_mode():
         return _call("tool", {"toolkit": toolkit, "function": function, "arguments": arguments}, cached=cached)
-    return _CliBackend().tool(toolkit, function, arguments)
+    return _inline_backend().tool(toolkit, function, arguments)
 
 
-class _CliBackend:
-    """Use one lightweight client per SDK call; concurrent calls share no mutable HTTP connections."""
-
-    def __init__(self) -> None:
-        if not os.environ.get(AGENT_CLI_TOKEN_ENV):
-            msg = "Tool calls are unavailable in this environment (e.g. sandbox mode has no MindRoom tool bridge)."
-            raise ToolError(msg, kind="unavailable")
-        try:
-            self.client = AgentCliClient()
-        except AgentCliUnavailableError as exc:
-            raise ToolError(str(exc), kind="unavailable") from exc
-
-    def operation(self, payload: dict[str, object]) -> dict[str, object]:
-        try:
-            return self.client.operation(payload)
-        except (ValueError, AgentCliUnavailableError) as exc:
-            raise ToolError(str(exc), kind="unavailable") from exc
-
-    def tool(self, toolkit: str, function: str, arguments: dict[str, object]) -> object:
-        call_id = str(uuid4())
-        try:
-            receipt = self.client.operation(
-                {
-                    "operation": "tools.call",
-                    "call_id": call_id,
-                    "toolkit": toolkit,
-                    "function": function,
-                    "arguments": arguments,
-                    "raw_result": True,
-                },
-            )
-        except (ValueError, AgentCliRefusedError) as exc:
-            raise ToolError(str(exc), kind="failed") from exc
-        except AgentCliUnavailableError:
-            # Acceptance is uncertain; only look up this ID, never submit another operation.
-            receipt = {}
-        try:
-            while (status := receipt.get("status")) not in {"completed", "failed", "cancelled"}:
-                receipt = self.client.receipt(call_id, wait=_NODE_WAIT_SECONDS)
-            if status == "completed":
-                return self.client.call_result(call_id) if receipt.get("result_ref") else receipt.get("outcome")
-        except (AgentCliUnavailableError, ValueError) as exc:
-            msg = f"Tool call {call_id}: {exc}"
-            raise ToolError(msg, kind="indeterminate") from exc
-        raise ToolError(str(receipt.get("outcome") or f"The call ended {status}."), kind=str(status))
-
-
-def _discovery() -> _CliBackend:
-    if _durable_mode():
+def _inline_backend(*, discovery: bool = False) -> CliBackend:
+    if discovery and _durable_mode():
         msg = "Tool discovery helpers are only available in inline Python or CLI execution, not durable workflows."
         raise WorkflowError(msg)
-    return _CliBackend()
+    if not os.environ.get(_CLI_TOKEN_ENV):
+        msg = "Tool calls are unavailable in this environment (e.g. sandbox mode has no MindRoom tool bridge)."
+        raise ToolError(msg, kind="unavailable")
+    from mindroom.agent_cli.workflow_bridge import CliBackend  # noqa: PLC0415 - durable workflows never load the CLI.
+
+    return CliBackend(ToolError)
 
 
 def list_tools(*, limit: int = 100) -> list[dict[str, object]]:
     """List up to limit tools in the inline/CLI catalog."""
-    backend = _discovery()
-    items: list[dict[str, object]] = []
-    cursor: object = None
-    while True:
-        page = backend.operation({"operation": "tools.list", "limit": min(1000, limit - len(items)), "cursor": cursor})
-        items.extend(cast("list[dict[str, object]]", page["items"]))
-        cursor = page.get("next_cursor")
-        if cursor is None or len(items) >= limit:
-            return items
+    return _inline_backend(discovery=True).list_tools(limit=limit)
 
 
 def search_tools(query: str, *, toolkit: str | None = None, limit: int = 20) -> list[dict[str, object]]:
     """Search the inline/CLI catalog by name or description."""
-    page = _discovery().operation({"operation": "tools.search", "query": query, "toolkit": toolkit, "limit": limit})
-    return cast("list[dict[str, object]]", page["items"])
+    return _inline_backend(discovery=True).search_tools(query, toolkit=toolkit, limit=limit)
 
 
 def describe_tool(toolkit: str, function: str) -> dict[str, object]:
     """Read a tool's description and exact argument schema from the inline/CLI catalog."""
-    backend = _discovery()
-    descriptor = backend.operation({"operation": "tools.describe", "toolkit": toolkit, "function": function})
-    context = descriptor.get("context")
-    if not isinstance(context, dict):
-        return descriptor
-    # Large authorized schemas use the CLI's paged context resources.
-    parts: list[str] = []
-    offset: object = 0
-    while offset is not None:
-        page = backend.operation({"operation": "context.read", "name": context["name"], "offset": offset})
-        parts.append(str(page["text"]))
-        offset = page.get("next_offset")
-    return cast("dict[str, object]", json.loads("".join(parts)))
+    return _inline_backend(discovery=True).describe_tool(toolkit, function)
 
 
 class _Phase:

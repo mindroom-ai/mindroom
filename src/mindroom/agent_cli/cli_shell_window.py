@@ -7,7 +7,6 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_cli.lifetime import current_cli_lifetime
-from mindroom.agent_cli.shell_access import reachable_shell_toolkits
 from mindroom.agent_cli.shell_contract import CODE_EXECUTION_FUNCTION, SHELL_FUNCTION
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_active
 from mindroom.tool_system.tool_function import CONFIRMATION_GATES
@@ -15,31 +14,14 @@ from mindroom.tool_system.tool_function import CONFIRMATION_GATES
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from mindroom.config.main import Config
-    from mindroom.constants import RuntimePaths
     from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction
-    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-__all__ = ["STANDARD_CLI_NOTE", "standard_cli_eligible", "wrap_native_shell_window"]
+__all__ = ["STANDARD_CLI_NOTE", "wrap_native_shell_window"]
 
 STANDARD_CLI_NOTE = (
     "Inside shell commands, `mindroom-agent` calls your other tools by name, so one script can combine many calls; "
     "run `mindroom-agent --help` for usage."
 )
-
-
-def standard_cli_eligible(
-    config: Config,
-    runtime_paths: RuntimePaths,
-    agent_name: str,
-    execution_identity: ToolExecutionIdentity | None,
-) -> bool:
-    """Return whether a standard agent can call the CLI from an execution tool in a Matrix conversation."""
-    return (
-        execution_identity is not None
-        and execution_identity.channel == "matrix"
-        and bool(reachable_shell_toolkits(config, runtime_paths, agent_name))
-    )
 
 
 def _window_toolkit(function: ToolFunction) -> str | None:

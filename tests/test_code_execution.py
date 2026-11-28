@@ -72,6 +72,7 @@ async def test_run_code_prints_expression_and_loads_workspace_modules(tmp_path: 
         assert "ptc_runner.py" not in failure.content
         if "Error" in expected:
             assert "<run_code>" in failure.content
+            assert code in failure.content
 
 
 @pytest.mark.asyncio
@@ -109,6 +110,7 @@ async def test_foreground_code_spills_and_can_save_to_an_explicit_path(
 ) -> None:
     """Keep code out of background jobs and preserve the shell output-file contract."""
     runtime = _helper_runtime(tmp_path, running_api)
+    workspace = runtime.agent_workspace_root()
     runtime.config.agents["helper"].tools = ["code_execution"]
     runtime.config.background_tool_jobs = BackgroundToolJobsConfig(enabled=True, exclude_toolkits=[])
     runtime.config.defaults.tool_output_auto_save_threshold_bytes = 1024
@@ -116,7 +118,10 @@ async def test_foreground_code_spills_and_can_save_to_an_explicit_path(
     provider.install(monkeypatch)
     provider.steps = [
         [
-            ("run_code", {"code": "print('xyz' * 1200)"}),
+            (
+                "run_code",
+                {"code": f"from pathlib import Path\nassert Path.cwd() == Path({str(workspace)!r})\nprint('xyz' * 1200)"},
+            ),
             ("run_code", {"code": "print('one\\ntwo')", "tail": 1, "mindroom_output_path": "full.txt"}),
         ],
         "done",
@@ -125,7 +130,6 @@ async def test_foreground_code_spills_and_can_save_to_an_explicit_path(
     spill, saved = _tool_outputs(provider)
     assert "mindroom_tool_outputs/" in spill
     assert "full.txt" in saved
-    workspace = runtime.agent_workspace_root()
     (artifact,) = (workspace / "mindroom_tool_outputs").iterdir()
     assert artifact.read_text().strip() == "xyz" * 1200
     assert (workspace / "full.txt").read_text() == "one\ntwo\n"
@@ -231,6 +235,15 @@ def test_runner_executes_python_in_the_worker_interpreter(tmp_path: Path) -> Non
     )
     assert response.ok, response.error
     assert response.result == '["call-value", [7]]'
+
+
+def test_shell_without_a_final_exit_status_is_indeterminate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A background handle or malformed result is not a final shell exit."""
+    for result in ("continued in background", {"output": "not done"}):
+        monkeypatch.setattr(workflow, "tool", lambda *_args, **_kwargs: result)  # noqa: B023 - consumed this iteration.
+        with pytest.raises(workflow.ToolError, match="final exit status") as caught:
+            workflow.shell("command")
+        assert caught.value.kind == "indeterminate"
 
 
 @pytest.mark.parametrize("worker_tool", ["shell", "code_execution"])

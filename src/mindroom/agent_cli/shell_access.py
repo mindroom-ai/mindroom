@@ -147,21 +147,23 @@ def _worker_problems(runtime_paths: RuntimePaths) -> list[str]:
     return problems
 
 
-def _default_shell_toolkit(config: Config, runtime_paths: RuntimePaths, agent_name: str) -> str:
-    tools = config_plugins(config, runtime_paths).tools
-    names = resolve_agent_tools(config, agent_name, tools).tool_names
-    return "code_execution" if "shell" not in names and "code_execution" in names else "shell"
-
-
-def reachable_shell_toolkits(config: Config, runtime_paths: RuntimePaths, agent_name: str) -> frozenset[str]:
-    """Find the configured execution toolkits whose placement can reach the CLI API."""
-    tools = config_plugins(config, runtime_paths).tools
-    names = resolve_agent_tools(config, agent_name, tools).tool_names
-    return frozenset(
-        name
-        for name in SHELL_EXECUTION_TOOL_NAMES.intersection(names)
-        if not minimal_shell_problems(config, runtime_paths, agent_name, toolkit=name)
-    )
+def reachable_shell_toolkits(
+    runtime_paths: RuntimePaths,
+    *,
+    local_tools: tuple[str, ...],
+    worker_tools: tuple[str, ...],
+    allow_without_worker: bool,
+) -> frozenset[str]:
+    """Select which of a build's placed execution tools can reach the CLI API."""
+    if get_api_server_address() is None:
+        return frozenset()
+    local = SHELL_EXECUTION_TOOL_NAMES.intersection(local_tools)
+    worker = SHELL_EXECUTION_TOOL_NAMES.intersection(worker_tools)
+    if local and shell_refuses_commands(runtime_paths, allow_without_worker=allow_without_worker):
+        local = frozenset()
+    if worker and _worker_problems(runtime_paths):
+        worker = frozenset()
+    return local | worker
 
 
 def minimal_shell_problems(
@@ -169,13 +171,12 @@ def minimal_shell_problems(
     runtime_paths: RuntimePaths,
     agent_name: str,
     *,
-    toolkit: str | None = None,
+    toolkit: str = "shell",
 ) -> list[str]:
     """Return what keeps minimal Bash from reaching MindRoom where this agent's shell runs, each phrased as its fix."""
     # Only this process's API serves the response grants, wherever the shell runs.
     if get_api_server_address() is None:
         return ["Run MindRoom with its API server (without `--no-api`), because the CLI calls back through it."]
-    toolkit = toolkit or _default_shell_toolkit(config, runtime_paths, agent_name)
     if not _shell_runs_in_primary(config, runtime_paths, agent_name, toolkit):
         return _worker_problems(runtime_paths)
     if shell_refuses_commands(runtime_paths, allow_without_worker=config.defaults.allow_shell_without_worker):
@@ -192,10 +193,9 @@ def agent_cli_shell_env(
     agent_name: str,
     token: str,
     *,
-    toolkit: str | None = None,
+    toolkit: str = "shell",
 ) -> AgentCliShellEnv:
     """Return the CLI environment for one response's commands, once `minimal_shell_problems` found none."""
-    toolkit = toolkit or _default_shell_toolkit(config, runtime_paths, agent_name)
     if _shell_runs_in_primary(config, runtime_paths, agent_name, toolkit):
         api_address = get_api_server_address()
         assert api_address is not None

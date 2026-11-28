@@ -558,6 +558,61 @@ class ShellExecutionToolkit(Toolkit):
         )
 
 
+SHELL_BASE_DIR_FIELD = ConfigField(
+    name="base_dir",
+    label="Base Dir",
+    type="text",
+    required=False,
+    default=None,
+    authored_override=False,
+)
+
+SHELL_ENV_CONFIG_FIELDS = (
+    ConfigField(
+        name="extra_env_passthrough",
+        label="Extra Env Passthrough",
+        type="text",
+        required=False,
+        default=None,
+        placeholder="MY_SERVICE_URL, MY_SERVICE_*",
+        description=(
+            "Comma or newline-separated env var names or glob patterns to expose to shell "
+            "execution in addition to the committed runtime env."
+        ),
+    ),
+    ConfigField(
+        name="shell_path_prepend",
+        label="Shell PATH Prepend",
+        type="text",
+        required=False,
+        default=None,
+        placeholder="/opt/custom/bin, /run/wrappers/bin",
+        description="Comma or newline-separated path entries to prepend to PATH for shell execution.",
+    ),
+)
+
+SHELL_ENV_AGENT_OVERRIDE_FIELDS = (
+    ConfigField(
+        name="extra_env_passthrough",
+        label="Env Passthrough",
+        type="string[]",
+        required=False,
+        default=None,
+        placeholder="GITEA_TOKEN",
+        description="Extra env var names or glob patterns exposed to shell execution for this agent only.",
+    ),
+    ConfigField(
+        name="shell_path_prepend",
+        label="PATH Prepend",
+        type="string[]",
+        required=False,
+        default=None,
+        placeholder="/run/wrappers/bin",
+        description="Path entries prepended to PATH for this agent's shell tool only.",
+    ),
+)
+
+
 @register_tool_with_metadata(
     name="shell",
     display_name="Shell Commands",
@@ -572,58 +627,12 @@ class ShellExecutionToolkit(Toolkit):
     icon="Terminal",
     icon_color="text-green-500",
     config_fields=[
-        ConfigField(
-            name="base_dir",
-            label="Base Dir",
-            type="text",
-            required=False,
-            default=None,
-            authored_override=False,
-        ),
+        SHELL_BASE_DIR_FIELD,
         bool_config_field("enable_run_shell_command", "Enable Run Shell Command"),
         bool_config_field("all", "All", default=False),
-        ConfigField(
-            name="extra_env_passthrough",
-            label="Extra Env Passthrough",
-            type="text",
-            required=False,
-            default=None,
-            placeholder="MY_SERVICE_URL, MY_SERVICE_*",
-            description=(
-                "Comma or newline-separated env var names or glob patterns to expose to shell "
-                "execution in addition to the committed runtime env."
-            ),
-        ),
-        ConfigField(
-            name="shell_path_prepend",
-            label="Shell PATH Prepend",
-            type="text",
-            required=False,
-            default=None,
-            placeholder="/opt/custom/bin, /run/wrappers/bin",
-            description="Comma or newline-separated path entries to prepend to PATH for shell execution.",
-        ),
+        *SHELL_ENV_CONFIG_FIELDS,
     ],
-    agent_override_fields=[
-        ConfigField(
-            name="extra_env_passthrough",
-            label="Env Passthrough",
-            type="string[]",
-            required=False,
-            default=None,
-            placeholder="GITEA_TOKEN",
-            description="Extra env var names or glob patterns exposed to shell execution for this agent only.",
-        ),
-        ConfigField(
-            name="shell_path_prepend",
-            label="PATH Prepend",
-            type="string[]",
-            required=False,
-            default=None,
-            placeholder="/run/wrappers/bin",
-            description="Path entries prepended to PATH for this agent's shell tool only.",
-        ),
-    ],
+    agent_override_fields=list(SHELL_ENV_AGENT_OVERRIDE_FIELDS),
     managed_init_args=(
         ToolManagedInitArg.RUNTIME_PATHS,
         ToolManagedInitArg.TOOL_OUTPUT_WORKSPACE_ROOT,
@@ -781,7 +790,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             argv = _shell_subprocess_args(command_args, subprocess_env)
             log_root = self._resolved_workspace_dir or self._resolved_base_dir
             read_only = mount_read_only or (log_root is not None and not _shell_directory_writable(log_root))
-            output_destination, spill_policy = self._output_policies(mount_read_only)
+            output_destination, spill_policy = _shell_output_policies(allow_spill=not read_only)
             scope = current_shell_background_scope()
             wait_limit = default_run_timeout_seconds()
             bg_scope = scope if scope is not None and (timeout is None or timeout > wait_limit) else None

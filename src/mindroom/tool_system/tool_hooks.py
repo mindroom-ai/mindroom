@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 from mindroom.background_tasks import wait_for_future_until_complete
+from mindroom.constants import SHELL_EXECUTION_TOOL_NAMES
 from mindroom.egress_broker.env import egress_broker_enabled
 from mindroom.hooks import (
     EVENT_TOOL_AFTER_CALL,
@@ -82,8 +83,7 @@ type _ToolApprovalGate = Callable[[BackgroundScriptToolOrigin, str, dict[str, An
 
 
 logger = get_logger(__name__)
-# The shell command call, by toolkit and function: the one call a temporary secret is a variable of, and the call whose
-# command gets the egress broker's env when it runs in the primary.
+# The shell command call, by toolkit and function: the one call a temporary secret is a variable of.
 _SHELL_COMMAND = ("shell", "run_shell_command")
 
 
@@ -738,8 +738,9 @@ async def _execute_bridge(  # noqa: C901, PLR0915
     if given and (registered_toolkit, tool_name) == _SHELL_COMMAND:
         environment = environment.then(ToolEnvironment(values=given))
     # The egress broker's env goes over everything else, as the sandbox proxy puts it over a worker call's own.
-    if (registered_toolkit, tool_name) == _SHELL_COMMAND and egress_broker_enabled(resolved_context.runtime_paths):
-        environment = environment.then(await _primary_shell_broker_environment(resolved_context))
+    if registered_toolkit in SHELL_EXECUTION_TOOL_NAMES and egress_broker_enabled(resolved_context.runtime_paths):
+        assert registered_toolkit is not None
+        environment = environment.then(await _primary_shell_broker_environment(resolved_context, registered_toolkit))
 
     # Refuse the tool body to work that was stopped, or lost its grant, while its hooks and approval ran.
     try:
@@ -779,7 +780,7 @@ async def _execute_bridge(  # noqa: C901, PLR0915
     return await answer(result, "error" if _answered_failure(result) else "success")
 
 
-async def _primary_shell_broker_environment(resolved_context: _ResolvedToolContext) -> ToolEnvironment:
+async def _primary_shell_broker_environment(resolved_context: _ResolvedToolContext, toolkit: str) -> ToolEnvironment:
     """Return the egress broker's env for a shell call of an agent that uses the broker and runs its shell here.
 
     Empty for any other call, including one routed to a worker, which the sandbox proxy gives the env instead.
@@ -797,6 +798,7 @@ async def _primary_shell_broker_environment(resolved_context: _ResolvedToolConte
         config=resolved_context.config,
         agent_name=agent_name,
         execution_identity=resolved_context.execution_identity,
+        toolkit=toolkit,
     )
 
 

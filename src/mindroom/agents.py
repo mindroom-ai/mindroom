@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 import mindroom.tools  # noqa: F401
 from mindroom import constants
-from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE, standard_cli_eligible, wrap_native_shell_window
+from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE, wrap_native_shell_window
 from mindroom.agent_cli.shell_access import reachable_shell_toolkits
 from mindroom.agent_descriptions import describe_agent
 from mindroom.agent_loop.build import AgentBuild, AgentSurface
@@ -2013,7 +2013,6 @@ def _create_sandbox_agent(
     )
     surface = AgentSurface(
         mode=agent_mode,
-        cli_shell=False,
         deferred=(),
         context_documents=(),
         context_files=(),
@@ -2329,12 +2328,21 @@ def create_agent(
     # A subagent runs inside its caller's response, whose CLI belongs to the caller, so its shell gets none.
     # The window only swaps the shell command's entrypoint, so the run offers the same functions.
     toolkits, windowed = (
-        wrap_native_shell_window(toolkits, reachable=reachable_shell_toolkits(config, runtime_paths, agent_name))
+        wrap_native_shell_window(
+            toolkits,
+            reachable=reachable_shell_toolkits(
+                runtime_paths,
+                local_tools=tool_assembly.local_tool_names,
+                worker_tools=tool_assembly.worker_routed_tool_names,
+                allow_without_worker=config.defaults.allow_shell_without_worker,
+            ),
+        )
         if agent_cli_in_shell
         and agent_mode == "standard"
         and delegation_depth == 0
         and not disable_runtime_capabilities
-        and standard_cli_eligible(config, runtime_paths, agent_name, execution_identity)
+        and execution_identity is not None
+        and execution_identity.channel == "matrix"
         else (toolkits, frozenset())
     )
     if "shell" in windowed:
@@ -2366,7 +2374,7 @@ def create_agent(
 
     surface = AgentSurface(
         mode=agent_mode,
-        cli_shell=bool(windowed),
+        cli_shell_toolkits=windowed,
         deferred=tool_assembly.cli_deferred,
         context_documents=tuple(document.body for document in role_context.context_documents),
         context_files=tuple(role_context.workspace_context_files(workspace.root)),

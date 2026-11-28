@@ -29,8 +29,8 @@ if TYPE_CHECKING:
 class AgentSurface:
     """How the agent presents its tools to the model.
 
-    Standard mode offers the spec's tools; ``cli_shell`` says the agent's shell commands can call its other tools
-    through ``mindroom-agent``. Minimal mode offers one Bash function through which the agent reaches the spec's
+    Standard mode offers the spec's tools; ``cli_shell_toolkits`` names the wrapped execution tools whose commands
+    can call its other tools through the CLI bridge. Minimal mode offers one Bash function through which the agent reaches the spec's
     tools and the toolkits in ``deferred`` once it materializes them, and reads ``context_documents``, the complete
     preload files before the prompt cap, listed as ``context_files`` relative to its workspace, and
     ``knowledge_sources``, the knowledge bases its search reaches after the persona and approval gating.
@@ -44,7 +44,6 @@ class AgentSurface:
     """
 
     mode: AgentMode
-    cli_shell: bool
     deferred: tuple[DeferredAgentToolkit, ...]
     context_documents: tuple[str, ...]
     context_files: tuple[str, ...]
@@ -60,6 +59,12 @@ class AgentSurface:
     skills: tuple[Skill, ...] = ()
     output_file_policy: ToolOutputFilePolicy | None
     worker_sandbox: WorkerSandboxConfig | None = None
+    cli_shell_toolkits: frozenset[str] = frozenset()
+
+    @property
+    def cli_shell(self) -> bool:
+        """Whether any standard-mode command opens a CLI window."""
+        return bool(self.cli_shell_toolkits)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

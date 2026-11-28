@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import linecache
 import os
 import sys
 import traceback
@@ -79,8 +80,10 @@ def main() -> int:
         return 2
     # Workspace imports come after the installed package and its SDK (Python is launched with -P).
     sys.path.append(os.getcwd())  # noqa: PTH109 - sys.path needs a string.
+    code = sys.argv[2]
+    linecache.cache[_FILENAME] = (len(code), None, code.splitlines(keepends=True), _FILENAME)
     try:
-        _execute(sys.argv[2])
+        _execute(code)
     except Exception as exc:
         frames = [frame for frame in traceback.extract_tb(exc.__traceback__) if frame.filename == _FILENAME]
         if frames:
@@ -89,6 +92,8 @@ def main() -> int:
         sys.stderr.writelines(traceback.format_exception_only(exc))
         sys.stderr.flush()
         return 1
+    finally:
+        linecache.cache.pop(_FILENAME, None)
     return 0
 
 

@@ -77,9 +77,9 @@ async def test_only_the_shell_command_is_windowed_and_runs_as_before_without_a_c
     """
     toolkits = _toolkits(authored=authored)
 
-    windowed = wrap_native_shell_window(toolkits)
+    windowed, wrapped = wrap_native_shell_window(toolkits, reachable=frozenset({"shell"}))
 
-    assert windowed is not None
+    assert wrapped == {"shell"}
     assert windowed[0] == toolkits[0]
     [shell] = windowed[1].functions
     assert shell.entrypoint is not _run_shell_command
@@ -92,11 +92,12 @@ def test_a_confirmed_or_foreign_shell_command_stays_unwindowed() -> None:
 
     A command that asks for its approval as its job never pauses the run, so it keeps its window.
     """
-    assert wrap_native_shell_window(_toolkits(gate=ToolGate.POLICY)) is None
-    assert wrap_native_shell_window(_toolkits(gate=ToolGate.CONFIRM)) is None
-    assert wrap_native_shell_window(_toolkits(gate=ToolGate.JOB)) is not None
-    assert wrap_native_shell_window(_toolkits(shell_owner="plugin")) is None
-    assert wrap_native_shell_window(_toolkits()[:1]) is None
+    reachable = frozenset({"shell"})
+    for toolkits in (
+        _toolkits(gate=ToolGate.POLICY), _toolkits(gate=ToolGate.CONFIRM), _toolkits(shell_owner="plugin"), _toolkits()[:1],
+    ):
+        assert wrap_native_shell_window(toolkits, reachable=reachable) == (toolkits, frozenset())
+    assert wrap_native_shell_window(_toolkits(gate=ToolGate.JOB), reachable=reachable)[1] == {"shell"}
 
 
 async def _allow(_key: ToolKey, _arguments: dict[str, object]) -> None:
@@ -105,11 +106,13 @@ async def _allow(_key: ToolKey, _arguments: dict[str, object]) -> None:
 
 async def _windowed_shell(
     tmp_path: Path,
-    run_shell_command: Callable[..., Awaitable[str]],
+    run: Callable[..., Awaitable[str]],
+    *,
+    toolkit: str = "shell",
 ) -> tuple[ToolFunction, LiveTurnTools]:
-    """Return the windowed shell command and a response CLI owner whose catalog offers that command."""
-    windowed = wrap_native_shell_window((_toolkit("shell", run_shell_command),))
-    assert windowed is not None
+    """Return the windowed command and a response CLI owner whose catalog offers that command."""
+    windowed, wrapped = wrap_native_shell_window((_toolkit(toolkit, run),), reachable=frozenset({toolkit}))
+    assert wrapped == {toolkit}
     catalog = await _catalog(tmp_path, windowed)
     catalog.store = create_agent_state_storage("helper", tmp_path)
     owner = live_turn_tools_for_test(
@@ -118,7 +121,10 @@ async def _windowed_shell(
         authorize=_allow,
         output_file_policy=ToolOutputFilePolicy(tmp_path / "workspace"),
     )
-    owner.shell_env = _SHELL_ENV
+    if toolkit == "shell":
+        owner.shell_env = _SHELL_ENV
+    else:
+        owner.code_execution_env = _SHELL_ENV
     [shell] = windowed[0].functions
     return shell, owner
 
@@ -143,6 +149,24 @@ async def test_with_the_response_cli_bound_the_shell_command_runs_in_its_own_win
     assert env.window is not None
     assert env.window.startswith("native-")
     assert env == replace(_SHELL_ENV, window=env.window)
+    assert current_agent_cli_shell_env() is None
+
+
+@pytest.mark.asyncio
+async def test_inline_python_opens_its_own_window(tmp_path: Path) -> None:
+    """Code execution needs no shell toolkit and exports its own grant and window."""
+    async def run_code() -> str:
+        cli_env = current_agent_cli_shell_env()
+        assert cli_env is not None
+        assert cli_env.window in owner._windows
+        assert cli_env == replace(_SHELL_ENV, window=cli_env.window)
+        return "python ran"
+
+    function, owner = await _windowed_shell(tmp_path, run_code, toolkit="code_execution")
+    async with response_cli_lifetime() as lifetime:
+        lifetime.register(owner, None)
+        assert await function.entrypoint() == "python ran"
+        assert not owner._windows
     assert current_agent_cli_shell_env() is None
 
 

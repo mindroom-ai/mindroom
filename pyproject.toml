@@ -129,6 +129,7 @@ cal_com = [
   "requests",
 ]
 calculator = []
+code_execution = []
 callback_manager = []
 cartesia = [
   "cartesia",

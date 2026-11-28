@@ -6,6 +6,7 @@ import ast
 import importlib
 import json
 import socket
+import subprocess
 import sys
 import threading
 from contextlib import contextmanager
@@ -325,7 +326,15 @@ def test_invalid_2xx_json_raises_decode_error_and_workflow_error(
         ("mindroom.script_runs.launch_contract", set()),
         ("mindroom.script_runs.transport", {"mindroom.script_runs.launch_contract"}),
         ("mindroom.script_sdk", {"mindroom.script_runs.launch_contract", "mindroom.script_runs.transport"}),
-        ("mindroom.workflow", {"mindroom.script_runs.transport"}),
+        (
+            "mindroom.workflow",
+            {"mindroom.script_runs.launch_contract", "mindroom.script_runs.transport", "mindroom.agent_cli.workflow_bridge"},
+        ),
+        ("mindroom.agent_cli.workflow_bridge", {"mindroom.agent_cli.client", "mindroom.workflow"}),
+        ("mindroom.agent_cli.client", {"mindroom.agent_cli.json_io", "mindroom.agent_cli.shell_contract"}),
+        ("mindroom.agent_cli.json_io", {"mindroom.json_utils"}),
+        ("mindroom.agent_cli.shell_contract", set()),
+        ("mindroom.json_utils", set()),
     ],
 )
 def test_script_process_modules_import_only_stdlib_and_declared_closure(
@@ -345,3 +354,22 @@ def test_script_process_modules_import_only_stdlib_and_declared_closure(
             imported.add(node.module or "")
     foreign = {name for name in imported if name.partition(".")[0] not in sys.stdlib_module_names}
     assert foreign == expected_non_stdlib
+
+
+def test_durable_workflow_import_does_not_load_the_cli_bridge() -> None:
+    """Start a fresh durable interpreter, with an inherited CLI token that must not win."""
+    result = subprocess.run(
+        [
+            sys.executable, "-P", "-c",
+            "import os, sys; "
+            "os.environ['MINDROOM_SCRIPT_RUN_ID'] = 'durable'; "
+            "os.environ['MINDROOM_AGENT_CLI_TOKEN'] = 'unused'; "
+            "import mindroom.workflow; "
+            "assert not any(name.startswith('mindroom.agent_cli') for name in sys.modules)",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr

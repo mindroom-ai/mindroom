@@ -509,6 +509,16 @@ def _admit_call(
     return None
 
 
+def structured_result_preview(text: str) -> str:
+    """Bound only the trace's UTF-8 text, not the structured result going back to the caller."""
+    limit = 4096
+    prefix = text[:limit].encode("utf-8", errors="replace")
+    if len(text) <= limit and len(prefix) <= limit:
+        return prefix.decode()
+    marker = "\n[Tool result preview truncated]"
+    return prefix[: limit - len(marker)].decode(errors="ignore") + marker
+
+
 async def _execute_agent_tool_call(
     binding: PreparedAgentToolBinding,
     call_id: str,
@@ -552,6 +562,7 @@ async def _execute_agent_tool_call(
                     if structured_result_requested():
                         structured = await run_tool_call(function, arguments, context, middleware=catalog.middleware)
                         outcome = model_tool_outcome(function, structured)
+                        outcome = replace(outcome, content=structured_result_preview(outcome.content))
                     else:
                         outcome = await execute_tool_call(function, arguments, context, middleware=catalog.middleware)
         if outcome.images or outcome.audios or outcome.videos or outcome.files:
@@ -579,4 +590,5 @@ __all__ = [
     "cli_dispatch_scope",
     "execute_agent_shell_call",
     "execute_agent_tool_call",
+    "structured_result_preview",
 ]

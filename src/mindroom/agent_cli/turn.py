@@ -50,11 +50,12 @@ from mindroom.tool_system.agent_tool_calls import (
     AgentToolCallWaiting,
     execute_agent_shell_call,
     execute_agent_tool_call,
+    structured_result_preview,
 )
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.invocation import client_tool_result, tool_outcome
-from mindroom.tool_system.progress import structured_tool_result
+from mindroom.tool_system.progress import structured_result_requested, structured_tool_result
 from mindroom.tool_system.runtime_context import CallOutputStream, call_progress_sink_scope
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, search_tool_metadata, tool_definition
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
@@ -615,26 +616,35 @@ class LiveTurnTools(TurnToolBridge):
         try:
             yield
         except asyncio.CancelledError:
-            self._cancel_window(window)
+            if not cancel_on_exit:
+                self._cancel_window(window)
             raise
         finally:
             if cancel_on_exit:
-                self._cancel_window(window)
-            try:
+                self._cancel_window(window, detach=True)
+            else:
                 await wait_for_future_until_complete(
                     asyncio.create_task(self._drain_window(window), name="agent-cli-window-drain"),
                     on_cancel=partial(self._cancel_window, window),
                 )
-            finally:
-                for call_id, call in self._calls.items():
-                    if call.raw_size and call.receipt.parent_bash_call_id == window:
-                        self._raw_results.pop(call_id, None)
-                        call.raw_size = 0
-                        call.receipt = call.receipt.model_copy(update={"outcome": None})
 
-    def _cancel_window(self, window: str) -> None:
-        """Stop one command's admitted CLI work and refuse its later calls; other running commands keep their CLI."""
+    def _close_window(self, window: str) -> None:
+        """Refuse later operations and drop the window's retained result data immediately."""
         self._windows.pop(window, None)
+        for call_id, call in self._calls.items():
+            if call.raw_size and call.receipt.parent_bash_call_id == window:
+                self._raw_results.pop(call_id, None)
+                call.raw_size = 0
+                call.receipt = call.receipt.model_copy(update={"outcome": None})
+
+    def _forget_detached_task(self, task: asyncio.Task[None]) -> None:
+        self._active.pop(task, None)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            task.get_loop().call_exception_handler({"message": "Detached Agent CLI operation failed", "exception": error})
+
+    def _cancel_window(self, window: str, *, detach: bool = False) -> None:
+        """Cancel this window; detached tasks stay owned (and count against capacity) until they finish or close joins them."""
+        self._close_window(window)
         for call in self._calls.values():
             if call.receipt.parent_bash_call_id == window and call.receipt.status == "queued":
                 self._request_cancel(call)
@@ -642,6 +652,10 @@ class LiveTurnTools(TurnToolBridge):
         for task, owner in self._active.items():
             if owner == window:
                 request_task_cancel(task, process_shutdown=shutdown)
+                if detach:
+                    # Python may have exited while a synchronous tool body is still inside the catalog's dispatch.
+                    # The turn will join it, but the snippet must not wait for that body to finish.
+                    task.add_done_callback(self._forget_detached_task)
 
     async def _drain_window(self, window: str) -> None:
         failures: list[Exception] = []
@@ -651,7 +665,7 @@ class LiveTurnTools(TurnToolBridge):
                 if not tasks:
                     # Recursive children may join while their admitted shell settles.
                     # Only quiescence closes this window's admission.
-                    self._windows.pop(window, None)
+                    self._close_window(window)
                     break
             results = await asyncio.gather(*tasks, return_exceptions=True)
             for task in tasks:
@@ -863,7 +877,11 @@ class LiveTurnTools(TurnToolBridge):
                     )
                     async with closing_async_stream(delegated):
                         async for event in delegated:
-                            emit_cli_tool_event(event, parent)
+                            if structured_result_requested() and isinstance(text := event.call.result, str):
+                                shown = replace(event, call=replace(event.call, result=structured_result_preview(text)))
+                            else:
+                                shown = event
+                            emit_cli_tool_event(shown, parent)
                             yield event
                 return
             if not waiting.needs_confirmation or waiting.needs_external_execution:
@@ -1106,8 +1124,9 @@ class LiveTurnTools(TurnToolBridge):
                     async for event in events:
                         self._check_control(event)
                         if isinstance(event, AgentToolCallMedia):
-                            self._media.setdefault(window, []).append(event.media)
-                            media_results.append(event.media)
+                            if window in self._windows:
+                                self._media.setdefault(window, []).append(event.media)
+                                media_results.append(event.media)
                         elif isinstance(event, AgentToolCallWaiting):
                             call.receipt = call.receipt.model_copy(update={"status": "waiting"})
                         elif event.kind == "started":
@@ -1184,6 +1203,10 @@ class LiveTurnTools(TurnToolBridge):
         data: dict[str, object],
         value: object,
     ) -> ToolCallReceipt:
+        if window not in self._windows:
+            return call.receipt.model_copy(
+                update={"status": "cancelled", "outcome": "Command window closed before the tool result was delivered"},
+            )
         try:
             raw = json.dumps(value, allow_nan=False, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()
         except (TypeError, ValueError, RecursionError):
@@ -1228,7 +1251,7 @@ class LiveTurnTools(TurnToolBridge):
         await self._bash_idle.wait()
         if defer_execution_cleanup(self.catalog.close, resource=self.catalog):
             return
-        if self._windows:
+        if self._windows or any(not task.done() for task in self._active):
             self._retired_catalogs.append(self.catalog)
         else:
             await self.catalog.close()

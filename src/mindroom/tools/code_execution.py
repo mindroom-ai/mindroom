@@ -16,7 +16,13 @@ from mindroom.tool_system.declarations import (
 from mindroom.tool_system.output_files import ToolOutputFileHandled
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.tool_function import ToolOutcome
-from mindroom.tools.shell import ShellExecutionToolkit, _not_started
+from mindroom.tools.shell import (
+    SHELL_BASE_DIR_FIELD,
+    SHELL_ENV_AGENT_OVERRIDE_FIELDS,
+    SHELL_ENV_CONFIG_FIELDS,
+    ShellExecutionToolkit,
+    _not_started,
+)
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 
 if TYPE_CHECKING:
@@ -81,6 +87,7 @@ class _CodeExecutionTools(ShellExecutionToolkit):
     ) -> ToolOutcome | str | ToolOutputFileHandled:
         """Run Python in the workspace in the foreground (60s default, 120s max). Prints the final expression.
 
+        Use print() for captured stdout, returned after the snippet exits.
         Call enabled tools with tool(toolkit, fn, **kwargs) or shell(cmd); use foreach(items, fn) or
         parallel(fns) for concurrent calls. Find tools with list_tools(), search_tools(q), and
         describe_tool(tk, fn). Helpers are pre-bound, or import them from mindroom.workflow.
@@ -144,6 +151,8 @@ class _CodeExecutionTools(ShellExecutionToolkit):
     default_execution_target=ToolExecutionTarget.WORKER,
     consumes_workspace_paths=True,
     function_names=(CODE_EXECUTION_FUNCTION,),
+    config_fields=[SHELL_BASE_DIR_FIELD, *SHELL_ENV_CONFIG_FIELDS],
+    agent_override_fields=list(SHELL_ENV_AGENT_OVERRIDE_FIELDS),
     docs_url="https://docs.mindroom.chat/tools/execution-and-coding/#code_execution",
     managed_init_args=(
         ToolManagedInitArg.RUNTIME_PATHS,

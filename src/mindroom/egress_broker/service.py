@@ -624,6 +624,7 @@ def execution_env_for_primary_shell(
     config: Config,
     agent_name: str,
     execution_identity: ToolExecutionIdentity | None,
+    toolkit: str = "shell",
 ) -> ToolEnvironment:
     """Return the broker env for one shell call that runs in the primary, as a worker-routed call gets it.
 
@@ -636,7 +637,7 @@ def execution_env_for_primary_shell(
     if runtime is None:
         return ToolEnvironment()
     try:
-        if not broker_serves_primary_shell(config, agent_name, runtime_paths):
+        if not broker_serves_primary_shell(config, agent_name, runtime_paths, toolkit=toolkit):
             return ToolEnvironment()
         worker_target = resolve_agent_execution(
             agent_name,

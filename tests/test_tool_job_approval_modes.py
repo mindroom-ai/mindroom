@@ -387,7 +387,6 @@ async def test_a_reply_told_to_pause_asks_for_no_more_approvals(
             history_settings=replay_settings(),
             surface=AgentSurface(
                 mode="standard",
-                cli_shell=False,
                 deferred=(),
                 context_documents=(),
                 context_files=(),
