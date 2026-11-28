@@ -142,12 +142,15 @@ delete_file("scratch/todo.txt")
 `shell` provides `run_shell_command()`, which accepts a shell command string or a list of argv strings.
 It runs commands only in a worker unless [`defaults.allow_shell_without_worker: true`](../configuration/agents.md#defaults) lets them run in the MindRoom process; otherwise each call there is refused.
 Command strings run through non-login `bash -c`; pass `["bash", "-lc", "command"]` when login-shell startup files are needed, and use a multi-item argv list when exact argument boundaries matter.
-The tool returns the last `tail` lines of stdout (default 100), then the last `tail` lines of any stderr under `Stderr:`, each capped at the last 50 KiB; on a non-zero exit, an `Exit code <code>` line comes first, followed by stdout under `Output:` and all of stderr under `Stderr:`.
+The tool returns the last `tail` lines of stdout (default 100), then the last `tail` lines of any stderr under `Stderr:`, each capped at 50 KiB and 10,000 lines; on a non-zero exit, an `Exit code <code>` line comes first, followed by stdout under `Output:` and all retained stderr under `Stderr:`.
+If either hard cap drops foreground output, the inline result also links to the captured stdout and stderr in `mindroom_tool_outputs/` when a writable workspace is available.
+The two streams share the saved-output byte limit, and the result tells you when only the first part was saved.
 If the result is auto-saved, read the saved file rather than relying on the preview for the last lines.
 When `tail` or the cap leaves lines out of a successful result, it starts with a notice for each stream that lost lines, such as `[Showing the last 100 of 230 lines. Pass a larger tail, or narrow the command.]` or `[Showing the last 100 of 230 stderr lines. ...]`.
 Blank lines count as lines in a notice and in the tail; output shown whole loses only its trailing newlines, and stderr of only blank lines still gets its `Stderr:` heading.
 A result that leads with a status line keeps it first and puts the notice at the start of the stream it describes: `Exit code <code>` on a failure, `Stopped after <timeout>s.` at the timeout, and `Status: FINISHED` or `Status: RUNNING` when a background command is checked.
-The command runs in the agent's workspace, or in its workdir, and the result holds only the command's output.
+By default, the command starts in the agent's workspace or its configured workdir.
+Pass `workdir` to start a single call in a different existing directory: relative paths start from the default directory, absolute paths may be outside the workspace, and `~` or `~/...` uses the command's `HOME`.
 With `mindroom_output_path`, the complete output is saved to that file instead, and the receipt includes `exit_code` whenever the command exits non-zero or is killed, such as by the OOM killer, even when no file is saved; a command stopped at its `timeout` reports the stop instead.
 A successful command saves its stdout alone, and when it also printed to stderr, the receipt gives its size as `stderr_bytes`; add `2>&1` to the command to save that text too.
 
@@ -160,6 +163,10 @@ A command that exits non-zero or stops at its timeout returns an error result, s
 A process started with `nohup cmd > out.log 2>&1 &` keeps running after its command ends on its own, but not after a stop; without `MINDROOM_SHELL_SYSTEMD_SLICE`, only a process started in its own session, such as with `setsid`, survives a stop (with `MINDROOM_SHELL_SYSTEMD_SLICE`, stopping kills the command's entire systemd scope, including `setsid` children).
 For how stopping a response and worker restarts affect running commands, see [Stopping and background commands](../deployment/sandbox-proxy.md#stopping-and-background-commands).
 
+Non-interactive commands default to `NO_COLOR=1`, `TERM=dumb`, `PAGER=cat`, and `GIT_PAGER=cat` unless explicitly overridden.
+Local commands do not inherit unlisted values from the config's `.env` or ambient proxies with credentials.
+`extra_env_passthrough` can opt in to specific `.env` values locally; exported process values win when both sources provide the same name.
+`MINDROOM_CONFIG_PATH` and `MINDROOM_STORAGE_PATH` remain available to local commands so the `mindroom` CLI finds the active config and storage.
 Worker-routed `shell` sees only a small default environment; which variables pass by default and which `extra_env_passthrough` never passes are listed in [Shell environment and PATH](../deployment/sandbox-proxy.md#shell-environment-and-path).
 
 ### Configuration
@@ -168,7 +175,7 @@ Worker-routed `shell` sees only a small default environment; which variables pas
 | --- | --- | --- | --- | --- |
 | `enable_run_shell_command` | `boolean` | `no` | `true` | Enable `run_shell_command()`. |
 | `all` | `boolean` | `no` | `false` | Enable all shell functions. |
-| `extra_env_passthrough` | `text` or `string[]` | `no` | `null` | Additional exported process environment variable names or glob patterns passed to shell commands; comma- or newline-separated in text form. It matches the exported process environment, not entries in the config's `.env` file. |
+| `extra_env_passthrough` | `text` or `string[]` | `no` | `null` | Additional environment variable names or glob patterns passed to shell commands; comma- or newline-separated in text form. Matches process exports and, for local commands only, the config's `.env`. MindRoom control variables are excluded even with wildcard patterns. |
 | `shell_path_prepend` | `text` or `string[]` | `no` | `null` | Directories prepended to `PATH` for shell commands only, with duplicates removed; comma- or newline-separated in text form. |
 
 ### Example
@@ -187,7 +194,7 @@ agents:
 ```
 
 ```python
-run_shell_command("git status --short", tail=50)
+run_shell_command("git status --short", tail=50, workdir="projects/site")
 run_shell_command(["git", "status", "--short"], tail=50)
 run_shell_command(["bash", "-lc", "make test"], timeout=900)
 run_shell_command("nohup npm run dev > dev.log 2>&1 &")

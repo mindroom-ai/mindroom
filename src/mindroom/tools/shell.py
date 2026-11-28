@@ -17,14 +17,19 @@ from mindroom.constants import (
     WORKSPACE_HOME_CONTRACT_ENV_NAMES,
     RuntimePaths,
     shell_execution_runtime_env_values,
+    shell_extra_env_values,
     subprocess_path_with_prepends,
     workspace_home_identity_env,
 )
-from mindroom.path_confinement import resolve_path_within_root
-from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
+from mindroom.path_confinement import MAX_READ_BYTES, resolve_path_within_root
+from mindroom.runtime_env_policy import (
+    SANDBOX_RUNTIME_ENV_BY_KEY,
+    SHELL_NON_INTERACTIVE_ENV_DEFAULTS,
+    strip_authenticated_proxy_env,
+)
 from mindroom.shell.background_log import BackgroundLogPolicy
 from mindroom.shell.background_scope import current_shell_background_scope
-from mindroom.shell.output_capture import ShellOutputDestination
+from mindroom.shell.output_capture import ShellOutputDestination, ShellSpillPolicy
 from mindroom.shell.policy import (
     default_run_timeout_seconds,
     normalize_shell_args,
@@ -51,10 +56,10 @@ from mindroom.tool_system.declarations import (
 )
 from mindroom.tool_system.output_files import (
     ToolOutputFileHandled,
-    current_tool_output_file_request,
+    active_tool_output_file_request,
     current_tool_workdir,
 )
-from mindroom.tool_system.progress import report_tool_metadata, report_tool_progress
+from mindroom.tool_system.progress import report_tool_metadata, report_tool_progress, structured_result_requested
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.tool_environment import ToolEnvironment, current_tool_environment
 from mindroom.tool_system.tool_function import ToolOutcome
@@ -89,7 +94,6 @@ _LOCAL_SHELL_PASSTHROUGH_ENV_KEYS = frozenset(
         "SSL_CERT_DIR",
         "SSL_CERT_FILE",
         "SHELL",
-        "TERM",
         "TMPDIR",
         "UV_CACHE_DIR",
         "USER",
@@ -164,6 +168,13 @@ def shell_refuses_commands(runtime_paths: RuntimePaths, *, allow_without_worker:
     return not allow_without_worker and not runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
 
 
+def _validate_shell_timeout(timeout: object) -> None:
+    """Reject a timeout that is not a positive number of seconds."""
+    if timeout is not None and (not isinstance(timeout, int | float) or timeout <= 0):
+        msg = "timeout must be a positive number of seconds; omit it for the default limit."
+        raise ValueError(msg)
+
+
 def _shell_path_prepend_entries(shell_path_prepend: str | None) -> tuple[str, ...]:
     """Parse configured shell PATH prefixes."""
     if shell_path_prepend is None:
@@ -185,7 +196,7 @@ def _workspace_home_contract_env_from_process_env(base_process_env: dict[str, st
 
 
 def _shell_subprocess_env(
-    runtime_env: dict[str, str],
+    runtime_env: Mapping[str, str],
     *,
     call_environment: ToolEnvironment,
     base_process_env: dict[str, str] | None = None,
@@ -193,6 +204,8 @@ def _shell_subprocess_env(
     workspace_dir: Path | None = None,
     resolved_workspace_dir: Path | None = None,
     process_environ: Mapping[str, str] | None = None,
+    interactive: bool = False,
+    in_sandbox_request: bool = False,
 ) -> dict[str, str]:
     """Build the env passed to shell subprocesses.
 
@@ -205,6 +218,11 @@ def _shell_subprocess_env(
     env = {key: value for key, value in environ.items() if key in _LOCAL_SHELL_PASSTHROUGH_ENV_KEYS}
     if base_process_env is not None:
         env.update({key: value for key, value in base_process_env.items() if key in _LOCAL_SHELL_PASSTHROUGH_ENV_KEYS})
+    if not in_sandbox_request:
+        # Scrub ambient proxies only: explicitly passed or injected proxies are part of the call's configuration.
+        env = strip_authenticated_proxy_env(env)
+    if not interactive:
+        env.update(SHELL_NON_INTERACTIVE_ENV_DEFAULTS)
     env.update(call_environment.applied(runtime_env, base_process_env or {}))
     for name in call_environment.removed:
         env.pop(name, None)
@@ -300,6 +318,30 @@ def _shell_subprocess_args(args: list[str], env: dict[str, str]) -> list[str]:
     return adjusted_args
 
 
+def _shell_output_policies(*, allow_spill: bool) -> tuple[ShellOutputDestination | None, ShellSpillPolicy | None]:
+    request = active_tool_output_file_request()
+    if request is None:
+        return None, None
+    policy = request.policy
+    root = str(policy.workspace_root)
+    if request.path is not None:
+        destination = ShellOutputDestination(
+            root,
+            request.path.requested_path,
+            policy.max_bytes,
+            policy.tools_use_workdir,
+        )
+        return destination, None
+    if allow_spill and not structured_result_requested():
+        return None, ShellSpillPolicy(
+            root,
+            min(policy.max_bytes, MAX_READ_BYTES),
+            policy.auto_save_threshold_bytes,
+            policy.tools_use_workdir,
+        )
+    return None, None
+
+
 @register_tool_with_metadata(
     name="shell",
     display_name="Shell Commands",
@@ -366,7 +408,11 @@ def _shell_subprocess_args(args: list[str], env: dict[str, str]) -> list[str]:
             description="Path entries prepended to PATH for this agent's shell tool only.",
         ),
     ],
-    managed_init_args=(ToolManagedInitArg.RUNTIME_PATHS, ToolManagedInitArg.TOOL_OUTPUT_WORKSPACE_ROOT),
+    managed_init_args=(
+        ToolManagedInitArg.RUNTIME_PATHS,
+        ToolManagedInitArg.TOOL_OUTPUT_WORKSPACE_ROOT,
+        ToolManagedInitArg.IN_SANDBOX_REQUEST,
+    ),
     dependencies=[],
     docs_url="https://docs.mindroom.chat/tools/execution-and-coding/#shell",
     function_names=("run_shell_command",),
@@ -389,6 +435,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             tool_output_workspace_root: Path | None = None,
             allow_without_worker: bool = False,
             named_workers: bool = False,
+            in_sandbox_request: bool = False,
         ) -> None:
             self.base_dir: Path | None = Path(base_dir) if isinstance(base_dir, str) else base_dir
             # Beside a workdir, ``base_dir`` is the workdir; ``$MINDROOM_AGENT_WORKSPACE`` stays the workspace.
@@ -404,6 +451,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             # Whether calls may name a worker of their own, which the primary then routes them to.
             self._named_workers = named_workers
             self._in_worker = runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
+            self._in_sandbox_request = in_sandbox_request
 
             tools: list[Callable[..., object]] = []
             if all or enable_run_shell_command:
@@ -418,14 +466,23 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 dispatch.socket_path if dispatch is not None else os.environ.get(SHELL_SUPERVISOR_SOCKET_ENV)
             ) or None
             self._process_environ = dispatch.process_environ if dispatch is not None else None
-            self._runtime_env = dict(
-                shell_execution_runtime_env_values(
+            if in_sandbox_request:
+                # The runner's request paths include its authorized execution env and worker overlays.
+                self._runtime_env = shell_execution_runtime_env_values(
                     runtime_paths,
                     extra_env_passthrough=extra_env_passthrough,
                     process_env=runtime_paths.process_env,
                     home_dir=self._process_environ.get("HOME") if self._process_environ else None,
-                ),
-            )
+                )
+            else:
+                self._runtime_env = {
+                    **shell_extra_env_values(
+                        extra_env_passthrough=extra_env_passthrough,
+                        process_env={**runtime_paths.env_file_values, **runtime_paths.process_env},
+                    ),
+                    "MINDROOM_CONFIG_PATH": str(runtime_paths.config_path),
+                    "MINDROOM_STORAGE_PATH": str(runtime_paths.storage_root),
+                }
             self._base_process_env = dict(runtime_paths.process_env)
             self._shell_path_prepend = shell_path_prepend
 
@@ -447,7 +504,12 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 parameters=closed_parameters(self.run_shell_command, {**function.parameters, "properties": properties}),
             )
 
-        def _command_env(self, process_environ: Mapping[str, str] | None = None) -> dict[str, str]:
+        def _command_env(
+            self,
+            process_environ: Mapping[str, str] | None = None,
+            *,
+            interactive: bool = False,
+        ) -> dict[str, str]:
             """Return the environment a command runs with, from ``process_environ`` (by default this process's)."""
             return _shell_subprocess_env(
                 self._runtime_env,
@@ -457,7 +519,37 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 shell_path_prepend=self._shell_path_prepend,
                 resolved_workspace_dir=self._resolved_workspace_dir,
                 process_environ=process_environ,
+                interactive=interactive,
+                in_sandbox_request=self._in_sandbox_request,
             )
+
+        def _resolve_workdir(self, workdir: str | None, env: Mapping[str, str]) -> str | None:
+            """Resolve a command's cwd without restricting it to the workspace."""
+            if workdir is None:
+                return str(self.base_dir) if self.base_dir else None
+            if not workdir.strip() or "\0" in workdir:
+                msg = "workdir must be a non-blank path without NUL bytes."
+                raise ValueError(msg)
+            try:
+                if workdir == "~" or workdir.startswith("~/"):
+                    home = env.get("HOME") or os.path.expanduser("~")  # noqa: PTH111 - no error if the host home is unknown.
+                    # Only the leading tilde expands; extra slashes after it are not a new root.
+                    path = Path(home) / workdir[2:].lstrip("/")
+                else:
+                    path = Path(workdir)
+                if not path.is_absolute():
+                    path = (self._resolved_base_dir or Path.cwd()) / path
+                path = path.resolve(strict=True)
+                if not path.is_dir():
+                    msg = f"workdir {workdir!r} is not a directory."
+                    raise ValueError(msg)
+                if not os.access(path, os.X_OK):
+                    msg = f"workdir {workdir!r} is not searchable."
+                    raise ValueError(msg)
+            except OSError as exc:
+                msg = f"cannot use workdir {workdir!r}: {exc}"
+                raise ValueError(msg) from exc
+            return str(path)
 
         def terminal_launch(
             self,
@@ -468,12 +560,12 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             """Return an interactive Bash in the environment and workspace this toolkit's commands get.
 
             Not a function the agent calls: the sandbox runner starts it in a pty beside the commands it runs. It
-            reads no startup files, so it starts with exactly that environment, and no readline settings, so it
-            starts with Bash's built-in key bindings. ``process_environ`` is the environment of the process a
-            command runs from there, None for this one's.
+            reads no startup files or readline settings and skips the non-interactive defaults. It starts with
+            Bash's built-in key bindings. ``process_environ`` is the environment of the process a command runs from
+            there, None for this one's.
             The shell marks each prompt, which ``terminal_write(action="run")`` waits for (``mindroom.terminal.lines``).
             """
-            env = self._command_env(process_environ)
+            env = self._command_env(process_environ, interactive=True)
             env.update(TERM="xterm-256color", PROMPT_COMMAND=PROMPT_COMMAND, INPUTRC="/dev/null")
             return TerminalLaunch(
                 argv=("bash", "--noprofile", "--norc", "-i"),
@@ -495,12 +587,14 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             """
             call = inspect.signature(self.run_shell_command).bind(*args, **kwargs).arguments
             timeout = call.get("timeout")
-            if timeout is not None and (not isinstance(timeout, int | float) or timeout <= 0):
-                msg = "timeout must be a positive number of seconds; omit it for the default limit."
+            _validate_shell_timeout(timeout)
+            workdir = call.get("workdir")
+            if workdir is not None and not isinstance(workdir, str):
+                msg = "workdir must be a string path."
                 raise ValueError(msg)
             env = self._command_env(process_environ)
             argv = _shell_subprocess_args(normalize_shell_args(call["args"]), env)
-            launch = TerminalLaunch(argv=tuple(argv), env=env, cwd=str(self.base_dir) if self.base_dir else None)
+            launch = TerminalLaunch(argv=tuple(argv), env=env, cwd=self._resolve_workdir(workdir, env))
             return launch, shell_call_timeout(timeout)
 
         def _refusal(self, *, named_worker: bool) -> str | None:
@@ -569,6 +663,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             sandbox: bool | None = None,
             mount_dir: str | None = None,
             mount_read_only: bool | None = None,
+            workdir: str | None = None,
         ) -> str | ToolOutcome | ToolOutputFileHandled:
             """Run a command via non-login Bash (prepared env; pass ``["bash", "-lc", cmd]`` only if login startup is needed).
 
@@ -590,6 +685,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 sandbox: Run named worker in isolated sandbox (scratch only unless mount_dir set; no creds/secrets/CLI grants).
                 mount_dir: Non-hidden workspace subdir to mount in sandbox (e.g. "scratch/job1"; "." and dot-segments refused; implies sandbox; writable mounts can still edit repo-local files like .git/hooks).
                 mount_read_only: Mount mount_dir read-only (requires mount_dir).
+                workdir: Existing directory for this call (absolute or relative to default CWD; ~ uses command HOME).
 
             Returns:
                 The command output or an error message.
@@ -606,34 +702,18 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             )
             if refusal is not None:
                 return _not_started(refusal)
+            subprocess_env = self._command_env(self._process_environ)
             try:
                 command_args = normalize_shell_args(args)
+                _validate_shell_timeout(timeout)
+                cwd = self._resolve_workdir(workdir, subprocess_env)
             except ValueError as exc:
                 refused = _not_started(f"Error: {exc}")
                 if worker is not None:
                     raise
                 return refused
-            if timeout is not None and timeout <= 0:
-                # A model may mean "no limit" or "run in the background"; either way, stopping at once helps nobody.
-                msg = "timeout must be a positive number of seconds; omit it for the default limit."
-                refused = _not_started(f"Error: {msg}")
-                if worker is not None:
-                    raise ValueError(msg)
-                return refused
-            subprocess_env = self._command_env(self._process_environ)
             argv = _shell_subprocess_args(command_args, subprocess_env)
-            cwd = str(self.base_dir) if self.base_dir else None
-            output_request = current_tool_output_file_request()
-            output_destination = (
-                ShellOutputDestination(
-                    workspace_root=str(output_request.policy.workspace_root),
-                    path=output_request.path.requested_path,
-                    max_bytes=output_request.policy.max_bytes,
-                    tools_use_workdir=output_request.policy.tools_use_workdir,
-                )
-                if output_request is not None and output_request.path is not None
-                else None
-            )
+            output_destination, spill_policy = _shell_output_policies(allow_spill=not mount_read_only)
             scope = current_shell_background_scope()
             wait_limit = default_run_timeout_seconds()
             bg_scope = scope if scope is not None and (timeout is None or timeout > wait_limit) else None
@@ -645,6 +725,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 timeout=wait_limit if bg_scope is not None else shell_call_timeout(timeout),
                 on_progress=report_tool_progress,
                 output_destination=output_destination,
+                spill_policy=spill_policy,
                 launch_failure_exits=worker is not None,
             )
             if bg_scope is not None and result.handle is not None:
