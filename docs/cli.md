@@ -1441,7 +1441,7 @@ Send one signed trigger request to MindRoom.
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Payload ──────────────────────────────────────────────────────────────────────────────╮
 │ *  --kind              TEXT  Trigger payload kind. [required]                          │
-│ *  --message           TEXT  Trigger payload message. [required]                       │
+│    --message           TEXT  Trigger payload message.                                  │
 │    --event-id          TEXT  Optional idempotency event id.                            │
 │    --title             TEXT  Optional trigger title.                                   │
 │    --thread-key        TEXT  Optional key; deliveries sharing it land in one Matrix    │

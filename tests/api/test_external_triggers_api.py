@@ -9,6 +9,7 @@ import json
 import threading
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Protocol, cast
@@ -37,11 +38,14 @@ from mindroom.external_triggers.auth import (
     mint_trigger_capability,
     sign_trigger_request,
 )
+from mindroom.external_triggers.heartbeat import ExternalTriggerHeartbeatMonitor
+from mindroom.external_triggers.models import HEARTBEAT_TRIGGER_KIND
 from mindroom.external_triggers.store import (
     ExternalTriggerStore,
     ExternalTriggerTarget,
     TriggerDeliverySnapshot,
     external_trigger_replay_store,
+    heartbeat_activity_anchor,
 )
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.state import MatrixState, resolve_room_id
@@ -262,6 +266,7 @@ def _bind_runtime(
     )
     target_bot = SimpleNamespace(
         client=client,
+        running=True,
         conversation_reader=object(),
         admission_fence=partial(
             admitted_response_decision,
@@ -441,12 +446,19 @@ def _post_signed(
     body: bytes | None = None,
     nonce: str = "nonce-1",
     trigger_id: str = "campground",
+    timestamp: str | None = None,
 ) -> Response:
     signed_body = body or _body()
     return trigger_api.client.post(
         f"/api/triggers/{trigger_id}",
         content=signed_body,
-        headers=_sign(trigger_api.private_key, trigger_id=trigger_id, body=signed_body, nonce=nonce),
+        headers=_sign(
+            trigger_api.private_key,
+            trigger_id=trigger_id,
+            body=signed_body,
+            nonce=nonce,
+            timestamp=timestamp,
+        ),
     )
 
 
@@ -1213,6 +1225,169 @@ def test_webhook_delivery_records_last_fired_at_only_on_non_duplicate_success(
     after_dup = store.get_record("campground")
     assert after_dup is not None
     assert after_dup.last_fired_at == first_fired_at
+
+
+def test_heartbeat_authentication_and_replay_without_dispatch(
+    trigger_api: TriggerApiContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Heartbeats need authentication and a fresh nonce, but no message or allowed-kind entry."""
+    execute, send = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(external_triggers_api, "execute_external_trigger", execute)
+    monkeypatch.setattr(trigger_executor, "send_matrix_message", send)
+    now = 1_800_000_000
+    monkeypatch.setattr(external_triggers_api, "time", SimpleNamespace(time=lambda: now))
+    body = json.dumps({"kind": HEARTBEAT_TRIGGER_KIND, "event_id": "ping"}).encode()
+    forged = trigger_api.client.post(
+        "/api/triggers/campground",
+        content=body,
+        headers=_sign(Ed25519PrivateKey.generate(), body=body, timestamp=str(now)),
+    )
+    assert forged.status_code == 401
+    first = _post_signed(trigger_api, body=body, timestamp=str(now))
+    assert first.status_code == 202
+    assert first.json() == {
+        "accepted": True,
+        "duplicate": False,
+        "trigger_id": "campground",
+        "event_id": "ping",
+        "matrix_event_id": None,
+    }
+    assert _post_signed(trigger_api, body=body, timestamp=str(now)).status_code == 409
+    now += 1
+    duplicate = _post_signed(trigger_api, body=body, nonce="fresh-nonce", timestamp=str(now))
+    assert duplicate.status_code == 202
+    assert duplicate.json()["duplicate"] is True
+
+    token, single_use = _create_capability_record(trigger_api)
+    refused = trigger_api.client.post(
+        f"/api/triggers/{single_use.trigger_id}",
+        content=body,
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert refused.status_code == 422
+    assert refused.json()["detail"] == "External trigger heartbeat is only supported for reusable triggers"
+    store = ExternalTriggerStore(trigger_api.runtime_paths)
+    record = store.get_record("campground")
+    assert record is not None
+    assert record.last_heartbeat_at == now - 1
+    assert record.last_fired_at is None
+    assert store.get_record(single_use.trigger_id) is not None
+    execute.assert_not_awaited()
+    send.assert_not_awaited()
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+def test_heartbeat_monitor_and_signed_deliveries_share_activity(
+    trigger_api: TriggerApiContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The monitor alerts once per quiet period and both kinds of delivery recover it."""
+    app_state = config_lifecycle.app_state(api_main.app)
+    config, runtime_paths = config_lifecycle.read_app_committed_runtime_config(api_main.app)
+    runtime = app_state.external_trigger_runtime
+    assert runtime is not None
+    bot = runtime.target_bot("research")
+    assert bot is not None
+    _configure_heartbeat_target(bot, resolve_room_id("campground", runtime_paths), monkeypatch)
+    send = AsyncMock(return_value=DeliveredMatrixEvent(event_id="$notice", content_sent={}))
+    execute = AsyncMock(return_value="$delivery")
+    monkeypatch.setattr(trigger_executor, "send_matrix_message", send)
+    monkeypatch.setattr(external_triggers_api, "execute_external_trigger", execute)
+
+    store = ExternalTriggerStore(runtime_paths)
+    armed = store.update_heartbeat("campground", heartbeat_interval_seconds=60, actor_user_id=_OWNER, config=config)
+    now = armed.updated_at
+    monkeypatch.setattr(external_triggers_api, "time", SimpleNamespace(time=lambda: now))
+    monitor = ExternalTriggerHeartbeatMonitor(
+        runtime_paths=runtime_paths,
+        config_provider=lambda: config,
+        bots=lambda: {"research": bot},
+        memberships=app_state.runtime.agent_reply_memberships,
+    )
+
+    def check(timestamp: int) -> int:
+        return asyncio.run(monitor.check_once(now=timestamp))
+
+    def post_at(timestamp: int, event_id: str, *, heartbeat: bool = True) -> Response:
+        nonlocal now
+        now = timestamp
+        body = (
+            json.dumps({"kind": HEARTBEAT_TRIGGER_KIND, "event_id": event_id}).encode()
+            if heartbeat
+            else _body(event_id=event_id)
+        )
+        return _post_signed(trigger_api, body=body, nonce=event_id, timestamp=str(now))
+
+    first_deadline = armed.updated_at + 90  # 60s interval and the minimum 30s grace.
+    assert check(first_deadline - 1) == 0
+    assert check(first_deadline) == 1
+    assert check(first_deadline + 1) == 0
+    recovered = post_at(first_deadline + 1, "recovered")
+    assert recovered.status_code == 202
+    assert recovered.json()["matrix_event_id"] is None
+
+    last_ping = first_deadline + 90
+    assert post_at(last_ping, "healthy").status_code == 202
+    assert send.await_count == 2  # Only the quiet and recovery notices so far.
+    assert check(last_ping + 1) == 0  # The recovery's prior deadline has now passed.
+    assert check(last_ping + 90) == 1
+    execute.assert_not_awaited()
+
+    delivery = post_at(last_ping + 91, "availability", heartbeat=False)
+    assert delivery.status_code == 202
+    assert delivery.json()["matrix_event_id"] == "$delivery"
+    execute.assert_awaited_once()
+    record = store.get_record("campground")
+    assert record is not None
+    assert record.last_fired_at == now
+    assert record.heartbeat_alerted_at is None
+    assert heartbeat_activity_anchor(record) == now
+    assert check(now + 89) == 0
+
+    assert [call.kwargs["transaction_id"] for call in send.await_args_list] == [
+        f"mindroom-heartbeat-quiet:{armed.uid}:{armed.updated_at}",
+        f"mindroom-heartbeat-recovered:{armed.uid}:recovered",
+        f"mindroom-heartbeat-quiet:{armed.uid}:{last_ping}",
+        f"mindroom-heartbeat-recovered:{armed.uid}:availability",
+    ]
+    armed_at = datetime.fromtimestamp(armed.updated_at, tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    last_seen = datetime.fromtimestamp(last_ping, tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    assert _heartbeat_notice_bodies(send) == [
+        f"⚠️ Trigger `campground` has gone quiet: no heartbeat received since armed at {armed_at}.",
+        "✅ Trigger `campground` recovered: heartbeat received.",
+        f"⚠️ Trigger `campground` has gone quiet: no heartbeat since {last_seen}.",
+        "✅ Trigger `campground` recovered: delivery received.",
+    ]
+
+
+def _configure_heartbeat_target(bot: AgentBot, room_id: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give the bound fake bot a thread and live Matrix membership for the trigger owner."""
+    matrix_client = AsyncMock(spec=nio.AsyncClient)
+    matrix_client.room_get_state.return_value = nio.RoomGetStateResponse(
+        events=[{"type": "m.room.member", "state_key": _OWNER, "content": {"membership": "join"}}],
+        room_id=room_id,
+    )
+    monkeypatch.setattr(bot, "client", matrix_client)
+    reader = AsyncMock()
+    reader.latest_thread_event_id.return_value = "$latest"
+    monkeypatch.setattr(bot, "conversation_reader", reader)
+
+
+def _heartbeat_notice_bodies(send: AsyncMock) -> list[str]:
+    bodies = []
+    for call in send.await_args_list:
+        notice = call.args[2]
+        assert notice["msgtype"] == "m.notice"
+        assert notice[constants.SKIP_MENTIONS_KEY] is True
+        assert notice["m.mentions"] == {}
+        assert notice["io.mindroom.external_trigger.id"] == "campground"
+        assert notice["io.mindroom.external_trigger.kind"] == HEARTBEAT_TRIGGER_KIND
+        assert notice["m.relates_to"]["event_id"] == "$thread-root"
+        assert notice["m.relates_to"]["m.in_reply_to"]["event_id"] == "$latest"
+        assert constants.SOURCE_KIND_KEY not in notice
+        bodies.append(notice["body"])
+    return bodies
 
 
 def test_thread_key_groups_new_thread_deliveries_into_one_matrix_thread(

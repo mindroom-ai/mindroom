@@ -35,8 +35,13 @@ from mindroom.external_triggers.auth import (
     trigger_capability_matches,
     verify_trigger_request,
 )
-from mindroom.external_triggers.executor import execute_external_trigger, is_external_trigger_owner_joined_target_room
+from mindroom.external_triggers.executor import (
+    execute_external_trigger,
+    is_external_trigger_owner_joined_target_room,
+    post_external_trigger_notice,
+)
 from mindroom.external_triggers.models import (
+    HEARTBEAT_TRIGGER_KIND,
     ExternalTriggerAcceptedResponse,
     ExternalTriggerPayload,
 )
@@ -100,17 +105,16 @@ _T = TypeVar("_T")
     response_model=ExternalTriggerAcceptedResponse,
 )
 async def post_external_trigger(trigger_id: str, request: Request) -> ExternalTriggerAcceptedResponse:
-    """Accept one authenticated external trigger and dispatch it into Matrix."""
+    """Accept an authenticated external trigger delivery or heartbeat."""
     config, runtime_paths, trigger_snapshot = await _request_config_and_trigger_snapshot(trigger_id, request)
     body = await _read_bounded_body(request, max_body_bytes=trigger_snapshot.max_body_bytes)
-    signature_headers = _authenticate_trigger_request(
+    _authenticate_trigger_request(
         request,
         body=body,
         snapshot=trigger_snapshot,
     )
     payload = _parse_payload(body)
-    if trigger_snapshot.allowed_kinds and payload.kind not in trigger_snapshot.allowed_kinds:
-        raise HTTPException(status_code=422, detail="External trigger kind is not allowed")
+    _require_allowed_kind(trigger_snapshot, payload.kind)
     target_bot = _require_trigger_target(request, trigger_snapshot)
     try:
         async with target_bot.admission_fence():
@@ -124,8 +128,7 @@ async def post_external_trigger(trigger_id: str, request: Request) -> ExternalTr
                 snapshot=trigger_snapshot,
             )
             payload = _parse_payload(body)
-            if trigger_snapshot.allowed_kinds and payload.kind not in trigger_snapshot.allowed_kinds:
-                raise HTTPException(status_code=422, detail="External trigger kind is not allowed")
+            _require_allowed_kind(trigger_snapshot, payload.kind)
             if _require_trigger_target(request, trigger_snapshot) is not target_bot:
                 # Only the fenced bot is held open; the target changed or its bot was replaced while this waited.
                 raise HTTPException(status_code=503, detail="External trigger target runtime is not available")
@@ -148,6 +151,17 @@ async def post_external_trigger(trigger_id: str, request: Request) -> ExternalTr
             )
     except ResponseAdmissionRefusedError as exc:
         raise HTTPException(status_code=503, detail="External trigger runtime is not available") from exc
+
+
+def _require_allowed_kind(snapshot: TriggerDeliverySnapshot, kind: str) -> None:
+    if kind == HEARTBEAT_TRIGGER_KIND:
+        if snapshot.delivery_mode != "reusable":
+            raise HTTPException(
+                status_code=422,
+                detail="External trigger heartbeat is only supported for reusable triggers",
+            )
+    elif snapshot.allowed_kinds and kind not in snapshot.allowed_kinds:
+        raise HTTPException(status_code=422, detail="External trigger kind is not allowed")
 
 
 async def _request_config_and_trigger_snapshot(
@@ -222,8 +236,7 @@ async def _claim_and_execute_trigger(
         ttl_seconds=_IN_PROGRESS_EVENT_ID_TTL_SECONDS,
     )
     if event_claim is DeliveryEventClaim.DELIVERED:
-        if snapshot.delivery_mode == "single_use":
-            await _consume_single_use_trigger(snapshot, runtime_paths)
+        await _consume_single_use_trigger(snapshot, runtime_paths)
         return ExternalTriggerAcceptedResponse(
             accepted=True,
             duplicate=True,
@@ -233,6 +246,9 @@ async def _claim_and_execute_trigger(
     if event_claim is DeliveryEventClaim.IN_PROGRESS:
         raise HTTPException(status_code=409, detail="External trigger event is already in progress")
     await _require_current_replay_scope(replay_store, snapshot, event_id, runtime_paths)
+
+    if payload.kind == HEARTBEAT_TRIGGER_KIND:
+        return await _record_heartbeat(snapshot, runtime_paths, replay_store, target_bot, event_id, now=now)
 
     payload = payload.model_copy(update={"event_id": event_id})
     # Only per-fire targets group by thread key; a fixed target thread already
@@ -289,20 +305,49 @@ async def _claim_and_execute_trigger(
             )
 
     delivered_at = int(time.time())
-    await _run_replay_store_call(
-        replay_store.mark_event_delivered,
-        snapshot.replay_scope,
-        event_id,
-        now=delivered_at,
-        ttl_seconds=_DELIVERED_EVENT_ID_TTL_SECONDS,
-    )
-    await _finalize_delivered_trigger(snapshot, runtime_paths, delivered_at=delivered_at)
+    await _mark_event_delivered(replay_store, snapshot.replay_scope, event_id, now=delivered_at)
+    await _finalize_delivered_trigger(snapshot, runtime_paths, target_bot, event_id, delivered_at=delivered_at)
     return ExternalTriggerAcceptedResponse(
         accepted=True,
         duplicate=False,
         trigger_id=snapshot.trigger_id,
         event_id=event_id,
         matrix_event_id=matrix_event_id,
+    )
+
+
+async def _record_heartbeat(
+    snapshot: TriggerDeliverySnapshot,
+    runtime_paths: RuntimePaths,
+    replay_store: DeliveryReplayStore,
+    target_bot: AgentBot,
+    event_id: str,
+    *,
+    now: int,
+) -> ExternalTriggerAcceptedResponse:
+    try:
+        was_quiet = await asyncio.to_thread(
+            _trigger_store(runtime_paths).record_heartbeat,
+            snapshot.trigger_id,
+            expected_uid=snapshot.uid,
+            heartbeat_at=now,
+        )
+    except (ExternalTriggerStoreError, OSError) as exc:
+        await _release_event_id_best_effort(replay_store, snapshot.replay_scope, event_id)
+        raise HTTPException(status_code=503, detail="External trigger store is not available") from exc
+    await _mark_event_delivered(replay_store, snapshot.replay_scope, event_id, now=now)
+    if was_quiet:
+        await _post_recovery_notice(target_bot, snapshot, event_id, activity="heartbeat")
+    return ExternalTriggerAcceptedResponse(accepted=True, trigger_id=snapshot.trigger_id, event_id=event_id)
+
+
+async def _mark_event_delivered(store: DeliveryReplayStore, replay_scope: str, event_id: str, *, now: int) -> None:
+    await _run_replay_store_call(
+        store.mark_event_delivered,
+        replay_scope,
+        event_id,
+        now=now,
+        ttl_seconds=_DELIVERED_EVENT_ID_TTL_SECONDS,
     )
 
 
@@ -447,7 +492,10 @@ def _reusable_event_id(
     return signature_headers.nonce
 
 
-async def _consume_single_use_trigger(snapshot: TriggerDeliverySnapshot, runtime_paths: RuntimePaths) -> None:
+async def _consume_single_use_trigger(snapshot: TriggerDeliverySnapshot, runtime_paths: RuntimePaths) -> bool:
+    """Handle consumption if this is a single-use trigger, and report whether it applied."""
+    if snapshot.delivery_mode != "single_use":
+        return False
     try:
         await asyncio.to_thread(
             _trigger_store(runtime_paths).consume_single_use,
@@ -456,19 +504,21 @@ async def _consume_single_use_trigger(snapshot: TriggerDeliverySnapshot, runtime
         )
     except ExternalTriggerStoreError as exc:
         raise HTTPException(status_code=503, detail="Single-use trigger could not be consumed") from exc
+    return True
 
 
 async def _finalize_delivered_trigger(
     snapshot: TriggerDeliverySnapshot,
     runtime_paths: RuntimePaths,
+    target_bot: AgentBot,
+    event_id: str,
     *,
     delivered_at: int,
 ) -> None:
-    if snapshot.delivery_mode == "single_use":
-        await _consume_single_use_trigger(snapshot, runtime_paths)
+    if await _consume_single_use_trigger(snapshot, runtime_paths):
         return
     try:
-        await asyncio.to_thread(
+        was_quiet = await asyncio.to_thread(
             _trigger_store(runtime_paths).record_fired,
             snapshot.trigger_id,
             expected_uid=snapshot.uid,
@@ -476,6 +526,31 @@ async def _finalize_delivered_trigger(
         )
     except (ExternalTriggerStoreError, OSError):
         logger.warning("Failed to record webhook last_fired_at", trigger_id=snapshot.trigger_id, exc_info=True)
+        return
+    if was_quiet:
+        await _post_recovery_notice(target_bot, snapshot, event_id, activity="delivery")
+
+
+async def _post_recovery_notice(
+    target_bot: AgentBot,
+    snapshot: TriggerDeliverySnapshot,
+    event_id: str,
+    *,
+    activity: str,
+) -> None:
+    try:
+        delivered = await post_external_trigger_notice(
+            client=cast("nio.AsyncClient", target_bot.client),
+            snapshot=snapshot,
+            text=f"✅ Trigger `{snapshot.trigger_id}` recovered: {activity} received.",
+            conversation_reader=target_bot.conversation_reader,
+            transaction_id=f"mindroom-heartbeat-recovered:{snapshot.uid}:{event_id}",
+        )
+    except Exception:
+        logger.warning("Failed to post external trigger recovery notice", trigger_id=snapshot.trigger_id, exc_info=True)
+    else:
+        if delivered is None:
+            logger.warning("Failed to post external trigger recovery notice", trigger_id=snapshot.trigger_id)
 
 
 def _parse_payload(body: bytes) -> ExternalTriggerPayload:

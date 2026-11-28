@@ -10,7 +10,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import nio
-from pydantic import ValidationError
+from pydantic import StrictInt, ValidationError
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import (
@@ -41,6 +41,8 @@ from mindroom.event_sources import (
 )
 from mindroom.external_triggers.policy import is_external_trigger_administrator, is_source_subscriber_allowed
 from mindroom.external_triggers.store import (
+    MAX_HEARTBEAT_INTERVAL_SECONDS,
+    MIN_HEARTBEAT_INTERVAL_SECONDS,
     ExternalTriggerRecord,
     ExternalTriggerStore,
     ExternalTriggerStoreError,
@@ -156,6 +158,7 @@ _UPDATABLE_FIELDS: tuple[str, ...] = (
     "reopen_on_fire",
     "once",
     "enabled",
+    "heartbeat_interval_seconds",
 )
 _COMMON_REACTIVE_PARAMS: frozenset[str] = frozenset(
     {
@@ -229,6 +232,7 @@ _WRITE_ALLOWED_PARAMS: dict[str, frozenset[str]] = {
             "allowed_kinds",
             "replay_window_seconds",
             "max_body_bytes",
+            "heartbeat_interval_seconds",
         },
     ),
     "update": frozenset({"trigger_id", *_UPDATABLE_FIELDS}),
@@ -737,6 +741,9 @@ class TriggersTools(Toolkit):
             "created_at": record.created_at,
             "updated_at": record.updated_at,
             "last_fired_at": record.last_fired_at,
+            "heartbeat_interval_seconds": record.heartbeat_interval_seconds,
+            "last_heartbeat_at": record.last_heartbeat_at,
+            "heartbeat_alerted_at": record.heartbeat_alerted_at,
         }
 
     @staticmethod
@@ -945,21 +952,25 @@ class TriggersTools(Toolkit):
         allowed_kinds: list[str] | None = None,
         replay_window_seconds: int | None = None,
         max_body_bytes: int | None = None,
+        heartbeat_interval_seconds: StrictInt | None = None,
     ) -> str:
-        """Manage reactive triggers and signed Ed25519 webhooks (`/api/triggers/{trigger_id}`).
+        """Manage reactive triggers and Ed25519 webhooks (`/api/triggers/{trigger_id}`).
 
-        Actions:
-        - `watch_room` (`prompt`): room messages (`room_id`, `thread_id`, `senders`, case-insensitive regex `pattern`, `include_bots`=False never self; `once`=False).
-        - `watch_thread` (`prompt`): thread tag change (`room_id`, `thread_id`, `tag`='resolved', `transition` default 'added'; `once`=True).
-        - `watch_pr` (`repo` 'owner/repo', integer PR `number`): open GitHub PR (Check Runs; `events`, `ignore_actors`, `include_bots`=False, `auto_disable_on_close`=True, `reopen_on_fire`=True, `expires_in_hours`=720, `poll_interval_seconds`).
-        - `watch_script` (`prompt`, inline Python `source` or workspace `.py` `path` with `def check():`): scheduled check via `tool()`/`state` (`poll_interval_seconds` default 300; return `None` or dict to wake; `once`=False).
-        - `subscribe_event` (`source_id` from `triggers_read(action="list")`, `kind`, `prompt`): event source (`match` exact event.data dot-paths; source defaults apply, pass `once=true` for one notification).
-        - `create` (`trigger_id`, `public_key`): Ed25519 webhook (raw base64/OpenSSH/PEM; `key_id`='default', `allowed_kinds`, `replay_window_seconds`, `max_body_bytes`).
-        - `update` (`trigger_id`): patch reactive rule (`''` clears `pattern`/`triage_instructions`; `[]` clears `senders`).
+        Pass only parameters for the chosen action:
+        - `watch_room` (`prompt`): messages (`room_id`, `thread_id`, `senders`, case-insensitive regex `pattern`, `include_bots`=False, never self; `once`=False).
+        - `watch_thread` (`prompt`): tag transition (`room_id`, `thread_id`, `tag`='resolved', `transition`='added', `once`=True).
+        - `watch_pr` (`repo` 'owner/repo', PR `number`): open GitHub PR and Check Runs (`events`, `ignore_actors`, `include_bots`=False, `auto_disable_on_close`=True, `reopen_on_fire`=True, `expires_in_hours`=720, `poll_interval_seconds`).
+        - `watch_script` (`prompt`, Python `source` or workspace `.py` `path`): `def check():` uses `tool()`/`state`, returns `None` or dict to wake (`poll_interval_seconds`=300, `once`=False).
+        - `subscribe_event` (`source_id` from `triggers_read(action="list")`, `kind`, `prompt`): `match` exact `event.data` dot-paths; source defaults apply, `once=True` for one notification.
+        - `create` (`trigger_id`, `public_key`): raw base64/OpenSSH/PEM; `key_id`='default', `allowed_kinds`, `replay_window_seconds`, `max_body_bytes`, `heartbeat_interval_seconds` (30-604800; send `trigger.heartbeat` once per interval, not per poll).
+        For polling, prefer `watch_script`; use `create` only for senders that can't run inside MindRoom.
+        Before reporting an external trigger as working, send one test delivery from the real watcher process (same unit/environment), not from your shell.
+        - `update` (`trigger_id`, owner only): patch reactive rule (`enabled` supported; `''` clears `pattern`/`triage_instructions`, `[]` clears `senders`) or direct `heartbeat_interval_seconds` (`0` clears).
         - `set_enabled` (`trigger_id`, `enabled`=False), `delete` (`trigger_id`), `rotate_key` (`trigger_id`, `public_key`, optional `key_id`).
 
-        Delivery & limits: `trigger_id` auto-generates on reactive create; `room_id`/`target_room_id`/`target_agent` default to current. `target_thread_id` defaults to current thread in current room (same-room `watch_room`: `'origin'`), `'room'` for room timeline; `new_thread=True` opens a fresh thread (grouped by `thread_key`); `reopen_on_fire=True` clears `resolved`. Caps: `once`, `max_fires_per_hour` (10), `cooldown_seconds` (0), `expires_in_hours` (<=8760).
-        Triage: `triage_instructions` (tool-less), `triage_provider`, `triage_model` (required for `llm`), `triage_threshold` (0..1). Pass only params for chosen action (`enabled`: `set_enabled`/`update` only).
+        Reactive IDs auto-generate; `room_id`, `target_room_id`, and `target_agent` default to current. `target_thread_id` defaults to current thread in current room (same-room `watch_room`: `'origin'`); `'room'` means main timeline. `new_thread=True` starts a thread (group via `thread_key`); `reopen_on_fire` clears `resolved`.
+        Limits: `once`, `max_fires_per_hour` (10), `cooldown_seconds` (0), `expires_in_hours` (<=8760).
+        Tool-less triage: `triage_instructions`, `triage_provider`, `triage_model` (required for `llm`), `triage_threshold` (0..1).
         """
         args: _TriggerParams = {key: value for key, value in locals().items() if key not in {"self", "action"}}
         return await self._dispatch(
@@ -1293,6 +1304,7 @@ class TriggersTools(Toolkit):
         resolved_trigger_id = _require_non_empty_arg(args["trigger_id"], "trigger_id", "create")
         resolved_public_key = _require_non_empty_arg(args["public_key"], "public_key", "create")
         resolved_key_id = "default" if args["key_id"] is None else args["key_id"]
+        interval = _validate_heartbeat_interval(args["heartbeat_interval_seconds"])
         external_store = ExternalTriggerStore(context.runtime_paths)
         reactive_store = ReactiveTriggerStore(context.runtime_paths)
         target = await self._direct_target(context, args)
@@ -1315,6 +1327,7 @@ class TriggersTools(Toolkit):
                     allowed_kinds=args["allowed_kinds"] or (),
                     replay_window_seconds=args["replay_window_seconds"],
                     max_body_bytes=args["max_body_bytes"],
+                    heartbeat_interval_seconds=interval,
                     config=context.config,
                 )
 
@@ -1393,16 +1406,34 @@ class TriggersTools(Toolkit):
 
     async def _update_trigger(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
         resolved_trigger_id = _validate_update_args(args)
-        reactive_store = ReactiveTriggerStore(context.runtime_paths)
-        existing = await run_blocking_until_complete(
-            partial(
-                _load_reactive_or_error,
-                context,
-                resolved_trigger_id,
-                direct_error="In-place update is only supported for reactive triggers.",
-            ),
+        record = await run_blocking_until_complete(
+            partial(get_trigger_record, context.runtime_paths, resolved_trigger_id),
         )
+        interval = args["heartbeat_interval_seconds"]
+        if isinstance(record, ExternalTriggerRecord):
+            if interval is None or any(
+                args[name] is not None for name in _UPDATABLE_FIELDS if name != "heartbeat_interval_seconds"
+            ):
+                msg = "Only heartbeat_interval_seconds can be updated on direct triggers."
+                raise ValueError(msg)
+            interval = _validate_heartbeat_interval(interval, allow_clear=True)
+            updated_direct = await run_blocking_until_complete(
+                partial(
+                    ExternalTriggerStore(context.runtime_paths).update_heartbeat,
+                    resolved_trigger_id,
+                    heartbeat_interval_seconds=None if interval == 0 else interval,
+                    actor_user_id=context.requester_id,
+                    config=context.config,
+                ),
+            )
+            return self._payload("ok", action="update", trigger=self._record_payload(updated_direct))
+
+        existing = _require_visible_reactive_record(context, resolved_trigger_id, record)
+        if interval is not None:
+            msg = "heartbeat_interval_seconds is only supported for direct triggers."
+            raise ValueError(msg)
         self._require_reactive_owner_or_admin(context, existing, allow_admin=False)
+        reactive_store = ReactiveTriggerStore(context.runtime_paths)
 
         now = time.time()
         reenabling = args["enabled"] is True and not existing.enabled
@@ -1791,6 +1822,14 @@ def _load_reactive_or_error(
     record = get_trigger_record(context.runtime_paths, trigger_id)
     if isinstance(record, ExternalTriggerRecord):
         raise ReactiveTriggerStoreError(direct_error)
+    return _require_visible_reactive_record(context, trigger_id, record)
+
+
+def _require_visible_reactive_record(
+    context: ToolRuntimeContext,
+    trigger_id: str,
+    record: ReactiveTriggerRecord | None,
+) -> ReactiveTriggerRecord:
     if record is not None and can_view_reactive_trigger(
         record,
         equivalent_requester_ids(context.requester_id, context.config, context.runtime_paths),
@@ -1799,6 +1838,22 @@ def _load_reactive_or_error(
         return record
     msg = f"Reactive trigger not found: {trigger_id}"
     raise ReactiveTriggerStoreError(msg)
+
+
+def _validate_heartbeat_interval(interval: object, *, allow_clear: bool = False) -> int | None:
+    if interval is None:
+        return None
+    if (
+        isinstance(interval, bool)
+        or not isinstance(interval, int)
+        or not (
+            (allow_clear and interval == 0)
+            or MIN_HEARTBEAT_INTERVAL_SECONDS <= interval <= MAX_HEARTBEAT_INTERVAL_SECONDS
+        )
+    ):
+        msg = f"heartbeat_interval_seconds must be an integer from {MIN_HEARTBEAT_INTERVAL_SECONDS} to {MAX_HEARTBEAT_INTERVAL_SECONDS}."
+        raise ValueError(msg)
+    return interval
 
 
 def _validate_update_args(args: _TriggerParams) -> str:
