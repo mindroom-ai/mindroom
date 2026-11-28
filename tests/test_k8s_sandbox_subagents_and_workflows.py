@@ -1326,19 +1326,30 @@ def _enable_sandbox_on_stack(stack: WorkflowStack, *, user_scope: bool = False) 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("entry", ["delegate", "agent", "spawn"])
+@pytest.mark.parametrize(
+    ("entry", "preserves_inodes"),
+    [("delegate", False), ("delegate", True), ("agent", True), ("spawn", True)],
+)
 async def test_user_scoped_sandbox_mounts_only_the_self_copy_workspace(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     entry: str,
+    preserves_inodes: bool,
 ) -> None:
-    """Every self-copy entry point sends its own mount through the proxy to the Kubernetes Deployment."""
+    """Each self-copy entry point can mount just its workspace subdir after the RuntimeClass opt-in."""
+    monkeypatch.setitem(_K8S_ENV, "MINDROOM_KUBERNETES_WORKER_RUNTIME_CLASS_NAME", "runc-overhead")
+    monkeypatch.setitem(_K8S_ENV, "MINDROOM_KUBERNETES_WORKER_RUNTIME_CLASS_PRESERVES_INODES", str(preserves_inodes))
     monkeypatch.setattr(agent_nodes, "RECHECK_SECONDS", 0.05)
     monkeypatch.setattr(agent_nodes, "schedule_subagent_worker_retirement", lambda *_args: None)
     with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack:
         _enable_sandbox_on_stack(stack, user_scope=True)
         cfg, paths = stack.context.config, stack.context.runtime_paths
-        backend, apps, _ = _backend(runtime_paths=paths, applied_config=cfg)
+        backend, apps, _ = _backend(
+            runtime_paths=paths,
+            applied_config=cfg,
+            runtime_class_name="runc-overhead",
+            runtime_class_preserves_inodes=preserves_inodes,
+        )
         seen: list[str | None] = []
 
         def record_request(*, request: ExecuteRequest, **_kwargs: object) -> str:
@@ -1361,7 +1372,13 @@ async def test_user_scoped_sandbox_mounts_only_the_self_copy_workspace(
             )
             context = _delegate_runtime_context(cfg, paths, agent_name="watcher", execution_identity=identity)
             with tool_runtime_context(context):
-                assert "child-ok" in await tools.run_subagent(task="Run checks", mount_dir="repo")
+                result = await tools.run_subagent(task="Run checks", mount_dir="repo")
+            if not preserves_inodes:
+                assert "runtimeClassPreservesInodes=true" in result
+                assert seen == apps.created_bodies == []
+                await stack.engine.close()
+                return
+            assert "child-ok" in result
         else:
             await stack.open_jobs()
             await stack.start()

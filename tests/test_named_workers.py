@@ -1937,40 +1937,49 @@ async def test_cli_catalog_explains_sandbox_arguments_when_named_workers_hidden(
 
 
 @pytest.mark.asyncio
-async def test_named_worker_mount_dir_fails_fast_when_runtime_class_name_is_set(tmp_path: Path) -> None:
-    """mount_dir fails fast under runtimeClassName (e.g. gVisor), while empty-scratch sandbox=True succeeds."""
+@pytest.mark.parametrize("preserves_inodes", [False, True])
+async def test_named_shell_mount_dir_respects_runtime_class_assertion(
+    tmp_path: Path,
+    backend: _FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    preserves_inodes: bool,
+) -> None:
+    """Named shell calls (including locked follow-ups) respect the opt-in; empty scratch always works."""
+    storage_root = tmp_path / "storage"
+    (storage_root / "agents" / "code" / "workspace" / "scratch" / "job1").mkdir(parents=True)
     runtime_paths = resolve_primary_runtime_paths(
         config_path=tmp_path / "config.yaml",
-        storage_path=tmp_path / "storage",
+        storage_path=storage_root,
         process_env={
             "MINDROOM_WORKER_BACKEND": "kubernetes",
             "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "30",
-            "MINDROOM_KUBERNETES_WORKER_RUNTIME_CLASS_NAME": "gvisor",
+            "MINDROOM_KUBERNETES_WORKER_RUNTIME_CLASS_NAME": "runc-overhead",
+            "MINDROOM_KUBERNETES_WORKER_RUNTIME_CLASS_PRESERVES_INODES": str(preserves_inodes),
         },
     )
-    with idle_worker_cleanup_owner():
+    posts = _route_through(monkeypatch, backend)
+    shell = get_tool_by_name(
+        "shell",
+        runtime_paths,
+        tools=builtin_tool_registry(),
+        runs_in_worker=True,
+        runtime_config=_CONFIG,
+        worker_target=resolve_worker_target("user_agent", "code", _identity(), private_agent_names=frozenset()),
+    )
+    call_shell = _offered_entrypoint(shell, "run_shell_command")
+    with idle_worker_cleanup_owner(), tool_runtime_context(_tool_context(runtime_paths)):
         async with execution_resources(response=True):
-            with pytest.raises(NamedWorkerError, match=r"runtimeClassName.*gvisor.*sandbox=true without mount_dir"):
-                named_worker_call(
-                    "sbx-dir",
-                    None,
-                    mount_dir="scratch/job1",
-                    agent_name="code",
-                    config=_CONFIG,
-                    runtime_paths=runtime_paths,
-                    turn_id=_TURN,
-                )
-            empty_call = named_worker_call(
-                "sbx-empty",
-                None,
-                sandbox=True,
-                agent_name="code",
-                config=_CONFIG,
-                runtime_paths=runtime_paths,
-                turn_id=_TURN,
-            )
-            assert empty_call is not None
-            assert empty_call.sandbox == WorkerSandboxConfig(mount_dir=None, mount_read_only=False)
+            if preserves_inodes:
+                await call_shell("ls", worker="sbx-dir", mount_dir="scratch/job1")
+                await call_shell("pwd", worker="sbx-dir")
+                assert [body["base_dir"] for _, body in posts] == ["agents/code/workspace/scratch/job1"] * 2
+            else:
+                with pytest.raises(NamedWorkerError, match="runtimeClassPreservesInodes=true"):
+                    await call_shell("ls", worker="sbx-dir", mount_dir="scratch/job1")
+                assert posts == backend.specs == []
+            await call_shell("pwd", worker="sbx-empty", sandbox=True)
+            assert posts[-1][1]["sandbox"] is True
+            assert posts[-1][1]["base_dir"] is None
 
 
 @pytest.mark.asyncio

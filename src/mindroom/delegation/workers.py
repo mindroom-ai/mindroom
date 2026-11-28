@@ -18,7 +18,10 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.worker_routing import subagent_worker_key, worker_log_id
 from mindroom.workers.backend import RetiringWorkerBackend, WorkerBackendError
 from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
-from mindroom.workers.backends.kubernetes_config import configured_named_workers_max, configured_runtime_class_name
+from mindroom.workers.backends.kubernetes_config import (
+    configured_named_workers_max,
+    configured_sandbox_mount_blocking_runtime_class,
+)
 from mindroom.workers.models import SANDBOX_ALLOWED_TOOLKITS, SCRIPT_RESOURCE_PROFILE_NAMES, WorkerSandboxConfig
 from mindroom.workers.placements import DedicatedWorkerPlacement
 from mindroom.workers.runtime import idle_worker_cleanup_runs, lease_configured_primary_worker_manager
@@ -93,7 +96,7 @@ def parse_delegation_sandbox(
             args.get("sandbox"),
             args.get("mount_dir"),
             args.get("mount_read_only"),
-            runtime_class_name=configured_runtime_class_name(runtime_paths),
+            blocking_runtime_class_name=configured_sandbox_mount_blocking_runtime_class(runtime_paths),
         )
     except ValueError as exc:
         return f"Cannot delegate: {exc}"
@@ -165,7 +168,11 @@ def dedicated_worker_refusal(  # noqa: PLR0911
             True,
             sandbox.mount_dir,
             sandbox.mount_read_only,
-            runtime_class_name=configured_runtime_class_name(runtime_paths) if sandbox.mount_dir is not None else None,
+            blocking_runtime_class_name=(
+                configured_sandbox_mount_blocking_runtime_class(runtime_paths)
+                if sandbox.mount_dir is not None
+                else None
+            ),
         )
     except ValueError as exc:
         return f"Cannot delegate: {exc}"

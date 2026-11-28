@@ -260,6 +260,8 @@ class KubernetesWorkerBackend:
         config.pop("setup_timeout_seconds")
         # The SSH release ID only labels interactive workers, not script worker authority.
         config.pop("tailnet_ssh_release_id")
+        # The sandbox mount admission policy does not affect script workers.
+        config.pop("runtime_class_preserves_inodes")
         return {
             "config": config,
             "owner": self.cleanup_locator,
@@ -1120,9 +1122,9 @@ class KubernetesWorkerBackend:
         if (
             spec.sandbox is not None
             and spec.sandbox.mount_dir is not None
-            and self.config.runtime_class_name is not None
+            and (runtime_class := self.config.sandbox_mount_blocking_runtime_class) is not None
         ):
-            raise WorkerBackendError(sandbox_mount_dir_runtime_class_refusal(self.config.runtime_class_name))
+            raise WorkerBackendError(sandbox_mount_dir_runtime_class_refusal(runtime_class))
         return plan_scoped_workspace_mounts(
             worker_key=resolve_state_scope_worker_key(spec.worker_key, spec.state_scope_worker_key),
             local_shared_storage_root=self._resources.storage_root,

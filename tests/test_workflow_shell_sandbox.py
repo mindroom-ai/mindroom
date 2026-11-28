@@ -60,6 +60,7 @@ def _k8s_shell_harness(
     named_workers: int = 4,
     backend_kind: str = "kubernetes",
     runtime_class_name: str | None = None,
+    runtime_class_preserves_inodes: bool = False,
     proxy_handler: Callable[..., object] | None = None,
 ) -> Iterator[tuple[_FakeBackend, list[dict[str, Any]], Path]]:
     """Configure *stack* for K8s named/sandboxed shell proxy routing backed by _FakeBackend."""
@@ -68,6 +69,7 @@ def _k8s_shell_harness(
     env = {
         **stack.context.runtime_paths.process_env,
         "MINDROOM_WORKER_BACKEND": backend_kind,
+        "MINDROOM_KUBERNETES_WORKER_RUNTIME_CLASS_PRESERVES_INODES": str(runtime_class_preserves_inodes),
         "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "60",
         "MINDROOM_SANDBOX_PROXY_TOKEN": "test-token",
         "MINDROOM_SANDBOX_PROXY_URL": "http://127.0.0.1:8766",
@@ -182,7 +184,13 @@ async def test_named_worker_reuse_inheritance_pure_output_conflict_and_retiremen
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Named workers reuse one pod, inherit locked specs, omit headers, refuse conflicts/quota as FAILED, and retire."""
-    with _k8s_shell_harness(stack, monkeypatch, named_workers=1) as (backend, requests, workspace):
+    with _k8s_shell_harness(
+        stack,
+        monkeypatch,
+        named_workers=1,
+        runtime_class_name="runc-overhead",
+        runtime_class_preserves_inodes=True,
+    ) as (backend, requests, workspace):
         r1 = await stack.result(
             "@0",
             "tool",
