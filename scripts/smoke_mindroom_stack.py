@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 from urllib.parse import quote
 
-from mindroom.config.main import load_config
+from mindroom.config.runtime import load_config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.model_defaults import OLLAMA_HOST_DEFAULT
 from scripts.smoke_helpers import (

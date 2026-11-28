@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 import yaml
 
 from mindroom.atomic_file import atomic_write_bytes_at, existing_file_mode
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.path_confinement import open_directory_within_root, read_regular_file_within_root
 
 if TYPE_CHECKING:
@@ -40,7 +40,7 @@ def _updated_source(original: bytes, runtime: RuntimePaths, model: str, base_url
         "context_window": 8192,
         "extra_kwargs": {"base_url": base_url, "api_key": api_key},
     }
-    Config.validate_with_runtime(data, runtime)
+    validate_config_with_runtime(data, runtime)
     return yaml.safe_dump(data, sort_keys=False, allow_unicode=True).encode("utf-8")
 
 

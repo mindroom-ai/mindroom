@@ -30,7 +30,7 @@ from mindroom.api.config_lifecycle import ApiSnapshot, ApiState
 from mindroom.api.connection_agents import AgentToolContext
 from mindroom.api.plugin_routes import mount_plugin_routes
 from mindroom.authorization import is_sender_allowed_for_agent_reply_in_room
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.constants import resolve_runtime_paths
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
@@ -90,6 +90,7 @@ if TYPE_CHECKING:
 
     from mindroom.api.app_state import EmbeddedRuntime
     from mindroom.bot import AgentBot
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.hooks import HookContext
     from mindroom.matrix.conversation_reads import ConversationReader
@@ -606,7 +607,7 @@ def load_plugin(
     )
     entry = {"path": str(Path(path).resolve()), "settings": dict(settings or {})}
     data = {"models": {"default": {"provider": "openai", "id": "unused"}}, **(config or {}), "plugins": [entry]}
-    validated = Config.validate_with_runtime(data, runtime_paths)
+    validated = validate_config_with_runtime(data, runtime_paths)
     persist_offline_entity_accounts(validated, runtime_paths)
     published = config_plugins(validated, runtime_paths).generation
     generation = prepare_plugins(validated, runtime_paths)

@@ -53,8 +53,9 @@ from mindroom.api.worker_responses import (
 from mindroom.attachments.ids import normalize_attachment_id
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.browser.call_limit import BROWSER_FUNCTION_NAMES, browser_request_budget_seconds
-from mindroom.config.main import Config, load_config
+from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
+from mindroom.config.runtime import load_config, validate_config_with_runtime
 from mindroom.config.yaml_includes import load_yaml_config_source
 from mindroom.credentials.manager import CredentialsManager, get_runtime_credentials_manager, load_scoped_credentials
 from mindroom.file_access import agent_file_access
@@ -345,7 +346,7 @@ def _runtime_config_or_empty(
         if not sandbox_exec.runner_uses_dedicated_worker(runtime_paths):
             return load_config(runtime_paths)
         return _dedicated_worker_runtime_config_or_empty(runtime_paths, tool_validation_snapshot)
-    return Config.validate_with_runtime({}, runtime_paths)
+    return validate_config_with_runtime({}, runtime_paths)
 
 
 def _dedicated_worker_runtime_config_or_empty(

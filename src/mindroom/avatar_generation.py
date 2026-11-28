@@ -18,7 +18,7 @@ from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.text import Text
 
 from mindroom.cli.config import print_literal
-from mindroom.config.main import Config, load_config
+from mindroom.config.runtime import load_config
 from mindroom.constants import ROUTER_AGENT_NAME, resolve_avatar_path, workspace_avatar_path
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.error_handling import AvatarGenerationError, AvatarSyncError
@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from openai.types.images_response import ImagesResponse
 
     from mindroom import constants
+    from mindroom.config.main import Config
 
 
 logger = get_logger(__name__)

@@ -9,7 +9,8 @@ import yaml
 from pydantic import ValidationError
 
 from mindroom.config.agent import AgentConfig
-from mindroom.config.main import ConfigRuntimeValidationError, format_invalid_config_message, load_config_or_user_error
+from mindroom.config.main import ConfigRuntimeValidationError, format_invalid_config_message
+from mindroom.config.runtime import load_config_or_user_error
 from mindroom.config.tool_aliases import canonical_tool_names
 from mindroom.custom_tools.config_manager import (
     commit_authored_config,

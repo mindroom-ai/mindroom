@@ -10,8 +10,8 @@ from mindroom.config.main import (
     CONFIG_LOAD_USER_ERROR_TYPES,
     ConfigLoadUserError,
     config_validation_issues,
-    validate_loaded_config_source,
 )
+from mindroom.config.runtime import validate_loaded_config_source
 from mindroom.config.yaml_includes import (
     load_yaml_config_source_with_digests,
     partial_source_files,
