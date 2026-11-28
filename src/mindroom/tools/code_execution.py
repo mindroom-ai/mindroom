@@ -58,7 +58,14 @@ class _CodeExecutionTools(ShellExecutionToolkit):
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
         """Only offer named-worker and sandbox selectors where worker routing supports them."""
-        return self._execution_function(function)
+        return self._execution_function(
+            function,
+            named_workers_note=(
+                "Set worker to name a worker and resource_profile to size it on first use. "
+                "Set sandbox=true for scratch isolation, or mount_dir (optionally mount_read_only=true) "
+                "to expose only a workspace subdirectory. Isolated workers have no tool bridge or secrets."
+            ),
+        )
 
     async def run_code(
         self,
@@ -87,13 +94,13 @@ class _CodeExecutionTools(ShellExecutionToolkit):
                 or sandbox is True
                 or mount_dir is not None
                 or mount_read_only is True
-            )
+            ),
         )
         if refusal is not None:
             return _not_started(refusal)
         if not code.strip() or "\0" in code or len(code.encode()) > 64 * 1024:
             return _not_started(
-                "Code must be non-blank UTF-8 without NUL bytes and at most 64 KiB. For longer code, write a file and use shell or workflow."
+                "Code must be non-blank UTF-8 without NUL bytes and at most 64 KiB. For longer code, write a file and use shell or workflow.",
             )
         timeout = 60 if timeout is None else timeout
         if not 0 < timeout <= 120:

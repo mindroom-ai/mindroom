@@ -530,7 +530,12 @@ class ShellExecutionToolkit(Toolkit):
             )
         return functools.partial(run_foreground, stdin=subprocess.DEVNULL)
 
-    def _execution_function(self, function: ToolFunction, *notes: str) -> ToolFunction:
+    def _execution_function(
+        self,
+        function: ToolFunction,
+        *notes: str,
+        named_workers_note: str = _NAMED_WORKERS_NOTE,
+    ) -> ToolFunction:
         hidden = (
             () if self._named_workers else ("worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only")
         )
@@ -538,17 +543,18 @@ class ShellExecutionToolkit(Toolkit):
         return replace(
             function,
             description="\n\n".join(
-                (function.description or "", *notes, *((_NAMED_WORKERS_NOTE,) if self._named_workers else ())),
+                (function.description or "", *notes, *((named_workers_note,) if self._named_workers else ())),
             ).strip(),
             parameters=closed_parameters(function.entrypoint, {**function.parameters, "properties": properties}),
         )
 
     def _output_policies(
-        self, mount_read_only: bool | None
+        self,
+        mount_read_only: bool | None,
     ) -> tuple[ShellOutputDestination | None, ShellSpillPolicy | None]:
         root = self._resolved_workspace_dir or self._resolved_base_dir
         return _shell_output_policies(
-            allow_spill=not (mount_read_only or (root is not None and not _shell_directory_writable(root)))
+            allow_spill=not (mount_read_only or (root is not None and not _shell_directory_writable(root))),
         )
 
 

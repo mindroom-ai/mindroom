@@ -1203,7 +1203,7 @@ class LiveTurnTools(TurnToolBridge):
                     | {
                         "outcome": read_json(raw) if inline else None,
                         "result_ref": not inline,
-                    }
+                    },
                 )
                 call.raw_size = len(raw)
                 if not inline:

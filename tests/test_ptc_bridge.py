@@ -247,7 +247,9 @@ async def test_python_filters_large_result_and_gets_nonzero_shell_exit(
     shell = shell_tools()(base_dir=tmp_path, runtime_paths=test_runtime_paths(tmp_path), allow_without_worker=True)
     adapted = adapt_toolkit(shell, key="shell")
     saved_shell = replace(
-        adapted, name="shell", functions=(with_output_files(adapted.functions[0], ToolOutputFilePolicy(tmp_path)),)
+        adapted,
+        name="shell",
+        functions=(with_output_files(adapted.functions[0], ToolOutputFilePolicy(tmp_path)),),
     )
     owner = await _owner(tmp_path, running_api, [_toolkit("rows", read_rows), saved_shell])
     try:

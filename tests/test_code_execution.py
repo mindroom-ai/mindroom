@@ -227,7 +227,7 @@ def test_runner_executes_python_in_the_worker_interpreter(tmp_path: Path) -> Non
             kwargs={"code": 'import os\n[os.environ.get("PROBE"), parallel([lambda: 7])]', "timeout": 5},
             execution_env={"PROBE": "call-value"},
             environment=CallEnvironment(set_names=["PROBE"]),
-        )
+        ),
     )
     assert response.ok, response.error
     assert response.result == '["call-value", [7]]'

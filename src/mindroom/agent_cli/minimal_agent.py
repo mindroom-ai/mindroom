@@ -208,7 +208,8 @@ async def prepare_minimal_catalog(
     catalog = tool_catalog(build, run=run, runtime=runtime, storage=storage, record=record)
     try:
         await catalog.prepare(
-            build.spec.toolkits, include=lambda function: function.registered_toolkit != "code_execution"
+            build.spec.toolkits,
+            include=lambda function: function.registered_toolkit != "code_execution",
         )
         await catalog.connect(build.spec.toolkits)
         loaded = {item["toolkit"] for item in catalog.metadata()}

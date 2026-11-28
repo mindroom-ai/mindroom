@@ -2191,7 +2191,8 @@ def _validated_execute_request(request: ExecuteRequest, *, tool_metadata: Mappin
         raise HTTPException(status_code=400, detail="execution_env is only supported for execution tools.")
     if request.extra_env_passthrough is not None and request.tool_name not in constants.SHELL_EXECUTION_TOOL_NAMES:
         raise HTTPException(
-            status_code=400, detail="extra_env_passthrough is only supported for shell execution tools."
+            status_code=400,
+            detail="extra_env_passthrough is only supported for shell execution tools.",
         )
     if request.shell_scope_id is not None and (
         not request.shell_scope_id.strip()

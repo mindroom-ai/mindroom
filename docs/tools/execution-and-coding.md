@@ -14,7 +14,7 @@ Use these tools to inspect and edit files, run shell commands or Python, manage 
 ## Tools On This Page
 
 - [`filesystem`] - Line-numbered reads, precise edits, writes, grep, file discovery, directory listing, and opt-in deletes; `file` and `coding` are other names for it.
-- [`code_execution`] - Run short Python snippets and combine the agent’s tools in code.
+- [`code_execution`](#code_execution) - Run short Python snippets and combine the agent’s tools in code.
 - [`shell`] - Shell commands with time limits, environment passthrough, and PATH prepends.
 - [`terminal`] - Persistent terminals beside the agent's shell commands, which people in the room can watch and type in when the agent's config allows it.
 - [`temporary_secrets`] - Ask the user for a password, token, or code that the agent's shell commands receive and the agent never sees.

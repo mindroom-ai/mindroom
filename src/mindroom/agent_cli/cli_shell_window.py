@@ -67,7 +67,7 @@ def wrap_native_shell_window(
             if name is not None and name in reachable:
                 windowed.add(name)
                 functions.append(
-                    replace(function, entrypoint=_windowed(function.entrypoint, inline=name == "code_execution"))
+                    replace(function, entrypoint=_windowed(function.entrypoint, inline=name == "code_execution")),
                 )
             else:
                 functions.append(function)

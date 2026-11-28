@@ -762,7 +762,7 @@ class _CliBackend:
                     "function": function,
                     "arguments": arguments,
                     "raw_result": True,
-                }
+                },
             )
         except (ValueError, AgentCliRefusedError) as exc:
             raise ToolError(str(exc), kind="failed") from exc
