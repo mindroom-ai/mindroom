@@ -328,6 +328,8 @@ def _context_runtime_paths(info: ValidationInfo) -> RuntimePaths | None:
 class Config(BaseModel):
     """Complete configuration from YAML."""
 
+    # For runtime-validated loading with roster expansion and plugin/tool checks,
+    # use mindroom.config.runtime.load_config or validate_config_with_runtime.
     # Config carries API keys, so rendered validation errors must never echo input values.
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
     _source_files: frozenset[Path] = PrivateAttr(default=frozenset())
@@ -1700,6 +1702,6 @@ def redact_authored_config(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def failed_config_source_fingerprint(exc: BaseException) -> str | None:
-    """Read optional source metadata this loader attaches after parsing succeeds."""
+    """Read optional source metadata attached by the config loader after parsing succeeds."""
     fingerprint = getattr(exc, "config_source_fingerprint", None)
     return fingerprint if isinstance(fingerprint, str) else None
