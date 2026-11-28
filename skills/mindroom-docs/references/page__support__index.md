@@ -77,7 +77,8 @@ Invitees open that link or choose **Open Chat** under **Shared Workspaces** on t
 Members start in `#lobby`. The owner's `#personal` room stays private by default, and members do not get access to the workspace's billing or admin dashboard.
 
 If a downgrade leaves more active seats than the new plan allows, non-owners can't sign in again until the owner removes enough members or upgrades. The owner can still sign in while the subscription is entitled.
-Removing a member blocks future sign-ins right away, but it does not sign them out of an existing Matrix session. Kick or ban them from shared rooms in MindRoom Chat to remove their room access immediately.
+Removing a member blocks future sign-ins right away, but it does not sign them out of an existing Matrix session.
+Ban them from shared rooms in MindRoom Chat to remove their access; kicking alone still lets them rejoin public rooms such as `#lobby`.
 
 ## Account Deletion
 

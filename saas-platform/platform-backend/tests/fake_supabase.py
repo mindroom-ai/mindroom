@@ -82,6 +82,9 @@ class FakeQuery:
         self.negate_next = False
         return self
 
+    def filter(self, column: str, operator: str, criteria: str) -> FakeQuery:
+        return self._filter(operator, column, criteria)
+
     def eq(self, column: str, value: Any) -> FakeQuery:  # noqa: ANN401
         return self._filter("eq", column, value)
 
@@ -185,6 +188,8 @@ def _matches_filter(op: str, current: Any, value: Any) -> bool:  # noqa: ANN401
         return current is not None and current > value
     if op == "in":
         return str(current) in {str(v) for v in value}
+    if op == "imatch":
+        return current is not None and re.search(value, current, re.IGNORECASE) is not None
     assert op == "is"
     return current is None
 
@@ -212,77 +217,74 @@ class FakeRpc:
 
         proposed = self.params["p_member"]
         table = self.db.table("instance_members")
-        rows = table.select().eq("instance_id", instance_id).execute().data
+        rows = [row for row in self.db.tables.get("instance_members", []) if row["instance_id"] == instance_id]
         member_id = proposed.get("id")
         claiming = member_id is not None
         account_id = proposed.get("account_id")
         email = (proposed.get("invited_email") or "").strip().lower()
         if not email or (claiming and account_id is None):
             return FakeResult([])
-        occupied = {"active"} if claiming else {"active", "invited"}
-        limit = self.params["p_max_members"]
-        if limit is not None and sum(row["status"] in occupied for row in rows) >= limit:
-            raise APIError({"code": "PT403", "message": "This workspace has reached its plan seat limit."})
-
-        now = datetime.now(UTC).isoformat()
         if claiming:
             target = next((row for row in rows if row["id"] == member_id), None)
             if (
                 not target
                 or target["status"] != "invited"
                 or target["role"] != "member"
+                or target.get("account_id") is not None
+                or target.get("joined_at") is not None
                 or target["invited_at"] != self.params["p_expected_at"]
-                or target["invited_email"].strip().lower() != email
+                or target["invited_email"].lower() != email
             ):
                 return FakeResult([])
-            if target.get("account_id") in (None, account_id):
+
+        occupied = {"active"} if claiming else {"active", "invited"}
+        limit = self.params["p_max_members"]
+        if limit is not None and sum(row["status"] in occupied for row in rows) >= limit:
+            raise APIError({"code": "PT403", "message": "This workspace has reached its plan seat limit."})
+
+        if claiming:
+            if any(row["status"] == "active" and row.get("account_id") == account_id for row in rows):
+                raise APIError({"code": "23505", "message": "idx_instance_members_active_account"})
+            now = datetime.now(UTC).isoformat()
+            prior = min(
+                (
+                    row
+                    for row in rows
+                    if row["role"] == "member"
+                    and row["status"] == "revoked"
+                    and row.get("account_id") == account_id
+                    and row.get("joined_at") is not None
+                ),
+                key=lambda row: (row["joined_at"], row["id"]),
+                default=None,
+            )
+            if prior:
+                self.db.table("instance_members").delete().eq("id", member_id).execute()
                 return (
-                    table.update(
-                        {"status": "active", "joined_at": target.get("joined_at") or now, "account_id": account_id}
-                    )
-                    .eq("id", member_id)
+                    table.update({"status": "active", "invited_email": email, "revoked_at": None, "updated_at": now})
+                    .eq("id", prior["id"])
                     .execute()
                 )
-            if not proposed.get("matrix_localpart"):
-                return FakeResult([])
-            if any(row["matrix_localpart"] == proposed["matrix_localpart"] for row in rows):
-                raise APIError({"code": "23505", "message": "instance_members_instance_id_matrix_localpart_key"})
-            table.update({"status": "revoked", "revoked_at": now}).eq("id", member_id).execute()
-            return table.insert(
-                {
-                    "instance_id": instance_id,
-                    "role": "member",
-                    "status": "active",
-                    "account_id": account_id,
-                    "invited_email": email,
-                    "matrix_localpart": proposed["matrix_localpart"],
-                    "invited_by": target.get("invited_by"),
-                    "invited_at": target["invited_at"],
-                    "joined_at": now,
-                }
-            ).execute()
+            return (
+                table.update({"status": "active", "joined_at": now, "account_id": account_id})
+                .eq("id", member_id)
+                .execute()
+            )
 
         if any(row["status"] in occupied and row["invited_email"].lower() == email for row in rows):
             raise APIError({"code": "23505", "message": "idx_instance_members_active_email"})
-        prior = max(
-            (
-                row
-                for row in rows
-                if row["role"] == "member" and row["status"] == "revoked" and row["invited_email"].lower() == email
-            ),
-            key=lambda row: row.get("revoked_at") or "",
-            default=None,
-        )
-        if prior:
-            return (
-                table.update({"status": "invited", "invited_at": now, "revoked_at": None, "invited_email": email})
-                .eq("id", prior["id"])
-                .execute()
-            )
         if any(row["matrix_localpart"] == proposed["matrix_localpart"] for row in rows):
             raise APIError({"code": "23505", "message": "instance_members_instance_id_matrix_localpart_key"})
         return table.insert(
-            {**proposed, "invited_email": email, "instance_id": instance_id, "role": "member", "status": "invited"}
+            {
+                "instance_id": instance_id,
+                "invited_email": email,
+                "matrix_localpart": proposed["matrix_localpart"],
+                "account_id": None,
+                "invited_by": proposed.get("invited_by"),
+                "role": "member",
+                "status": "invited",
+            }
         ).execute()
 
 

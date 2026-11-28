@@ -3,6 +3,7 @@ GDPR compliance endpoints for data export and deletion.
 KISS principle - simple, straightforward implementation.
 """
 
+import re
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
@@ -58,6 +59,20 @@ async def export_user_data(user: Annotated[dict, Depends(verify_user_allow_delet
     memberships = select_all_pages(
         lambda: sb.table("instance_members").select("*").eq("account_id", account_id).order("id")
     )
+    if user.get("email_confirmed") and (email := user.get("email")):
+        email = email.lower()
+        # Match the whole address literally, including characters that are wildcards in ILIKE.
+        pending = select_all_pages(
+            lambda: (
+                sb.table("instance_members")
+                .select("*")
+                .is_("account_id", "null")
+                .eq("status", "invited")
+                .filter("invited_email", "imatch", rf"^{re.escape(email)}$")
+                .order("id")
+            )
+        )
+        memberships.extend(row for row in pending if row["invited_email"].lower() == email)
 
     # Get audit logs (non-sensitive fields only)
     audit_result = (

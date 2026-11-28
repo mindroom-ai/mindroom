@@ -140,20 +140,27 @@ def _env_flag_enabled(value: str) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
-async def _confirm_multi_user_rooms_ready(instance_url: str | None) -> bool:
-    """Only a successful instance readiness response can confirm the hosted rooms' policies."""
-    if not instance_url:
+async def _confirm_multi_user_rooms_ready(instance_url: str | None, *, attempts: int = 1) -> bool:
+    """Confirm live room policy only when hosted Matrix login uses platform OIDC."""
+    if not instance_url or not _env_flag_enabled(INSTANCE_MATRIX_OIDC_ENABLED):
         return False
-    try:
-        async with httpx.AsyncClient(timeout=2.0) as client:
-            response = await client.get(f"{instance_url.rstrip('/')}/api/ready")
-            response.raise_for_status()
-            payload = response.json()
-    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
-        return False
-    return (
-        isinstance(payload, dict) and payload.get("status") == "ready" and payload.get("multi_user_rooms_ready") is True
-    )
+    for attempt in range(attempts):
+        if attempt:
+            await anyio.sleep(2)
+        try:
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                response = await client.get(f"{instance_url.rstrip('/')}/api/ready")
+                response.raise_for_status()
+                payload = response.json()
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+            continue
+        if (
+            isinstance(payload, dict)
+            and payload.get("status") == "ready"
+            and payload.get("multi_user_rooms_ready") is True
+        ):
+            return True
+    return False
 
 
 async def _record_running(
@@ -161,14 +168,9 @@ async def _record_running(
 ) -> None:
     """Record a ready instance as running without overwriting a concurrent stop."""
     fields = {} if expected_status == "running" else {"status": "running"}
-    if instance_url:
-        # Pods can become ready while startup room reconciliation is still finishing.
-        for attempt in range(5):
-            if attempt:
-                await anyio.sleep(2)
-            if await _confirm_multi_user_rooms_ready(instance_url):
-                fields["multi_user_ready_at"] = datetime.now(UTC).isoformat()
-                break
+    # Pods can become ready while startup room reconciliation is still finishing.
+    if await _confirm_multi_user_rooms_ready(instance_url, attempts=5):
+        fields["multi_user_ready_at"] = datetime.now(UTC).isoformat()
     if fields:
         update_instance(sb, instance_id, fields, expected_status=expected_status)
 

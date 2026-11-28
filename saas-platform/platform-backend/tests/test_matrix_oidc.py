@@ -320,10 +320,14 @@ def test_matrix_oidc_reinvite_requires_current_email_and_preserves_mxid_reservat
     member = _invite_guest(sb, user)
     assert _claims(client)["preferred_username"] == "guest"
     remove_instance_member(sb, instance_id=1, owner_account_id="owner", member_id=member["id"])
+    old = sb.row("instance_members", id=member["id"])
+    joined_at = old["joined_at"]
     reinvited = invite_instance_member(sb, instance_id=1, owner_account_id="owner", email="guest@example.com")
-    assert reinvited["id"] == member["id"]
+    assert reinvited["id"] != member["id"]
     assert reinvited["status"] == "invited"
-    assert reinvited["account_id"] == "guest"
+    assert reinvited["account_id"] is None
+    assert reinvited["matrix_localpart"] == "guest_2"
+    assert old["status"] == "revoked"
 
     user["email_confirmed"] = False
     assert _authorize(client).status_code == 403
@@ -333,18 +337,18 @@ def test_matrix_oidc_reinvite_requires_current_email_and_preserves_mxid_reservat
     sb.row("accounts", id="guest")["email"] = user["email"]
     assert _authorize(client).status_code == 403
     assert _exchange(client, code_before_rename).status_code == 403
-    old = sb.row("instance_members", id=member["id"])
-    assert old["status"] == "invited"
 
     if same_account:
-        sb.row("accounts", id="guest")["email"] = "guest@example.com"
+        pending = invite_instance_member(sb, instance_id=1, owner_account_id="owner", email=user["email"])
+        assert pending["matrix_localpart"] == "renamed"
+        assert pending["account_id"] is None
     else:
         sb.tables["accounts"].append({"id": "new", "email": "guest@example.com", "status": "active"})
-        user.update(account_id="new", user_id="new")
-    user["email"] = " Guest@EXAMPLE.COM "
+        user.update(account_id="new", user_id="new", email=" Guest@EXAMPLE.COM ")
+        pending = reinvited
 
     code = _code(client)
-    assert old["status"] == "invited"
+    assert old["status"] == "revoked"
     assert "preferred_username" not in jwt.decode(code, options={"verify_signature": False})
     response = _exchange(client, code)
     assert response.status_code == 200, response.text
@@ -360,4 +364,12 @@ def test_matrix_oidc_reinvite_requires_current_email_and_preserves_mxid_reservat
     assert active["status"] == "active"
     assert old["matrix_localpart"] == "guest"
     assert old["account_id"] == "guest"
-    assert old["status"] == ("active" if same_account else "revoked")
+    if same_account:
+        assert active["id"] == old["id"]
+        assert active["joined_at"] == joined_at
+        assert active["invited_email"] == "renamed@example.com"
+        assert active["revoked_at"] is None
+        assert not any(row["id"] == pending["id"] for row in sb.tables["instance_members"])
+    else:
+        assert active["id"] == pending["id"]
+        assert old["status"] == "revoked"

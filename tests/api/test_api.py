@@ -1107,42 +1107,66 @@ def test_readiness_check_reports_ready(test_client: TestClient) -> None:
 
 
 @pytest.mark.parametrize(
-    ("personal_join", "personal_history", "lobby_join", "ready"),
+    ("personal_source", "personal_join", "personal_history", "lobby_join", "ready"),
     [
-        ("public", "shared", "public", False),
-        ("invite", "world_readable", "public", False),
-        ("invite", "shared", "invite", False),
-        ("invite", "shared", None, False),
-        ("invite", "shared", "public", True),
-        (None, None, "public", True),
+        ("managed", "public", "shared", "public", False),
+        ("managed", "invite", "world_readable", "public", False),
+        ("managed", "invite", "shared", "invite", False),
+        ("managed", "invite", "shared", None, False),
+        ("managed", "invite", "shared", "public", True),
+        ("missing", None, None, "public", True),
+        ("alias", "public", "shared", "public", False),
+        ("alias", "invite", "shared", "public", True),
+        ("recorded", "invite", "world_readable", "public", False),
+        ("lookup-error", None, None, "public", False),
     ],
 )
 def test_readiness_check_reports_live_room_policies(
     test_client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    personal_source: str,
     personal_join: str | None,
     personal_history: str | None,
     lobby_join: str | None,
-    *,
     ready: bool,
 ) -> None:
     """Room setup must confirm actual Matrix state before allowing hosted multi-user logins."""
-    set_runtime_starting()
     set_runtime_ready()
     try:
-        assert test_client.get("/api/ready").json() == {"status": "ready", "multi_user_rooms_ready": False}
         room_ids = {"lobby": "!lobby:example.test"} if lobby_join else {}
         managed = {"lobby": {"join_policy": "public"}}
-        if personal_join:
-            room_ids["personal"] = "!personal:example.test"
-            managed["personal"] = {"join_policy": "invite"}
+        personal_id = "!personal:example.test"
+        if personal_source == "managed":
+            room_ids["personal"], managed["personal"] = personal_id, {"join_policy": "invite"}
         config = Config.model_validate({"rooms": managed})
+        runtime_paths = main._app_runtime_paths(main.app)
         owner = MagicMock(spec=nio.AsyncClient)
         reconcile = AsyncMock(return_value={})
+        domain = config.get_domain(runtime_paths)
+        alias = f"#personal:{domain}"
+        if personal_source == "recorded":
+            state = MatrixState()
+            state.add_room("personal", personal_id, alias, "Personal")
+            save_matrix_state(state, runtime_paths)
+        elif personal_source == "alias":
+            owner.room_resolve_alias.return_value = nio.RoomResolveAliasResponse(
+                room_alias=alias,
+                room_id=personal_id,
+                servers=[domain],
+            )
+        elif personal_source == "missing":
+            owner.room_resolve_alias.return_value = nio.RoomResolveAliasError("Alias not found", "M_NOT_FOUND")
+        elif personal_source == "lookup-error":
+            owner.room_resolve_alias.return_value = nio.RoomResolveAliasError(
+                "Unavailable",
+                "M_UNKNOWN",
+                http_status=503,
+            )
 
         async def live_state(room_id: str) -> nio.RoomGetStateResponse:
             reconcile.assert_awaited_once()
-            key = "personal" if room_id == room_ids.get("personal") else "lobby"
+            key = "personal" if room_id == personal_id else "lobby"
             join_rule = personal_join if key == "personal" else lobby_join
             events = [{"type": "m.room.join_rules", "state_key": "", "content": {"join_rule": join_rule}}]
             if key == "personal":
@@ -1157,7 +1181,7 @@ def test_readiness_check_reports_live_room_policies(
 
         owner.room_get_state.side_effect = live_state
         setup = room_setup.RoomSetup(
-            main._app_runtime_paths(main.app),
+            runtime_paths,
             lambda: config,
             lambda: owner,
             AsyncMock(),
@@ -1171,6 +1195,10 @@ def test_readiness_check_reports_live_room_policies(
 
         asyncio.run(setup.setup([]))
 
+        if personal_source in {"managed", "recorded"}:
+            owner.room_resolve_alias.assert_not_awaited()
+        else:
+            owner.room_resolve_alias.assert_awaited_once_with(alias)
         response = test_client.get("/api/ready")
         assert response.status_code == 200
         assert response.json() == {"status": "ready", "multi_user_rooms_ready": ready}

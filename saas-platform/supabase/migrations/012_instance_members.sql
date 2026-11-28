@@ -46,6 +46,8 @@ CREATE OR REPLACE FUNCTION scrub_deleted_account_instance_members()
 RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
 BEGIN
     DELETE FROM public.instance_members WHERE account_id = OLD.id AND joined_at IS NULL;
+    DELETE FROM public.instance_members
+        WHERE account_id IS NULL AND joined_at IS NULL AND lower(invited_email) = lower(OLD.email);
     UPDATE public.instance_members SET account_id = NULL, invited_email = '', status = 'revoked',
         revoked_at = COALESCE(revoked_at, NOW()), updated_at = NOW()
         WHERE account_id = OLD.id AND joined_at IS NOT NULL;

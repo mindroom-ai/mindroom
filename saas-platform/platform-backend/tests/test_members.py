@@ -91,34 +91,37 @@ def test_invite_retries_if_localpart_is_taken_after_allocation(workspace, monkey
     assert response.json()["matrix_localpart"] == "alex_2"
 
 
-def test_reinvite_preserves_reserved_localpart_but_does_not_reactivate_member(workspace):
-    client, sb, _ = workspace
+def test_reinvite_after_email_handover_exposes_only_fresh_pending_identity(workspace):
+    client, sb, user = workspace
     member = client.post(MEMBERS, json={"email": "guest@example.com"}).json()
     stored = sb.row("instance_members", id=member["id"])
     stored.update(status="active", account_id=GUEST, joined_at=datetime.now(UTC).isoformat())
-
     assert client.delete(f"{MEMBERS}/{member['id']}").json()["active_session_warning"]
-    assert stored["status"] == "revoked"
-    assert stored["revoked_at"]
-    assert client.post(MEMBERS, json={"email": "guest@example.org"}).json()["matrix_localpart"] == "guest_2"
-
     sb.row("accounts", id=GUEST)["email"] = "renamed@example.com"
-    renamed = client.post(MEMBERS, json={"email": "renamed@example.com"}).json()
-    assert renamed["id"] != member["id"]
+
+    response = client.post(MEMBERS, json={"email": "guest@example.com"})
+    assert response.status_code == 200, response.text
+    pending = response.json()
+    assert pending["id"] != member["id"]
+    assert pending["status"] == "invited"
+    assert pending["account_id"] is None
+    assert pending["matrix_localpart"] == "guest_2"
+    assert [row["id"] for row in client.get(MEMBERS).json()["members"] if row["status"] == "invited"] == [pending["id"]]
     assert stored["status"] == "revoked"
-
-    # Re-invite using the original email, not the former account's current email.
-    stored["invited_email"] = "Guest@Example.com"
-    reinvited = client.post(MEMBERS, json={"email": "guest@example.com"}).json()
-    assert reinvited["id"] == member["id"]
-    assert reinvited["matrix_user_id"] == member["matrix_user_id"]
-    assert reinvited["revoked_at"] is None
-    assert reinvited["status"] == "invited"
     assert stored["account_id"] == GUEST
-    assert reinvited["invited_at"] != member["invited_at"]
 
-    # Removing a re-invited former member still revokes the invitation and reserves the MXID.
-    assert client.delete(f"{MEMBERS}/{member['id']}").json()["active_session_warning"]
+    owner = user.copy()
+    user.update(account_id=GUEST, email="renamed@example.com")
+    assert client.get("/my/memberships").json() == {"memberships": []}
+    new_holder = "00000000-0000-0000-0000-000000000003"
+    sb.tables["accounts"].append({"id": new_holder, "email": "guest@example.com", "status": "active"})
+    user.update(account_id=new_holder, email="Guest@EXAMPLE.COM")
+    (shared,) = client.get("/my/memberships").json()["memberships"]
+    assert shared["membership_status"] == "invited"
+    assert shared["matrix_user_id"] == pending["matrix_user_id"] != member["matrix_user_id"]
+
+    user.update(owner)
+    assert client.delete(f"{MEMBERS}/{pending['id']}").json()["message"] == "Invite removed"
     assert stored["status"] == "revoked"
 
 

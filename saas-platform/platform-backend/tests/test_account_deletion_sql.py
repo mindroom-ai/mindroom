@@ -265,38 +265,50 @@ def test_member_writes_enforce_seats_and_keep_rows_private(postgres: Postgres) -
     lifecycle = postgres.run(
         database,
         f"""
-        DO $$ DECLARE seat instance_members; BEGIN
-            SELECT * INTO STRICT seat FROM instance_members WHERE status = 'invited';
-            SELECT * INTO STRICT seat FROM write_instance_member(
-                42, 'family', 2, jsonb_build_object('id', seat.id, 'account_id', '{ACCOUNT_B}', 'invited_email', seat.invited_email),
-                seat.invited_at
+        DO $$ DECLARE pending instance_members; frozen instance_members; claimed instance_members; BEGIN
+            SELECT * INTO STRICT pending FROM instance_members WHERE status = 'invited';
+            SELECT * INTO STRICT frozen FROM write_instance_member(
+                42, 'family', 2, jsonb_build_object('id', pending.id, 'account_id', '{ACCOUNT_B}',
+                    'invited_email', pending.invited_email), pending.invited_at
             );
-            ASSERT seat.status = 'active' AND seat.joined_at IS NOT NULL;
-            UPDATE instance_members SET status = 'revoked', revoked_at = NOW() WHERE id = seat.id;
-            SELECT * INTO STRICT seat FROM write_instance_member(
-                42, 'family', 2, jsonb_build_object('invited_email', upper(seat.invited_email), 'matrix_localpart', 'unused')
-            );
-            ASSERT seat.status = 'invited' AND seat.revoked_at IS NULL;
-            ASSERT seat.account_id = '{ACCOUNT_B}' AND seat.matrix_localpart <> 'unused';
-            INSERT INTO auth.users (id, email) VALUES ('{ACCOUNT_C}', seat.invited_email);
+            ASSERT frozen.status = 'active' AND frozen.joined_at IS NOT NULL;
+            UPDATE instance_members SET status = 'revoked', revoked_at = NOW() WHERE id = frozen.id;
             BEGIN
                 PERFORM write_instance_member(42, 'family', 2, jsonb_build_object(
-                    'id', seat.id, 'account_id', '{ACCOUNT_C}', 'invited_email', seat.invited_email,
-                    'matrix_localpart', seat.matrix_localpart
-                ), seat.invited_at);
-                RAISE EXCEPTION 'a claim cannot take a reserved Matrix localpart';
+                    'invited_email', frozen.invited_email, 'matrix_localpart', frozen.matrix_localpart));
+                RAISE EXCEPTION 'an invite cannot reuse a reserved Matrix localpart';
             EXCEPTION WHEN unique_violation THEN NULL;
             END;
-            ASSERT (SELECT status FROM instance_members WHERE id = seat.id) = 'invited';
-            PERFORM write_instance_member(42, 'family', 2, jsonb_build_object(
-                'id', seat.id, 'account_id', '{ACCOUNT_C}', 'invited_email', seat.invited_email,
-                'matrix_localpart', seat.matrix_localpart || '_2'
-            ), seat.invited_at);
-            ASSERT EXISTS (SELECT FROM instance_members WHERE id = seat.id AND status = 'revoked'
-                AND account_id = '{ACCOUNT_B}' AND matrix_localpart = seat.matrix_localpart);
-            ASSERT EXISTS (SELECT FROM instance_members WHERE id <> seat.id AND status = 'active'
-                AND account_id = '{ACCOUNT_C}' AND matrix_localpart = seat.matrix_localpart || '_2');
-            ASSERT (SELECT count(*) FROM instance_members WHERE status IN ('active', 'invited')) = 2;
+            SELECT * INTO STRICT pending FROM write_instance_member(42, 'family', 2, jsonb_build_object(
+                'invited_email', upper(frozen.invited_email), 'matrix_localpart', frozen.matrix_localpart || '_2'));
+            ASSERT pending.status = 'invited' AND pending.revoked_at IS NULL AND pending.joined_at IS NULL;
+            ASSERT pending.account_id IS NULL AND pending.id <> frozen.id;
+            INSERT INTO auth.users (id, email) VALUES ('{ACCOUNT_C}', pending.invited_email);
+            ASSERT NOT EXISTS (SELECT FROM write_instance_member(42, 'family', 2, jsonb_build_object(
+                'id', pending.id, 'account_id', '{ACCOUNT_C}', 'invited_email', 'wrong@example.com'), pending.invited_at));
+            SELECT * INTO STRICT claimed FROM write_instance_member(42, 'family', 2, jsonb_build_object(
+                'id', pending.id, 'account_id', '{ACCOUNT_C}', 'invited_email', pending.invited_email), pending.invited_at);
+            ASSERT claimed.id = pending.id AND claimed.status = 'active' AND claimed.account_id = '{ACCOUNT_C}';
+            ASSERT claimed.matrix_localpart = frozen.matrix_localpart || '_2';
+            ASSERT (SELECT status FROM instance_members WHERE id = frozen.id) = 'revoked';
+
+            UPDATE accounts SET email = 'renamed@example.com' WHERE id = '{ACCOUNT_B}';
+            SELECT * INTO STRICT pending FROM write_instance_member(42, 'family', 3,
+                '{{"invited_email":"renamed@example.com","matrix_localpart":"renamed"}}');
+            BEGIN
+                PERFORM write_instance_member(42, 'family', 2, jsonb_build_object(
+                    'id', pending.id, 'account_id', '{ACCOUNT_B}', 'invited_email', pending.invited_email), pending.invited_at);
+                RAISE EXCEPTION 'reclaiming a Matrix identity still requires a seat';
+            EXCEPTION WHEN SQLSTATE 'PT403' THEN NULL;
+            END;
+            ASSERT (SELECT status FROM instance_members WHERE id = pending.id) = 'invited';
+            SELECT * INTO STRICT claimed FROM write_instance_member(42, 'family', 3, jsonb_build_object(
+                'id', pending.id, 'account_id', '{ACCOUNT_B}', 'invited_email', pending.invited_email), pending.invited_at);
+            ASSERT claimed.id = frozen.id AND claimed.status = 'active' AND claimed.account_id = '{ACCOUNT_B}';
+            ASSERT claimed.matrix_localpart = frozen.matrix_localpart AND claimed.joined_at = frozen.joined_at;
+            ASSERT claimed.invited_email = 'renamed@example.com' AND claimed.revoked_at IS NULL;
+            ASSERT NOT EXISTS (SELECT FROM instance_members WHERE id = pending.id);
+            ASSERT (SELECT count(*) FROM instance_members WHERE status IN ('active', 'invited')) = 3;
         END $$;
     """,
     )
@@ -319,13 +331,18 @@ def test_account_deletion_scrubs_joined_member_and_removes_unjoined_invite(postg
             VALUES (42, '{ACCOUNT_A}', '10000000-0000-0000-0000-00000000000a', NOW());
         INSERT INTO instance_members (instance_id, account_id, invited_email, matrix_localpart, role, status, joined_at)
             VALUES (42, '{ACCOUNT_B}', 'lee@example.com', 'lee', 'member', 'active', NOW()),
-                   (42, '{ACCOUNT_C}', 'unjoined@example.com', 'unjoined', 'member', 'invited', NULL);
+                   (42, '{ACCOUNT_C}', 'old@example.com', 'unjoined', 'member', 'invited', NULL),
+                   (42, NULL, 'Unjoined@EXAMPLE.COM', 'pending', 'member', 'invited', NULL),
+                   (42, '{ACCOUNT_A}', 'unjoined@example.com', 'other_bound', 'member', 'revoked', NULL),
+                   (42, NULL, 'unjoined@example.com', 'previously_joined', 'member', 'revoked', NOW());
         DO $$ DECLARE frozen_id uuid; BEGIN
             SELECT id INTO STRICT frozen_id FROM instance_members WHERE matrix_localpart = 'lee';
             ASSERT NOT has_function_privilege('anon', 'scrub_deleted_account_instance_members()', 'EXECUTE');
             ASSERT NOT has_function_privilege('authenticated', 'scrub_deleted_account_instance_members()', 'EXECUTE');
             DELETE FROM auth.users WHERE id IN ('{ACCOUNT_B}', '{ACCOUNT_C}');
-            ASSERT NOT EXISTS (SELECT FROM instance_members WHERE matrix_localpart = 'unjoined');
+            ASSERT NOT EXISTS (SELECT FROM instance_members WHERE matrix_localpart IN ('unjoined', 'pending'));
+            ASSERT EXISTS (SELECT FROM instance_members WHERE matrix_localpart = 'other_bound' AND account_id = '{ACCOUNT_A}');
+            ASSERT EXISTS (SELECT FROM instance_members WHERE matrix_localpart = 'previously_joined' AND joined_at IS NOT NULL);
             ASSERT EXISTS (SELECT FROM instance_members WHERE id = frozen_id AND account_id IS NULL
                 AND invited_email = '' AND matrix_localpart = 'lee' AND status = 'revoked' AND revoked_at IS NOT NULL);
             ASSERT NOT EXISTS (SELECT FROM write_instance_member(42, 'family', 2,

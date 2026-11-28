@@ -725,7 +725,7 @@ class TestProvisionerEndpoints:
         _assert_helm_uses_external_instance_secret(helm_args)
         assert any(call_.args[0][:2] == ["apply", "-f"] for call_ in mock_kubectl.call_args_list)
 
-    @pytest.mark.parametrize("rooms_ready", [False, True])
+    @pytest.mark.parametrize(("oidc_enabled", "rooms_ready"), [("true", False), ("true", True), ("false", True)])
     def test_provision_keep_stopped_checks_rooms_on_first_start(
         self,
         client: TestClient,
@@ -735,6 +735,7 @@ class TestProvisionerEndpoints:
         mock_check_deployment: AsyncMock,
         valid_auth_header: dict,
         mock_config,
+        oidc_enabled: str,
         rooms_ready: bool,
     ):
         """A stopped upgrade cannot enable members until the first start confirms the live room policies."""
@@ -745,15 +746,19 @@ class TestProvisionerEndpoints:
             }
         )
         mock_kubectl.side_effect = _kubectl_without_credentials_encryption_secret
+        ready_request = Mock(
+            return_value=httpx.Response(200, json={"status": "ready", "multi_user_rooms_ready": rooms_ready})
+        )
+        client_factory = partial(httpx.AsyncClient, transport=httpx.MockTransport(ready_request))
         with (
             patch("backend.routes.provisioner.ensure_supabase", return_value=db),
             patch("backend.services.instances_data.ensure_supabase", return_value=db),
             patch.object(provisioner_service, "ensure_supabase", return_value=db),
-            patch.object(provisioner_service, "INSTANCE_MATRIX_OIDC_ENABLED", "true"),
+            patch.object(provisioner_service, "INSTANCE_MATRIX_OIDC_ENABLED", oidc_enabled),
             patch.object(provisioner_service, "INSTANCE_MATRIX_OIDC_ISSUER", "https://api.example.test/matrix-oidc"),
             patch.object(provisioner_service, "INSTANCE_MATRIX_OIDC_CLIENT_ID", "mindroom-matrix"),
             patch.object(provisioner_service, "INSTANCE_MATRIX_OIDC_CLIENT_SECRET", "test-client-secret"),
-            patch.object(provisioner_service, "_confirm_multi_user_rooms_ready", return_value=rooms_ready) as confirm,
+            patch.object(provisioner_service.httpx, "AsyncClient", client_factory),
             patch.object(provisioner_service.anyio, "sleep", AsyncMock()),
         ):
             response = client.post(
@@ -776,7 +781,7 @@ class TestProvisionerEndpoints:
                 ["scale", "deployment/tuwunel-456", "--replicas=0"],
             ]
             mock_wait_for_deployment.assert_not_called()
-            confirm.assert_not_called()
+            ready_request.assert_not_called()
             row = db.row("instances", instance_id=456)
             assert row["status"] == "stopped"
             assert row.get("multi_user_ready_at") is None
@@ -784,9 +789,12 @@ class TestProvisionerEndpoints:
             started = client.post("/system/instances/456/start", headers=valid_auth_header)
             assert started.status_code == 200, started.text
             mock_wait_for_deployment.assert_awaited_once()
-            assert confirm.await_args.args == (row["api_url"],)
+            if oidc_enabled == "true":
+                assert str(ready_request.call_args.args[0].url) == f"{row['api_url']}/api/ready"
+            else:
+                ready_request.assert_not_called()
             assert row["status"] == "running"
-            assert (row.get("multi_user_ready_at") is not None) is rooms_ready
+            assert (row.get("multi_user_ready_at") is not None) is (rooms_ready and oidc_enabled == "true")
 
     @pytest.mark.parametrize(
         "opt_in",
@@ -1397,20 +1405,31 @@ async def test_provisioning_recovers_an_unusable_stored_key(missing: str) -> Non
 async def test_confirm_multi_user_rooms_ready_fails_closed(status_code, body):
     transport = httpx.MockTransport(lambda request: httpx.Response(status_code, text=body))
     client_factory = partial(httpx.AsyncClient, transport=transport)
-    with patch.object(provisioner_service.httpx, "AsyncClient", client_factory):
+    with (
+        patch.object(provisioner_service, "INSTANCE_MATRIX_OIDC_ENABLED", "true"),
+        patch.object(provisioner_service.httpx, "AsyncClient", client_factory),
+    ):
         assert await provisioner_service._confirm_multi_user_rooms_ready("https://456.api.example.test") is False
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rooms_ready", [False, True])
-async def test_sync_only_stamps_running_instance_with_live_rooms_ready(rooms_ready):
+@pytest.mark.parametrize(("oidc_enabled", "rooms_ready"), [("true", False), ("true", True), ("false", True)])
+async def test_sync_only_stamps_running_instance_with_oidc_and_live_rooms_ready(oidc_enabled, rooms_ready):
     row = {"instance_id": 456, "api_url": "https://456.api.example.test", "status": "running"}
     sb = FakeSupabase({"instances": [row]})
     deployment = {"spec": {"replicas": 1}, "status": {"readyReplicas": 1, "availableReplicas": 1, "updatedReplicas": 1}}
+    ready_request = Mock(
+        return_value=httpx.Response(200, json={"status": "ready", "multi_user_rooms_ready": rooms_ready})
+    )
+    client_factory = partial(httpx.AsyncClient, transport=httpx.MockTransport(ready_request))
     with (
         patch.object(provisioner_service, "get_deployment", return_value=deployment),
-        patch.object(provisioner_service, "_confirm_multi_user_rooms_ready", return_value=rooms_ready) as confirm,
+        patch.object(provisioner_service, "INSTANCE_MATRIX_OIDC_ENABLED", oidc_enabled),
+        patch.object(provisioner_service.httpx, "AsyncClient", client_factory),
     ):
         assert await provisioner_service.sync_instance_status(sb, 456, "running") is None
-    confirm.assert_awaited_once_with(row["api_url"])
-    assert (row.get("multi_user_ready_at") is not None) is rooms_ready
+    if oidc_enabled == "true":
+        assert str(ready_request.call_args.args[0].url) == f"{row['api_url']}/api/ready"
+    else:
+        ready_request.assert_not_called()
+    assert (row.get("multi_user_ready_at") is not None) is (rooms_ready and oidc_enabled == "true")

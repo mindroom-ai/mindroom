@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from http import HTTPStatus
 from typing import TYPE_CHECKING
+
+import aiohttp
+import nio
 
 from mindroom import constants
 from mindroom.access_policy import resolve_room_policy
@@ -30,8 +34,6 @@ from mindroom.runtime_state import set_multi_user_rooms_ready
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
-
-    import nio
 
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
@@ -139,19 +141,50 @@ def warn_about_foreign_homeserver_authorities(config: Config, runtime_paths: Run
         )
 
 
-async def _multi_user_rooms_ready(client: nio.AsyncClient, config: Config, room_ids: dict[str, str]) -> bool:
-    # Reconciliation may return pre-write snapshots or log a failed write. Read back the actual Matrix policy.
-    managed = config.managed_room_keys()
-    if "lobby" not in managed or not (lobby_id := room_ids.get("lobby")):
+async def _personal_room_ready(
+    client: nio.AsyncClient,
+    config: Config,
+    personal_id: str | None,
+    runtime_paths: RuntimePaths,
+) -> bool:
+    if not personal_id:
+        if "personal" in config.rooms:
+            return False
+        # Removing a room from config doesn't remove it from the homeserver.
+        recorded = matrix_state_for_runtime(runtime_paths).rooms.get("personal")
+        personal_id = recorded.room_id if recorded else None
+    if not personal_id:
+        alias = f"#personal:{config.get_domain(runtime_paths)}"
+        try:
+            response = await client.room_resolve_alias(alias)
+        except (aiohttp.ClientError, TimeoutError, ValueError):
+            logger.warning("personal_alias_lookup_failed", alias=alias, exc_info=True)
+            return False
+        if isinstance(response, nio.RoomResolveAliasError):
+            return response.http_status == HTTPStatus.NOT_FOUND or (
+                response.http_status is None and response.status_code == "M_NOT_FOUND"
+            )
+        if not isinstance(response, nio.RoomResolveAliasResponse) or not response.room_id:
+            return False
+        personal_id = response.room_id
+    personal = await read_room_state(client, personal_id)
+    if personal is None or personal.events.get(("m.room.join_rules", ""), {}).get("join_rule") != "invite":
         return False
-    if "personal" in managed:
-        personal_id = room_ids.get("personal")
-        personal = await read_room_state(client, personal_id) if personal_id else None
-        if personal is None or personal.events.get(("m.room.join_rules", ""), {}).get("join_rule") != "invite":
-            return False
-        history = personal.events.get(("m.room.history_visibility", ""), {"history_visibility": "shared"})
-        if history.get("history_visibility") not in ("invited", "joined", "shared"):
-            return False
+    history = personal.events.get(("m.room.history_visibility", ""), {"history_visibility": "shared"})
+    return history.get("history_visibility") in ("invited", "joined", "shared")
+
+
+async def _multi_user_rooms_ready(
+    client: nio.AsyncClient,
+    config: Config,
+    room_ids: dict[str, str],
+    runtime_paths: RuntimePaths,
+) -> bool:
+    # Reconciliation may return pre-write snapshots or log a failed write. Read back the actual Matrix policy.
+    if "lobby" not in config.managed_room_keys() or not (lobby_id := room_ids.get("lobby")):
+        return False
+    if not await _personal_room_ready(client, config, room_ids.get("personal"), runtime_paths):
+        return False
     lobby = await read_room_state(client, lobby_id)
     return lobby is not None and lobby.events.get(("m.room.join_rules", ""), {}).get("join_rule") == "public"
 
@@ -194,7 +227,7 @@ class RoomSetup:
             {} if client is None else await reconcile_managed_rooms(client, config, self.runtime_paths, room_ids)
         )
         if client is not None:
-            set_multi_user_rooms_ready(await _multi_user_rooms_ready(client, config, room_ids))
+            set_multi_user_rooms_ready(await _multi_user_rooms_ready(client, config, room_ids, self.runtime_paths))
         await self._ensure_room_invitations(snapshots)
         all_rooms = load_rooms(runtime_paths=self.runtime_paths)
         all_room_ids = {room_key: room.room_id for room_key, room in all_rooms.items()}

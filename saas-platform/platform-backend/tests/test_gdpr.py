@@ -155,16 +155,28 @@ class TestGDPREndpoints:
         response = client.get("/my/gdpr/export-data")
         assert response.status_code == 401
 
-    def test_export_data_success(self, client, mock_verify_user, mock_user):
-        """Export only the requesting account's memberships, including revoked rows."""
+    @pytest.mark.parametrize("email_confirmed", [False, True])
+    def test_export_data_success(self, client, mock_verify_user, mock_user, email_confirmed):
+        """Export bound rows and unbound invites for the requester's confirmed email only."""
         account_id = mock_user["account_id"]
+        mock_user.update(email="test_user+invite@example.com", email_confirmed=email_confirmed)
         membership = {"id": "own-membership", "account_id": account_id, "instance_id": 42, "status": "revoked"}
+        pending = {
+            "id": "pending",
+            "account_id": None,
+            "instance_id": 42,
+            "status": "invited",
+            "invited_email": "Test_User+invite@EXAMPLE.COM",
+        }
         db = FakeSupabase(
             {
                 "accounts": [{"id": account_id, "email": "test@example.com", "full_name": "Test User"}],
                 "instance_members": [
                     membership,
-                    {"id": "other-membership", "account_id": "other", "instance_id": 42, "status": "active"},
+                    pending,
+                    {**pending, "id": "other-bound-invite", "account_id": "other", "instance_id": 43},
+                    {**pending, "id": "other-email", "invited_email": "testxuser+invite@example.com"},
+                    {**pending, "id": "old-membership", "status": "revoked"},
                 ],
                 "subscriptions": [{"id": "sub-1", "account_id": account_id, "tier": "pro", "status": "active"}],
                 "instances": [{"id": "inst-1", "account_id": account_id, "name": "test-instance"}],
@@ -183,7 +195,7 @@ class TestGDPREndpoints:
         assert "personal_data" in data
         assert "subscriptions" in data
         assert "instances" in data
-        assert data["memberships"] == [membership]
+        assert data["memberships"] == ([membership, pending] if email_confirmed else [membership])
         assert "activity_history" in data
         assert "data_processing_purposes" in data
         assert "data_retention_periods" in data

@@ -174,7 +174,8 @@ Invitees land in `#lobby`; `#personal` is invite-only and stays private to the o
 Update or re-provision older instances before inviting members so the hosted room migration can make `#personal` private and create `#lobby`.
 
 After a downgrade, an active seat count above the new limit blocks future non-owner sign-ins until the owner removes enough members or upgrades. Pending invites cannot be claimed once active seats reach the cap.
-Removing a member blocks future OIDC sign-ins immediately but does not terminate an existing Matrix session. Kick or ban the member from affected rooms in MindRoom Chat to revoke room access immediately.
+Removing a member blocks future OIDC sign-ins immediately but does not terminate an existing Matrix session.
+Ban them from shared rooms in MindRoom Chat to remove their access; kicking alone still lets them rejoin public rooms such as `#lobby`.
 
 ## Local Development with Kind
 
