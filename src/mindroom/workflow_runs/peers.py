@@ -17,7 +17,7 @@ from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError
 
 if TYPE_CHECKING:
     import sqlite3
-    from collections.abc import Callable, Collection, Iterable
+    from collections.abc import Callable, Collection, Iterable, Mapping
 
 MAX_PEER_BYTES = 1024 * 1024
 _NAME_CHARS = 80
@@ -33,7 +33,7 @@ _SKIP = object()
 
 
 class PeerUnreachableError(WorkflowRunStoreError):
-    """Raised when messaging a peer name whose agents have all finished."""
+    """Raised when all matches for a peer name are sandboxed or finished."""
 
 
 class PeerTooLargeError(WorkflowRunStoreError):
@@ -124,25 +124,22 @@ def send(store: WorkflowRunStore, run_id: str, *, op_id: str, sender: NodeRef, t
         self_keys, frozen, delivered = _self_keys(conn, run_id, sender), None, 1
         if to != "script":
             q = (
-                "SELECT key, kind, name, state FROM workflow_nodes "
+                "SELECT key, kind, name, state, request_json FROM workflow_nodes "
                 "WHERE run_id = ? AND stale = 0 "
                 "AND attempt = (SELECT attempt FROM workflow_runs WHERE run_id = ?) "
                 "AND kind IN ('agent', 'session')"
             )
             rows = conn.execute(q, (run_id, run_id)).fetchall()
+            matching = rows if to == "*" else [r for r in rows if r["name"] == to]
+            live = [r for r in matching if r["kind"] == "session" or r["state"] in _LIVE]
+            deliverable = [r["key"] for r in live if not is_sandboxed_workflow_request(json.loads(r["request_json"]))]
+            if to != "*" and matching and not deliverable:
+                msg = f"'{to}' is sandboxed and will not read this." if live else _UNREACHABLE.format(name=to)
+                raise PeerUnreachableError(msg)
+            recipients = [key for key in deliverable if key not in self_keys]
+            delivered = len(recipients)
             if to == "*":
-                live = [
-                    r["key"]
-                    for r in rows
-                    if r["key"] not in self_keys and (r["kind"] == "session" or r["state"] in _LIVE)
-                ]
-                frozen, delivered = json.dumps(live, separators=(",", ":")), len(live)
-            else:
-                matching = [r for r in rows if r["name"] == to]
-                live_rows = [r for r in matching if r["kind"] == "session" or r["state"] in _LIVE]
-                if matching and not live_rows:
-                    raise PeerUnreachableError(_UNREACHABLE.format(name=to))
-                delivered = sum(1 for r in live_rows if r["key"] not in self_keys)
+                frozen = json.dumps(recipients, separators=(",", ":"))
         seq_q = "SELECT COALESCE(MAX(seq), 0) + 1 FROM workflow_messages WHERE run_id = ?"
         seq = int(conn.execute(seq_q, (run_id,)).fetchone()[0])
         ins = (
@@ -267,6 +264,11 @@ def script_op(
     raise WorkflowRunStoreError(msg)
 
 
+def is_sandboxed_workflow_request(request: Mapping[str, object]) -> bool:
+    """Return whether a workflow `agent`/`session` request runs in a sandbox (no peer inbox or tools)."""
+    return request.get("sandbox") is True or request.get("mount_dir") is not None
+
+
 def session_turn_message(
     store: WorkflowRunStore,
     run_id: str,
@@ -278,6 +280,8 @@ def session_turn_message(
     prev_turn: WorkflowNode | None = None,
 ) -> str:
     """Seed `(turn_key, turn_gen)` from *prev_turn*'s ending cursor, drain between-turn mail, and format."""
+    if is_sandboxed_workflow_request(session.request):
+        return message
     with store.write_transaction() as conn:
         seed = 0
         if prev_turn is not None:

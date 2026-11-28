@@ -262,7 +262,7 @@ def test_empty_scratch_sandbox_uses_worker_workspace_without_resolve_agent_runti
         stream_io=stream_io,
     )
     assert refused_frames[-1]["ok"] is False
-    assert "mindroom_output_path is not supported in a sandboxed named worker" in refused_frames[-1]["error"]
+    assert "mindroom_output_path is not supported in a sandboxed worker" in refused_frames[-1]["error"]
 
 
 @pytest.mark.parametrize("stream_io", [False, True], ids=["execute", "stream_io"])
@@ -362,7 +362,7 @@ def test_readonly_mount_dir_keeps_home_writable_skips_hook_and_autosave(
             stream_io=stream_io,
         )
         assert refused_frames[-1]["ok"] is False
-        assert "mindroom_output_path is not supported in a sandboxed named worker" in refused_frames[-1]["error"]
+        assert "mindroom_output_path is not supported in a sandboxed worker" in refused_frames[-1]["error"]
     finally:
         mounted_dir.chmod(0o755)
 
@@ -477,13 +477,18 @@ def test_stream_io_sandbox_mount_dir_readonly_end_to_end(
     assert _streamed_stdout(frames) == f"{outside}|stream-data|unset"
 
 
-@pytest.mark.parametrize("stream_io", [False, True], ids=["execute", "stream_io"])
+@pytest.mark.parametrize(
+    ("stream_io", "structured"),
+    [(False, False), (True, False), (False, True)],
+    ids=["execute", "stream_io", "workflow"],
+)
 def test_named_worker_reports_invalid_workdir_as_a_tool_failure(
     sandbox_runner_env: tuple[TestClient, Path],
     stream_io: bool,
+    structured: bool,
 ) -> None:
-    """The runner reports the invalid directory to the caller without starting the command."""
-    client, _ = sandbox_runner_env
+    """The runner reports the authored directory, not the worker path, without starting the command."""
+    client, storage_root = sandbox_runner_env
     frames = _post_execute(
         client,
         worker_key=named_worker_key(_NORMAL_KEY, "a" * 32),
@@ -491,12 +496,21 @@ def test_named_worker_reports_invalid_workdir_as_a_tool_failure(
         kwargs={"worker": "bad-cwd", "timeout": 5, "workdir": "missing-workdir"},
         sandbox=True,
         stream_io=stream_io,
+        structured_result=structured,
     )
 
     final = frames[-1]
-    assert final["ok"] is False
-    assert final["failure_kind"] == "tool"
-    assert "cannot use workdir 'missing-workdir'" in final["error"]
+    if structured:
+        assert final["ok"] is True
+        assert final["is_error"] is True
+        assert final["metadata"] == {"not_started": True}
+        error = final["result"]
+    else:
+        assert final["ok"] is False
+        assert final["failure_kind"] == "tool"
+        error = final["error"]
+    assert "cannot use workdir 'missing-workdir'" in error
+    assert str(storage_root.resolve()) not in error
     assert not any(frame.get("t") == "started" for frame in frames)
 
 
@@ -643,7 +657,7 @@ def test_writable_mount_dir_autosaves_and_refuses_explicit_output_path(
             stream_io=stream_io,
         )
         assert refused[-1]["ok"] is False
-        assert "mindroom_output_path is not supported in a sandboxed named worker" in refused[-1]["error"]
+        assert "mindroom_output_path is not supported in a sandboxed worker" in refused[-1]["error"]
 
 
 def test_dedicated_worker_refuses_sandbox_mount_dir_without_startup_pin(
