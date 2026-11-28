@@ -7,7 +7,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindroom.agent_cli.session import MAX_CLI_GRANT_LIFETIME_NS, CliCatalogReloadedError, cli_turn_owner
-from mindroom.agent_cli.shell_access import agent_cli_shell_env, minimal_shell_problems, reachable_shell_toolkits
+from mindroom.agent_cli.shell_access import agent_cli_shell_env, minimal_shell_problems
 from mindroom.agent_cli.turn import LiveTurnTools
 from mindroom.approval.tool_owners import authorize_prepared_tool_call, check_prepared_catalog_authority
 from mindroom.tool_jobs.execution import agent_tool_middleware
@@ -109,6 +109,7 @@ def bind_response_owner(
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     reload_ends_run: bool,
     sandbox_only: bool = False,
+    shell_toolkits: frozenset[str] = frozenset({"shell"}),
     run_child: ChildResponseRunner | None = None,
 ) -> LiveTurnTools:
     """Register the response's owner and grant on its first attempt, or rebind its catalog after a rebuild.
@@ -125,17 +126,10 @@ def bind_response_owner(
         existing.bind_catalog(catalog, context=context_documents)
         return existing
     shell_args = runtime.config, runtime.runtime_paths, runtime.agent_name
-    reachable = frozenset()
     if not sandbox_only:
-        if reload_ends_run:
-            if problems := minimal_shell_problems(*shell_args, toolkit="shell"):
+        for toolkit in sorted(shell_toolkits):
+            if problems := minimal_shell_problems(*shell_args, toolkit=toolkit):
                 raise RuntimeError(" ".join(problems))
-            reachable = frozenset({"shell"})
-        else:
-            reachable = reachable_shell_toolkits(*shell_args)
-            if not reachable:
-                msg = "No configured execution tool can reach the MindRoom CLI API"
-                raise RuntimeError(msg)
     expected_target = runtime.resolve_worker_target()
     if sandbox_only and (expected_target.placement is None or expected_target.placement.sandbox is None):
         msg = "Sandboxed minimal subagent requires an active sandbox placement"
@@ -163,8 +157,8 @@ def bind_response_owner(
     now = time.time_ns()
     lifetime.grant_expires_at_ns = now + MAX_CLI_GRANT_LIFETIME_NS
     grant = new_owner.issue(now_ns=now, expires_at_ns=lifetime.grant_expires_at_ns)
-    if "shell" in reachable:
+    if "shell" in shell_toolkits:
         new_owner.shell_env = agent_cli_shell_env(*shell_args, grant.raw_token, toolkit="shell")
-    if "code_execution" in reachable:
+    if "code_execution" in shell_toolkits:
         new_owner.code_execution_env = agent_cli_shell_env(*shell_args, grant.raw_token, toolkit="code_execution")
     return new_owner

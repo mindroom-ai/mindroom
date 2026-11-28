@@ -69,7 +69,7 @@ def main() -> int:
         sys.stderr.write("Usage: python -P -m mindroom.agent_cli.ptc_runner --code CODE\n")
         return 2
     # Workspace imports come after the installed package and its SDK (Python is launched with -P).
-    sys.path.append(os.getcwd())
+    sys.path.append(os.getcwd())  # noqa: PTH109 - sys.path needs a string.
     try:
         _execute(sys.argv[2])
     except Exception as exc:

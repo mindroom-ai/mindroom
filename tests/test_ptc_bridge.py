@@ -1,0 +1,301 @@
+"""Exercise the live tool bridge from Python and across its HTTP authority boundary."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from dataclasses import replace
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+import httpx
+import pytest
+
+from mindroom import agents
+from mindroom.agent_cli import turn as cli_turn
+from mindroom.agent_cli.cli_shell_agent import bind_standard_cli
+from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE
+from mindroom.agent_cli.lifetime import response_cli_lifetime
+from mindroom.agent_cli.session import CliTurnOwner
+from mindroom.agent_cli.shell_contract import AGENT_CLI_WINDOW_HEADER, AgentCliShellEnv
+from mindroom.config.models import ToolConfigEntry
+from mindroom.custom_tools.job import JobTools
+from mindroom.run_storage import RunStorage
+from mindroom.runtime_state import get_api_server_address
+from mindroom.tool_system.agent_tool_calls import DeferredAgentToolkit
+from mindroom.tool_system.output_files import ToolOutputFilePolicy
+from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
+from mindroom.tool_system.toolkits import adapt_toolkit
+from mindroom.tools.code_execution import code_execution_tools
+from mindroom.tools.shell import shell_tools
+from tests.conftest import live_turn_tools_for_test, test_runtime_paths
+from tests.minimal_agent_fixtures import ScriptedProvider
+from tests.test_agent_cli_authority import _catalog as catalog_for_runtime
+from tests.test_agent_cli_authority import _turn_context
+from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
+from tests.test_agent_cli_standard_mode import _helper_runtime, _respond, _tool_output
+from tests.test_agent_tool_calls import _catalog, _toolkit
+from tests.turn_model_helpers import turn_model
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from pathlib import Path
+
+    from mindroom.agent_cli.session import TurnToolRegistry
+    from mindroom.agent_cli.turn import LiveTurnTools
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.tool_access import ToolKey
+    from mindroom.tool_system.tool_function import AdaptedToolkit
+
+
+def _build(runtime: ToolRuntimeContext, *, enable_cli: bool = True) -> agents.AgentBuild:
+    return agents.create_agent(
+        "helper", runtime.config, runtime.runtime_paths, runtime.execution_identity,
+        agent_cli_in_shell=enable_cli, knowledge=None,
+        model=turn_model(runtime.config, runtime.runtime_paths, "helper"),
+        plugins=config_plugins(runtime.config, runtime.runtime_paths),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("defer_code", [False, True])
+async def test_standard_python_only_calls_deferred_calculator(tmp_path, monkeypatch, running_api, defer_code):
+    runtime = _helper_runtime(tmp_path, running_api)
+    runtime.config.agents["helper"].tools = [
+        ToolConfigEntry(name="code_execution", defer=defer_code),
+        ToolConfigEntry(name="calculator", defer=True),
+        "dynamic_tools",
+    ]
+    build = _build(runtime)
+    assert build.surface.cli_shell
+    assert STANDARD_CLI_NOTE not in build.prompt.instructions
+    assert build.prompt == _build(runtime, enable_cli=False).prompt
+    if defer_code:
+        assert "run_code" in build.request_template.deferred_tools.names
+    provider = ScriptedProvider()
+    provider.install(monkeypatch)
+    code = """\
+import json
+from mindroom.workflow import tool as imported_tool
+assert imported_tool is tool
+assert search_tools("calculate", toolkit="calculator")[0]["function"] == "calculate"
+assert describe_tool("calculator", "calculate")["input_schema"]["properties"]["action"]
+assert not any(item.get("function") == "run_code" for item in list_tools())
+print("squares", end="")
+rows = foreach(range(5), lambda v: [v, json.loads(tool("calculator", "calculate", action="multiply", a=v, b=v))["result"]])
+[row for row in rows if row[1] > 4]
+"""
+    call = ("call_tool", {"name": "run_code", "arguments": {"code": code}}) if defer_code else ("run_code", {"code": code})
+    provider.steps = [[call], "done"]
+    assert "done" in await _respond(runtime)
+    assert 'squares\n[[3, 9' in _tool_output(provider), _tool_output(provider)
+    assert '[4, 16' in _tool_output(provider)
+    assert not running_api._owners
+
+
+def test_standard_prompt_unchanged_when_no_execution_tool(tmp_path: Path, running_api: TurnToolRegistry) -> None:
+    runtime = _helper_runtime(tmp_path, running_api)
+    runtime.config.agents["helper"].tools = ["calculator"]
+    build = _build(runtime)
+    assert not build.surface.cli_shell
+    assert build.prompt == _build(runtime, enable_cli=False).prompt
+
+
+@pytest.mark.asyncio
+async def test_standard_deferred_bind_filters_before_dispatch(tmp_path, running_api):
+    """A truly lazy toolkit is filtered too, not just functions already prepared in the provider's surface."""
+    runtime = _helper_runtime(tmp_path, running_api)
+    runtime.config.agents["helper"].tools = ["code_execution", "calculator"]
+    build = _build(runtime)
+    catalog = catalog_for_runtime(runtime)
+
+    def calculate() -> list[int]:
+        return [1, 2, 3]
+
+    def must_not_run() -> str:
+        pytest.fail("a blocked function was invoked")
+
+    base = _toolkit("calculator", calculate, must_not_run)
+    allowed, blocked = base.functions
+    job = adapt_toolkit(JobTools(runtime.runtime_paths)).functions[0]
+    deferred = replace(base, functions=(
+        allowed,
+        replace(blocked, name="confirm", gate=ToolGate.CONFIRM),
+        replace(blocked, name="control", stop_after_call=True),
+        replace(blocked, name="run_subagent", registered_toolkit="delegate"),
+        replace(blocked, name="run_code", registered_toolkit="code_execution"),
+        job,
+    ))
+    materialized = []
+
+    async def materialize() -> AdaptedToolkit:
+        materialized.append(True)
+        return deferred
+
+    build = replace(
+        build,
+        spec=replace(build.spec, toolkits=tuple(
+            toolkit for toolkit in build.spec.toolkits
+            if not any(function.registered_toolkit == "calculator" for function in toolkit.functions)
+        )),
+        surface=replace(build.surface, deferred=(DeferredAgentToolkit("calculator", "lazy", materialize),)),
+    )
+    async with response_cli_lifetime() as lifetime:
+        with tool_runtime_context(runtime):
+            await bind_standard_cli(
+                build, run=catalog.run, storage=RunStorage(None, catalog.session, None),
+                response_context=_turn_context(), delegation_depth=0, refresh_scheduler=None,
+            )
+        owner = lifetime.owner
+        assert owner is not None and owner.code_execution_env is not None
+        assert materialized == []
+        result = await owner.run_native_shell(
+            lambda: _python(tmp_path, """\
+assert tool("calculator", "calculate") == [1, 2, 3]
+for name in ("confirm", "control", "run_subagent", "run_code", "job"):
+    try:
+        tool("calculator", name)
+    except ToolError as exc:
+        assert exc.kind == "failed", (name, exc)
+    else:
+        raise AssertionError(f"{name} was callable")
+[entry["function"] for entry in list_tools() if entry["toolkit"] == "calculator"]
+"""),
+            cancel_on_exit=True, shell_env=owner.code_execution_env,
+        )
+        assert '["calculate"]' in result, result
+        assert materialized == [True]
+
+
+async def _python(tmp_path: Path, code: str, *, seconds: int = 10) -> object:
+    return await code_execution_tools()(
+        base_dir=tmp_path, runtime_paths=test_runtime_paths(tmp_path), allow_without_worker=True,
+    ).run_code(code, timeout=seconds)
+
+
+async def _owner(tmp_path: Path, registry: TurnToolRegistry, toolkits: Sequence[AdaptedToolkit]) -> LiveTurnTools:
+    catalog = await _catalog(tmp_path, toolkits)
+
+    async def authorize(_key: ToolKey | str, _arguments: dict[str, object]) -> None:
+        pass
+
+    owner = live_turn_tools_for_test(
+        CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
+        catalog=catalog, authorize=authorize, output_file_policy=ToolOutputFilePolicy(tmp_path),
+    )
+    registry.register(owner)
+    now = time.time_ns()
+    grant = owner.issue(now_ns=now, expires_at_ns=now + 60 * 10**9)
+    address = get_api_server_address()
+    assert address is not None
+    owner.shell_env = AgentCliShellEnv(address.base_url, grant.raw_token)
+    return owner
+
+
+@pytest.mark.asyncio
+async def test_python_filters_large_result_and_gets_nonzero_shell_exit(tmp_path, running_api):
+    async def read_rows() -> list[dict[str, object]]:
+        return [{"id": i, "data": "✓" * 200} for i in range(1000)]
+
+    shell = shell_tools()(base_dir=tmp_path, runtime_paths=test_runtime_paths(tmp_path), allow_without_worker=True)
+    owner = await _owner(tmp_path, running_api, [_toolkit("rows", read_rows), replace(adapt_toolkit(shell, key="shell"), name="shell")])
+    try:
+        result = await owner.run_native_shell(lambda: _python(tmp_path, """\
+rows = tool("rows", "read_rows")
+result = shell("printf warning; exit 7")
+print(result.ok, result.exit_code, "warning" in result.output)
+[next(row["id"] for row in rows if row["id"] == 999), len(rows)]
+"""), cancel_on_exit=True)
+        assert isinstance(result, str), result
+        assert "False 7 True\n[999, 1000]" in result
+        assert not owner._raw_results
+        assert not (tmp_path / "mindroom_tool_outputs").exists()
+    finally:
+        await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_raw_result_limits_and_authority(tmp_path, monkeypatch, running_api):
+    monkeypatch.setattr(cli_turn, "_MAX_RAW_RESULT_BYTES", 280_000)
+    monkeypatch.setattr(cli_turn, "_MAX_TURN_RAW_RESULT_BYTES", 300_000)
+
+    async def get_data(size: int, *, nonfinite: bool = False) -> dict[str, object]:
+        return {"data": "x" * size, "number": float("nan") if nonfinite else 42}
+
+    owner = await _owner(tmp_path, running_api, [_toolkit("data", get_data)])
+    shell_env = owner.shell_env
+    assert shell_env is not None
+    headers = {"Authorization": f"Bearer {shell_env.token}", AGENT_CLI_WINDOW_HEADER: "first"}
+    async with httpx.AsyncClient(base_url=f"{shell_env.api_url}/api/agent-cli/", headers=headers) as client:
+        async def call(size: int, *, nonfinite: bool = False) -> tuple[str, dict[str, object]]:
+            call_id = str(uuid4())
+            response = await client.post("operations", json={
+                "operation": "tools.call", "call_id": call_id, "toolkit": "data", "function": "get_data",
+                "arguments": {"size": size, "nonfinite": nonfinite}, "raw_result": True,
+            })
+            response.raise_for_status()
+            while True:
+                response = await client.get(f"calls/{call_id}?wait=5")
+                response.raise_for_status()
+                receipt = response.json()
+                if receipt["status"] in {"completed", "failed", "cancelled"}:
+                    return call_id, receipt
+
+        async with owner._window("first"), owner._window("second"):
+            call_id, receipt = await call(200_000)
+            assert receipt["result_ref"] is True and receipt["outcome"] is None
+            route = f"calls/{call_id}/result"
+            response = await client.get(route)
+            assert response.status_code == 200
+            assert response.json() == {"data": "x" * 200_000, "number": 42}
+            assert response.headers["cache-control"] == "no-store"
+            wrong = {AGENT_CLI_WINDOW_HEADER: "second"}
+            assert (await client.get(route, headers=wrong)).status_code == 401
+            assert (await client.get(route, headers={"Authorization": "Bearer bad-grant"})).status_code == 401
+            small_id, small = await call(10)
+            assert small["result_ref"] is False and small["outcome"] == {"data": "x" * 10, "number": 42}
+            assert (await client.get(f"calls/{small_id}", headers=wrong)).status_code == 401
+            assert (await client.post(f"calls/{small_id}/cancel", headers=wrong)).status_code == 401
+            for size, nonfinite, detail in ((300_000, False, "per-call limit"), (150_000, False, "live turn limit"), (1, True, "strict JSON")):
+                _, failed = await call(size, nonfinite=nonfinite)
+                assert failed["status"] == "failed" and not failed["result_ref"]
+                assert detail in str(failed["outcome"])
+        assert (await client.get(route)).status_code == 401
+        assert not owner._raw_results
+        async with owner._window("first"):
+            call_id, receipt = await call(200_000)
+            assert receipt["status"] == "completed" and receipt["result_ref"]
+            owner.revoke()
+            assert (await client.get(f"calls/{call_id}/result")).status_code == 401
+    await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_timeout_kills_snippet_and_cancels_in_flight_rpc(tmp_path, running_api):
+    entered = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def wait_for_forever() -> str:
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+        return "never reached"
+
+    owner = await _owner(tmp_path, running_api, [_toolkit("test", wait_for_forever)])
+    try:
+        async with asyncio.timeout(10):
+            result = await owner.run_native_shell(
+                lambda: _python(tmp_path, 'tool("test", "wait_for_forever")', seconds=2), cancel_on_exit=True,
+            )
+        assert entered.is_set() and stopped.is_set()
+        assert isinstance(result, ToolOutcome) and result.is_error and not result.counts_as_tool_failure
+        assert "timed out" in result.content.lower()
+        assert not owner._active and not owner._windows
+        assert {call.receipt.status for call in owner._calls.values()} == {"cancelled"}
+    finally:
+        await owner.close()

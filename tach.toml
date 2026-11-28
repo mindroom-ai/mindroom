@@ -516,6 +516,7 @@ depends_on = [
     "mindroom.runtime_state",
 ]
 visibility = [
+    "mindroom.agent_cli.cli_shell_agent",
     "mindroom.agents",
     "mindroom.agent_cli.response_owner",
     "mindroom.agent_cli.minimal_mode_preflight",
@@ -8679,6 +8680,8 @@ depends_on = ["mindroom.agent_cli.shell_contract", "mindroom.constants", "mindro
 path = "mindroom.tool_system.progress"
 depends_on = ["mindroom.redaction"]
 visibility = [
+    "mindroom.agent_cli.turn",
+    "mindroom.tool_system.agent_tool_calls",
     "mindroom.agent_loop",
     "mindroom.delegation.activity",
     "mindroom.delegation.lifecycle",
@@ -13432,6 +13435,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.agent_cli.cli_shell_agent"
 depends_on = [
+    "mindroom.agent_cli.shell_access",
     "mindroom.agent_cli.shell_contract",
     "mindroom.agent_cli.lifetime",
     "mindroom.agent_cli.response_owner",
@@ -13445,6 +13449,7 @@ visibility = ["mindroom.ai"]
 [[modules]]
 path = "mindroom.agent_cli.cli_shell_window"
 depends_on = [
+    "mindroom.tool_system.tool_function",
     "mindroom.agent_cli.lifetime",
     "mindroom.agent_cli.shell_access",
     "mindroom.agent_cli.shell_contract",

@@ -767,7 +767,8 @@ class _CliBackend:
             if status == "completed":
                 return self.client.call_result(call_id) if receipt.get("result_ref") else receipt.get("outcome")
         except (AgentCliUnavailableError, ValueError) as exc:
-            raise ToolError(f"Tool call {call_id}: {exc}", kind="indeterminate") from exc
+            msg = f"Tool call {call_id}: {exc}"
+            raise ToolError(msg, kind="indeterminate") from exc
         raise ToolError(str(receipt.get("outcome") or f"The call ended {status}."), kind=str(status))
 
 

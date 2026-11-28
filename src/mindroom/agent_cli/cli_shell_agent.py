@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.agent_cli.lifetime import current_cli_lifetime
 from mindroom.agent_cli.response_owner import bind_response_owner, tool_catalog
+from mindroom.agent_cli.shell_access import reachable_shell_toolkits
 from mindroom.agent_cli.shell_contract import CODE_EXECUTION_FUNCTION
 from mindroom.custom_tools.job import is_job_function
 from mindroom.delegation.state import is_delegation_function
@@ -55,6 +56,9 @@ async def bind_standard_cli(
     runtime = get_tool_runtime_context()
     if lifetime is None or runtime is None or runtime.orchestrator is None:
         return
+    reachable = reachable_shell_toolkits(runtime.config, runtime.runtime_paths, runtime.agent_name)
+    if not reachable:
+        return
     catalog = tool_catalog(build, run=run, runtime=runtime, storage=storage)
     try:
         await catalog.prepare(build.spec.toolkits, include=_cli_callable)
@@ -71,6 +75,7 @@ async def bind_standard_cli(
             delegation_depth=delegation_depth,
             refresh_scheduler=refresh_scheduler,
             reload_ends_run=False,
+            shell_toolkits=reachable,
         )
     except Exception:
         # The CLI is optional in standard mode; never fail the response for it.

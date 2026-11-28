@@ -10,6 +10,7 @@ from mindroom.agent_cli.lifetime import current_cli_lifetime
 from mindroom.agent_cli.shell_access import reachable_shell_toolkits
 from mindroom.agent_cli.shell_contract import CODE_EXECUTION_FUNCTION, SHELL_FUNCTION
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_active
+from mindroom.tool_system.tool_function import CONFIRMATION_GATES
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -42,10 +43,13 @@ def standard_cli_eligible(
 
 
 def _window_toolkit(function: ToolFunction) -> str | None:
-    if function.gate is not None:
-        return None
     key = function.registered_toolkit, function.name
-    return key[0] if key in {("shell", SHELL_FUNCTION), ("code_execution", CODE_EXECUTION_FUNCTION)} else None
+    # A shell job asks for approval before the command begins; a paused provider call resumes without this grant.
+    if key == ("shell", SHELL_FUNCTION) and function.gate not in CONFIRMATION_GATES:
+        return "shell"
+    if key == ("code_execution", CODE_EXECUTION_FUNCTION) and function.gate is None:
+        return "code_execution"
+    return None
 
 
 def wrap_native_shell_window(
@@ -60,8 +64,9 @@ def wrap_native_shell_window(
             name = _window_toolkit(function)
             if name is not None and name in reachable:
                 windowed.add(name)
-                function = replace(function, entrypoint=_windowed(function.entrypoint, inline=name == "code_execution"))
-            functions.append(function)
+                functions.append(replace(function, entrypoint=_windowed(function.entrypoint, inline=name == "code_execution")))
+            else:
+                functions.append(function)
         adapted.append(replace(toolkit, functions=tuple(functions)))
     return tuple(adapted), frozenset(windowed)
 

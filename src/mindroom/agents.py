@@ -2328,17 +2328,15 @@ def create_agent(
     # A standard agent's own shell commands can call its other tools when the shell reaches MindRoom.
     # A subagent runs inside its caller's response, whose CLI belongs to the caller, so its shell gets none.
     # The window only swaps the shell command's entrypoint, so the run offers the same functions.
-    windowed: frozenset[str] = frozenset()
-    if (
-        agent_cli_in_shell
+    toolkits, windowed = (
+        wrap_native_shell_window(toolkits, reachable=reachable_shell_toolkits(config, runtime_paths, agent_name))
+        if agent_cli_in_shell
         and agent_mode == "standard"
         and delegation_depth == 0
         and not disable_runtime_capabilities
         and standard_cli_eligible(config, runtime_paths, agent_name, execution_identity)
-    ):
-        toolkits, windowed = wrap_native_shell_window(
-            toolkits, reachable=reachable_shell_toolkits(config, runtime_paths, agent_name),
-        )
+        else (toolkits, frozenset())
+    )
     if "shell" in windowed:
         instructions = [*instructions, STANDARD_CLI_NOTE]
 
