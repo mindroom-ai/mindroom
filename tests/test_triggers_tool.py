@@ -1162,7 +1162,7 @@ async def test_unified_triggers_schema_size_and_required_arg_validation(tmp_path
     assert write.description is not None
     for line in (
         "For polling, prefer `watch_script`; use `create` only for senders that can't run inside MindRoom.",
-        "Verify with a test delivery from the real watcher environment, not your shell.",
+        "Before reporting success, have the real watcher process send a test delivery, not your shell.",
     ):
         assert line in write.description.splitlines()
     serialized_schema = json.dumps(
