@@ -19,11 +19,17 @@ from typing import TYPE_CHECKING, Any, cast
 import httpx
 
 from mindroom.browser.call_limit import browser_request_budget_seconds
-from mindroom.constants import EXECUTION_ENV_TOOL_NAMES, RETAINED_MEDIA_MAX_BYTES, build_execution_tool_env
+from mindroom.constants import (
+    DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES,
+    EXECUTION_ENV_TOOL_NAMES,
+    RETAINED_MEDIA_MAX_BYTES,
+    build_execution_tool_env,
+)
 from mindroom.egress_broker.agent_scope import egress_agent_scope
 from mindroom.egress_broker.env import egress_broker_enabled
 from mindroom.runtime_env_policy import KUBERNETES_POD_LIMIT_ENV_NAMES
 from mindroom.shell.background_scope import current_shell_background_scope
+from mindroom.shell.output_capture import format_named_shell_spill
 from mindroom.shell.policy import shell_request_budget_seconds
 from mindroom.timing import reply_timing_binding
 from mindroom.tool_system.declarations import SupportsPrimaryCallPlacement
@@ -782,19 +788,33 @@ def _format_named_worker_result(
     *,
     header: str,
     admitted_sandbox: WorkerSandboxConfig | None,
+    auto_save_threshold_bytes: int = DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES,
 ) -> object:
-    """Prepend the named-worker header and rewrite sandboxed saved-output receipt paths."""
+    """Prepend the named-worker header and rewrite sandboxed saved-output paths."""
+    if isinstance(result, str) or (isinstance(result, ToolOutcome) and result.saved_output is None):
+        content = result if isinstance(result, str) else result.content
+        shown = None
+        if not structured_result_requested():
+            shown = format_named_shell_spill(
+                content,
+                worker_header=header,
+                mount_dir=(
+                    admitted_sandbox.mount_dir
+                    if admitted_sandbox is not None and not admitted_sandbox.mount_read_only
+                    else None
+                ),
+                auto_save_threshold_bytes=auto_save_threshold_bytes,
+            )
+        if shown is None:
+            shown = f"{header}\n{content}"
+        return shown if isinstance(result, str) else replace(result, content=shown)
     if isinstance(result, ToolOutcome):
-        if result.saved_output is None:
-            return replace(result, content=f"{header}\n{result.content}")
         updated = _format_named_worker_result(result.saved_output, header=header, admitted_sandbox=admitted_sandbox)
         return (
             replace(result, content=str(updated), saved_output=updated)
             if isinstance(updated, dict) and updated is not result.saved_output
             else result
         )
-    if isinstance(result, str):
-        return f"{header}\n{result}"
     # The runner can save its shell result before it gets here. The preview has the same exit line,
     # and a sandboxed mount_dir saves relative to that mount rather than the agent workspace root.
     if (
@@ -1052,6 +1072,11 @@ def _call_proxy_sync(
                 result,
                 header=header or named.header(worker_handle),
                 admitted_sandbox=admitted_sandbox,
+                auto_save_threshold_bytes=(
+                    stand_ins.runtime_config.defaults.tool_output_auto_save_threshold_bytes
+                    if stand_ins.runtime_config is not None
+                    else DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
+                ),
             )
         return result
 

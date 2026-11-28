@@ -734,7 +734,13 @@ async def test_failed_auto_saved_shell_job_wait_redirect_writes_json_receipt(
             rec, _, _ = await case.owned_turn(calls(tool_call(fn, cid, **kw)), answer("ok"), run_id=cid)
             return rec
 
-        cmd = ["sh", "-c", "head -c 60000 /dev/zero | tr '\\0' x >&2; printf '\\nbuild-fail\\n' >&2; exit 7"]
+        # Exercise generic result auto-save: exceed its threshold without capping either shell stream.
+        cmd = [
+            "sh",
+            "-c",
+            "head -c 30000 /dev/zero | tr '\\0' x; "
+            "head -c 30000 /dev/zero | tr '\\0' y >&2; printf '\\nbuild-fail\\n' >&2; exit 7",
+        ]
         start = await turn("bg-auto-start", "run_shell_command", args=cmd, background_after=0)
         assert start.tools
         job_id = json.loads(str(start.tools[0].result))["job_id"]
@@ -755,7 +761,7 @@ async def test_failed_auto_saved_shell_job_wait_redirect_writes_json_receipt(
             "mindroom_tool_output"
         ]
         assert saved_receipt["status"] == "saved_to_file"
+        assert saved_receipt["auto_saved"] is True
         original_log = (case.workspace / saved_receipt["path"]).read_text(encoding="utf-8")
-        assert "Exit code 7" in original_log
-        assert "build-fail" in original_log
+        assert original_log == "Exit code 7\nOutput:\n" + "x" * 30_000 + "\nStderr:\n" + "y" * 30_000 + "\nbuild-fail"
         assert (await lookup(case.runtime, job_id, owner=case.owner, depth=0)).consumed

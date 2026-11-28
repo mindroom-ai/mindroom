@@ -639,10 +639,12 @@ def shell(
     sandbox: bool | None = None,
     mount_dir: str | None = None,
     mount_read_only: bool | None = None,
+    workdir: str | None = None,
 ) -> ShellResult:
     """Run a command with the owner's shell tool; returns ShellResult(ok, exit_code, output) and never raises on a non-zero exit.
 
     `output` is the last `tail` lines. With cached=False the command runs again on every resume.
+    `workdir` changes only this command's starting directory, not the workspace.
     shell() returns at most the last 50 KiB of output; redirect to a file and read it for more.
     """
     extra = {
@@ -653,6 +655,7 @@ def shell(
             ("sandbox", sandbox),
             ("mount_dir", mount_dir),
             ("mount_read_only", mount_read_only),
+            ("workdir", workdir),
         )
         if value is not None
     }

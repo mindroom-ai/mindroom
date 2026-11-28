@@ -87,8 +87,8 @@ from mindroom.tool_system.runtime_context import (
     worker_progress_pump_scope,
 )
 from mindroom.tool_system.settings import ToolInitOverrideError
-from mindroom.tool_system.tool_environment import ToolEnvironment
-from mindroom.tool_system.tool_function import ToolValue
+from mindroom.tool_system.tool_environment import ToolEnvironment, collected_tool_environment
+from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.tool_system.tool_hooks import (
     SyncToolCompletionTracker,
     owned_sync_tool_completion,
@@ -124,7 +124,13 @@ from mindroom.workers.backends.local import local_worker_state_paths_for_root
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
 from mindroom.workers.compatibility import worker_health_payload
 from mindroom.workers.in_flight import touch_workers_in_flight
-from mindroom.workers.models import ConfiguredWorkerBackend, WorkerHandle, WorkerReadyProgress, WorkerSpec
+from mindroom.workers.models import (
+    ConfiguredWorkerBackend,
+    WorkerHandle,
+    WorkerReadyProgress,
+    WorkerSandboxConfig,
+    WorkerSpec,
+)
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
 from mindroom.workers.protocol import (
     WORKER_PROTOCOL_VERSION,
@@ -932,6 +938,68 @@ def test_proxy_wraps_tool_calls(monkeypatch: pytest.MonkeyPatch) -> None:
         "shell_scope_id": None,
     }
     assert captured["headers"] == {"x-mindroom-sandbox-token": "test-token"}
+
+
+def test_named_worker_rewrites_only_the_spill_hint_in_an_unstructured_writable_mount() -> None:
+    """A failed command also keeps its exit metadata and any occurrence of the path outside the hint."""
+    relative = f"mindroom_tool_outputs/shell-spill-{'a' * 32}.txt"
+    absolute = f"/worker workspace/{relative}"
+    notice = f"[First 64 MiB saved to {absolute} (inspect in parts with read_file offset/limit or grep/sed).]"
+    failure = ToolOutcome(
+        content=f"Exit code 3\n{notice}\nStderr:\n{notice}",
+        is_error=True,
+        counts_as_tool_failure=False,
+    )
+    writable = WorkerSandboxConfig(mount_dir="jobs/build")
+
+    def display(sandbox: WorkerSandboxConfig) -> object:
+        return sandbox_proxy_module._format_named_worker_result(
+            failure,
+            header="Worker: build",
+            admitted_sandbox=sandbox,
+        )
+
+    unchanged = f"Worker: build\n{failure.content}"
+    assert display(writable) == replace(failure, content=unchanged.replace(absolute, f"jobs/build/{relative}", 1))
+    assert display(WorkerSandboxConfig()) == replace(failure, content=unchanged)
+    assert display(replace(writable, mount_read_only=True)) == replace(failure, content=unchanged)
+    with structured_tool_result():
+        assert display(writable) == replace(failure, content=unchanged)
+
+
+@pytest.mark.parametrize("template", ["{path}", "Transcript:\n[Full output saved to {path}]"])
+def test_named_worker_does_not_rewrite_spill_lookalikes_in_command_output(template: str) -> None:
+    """Bare paths and copied body notices are ordinary text, not receipts."""
+    text = template.format(path=f"mindroom_tool_outputs/shell-spill-{'a' * 32}.txt")
+    header = "[worker: build]"
+    result = sandbox_proxy_module._format_named_worker_result(
+        text,
+        header=header,
+        admitted_sandbox=WorkerSandboxConfig(mount_dir="jobs/build"),
+    )
+    assert result == f"{header}\n{text}"
+
+
+def test_named_worker_budgets_the_spill_preview_after_rewriting_its_path() -> None:
+    """Routing adds bytes; the final result still keeps its status and mount-relative link within budget."""
+    relative = f"mindroom_tool_outputs/shell-spill-{'a' * 32}.txt"
+    prefix = (
+        f"Stopped after 1s.\n[Inline preview clipped. Full output saved to {relative}"
+        " (inspect in parts with read_file offset/limit or grep/sed).]\n"
+    )
+    budget = 512
+    message = prefix + "x" * (budget - len(prefix))
+    result = sandbox_proxy_module._format_named_worker_result(
+        ToolOutcome(content=message, is_error=True, counts_as_tool_failure=False),
+        header="[worker: build]",
+        admitted_sandbox=WorkerSandboxConfig(mount_dir="jobs/build"),
+        auto_save_threshold_bytes=budget,
+    )
+    assert isinstance(result, ToolOutcome)
+    assert result.is_error
+    assert result.content.startswith("[worker: build]\nStopped after 1s.\n")
+    assert f"Full output saved to jobs/build/{relative} " in result.content
+    assert len(result.content.encode("utf-8")) <= budget
 
 
 def test_sandbox_proxy_schema_keeps_mindroom_output_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -3565,20 +3633,14 @@ def test_worker_env_includes_extra_env_passthrough(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_get_tool_by_name_exposes_runtime_env_to_shell_execution(tmp_path: Path) -> None:
-    """Direct shell execution should inherit committed runtime env values from the runtime `.env`."""
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text(
-        "models:\n  default:\n    provider: openai\n    id: gpt-6-astra\nagents: {}\nrouter:\n  model: default\n",
-        encoding="utf-8",
-    )
-    (tmp_path / ".env").write_text("TEST_EXECUTION_ENV=visible-in-shell\n", encoding="utf-8")
+async def test_local_shell_receives_call_values_but_not_runtime_dotenv(tmp_path: Path) -> None:
+    """A call gets the exact value injected for it, not any other config-adjacent .env values."""
+    (tmp_path / ".env").write_text("FIXTURE_VALUE=from-dotenv\nFIXTURE_DOTENV_ONLY=hidden\n", encoding="utf-8")
     runtime_paths = resolve_runtime_paths(
-        config_path=config_path,
+        config_path=tmp_path / "config.yaml",
         storage_path=tmp_path / "storage",
         process_env={},
     )
-
     tool = get_tool_by_name(
         "shell",
         runtime_paths,
@@ -3587,42 +3649,35 @@ async def test_get_tool_by_name_exposes_runtime_env_to_shell_execution(tmp_path:
         tools=builtin_tool_registry(),
     )
     entrypoint = _offered_entrypoint(tool, "run_shell_command")
+    injected = "value with spaces and a literal $"
+    with collected_tool_environment(ToolEnvironment(values={"FIXTURE_VALUE": injected})):
+        result = await entrypoint('printf "%s" "${FIXTURE_VALUE-unset}|${FIXTURE_DOTENV_ONLY-unset}"')
 
-    result = await entrypoint(
-        [
-            sys.executable,
-            "-c",
-            'import os, sys; sys.stdout.write(os.environ.get("TEST_EXECUTION_ENV", ""))',
-        ],
-    )
-
-    assert result == "visible-in-shell"
+    assert result == f"{injected}|unset"
 
 
 @pytest.mark.asyncio
-async def test_local_shell_exposes_configured_extra_parent_env_without_leaking_control_secrets(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Direct shell execution should allow explicit extra passthrough without leaking control secrets."""
-    monkeypatch.setenv("GITEA_TOKEN", "visible-gitea-token")
-    monkeypatch.setenv("MINDROOM_SANDBOX_PROXY_TOKEN", "runner-secret")
-    monkeypatch.setenv("CI_JOB_TOKEN", "ci-secret")
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text(
-        "models:\n  default:\n    provider: openai\n    id: gpt-6-astra\nagents: {}\nrouter:\n  model: default\n",
+@pytest.mark.parametrize("patterns", ["FIXTURE_OPT_IN_*, EXACT_EXPORT, MINDROOM_SANDBOX_*", "*"])
+async def test_local_shell_passthrough_filters_exports_and_dotenv(tmp_path: Path, patterns: str) -> None:
+    """Only matched values pass through, process values win, and neither layer can expose control names."""
+    (tmp_path / ".env").write_text(
+        "FIXTURE_OPT_IN_EXPORTED=from-dotenv\nFIXTURE_OPT_IN_FILE=from-file\nFIXTURE_UNLISTED=unlisted\n"
+        "MINDROOM_SANDBOX_FIXTURE_CONTROL=from-file\n",
         encoding="utf-8",
     )
-    (tmp_path / ".env").write_text("TEST_EXECUTION_ENV=visible-in-shell\n", encoding="utf-8")
     runtime_paths = resolve_runtime_paths(
-        config_path=config_path,
+        config_path=tmp_path / "config.yaml",
         storage_path=tmp_path / "storage",
-        process_env=dict(os.environ),
+        process_env={
+            "FIXTURE_OPT_IN_EXPORTED": "from-process",
+            "EXACT_EXPORT": "explicit",
+            "MINDROOM_SANDBOX_PROXY_TOKEN": "runner-secret",
+        },
     )
     credentials_manager = get_runtime_credentials_manager(runtime_paths)
     save_scoped_credentials(
         "shell",
-        {"extra_env_passthrough": "GITEA_*, MINDROOM_*, CI_JOB_TOKEN"},
+        {"extra_env_passthrough": patterns},
         credentials_manager=credentials_manager,
         worker_target=None,
     )
@@ -3635,37 +3690,24 @@ async def test_local_shell_exposes_configured_extra_parent_env_without_leaking_c
         tools=builtin_tool_registry(),
     )
     entrypoint = _offered_entrypoint(tool, "run_shell_command")
-
     result = await entrypoint(
-        [
-            "bash",
-            "-lc",
-            "printf '%s' \"$GITEA_TOKEN|$MINDROOM_SANDBOX_PROXY_TOKEN|$CI_JOB_TOKEN|$TEST_EXECUTION_ENV\"",
-        ],
+        'printf "%s" "${FIXTURE_OPT_IN_EXPORTED-unset}|${FIXTURE_OPT_IN_FILE-unset}|${EXACT_EXPORT-unset}'
+        '|${FIXTURE_UNLISTED-unset}|${MINDROOM_SANDBOX_PROXY_TOKEN-unset}|${MINDROOM_SANDBOX_FIXTURE_CONTROL-unset}"',
     )
 
-    assert result == "visible-gitea-token||ci-secret|visible-in-shell"
+    unlisted = "unlisted" if patterns == "*" else "unset"
+    assert result == f"from-process|from-file|explicit|{unlisted}|unset|unset"
 
 
 @pytest.mark.asyncio
-async def test_local_shell_does_not_expose_extra_parent_env_without_configuration(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Direct shell execution should not expose extra parent env without explicit config."""
-    monkeypatch.setenv("WHISPER_URL", "https://whisper.example")
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text(
-        "models:\n  default:\n    provider: openai\n    id: gpt-6-astra\nagents: {}\nrouter:\n  model: default\n",
-        encoding="utf-8",
-    )
-    (tmp_path / ".env").write_text("TEST_EXECUTION_ENV=visible-in-shell\n", encoding="utf-8")
+async def test_local_shell_does_not_expose_extra_parent_env_without_configuration(tmp_path: Path) -> None:
+    """Neither unlisted process exports nor .env values reach local commands by default."""
+    (tmp_path / ".env").write_text("FIXTURE_DOTENV_ONLY=hidden\n", encoding="utf-8")
     runtime_paths = resolve_runtime_paths(
-        config_path=config_path,
+        config_path=tmp_path / "config.yaml",
         storage_path=tmp_path / "storage",
-        process_env=dict(os.environ),
+        process_env={"FIXTURE_EXPORTED": "from-process"},
     )
-
     tool = get_tool_by_name(
         "shell",
         runtime_paths,
@@ -3674,10 +3716,9 @@ async def test_local_shell_does_not_expose_extra_parent_env_without_configuratio
         tools=builtin_tool_registry(),
     )
     entrypoint = _offered_entrypoint(tool, "run_shell_command")
+    result = await entrypoint('printf "%s" "${FIXTURE_EXPORTED-unset}|${FIXTURE_DOTENV_ONLY-unset}"')
 
-    result = await entrypoint(["bash", "-lc", "printf '%s' \"$WHISPER_URL|$TEST_EXECUTION_ENV\""])
-
-    assert result == "|visible-in-shell"
+    assert result == "unset|unset"
 
 
 @pytest.mark.asyncio
@@ -3827,14 +3868,17 @@ async def test_proxy_shell_extra_env_passthrough_survives_sandbox_runner_rebuild
     credentials_manager = get_runtime_credentials_manager(runtime_paths)
     save_scoped_credentials(
         "shell",
-        {"extra_env_passthrough": "GITEA_*"},
+        {"extra_env_passthrough": "GITEA_*, TEST_EXECUTION_ENV"},
         credentials_manager=credentials_manager,
         worker_target=None,
     )
 
-    # The runner has its own storage, so saved settings can reach it only through the primary's lease.
+    # The runner has its own config and storage; settings travel through the lease, not primary paths or .env.
+    runner_config = tmp_path / "runner" / "config.yaml"
+    runner_config.parent.mkdir()
+    runner_config.write_text(config_path.read_text(encoding="utf-8"), encoding="utf-8")
     runner_runtime_paths = resolve_runtime_paths(
-        config_path=config_path,
+        config_path=runner_config,
         storage_path=tmp_path / "runner-storage",
         process_env=dict(os.environ),
     )
@@ -3846,14 +3890,10 @@ async def test_proxy_shell_extra_env_passthrough_survives_sandbox_runner_rebuild
     shell_tool = get_tool_by_name("shell", runtime_paths, worker_target=None, tools=builtin_tool_registry())
     shell_entrypoint = _offered_entrypoint(shell_tool, "run_shell_command")
     result = await shell_entrypoint(
-        [
-            "bash",
-            "-lc",
-            "printf '%s' \"$GITEA_TOKEN|$TEST_EXECUTION_ENV\"",
-        ],
+        ["bash", "-lc", 'printf "%s" "$GITEA_TOKEN|$TEST_EXECUTION_ENV|$MINDROOM_CONFIG_PATH|$MINDROOM_STORAGE_PATH"'],
     )
 
-    assert result == "visible-gitea-token|"
+    assert result == f"visible-gitea-token||{runner_runtime_paths.config_path}|{runner_runtime_paths.storage_root}"
 
 
 @pytest.mark.asyncio
@@ -3936,6 +3976,42 @@ def test_dedicated_worker_runtime_config_resolves_include_tags(tmp_path: Path) -
     )
 
     assert config.models["default"].id == "gpt-6-astra"
+
+
+@pytest.mark.parametrize(
+    ("execution_env", "term"),
+    [({}, "dumb"), ({"TERM": "request-term"}, "request-term")],
+    ids=["ambient", "explicit"],
+)
+def test_runner_shell_command_launch_environment(
+    tmp_path: Path,
+    execution_env: dict[str, str],
+    term: str,
+) -> None:
+    """Streamed commands use non-interactive defaults, which only explicit request env can override."""
+    runtime_paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "storage",
+        process_env={"TERM": "ambient-term"},
+    )
+    call = execute_call(
+        runtime_paths,
+        tool_name="shell",
+        function_name="run_shell_command",
+        args=["true"],
+        execution_env=execution_env,
+    )
+    launch, _ = sandbox_runner_module._shell_launch(
+        call,
+        lambda toolkit, process_environ: toolkit.command_launch(*call.request.args, process_environ=process_environ),
+    )
+
+    assert {name: launch.env[name] for name in ("TERM", "NO_COLOR", "PAGER", "GIT_PAGER")} == {
+        "TERM": term,
+        "NO_COLOR": "1",
+        "PAGER": "cat",
+        "GIT_PAGER": "cat",
+    }
 
 
 @pytest.mark.asyncio

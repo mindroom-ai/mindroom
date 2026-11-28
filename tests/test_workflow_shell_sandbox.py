@@ -140,7 +140,15 @@ def test_sdk_shell_forwarding_and_legacy_digest_identity(monkeypatch: pytest.Mon
         {"toolkit": "shell", "function": "run_shell_command", "arguments": legacy},
     )
 
-    sdk.shell("pytest", worker="box", resource_profile="small", sandbox=False, mount_dir="repo", mount_read_only=True)
+    sdk.shell(
+        "pytest",
+        worker="box",
+        resource_profile="small",
+        sandbox=False,
+        mount_dir="repo",
+        mount_read_only=True,
+        workdir="src",
+    )
     assert captured[-1] == (
         "shell",
         "run_shell_command",
@@ -153,6 +161,7 @@ def test_sdk_shell_forwarding_and_legacy_digest_identity(monkeypatch: pytest.Mon
             "sandbox": False,
             "mount_dir": "repo",
             "mount_read_only": True,
+            "workdir": "src",
         },
     )
 
@@ -176,9 +185,11 @@ async def test_named_worker_reuse_inheritance_pure_output_conflict_and_retiremen
         assert backend.specs[0].mirror_grantable_credentials is False
         assert requests[-1]["request"].sandbox is True
 
-        # Flagless follow-up reuses the exact pod and inherits locked sandbox & resource_profile.
-        r2 = await stack.result("@1", "tool", _shell_call("pytest", worker="box"))
+        # A workdir override on a follow-up does not change the locked mount or worker.
+        r2 = await stack.result("@1", "tool", _shell_call("pytest", worker="box", workdir="."))
         assert r2 == {"output": "ran:pytest@box", "exit_code": 0}
+        assert requests[-1]["request"].kwargs["workdir"] == "."
+        assert requests[-1]["request"].base_dir == requests[0]["request"].base_dir
         assert backend.specs[-1].worker_key == backend.specs[0].worker_key
         assert backend.specs[-1].sandbox == WorkerSandboxConfig(mount_dir="repo", mount_read_only=False)
         assert backend.specs[-1].resource_profile == "small"
