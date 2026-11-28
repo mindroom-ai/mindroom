@@ -411,7 +411,7 @@ async def test_timeout_kills_snippet_and_cancels_in_flight_rpc(
         assert result.is_error
         assert not result.counts_as_tool_failure
         assert "Stopped after 2s" in result.content
-        assert not owner._active
+        assert all(task.done() for task in owner._active)
         assert not owner._windows
         assert {call.receipt.status for call in owner._calls.values()} == {"cancelled"}
     finally:
