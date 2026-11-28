@@ -80,7 +80,11 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
                 type=int,
                 # Unset rather than 30, so a background script, whose calls always wait, can refuse an explicit one.
                 default=None,
-                help="Seconds to wait for the result before returning the pending receipt (default: 30; 0 returns at once)",
+                help=(
+                    "Seconds to wait before returning a pending receipt (exit 3) so one script can start several "
+                    "calls before 'calls wait' (default: 30; 0 returns at once); the enclosing Bash tool still "
+                    "waits for admitted calls to finish"
+                ),
             )
             inputs = command.add_mutually_exclusive_group()
             inputs.add_argument("--json")
@@ -98,7 +102,7 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
                 "--timeout",
                 type=int,
                 default=30,
-                help="Polling seconds before returning the current receipt (default: 30)",
+                help="Seconds to poll before returning the current receipt (exit 3 if still pending; default: 30)",
             )
     context = groups.add_parser(
         "context",

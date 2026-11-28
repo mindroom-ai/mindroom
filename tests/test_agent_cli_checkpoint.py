@@ -3,6 +3,7 @@
 # ruff: noqa: D103
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import sys
 import threading
@@ -10,11 +11,15 @@ from contextlib import closing
 from copy import deepcopy
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 import pytest
 
 from mindroom.agent_cli.bash import minimal_bash_toolkit
 from mindroom.agent_cli.checkpoint import BatchCheckpoint
+from mindroom.agent_cli.protocol import ToolCallOperation
+from mindroom.agent_cli.session import CliTurnOwner
+from mindroom.agent_cli.shell_contract import AgentCliShellEnv
 from mindroom.agent_loop.tools import NO_OUTPUT_TEXT, PlannedCall
 from mindroom.constants import SUBAGENT_COST_RUN_METADATA_KEY
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
@@ -26,14 +31,17 @@ from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.store import ConversationStore, persist_to, write_with_session_state
 from mindroom.session_storage.types import ConversationSession, session_state_snapshot
+from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_function import ToolOutcome
-from tests.conftest import seed_session_state, stored_session_state
-from tests.minimal_agent_fixtures import checkpoint_loop_state
-from tests.test_agent_tool_calls import _catalog
+from tests.conftest import live_turn_tools_for_test, seed_session_state, stored_session_state
+from tests.minimal_agent_fixtures import checkpoint_loop_state, cli_window
+from tests.test_agent_tool_calls import _catalog, _function, _toolkit
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.llm.runs import RunRequirement
+    from mindroom.response_turn import PausedAttempt
     from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
 
 
@@ -337,16 +345,53 @@ async def test_a_call_id_an_earlier_batch_answered_is_pending_until_this_batch_f
 
 @pytest.mark.asyncio
 async def test_a_minimal_checkpoint_recovers_as_a_turn_with_every_bash_call_answered(tmp_path: Path) -> None:
-    """A crash after the batch was saved recovers its messages as stored: a finished sibling's result stays its own."""
-    catalog = await _stored_catalog(tmp_path)
-    checkpoint = BatchCheckpoint(catalog)
-    await _capture(checkpoint, _record(), [Message(role="user", content="do work"), _assistant("done", "running")])
-    await checkpoint.persist("done")
-    checkpoint.complete("done", ToolOutcome(content="real sibling result"))
-    await checkpoint.persist_approval("running")
-    assert catalog.store is not None
-    saved = catalog.store.get_run("run")
-    assert saved is not None
+    """Recovery keeps a sibling result that arrived after the waiting Bash saved its approval snapshot."""
+    approval_saved = asyncio.Event()
+
+    async def run_shell_command(args: str) -> str:
+        if args == "running":
+            await owner.operation(
+                window=cli_window(),
+                operation=ToolCallOperation(operation="tools.call", toolkit="actions", function="act", call_id=uuid4()),
+            )
+            return "approval requested"
+        await approval_saved.wait()
+        return "real sibling result"
+
+    async def authorize(_key: ToolKey | str, _arguments: dict[str, object]) -> None:
+        pass
+
+    async def pause(_paused: PausedAttempt) -> tuple[RunRequirement, ...]:
+        approval_saved.set()
+        await asyncio.Future()  # Stay pending until the test simulates an interruption.
+        pytest.fail("approval should still be pending")
+
+    def act() -> str:
+        pytest.fail("approval was never granted")
+
+    toolkits = [_toolkit("shell", run_shell_command), _function(act, requires_confirmation=True)]
+    catalog = await _catalog(tmp_path, toolkits)
+    catalog.store = create_agent_state_storage("helper", tmp_path)
+    catalog.runtime_context = replace(catalog.runtime_context, cli_approval_handler=pause)
+    owner = live_turn_tools_for_test(
+        CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
+        catalog=catalog,
+        authorize=authorize,
+        output_file_policy=None,
+    )
+    owner.shell_env = AgentCliShellEnv("http://127.0.0.1:9", "test-grant")
+    history = [Message(role="user", content="do work"), _assistant("done", "running")]
+    await _capture(owner.checkpoint, _record(), history)
+    key = ToolKey("shell", "run_shell_command")
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        waiting = tasks.create_task(owner.execute_bash(key, {"args": "running"}, "running"))
+        assert (await owner.execute_bash(key, {"args": "done"}, "done")).content == "real sibling result"
+        assert not waiting.done()
+        saved = catalog.store.get_run("run")
+        assert saved is not None
+        assert saved.messages[-1].tool_call_id == "done"
+        waiting.cancel()
+    await owner.close()
 
     assert recover_interrupted_run(catalog.store, catalog.session, saved)
 

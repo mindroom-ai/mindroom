@@ -478,7 +478,7 @@ async def test_toolkits_the_catalog_connects_stay_connected_until_it_closes(tmp_
 
 @pytest.mark.asyncio
 async def test_cancelling_a_streaming_call_closes_its_generator_before_the_catalog_releases(tmp_path: Path) -> None:
-    """A cancelled call's generator is closed inside the call, before anything else can take the catalog."""
+    """A cancelled call's generator is closed inside the call, before the catalog can close."""
     started = asyncio.Event()
     closed = []
 
@@ -701,7 +701,7 @@ async def test_a_deferred_toolkit_whose_functions_collide_is_refused(tmp_path: P
 
 
 @pytest.mark.asyncio
-async def test_canonical_shell_releases_only_shell_leaf_and_retains_middleware(tmp_path: Path) -> None:
+async def test_canonical_shell_allows_nested_dispatch_and_retains_middleware(tmp_path: Path) -> None:
     """A nested CLI request progresses while the shell call's tool policy stays around it."""
     seen: list[str] = []
 
@@ -768,11 +768,82 @@ async def test_only_the_canonical_shell_function_takes_a_shell_leaf(tmp_path: Pa
 
 
 @pytest.mark.asyncio
+async def test_close_fences_a_call_still_awaiting_authorization(tmp_path: Path) -> None:
+    """Closing during admission never hands the caller a started event."""
+    authorizing, release, closing = (asyncio.Event() for _ in range(3))
+
+    async def action() -> str:
+        pytest.fail("a call admitted after closing must not run")
+
+    async def authorize() -> None:
+        authorizing.set()
+        await release.wait()
+
+    catalog = await _catalog(tmp_path, [_toolkit("actions", action)])
+    binding = await catalog.bind(ToolKey("actions", "action"))
+    stream = agent_tool_calls.execute_agent_tool_call(binding, "call", {}, authorize=authorize)
+
+    async def close() -> None:
+        closing.set()
+        await catalog.close()
+
+    async with asyncio.timeout(5):
+        call = asyncio.create_task(anext(stream))
+        await authorizing.wait()
+        close_task = asyncio.create_task(close())
+        await closing.wait()
+        release.set()
+        with pytest.raises(RuntimeError, match="closed"):
+            await call
+        await close_task
+
+
+@pytest.mark.asyncio
+async def test_ordinary_calls_overlap_and_catalog_close_joins_them(tmp_path: Path) -> None:
+    """Two ordinary call bodies overlap, and the toolkit closes only after both settle."""
+    both_running, closing, closed = (asyncio.Event() for _ in range(3))
+    releases = [asyncio.Event(), asyncio.Event()]
+    running = set()
+
+    async def action(index: int) -> int:
+        running.add(index)
+        if len(running) == 2:
+            both_running.set()
+        await releases[index].wait()
+        return index
+
+    async def connect() -> Callable[[], Awaitable[None]]:
+        async def close() -> None:
+            closed.set()
+
+        return close
+
+    toolkit = replace(_toolkit("actions", action), connect=connect)
+    catalog = await _catalog(tmp_path, [toolkit])
+    await catalog.connect([toolkit])
+
+    async def close_catalog() -> None:
+        closing.set()
+        await catalog.close()
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        first, second = (tasks.create_task(_events(catalog, "actions", "action", {"index": i})) for i in range(2))
+        await both_running.wait()
+        tasks.create_task(close_catalog())
+        await closing.wait()
+        assert not closed.is_set()
+        releases[0].set()
+        assert (await first)[-1].call.result == "0"
+        assert not closed.is_set()
+        releases[1].set()
+        assert (await second)[-1].call.result == "1"
+    assert closed.is_set()
+
+
+@pytest.mark.asyncio
 async def test_authorization_is_rechecked_under_dispatch_lock(tmp_path: Path) -> None:
-    """Authority changing while a call waits for mutation ownership blocks its body."""
-    entered = asyncio.Event()
-    release = asyncio.Event()
-    effects = []
+    """A run control holds admission through its terminal event, so queued authority is checked afterward."""
+    entered, release, attempting = (asyncio.Event() for _ in range(3))
     allowed = True
 
     async def blocker() -> str:
@@ -781,13 +852,16 @@ async def test_authorization_is_rechecked_under_dispatch_lock(tmp_path: Path) ->
         return "released"
 
     async def effect() -> str:
-        effects.append("ran")
-        return "ran"
+        pytest.fail("revoked call must not run")
 
-    catalog = await _catalog(tmp_path, [_toolkit("calls", blocker, effect)])
+    catalog = await _catalog(
+        tmp_path,
+        [_function(blocker, stop_after_tool_call=True), _toolkit("calls", effect)],
+    )
+    control = await catalog.bind(ToolKey("actions", "blocker"))
     binding = await catalog.bind(ToolKey("calls", "effect"))
-    first = asyncio.create_task(_events(catalog, "calls", "blocker"))
-    await entered.wait()
+    first = agent_tool_calls.execute_agent_tool_call(control, "first", {})
+    assert (await anext(first)).kind == "started"
 
     async def authorize() -> None:
         if not allowed:
@@ -795,19 +869,24 @@ async def test_authorization_is_rechecked_under_dispatch_lock(tmp_path: Path) ->
             raise PermissionError(msg)
 
     async def dispatch() -> list:
+        attempting.set()
         return [
             event
             async for event in agent_tool_calls.execute_agent_tool_call(binding, "second", {}, authorize=authorize)
         ]
 
-    second = asyncio.create_task(dispatch())
-    await asyncio.sleep(0)
-    allowed = False
-    release.set()
-    await first
-    with pytest.raises(PermissionError, match="revoked"):
-        await second
-    assert effects == []
+    async with asyncio.timeout(5):
+        terminal = asyncio.create_task(anext(first))
+        await entered.wait()
+        second = asyncio.create_task(dispatch())
+        await attempting.wait()
+        allowed = False
+        release.set()
+        assert (await terminal).kind == "continuation_required"
+        assert not second.done()
+        await first.aclose()
+        with pytest.raises(PermissionError, match="revoked"):
+            await second
 
 
 @pytest.mark.asyncio

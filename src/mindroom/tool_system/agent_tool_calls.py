@@ -1,7 +1,7 @@
 """Qualified tools bound to one live agent turn, independent of presentation.
 
-The catalog lock serializes materialization and execution. A caller's outer
-Bash-window lock must be distinct: Bash waits for calls using this lock.
+The catalog lock serializes materialization and admission, and stays held for
+run controls until their caller can fence subsequent dispatch.
 Authorization and durable continuation remain responsibilities of the turn owner.
 """
 
@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING, Literal
 
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_loop.spec import UnstoredSession
-from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.runs import RunRequirement
 from mindroom.tool_jobs.control import job_owns_execution
@@ -149,6 +148,8 @@ class PreparedAgentToolCatalog:
     _deferred: dict[str, DeferredAgentToolkit] = field(default_factory=dict, init=False)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     _call_count: int = field(default=0, init=False)
+    _active_calls: int = field(default=0, init=False)
+    _idle: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _closed: bool = field(default=False, init=False)
     _closes: list[ToolkitClose] = field(default_factory=list, init=False)
 
@@ -157,6 +158,7 @@ class PreparedAgentToolCatalog:
         if isinstance(self.run.session, UnstoredSession):
             msg = "A tool catalog needs a run that belongs to a session"
             raise TypeError(msg)
+        self._idle.set()
 
     @property
     def session(self) -> ConversationSession:
@@ -174,16 +176,40 @@ class PreparedAgentToolCatalog:
         self,
         binding: PreparedAgentToolBinding,
         authorize: Callable[[], Awaitable[None]] | None,
-    ) -> AsyncIterator[None]:
-        """Serialize ordinary or external execution under the same authority gate."""
+        *,
+        exclusive: bool = True,
+        admit: Callable[[], AgentToolCallStep | AgentToolCallWaiting | None] | None = None,
+    ) -> AsyncIterator[AgentToolCallStep | AgentToolCallWaiting | None]:
+        """Run ``admit`` under the authority gate; yield its early event, if any, while pinning the catalog."""
         async with self._lock:
-            self._check_open()
-            if not self.owns(binding):
-                msg = "Stale Agent tool binding"
-                raise ValueError(msg)
+            self._check_binding(binding)
             if authorize is not None:
                 await authorize()
-            yield
+                self._check_binding(binding)
+            early = admit() if admit is not None else None
+            self._active_calls += 1
+            self._idle.clear()
+            if exclusive:
+                try:
+                    yield early
+                finally:
+                    self._leave_active()
+                return
+        try:
+            yield early
+        finally:
+            self._leave_active()
+
+    def _check_binding(self, binding: PreparedAgentToolBinding) -> None:
+        self._check_open()
+        if not self.owns(binding):
+            msg = "Stale Agent tool binding"
+            raise ValueError(msg)
+
+    def _leave_active(self) -> None:
+        self._active_calls -= 1
+        if not self._active_calls:
+            self._idle.set()
 
     def add_deferred(self, toolkit: DeferredAgentToolkit) -> None:
         """Register metadata before dispatch; reject reserved or duplicate owners."""
@@ -346,9 +372,11 @@ class PreparedAgentToolCatalog:
         return binding
 
     async def close(self) -> None:
-        """Refuse new work, wait for the operation that currently holds the catalog, then close what it connected."""
+        """Refuse new work and join active calls before closing connected toolkits."""
         self._closed = True
+        await self._idle.wait()
         async with self._lock:
+            await self._idle.wait()
             # Each binding refers back to the catalog, so a closed catalog lets go of them, before a toolkit's close can
             # fail: refcounting then frees the turn's functions once the catalog is dropped.
             self._bindings.clear()
@@ -432,7 +460,7 @@ def execute_agent_shell_call(
     authorize: Callable[[], Awaitable[None]] | None = None,
     requirement: RunRequirement | None = None,
 ) -> AsyncIterator[AgentToolCallEvent]:
-    """Keep canonical hooks and pauses; release mutation only around the shell's own IO.
+    """Keep canonical hooks and pauses while letting other calls use the catalog.
 
     Only the response owner supplies this leaf, which runs the binding's own shell
     function, so CLI calls from inside the command can use the catalog meanwhile.
@@ -450,6 +478,35 @@ def execute_agent_shell_call(
     )
 
 
+def _admit_call(
+    binding: PreparedAgentToolBinding,
+    call_id: str,
+    arguments: dict[str, object],
+    requirement: RunRequirement | None,
+) -> AgentToolCallStep | AgentToolCallWaiting | None:
+    """Validate, plan, and charge the call under the catalog's admission lock."""
+    catalog = binding.catalog
+    if requirement is not None:
+        _check_resolves(requirement, binding, call_id, arguments)
+        if not requirement.confirmation:
+            return _failure(binding, call_id, arguments, requirement.denial_note)
+    try:
+        validate_tool_arguments(binding.function, arguments)
+    except ValueError:
+        return _failure(binding, call_id, arguments, _invalid_arguments_reason(binding, arguments))
+    limit = catalog.max_tool_calls_per_turn
+    if limit is not None and catalog._call_count >= limit:
+        return _failure(binding, call_id, arguments, "Tool call limit reached")
+    # A call that resumes from its decision runs now, so only a fresh call plans its execution.
+    execution = binding.function.planned_execution(call_id, arguments) if requirement is None else None
+    if execution is not None and execution.is_paused:
+        if execution.external_execution_required:
+            catalog._call_count += 1
+        return AgentToolCallWaiting(RunRequirement(execution))
+    catalog._call_count += 1
+    return None
+
+
 async def _execute_agent_tool_call(
     binding: PreparedAgentToolBinding,
     call_id: str,
@@ -462,29 +519,16 @@ async def _execute_agent_tool_call(
     catalog = binding.catalog
     # The call runs with the arguments it was admitted with, whatever the caller does with its dict later.
     arguments = deepcopy(arguments)
-    async with catalog.dispatch(binding, authorize):
-        if requirement is not None:
-            _check_resolves(requirement, binding, call_id, arguments)
-            if not requirement.confirmation:
-                yield _failure(binding, call_id, arguments, requirement.denial_note)
-                return
-        try:
-            validate_tool_arguments(binding.function, arguments)
-        except ValueError:
-            yield _failure(binding, call_id, arguments, _invalid_arguments_reason(binding, arguments))
+
+    async with catalog.dispatch(
+        binding,
+        authorize,
+        exclusive=binding.function.controls_run,
+        admit=lambda: _admit_call(binding, call_id, arguments, requirement),
+    ) as early:
+        if early is not None:
+            yield early
             return
-        limit = catalog.max_tool_calls_per_turn
-        if limit is not None and catalog._call_count >= limit:
-            yield _failure(binding, call_id, arguments, "Tool call limit reached")
-            return
-        # A call that resumes from its decision runs now, so only a fresh call plans its execution.
-        execution = binding.function.planned_execution(call_id, arguments) if requirement is None else None
-        if execution is not None and execution.is_paused:
-            if execution.external_execution_required:
-                catalog._call_count += 1
-            yield AgentToolCallWaiting(RunRequirement(execution))
-            return
-        catalog._call_count += 1
         call = ReportedCall(call_id, binding.key.function, deepcopy(arguments))
         # The start reports a copy, so a consumer that edits its arguments changes neither the call nor its completion.
         yield AgentToolCallStep("started", binding.key, deepcopy(call))
@@ -493,13 +537,7 @@ async def _execute_agent_tool_call(
 
             @wraps(function.entrypoint)
             async def pinned_leaf(**kwargs: object) -> object:
-                catalog._lock.release()
-                try:
-                    return await shell_leaf(kwargs)
-                finally:
-                    # Hook unwinding must regain exclusive catalog ownership even
-                    # under repeated cancellation of the response task.
-                    await wait_for_future_until_complete(asyncio.create_task(catalog._lock.acquire()))
+                return await shell_leaf(kwargs)
 
             function = replace(function, entrypoint=pinned_leaf)
         # A job's call has no time limit, so what it offloads must not hold a shared pool's thread. The synchronous

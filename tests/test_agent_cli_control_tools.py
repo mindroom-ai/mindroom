@@ -47,7 +47,6 @@ from mindroom.response_turn import (
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_agent_state_storage, create_session_storage
 from mindroom.tool_system.agent_tool_calls import AgentToolCallWaiting, DeferredAgentToolkit, execute_agent_tool_call
-from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
@@ -148,86 +147,85 @@ async def _delegation_catalog(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("control", [True, False])
 @pytest.mark.parametrize("raises", [False, True])
-async def test_control_stops_batch_and_settles_admitted_work(tmp_path, control, raises) -> None:
-    effects = []
+async def test_control_stops_batch_and_settles_admitted_work(tmp_path, raises) -> None:
+    sibling_running, control_entered, pending_bash = (asyncio.Event() for _ in range(3))
+    switch_id, queued_id = uuid4(), uuid4()
     payload = json.dumps(
         {"tool": "thread_model", "action": "switch", "status": "ok", "model": "next", "when": "after-toolcall"},
     )
 
     async def thread_model() -> str:
+        control_entered.set()
+        await pending_bash.wait()
         if raises:
             msg = "switch rejected"
             raise ValueError(msg)
         return payload
 
     async def mutate() -> str:
-        effects.append("mutated")
-        return "done"
+        pytest.fail("the control must fence this call")
+
+    async def submit(function, call_id) -> None:
+        await owner.operation(
+            window=cli_window(),
+            operation=ToolCallOperation(operation="tools.call", call_id=call_id, toolkit="control", function=function),
+        )
 
     async def run_shell_command(args: str, tail: int = 100) -> str:
-        effects.append(args)
-        if control:
-            for function in ("thread_model", "mutate"):
-                receipts.append(  # noqa: PERF401 - preserve sequential admission in this race
-                    await owner.operation(
-                        window=cli_window(),
-                        operation=ToolCallOperation(
-                            operation="tools.call",
-                            call_id=uuid4(),
-                            toolkit="control",
-                            function=function,
-                        ),
-                    ),
-                )
-        return payload
+        if args == "switch":
+            await sibling_running.wait()
+            await submit("thread_model", switch_id)
+            await submit("mutate", queued_id)
+            return payload
+        assert args == "already-running"
+        sibling_running.set()
+        await control_entered.wait()
+        await owner.get_call(str(switch_id), wait=5)
+        with pytest.raises(CliBashWindowRequiredError, match="continuation requires a rebuilt tool catalog"):
+            await submit("mutate", uuid4())
+        return "sibling finished"
 
-    control_adapted = adapt_toolkit(Toolkit(name="control", tools=[thread_model, mutate]))
-    control_adapted = replace(
-        control_adapted,
-        functions=tuple(
-            replace(fn, stop_after_call=True) if fn.name == "thread_model" else fn for fn in control_adapted.functions
-        ),
-    )
+    async def authorize(key, arguments) -> None:
+        if key.toolkit == "shell" and arguments["args"] == "not-dispatched":
+            await control_entered.wait()
+            pending_bash.set()  # The controller still holds the catalog lock when this Bash attempts dispatch.
+
     catalog = await _catalog(
         tmp_path,
-        [_toolkit("shell", run_shell_command), control_adapted],
+        [
+            _toolkit("shell", run_shell_command),
+            _flagged("control", thread_model, stop_after_tool_call=True),
+            _toolkit("control", mutate),
+        ],
     )
     catalog.store = create_agent_state_storage("helper", tmp_path)
-    receipts = []
-    owner = _owner(catalog)
+    owner = live_turn_tools_for_test(
+        CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
+        catalog=catalog,
+        authorize=authorize,
+        output_file_policy=_output_policy(catalog),
+    )
     owner.shell_env = AgentCliShellEnv("http://127.0.0.1:9", "test-grant")
     async with asyncio.timeout(5):
-        record = await run_bash_batch(owner, "outer-0", "outer-1")
+        record = await run_bash_batch(owner, "switch", "already-running", "not-dispatched")
     results = record.tools or []
-    if control:
-        assert effects == ["outer-0"]
-        # The control ends the run after its batch, so no further request is sent.
-        assert record.content is None
-        assert [item.stop_after_call for item in results] == [True, True]
-        # The second Bash call never ran, so it answers as a failed call, as a call over the limit does.
-        assert [item.is_error for item in results] == [False, True]
-        assert results[1].result == "Bash cancelled before dispatch: continuation requires a rebuilt tool catalog."
-        first, second = [await owner.get_call(item["call_id"]) for item in receipts]
-        assert first["status"] == ("failed" if raises else "completed")
-        assert first["outcome"] == ("switch rejected" if raises else payload)
-        assert second["status"] == "cancelled"
-        assert "continuation" in second["outcome"].lower()
-        assert second["parent_bash_call_id"] == "bash-0"
-        decision = continuation_decision_from_tools(
-            owner.control_calls,
-            original_prompt="task",
-            continuation_count=0,
-        )
-        # Only the switch that succeeded continues the turn, on its model.
-        continued = decision.continuation
-        assert (None if continued is None else continued.model_name) == (None if raises else "next")
-    else:
-        assert effects == ["outer-0", "outer-1"]
-        assert not owner.control_calls
-        assert record.content == "done"
-    assert all(item.tool_name == "bash" for item in results)
+    assert record.content is None  # The control ends the run after its batch.
+    assert [item.stop_after_call for item in results] == [True, True, True]
+    assert [item.is_error for item in results] == [False, False, True]
+    assert [item.result for item in results] == [
+        payload,
+        "sibling finished",
+        "Bash cancelled before dispatch: continuation requires a rebuilt tool catalog.",
+    ]
+    first, second = [await owner.get_call(str(call_id)) for call_id in (switch_id, queued_id)]
+    assert first["status"] == ("failed" if raises else "completed")
+    assert first["outcome"] == ("switch rejected" if raises else payload)
+    assert second["status"] == "cancelled"
+    assert "continuation" in second["outcome"].lower()
+    assert second["parent_bash_call_id"] == "bash-0"
+    decision = continuation_decision_from_tools(owner.control_calls, original_prompt="task", continuation_count=0)
+    assert (None if decision.continuation is None else decision.continuation.model_name) == (None if raises else "next")
     await owner.close()
 
 
@@ -299,6 +297,7 @@ async def test_hidden_delegation_uses_native_child_owner(
     children = []
 
     async def child_response(child, **kwargs):
+        assert not catalog._lock.locked()
         children.append(child)
         return await run_delegated_child_response(child, **kwargs)
 

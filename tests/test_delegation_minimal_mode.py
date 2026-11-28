@@ -7,6 +7,7 @@ import json
 import os
 import re
 from dataclasses import dataclass, replace
+from itertools import pairwise
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -23,7 +24,7 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.knowledge import RerankerConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
-from mindroom.constants import resolve_runtime_paths
+from mindroom.constants import MAX_DELEGATION_DEPTH, resolve_runtime_paths
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.direct import run_direct_child_turn
 from mindroom.delegation.execution import delegation_call_job
@@ -898,36 +899,30 @@ async def test_a_reload_ends_a_minimal_turn_in_a_room_with_the_reason(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-async def test_minimal_parent_runs_a_minimal_child_through_its_cli(
+async def test_minimal_delegation_through_cli_records_parents_and_stops_at_depth_limit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A child started inside a parent's CLI call captures its own provider batch and runs its own Bash."""
+    """Minimal children can delegate via their CLI; each run links to its parent and keeps its actual depth."""
     config = _config(helper_tools=["shell"])
-    config.agents["leader"] = AgentConfig(
-        display_name="Leader",
-        model="lead",
-        tools=["shell"],
-        memory_backend="file",
-        delegate_to=["helper"],
-    )
-    config.models["lead"] = ModelConfig(provider="openai", id="gpt-6.1-sol")
+    chain = ["leader", "helper", *(f"helper{i}" for i in range(2, MAX_DELEGATION_DEPTH + 2))]
+    targets = dict(pairwise(chain))
+    for name in chain:
+        config.agents[name] = AgentConfig(
+            display_name=name,
+            tools=["shell"],
+            memory_backend="file",
+            delegate_to=[targets[name]] if name in targets else [],
+        )
     paths = _paths(tmp_path, _CLI_DEPLOYMENT_ENV)
     entity_ids(config, paths)
     identity = _identity()
     live = _live_context(config, paths)
-    child_listings: list[str] = []
+    receipts = {}
 
     async def run_shell_command(args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ARG001, ASYNC109
-        # Each Bash call reaches only its own response, the parent's or its minimal child's.
         owner = shell_cli_owner(live.orchestrator.agent_cli_registry)
-        if owner.owner.execution_identity.agent_name == "helper":
-            assert args == "mindroom-agent tools list"
-            listing = str(
-                await owner.operation(window=cli_window(), operation=ToolListOperation(operation="tools.list")),
-            )
-            child_listings.append(listing)
-            return listing
+        name = owner.owner.execution_identity.agent_name
         call_id = uuid4()
         await owner.operation(
             window=cli_window(),
@@ -935,40 +930,41 @@ async def test_minimal_parent_runs_a_minimal_child_through_its_cli(
                 operation="tools.call",
                 toolkit="delegate",
                 function="run_subagent",
-                arguments={"agent_name": "helper", "task": "List your tools", "title": "List tools", "minimal": True},
+                arguments={"agent_name": targets[name], "task": "Delegate again", "title": "Delegate", "minimal": True},
                 call_id=call_id,
             ),
         )
-        receipt = await settled_receipt(owner, str(call_id))
-        assert receipt["status"] == "completed", json.dumps(receipt, default=str)
-        return str(receipt["outcome"])
+        receipts[name] = await owner.get_call(str(call_id), wait=10)
+        return str(receipts[name]["outcome"])
 
-    lead = ScriptedModel(
-        [calls(tool_call("bash", "lead-bash", command="mindroom-agent tools call ...")), answer("Leader done")],
-    )
-    child = ScriptedModel(
-        [calls(tool_call("bash", "child-bash", command="mindroom-agent tools list")), answer("Child answer")],
-    )
+    models = {
+        name: ScriptedModel([calls(tool_call("bash", f"{name}-bash", command="delegate")), answer(f"{name} done")])
+        for name in chain[:-1]
+    }
     install_scripted_shell(monkeypatch, run_shell_command)
-    ScriptedAgents({"leader": lead, "helper": child}).install(monkeypatch)
+    ScriptedAgents(models).install(monkeypatch)
     turn = _leader_turn(identity, agent_mode="minimal")
-    continued: list[str] = []
-
-    def continue_turn_run(*_args: object, **_kwargs: object) -> None:
-        continued.append("parent")
-
-    monkeypatch.setattr(ai._TurnRunContinuation, "events", continue_turn_run)
-
     with tool_runtime_context(live):
         result = await ai.ai_response(replace(turn, prompt="Delegate", execution_identity=identity), paths, config)
 
-    assert "Leader done" in result.text, result
-    assert len(child_listings) == 1
-    assert [offered_tools(request) for request in child.requests] == [["bash"], ["bash"]]
-    # The parent's delegation ran inside its Bash call, so its run never paused and kept its Bash-only surface.
-    assert continued == []
-    assert [offered_tools(request) for request in lead.requests] == [["bash"], ["bash"]]
-    assert "Child answer" in str(lead.requests[-1].messages)
+    assert "leader done" in result.text, result
+    assert set(receipts) == set(chain[:-1])
+    for name, model in models.items():
+        assert [offered_tools(request) for request in model.requests] == [["bash"], ["bash"]]
+        if name == chain[-2]:
+            assert receipts[name]["status"] == "failed", receipts[name]
+            assert "delegate" in receipts[name]["outcome"]
+        else:
+            assert receipts[name]["status"] == "completed", receipts[name]
+            assert f"{targets[name]} done" in str(model.requests[-1].messages)
+
+    parent_id = None
+    for name in chain[1:-1]:
+        (path,) = _workspace(tmp_path, name).glob(".mindroom/delegations/*/*/run.json")
+        run = json.loads(path.read_text(encoding="utf-8"))
+        assert run["parent_delegation_id"] == parent_id
+        parent_id = run["delegation_id"]
+    assert not list(_workspace(tmp_path, chain[-1]).glob(".mindroom/delegations/*/*/run.json"))
 
 
 @pytest.mark.asyncio

@@ -38,6 +38,7 @@ class _Batch:
     # Each finished call's raw outcome, which its result message may word differently (``tool_result_message``).
     executions: dict[str, ToolExecution] = field(default_factory=dict)
     persisted: bool = False
+    approval_persisted: bool = False
 
 
 class BatchCheckpoint:
@@ -93,6 +94,10 @@ class BatchCheckpoint:
         batch.executions[call_id] = execution
         batch.messages.append(tool_result_message(execution, media=outcome))
 
+    def needs_approval_refresh(self, call_id: str) -> bool:
+        """Check if a finished sibling must update the batch snapshot an approval is waiting on."""
+        return self._batch_of(call_id, "Provider Bash result has no captured real batch").approval_persisted
+
     async def persist_approval(self, parent_call_id: str) -> None:
         """Refresh the saved batch and session state immediately before an approval wait."""
         if parent_call_id == self._saved_parent:
@@ -101,6 +106,8 @@ class BatchCheckpoint:
                 assert record is not None
                 await self._save(deepcopy(record))
             return
+        # Mark before saving: a sibling may finish while the snapshot is being written.
+        self._batch_of(parent_call_id, "Provider Bash call has no captured real batch").approval_persisted = True
         await self.persist(parent_call_id, refresh=True)
 
     async def persist(self, call_id: str, *, refresh: bool = False) -> None:
