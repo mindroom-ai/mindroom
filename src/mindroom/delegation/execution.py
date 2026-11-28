@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple, NotRequired, TypedDict, Unpack, cast
 from uuid import uuid4
@@ -36,6 +36,7 @@ from mindroom.delegation.lifecycle import (
     settle_child_response,
     start_child_turn,
 )
+from mindroom.delegation.parent_updates import ParentChannelState, parent_channel_result
 from mindroom.delegation.recovery import interrupt_child, interrupt_stopped_child, read_child_run
 from mindroom.delegation.sessions import subagent_liveness
 from mindroom.delegation.state import (
@@ -147,6 +148,7 @@ class _ChildOutcome:
 
     response: RunRecord
     toolkit_owners: Mapping[tuple[str, str], str]
+    parent_channel: ParentChannelState = field(default_factory=ParentChannelState)
 
 
 def _delegation_call(requirement: RunRequirement) -> bool:
@@ -289,7 +291,7 @@ async def _run_child(
         # The child's latest record: the one its run's stream ended with, or, for a child that did not run, the one
         # retained for it.
         observation.response = response.response
-        return response
+        return replace(response, parent_channel=observation.parent_channel)
 
 
 async def _execute_child(
@@ -1135,6 +1137,7 @@ async def advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             worker_sandbox=target.sandbox,
         )
         state.children.append(child)
+    channel = ParentChannelState()
     # The liveness claim spans the child's run and its settlement, so recovery never takes the child mid-failure.
     async with subagent_liveness(child, runtime_paths):
         if child.result is None:
@@ -1162,6 +1165,7 @@ async def advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
                     approval_calls=child_calls,
                     fresh=fresh,
                 )
+                channel = child_outcome.parent_channel
                 if child_calls is not None and on_event is not None:
                     await _complete_approved_child_tools(
                         previous_state.pending_tools,
@@ -1204,7 +1208,7 @@ async def advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
     # The turn the parent call's answer reaches receives what the child cost.
     receive_subagent_cost(child.delegation_id, child.cost_usd)
     result = resolve_result(
-        _finalize_delegation_output(_child_result_text(child, receipt), output_request),
+        parent_channel_result(channel, _finalize_delegation_output(_child_result_text(child, receipt), output_request)),
         failed=child.status != "completed",
     )
     await after_delegation(

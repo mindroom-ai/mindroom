@@ -23,6 +23,12 @@ from mindroom.background_tasks import (
     run_coroutine_until_complete,
     wait_for_future_until_complete,
 )
+from mindroom.delegation.parent_updates import (
+    PARENT_CHANNEL_KEY,
+    parse_parent_channel,
+    record_parent_update,
+    serialize_parent_channel,
+)
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal import (
     JOB_ENDED_REASON,
@@ -54,6 +60,7 @@ if TYPE_CHECKING:
     from contextlib import AbstractContextManager
 
     from mindroom.constants import RuntimePaths
+    from mindroom.delegation.parent_updates import ParentChannelState, ParentUpdate
     from mindroom.event_journal import EventJournalStore, SavedToolJob, ToolJobStore
     from mindroom.tool_jobs.conversation import ConversationKey
     from mindroom.tool_jobs.execution_authority import JobTool
@@ -888,6 +895,7 @@ class ToolJobRuntime:
         payload: EncodedResultPayload | None = None,
         *,
         accepted: bool = False,
+        parent_channel: ParentChannelState | None = None,
     ) -> None:
         """Durably save the job, with its new or still unsaved payload, then make it current.
 
@@ -898,7 +906,11 @@ class ToolJobRuntime:
             payload = entry.unsaved_payload
 
         async def publish() -> None:
-            job_json, payload_json = await asyncio.to_thread(_encoded, job, payload)
+            channel_patch = (
+                {} if parent_channel is None else {PARENT_CHANNEL_KEY: serialize_parent_channel(parent_channel)}
+            )
+            snapshot = replace(job, adapter=job.adapter | channel_patch) if channel_patch else job
+            job_json, payload_json = await asyncio.to_thread(_encoded, snapshot, payload)
             if accepted:
                 await self._store.accept(job.job_id, job_json)
             else:
@@ -908,6 +920,8 @@ class ToolJobRuntime:
                     payload_json,
                     approval_end_reason=_approval_end_reason(entry, job),
                 )
+            # Preserve the exact adapter mapping the live operation owns, but only after the save lands.
+            job.adapter.update(channel_patch)
             self._apply_published(entry, job)
             self.changed.set()
 
@@ -1198,6 +1212,36 @@ class ToolJobRuntime:
         """Recognize exact accepted adapter ownership even if its former waiter was cancelled."""
         entry = self._entries.get(job_id)
         return entry is not None and entry.job.adapter is adapter and entry.task is not None
+
+    async def record_parent_update(
+        self,
+        job_id: str,
+        *,
+        delegation_id: str,
+        message: str,
+        attachment_ids: Sequence[str],
+        kind: Literal["update", "blocker"],
+    ) -> ParentUpdate | None:
+        """Persist a notification only on the active job of this exact child turn."""
+        async with self._lock:
+            entry = self._live.get(job_id)
+            if (
+                entry is None
+                or entry.job.status not in _RUNNING_STATUSES
+                or entry.job.depth != 0
+                or is_workflow_node_job(entry.job)
+                or job_delegation_id_from_payload(entry.job.kind, entry.job.adapter) != delegation_id
+            ):
+                return None
+            state, update = record_parent_update(
+                parse_parent_channel(entry.job.adapter.get(PARENT_CHANNEL_KEY)),
+                message=message,
+                attachment_ids=attachment_ids,
+                kind=kind,
+                created_at=datetime.now(UTC).isoformat(),
+            )
+            await self._publish(entry, entry.job, parent_channel=state)
+            return update
 
     async def set_awaiting_approval(self, job_id: str, *, awaiting: bool) -> None:
         """Publish whether a running job waits for human decisions on the approval cards it posted."""

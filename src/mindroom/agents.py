@@ -36,6 +36,7 @@ from mindroom.config.resolution import memory_backend
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.computer_announcement import computer_announcement_middleware
 from mindroom.custom_tools.job import JobTools
+from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
 from mindroom.delegation.personas import (
@@ -1426,6 +1427,14 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     )
     if controls is not None:
         entries.append(_job_controls_entry(controls))
+    parent_tools = SubagentParentTools.build(enabled=not disable_runtime_capabilities and not sandboxed)
+    if parent_tools is not None:
+        adapted = adapt_toolkit(parent_tools, key=parent_tools.name)
+        if tool_function_filter is not None:
+            adapted = _keep_functions(adapted, tool_function_filter)
+        if adapted.functions:
+            entries.append(_ToolkitEntry(adapted=adapted, toolkit=parent_tools))
+            local_tool_names.append(parent_tools.name)
     peer_tools = WorkflowPeerTools.build(enabled=not disable_runtime_capabilities and not sandboxed)
     if peer_tools is not None:
         peer_adapted = adapt_toolkit(peer_tools, key=peer_tools.name)

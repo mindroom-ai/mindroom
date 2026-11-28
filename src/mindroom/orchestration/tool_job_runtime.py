@@ -16,6 +16,7 @@ from mindroom.constants import CONVERSATION_CONTENT_KEY, EXACT_MENTIONS_KEY
 from mindroom.contacts.parties import remote_target
 from mindroom.contacts.turns import contact_room
 from mindroom.custom_tools.job import JobTools
+from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.custom_tools.workflow import continued_workflow_job, stopped_workflow_job
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
 from mindroom.delegation.background import delegation_child, reconcile_delegation
@@ -452,10 +453,15 @@ class ToolJobRuntimeCoordinator:
             requester_id=owner.requester_id,
             requester_access=requester_access,
         )
-        if isinstance(tool.toolkit, WorkflowPeerTools):
-            # Runtime-attached to a workflow child; authorize by its bound run and node instead of config tools.
+        if isinstance(tool.toolkit, WorkflowPeerTools | SubagentParentTools):
+            # Runtime-attached to a live child; authorize its binding instead of config tools.
             if not (agent_configured and tool.toolkit.matches_caller(owner)):
-                _refuse_execution(owner, tool, constructed_toolkit=constructed_name, reason="workflow_peer_mismatch")
+                reason = (
+                    "workflow_peer_mismatch"
+                    if isinstance(tool.toolkit, WorkflowPeerTools)
+                    else "subagent_parent_mismatch"
+                )
+                _refuse_execution(owner, tool, constructed_toolkit=constructed_name, reason=reason)
             if caller_failure is not None:
                 _refuse_execution(owner, tool, constructed_toolkit=constructed_name, reason=caller_failure)
             return

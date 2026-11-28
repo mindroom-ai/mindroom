@@ -31,6 +31,7 @@ from mindroom.delegation.audit import (
     start_child_record,
 )
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost, stored_receipts
+from mindroom.delegation.parent_updates import ParentChannelState
 from mindroom.delegation.personas import caller_toolkit_names
 from mindroom.delegation.records import DelegationRecordLimitError
 from mindroom.delegation.sessions import reserve_subagent_turn, update_subagent_turn, update_subagent_turn_sync
@@ -98,6 +99,7 @@ class ChildRunObservation:
     child: DelegationChild
     audit: ChildAudit
     parent: ChildRunObservation | None = None
+    parent_channel: ParentChannelState = field(default_factory=ParentChannelState)
     response: RunRecord | None = None
     # The live record of the child's own run that last reached a request, in which the loop counts each request that
     # ends, a cut-off one too; what an attempt that hands over no terminal record, such as a cancelled one, used is
@@ -181,6 +183,7 @@ def child_tool_runtime_context(
         turn_id=observation.turn_id,
         parent_turn_id=context.turn_id,
         tool_calls_shown=False,
+        runtime_attachment_ids=list(context.runtime_attachment_ids),
     )
 
 
