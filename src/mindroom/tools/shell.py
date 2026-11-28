@@ -318,15 +318,23 @@ def _shell_subprocess_args(args: list[str], env: dict[str, str]) -> list[str]:
     return adjusted_args
 
 
-def _shell_log_root_writable(root: Path) -> bool:
-    """Check the workspace and any existing log directories without creating them."""
+def _shell_directory_writable(directory: Path) -> bool:
+    """Check whether a directory allows writes without creating anything."""
     try:
-        for directory in (root, root / ".mindroom", root / ".mindroom" / "shell"):
-            if directory != root and not directory.exists():
+        if not directory.is_dir() or not os.access(directory, os.W_OK):
+            return False
+        return not (hasattr(os, "statvfs") and os.statvfs(directory).f_flag & getattr(os, "ST_RDONLY", 0))
+    except OSError:
+        return False
+
+
+def _shell_log_dirs_writable(root: Path) -> bool:
+    """Check existing background log directories below a writable workspace."""
+    try:
+        for directory in (root / ".mindroom", root / ".mindroom" / "shell"):
+            if not directory.exists():
                 break
-            if not directory.is_dir() or not os.access(directory, os.W_OK):
-                return False
-            if hasattr(os, "statvfs") and os.statvfs(directory).f_flag & getattr(os, "ST_RDONLY", 0):
+            if not _shell_directory_writable(directory):
                 return False
     except OSError:
         return False
@@ -732,16 +740,14 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 return refused
             argv = _shell_subprocess_args(command_args, subprocess_env)
             log_root = self._resolved_workspace_dir or self._resolved_base_dir
-            read_only = mount_read_only or (log_root is not None and not _shell_log_root_writable(log_root))
+            read_only = mount_read_only or (log_root is not None and not _shell_directory_writable(log_root))
             output_destination, spill_policy = _shell_output_policies(allow_spill=not read_only)
             scope = current_shell_background_scope()
             wait_limit = default_run_timeout_seconds()
             bg_scope = scope if scope is not None and (timeout is None or timeout > wait_limit) else None
-            result = await self._command_runner(
-                bg_scope=bg_scope,
-                timeout=timeout,
-                log_root=None if read_only else log_root,
-            )(
+            if read_only or (bg_scope is not None and log_root is not None and not _shell_log_dirs_writable(log_root)):
+                log_root = None
+            result = await self._command_runner(bg_scope=bg_scope, timeout=timeout, log_root=log_root)(
                 argv=argv,
                 env=subprocess_env,
                 cwd=cwd,
