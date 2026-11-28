@@ -4547,7 +4547,6 @@ visibility = [
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.native",
     "mindroom.history.request_messages",
-    "mindroom.history.request_size",
     "mindroom.history.runtime",
     "mindroom.history.storage",
 ]
@@ -4625,7 +4624,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.history.request_size"
 depends_on = [
-    "mindroom.history.tool_pruning",
     "mindroom.history.native",
     "mindroom.history.request_messages",
     "mindroom.llm",

@@ -14,7 +14,7 @@ from mindroom.config.models import CompactionConfig
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.replay import prompt_visible_history, scope_visible_runs
 from mindroom.history.request_size import RequestSizer
-from mindroom.history.runtime import prepare_scope_history
+from mindroom.history.runtime import finalize_history_preparation, prepare_scope_history
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.storage import (
     read_scope_state,
@@ -120,9 +120,7 @@ def test_rendering_is_utf8_bounded_versioned_and_idempotent() -> None:
     assert pruned == replace(
         raw,
         compressed_content=None,
-        content=(
-            "[Earlier tool output omitted from replay (2,048 bytes; error). Re-run the tool if you need the full output.]"
-        ),
+        content="[Earlier tool output omitted from replay (2,048 bytes; error).]",
     )
     assert apply_pruned_tool_outputs([pruned], {raw.id: _VERSION})[0] is pruned
     assert apply_pruned_tool_outputs([raw], {raw.id: _VERSION + 1})[0] is raw
@@ -244,10 +242,12 @@ def _scope(
     guard: str = "",
     model: ScriptedModel | None = None,
     newest: RunRecord | None = None,
+    older_report: int | None = None,
+    compaction: CompactionConfig | None = None,
 ) -> _Scope:
     config, paths = _make_config(
         tmp_path,
-        defaults_compaction=CompactionConfig(threshold_tokens=trigger, reserve_tokens=500),
+        defaults_compaction=compaction or CompactionConfig(threshold_tokens=trigger, reserve_tokens=500),
         num_history_runs=2 if guard == "limited" else None,
     )
     store = create_session_storage("test_agent", config, paths, execution_identity=None)
@@ -268,8 +268,13 @@ def _scope(
     for message in (*older.messages, *newest.messages):
         message.created_at = clock - age
     session = _session("session-1", runs=[older, newest])
-    request = scope.request(session)
-    stamp_request_identity(newest.messages[-1], scope.model, replace(request, messages=request.messages[:-2]))
+    if older_report is not None:
+        older.messages[-1].metrics = MessageMetrics(tokens=TokenCounts(input_tokens=older_report))
+    for run in (older, newest):
+        answer_message = run.messages[-1]
+        request = scope.request(session)
+        index = next(i for i, message in enumerate(request.messages) if message.id == answer_message.id)
+        stamp_request_identity(answer_message, scope.model, replace(request, messages=request.messages[:index]))
     if guard == "unverified":
         scope.frame = request_frame("Question C", system="Changed system")
     if guard == "paused":
@@ -408,32 +413,47 @@ async def test_pre_reply_tier1_commits_only_if_automatic_compaction_is_avoided(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["warm", "cold", "cold then Tier-1"])
+@pytest.mark.parametrize("mode", ["warm", "cold", "cold then Tier-1", "older anchor"])
 async def test_pre_reply_pruning_credits_only_local_savings_when_it_loses_reported_usage(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
 ) -> None:
     """A 487-token cut still leaves 9,716 tokens, not the 3,043-token local estimate."""
-    cold = mode != "warm"
+    cold = mode in {"cold", "cold then Tier-1"}
+    older_anchor = mode == "older anchor"
     results = (
         (_result("tier1-only"), _result("b"), _result("recent", "Keep this"))
-        if mode == "cold then Tier-1"
+        if mode in {"cold then Tier-1", "older anchor"}
         else (_result("b"),)
     )
     newest = _run("b", *results)
     newest.messages[-1].metrics = MessageMetrics(tokens=TokenCounts(input_tokens=10_000))
     scope = _scope(
         tmp_path,
-        size=2048,
+        size=2047 if older_anchor else 2048,
         age=400 if cold else 0,
         trigger=9000,
-        model=PruningBudgetModel([answer("Summary")]),
+        model=PruningBudgetModel([answer("Summary")], result_id="tier1-only" if older_anchor else "a"),
         newest=newest,
+        older_report=3000 if older_anchor else None,
     )
     scope.inputs = replace(scope.inputs, execution_plan=replace(scope.inputs.execution_plan, limit_tokens=9000))
-    probe = scope.request(scope.reload())
-    assert RequestSizer(scope.model, None).size(probe, now=scope.clock).tokens == 10_203
+    session = scope.reload()
+    probe = scope.request(session)
+    sizer = RequestSizer(scope.model, None)
+    before = sizer.size(probe, now=scope.clock)
+    assert before.tokens == 10_203
+    if older_anchor:
+        ids = select_pre_reply_tier1_prune_ids(scope_visible_runs(session), already_pruned={})
+        assert ids == ("tier1-only",)
+        rewritten = replace(probe, messages=apply_pruned_tool_outputs(probe.messages, dict.fromkeys(ids, _VERSION)))
+        after = sizer.size(rewritten, now=scope.clock)
+        assert before.anchor_index is not None
+        assert probe.messages[before.anchor_index].content == "Answer b"
+        assert after.anchor_index is not None
+        assert rewritten.messages[after.anchor_index].content == "Answer a"
+        assert after.tokens == 3203
     install_model_providers(monkeypatch, {"default": scope.model})
     xml_summary = AsyncMock(return_value="Cold summary")
     monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", xml_summary)
@@ -448,7 +468,40 @@ async def test_pre_reply_pruning_credits_only_local_savings_when_it_loses_report
     else:
         xml_summary.assert_not_called()
         [fork_request] = scope.model.requests
-        assert any(m.id == "a" and m.content == "A" * 2048 for m in fork_request.messages)
+        assert any(
+            m.id == ("tier1-only" if older_anchor else "a") and m.content == (_RESULT if older_anchor else "A" * 2048)
+            for m in fork_request.messages
+        )
+
+
+@pytest.mark.asyncio
+async def test_cold_pruning_preserves_reported_budget_for_replay_fitting_without_compaction(tmp_path: Path) -> None:
+    """Losing a report anchor to pruning must not make oversized history look safe to replay."""
+    newest = _run("b", _result("b"))
+    newest.messages[-1].metrics = MessageMetrics(tokens=TokenCounts(input_tokens=10_000))
+    scope = _scope(
+        tmp_path,
+        age=400,
+        model=PruningBudgetModel([]),
+        newest=newest,
+        compaction=CompactionConfig(enabled=False, replay_window_tokens=9500, reserve_tokens=500),
+    )
+    prepared = await scope.prepare()
+    assert prepared.compaction_decision.reason == "auto_disabled"
+    assert prepared.compaction_decision.limit_tokens == 9000
+    saved = scope.reload()
+    assert read_scope_state(saved).pruned_tool_output_map() == {"a": _VERSION}
+    local = RequestSizer(scope.model, None).size(scope.request(saved), now=scope.clock)
+    assert (local.tokens, local.reported, local.anchor_index) == (3043, False, None)
+
+    final = finalize_history_preparation(prepared_scope_history=prepared, frame=scope.frame, pipeline_timing=None)
+    assert final.replays_persisted_history
+    assert final.replay_plan is not None
+    assert (final.replay_plan.mode, final.replay_plan.num_history_runs) == ("limited", 1)
+    size = prepared.request_size
+    assert size is not None
+    assert (size.tokens, size.reported, size.anchor_index, size.answered_at) == (9716, True, None, None)
+    assert (size.cache.status, size.cache.anchor_index) == (PromptCacheStatus.COLD, None)
 
 
 @pytest.mark.asyncio

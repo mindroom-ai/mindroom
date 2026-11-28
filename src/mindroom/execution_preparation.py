@@ -906,6 +906,7 @@ async def _prepare_execution_context_common(
         compaction_lifecycle=compaction_lifecycle,
         pipeline_timing=pipeline_timing,
         allow_native_compaction=ctx.scheduled_history_budget is None,
+        allow_tool_output_pruning=ctx.scheduled_history_budget is None,
     )
     raw_final_messages, unseen_event_ids = turn_messages(
         await run_blocking_until_complete(_scope_seen_event_ids, scope_context)

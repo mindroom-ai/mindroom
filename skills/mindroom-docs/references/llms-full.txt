@@ -3732,7 +3732,7 @@ An agent or team that leaves both `num_history_runs` and `num_history_messages` 
 History replay is unlimited only when the inherited values are also `null`.
 Each turn's context, such as retrieved memories, `persist=False` enrichment, and the note telling the agent how a tool approval was decided, replays with that turn until compaction, except under `num_history_messages`, which counts and replays only conversation messages.
 Text compaction summaries leave that context out, while a [native compaction](#native-compaction) summary can include it, and so can a later text summary that starts from a Claude checkpoint.
-Tool results replay unchanged.
+Tool results replay unchanged unless [large earlier results are pruned](#compacted-history-and-redaction).
 
 ## Context Window
 

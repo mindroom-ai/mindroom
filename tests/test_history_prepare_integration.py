@@ -38,6 +38,7 @@ from mindroom.history.request_messages import TurnMessages
 from mindroom.history.session_context import ScopeSessionContext, load_scope_session
 from mindroom.history.storage import (
     read_scope_seen_event_ids,
+    read_scope_state,
     with_force_compaction,
 )
 from mindroom.history.summary_input import build_summary_input
@@ -64,7 +65,7 @@ from tests.conftest import (
     prepare_agent_and_prompt_for_test,
     seed_session,
 )
-from tests.fakes.scripted_model import ScriptedModel, answer
+from tests.fakes.scripted_model import ScriptedModel, answer, tool_call
 from tests.fakes.token_counter import quarter_tokens
 from tests.history_helpers import (
     _ALL_HISTORY_SETTINGS,
@@ -77,6 +78,7 @@ from tests.history_helpers import (
     stored_turn,
 )
 from tests.identity_helpers import persist_entity_accounts
+from tests.providers.openai_family_support import responses_adapter
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
@@ -1153,6 +1155,52 @@ async def test_prepare_agent_and_prompt_reads_seen_ids_off_the_event_loop(tmp_pa
 
     assert len(reading_threads) == 2
     assert loop_thread not in reading_threads
+
+
+@pytest.mark.asyncio
+async def test_scheduled_turn_without_history_does_not_prune_a_cold_native_scope(
+    tmp_path: Path,
+    provider: _Provider,
+) -> None:
+    config, paths = _make_config(
+        tmp_path,
+        defaults_compaction=CompactionConfig(threshold_tokens=30_000, reserve_tokens=500),
+    )
+    provider.model.native_history_route = responses_adapter(tmp_path, store=False).native_history_route
+    result = Message(role="tool", content="x" * 8000, tool_name="read_file", tool_call_id="read-old")
+    old = _completed_run(
+        "old",
+        messages=[
+            Message(role="user", content="Read the old file"),
+            Message(role="assistant", tool_calls=[tool_call("read_file", "read-old", path="old.txt")]),
+            result,
+            Message(role="assistant", content="Read it"),
+        ],
+    )
+    recent = _completed_run("recent")
+    for message in (*old.messages, *recent.messages):
+        message.created_at = int(time.time()) - 400
+    storage = create_session_storage("test_agent", config, paths, execution_identity=None)
+    seed_session(storage, _session("session-1", runs=[old, recent]))
+    ctx = make_turn_context("test_agent", session_id="session-1")
+    scheduled = replace(
+        ctx,
+        prompt="Scheduled prompt",
+        scheduled_history_budget=ScheduledHistoryBudget(limit=0, source_event_id="$schedule"),
+    )
+    with _no_memory():
+        assert (await ai_response(scheduled, paths, config)).text == "ok"
+        [sent] = provider.model.requests
+        assert sent.native_compaction is None
+        assert not any(message.from_history for message in sent.messages)
+        session = storage.load_session("session-1")
+        assert session is not None
+        assert not read_scope_state(session).pruned_tool_outputs
+
+        assert (await ai_response(replace(ctx, prompt="Ordinary prompt"), paths, config)).text == "ok"
+    [_, ordinary] = provider.model.requests
+    assert ordinary.native_compaction is not None
+    assert any(message.id == result.id and message.content == result.content for message in ordinary.messages)
 
 
 @pytest.mark.asyncio

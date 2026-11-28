@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING
 
 from mindroom.history.native import with_native_history
 from mindroom.history.request_messages import request_layout
-from mindroom.history.tool_pruning import effective_pruned_tokens
 from mindroom.llm.prompt_cache import (
     PromptCacheState,
     PromptCacheStatus,
@@ -63,7 +62,11 @@ class RequestFrame:
 
 @dataclass(frozen=True, slots=True)
 class RequestSize:
-    """One request's size, and whether a provider's reported size of the request it extends anchors it."""
+    """Size and cache assessment for one request.
+
+    ``reported`` means the count uses provider usage, even if adjusted by estimated pruning savings. Only a
+    directly matching usage report sets ``anchor_index`` and its timestamp (when known) as ``answered_at``.
+    """
 
     tokens: int
     reported: bool
@@ -110,19 +113,14 @@ class RequestSizer:
         )
 
     def size_after_pruning(self, original: ModelRequest, before: RequestSize, pruned: ModelRequest) -> RequestSize:
-        """Size a pruned request without mistaking the loss of a usage anchor for token savings."""
+        """Size a pruned request without crediting a lost or older usage anchor as savings."""
         after = self.size(pruned)
-        if not before.reported or after.reported:
-            return after
-        return replace(
-            after,
-            tokens=effective_pruned_tokens(
-                before=before,
-                after=after,
-                estimated_before=self.model.request_tokens(original),
-                estimated_after=after.tokens,  # The unanchored size is already the full route estimate.
-            ),
-        )
+        if before.reported and (not after.reported or after.anchor_index != before.anchor_index):
+            estimated_saved = max(0, self.model.request_tokens(original) - self.model.request_tokens(pruned))
+            effective = max(after.tokens, before.tokens - estimated_saved)
+            if effective > after.tokens:
+                return replace(after, tokens=effective, reported=True, anchor_index=None, answered_at=None)
+        return after
 
     def _anchor(self, request: ModelRequest, prefixes: Sequence[str | None], boundary: int) -> tuple[int, int] | None:
         """Return the index and reported size of the latest answer whose request ``request`` extends.

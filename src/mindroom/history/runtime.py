@@ -300,6 +300,7 @@ async def _size_scope_replay(
     resolved_inputs: HistoryPreparationInputs,
     native_history: NativeHistory | None,
     static_tokens: int,
+    allow_tool_output_pruning: bool,
 ) -> _SizedScopeReplay:
     """Size the provisional request, committing only the tool-output projections it will send."""
     session = scope_context.session
@@ -310,11 +311,13 @@ async def _size_scope_replay(
     probe_request = request(history=project(), native=native_history)
     # Large provider projections spend seconds in tokenizers that release the GIL.
     request_size = await asyncio.to_thread(sizer.size, probe_request)
+    # Both pruning passes measure savings from the same unpruned request and its usage evidence.
     sizing_basis = (probe_request, request_size)
     native_route = native_history_route(native_history)
     strict_thinking = sizer.model.capabilities.strict_thinking_prefix
     can_prune = (
-        resolved_inputs.history_settings.replays_whole_history
+        allow_tool_output_pruning
+        and resolved_inputs.history_settings.replays_whole_history
         and not state.force_compact_before_next_run
         and not has_paused_run(session.runs)
         and (strict_thinking is None or not strict_thinking(probe_request))
@@ -341,9 +344,6 @@ async def _size_scope_replay(
         pruned = await persist(ids)
         probe_request = request(history=project(), native=native_history)
         sized = await asyncio.to_thread(sizer.size_after_pruning, *sizing_basis, probe_request)
-        # A following Tier-1 trial must still credit only the real savings from the pre-pruning usage anchor.
-        if sized.reported:
-            sizing_basis = (probe_request, sized)
         log_tool_output_pruning("Cold-turn tool output pruning", scope_context.scope, len(ids), request_size, sized)
         request_size = sized
     summary_tokens = await asyncio.to_thread(estimate_summary_tokens, session, sizer.model)
@@ -404,6 +404,7 @@ async def prepare_scope_history(
     compaction_lifecycle: CompactionLifecycle | None,
     pipeline_timing: DispatchPipelineTiming | None,
     allow_native_compaction: bool,
+    allow_tool_output_pruning: bool = True,
 ) -> PreparedScopeHistory:
     """Prepare durable scope history before final replay planning; ``sizer`` sizes the run's requests.
 
@@ -456,6 +457,7 @@ async def prepare_scope_history(
         resolved_inputs=resolved_inputs,
         native_history=native_history,
         static_tokens=static_tokens,
+        allow_tool_output_pruning=allow_tool_output_pruning,
     )
     native_history, request_size, compaction_decision = sized.native_history, sized.size, sized.decision
     compaction_reply_outcome: CompactionReplyOutcome = "none"
@@ -940,8 +942,8 @@ def _fitting_history_budget(
 ) -> int:
     """Return the most history, in estimate units, a trimmed replay may keep beside ``static_tokens`` within ``limit``.
 
-    Trimming sizes candidate replays by estimate. When the provider's count of this conversation (``history_tokens``,
-    reported) shows the estimate undercounts by ``history_tokens / estimated_history_tokens``, the budget shrinks into
+    Trimming sizes candidate replays by estimate. When a provider-derived ``history_tokens`` (``reported``) shows
+    the estimate undercounts by ``history_tokens / estimated_history_tokens``, the budget shrinks into
     the estimate's units; it never widens, since that ratio fits the whole history and the newest runs trimming keeps
     may overcount less. A static part at or over the limit leaves no room.
     """

@@ -2025,7 +2025,7 @@ class _RecordingSizer(RequestSizer):
 
     def size(self, request: ModelRequest, *, now: float | None = None) -> RequestSize:
         self.sized.append(request)
-        return super().size(request, now=now)
+        return RequestSizer.size(self, request, now=now)
 
 
 class _AnswerHeavyModel(ScriptedModel):

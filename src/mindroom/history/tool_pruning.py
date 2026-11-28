@@ -13,7 +13,6 @@ from mindroom.shell.spill_receipt import SHELL_RESULT_HEADER, extract_shell_spil
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
 
-    from mindroom.history.request_size import RequestSize
     from mindroom.llm.messages import Message
     from mindroom.llm.runs import AnyRunRecord
 
@@ -21,7 +20,6 @@ __all__ = [
     "PRUNED_TOOL_OUTPUT_VERSION",
     "TOOL_OUTPUT_PRUNE_MIN_BYTES",
     "apply_pruned_tool_outputs",
-    "effective_pruned_tokens",
     "has_paused_run",
     "is_prunable_tool_output",
     "live_tool_output_ids",
@@ -93,7 +91,7 @@ def render_pruned_tool_output(
             " — inspect in parts with read_file if needed.]"
         )
     error = "; error" if message.tool_call_error else ""
-    return f"{_PLACEHOLDER}{size:,} bytes{error}). Re-run the tool if you need the full output.]"
+    return f"{_PLACEHOLDER}{size:,} bytes{error}).]"
 
 
 def apply_pruned_tool_outputs(messages: Sequence[Message], pruned_versions: Mapping[str, int]) -> list[Message]:
@@ -161,19 +159,6 @@ def select_mid_turn_tier1_prune_ids(
 def live_tool_output_ids(visible_runs: Sequence[AnyRunRecord]) -> set[str]:
     """Return the ids that can still replay as tool results in the visible conversation."""
     return {message.id for run in visible_runs for message in run.messages if message.role == "tool"}
-
-
-def effective_pruned_tokens(
-    *,
-    before: RequestSize,
-    after: RequestSize,
-    estimated_before: int,
-    estimated_after: int,
-) -> int:
-    """When pruning loses the usage anchor, credit only the savings estimated by the same route."""
-    if before.reported and not after.reported:
-        return max(after.tokens, before.tokens - max(0, estimated_before - estimated_after))
-    return after.tokens
 
 
 def tier1_pruning_avoids_compaction(
