@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import bind_mcp_server_manager
@@ -49,7 +49,7 @@ async def test_mcp_fake_stdio_server_end_to_end(tmp_path: Path) -> None:
     )
 
     runtime_paths = _runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "mcp_servers": {

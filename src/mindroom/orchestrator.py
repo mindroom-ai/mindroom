@@ -34,6 +34,7 @@ from mindroom.background_tasks import (
     wait_for_background_tasks,
 )
 from mindroom.budgets.monitor import BudgetMonitor
+from mindroom.config.runtime import validate_tool_registry
 from mindroom.constants import ROUTER_AGENT_NAME, tracking_dir
 from mindroom.delegation.recovery import cancel_approval_delegations
 from mindroom.desktop.identity import controller_identity_for_live_bot
@@ -963,7 +964,7 @@ class _MultiAgentOrchestrator:
                 try:
                     generation = prepare_plugins(config, self.runtime_paths)
                     try:
-                        config.validate_tool_registry(ConfigPlugins.of(generation, config, self.runtime_paths).tools)
+                        validate_tool_registry(config, ConfigPlugins.of(generation, config, self.runtime_paths).tools)
                     except BaseException:
                         dispose_plugins(generation)
                         raise

@@ -14,7 +14,8 @@ import httpx
 import pytest
 from bs4 import BeautifulSoup
 
-from mindroom.config.main import Config, ConfigRuntimeValidationError
+from mindroom.config.main import ConfigRuntimeValidationError
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.website import (
     _MAX_PAGE_BYTES,
@@ -539,7 +540,7 @@ def test_a_retired_knowledge_option_fails_config_load_and_says_to_remove_it(tmp_
     runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
 
     with pytest.raises(ConfigRuntimeValidationError) as exc_info:
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             {
                 "models": {"default": {"provider": "openai", "id": "test-model"}},
                 "agents": {"researcher": {"display_name": "Researcher", "tools": [{"website": {"knowledge": "docs"}}]}},

@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 import pytest
 
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths, workspace_home_identity_env
 from mindroom.path_confinement import MAX_READ_BYTES
 from mindroom.shell.background_log import BackgroundLogPolicy, open_background_log
@@ -96,7 +96,7 @@ def _get_toolkit(tmp_path: Path) -> Toolkit:
 def _shell_for_config(tmp_path: Path, defaults: dict[str, object]) -> Toolkit:
     """Build the shell for a config with these ``defaults``, placed where the sandbox settings place it."""
     runtime_paths = _make_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime({"defaults": defaults}, runtime_paths)
+    config = validate_config_with_runtime({"defaults": defaults}, runtime_paths)
     return get_tool_by_name(
         "shell",
         runtime_paths,

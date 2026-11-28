@@ -16,7 +16,7 @@ from mindroom import orchestrator as orchestrator_module
 from mindroom.api import main as api_main
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot import AgentBot
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ROUTER_AGENT_NAME, resolve_runtime_paths
 from mindroom.integrations import unbind_integrations
 from mindroom.mcp.manager import MCPServerManager
@@ -31,6 +31,7 @@ from tests.identity_helpers import persist_entity_accounts
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
 
@@ -39,7 +40,7 @@ def _runtime_paths(tmp_path: Path) -> RuntimePaths:
 
 
 def _config(tmp_path: Path, *, tool_name: str = "mcp_demo", command: str = "npx", required: bool = False) -> Config:
-    return Config.validate_with_runtime(
+    return validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "server_emoji": {"enabled": True},
@@ -90,7 +91,7 @@ def _config_with_code_agent(
     }
     if external_trigger_policy is not None:
         payload["external_trigger_policy"] = external_trigger_policy
-    return Config.validate_with_runtime(
+    return validate_config_with_runtime(
         payload,
         _runtime_paths(tmp_path),
     )
@@ -370,7 +371,7 @@ async def test_handle_mcp_catalog_change_replaces_only_dependent_entities(tmp_pa
 async def test_unreferenced_mcp_catalog_change_skips_response_drain(tmp_path: Path) -> None:
     """A configured server with no dependents should not wait for unrelated responses."""
     runtime_paths = _runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "mcp_servers": {
@@ -828,7 +829,7 @@ async def test_unreferenced_mcp_catalog_change_does_not_absorb_later_changes(tmp
 async def test_handle_mcp_catalog_change_serializes_overlapping_restarts(tmp_path: Path) -> None:
     """Do not run overlapping restart cycles when multiple MCP servers hit the same entity."""
     runtime_paths = _runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "mcp_servers": {
@@ -895,7 +896,7 @@ async def test_update_config_removes_and_stops_entities_before_publishing_and_sy
         orchestrator,
         {name: MagicMock(spec=AgentBot, running=False) for name in (ROUTER_AGENT_NAME, "code", "plain")},
     )
-    updated_config = Config.validate_with_runtime(
+    updated_config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "server_emoji": {"enabled": True},
@@ -968,7 +969,7 @@ async def test_reload_restarts_refreshed_mcp_dependents_inline_only_after_a_drai
 ) -> None:
     """A reload that may run during replies leaves catalog-refresh restarts to the drained MCP path."""
     current_config = _config(tmp_path)
-    new_config = Config.validate_with_runtime(
+    new_config = validate_config_with_runtime(
         {**current_config.authored_model_dump(), **changes},
         _runtime_paths(tmp_path),
     )

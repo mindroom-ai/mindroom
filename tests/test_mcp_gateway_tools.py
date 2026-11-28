@@ -22,6 +22,7 @@ from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
 from mindroom.config.models import EffectiveToolConfig, ToolConfigEntry, lazy_loading_prohibited_reason
 from mindroom.config.plugin import PluginEntryConfig
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.credentials.manager import get_runtime_credentials_manager, save_scoped_credentials
 from mindroom.hooks import HookRegistry, ToolAfterCallContext, ToolBeforeCallContext, ToolEnvironmentContext, hook
 from mindroom.mcp.config import MCPServerConfig
@@ -218,7 +219,7 @@ async def test_egress_credentials_is_offered_only_while_the_broker_is_on(tmp_pat
             "MINDROOM_EGRESS_BROKER_PORT": "8768" if broker_on else "off",
         },
     )
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "defaults": {"tools": []},
             "models": {"default": {"provider": "ollama", "id": "test-model"}},

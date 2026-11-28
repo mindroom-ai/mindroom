@@ -17,8 +17,9 @@ from mindroom.api import config_lifecycle as api_config_lifecycle
 from mindroom.api.main import initialize_api_app
 from mindroom.config.agent import AgentConfig
 from mindroom.config.load_attempt import load_config_attempt
-from mindroom.config.main import Config, load_config
+from mindroom.config.main import Config
 from mindroom.config.reload_status import ConfigReloadStatus
+from mindroom.config.runtime import load_config
 from mindroom.config.yaml_includes import source_files_fingerprint
 from mindroom.orchestration.config_lifecycle import _ReplacementDrainState
 from mindroom.orchestration.runtime import create_logged_task

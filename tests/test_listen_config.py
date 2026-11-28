@@ -11,6 +11,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.contacts import CONTACT_CONTROL_TOOLS
 from mindroom.config.listening import ListenConfig
 from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from tests.conftest import test_runtime_paths
 
 if TYPE_CHECKING:
@@ -69,18 +70,18 @@ def test_listen_unknown_tool_rejected(tmp_path: Path) -> None:
     """An explicit tool that is no toolkit fails, as an unknown entry of ``tools:`` does."""
     runtime_paths = test_runtime_paths(tmp_path)
     with pytest.raises(ValueError, match=r"listen\.tools\[1\]\.not_a_tool: Unknown tool 'not_a_tool'"):
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             _config({"rooms": ["lobby"], "tools": ["memory", "not_a_tool.run"]}),
             runtime_paths,
         )
 
-    Config.validate_with_runtime(_config({"rooms": ["lobby"], "tools": ["memory"]}), runtime_paths)
+    validate_config_with_runtime(_config({"rooms": ["lobby"], "tools": ["memory"]}), runtime_paths)
 
 
 def test_listen_unknown_room_rejected(tmp_path: Path) -> None:
     """A listened room resolves as ``room_thread_modes`` rooms do, so an outside alias fails."""
     with pytest.raises(ValueError, match=r"agents\.scribe\.listen\.rooms -> #elsewhere:example\.org"):
-        Config.validate_with_runtime(_config({"rooms": ["#elsewhere:example.org"]}), test_runtime_paths(tmp_path))
+        validate_config_with_runtime(_config({"rooms": ["#elsewhere:example.org"]}), test_runtime_paths(tmp_path))
 
 
 def test_listen_rooms_required() -> None:
@@ -103,7 +104,7 @@ def test_listen_matrix_message_rejected(tmp_path: Path) -> None:
         ValueError,
         match=r"listen\.tools\[1\]\.matrix_message: Tool 'matrix_message' posts to the room, which a silent turn never does",
     ):
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             _config(
                 {"rooms": ["lobby"], "tools": ["react", "matrix_message.send_message"]},
                 ("react", "matrix_message"),
@@ -116,7 +117,7 @@ def test_listen_matrix_message_rejected(tmp_path: Path) -> None:
 def test_listen_control_tools_rejected(tmp_path: Path, tool: str) -> None:
     """A tool that acts with the agent's authority beyond the room, such as delegating to a child, is refused."""
     with pytest.raises(ValueError, match=rf"listen\.tools\[1\]\.{tool}: Tool '{tool}' acts with the agent's authority"):
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             _config({"rooms": ["lobby"], "tools": ["react", tool]}),
             test_runtime_paths(tmp_path),
         )
@@ -125,7 +126,7 @@ def test_listen_control_tools_rejected(tmp_path: Path, tool: str) -> None:
 def test_listen_preset_rejected(tmp_path: Path) -> None:
     """A preset would offer nothing, as a silent turn keeps only exact tool names, so it is refused."""
     with pytest.raises(ValueError, match=r"listen\.tools\[1\]\.openclaw_compat: Tool 'openclaw_compat' is a preset"):
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             _config({"rooms": ["lobby"], "tools": ["react", "openclaw_compat"]}),
             test_runtime_paths(tmp_path),
         )
@@ -165,7 +166,7 @@ def test_listen_tool_outside_agent_tools_rejected(
 ) -> None:
     """A silent turn only narrows the agent's own tools, so a listen tool the agent lacks fails, the default ones too."""
     with pytest.raises(ValueError, match=rejected):
-        Config.validate_with_runtime(_config(listen, tools), test_runtime_paths(tmp_path))
+        validate_config_with_runtime(_config(listen, tools), test_runtime_paths(tmp_path))
 
 
 def test_listen_misspelled_function_rejected(tmp_path: Path) -> None:
@@ -175,13 +176,13 @@ def test_listen_misspelled_function_rejected(tmp_path: Path) -> None:
         ValueError,
         match=r"listen\.tools\[0\]\.memory\.add_memroy: Tool 'memory' has no function 'add_memroy'",
     ):
-        Config.validate_with_runtime(_config({"rooms": ["lobby"], "tools": ["memory.add_memroy"]}), runtime_paths)
+        validate_config_with_runtime(_config({"rooms": ["lobby"], "tools": ["memory.add_memroy"]}), runtime_paths)
 
-    Config.validate_with_runtime(_config({"rooms": ["lobby"], "tools": ["memory.memory"]}), runtime_paths)
+    validate_config_with_runtime(_config({"rooms": ["lobby"], "tools": ["memory.memory"]}), runtime_paths)
 
 
 def test_listen_default_tools_validate(tmp_path: Path) -> None:
     """The default ``memory`` and ``react`` validate for an agent that has both."""
-    config = Config.validate_with_runtime(_config({"rooms": ["lobby"]}), test_runtime_paths(tmp_path))
+    config = validate_config_with_runtime(_config({"rooms": ["lobby"]}), test_runtime_paths(tmp_path))
     assert config.agents["scribe"].listen is not None
     assert config.agents["scribe"].listen.tools == ["memory", "react"]

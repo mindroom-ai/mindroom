@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from mindroom.api import sandbox_runner
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.llm.media import Audio, File, Image, Video
 from mindroom.llm.media import Audio as OwnedAudio
@@ -56,7 +56,7 @@ async def test_invalid_media_is_a_tool_failure(tmp_path: Path, monkeypatch: pyte
         storage_path=tmp_path / "storage",
         process_env={"MINDROOM_SANDBOX_RUNNER_MODE": "true"},
     )
-    config = Config.validate_with_runtime({}, paths)
+    config = validate_config_with_runtime({}, paths)
     request = sandbox_runner.PreparedSandboxRunnerExecuteRequest(
         tool_name="calculator",
         function_name="calculate",

@@ -294,7 +294,8 @@ Matrix sync callback
 | `worker_computer/provider.py` | Resolves which browser toolkit, if any, gives an agent a worker computer |
 | `worker_computer/worker_browser.py` | Serializes dedicated-worker headless browser calls, retains browser resources, and owns configuration/environment retirement and shutdown cleanup |
 | `agents.py` | `create_agent`: builds one configured agent's toolkits, prompt, model provider, and surface into an `AgentBuild` |
-| `config/` | Pydantic models for YAML config parsing (root model in `config/main.py`) |
+| `config/main.py` | Root Pydantic schema, validation, and serialization without loading providers or building tool registries |
+| `config/runtime.py` | Load authored YAML, expand the agent roster, and validate against providers and tool registries |
 | `config/authored_overrides.py` | Layers authored tool overrides and defines the sentinel that clears an inherited override |
 | `config/resolution.py` | What one agent, team, or scope gets from the config, every inherited value filled in (`resolve_scope`, `resolve_agent`, and one function per fact) |
 | `config/personal_rooms.py` | Opt-in personal-room settings and validation for commands, aliases, and message templates |

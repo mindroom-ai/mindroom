@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from mindroom.config.main import Config, ConfigRuntimeValidationError
+from mindroom.config.main import ConfigRuntimeValidationError
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.tool_system.registry import builtin_tool_registry
 
@@ -32,7 +33,7 @@ def test_retired_tool_points_to_explicit_replacement(tmp_path: Path, name: str, 
         agent["worker_tools"] = [name]
 
     with pytest.raises(ConfigRuntimeValidationError, match=rf"Tool '{name}' was removed; .*{guidance}"):
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             {
                 "models": {"default": {"provider": "openai", "id": "fake-model"}},
                 "defaults": defaults,

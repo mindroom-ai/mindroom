@@ -20,8 +20,8 @@ import yaml
 from nio.durable import DurableSyncConfig
 
 from mindroom import constants as constants_mod
-from mindroom.config.main import Config
 from mindroom.config.matrix import MindRoomUserConfig
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.matrix import _owned_session, provisioning
 from mindroom.matrix import users as matrix_users
 from mindroom.matrix._owned_session import MatrixCredentials
@@ -1534,7 +1534,7 @@ class TestAgentUserCreation:
         )
         constants_mod.matrix_state_file(runtime_paths=runtime_paths).unlink(missing_ok=True)
         mindroom_username = agent_username_localpart(colliding_entity_name, runtime_paths=runtime_paths)
-        config = Config.validate_with_runtime(
+        config = validate_config_with_runtime(
             {
                 "models": {"default": {"provider": "openai", "id": "test-model"}},
                 "agents": agents,

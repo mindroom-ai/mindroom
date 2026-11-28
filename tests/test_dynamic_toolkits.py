@@ -17,6 +17,7 @@ from mindroom.config import resolution
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import _DEFER_PROHIBITED_CONTROL_TOOLS, EffectiveToolConfig, ToolConfigEntry
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.custom_tools import update_awareness
@@ -91,7 +92,7 @@ def _base_config_data() -> dict[str, object]:
 
 def _validated_config(tmp_path: Path, raw: dict[str, object], **env: str) -> Config:
     runtime_paths = _runtime_paths(tmp_path, **env)
-    config = Config.validate_with_runtime(raw, runtime_paths)
+    config = validate_config_with_runtime(raw, runtime_paths)
     persist_entity_accounts(config, runtime_paths)
     return config
 

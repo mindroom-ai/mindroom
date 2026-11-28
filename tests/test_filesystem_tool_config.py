@@ -15,6 +15,7 @@ from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig
 from mindroom.config.personal_agents import GeneratedAgentEdits
 from mindroom.config.resolution import authored_tool_entries
+from mindroom.config.runtime import validate_config_with_runtime, validate_tool_registry
 from mindroom.constants import resolve_runtime_paths
 from mindroom.contacts.store import ContactSide
 from mindroom.custom_tools.script import ScriptTools
@@ -143,7 +144,7 @@ def _load(runtime_paths: RuntimePaths, entry: object, *, layer: str) -> Config:
         "defaults": {"tools": [entry] if layer == "defaults" else []},
         "agents": {"a": {"display_name": "A", "tools": [entry] if layer == "agent" else []}},
     }
-    return Config.validate_with_runtime(data, runtime_paths)
+    return validate_config_with_runtime(data, runtime_paths)
 
 
 @pytest.mark.parametrize("layer", ["defaults", "agent"])
@@ -237,7 +238,7 @@ def _load_rules(tmp_path: Path, *rules: str | tuple[str, str]) -> Config:
         "agents": {"a": {"display_name": "A", "tools": ["filesystem"]}},
         "tool_approval": {"rules": [{"match": match, "action": action} for match, action in pairs]},
     }
-    return Config.validate_with_runtime(data, runtime_paths)
+    return validate_config_with_runtime(data, runtime_paths)
 
 
 @pytest.mark.parametrize(
@@ -302,8 +303,8 @@ def test_approval_rules_for_a_retired_file_name_offered_elsewhere_load(match: st
         },
     )
     with pytest.raises(ConfigRuntimeValidationError, match="list_files is now ls"):
-        config.validate_tool_registry(ToolRegistry(builtins))
-    config.validate_tool_registry(tools)
+        validate_tool_registry(config, ToolRegistry(builtins))
+    validate_tool_registry(config, tools)
 
 
 def test_retired_file_approval_check_skips_configs_without_filesystem_and_checks_presets(tmp_path: Path) -> None:
@@ -319,7 +320,7 @@ def test_retired_file_approval_check_skips_configs_without_filesystem_and_checks
             ],
         },
     }
-    loaded = Config.validate_with_runtime(without_filesystem, runtime_paths)
+    loaded = validate_config_with_runtime(without_filesystem, runtime_paths)
     assert [rule.match for rule in loaded.tool_approval.rules] == ["list_files", "save_file"]
 
     via_preset = {
@@ -329,7 +330,7 @@ def test_retired_file_approval_check_skips_configs_without_filesystem_and_checks
         "tool_approval": {"rules": [{"match": "save_file", "action": "require_approval"}]},
     }
     with pytest.raises(ConfigRuntimeValidationError, match="save_file is now write_file"):
-        Config.validate_with_runtime(via_preset, runtime_paths)
+        validate_config_with_runtime(via_preset, runtime_paths)
 
     via_personal_agent = {
         "models": {"default": {"provider": "openai", "id": "x"}},
@@ -338,7 +339,7 @@ def test_retired_file_approval_check_skips_configs_without_filesystem_and_checks
         "tool_approval": {"rules": [{"match": "save_file", "action": "require_approval"}]},
     }
     with pytest.raises(ConfigRuntimeValidationError, match="save_file is now write_file"):
-        Config.validate_with_runtime(via_personal_agent, runtime_paths)
+        validate_config_with_runtime(via_personal_agent, runtime_paths)
 
 
 def test_retired_file_approval_check_handles_match_lists_and_conditional_rules(tmp_path: Path) -> None:
@@ -353,7 +354,7 @@ def test_retired_file_approval_check_handles_match_lists_and_conditional_rules(t
         [{"match": "save_file", "agents": "research", "action": "require_approval"}],
     ):
         with pytest.raises(ConfigRuntimeValidationError, match="save_file is now write_file"):
-            Config.validate_with_runtime({**base, "tool_approval": {"rules": rules}}, runtime_paths)
+            validate_config_with_runtime({**base, "tool_approval": {"rules": rules}}, runtime_paths)
 
     for rules in (
         [{"match": ["save_file", "write_file"], "action": "require_approval"}],
@@ -371,5 +372,5 @@ def test_retired_file_approval_check_handles_match_lists_and_conditional_rules(t
             {"match": "write_file", "agents": "docs", "action": "require_approval"},
         ],
     ):
-        loaded = Config.validate_with_runtime({**base, "tool_approval": {"rules": rules}}, runtime_paths)
+        loaded = validate_config_with_runtime({**base, "tool_approval": {"rules": rules}}, runtime_paths)
         assert len(loaded.tool_approval.rules) == len(rules)

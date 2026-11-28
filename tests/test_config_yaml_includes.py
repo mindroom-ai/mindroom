@@ -18,7 +18,8 @@ from yaml.scanner import Scanner
 
 from mindroom import file_watcher
 from mindroom.cli.main import app
-from mindroom.config.main import iter_config_validation_messages, load_config
+from mindroom.config.main import iter_config_validation_messages
+from mindroom.config.runtime import load_config
 from mindroom.config.yaml_includes import ConfigIncludeError, load_yaml_config_source, partial_source_files
 from mindroom.constants import resolve_runtime_paths
 from mindroom.orchestrator import _watch_config_task
@@ -607,7 +608,7 @@ class TestRoundTripEquivalence:
             def info(self, event: str, **kwargs: object) -> None:
                 events.append((event, kwargs))
 
-        monkeypatch.setattr("mindroom.config.main.logger", _RecordingLogger())
+        monkeypatch.setattr("mindroom.config.runtime.logger", _RecordingLogger())
         load_config(resolve_runtime_paths(config_path=split_path))
 
         counts = [kwargs["source_file_count"] for event, kwargs in events if event == "loaded_agent_configuration"]

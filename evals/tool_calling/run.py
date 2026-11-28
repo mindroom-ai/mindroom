@@ -14,8 +14,8 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from mindroom.config.main import Config, load_config
 from mindroom.config.models import DebugConfig
+from mindroom.config.runtime import load_config, validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.logging_config import use_library_logging
 from mindroom.providers.registry import build_model_provider
@@ -86,7 +86,7 @@ def resolve_provider(
             "models": {"_eval_explicit": model_dict},
             "timezone": "UTC",
         }
-        return build_model_provider(Config.validate_with_runtime(authored, rp), rp, "_eval_explicit")
+        return build_model_provider(validate_config_with_runtime(authored, rp), rp, "_eval_explicit")
     if config_path is None or not config_path.is_file():
         msg = f"Configured model {model_spec!r} requires an existing --config file (got {config_path})."
         raise ValueError(msg)

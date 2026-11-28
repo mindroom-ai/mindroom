@@ -14,7 +14,7 @@ from structlog.testing import capture_logs
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex, _agent_reply_membership_policy_signature
 from mindroom.authorization import is_sender_allowed_for_agent_reply_in_room
 from mindroom.config.access import ResponderAccessConfig
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.matrix.state import MatrixState
 from tests.access_schema_support import joined_members_response, member_event, refresh_memberships
@@ -22,6 +22,8 @@ from tests.matrix_state_helpers import save_matrix_state
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from mindroom.config.main import Config
 
 _ROUTER_ID = "@mindroom_router:example.com"
 _ALICE_ID = "@alice:example.com"
@@ -41,7 +43,7 @@ def _runtime_config(
         storage_path=tmp_path / "mindroom_data",
         process_env={"MATRIX_HOMESERVER": "https://example.com"},
     )
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "agents": {
@@ -76,7 +78,7 @@ def _current_room_runtime_config(tmp_path: Path) -> tuple[Config, RuntimePaths]:
         storage_path=tmp_path / "mindroom_data",
         process_env={"MATRIX_HOMESERVER": "https://example.com"},
     )
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "agents": {

@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.contacts.parties import remote_party
 from mindroom.contacts.policy import (
     _CONTACT_RULES_QUESTION_ID,
@@ -40,6 +40,7 @@ from tests.test_tool_hooks import _plugin
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
@@ -66,7 +67,7 @@ def _config(
         contacts["judgment"] = judgment
     paths = test_runtime_paths(tmp_path)
     paths = replace(paths, process_env={**paths.process_env, **(process_env or {})})
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {
                 "default": {"provider": "openai", "id": "m"},

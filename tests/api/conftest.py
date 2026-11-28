@@ -23,7 +23,8 @@ from mindroom import constants
 from mindroom.api import config_lifecycle
 from mindroom.api.app_state import ensure_app_state
 from mindroom.config.commit import ConfigCommit
-from mindroom.config.main import Config, load_config
+from mindroom.config.main import Config
+from mindroom.config.runtime import load_config, validate_config_with_runtime
 from tests.runtime_fakes import bind_test_embedded_runtime
 
 if TYPE_CHECKING:
@@ -262,7 +263,7 @@ def publish_api_config(api_app: FastAPI, config: Config) -> None:
 
 def publish_api_payload(api_app: FastAPI, payload: dict[str, Any]) -> None:
     """Serve `payload`, validated for the app's runtime, as its committed config without loading or committing a file."""
-    publish_api_config(api_app, Config.validate_with_runtime(payload, api_snapshot(api_app).runtime_paths))
+    publish_api_config(api_app, validate_config_with_runtime(payload, api_snapshot(api_app).runtime_paths))
 
 
 def save_config(request: Request, payload: dict[str, Any], *, expected_generation: int | None = None) -> int:

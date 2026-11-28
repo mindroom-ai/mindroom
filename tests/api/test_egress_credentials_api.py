@@ -29,6 +29,7 @@ from mindroom.config.egress_broker import RESERVED_PLACEHOLDER_NAMES, RESERVED_P
 from mindroom.config.egress_presets import EGRESS_PRESETS
 from mindroom.config.main import Config
 from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentRosterEntry, personal_agent_roster_path
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.credentials.manager import CredentialsManager, get_runtime_credentials_manager
 from mindroom.credentials.policy import RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY
 from mindroom.egress_broker import oauth_source, secrets
@@ -742,7 +743,7 @@ def test_dashboard_config_save_sorts_services_and_agents_and_ties_follow_service
     assert list(on_disk["agents"]) == sorted(payload["agents"])
     assert list(on_disk["egress_broker"]["services"]) == sorted(payload["egress_broker"]["services"])
     route = route_request(
-        EgressRules.from_config(Config.validate_with_runtime(on_disk, paths).egress_broker),
+        EgressRules.from_config(validate_config_with_runtime(on_disk, paths).egress_broker),
         "api.example.com",
         443,
         "/anything",
@@ -3276,7 +3277,7 @@ def test_a_restrict_only_limit_is_saved_listed_and_never_takes_a_key(egress_port
 
     # The scope's rules keep the config service's credential on the listed paths and refuse the rest.
     manager = get_runtime_credentials_manager(portal["paths"])
-    config = Config.validate_with_runtime(portal["payload"], portal["paths"])
+    config = validate_config_with_runtime(portal["payload"], portal["paths"])
     target = _scope_target(portal, "shared_dev")
     rules = EgressRules(
         operator=config.egress_broker,

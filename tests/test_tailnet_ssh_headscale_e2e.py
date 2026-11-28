@@ -30,7 +30,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import SecretStr
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.tailnet_ssh import session
 from mindroom.tailnet_ssh.links import StatusReport, desired_links
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from pathlib import Path
 
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.tailnet_ssh.store import Link
 
@@ -567,7 +568,7 @@ def stack(tailnet: _Tailnet, operator_key: SecretStr, tmp_path: Path) -> Iterato
         },
     )
     admitted = [tailnet.people[login] for login in ("alice", "bob")]
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "gpt-6-astra"}},
             "agents": {

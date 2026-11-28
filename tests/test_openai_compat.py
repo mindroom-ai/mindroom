@@ -55,6 +55,7 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.judgment import TypeSafeJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, RouterConfig, ToolConfigEntry
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.execution_preparation import _PreparedExecutionContext
 from mindroom.helper_usage import HelperUsageOwner, get_helper_usage_owner
@@ -347,7 +348,7 @@ def test_openai_compatible_agent_hides_approval_gated_tools(
 ) -> None:
     """OpenAI-compatible agent construction should hide tools that require approval."""
     runtime_paths = constants.resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             **test_config.authored_model_dump(),
             "tool_approval": {
@@ -496,7 +497,7 @@ def test_openai_compatible_agent_hides_script_gated_tools(
         "def check(tool_name, arguments, agent_name):\n    return tool_name == 'run_shell_command'\n",
         encoding="utf-8",
     )
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             **test_config.authored_model_dump(),
             "tool_approval": {

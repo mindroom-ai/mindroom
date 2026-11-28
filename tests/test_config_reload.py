@@ -28,6 +28,7 @@ from mindroom.config.calls import CallsConfig, CascadedCallProfile, LiveCallProf
 from mindroom.config.knowledge import KnowledgeBaseConfig
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.models import ModelConfig, ModelPricing, RouterConfig
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.voice import SpeechServiceConfig
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.delivery_gateway import SendTextRequest
@@ -1178,7 +1179,7 @@ def demo_consolidated_tools() -> type[DemoConsolidatedTools]:
     )
 
     runtime_paths = orchestrator_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "x"}},
             "plugins": [{"path": "./plugins/demo_consolidated"}],
@@ -1460,9 +1461,9 @@ async def test_update_config_keeps_current_config_when_account_preparation_fails
 async def test_update_config_starts_agent_added_only_by_personal_agent_roster(tmp_path: Path) -> None:
     """A roster entry changes no authored byte, but its generated agent still needs the reload."""
     paths = test_runtime_paths(tmp_path)
-    current_config = Config.validate_with_runtime(deepcopy(PERSONAL_AGENTS_BASE), paths)
+    current_config = validate_config_with_runtime(deepcopy(PERSONAL_AGENTS_BASE), paths)
     _append_personal_agent_roster_entry(paths, personal_agent_entry())
-    new_config = Config.validate_with_runtime(deepcopy(PERSONAL_AGENTS_BASE), paths)
+    new_config = validate_config_with_runtime(deepcopy(PERSONAL_AGENTS_BASE), paths)
     assert current_config.authored_model_dump() == new_config.authored_model_dump()
     orchestrator = _MultiAgentOrchestrator(paths, config=current_config)
     install_bots(orchestrator, {ROUTER_AGENT_NAME: MagicMock()})
@@ -1511,7 +1512,7 @@ async def test_ready_personal_agent_nudges_every_bots_reconciliation(tmp_path: P
     paths = test_runtime_paths(tmp_path)
     _append_personal_agent_roster_entry(paths, personal_agent_entry())
     data = deepcopy(PERSONAL_AGENTS_BASE) | {"agents": {"general": {"display_name": "General"}}}
-    orchestrator = _MultiAgentOrchestrator(paths, config=Config.validate_with_runtime(data, paths))
+    orchestrator = _MultiAgentOrchestrator(paths, config=validate_config_with_runtime(data, paths))
     router, general = MagicMock(spec=AgentBot), MagicMock(spec=AgentBot)
     install_bots(orchestrator, {ROUTER_AGENT_NAME: router, "general": general})
 

@@ -458,7 +458,7 @@ def test_access_migration_removes_authorization_emptied_by_migration() -> None:
 def test_load_config_migrates_single_file_after_validation(tmp_path: Path) -> None:
     """A valid monolithic legacy config must be backed up and atomically rewritten."""
     from mindroom import yaml_io  # noqa: PLC0415
-    from mindroom.config.main import load_config  # noqa: PLC0415
+    from mindroom.config.runtime import load_config  # noqa: PLC0415
     from mindroom.constants import resolve_runtime_paths  # noqa: PLC0415
 
     config_path = Path(tmp_path) / "config.yaml"
@@ -592,7 +592,7 @@ def test_load_config_directs_bind_mount_migration_to_the_host(
     """An unreplaceable bind-mounted config must identify the host-side remedy."""
     from mindroom import yaml_io  # noqa: PLC0415
     from mindroom.config.legacy_access import AccessMigrationError  # noqa: PLC0415
-    from mindroom.config.main import load_config  # noqa: PLC0415
+    from mindroom.config.runtime import load_config  # noqa: PLC0415
     from mindroom.constants import resolve_runtime_paths  # noqa: PLC0415
 
     config_path = Path(tmp_path) / "config.yaml"
@@ -619,8 +619,8 @@ def test_load_config_migrates_under_the_config_write_lock(
 ) -> None:
     """The migration's compare-and-replace holds the lock config commits write under, so neither loses the other."""
     from mindroom import yaml_io  # noqa: PLC0415
-    from mindroom.config.main import load_config  # noqa: PLC0415
     from mindroom.config.personal_agents import personal_agent_roster_lock_path  # noqa: PLC0415
+    from mindroom.config.runtime import load_config  # noqa: PLC0415
     from mindroom.constants import resolve_runtime_paths  # noqa: PLC0415
     from mindroom.file_locks import file_lock_is_held  # noqa: PLC0415
 
@@ -644,7 +644,7 @@ def test_load_config_migrates_under_the_config_write_lock(
 def test_load_config_rejects_access_migration_with_include(tmp_path: Path) -> None:
     """A composed legacy config must fail before validation or persistence."""
     from mindroom.config.legacy_access import AccessMigrationError  # noqa: PLC0415
-    from mindroom.config.main import load_config  # noqa: PLC0415
+    from mindroom.config.runtime import load_config  # noqa: PLC0415
     from mindroom.constants import resolve_runtime_paths  # noqa: PLC0415
 
     config_path = Path(tmp_path) / "config.yaml"
@@ -665,7 +665,7 @@ def test_load_config_rejects_access_migration_with_include(tmp_path: Path) -> No
 def test_load_config_does_not_persist_invalid_migration(tmp_path: Path) -> None:
     """Validation failure must leave the original file untouched and create no backup."""
     from mindroom.config.legacy_access import AccessMigrationError  # noqa: PLC0415
-    from mindroom.config.main import load_config  # noqa: PLC0415
+    from mindroom.config.runtime import load_config  # noqa: PLC0415
     from mindroom.constants import resolve_runtime_paths  # noqa: PLC0415
 
     config_path = Path(tmp_path) / "config.yaml"

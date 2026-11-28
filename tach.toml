@@ -528,7 +528,7 @@ expose = [
 path = "mindroom.agent_cli.shell_contract"
 depends_on = []
 visibility = [
-    "mindroom.config.main",
+    "mindroom.config.runtime",
     "mindroom.agent_cli.bash",
     "mindroom.agent_cli.cli_shell_window",
     "mindroom.agent_cli.client",
@@ -3378,6 +3378,7 @@ depends_on = [
     "mindroom.credentials.manager",
     "mindroom.oauth.providers",
     "mindroom.config.plugin",
+    "mindroom.config.runtime",
     "mindroom.script_runs.models",
     "mindroom.workers.backends.local",
     "mindroom.workers.protocol",
@@ -5304,6 +5305,7 @@ depends_on = [
     "mindroom.startup_maintenance",
     "mindroom.steward_duties",
     "mindroom.workers.runtime",
+    "mindroom.config.runtime",
 ]
 
 [[modules]]
@@ -5776,9 +5778,6 @@ depends_on = ["mindroom.yaml_io"]
 [[modules]]
 path = "mindroom.config.main"
 depends_on = [
-    "mindroom.agent_cli.shell_contract",
-    "mindroom.tool_system.agent_tools",
-    "mindroom.config.contacts",
     "mindroom.config.judgment",
     "mindroom.agent_policy",
     "mindroom.config.memory",
@@ -5791,19 +5790,13 @@ depends_on = [
     "mindroom.prompt_templates",
     "mindroom.prompts",
     "mindroom.room_settings",
-    "mindroom.tool_system.catalog",
-    "mindroom.tool_system.plugin_imports",
     "mindroom.tool_system.worker_routing",
     "mindroom.config.schema_hints",
     "mindroom.config.knowledge_graph",
     "mindroom.config.egress_broker",
     "mindroom.config.email_invites",
-    "mindroom.providers.registry",
     "mindroom.config.resolution",
-    "mindroom.tool_system.plugins",
-    "mindroom.delegation.personas",
     "mindroom.config.tailnet_ssh",
-    "mindroom.config.tool_aliases",
     "mindroom.credentials.manager",
     "mindroom.config.access",
     "mindroom.config.agent",
@@ -5824,13 +5817,36 @@ depends_on = [
     "mindroom.matrix.identity",
     "mindroom.mcp.config",
     "mindroom.access_policy",
-    "mindroom.config.generated_agents",
     "mindroom.config.slack",
-    "mindroom.file_locks",
     "mindroom.logging_config",
-    "mindroom.runtime_env_policy",
     "mindroom.workspaces",
     "mindroom.yaml_io",
+]
+
+[[modules]]
+path = "mindroom.config.runtime"
+depends_on = [
+    "mindroom.agent_cli.shell_contract",
+    "mindroom.config.contacts",
+    "mindroom.config.generated_agents",
+    "mindroom.config.legacy_access",
+    "mindroom.config.legacy_fields",
+    "mindroom.config.main",
+    "mindroom.config.models",
+    "mindroom.config.personal_agents",
+    "mindroom.config.resolution",
+    "mindroom.config.tool_aliases",
+    "mindroom.config.yaml_includes",
+    "mindroom.delegation.personas",
+    "mindroom.file_locks",
+    "mindroom.logging_config",
+    "mindroom.providers.registry",
+    "mindroom.runtime_env_policy",
+    "mindroom.tool_system.agent_tools",
+    "mindroom.tool_system.plugin_imports",
+    "mindroom.tool_system.plugins",
+    "mindroom.tool_system.registry",
+    "mindroom.tool_system.settings",
 ]
 
 [[modules]]
@@ -7593,6 +7609,7 @@ depends_on = [
     "mindroom.cli.setup_matrix",
     "mindroom.cli.setup_wizard",
     "mindroom.config.main",
+    "mindroom.config.runtime",
     "mindroom.config.yaml_includes",
     "mindroom.constants",
     "mindroom.path_confinement",
@@ -7878,6 +7895,7 @@ depends_on = [
     "mindroom.api.config_lifecycle",
     "mindroom.config.commit",
     "mindroom.config.main",
+    "mindroom.config.runtime",
     "mindroom.config.schema_hints",
     "mindroom.event_journal.opening",
     "mindroom.tool_jobs.settings",
@@ -8335,7 +8353,7 @@ depends_on = [
     "mindroom.api.config_lifecycle",
     "mindroom.api.connection_agents",
     "mindroom.api.plugin_routes",
-    "mindroom.config.main",
+    "mindroom.config.runtime",
     "mindroom.config.tool_aliases",
     "mindroom.constants",
     "mindroom.entity_resolution",
@@ -9780,7 +9798,7 @@ depends_on = [
 path = "mindroom.knowledge.refresh_worker"
 depends_on = [
     "mindroom.config.knowledge",
-    "mindroom.config.main",
+    "mindroom.config.runtime",
     "mindroom.constants",
     "mindroom.github_app_auth",
     "mindroom.knowledge.file_listing",
@@ -11542,7 +11560,12 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.config.load_attempt"
-depends_on = ["mindroom.config.main", "mindroom.config.yaml_includes", "mindroom.logging_config"]
+depends_on = [
+    "mindroom.config.main",
+    "mindroom.config.runtime",
+    "mindroom.config.yaml_includes",
+    "mindroom.logging_config",
+]
 
 [[modules]]
 path = "mindroom.config.commit"
@@ -11551,6 +11574,7 @@ depends_on = [
     "mindroom.config.load_attempt",
     "mindroom.config.main",
     "mindroom.config.personal_agents",
+    "mindroom.config.runtime",
     "mindroom.config.yaml_includes",
     "mindroom.file_locks",
     "mindroom.yaml_io",
@@ -11558,7 +11582,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.config.bundle"
-depends_on = ["mindroom.config.main", "mindroom.config.yaml_includes", "mindroom.constants", "mindroom.file_locks"]
+depends_on = ["mindroom.config.runtime", "mindroom.config.yaml_includes", "mindroom.constants", "mindroom.file_locks"]
 
 [[modules]]
 path = "mindroom.cli.config_bundle"
@@ -14214,7 +14238,7 @@ visibility = ["mindroom.orchestrator"]
 
 [[modules]]
 path = "mindroom.cli.local_model_config"
-depends_on = ["mindroom.atomic_file", "mindroom.config.main", "mindroom.path_confinement"]
+depends_on = ["mindroom.atomic_file", "mindroom.config.runtime", "mindroom.path_confinement"]
 visibility = ["mindroom.cli.config"]
 
 [[modules]]
@@ -16892,6 +16916,7 @@ path = "mindroom.custom_tools.self_config"
 depends_on = [
     "mindroom.config.agent",
     "mindroom.config.main",
+    "mindroom.config.runtime",
     "mindroom.config.tool_aliases",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.plugins",
@@ -17449,7 +17474,7 @@ depends_on = ["mindroom.automations.registry", "mindroom.automations.steps", "mi
 path = "mindroom.avatar_generation"
 depends_on = [
     "mindroom.cli.config",
-    "mindroom.config.main",
+    "mindroom.config.runtime",
     "mindroom.constants",
     "mindroom.credentials.environment",
     "mindroom.error_handling",
@@ -17497,6 +17522,7 @@ depends_on = [
     "mindroom.config.agent",
     "mindroom.config.commit",
     "mindroom.config.main",
+    "mindroom.config.runtime",
     "mindroom.config.models",
     "mindroom.config.schema_hints",
     "mindroom.config.tool_aliases",
@@ -17593,7 +17619,7 @@ path = "mindroom.headless"
 depends_on = [
     "mindroom.agent_reply_membership",
     "mindroom.ai",
-    "mindroom.config.main",
+    "mindroom.config.runtime",
     "mindroom.config.resolution",
     "mindroom.constants",
     "mindroom.delegation.lifecycle",
@@ -17696,6 +17722,7 @@ depends_on = [
     "mindroom.config.agent",
     "mindroom.config.main",
     "mindroom.config.personal_agents",
+    "mindroom.config.runtime",
     "mindroom.config.resolution",
     "mindroom.config.tool_aliases",
     "mindroom.config.yaml_includes",

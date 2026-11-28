@@ -35,7 +35,8 @@ from mindroom.commands.config_confirmation import (
 from mindroom.commands.handler import handle_command
 from mindroom.commands.parsing import Command, CommandType, _CommandParser
 from mindroom.config.auth import AuthorizationConfig
-from mindroom.config.main import Config, load_config
+from mindroom.config.main import Config
+from mindroom.config.runtime import load_config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.delivery_gateway import SendTextRequest
 from mindroom.event_journal.opening import record_opened_event_journal

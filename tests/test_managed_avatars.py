@@ -6,6 +6,7 @@ import functools
 import io
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
 import httpx
@@ -18,9 +19,12 @@ from mindroom import constants as constants_mod
 from mindroom import managed_avatars
 from mindroom.access_policy import resolve_room_policy
 from mindroom.bounded_bytes import ByteLimitExceededError
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.logging_config import get_logger
 from mindroom.matrix import rooms as matrix_rooms
+
+if TYPE_CHECKING:
+    from mindroom.config.main import Config
 
 _PINNED_COMMIT = "f685f674404ebb9709d707f49298450211a7d603"
 # The suite-wide fixture in conftest.py disables stock downloads; keep the real one to test it directly.
@@ -74,7 +78,7 @@ def _config(runtime_paths: constants_mod.RuntimePaths, *, agents: dict, teams: d
         "agents": agents,
         "teams": teams or {},
     }
-    return Config.validate_with_runtime(raw, runtime_paths)
+    return validate_config_with_runtime(raw, runtime_paths)
 
 
 def _cache_path(runtime_paths: constants_mod.RuntimePaths, name: str) -> Path:

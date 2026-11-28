@@ -20,6 +20,7 @@ from mindroom.api.app_state import ensure_app_state
 from mindroom.api.client_sessions import client_session_store
 from mindroom.bot import AgentBot
 from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ROUTER_AGENT_NAME, RuntimePaths, resolve_runtime_paths
 from mindroom.orchestration.config_updates import build_config_update_plan
 from mindroom.orchestration.entity_fleet import EntityStartResults
@@ -409,7 +410,7 @@ def test_bind_then_unbind_clears() -> None:
 
 def _orchestrator_config(tmp_path: Path, *, role: str = "Write code") -> Config:
     """A config with an agent ``code`` that uses the MCP server ``demo``, so a catalog change restarts it."""
-    return Config.validate_with_runtime(
+    return validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "mcp_servers": {"demo": {"transport": "stdio", "command": "npx"}},

@@ -15,8 +15,9 @@ import pytest
 # tool-argument repair as it does for every agent MindRoom builds.
 import mindroom.tool_system.tool_hooks
 import mindroom.tools  # noqa: F401
-from mindroom.config.main import Config, ConfigRuntimeValidationError
+from mindroom.config.main import ConfigRuntimeValidationError
 from mindroom.config.models import FileAccess
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.shared_directories.tool_roots import SharedDirectoryRoot
@@ -108,7 +109,7 @@ def test_config_load_fails_on_an_object_valued_setting_and_says_to_remove_it(tmp
     runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
 
     with pytest.raises(ConfigRuntimeValidationError) as exc_info:
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             {
                 "models": {"default": {"provider": "openai", "id": "test-model"}},
                 "agents": {"analyst": {"display_name": "Analyst", "tools": [{"sql": {"tables": "orders"}}]}},

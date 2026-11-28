@@ -29,7 +29,8 @@ import httpx
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom.config.main import Config, load_config
+from mindroom.config.main import Config
+from mindroom.config.runtime import load_config
 from mindroom.constants import (
     DEFAULT_WORKER_GRANTABLE_CREDENTIALS,
     STARTUP_MANIFEST_SANDBOX_MOUNT,

@@ -1041,7 +1041,7 @@ def load_config_quiet(
     tolerate_plugin_load_errors: bool = False,
 ) -> Config:
     """Load config while temporarily suppressing structlog output."""
-    from mindroom.config.main import load_config  # noqa: PLC0415
+    from mindroom.config.runtime import load_config  # noqa: PLC0415
 
     return _call_quietly(
         lambda: load_config(

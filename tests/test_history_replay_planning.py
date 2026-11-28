@@ -17,6 +17,7 @@ import pytest
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import CompactionConfig, CompactionOverrideConfig, DefaultsConfig, ModelConfig
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.history.policy import (
     _context_budget_after_reserve,
     _resolve_history_execution_plan,
@@ -431,7 +432,7 @@ def test_only_an_authored_enabled_compaction_config_compacts_automatically(
     requests to the 80% trigger instead would let a request reach 38,400 tokens and leave 9,600 for the reply, below
     the 16,384 reserve. With automatic compaction the trigger is capped at the limit for the same reason.
     """
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "agents": {"test_agent": {"display_name": "Test Agent", **agent}},
             "defaults": {"tools": [], **defaults},

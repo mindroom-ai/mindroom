@@ -22,6 +22,7 @@ from mindroom.ai import stream_agent_response
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.message_target import MessageTarget
 from mindroom.run_storage import RunStorage
@@ -294,7 +295,7 @@ def test_the_primary_does_not_connect_a_toolkit_a_worker_runs(tmp_path: Path) ->
         process_env={"MINDROOM_SANDBOX_EXECUTION_MODE": "all", "MINDROOM_SANDBOX_PROXY_URL": "http://sandbox.invalid"},
     )
     with _registered():
-        config = Config.validate_with_runtime(
+        config = validate_config_with_runtime(
             {
                 "models": {"default": {"provider": "ollama", "id": "test-model"}},
                 "agents": {

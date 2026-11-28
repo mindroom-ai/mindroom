@@ -1985,10 +1985,8 @@ class TestRoutingRegression:
     @pytest.mark.asyncio
     @patch("mindroom.teams.members.resolve_agent_knowledge_access")
     @patch("mindroom.response_runner.stream_agent_response")
-    @patch("mindroom.config.main.load_config")
     async def test_multiple_mentions_each_responds_once(
         self,
-        mock_from_yaml: MagicMock,
         mock_stream_agent_response: MagicMock,
         mock_resolve_agent_knowledge_access: MagicMock,
         mock_research_agent: AgentMatrixUser,
@@ -2013,7 +2011,6 @@ class TestRoutingRegression:
             ),
             tmp_path,
         )
-        mock_from_yaml.return_value = mock_config
 
         # Get the actual domain from config
         domain = mock_config.get_domain(runtime_paths_for(mock_config))

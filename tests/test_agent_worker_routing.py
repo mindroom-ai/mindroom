@@ -9,7 +9,7 @@ import nio
 import pytest
 
 from mindroom.agents import create_agent
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.message_target import MessageTarget
@@ -50,7 +50,7 @@ def _create_routing_agent(
         storage_path=tmp_path / "storage",
         process_env=process_env,
     )
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "ollama", "id": "test-model"}},
             "agents": {
@@ -310,7 +310,7 @@ def test_a_toolkit_built_without_a_placement_runs_in_a_worker_when_the_runtime_o
     agent: dict[str, object] = {"display_name": "Routing", "tools": ["calculator"], "include_default_tools": False}
     if worker_tools is not None:
         agent["worker_tools"] = worker_tools
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {"models": {"default": {"provider": "ollama", "id": "test-model"}}, "agents": {"routing": agent}},
         runtime_paths,
     )
@@ -377,7 +377,7 @@ async def test_room_context_tool_uses_primary_matrix_client(
         storage_path=tmp_path / "storage",
         process_env=process_env,
     )
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "ollama", "id": "test-model"}},
             "agents": {

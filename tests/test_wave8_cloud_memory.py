@@ -10,7 +10,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 from zep_cloud.base_client import BaseClient
 
-from mindroom.config.main import Config, ConfigRuntimeValidationError
+from mindroom.config.main import ConfigRuntimeValidationError
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.tool_approval_grants import grant_operation
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -171,9 +172,9 @@ def test_wave8_retired_approval_rules_fail_closed_and_action_scoped_grants(tmp_p
         "tool_approval": {"rules": [{"match": "create_issue", "action": "require_approval"}]},
     }
     with pytest.raises(ConfigRuntimeValidationError, match="linear_write"):
-        Config.validate_with_runtime(stale, paths)
+        validate_config_with_runtime(stale, paths)
 
-    migrated = Config.validate_with_runtime(
+    migrated = validate_config_with_runtime(
         {
             **stale,
             "tool_approval": {"rules": [{"match": "linear_write", "action": "require_approval"}]},

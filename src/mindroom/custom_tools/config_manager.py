@@ -19,12 +19,11 @@ from mindroom.authorization import (
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.commit import ConfigCommit
 from mindroom.config.main import (
-    Config,
     ConfigRuntimeValidationError,
     format_invalid_config_message,
-    load_config_or_user_error,
 )
 from mindroom.config.models import ToolConfigEntry, unsupported_level_message
+from mindroom.config.runtime import load_config_or_user_error
 from mindroom.config.schema_hints import redaction_marker_location
 from mindroom.config.tool_aliases import canonical_tool_name, canonical_tool_names
 from mindroom.entity_resolution import entity_identity_registry
@@ -44,6 +43,7 @@ from mindroom.yaml_io import safe_dump
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.catalog import ToolMetadata
 

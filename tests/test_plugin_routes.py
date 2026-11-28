@@ -21,6 +21,7 @@ from mindroom.api.client_sessions import ClientSessionStore, client_session_stor
 from mindroom.api.listener import serve_listener
 from mindroom.api.plugin_routes import FramedWebsocketDenials, mount_plugin_routes
 from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.http_validation import validation_error_response
 from mindroom.plugin_check import check_plugin
@@ -292,7 +293,7 @@ def test_plugin_list_names_each_enabled_plugin_that_loaded_with_the_api_it_needs
         {"path": "./plugins/off", "enabled": False},
         {"path": "./plugins/demo", "settings": {"api_key": "setting secret"}},
     ]
-    config = Config.validate_with_runtime({"plugins": entries}, runtime_paths, tolerate_plugin_load_errors=True)
+    config = validate_config_with_runtime({"plugins": entries}, runtime_paths, tolerate_plugin_load_errors=True)
     generation = prepare_plugins(config, runtime_paths)
     assert [skipped.path for skipped in generation.skipped] == ["./plugins/broken"]
     publish_plugins(generation)

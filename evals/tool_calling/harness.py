@@ -21,7 +21,7 @@ from mindroom.agent_loop.output_limit import CUT_OFF_TOOL_CALL_RESULT, output_li
 from mindroom.agent_loop.run import own_model_messages, run_agent
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.agents import create_agent
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths, workspace_home_identity_env
 from mindroom.custom_tools.thread_tags import _validate_thread_tags_params
 from mindroom.custom_tools.workflow import _validate_workflow_params
@@ -364,7 +364,7 @@ def _build_eval_agent(root: Path, case: EvalCase, provider: ModelProvider) -> tu
         "timezone": "UTC",
         "background_tool_jobs": {"enabled": False},
     }
-    config = Config.validate_with_runtime(authored, rp)
+    config = validate_config_with_runtime(authored, rp)
     persist_offline_entity_accounts(config, rp)
     seed_workspace(ws, case)
     identity = build_tool_execution_identity(

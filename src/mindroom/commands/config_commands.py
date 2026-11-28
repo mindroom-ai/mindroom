@@ -14,12 +14,11 @@ from mindroom import yaml_io
 from mindroom.api import config_lifecycle
 from mindroom.config.commit import ConfigCommit
 from mindroom.config.main import (
-    Config,
     ConfigRuntimeValidationError,
     format_invalid_config_message,
-    load_config_or_user_error,
     redact_authored_config,
 )
+from mindroom.config.runtime import load_config_or_user_error, validate_config_with_runtime
 from mindroom.config.schema_hints import redaction_marker_location
 from mindroom.event_journal.opening import describe_in_force_event_journal, pending_event_journal_restart
 from mindroom.logging_config import get_logger
@@ -258,7 +257,7 @@ async def handle_config_command(  # noqa: C901, PLR0911, PLR0912
             return f"❌ Configuration path error: `{config_path_str}`\nError: {e}", None
 
         try:
-            await asyncio.to_thread(Config.validate_with_runtime, config_dict, runtime_paths)
+            await asyncio.to_thread(validate_config_with_runtime, config_dict, runtime_paths)
         except (ValidationError, ConfigRuntimeValidationError) as e:
             return format_invalid_config_message(e, footer=_CONFIG_CHANGE_REJECTED_MESSAGE), None
         else:

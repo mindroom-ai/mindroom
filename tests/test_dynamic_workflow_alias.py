@@ -17,6 +17,7 @@ from mindroom.config.contacts import ContactsConfig
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.models import ModelPricing
 from mindroom.config.personal_agents import GeneratedAgentEdits, PersonalAgentRoster, PersonalAgentRosterEntry
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.tool_aliases import TOOL_ALIASES, canonical_tool_name
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager
@@ -77,7 +78,7 @@ def _load_with_warnings(
     roster: PersonalAgentRoster | None = None,
 ) -> tuple[Config, list[str]]:
     with capture_logs() as logs:
-        config = Config.validate_with_runtime(data, _paths(tmp_path), roster=roster)
+        config = validate_config_with_runtime(data, _paths(tmp_path), roster=roster)
     return config, [str(entry["event"]) for entry in logs if entry.get("log_level") == "warning"]
 
 
@@ -209,19 +210,19 @@ def test_dual_tool_conflicting_dynamic_workflow_settings_still_rejected(
 ) -> None:
     """Conflicting settings or lazy flags between `dynamic_workflow` and `workflow` are still rejected."""
     with pytest.raises((ValidationError, ConfigRuntimeValidationError), match="both select workflow"):
-        Config.validate_with_runtime(_cfg(default_tools=default_tools, agent_tools=agent_tools), _paths(tmp_path))
+        validate_config_with_runtime(_cfg(default_tools=default_tools, agent_tools=agent_tools), _paths(tmp_path))
 
 
 def test_workflow_direct_allowed_tools_still_rejected(tmp_path: Path) -> None:
     """`allowed_tools` on `workflow` (not the legacy alias) is rejected as an unknown override."""
     with pytest.raises(ConfigRuntimeValidationError, match="allowed_tools"):
-        Config.validate_with_runtime(_cfg(agent_tools=[{"workflow": {"allowed_tools": ["*"]}}]), _paths(tmp_path))
+        validate_config_with_runtime(_cfg(agent_tools=[{"workflow": {"allowed_tools": ["*"]}}]), _paths(tmp_path))
 
 
 def test_dashboard_stored_dynamic_workflow_allowed_tools_does_not_block_workflow(tmp_path: Path) -> None:
     """Dashboard-saved `allowed_tools` under service `dynamic_workflow` is ignored; other stored keys still fail."""
     paths = _paths(tmp_path)
-    config = Config.validate_with_runtime(_cfg(agent_tools=["workflow"]), paths)
+    config = validate_config_with_runtime(_cfg(agent_tools=["workflow"]), paths)
     manager = get_runtime_credentials_manager(paths)
     manager.save_credentials("dynamic_workflow", {"_source": "ui", "allowed_tools": ["*"]})
 
@@ -252,7 +253,7 @@ def test_validate_with_runtime_logs_deprecation_warning_once_with_unowned_person
     template_tools: list[object] | None,
     expect_allowed_tools: bool,
 ) -> None:
-    """`Config.validate_with_runtime` logs the deprecation warning once when probing unowned `personal_agents`."""
+    """`validate_config_with_runtime` logs the deprecation warning once when probing unowned `personal_agents`."""
     template: dict[str, object] = {"display_name": "{user_display_name}'s Helper"}
     if template_tools is not None:
         template["tools"] = template_tools
@@ -339,7 +340,7 @@ def test_retired_dynamic_workflow_approval_rules_fail(
 ) -> None:
     """Configs authoring `dynamic_workflow` reject approval rules that stop deciding its retired functions."""
     with pytest.raises(ConfigRuntimeValidationError, match=expected_match):
-        Config.validate_with_runtime(_cfg(agent_tools=agent_tools, tool_approval=approval), _paths(tmp_path))
+        validate_config_with_runtime(_cfg(agent_tools=agent_tools, tool_approval=approval), _paths(tmp_path))
 
 
 @pytest.mark.parametrize(
@@ -364,7 +365,7 @@ def test_retired_dynamic_workflow_approval_rules_allowed(
     rules: list[dict[str, object]],
 ) -> None:
     """Exact replacement rules, matching wildcards, and configs without `dynamic_workflow` load cleanly."""
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         _cfg(agent_tools=agent_tools, tool_approval={"rules": rules}),
         _paths(tmp_path),
     )
@@ -396,9 +397,9 @@ def test_wildcard_approval_script_rule_fails_closed_for_retired_dynamic_workflow
     approval = {"rules": [{"match": match, "script": "check.py"} for match in matches]}
     if error_pattern is not None:
         with pytest.raises(ConfigRuntimeValidationError, match=error_pattern):
-            Config.validate_with_runtime(_cfg(agent_tools=agent_tools, tool_approval=approval), _paths(tmp_path))
+            validate_config_with_runtime(_cfg(agent_tools=agent_tools, tool_approval=approval), _paths(tmp_path))
         return
-    config = Config.validate_with_runtime(_cfg(agent_tools=agent_tools, tool_approval=approval), _paths(tmp_path))
+    config = validate_config_with_runtime(_cfg(agent_tools=agent_tools, tool_approval=approval), _paths(tmp_path))
     assert [rule.match for rule in config.tool_approval.rules] == matches
 
 
@@ -415,7 +416,7 @@ def test_canonical_workflow_wildcard_approval_rules_load_cleanly(
 ) -> None:
     """Canonical-only `workflow` configs are not falsely blocked by ordinary wildcard approval rules."""
     approval = {"default": default_action, "rules": [{"match": pattern, "action": rule_action}]}
-    config = Config.validate_with_runtime(_cfg(agent_tools=["workflow"], tool_approval=approval), _paths(tmp_path))
+    config = validate_config_with_runtime(_cfg(agent_tools=["workflow"], tool_approval=approval), _paths(tmp_path))
     assert config.tool_approval.rules[0].match == pattern
 
 

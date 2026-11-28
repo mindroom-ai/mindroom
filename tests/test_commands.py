@@ -27,8 +27,9 @@ from mindroom.commands.parsing import (
 )
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, TeamConfig
-from mindroom.config.main import Config, load_config
+from mindroom.config.main import Config
 from mindroom.config.models import RouterConfig
+from mindroom.config.runtime import load_config, validate_config_with_runtime
 from mindroom.constants import ROUTER_AGENT_NAME, RuntimePaths, resolve_runtime_paths
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.mentions import format_message_with_mentions
@@ -672,7 +673,7 @@ async def test_desktop_command_resolves_exact_agent_from_room_candidates(
 ) -> None:
     """`/desktop` requires the sole eligible agent and a complete membership with no party but the owner account."""
     runtime_paths = _test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "matrix_sync": {"mode": sync_mode},

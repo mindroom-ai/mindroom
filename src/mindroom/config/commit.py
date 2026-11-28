@@ -9,11 +9,11 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from mindroom import yaml_io
+from mindroom.config import runtime as config_runtime
 from mindroom.config.legacy_access import validate_access_migration_source
 from mindroom.config.load_attempt import raw_source_fingerprint
 from mindroom.config.main import (
     CONFIG_LOAD_USER_ERROR_TYPES,
-    Config,
     ConfigFileChangedError,
     ConfigRuntimeValidationError,
 )
@@ -26,6 +26,7 @@ from mindroom.config.yaml_includes import load_yaml_config_source_with_digests, 
 from mindroom.file_locks import advisory_file_lock
 
 if TYPE_CHECKING:
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
 
@@ -49,7 +50,7 @@ class ConfigCommit:
     @classmethod
     def from_payload(cls, payload: dict[str, Any], runtime_paths: RuntimePaths) -> ConfigCommit:
         """Validate an authored payload and render the file text a structured save writes."""
-        config = Config.validate_with_runtime(payload, runtime_paths)
+        config = config_runtime.validate_config_with_runtime(payload, runtime_paths)
         source = yaml.dump(config.authored_model_dump(), default_flow_style=False, sort_keys=True, allow_unicode=True)
         config_path = runtime_paths.config_path
         config.record_source_metadata(
@@ -69,7 +70,7 @@ class ConfigCommit:
             source=source.encode("utf-8"),
         )
         validate_access_migration_source(data, uses_includes=uses_includes)
-        config = Config.validate_with_runtime(data, runtime_paths)
+        config = config_runtime.validate_config_with_runtime(data, runtime_paths)
         config.record_source_metadata(config_path, source_digests, uses_includes=uses_includes)
         return cls(source=source, config=config, structured=False)
 

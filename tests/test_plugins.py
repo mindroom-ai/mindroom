@@ -23,7 +23,9 @@ import mindroom.tool_system.plugin_imports as plugin_module
 import mindroom.tool_system.plugins as plugins_module
 import mindroom.tool_system.skills as skills_module
 import mindroom.tools  # noqa: F401
-from mindroom.config.main import Config, ConfigRuntimeValidationError, load_config
+from mindroom.config import runtime as config_runtime
+from mindroom.config.main import Config, ConfigRuntimeValidationError
+from mindroom.config.runtime import load_config, validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.hooks import EVENT_MESSAGE_RECEIVED
 from mindroom.oauth.registry import oauth_provider_registry
@@ -318,13 +320,13 @@ def test_validate_with_runtime_does_not_mask_unexpected_tool_validation_errors(
     """Unexpected internal type and value errors escape instead of becoming 422-style config errors."""
     runtime_paths = _minimal_runtime_paths(tmp_path)
 
-    def _raise(_self: Config, _runtime_paths: object, **_kwargs: object) -> None:
+    def _raise(_config: Config, _runtime_paths: object, **_kwargs: object) -> None:
         raise error_type(message)
 
-    monkeypatch.setattr(Config, "_validate_authored_tool_entries", _raise)
+    monkeypatch.setattr(config_runtime, "_validate_authored_tool_entries", _raise)
 
     with pytest.raises(error_type, match=message):
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             {
                 "models": {"default": {"provider": "openai", "id": "gpt-6-astra"}},
                 "router": {"model": "default"},
@@ -442,12 +444,12 @@ def test_config_validation_reads_a_plugin_manifest_fixed_after_a_rejected_save(t
     data = {"plugins": ["./plugins/demo"]}
 
     with pytest.raises(ConfigRuntimeValidationError, match="Plugin tools module not found"):
-        Config.validate_with_runtime(data, runtime_paths)
+        validate_config_with_runtime(data, runtime_paths)
 
     manifest_path.write_text(json.dumps({"name": "demo", "tools_module": "tools.py"}), encoding="utf-8")
     _bump_mtime(manifest_path)
 
-    Config.validate_with_runtime(data, runtime_paths)
+    validate_config_with_runtime(data, runtime_paths)
 
 
 def test_config_validation_reads_a_plugin_manifest_that_adds_a_tools_module(tmp_path: Path) -> None:
@@ -464,13 +466,13 @@ def test_config_validation_reads_a_plugin_manifest_that_adds_a_tools_module(tmp_
         "plugins": ["./plugins/demo"],
     }
 
-    Config.validate_with_runtime(data, runtime_paths)
+    validate_config_with_runtime(data, runtime_paths)
 
     manifest_path.write_text(json.dumps({"name": "demo", "tools_module": "tools.py"}), encoding="utf-8")
     _bump_mtime(manifest_path)
     data["agents"]["assistant"]["tools"] = ["demo_tool"]
 
-    config = Config.validate_with_runtime(data, runtime_paths)
+    config = validate_config_with_runtime(data, runtime_paths)
 
     assert config.get_agent("assistant").tool_names == ["demo_tool"]
 
@@ -1003,7 +1005,7 @@ def test_validate_with_runtime_does_not_mutate_live_tool_registry_on_success(tmp
     }
 
     module_cache = dict(plugin_module._MODULE_IMPORT_CACHE)
-    validated = Config.validate_with_runtime(authored_config, runtime_paths)
+    validated = validate_config_with_runtime(authored_config, runtime_paths)
     assert validated.get_agent("assistant").tool_names == ["validated_plugin_tool"]
     assert "validated_plugin_tool" not in config_plugins(validated, runtime_paths).tools
     assert module_cache == plugin_module._MODULE_IMPORT_CACHE
@@ -1032,7 +1034,7 @@ def test_validate_with_runtime_rejects_invalid_dedicated_hooks_module(tmp_path: 
     runtime_paths = _runtime_paths(config_path)
 
     with pytest.raises(ConfigRuntimeValidationError, match=r"hooks\.py"):
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             {
                 "models": {"default": {"provider": "openai", "id": "gpt-6-astra"}},
                 "router": {"model": "default"},
@@ -1094,7 +1096,7 @@ def test_validate_with_runtime_does_not_mutate_live_registry_for_package_helper_
 
     with _forgetting_modules("demo_pkg"):
         module_cache = dict(plugin_module._MODULE_IMPORT_CACHE)
-        validated = Config.validate_with_runtime(
+        validated = validate_config_with_runtime(
             {
                 "models": {"default": {"provider": "openai", "id": "gpt-6-astra"}},
                 "router": {"model": "default"},
@@ -1374,10 +1376,10 @@ def test_validating_an_edited_package_plugin_executes_it_apart_from_its_loaded_m
     runtime_paths = _minimal_runtime_paths(tmp_path)
 
     with _forgetting_modules("edited_pkg"):
-        _load(Config.validate_with_runtime(data, runtime_paths), runtime_paths)
+        _load(validate_config_with_runtime(data, runtime_paths), runtime_paths)
         loaded = sys.modules["edited_pkg.tools"]
         _bump_mtime(plugin_root / "tools.py")
-        validated = Config.validate_with_runtime(data, runtime_paths)
+        validated = validate_config_with_runtime(data, runtime_paths)
 
         assert validated.get_agent("assistant").tool_names == ["edited_pkg_tool"]
         assert sys.modules["edited_pkg.tools"] is loaded is cached_plugin_module(plugin_root / "tools.py")
@@ -2303,7 +2305,7 @@ def test_load_config_tolerates_agent_reference_to_tool_declared_by_broken_plugin
     )
     runtime_paths = _runtime_paths(config_path)
     mock_logger = MagicMock()
-    monkeypatch.setattr("mindroom.config.main.logger", mock_logger)
+    monkeypatch.setattr("mindroom.config.runtime.logger", mock_logger)
 
     config = load_config(runtime_paths, tolerate_plugin_load_errors=True)
     _publish(config, runtime_paths)
@@ -2402,7 +2404,7 @@ def test_load_config_tolerates_unavailable_ast_plugin_tool_with_authored_overrid
     )
     runtime_paths = _runtime_paths(config_path)
     mock_logger = MagicMock()
-    monkeypatch.setattr("mindroom.config.main.logger", mock_logger)
+    monkeypatch.setattr("mindroom.config.runtime.logger", mock_logger)
 
     config = load_config(runtime_paths, tolerate_plugin_load_errors=True)
     _publish(config, runtime_paths)
@@ -2447,7 +2449,7 @@ def test_load_config_tolerates_broken_plugin_tool_named_by_module_constant(
     )
     runtime_paths = _runtime_paths(config_path)
     mock_logger = MagicMock()
-    monkeypatch.setattr("mindroom.config.main.logger", mock_logger)
+    monkeypatch.setattr("mindroom.config.runtime.logger", mock_logger)
 
     config = load_config(runtime_paths, tolerate_plugin_load_errors=True)
     _publish(config, runtime_paths)
@@ -2496,7 +2498,7 @@ def test_load_config_disables_unknown_tool_when_plugin_tool_namespace_is_unresol
     )
     runtime_paths = _runtime_paths(config_path)
     mock_logger = MagicMock()
-    monkeypatch.setattr("mindroom.config.main.logger", mock_logger)
+    monkeypatch.setattr("mindroom.config.runtime.logger", mock_logger)
 
     config = load_config(runtime_paths, tolerate_plugin_load_errors=True)
     _publish(config, runtime_paths)
@@ -2550,7 +2552,7 @@ def test_load_config_tolerates_unresolved_listen_tool_like_a_tools_entry(
         encoding="utf-8",
     )
     mock_logger = MagicMock()
-    monkeypatch.setattr("mindroom.config.main.logger", mock_logger)
+    monkeypatch.setattr("mindroom.config.runtime.logger", mock_logger)
 
     load_config(_runtime_paths(config_path), tolerate_plugin_load_errors=True)
 
@@ -2592,7 +2594,7 @@ def test_load_config_disables_unknown_tool_when_plugin_fails_before_manifest_res
     )
     runtime_paths = _runtime_paths(config_path)
     mock_logger = MagicMock()
-    monkeypatch.setattr("mindroom.config.main.logger", mock_logger)
+    monkeypatch.setattr("mindroom.config.runtime.logger", mock_logger)
 
     config = load_config(runtime_paths, tolerate_plugin_load_errors=True)
     _publish(config, runtime_paths)
@@ -2713,7 +2715,7 @@ def test_load_config_propagates_plugin_keyboard_interrupt(tmp_path: Path) -> Non
     runtime_paths = _minimal_runtime_paths(tmp_path)
 
     with pytest.raises(KeyboardInterrupt, match="stop"):
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             {"plugins": ["./plugins/broken"]},
             runtime_paths,
             tolerate_plugin_load_errors=True,
@@ -2789,7 +2791,7 @@ def test_load_config_tolerates_tool_declared_after_broken_plugin_registration(
     )
     runtime_paths = _runtime_paths(config_path)
     mock_logger = MagicMock()
-    monkeypatch.setattr("mindroom.config.main.logger", mock_logger)
+    monkeypatch.setattr("mindroom.config.runtime.logger", mock_logger)
 
     config = load_config(runtime_paths, tolerate_plugin_load_errors=True)
     _publish(config, runtime_paths)
@@ -2834,7 +2836,7 @@ def test_load_config_tolerates_deferred_reference_to_tool_declared_by_broken_plu
     )
     runtime_paths = _runtime_paths(config_path)
     mock_logger = MagicMock()
-    monkeypatch.setattr("mindroom.config.main.logger", mock_logger)
+    monkeypatch.setattr("mindroom.config.runtime.logger", mock_logger)
 
     config = load_config(runtime_paths, tolerate_plugin_load_errors=True)
     _publish(config, runtime_paths)

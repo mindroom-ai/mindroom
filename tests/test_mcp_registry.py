@@ -9,6 +9,7 @@ import pytest
 
 import mindroom.tools  # noqa: F401
 from mindroom.config.main import Config, ConfigRuntimeValidationError
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.mcp.config import validate_mcp_agent_overrides
 from mindroom.mcp.errors import MCPTimeoutError
@@ -57,7 +58,7 @@ def _runtime_paths(tmp_path: Path) -> RuntimePaths:
 
 
 def _config(tmp_path: Path) -> Config:
-    return Config.validate_with_runtime(
+    return validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "mcp_servers": {
@@ -79,7 +80,7 @@ def _config(tmp_path: Path) -> Config:
 
 
 def _oauth_config(tmp_path: Path) -> Config:
-    return Config.validate_with_runtime(
+    return validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "mcp_servers": {
@@ -131,7 +132,7 @@ def test_mcp_toolkits_stay_in_the_primary_when_every_tool_routes(
     agent: dict[str, object] = {"display_name": "Code", "role": "Write code", "tools": ["mcp_demo"]}
     if worker_tools is not None:
         agent["worker_tools"] = worker_tools
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "mcp_servers": {"demo": {"transport": "stdio", "command": "npx"}},
@@ -150,7 +151,7 @@ def test_mcp_toolkits_stay_in_the_primary_when_every_tool_routes(
 def test_an_mcp_file_access_override_says_no_worker_can_isolate_it(tmp_path: Path) -> None:
     """A stdio MCP server is unconfined and cannot run in a worker, so the refusal does not offer worker_tools."""
     with pytest.raises(ConfigRuntimeValidationError, match="It cannot run in a worker"):
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             {
                 "models": {"default": {"provider": "openai", "id": "test-model"}},
                 "mcp_servers": {"demo": {"transport": "stdio", "command": "npx"}},
@@ -182,7 +183,7 @@ def test_mcp_display_metadata_falls_back_when_blank(
     server.update(display_name="  ", summary="  ")
     if with_oauth:
         server["auth"]["display_name"] = provider_name
-    config = Config.validate_with_runtime(payload, _runtime_paths(tmp_path))
+    config = validate_config_with_runtime(payload, _runtime_paths(tmp_path))
 
     metadata = _tools(config, tmp_path).get("mcp_demo")
     assert metadata.display_name == expected_name
@@ -212,7 +213,7 @@ def test_mcp_entries_never_read_a_catalog_and_listings_read_only_a_synced_one(tm
 def test_a_config_without_an_mcp_server_has_no_tool_for_it(tmp_path: Path) -> None:
     """Removing a server from one config leaves another config that keeps it untouched."""
     config = _config(tmp_path)
-    without_server = Config.validate_with_runtime(
+    without_server = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "agents": {"code": {"display_name": "Code", "role": "Write code"}},
@@ -289,7 +290,7 @@ def test_config_validation_rejects_runtime_mcp_name_collisions(tmp_path: Path) -
     )
 
     with pytest.raises(ConfigRuntimeValidationError, match="conflicts with an existing registered tool"):
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             {
                 "models": {"default": {"provider": "openai", "id": "test-model"}},
                 "plugins": ["./plugins/demo"],
@@ -339,7 +340,7 @@ def test_config_validation_allows_non_mcp_prefixed_plugin_tools_on_isolating_sco
         encoding="utf-8",
     )
 
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "plugins": ["./plugins/demo"],
@@ -415,7 +416,7 @@ def test_mcp_tool_registry_degrades_when_optional_server_unavailable(tmp_path: P
 
 def test_mcp_tool_registry_fails_when_required_server_unavailable(tmp_path: Path) -> None:
     """A failed required MCP server keeps the old hard-fail toolkit behavior."""
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "mcp_servers": {

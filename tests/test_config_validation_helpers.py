@@ -16,6 +16,7 @@ from mindroom.config.judgment import OpenAIDecisionsJudgmentConfig
 from mindroom.config.knowledge import KnowledgeRerankerConfig
 from mindroom.config.main import Config, config_validation_issues
 from mindroom.config.models import DefaultsConfig, EmbedderConfig, ToolConfigEntry
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.validation import duplicate_items, validate_history_limit_choice
 from mindroom.config.voice import SpeechServiceConfig, VoiceSTTConfig
 from mindroom.constants import resolve_runtime_paths
@@ -320,7 +321,7 @@ def test_whole_config_issues_report_config_location_without_pydantic_prefix(
 ) -> None:
     """Whole-config ValidationError and ConfigRuntimeValidationError both report at `config` without Pydantic's prefix."""
     with pytest.raises(ValueError, match="ghost") as raised:
-        Config.validate_with_runtime(data, test_runtime_paths(tmp_path))
+        validate_config_with_runtime(data, test_runtime_paths(tmp_path))
 
     assert config_validation_issues(raised.value) == [(("config",), expected_message)]
 
@@ -408,7 +409,7 @@ def test_a_room_reference_that_names_no_room_fails_naming_where(
 ) -> None:
     """An outside alias or an unlisted key resolves to no room at runtime, so loading the config names it."""
     with pytest.raises(ValueError, match="room ID") as raised:
-        Config.validate_with_runtime({**authored, "models": _MODELS}, test_runtime_paths(tmp_path))
+        validate_config_with_runtime({**authored, "models": _MODELS}, test_runtime_paths(tmp_path))
 
     assert config_validation_issues(raised.value) == [
         (
@@ -457,10 +458,10 @@ def test_only_the_exact_alias_mindroom_creates_for_a_room_key_names_that_room(
         },
     }
     if valid:
-        assert Config.validate_with_runtime(authored, runtime_paths).agents["two"].rooms == [alias]
+        assert validate_config_with_runtime(authored, runtime_paths).agents["two"].rooms == [alias]
     else:
         with pytest.raises(ValueError, match=re.escape(f"agents.two.rooms -> {alias}")):
-            Config.validate_with_runtime(authored, runtime_paths)
+            validate_config_with_runtime(authored, runtime_paths)
 
 
 def test_room_model_maps_accept_rooms_and_summary_models_accept_entities(tmp_path: Path) -> None:
@@ -474,7 +475,7 @@ def test_room_model_maps_accept_rooms_and_summary_models_accept_entities(tmp_pat
         "room_thread_summary_models": {**rooms, "general": "default", "crew": "default"},
     }
 
-    config = Config.validate_with_runtime(authored, test_runtime_paths(tmp_path))
+    config = validate_config_with_runtime(authored, test_runtime_paths(tmp_path))
 
     assert config.room_models == rooms
 
@@ -497,7 +498,7 @@ def test_a_room_mindroom_recorded_keeps_its_alias_and_key_after_its_key_leaves_t
         },
     }
 
-    assert Config.validate_with_runtime(authored, runtime_paths).agents["general"].rooms == ["#lobby:localhost"]
+    assert validate_config_with_runtime(authored, runtime_paths).agents["general"].rooms == ["#lobby:localhost"]
 
 
 def test_knowledge_reranker_key_still_loads() -> None:

@@ -19,7 +19,7 @@ import pytest
 
 from mindroom.agents import create_agent
 from mindroom.approval.tool_owners import required_approval_tool_names
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.delegation.state import SubagentPersona
 from mindroom.event_journal import ApprovalCall
 from mindroom.tool_jobs.authorization import authority_snapshot, locally_allowed, toolkit_authority
@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
+    from mindroom.config.main import Config
     from mindroom.config.memory import MemoryBackend
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -79,7 +80,7 @@ def _config(tmp_path: Path, agent: dict[str, Any]) -> tuple[Config, RuntimePaths
         "agents": {"code": {"display_name": "Code", "role": "Write code", **agent}, "helper": {"display_name": "H"}},
         "models": {"default": {"provider": "openai", "id": "gpt-4o-mini"}},
     }
-    config = Config.validate_with_runtime(data, runtime_paths)
+    config = validate_config_with_runtime(data, runtime_paths)
     persist_entity_accounts(config, runtime_paths)
     return config, runtime_paths
 

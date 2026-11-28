@@ -11,8 +11,8 @@ from uuid import uuid4
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.ai import ai_response
-from mindroom.config.main import Config
 from mindroom.config.resolution import agent_knowledge_base_ids, memory_backend, memory_search, uses_knowledge_graph
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import AI_RUN_METADATA_KEY, resolve_runtime_paths
 from mindroom.delegation.lifecycle import running_child_run
 from mindroom.entity_resolution import persist_offline_entity_accounts
@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
     from pathlib import Path
 
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
 
@@ -191,7 +192,7 @@ def _validated(
     use_library_logging()
     storage = storage.expanduser().resolve()
     runtime_paths = resolve_runtime_paths(config_path=storage / "config.yaml", storage_path=storage)
-    validated = Config.validate_with_runtime(dict(config), runtime_paths)
+    validated = validate_config_with_runtime(dict(config), runtime_paths)
     workdir = workdir.expanduser().resolve() if workdir is not None else None
     requester = requester_id if requester_id is not None else next(iter(validated.administrators), None)
     if problems := _problems(validated, runtime_paths, agent, requester, workdir):

@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Literal
 
 import pytest
 
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
 from mindroom.custom_tools.matrix_user_authority import MatrixUserActor, MatrixUserRefused, matrix_user_actor
@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from contextlib import AbstractContextManager
     from pathlib import Path
 
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -67,7 +68,7 @@ def setup(tmp_path: Path) -> tuple[Config, RuntimePaths]:
         "personal_agents": {"mind": {"agent": {"display_name": "{user_display_name}'s Mind", "model": "default"}}},
         "authorization": {"aliases": {OWNER: [OWNER_ALIAS]}},
     }
-    config = Config.validate_with_runtime(data, paths)
+    config = validate_config_with_runtime(data, paths)
     persist_entity_accounts(config, paths, usernames={AGENT: "recorded_mind_alice"})
     contact = ContactRecord(
         id="c1",
