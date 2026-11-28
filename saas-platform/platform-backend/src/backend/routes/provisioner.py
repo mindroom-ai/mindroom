@@ -47,11 +47,12 @@ async def provision_instance(
 async def start_instance_provisioner(
     request: Request,  # noqa: ARG001
     instance_id: int,
+    background_tasks: BackgroundTasks,
     authorization: Annotated[str | None, Header()] = None,
 ) -> dict[str, Any]:
     """Start an instance (provisioner API compatible)."""
     _require_provisioner_auth(authorization)
-    return await provisioner_service.start_instance(instance_id)
+    return await provisioner_service.start_instance(instance_id, background_tasks=background_tasks)
 
 
 @router.post("/system/instances/{instance_id}/stop", response_model=ActionResult)

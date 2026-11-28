@@ -91,7 +91,7 @@ def test_invite_retries_if_localpart_is_taken_after_allocation(workspace, monkey
     assert response.json()["matrix_localpart"] == "alex_2"
 
 
-def test_revoked_member_reserves_localpart_and_reinvite_restores_it(workspace):
+def test_reinvite_preserves_reserved_localpart_but_does_not_reactivate_member(workspace):
     client, sb, _ = workspace
     member = client.post(MEMBERS, json={"email": "guest@example.com"}).json()
     stored = sb.row("instance_members", id=member["id"])
@@ -103,11 +103,23 @@ def test_revoked_member_reserves_localpart_and_reinvite_restores_it(workspace):
     assert client.post(MEMBERS, json={"email": "guest@example.org"}).json()["matrix_localpart"] == "guest_2"
 
     sb.row("accounts", id=GUEST)["email"] = "renamed@example.com"
-    reinvited = client.post(MEMBERS, json={"email": "renamed@example.com"}).json()
+    renamed = client.post(MEMBERS, json={"email": "renamed@example.com"}).json()
+    assert renamed["id"] != member["id"]
+    assert stored["status"] == "revoked"
+
+    # Re-invite using the original email, not the former account's current email.
+    stored["invited_email"] = "Guest@Example.com"
+    reinvited = client.post(MEMBERS, json={"email": "guest@example.com"}).json()
     assert reinvited["id"] == member["id"]
     assert reinvited["matrix_user_id"] == member["matrix_user_id"]
     assert reinvited["revoked_at"] is None
-    assert reinvited["status"] == "active"
+    assert reinvited["status"] == "invited"
+    assert stored["account_id"] == GUEST
+    assert reinvited["invited_at"] != member["invited_at"]
+
+    # Removing a re-invited former member still revokes the invitation and reserves the MXID.
+    assert client.delete(f"{MEMBERS}/{member['id']}").json()["active_session_warning"]
+    assert stored["status"] == "revoked"
 
 
 def test_shared_workspace_requires_confirmed_email_and_exposes_no_admin_data(workspace):
@@ -154,4 +166,36 @@ def test_inviting_requires_readiness_and_current_paid_seat_limit(workspace):
     assert client.get(MEMBERS).json()["max_members"] is None
     assert client.post(MEMBERS, json=email).status_code == 200
     sb.row("accounts", id=OWNER)["deleted_at"] = datetime.now(UTC).isoformat()
+    assert client.get(MEMBERS).status_code == 403
+
+
+@pytest.mark.parametrize(("status", "ready_at"), [("deprovisioned", "now"), ("running", None)])
+def test_shared_workspaces_omit_deprovisioned_or_unverified_instances(workspace, status, ready_at):
+    client, sb, user = workspace
+    assert client.post(MEMBERS, json={"email": "guest@example.com"}).status_code == 200
+    sb.row("instances", instance_id=42).update(status=status, multi_user_ready_at=ready_at)
+    user.update(account_id=GUEST, email="guest@example.com", email_confirmed=True)
+    assert client.get("/my/memberships").json() == {"memberships": []}
+
+
+def test_member_localpart_truncates_whole_matrix_escapes(workspace):
+    _, sb, _ = workspace
+    email = "a" * 45 + "+===@example.com"
+    allocate = members_service.allocate_member_localpart
+    base = allocate(sb, instance_id=42, email=email)
+    assert base == "a" * 45 + "+"
+    sb.table("instance_members").insert({"instance_id": 42, "matrix_localpart": base}).execute()
+    # Force the collision suffix to cut a different escape in the base.
+    email = "a" * 45 + "=x@example.com"
+    base = allocate(sb, instance_id=42, email=email)
+    assert base == "a" * 45 + "=3d"
+    sb.table("instance_members").insert({"instance_id": 42, "matrix_localpart": base}).execute()
+    assert allocate(sb, instance_id=42, email=email) == "a" * 45 + "_2"
+
+
+def test_owner_membership_cannot_use_a_row_for_a_different_account(workspace):
+    client, sb, _ = workspace
+    sb.table("instance_members").insert(
+        {"instance_id": 42, "role": "owner", "status": "active", "account_id": GUEST}
+    ).execute()
     assert client.get(MEMBERS).status_code == 403

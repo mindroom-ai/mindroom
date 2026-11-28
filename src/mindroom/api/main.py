@@ -594,7 +594,7 @@ async def readiness_check() -> JSONResponse:
     """Readiness endpoint tied to successful orchestrator startup."""
     state = get_runtime_state()
     if state.phase == "ready":
-        return JSONResponse({"status": "ready"})
+        return JSONResponse({"status": "ready", "multi_user_rooms_ready": state.multi_user_rooms_ready})
     return JSONResponse(
         status_code=503,
         content={"status": state.phase, "detail": state.detail or "MindRoom is not ready"},

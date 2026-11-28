@@ -1,7 +1,7 @@
 """Comprehensive HTTP API tests for admin endpoints."""
 
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from fastapi import HTTPException
@@ -79,7 +79,7 @@ class TestAdminEndpoints:
             data = response.json()
             assert data["success"] is True
             assert "started" in data["message"]
-            mock_start.assert_called_once_with(123)
+            mock_start.assert_called_once_with(123, background_tasks=ANY)
 
     def test_admin_start_instance_reaches_kubernetes(self, client: TestClient, mock_verify_admin: Mock):
         """Admin start should drive the service down to kubectl without any provisioner bearer token."""

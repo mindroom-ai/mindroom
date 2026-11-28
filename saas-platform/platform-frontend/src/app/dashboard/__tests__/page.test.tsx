@@ -74,6 +74,17 @@ describe('DashboardPage', () => {
     expect(screen.getByRole('link', { name: 'Open MindRoom' })).toHaveAttribute('href', 'https://99.example.com')
   })
 
+  it('renders the owned instance while memberships are still loading', () => {
+    listMemberships.mockReturnValue(new Promise(() => {}))
+    ;(useInstance as jest.Mock).mockReturnValue({ instance: { instance_id: 99, status: 'running', tier: 'hobby', frontend_url: 'https://99.example.com' }, loading: false })
+
+    render(<DashboardPage />)
+
+    expect(screen.getByText(/Your MindRoom is.*up and running/)).toBeInTheDocument()
+    expect(listMemberships).toHaveBeenCalledWith('user-1')
+    expect(screen.queryByRole('heading', { name: 'Shared Workspaces' })).not.toBeInTheDocument()
+  })
+
   it('keeps the dashboard working when the memberships request fails', async () => {
     const failure = new Error('Memberships unavailable')
     listMemberships.mockRejectedValue(failure)

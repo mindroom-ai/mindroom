@@ -216,13 +216,13 @@ async def start_user_instance(
     background_tasks: BackgroundTasks,
 ) -> dict[str, Any]:
     """Start user's instance."""
-    result = await _verify_instance_ownership_and_run(
-        instance_id, user, provisioner_service.start_instance, require_active_subscription=True
-    )
-    # A stopped instance keeps its old deployment and loses only a key its tier does not include, so once it runs
-    # the lifecycle redeploys it with what its tier pays for.
-    background_tasks.add_task(instance_lifecycle.reconcile_account_instances, user["account_id"])
-    return result
+
+    async def start(owned_instance_id: int) -> dict[str, Any]:
+        # Reconcile a stopped instance's deployment with its plan before waiting for room readiness.
+        background_tasks.add_task(instance_lifecycle.reconcile_account_instances, user["account_id"])
+        return await provisioner_service.start_instance(owned_instance_id, background_tasks=background_tasks)
+
+    return await _verify_instance_ownership_and_run(instance_id, user, start, require_active_subscription=True)
 
 
 @router.post("/my/instances/{instance_id}/stop", response_model=ActionResult)

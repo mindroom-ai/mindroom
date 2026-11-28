@@ -128,10 +128,19 @@ spec:
         args:
         - |
           import os
+          import stat
+          import sys
           from pathlib import Path
           from tempfile import NamedTemporaryFile
 
           import yaml
+
+          class Include(str): pass
+          class Loader(yaml.SafeLoader): pass
+          class Dumper(yaml.SafeDumper): pass
+
+          Loader.add_constructor("!include", lambda loader, node: Include(loader.construct_scalar(node)))
+          Dumper.add_representer(Include, lambda dumper, value: dumper.represent_scalar("!include", value))
 
           storage = Path(os.environ["STORAGE"])
           marker = storage / ".hosted-personal-room-private-v1"
@@ -143,7 +152,11 @@ spec:
               # First boot will copy the already-private chart template instead.
               marker.touch()
               raise SystemExit(0)
-          config = yaml.safe_load(path.read_text(encoding="utf-8"))
+          try:
+              config = yaml.load(path.read_text(encoding="utf-8"), Loader=Loader)
+          except Exception as exc:
+              print(f"Warning: hosted personal-room migration skipped: could not load config.yaml ({type(exc).__name__})", file=sys.stderr)
+              sys.exit(0)
           if not isinstance(config, dict):
               raise SystemExit(0)
 
@@ -154,6 +167,11 @@ spec:
               changed = True
 
           rooms = config.get("rooms")
+          if isinstance(rooms, Include) or isinstance(defaults, Include) or (
+              isinstance(rooms, dict) and isinstance(rooms.get("personal"), Include)
+          ):
+              print("Warning: hosted personal-room migration skipped: room policy is in an included file", file=sys.stderr)
+              sys.exit(0)
           rooms = dict(rooms) if isinstance(rooms, dict) else {}
           personal = rooms.get("personal")
           if isinstance(personal, dict) and personal.get("join_policy") == "public":
@@ -171,10 +189,16 @@ spec:
 
           if changed:
               config["rooms"] = rooms
+              try:
+                  rendered = yaml.dump(config, Dumper=Dumper, sort_keys=False, allow_unicode=True)
+              except Exception as exc:
+                  print(f"Warning: hosted personal-room migration skipped: could not serialize config.yaml ({type(exc).__name__})", file=sys.stderr)
+                  sys.exit(0)
               temp = NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False)
               try:
                   with temp:
-                      yaml.safe_dump(config, temp, sort_keys=False, allow_unicode=True)
+                      temp.write(rendered)
+                  os.chmod(temp.name, stat.S_IMODE(os.stat(path).st_mode))
                   os.replace(temp.name, path)
               finally:
                   Path(temp.name).unlink(missing_ok=True)

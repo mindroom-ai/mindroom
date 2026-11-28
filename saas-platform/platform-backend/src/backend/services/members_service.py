@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 from fastapi import HTTPException
 from postgrest.exceptions import APIError
+from supabase_auth.errors import AuthError
 
 from backend.config import INSTANCE_BASE_DOMAIN, PLATFORM_DOMAIN
 from backend.deps import account_is_active
@@ -35,14 +37,20 @@ def _members(sb: Client, instance_id: int | str):
     return sb.table("instance_members").select("*").eq("instance_id", instance_id)
 
 
+def _truncate_localpart(localpart: str, length: int) -> str:
+    return re.sub(r"=[0-9a-f]?\Z", "", localpart[:length])
+
+
 def allocate_member_localpart(sb: Client, *, instance_id: int | str, email: str) -> str:
     """Find an unused, non-reserved localpart; the insert must still handle races."""
-    base = matrix_localpart_from_email(email)[:48]
+    base = matrix_localpart_from_email(email)
     if base.startswith("mindroom_") or base in _RESERVED:
-        base = f"u.{base}"[:48]
-    candidate, n = base, 2
+        base = f"u.{base}"
+    candidate, n = _truncate_localpart(base, 48), 2
     while _first(_members(sb, instance_id).eq("matrix_localpart", candidate)):
-        candidate, n = f"{base[:44]}_{n}", n + 1
+        suffix = f"_{n}"
+        candidate = _truncate_localpart(base, 48 - len(suffix)) + suffix
+        n += 1
     return candidate
 
 
@@ -52,7 +60,10 @@ def ensure_owner_member(
     """Freeze an existing owner's MXID, preserving the pre-membership mapping."""
 
     def find_owner() -> dict[str, Any] | None:
-        return _first(_members(sb, instance_id).eq("role", "owner").eq("status", "active"))
+        row = _first(_members(sb, instance_id).eq("role", "owner").eq("status", "active"))
+        if row is not None and str(row["account_id"]) != str(owner_account_id):
+            raise HTTPException(status_code=403, detail=_ACCESS_DENIED)
+        return row
 
     member = find_owner()
     if member is not None:
@@ -182,45 +193,18 @@ def invite_instance_member(sb: Client, *, instance_id: int, owner_account_id: st
     if email == owner["email"].strip().lower():
         raise HTTPException(status_code=409, detail="The owner already has a seat")
 
-    account = _first(sb.table("accounts").select("id").eq("email", email)) or {}
-    prior = None
-    if account_id := account.get("id"):
-        prior = _first(
-            _members(sb, instance_id)
-            .eq("account_id", account_id)
-            .eq("status", "revoked")
-            .order("revoked_at", desc=True)
-            .order("id")
-        )
-    if prior is None:
-        query = _members(sb, instance_id).eq("invited_email", email).eq("status", "revoked")
-        if account_id:
-            # A different account now owns the email; never give it the previous holder's MXID.
-            query = query.is_("account_id", "null")
-        prior = _first(query.order("revoked_at", desc=True).order("id"))
-
     while True:
         try:
-            if prior:
-                member = _write_member(
-                    sb,
-                    instance_id,
-                    subscription,
-                    {"id": prior["id"], "invited_email": email},
-                    expected_at=prior["revoked_at"],
-                )
-            else:
-                localpart = allocate_member_localpart(sb, instance_id=instance_id, email=email)
-                member = _write_member(
-                    sb,
-                    instance_id,
-                    subscription,
-                    {
-                        "invited_email": email,
-                        "matrix_localpart": localpart,
-                        "invited_by": owner_account_id,
-                    },
-                )
+            member = _write_member(
+                sb,
+                instance_id,
+                subscription,
+                {
+                    "invited_email": email,
+                    "matrix_localpart": allocate_member_localpart(sb, instance_id=instance_id, email=email),
+                    "invited_by": owner_account_id,
+                },
+            )
         except APIError as exc:
             if exc.code != "23505":
                 raise
@@ -244,13 +228,13 @@ def remove_instance_member(sb: Client, *, instance_id: int, owner_account_id: st
     # The null guard prevents deleting an identity claimed while this removal was in progress.
     if member.get("joined_at") is None and table.delete().eq("id", member_id).is_("joined_at", "null").execute().data:
         return {"success": True, "message": "Invite removed", "active_session_warning": None}
-    table.update({"status": "revoked", "revoked_at": datetime.now(UTC).isoformat()}).eq("id", member_id).eq(
-        "status", "active"
+    table.update({"status": "revoked", "revoked_at": datetime.now(UTC).isoformat()}).eq("id", member_id).in_(
+        "status", _OCCUPIED
     ).execute()
     return {
         "success": True,
         "message": "Member revoked",
-        "active_session_warning": "Existing Matrix sessions stay active. Remove the member from rooms in MindRoom Chat.",
+        "active_session_warning": "Existing Matrix sessions stay active. Ban the member from rooms in MindRoom Chat.",
     }
 
 
@@ -264,8 +248,13 @@ def list_user_memberships(sb: Client, *, user: dict[str, Any]) -> list[dict[str,
     def query():
         return sb.table("instance_members").select("*").eq("role", "member").in_("status", _OCCUPIED).order("id")
 
-    rows = select_all_pages(lambda: query().eq("account_id", user["account_id"]))
-    if email := _confirmed_email(user):
+    email = _confirmed_email(user)
+    rows = [
+        member
+        for member in select_all_pages(lambda: query().eq("account_id", user["account_id"]))
+        if member["status"] == "active" or (email and email == member["invited_email"].strip().lower())
+    ]
+    if email:
         rows.extend(select_all_pages(lambda: query().eq("invited_email", email).is_("account_id", "null")))
     workspaces = {}
     for member in rows:
@@ -273,7 +262,12 @@ def list_user_memberships(sb: Client, *, user: dict[str, Any]) -> list[dict[str,
         if instance_id in workspaces:
             continue  # A bound membership takes precedence over a pending invite.
         instance = instances_data.get_instance(sb, instance_id)
-        if instance and str(instance.get("account_id")) != str(user["account_id"]):
+        if (
+            instance
+            and instance["status"] != "deprovisioned"
+            and instance.get("multi_user_ready_at") is not None
+            and str(instance.get("account_id")) != str(user["account_id"])
+        ):
             workspaces[instance_id] = {
                 "instance_id": instance_id,
                 "name": instance.get("name"),
@@ -301,15 +295,18 @@ def resolve_matrix_login_member(
         sb, instance_id=instance_id, owner_account_id=owner["id"], owner_email=owner["email"]
     )
     account_id = str(user["account_id"])
+    email = _confirmed_email(user)
     member = owner_member
     if account_id != str(instance["account_id"]):
         _require_multi_user_ready(instance)
         if not account_is_active(_account(sb, account_id)):
             raise HTTPException(status_code=403, detail="Account is not active")
         member = _first(_members(sb, instance_id).eq("account_id", account_id).in_("status", _OCCUPIED))
-        if member is None and (email := _confirmed_email(user)):
+        if member is not None and member["status"] == "invited" and email != member["invited_email"].strip().lower():
+            member = None
+        if member is None and email:
             member = _first(
-                _members(sb, instance_id).eq("invited_email", email).is_("account_id", "null").eq("status", "invited")
+                _members(sb, instance_id).eq("invited_email", email).eq("role", "member").eq("status", "invited")
             )
     if member is None or (expected_invite is not None and (member["id"], member["invited_at"]) != expected_invite):
         raise HTTPException(status_code=403, detail=_ACCESS_DENIED)
@@ -317,22 +314,33 @@ def resolve_matrix_login_member(
         return member
 
     invited = member["status"] == "invited"
-    if invited and bind_if_invited:
-        try:
-            claimed = _write_member(
-                sb,
-                instance_id,
-                subscription,
-                {"id": member["id"], "account_id": account_id},
-                expected_at=member["invited_at"],
-            )
-        except APIError as exc:
-            if exc.code != "23505":
-                raise
-            raise HTTPException(status_code=403, detail=_ACCESS_DENIED) from exc
-        if not claimed:
+    if invited:
+        if not email or email != member["invited_email"].strip().lower():
             raise HTTPException(status_code=403, detail=_ACCESS_DENIED)
-        return claimed
+        if bind_if_invited:
+            # A code proves what was confirmed at authorize time; check that the user still owns that email.
+            try:
+                current = sb.auth.admin.get_user_by_id(account_id).user
+            except AuthError as exc:
+                raise HTTPException(status_code=403, detail=_ACCESS_DENIED) from exc
+            if not current or not current.email_confirmed_at or (current.email or "").strip().lower() != email:
+                raise HTTPException(status_code=403, detail=_ACCESS_DENIED)
+            claim = {"id": member["id"], "account_id": account_id, "invited_email": email}
+            previous_account = member.get("account_id")
+            while True:
+                if previous_account is not None and str(previous_account) != account_id:
+                    claim["matrix_localpart"] = allocate_member_localpart(sb, instance_id=instance_id, email=email)
+                try:
+                    claimed = _write_member(sb, instance_id, subscription, claim, expected_at=member["invited_at"])
+                except APIError as exc:
+                    if exc.code != "23505":
+                        raise
+                    if _LOCALPART_UNIQUE in (exc.message or ""):
+                        continue
+                    raise HTTPException(status_code=403, detail=_ACCESS_DENIED) from exc
+                if not claimed:
+                    raise HTTPException(status_code=403, detail=_ACCESS_DENIED)
+                return claimed
     if (limit := subscription_max_members(subscription)) is not None:
         active = (
             sb.table("instance_members")

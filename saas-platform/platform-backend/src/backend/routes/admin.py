@@ -65,10 +65,11 @@ def _monthly_revenue_usd(subscription: dict[str, Any]) -> float:
 async def admin_start_instance(
     request: Request,  # noqa: ARG001
     instance_id: int,
+    background_tasks: BackgroundTasks,
     admin: Annotated[dict, Depends(verify_admin)],  # noqa: FAST002, B008
 ) -> dict[str, Any]:
     """Start an instance."""
-    result = await provisioner_service.start_instance(instance_id)
+    result = await provisioner_service.start_instance(instance_id, background_tasks=background_tasks)
     audit_log_entry(account_id=admin["user_id"], action="start", resource_type="instance", resource_id=str(instance_id))
     return result
 

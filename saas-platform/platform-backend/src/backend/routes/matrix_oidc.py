@@ -147,7 +147,6 @@ def _build_code_claims(
         "user_email_confirmed": user.get("email_confirmed") is True,
         "member_id": member["id"],
         "member_invited_at": member["invited_at"],
-        "preferred_username": member["matrix_localpart"],
         "name": _display_name_from_user(user),
     }
 
@@ -316,7 +315,7 @@ async def token(request: Request, authorization: str | None = Header(default=Non
     code_claims = _consume_code(code, redirect_uri)
     if not code_claims.get("member_id") or not code_claims.get("member_invited_at"):
         raise HTTPException(status_code=403, detail="Sign in again to obtain a current authorization code")
-    resolve_matrix_login_member(
+    member = resolve_matrix_login_member(
         ensure_supabase(),
         instance_id=code_claims["instance_id"],
         bind_if_invited=True,
@@ -327,6 +326,7 @@ async def token(request: Request, authorization: str | None = Header(default=Non
         },
         expected_invite=(code_claims["member_id"], code_claims["member_invited_at"]),
     )
+    code_claims["preferred_username"] = member["matrix_localpart"]
     access_token = _sign_claims(_build_access_token_claims(code_claims))
     id_token = _sign_claims(_build_id_token_claims(code_claims))
     return {

@@ -166,7 +166,7 @@ CREATE INDEX idx_instances_kubernetes_synced_at ON instances(kubernetes_synced_a
 CREATE TABLE instance_members (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     instance_id INTEGER NOT NULL REFERENCES instances(instance_id) ON DELETE CASCADE,
-    account_id UUID NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    account_id UUID NULL REFERENCES accounts(id) ON DELETE SET NULL,
     invited_email TEXT NOT NULL,
     matrix_localpart TEXT NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('owner', 'member')),
@@ -299,6 +299,22 @@ CREATE TRIGGER update_instances_updated_at BEFORE UPDATE ON instances
 CREATE TRIGGER update_instance_members_updated_at BEFORE UPDATE ON instance_members
     FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
 
+-- Keep the Matrix localpart of every joined member reserved, without retaining the deleted account's email.
+CREATE OR REPLACE FUNCTION scrub_deleted_account_instance_members()
+RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+BEGIN
+    DELETE FROM public.instance_members WHERE account_id = OLD.id AND joined_at IS NULL;
+    UPDATE public.instance_members SET account_id = NULL, invited_email = '', status = 'revoked',
+        revoked_at = COALESCE(revoked_at, NOW()), updated_at = NOW()
+        WHERE account_id = OLD.id AND joined_at IS NOT NULL;
+    RETURN OLD;
+END;
+$$;
+
+REVOKE EXECUTE ON FUNCTION scrub_deleted_account_instance_members() FROM PUBLIC, anon, authenticated;
+CREATE TRIGGER scrub_deleted_account_instance_members BEFORE DELETE ON accounts
+    FOR EACH ROW EXECUTE FUNCTION scrub_deleted_account_instance_members();
+
 -- Serialize operations that can increase occupied or active seats across API workers.
 -- The API supplies the price config's cap; verify that it still applies to the current tier.
 CREATE OR REPLACE FUNCTION write_instance_member(
@@ -308,8 +324,14 @@ CREATE OR REPLACE FUNCTION write_instance_member(
 LANGUAGE plpgsql SET search_path = public AS $$
 DECLARE
     member instance_members := jsonb_populate_record(NULL::instance_members, p_member);
-    claiming BOOLEAN := member.id IS NOT NULL AND member.account_id IS NOT NULL;
+    claiming BOOLEAN := member.id IS NOT NULL;
+    email TEXT := lower(btrim(member.invited_email));
+    prior instance_members;
 BEGIN
+    IF NULLIF(email, '') IS NULL OR (claiming AND member.account_id IS NULL) THEN
+        RETURN;
+    END IF;
+
     PERFORM 1 FROM instances i JOIN subscriptions s ON s.id = i.subscription_id
         WHERE i.instance_id = p_instance_id AND i.multi_user_ready_at IS NOT NULL AND s.tier = p_tier
         FOR NO KEY UPDATE OF i FOR SHARE OF s;
@@ -324,22 +346,42 @@ BEGIN
         RAISE SQLSTATE 'PT403' USING MESSAGE = 'This workspace has reached its plan seat limit.';
     END IF;
 
-    IF member.id IS NULL THEN
-        RETURN QUERY INSERT INTO instance_members (instance_id, invited_email, matrix_localpart, role, status, invited_by)
-            VALUES (p_instance_id, member.invited_email, member.matrix_localpart, 'member', 'invited', member.invited_by)
-            RETURNING *;
-    ELSIF claiming THEN
-        RETURN QUERY UPDATE instance_members m SET account_id = member.account_id, status = 'active', joined_at = NOW()
-            WHERE m.instance_id = p_instance_id AND m.id = member.id AND m.role = 'member'
-              AND m.status = 'invited' AND m.invited_at = p_expected_at
-              AND (m.account_id IS NULL OR m.account_id = member.account_id)
-            RETURNING m.*;
-    ELSE
-        RETURN QUERY UPDATE instance_members m SET invited_email = member.invited_email, invited_at = NOW(),
-            status = CASE WHEN m.account_id IS NULL THEN 'invited' ELSE 'active' END, revoked_at = NULL
-            WHERE m.instance_id = p_instance_id AND m.id = member.id AND m.role = 'member'
-              AND m.status = 'revoked' AND m.revoked_at = p_expected_at
-            RETURNING m.*;
+    IF NOT claiming THEN
+        -- Re-invite by the address that was invited, never by the bound account's current email.
+        SELECT m.* INTO prior FROM instance_members m
+            WHERE m.instance_id = p_instance_id AND m.role = 'member' AND m.status = 'revoked'
+              AND lower(m.invited_email) = email
+            ORDER BY m.revoked_at DESC NULLS LAST, m.id LIMIT 1 FOR UPDATE;
+        IF FOUND THEN
+            RETURN QUERY UPDATE instance_members m SET invited_email = email, status = 'invited',
+                invited_at = NOW(), revoked_at = NULL WHERE m.id = prior.id RETURNING m.*;
+        ELSE
+            RETURN QUERY INSERT INTO instance_members (instance_id, invited_email, matrix_localpart, role, status, invited_by)
+                VALUES (p_instance_id, email, member.matrix_localpart, 'member', 'invited', member.invited_by)
+                RETURNING *;
+        END IF;
+        RETURN;
+    END IF;
+
+    SELECT m.* INTO prior FROM instance_members m
+        WHERE m.instance_id = p_instance_id AND m.id = member.id AND m.role = 'member'
+          AND m.status = 'invited' AND m.invited_at = p_expected_at AND lower(btrim(m.invited_email)) = email
+        FOR UPDATE;
+    IF NOT FOUND THEN
+        RETURN;
+    END IF;
+    IF prior.account_id IS NULL OR prior.account_id = member.account_id THEN
+        RETURN QUERY UPDATE instance_members m SET account_id = member.account_id, status = 'active',
+            joined_at = COALESCE(m.joined_at, NOW()) WHERE m.id = prior.id RETURNING m.*;
+    ELSIF member.matrix_localpart IS NOT NULL THEN
+        -- The email changed hands. Keep the old identity frozen and transfer only the seat.
+        UPDATE instance_members SET status = 'revoked', revoked_at = NOW() WHERE id = prior.id;
+        RETURN QUERY INSERT INTO instance_members (
+            instance_id, account_id, invited_email, matrix_localpart, role, status, invited_by, invited_at, joined_at
+        ) VALUES (
+            p_instance_id, member.account_id, email, member.matrix_localpart, 'member', 'active',
+            prior.invited_by, prior.invited_at, NOW()
+        ) RETURNING *;
     END IF;
 END;
 $$;

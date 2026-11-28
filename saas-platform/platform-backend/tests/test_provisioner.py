@@ -3,8 +3,10 @@
 import base64
 import inspect
 import json
+from functools import partial
 from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -723,43 +725,68 @@ class TestProvisionerEndpoints:
         _assert_helm_uses_external_instance_secret(helm_args)
         assert any(call_.args[0][:2] == ["apply", "-f"] for call_ in mock_kubectl.call_args_list)
 
-    def test_provision_keep_stopped_redeploys_without_starting(
+    @pytest.mark.parametrize("rooms_ready", [False, True])
+    def test_provision_keep_stopped_checks_rooms_on_first_start(
         self,
         client: TestClient,
-        mock_supabase: MagicMock,
         mock_kubectl: AsyncMock,
         mock_helm: AsyncMock,
         mock_wait_for_deployment: AsyncMock,
+        mock_check_deployment: AsyncMock,
         valid_auth_header: dict,
         mock_config,
+        rooms_ready: bool,
     ):
-        """A release redeploys a manually stopped instance onto the current chart and leaves it stopped."""
-        mock_supabase.table().update().eq().execute.return_value = Mock(data=[{"instance_id": "456"}])
-        mock_kubectl.side_effect = _kubectl_without_credentials_encryption_secret
-
-        response = client.post(
-            "/system/provision",
-            json={
-                "subscription_id": "sub_test_123",
-                "account_id": "acc_test_123",
-                "tier": "byok",
-                "instance_id": "456",
-                "keep_stopped": True,
-            },
-            headers=valid_auth_header,
+        """A stopped upgrade cannot enable members until the first start confirms the live room policies."""
+        db = FakeSupabase(
+            {
+                "instances": [{"instance_id": 456, "account_id": _OWNER_ACCOUNT_ID, "status": "stopped"}],
+                "accounts": [{"id": _OWNER_ACCOUNT_ID, "email": "owner@example.com", "status": "active"}],
+            }
         )
+        mock_kubectl.side_effect = _kubectl_without_credentials_encryption_secret
+        with (
+            patch("backend.routes.provisioner.ensure_supabase", return_value=db),
+            patch("backend.services.instances_data.ensure_supabase", return_value=db),
+            patch.object(provisioner_service, "ensure_supabase", return_value=db),
+            patch.object(provisioner_service, "INSTANCE_MATRIX_OIDC_ENABLED", "true"),
+            patch.object(provisioner_service, "INSTANCE_MATRIX_OIDC_ISSUER", "https://api.example.test/matrix-oidc"),
+            patch.object(provisioner_service, "INSTANCE_MATRIX_OIDC_CLIENT_ID", "mindroom-matrix"),
+            patch.object(provisioner_service, "INSTANCE_MATRIX_OIDC_CLIENT_SECRET", "test-client-secret"),
+            patch.object(provisioner_service, "_confirm_multi_user_rooms_ready", return_value=rooms_ready) as confirm,
+            patch.object(provisioner_service.anyio, "sleep", AsyncMock()),
+        ):
+            response = client.post(
+                "/system/provision",
+                json={
+                    "subscription_id": "sub_test_123",
+                    "account_id": _OWNER_ACCOUNT_ID,
+                    "tier": "byok",
+                    "instance_id": "456",
+                    "keep_stopped": True,
+                },
+                headers=valid_auth_header,
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["message"] == "Instance redeployed and kept stopped"
+            mock_helm.assert_called_once()
+            scales = [call_.args[0] for call_ in mock_kubectl.call_args_list if call_.args[0][0] == "scale"]
+            assert scales == [
+                ["scale", "deployment/mindroom-456", "--replicas=0"],
+                ["scale", "deployment/tuwunel-456", "--replicas=0"],
+            ]
+            mock_wait_for_deployment.assert_not_called()
+            confirm.assert_not_called()
+            row = db.row("instances", instance_id=456)
+            assert row["status"] == "stopped"
+            assert row.get("multi_user_ready_at") is None
 
-        assert response.status_code == 200
-        assert response.json()["message"] == "Instance redeployed and kept stopped"
-        mock_helm.assert_called_once()
-        scales = [call_.args[0] for call_ in mock_kubectl.call_args_list if call_.args[0][0] == "scale"]
-        assert scales == [
-            ["scale", "deployment/mindroom-456", "--replicas=0"],
-            ["scale", "deployment/tuwunel-456", "--replicas=0"],
-        ]
-        mock_wait_for_deployment.assert_not_called()
-        updates = [call_.args[0] for call_ in mock_supabase.table().update.call_args_list if call_.args]
-        assert {"status": updates[-1]["status"], "tier": updates[-1]["tier"]} == {"status": "stopped", "tier": "byok"}
+            started = client.post("/system/instances/456/start", headers=valid_auth_header)
+            assert started.status_code == 200, started.text
+            mock_wait_for_deployment.assert_awaited_once()
+            assert confirm.await_args.args == (row["api_url"],)
+            assert row["status"] == "running"
+            assert (row.get("multi_user_ready_at") is not None) is rooms_ready
 
     @pytest.mark.parametrize(
         "opt_in",
@@ -1353,3 +1380,37 @@ async def test_provisioning_recovers_an_unusable_stored_key(missing: str) -> Non
     assert key == "replacement"
     assert created.hash == "new_hash"
     assert operations == (["PATCH", "DELETE", "POST"] if missing == "remote_key" else ["DELETE", "POST"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status_code", "body"),
+    [
+        (503, '{"status":"ready","multi_user_rooms_ready":true}'),
+        (200, '{"status":"ready","multi_user_rooms_ready":"true"}'),
+        (200, '{"status":"ready"}'),
+        (200, '{"status":"starting","multi_user_rooms_ready":true}'),
+        (200, "[]"),
+        (200, "not JSON"),
+    ],
+)
+async def test_confirm_multi_user_rooms_ready_fails_closed(status_code, body):
+    transport = httpx.MockTransport(lambda request: httpx.Response(status_code, text=body))
+    client_factory = partial(httpx.AsyncClient, transport=transport)
+    with patch.object(provisioner_service.httpx, "AsyncClient", client_factory):
+        assert await provisioner_service._confirm_multi_user_rooms_ready("https://456.api.example.test") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rooms_ready", [False, True])
+async def test_sync_only_stamps_running_instance_with_live_rooms_ready(rooms_ready):
+    row = {"instance_id": 456, "api_url": "https://456.api.example.test", "status": "running"}
+    sb = FakeSupabase({"instances": [row]})
+    deployment = {"spec": {"replicas": 1}, "status": {"readyReplicas": 1, "availableReplicas": 1, "updatedReplicas": 1}}
+    with (
+        patch.object(provisioner_service, "get_deployment", return_value=deployment),
+        patch.object(provisioner_service, "_confirm_multi_user_rooms_ready", return_value=rooms_ready) as confirm,
+    ):
+        assert await provisioner_service.sync_instance_status(sb, 456, "running") is None
+    confirm.assert_awaited_once_with(row["api_url"])
+    assert (row.get("multi_user_ready_at") is not None) is rooms_ready

@@ -21,7 +21,7 @@
 - Gate non-owner invites and Matrix OIDC logins on `instances.multi_user_ready_at IS NOT NULL`.
 - Never hand-edit `cluster/k8s/instance/default-config.yaml` (generate via `scripts/sync_config.py`) or `openapi.json`/`api.generated.ts` (generate via `export_openapi.py` + `openapi-typescript`).
 - All new SQL columns in `000_consolidated_complete_schema.sql` must be referenced so `scripts/check_schema_usage.py` passes with zero unreferenced columns.
-- Never commit secrets, `_AP_*` variable names, or real user data.
+- Never commit secrets, private work-key variable names, or real user data.
 
 ## Review Focus
 

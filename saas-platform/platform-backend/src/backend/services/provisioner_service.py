@@ -24,6 +24,7 @@ from typing import Any
 from uuid import UUID
 
 import anyio
+import httpx
 from fastapi import BackgroundTasks, HTTPException
 from supabase import PostgrestAPIError
 
@@ -139,29 +140,55 @@ def _env_flag_enabled(value: str) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _chart_has_private_personal_migration() -> bool:
-    deployment = _INSTANCE_CHART_PATH / "templates/deployment-mindroom.yaml"
-    return deployment.is_file() and "name: migrate-hosted-personal-room" in deployment.read_text(encoding="utf-8")
-
-
-def _record_running(sb: Any, instance_id: str, *, multi_user_ready: bool = False) -> None:
-    """Record a ready instance as running over its provisioning claim."""
-    # A status another writer recorded meanwhile, such as an admin's stop, stands.
-    fields = {"status": "running"}
-    if multi_user_ready:
-        fields["multi_user_ready_at"] = datetime.now(UTC).isoformat()
-    update_instance(sb, instance_id, fields, expected_status="provisioning")
-
-
-async def _background_mark_running_when_ready(instance_id: str, *, multi_user_ready: bool = False) -> None:
-    """Background task: wait longer and mark instance running when ready, unless the lifecycle held it meanwhile."""
+async def _confirm_multi_user_rooms_ready(instance_url: str | None) -> bool:
+    """Only a successful instance readiness response can confirm the hosted rooms' policies."""
+    if not instance_url:
+        return False
     try:
+        async with httpx.AsyncClient(timeout=2.0) as client:
+            response = await client.get(f"{instance_url.rstrip('/')}/api/ready")
+            response.raise_for_status()
+            payload = response.json()
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+        return False
+    return (
+        isinstance(payload, dict) and payload.get("status") == "ready" and payload.get("multi_user_rooms_ready") is True
+    )
+
+
+async def _record_running(
+    sb: Any, instance_id: str, instance_url: str | None, *, expected_status: str = "provisioning"
+) -> None:
+    """Record a ready instance as running without overwriting a concurrent stop."""
+    fields = {} if expected_status == "running" else {"status": "running"}
+    if instance_url:
+        # Pods can become ready while startup room reconciliation is still finishing.
+        for attempt in range(5):
+            if attempt:
+                await anyio.sleep(2)
+            if await _confirm_multi_user_rooms_ready(instance_url):
+                fields["multi_user_ready_at"] = datetime.now(UTC).isoformat()
+                break
+    if fields:
+        update_instance(sb, instance_id, fields, expected_status=expected_status)
+
+
+async def _background_mark_running_when_ready(
+    instance_id: str, instance_url: str | None = None, *, expected_status: str = "provisioning"
+) -> None:
+    """Wait for a provision or a first start after a stopped upgrade."""
+    try:
+        sb = ensure_supabase()
+        if expected_status == "running":
+            row = get_instance(sb, instance_id, columns="api_url,multi_user_ready_at") or {}
+            instance_url = row.get("api_url") if row.get("multi_user_ready_at") is None else None
+            if not instance_url or _held_by_lifecycle(sb, instance_id):
+                return
         if not await wait_for_deployment_ready(instance_id, namespace=INSTANCES_NAMESPACE, timeout_seconds=600):
             return
-        sb = ensure_supabase()
         if not _held_by_lifecycle(sb, instance_id):
             try:
-                _record_running(sb, instance_id, multi_user_ready=multi_user_ready)
+                await _record_running(sb, instance_id, instance_url, expected_status=expected_status)
             except Exception:
                 logger.warning("Background update: failed to mark instance %s as running", instance_id)
     except Exception:
@@ -1054,8 +1081,8 @@ async def provision_instance(  # noqa: C901, PLR0912, PLR0915
         update_instance(sb, customer_id, {"status": "stopped", "tier": tier})
         return {**held_response, "message": "Instance redeployed and kept stopped"}
 
-    # Do not grant additional logins until the chart with the PVC migration has rolled out and bootstrapped rooms.
-    multi_user_ready = bool(owner_matrix_user_id) and _chart_has_private_personal_migration()
+    # Without a configured Matrix owner, do not enable additional hosted logins.
+    room_readiness_url = api_url if owner_matrix_user_id else None
     # Optional readiness poll; if ready, mark running. Otherwise remain provisioning.
     ready = await wait_for_deployment_ready(customer_id, namespace=namespace, timeout_seconds=180)
     if _held_by_lifecycle(sb, customer_id, resuming=resume_lifecycle_hold):
@@ -1065,16 +1092,14 @@ async def provision_instance(  # noqa: C901, PLR0912, PLR0915
         # The tier is recorded only once deployed; the subscription lifecycle redeploys an instance whose tier differs.
         update_instance(sb, customer_id, {"tier": tier})
         if ready:
-            _record_running(sb, customer_id, multi_user_ready=multi_user_ready)
+            await _record_running(sb, customer_id, room_readiness_url)
     except Exception:
         logger.warning("Failed to update instance status after readiness poll")
 
     if not ready and background_tasks is not None:
         # Fire-and-forget longer background wait to mark running later
         try:
-            background_tasks.add_task(
-                _background_mark_running_when_ready, customer_id, multi_user_ready=multi_user_ready
-            )
+            background_tasks.add_task(_background_mark_running_when_ready, customer_id, room_readiness_url)
         except Exception:
             logger.warning("Failed to schedule background readiness task for instance %s", customer_id)
 
@@ -1132,7 +1157,7 @@ async def _require_deployment(instance_id: int) -> None:
         raise HTTPException(status_code=404, detail=error_msg)
 
 
-async def start_instance(instance_id: int) -> dict[str, Any]:
+async def start_instance(instance_id: int, *, background_tasks: BackgroundTasks | None = None) -> dict[str, Any]:
     """Start a tenant instance by scaling its deployments up."""
     logger.info("Starting instance %s", instance_id)
 
@@ -1150,6 +1175,10 @@ async def start_instance(instance_id: int) -> dict[str, Any]:
         logger.exception("Failed to start instance %s", instance_id)
         raise HTTPException(status_code=500, detail=f"Failed to start instance: {e}") from e
 
+    if background_tasks is not None:
+        background_tasks.add_task(_background_mark_running_when_ready, str(instance_id), expected_status="running")
+    else:
+        await _background_mark_running_when_ready(str(instance_id), expected_status="running")
     return {"success": True, "message": f"Instance {instance_id} started successfully"}
 
 
@@ -1256,12 +1285,12 @@ async def sync_instance_status(sb: Any, instance_id: int | str, stored_status: s
         status, reason = stored_status, "deployment_not_found"
     else:
         status, reason = "error", "deployment_not_found"
-    recorded = update_instance(
-        sb,
-        instance_id,
-        {"status": status, "kubernetes_synced_at": datetime.now(UTC).isoformat()},
-        expected_status=stored_status,
-    )
+    fields = {"status": status, "kubernetes_synced_at": datetime.now(UTC).isoformat()}
+    if status == "running":
+        row = get_instance(sb, instance_id, columns="api_url,multi_user_ready_at") or {}
+        if row.get("multi_user_ready_at") is None and await _confirm_multi_user_rooms_ready(row.get("api_url")):
+            fields["multi_user_ready_at"] = datetime.now(UTC).isoformat()
+    recorded = update_instance(sb, instance_id, fields, expected_status=stored_status)
     if not recorded or status == stored_status:
         return None
     logger.info("Instance %s status changed from %s to %s (%s)", instance_id, stored_status, status, reason)

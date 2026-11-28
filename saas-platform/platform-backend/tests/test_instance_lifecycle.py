@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, Mock, call, patch
 
 import pytest
 import stripe
@@ -1695,7 +1695,7 @@ def test_start_of_a_stopped_instance_redeploys_it_for_its_tier(platform: Platfor
         app.dependency_overrides.clear()
 
     assert response.status_code == 200
-    platform.start.assert_awaited_once_with(7)
+    platform.start.assert_awaited_once_with(7, background_tasks=ANY)
     platform.provision.assert_awaited_once()
     assert platform.provision.await_args.kwargs["data"]["tier"] == "hobby"
 

@@ -58,6 +58,7 @@ export default function DashboardPage() {
       // Wait for membership lookup; invitees don't need a subscription of their own.
       if (
         !user ||
+        instance ||
         subscription ||
         workspaces?.length !== 0 ||
         isSettingUp ||
@@ -89,7 +90,7 @@ export default function DashboardPage() {
     }
 
     ensureAccount()
-  }, [authLoading, user, subscriptionLoading, subscription, isSettingUp, setupAttempted, router, workspaces])
+  }, [authLoading, user, instance, subscriptionLoading, subscription, isSettingUp, setupAttempted, router, workspaces])
 
   // Only show loading if we're still loading auth AND have no cached data
   // This prevents the flash of loading screen when navigating between pages

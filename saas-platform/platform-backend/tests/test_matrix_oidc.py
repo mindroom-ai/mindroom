@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from unittest.mock import AsyncMock
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
 import jwt
@@ -165,6 +166,12 @@ def oidc_workspace(monkeypatch):
     }
     monkeypatch.setattr(sso, "verify_user", AsyncMock(return_value=user))
     monkeypatch.setattr(matrix_oidc, "ensure_supabase", lambda: sb)
+
+    def get_current_auth_user(account_id):
+        account = sb.row("accounts", id=account_id)
+        return SimpleNamespace(user=SimpleNamespace(email=account["email"], email_confirmed_at="confirmed"))
+
+    monkeypatch.setattr(sb.auth.admin, "get_user_by_id", get_current_auth_user, raising=False)
     client = TestClient(app, headers={"host": "api.mindroom.chat"})
     client.cookies.set(sso.SSO_COOKIE_NAME, "supabase-access-token")
     return client, sb, user
@@ -305,3 +312,52 @@ def test_matrix_oidc_downgrade_blocks_member_but_not_owner(oidc_workspace, alrea
     assert set(response.json()) == {"detail"}
     user.update(user_id="owner", account_id="owner")
     assert _claims(client)["sub"] == "owner"
+
+
+@pytest.mark.parametrize("same_account", [True, False])
+def test_matrix_oidc_reinvite_requires_current_email_and_preserves_mxid_reservation(oidc_workspace, same_account):
+    client, sb, user = oidc_workspace
+    member = _invite_guest(sb, user)
+    assert _claims(client)["preferred_username"] == "guest"
+    remove_instance_member(sb, instance_id=1, owner_account_id="owner", member_id=member["id"])
+    reinvited = invite_instance_member(sb, instance_id=1, owner_account_id="owner", email="guest@example.com")
+    assert reinvited["id"] == member["id"]
+    assert reinvited["status"] == "invited"
+    assert reinvited["account_id"] == "guest"
+
+    user["email_confirmed"] = False
+    assert _authorize(client).status_code == 403
+    user["email_confirmed"] = True
+    code_before_rename = _code(client)
+    user["email"] = "renamed@example.com"
+    sb.row("accounts", id="guest")["email"] = user["email"]
+    assert _authorize(client).status_code == 403
+    assert _exchange(client, code_before_rename).status_code == 403
+    old = sb.row("instance_members", id=member["id"])
+    assert old["status"] == "invited"
+
+    if same_account:
+        sb.row("accounts", id="guest")["email"] = "guest@example.com"
+    else:
+        sb.tables["accounts"].append({"id": "new", "email": "guest@example.com", "status": "active"})
+        user.update(account_id="new", user_id="new")
+    user["email"] = " Guest@EXAMPLE.COM "
+
+    code = _code(client)
+    assert old["status"] == "invited"
+    assert "preferred_username" not in jwt.decode(code, options={"verify_signature": False})
+    response = _exchange(client, code)
+    assert response.status_code == 200, response.text
+    tokens = response.json()
+    claims = jwt.decode(tokens["id_token"], options={"verify_signature": False})
+    mxid_localpart = "guest" if same_account else "guest_2"
+    assert claims["preferred_username"] == mxid_localpart
+    assert claims["sub"] == user["user_id"]
+    info = client.get("/matrix-oidc/userinfo", headers={"authorization": f"Bearer {tokens['access_token']}"})
+    assert info.json()["preferred_username"] == mxid_localpart
+    active = sb.row("instance_members", matrix_localpart=mxid_localpart)
+    assert active["account_id"] == user["account_id"]
+    assert active["status"] == "active"
+    assert old["matrix_localpart"] == "guest"
+    assert old["account_id"] == "guest"
+    assert old["status"] == ("active" if same_account else "revoked")

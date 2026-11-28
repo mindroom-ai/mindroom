@@ -9,7 +9,7 @@ import {
   type Instance, type InstanceMember, type InstanceMembersResponse,
 } from '@/lib/api'
 
-const activeSessionWarning = 'Future sign-ins are blocked immediately. Existing Matrix sessions stay active. Kick or ban the member from rooms in MindRoom Chat to cut off their room access immediately.'
+const activeSessionWarning = 'Future sign-ins are blocked immediately. Existing Matrix sessions stay active. Ban the member from rooms in MindRoom Chat; kicking alone lets them rejoin public rooms like #lobby.'
 const mutedText = 'text-sm text-gray-600 dark:text-gray-400'
 
 function errorDetail(error: unknown, fallback: string): string {
@@ -69,7 +69,7 @@ export function MembersCard({ instanceId, userId }: { instanceId: Instance['inst
 
   async function remove(member: InstanceMember) {
     if (busy) return
-    const prompt = member.status === 'active'
+    const prompt = member.joined_at
       ? `Remove ${member.invited_email}?\n\n${activeSessionWarning}`
       : `Remove the invitation for ${member.invited_email}?`
     if (!window.confirm(prompt)) return

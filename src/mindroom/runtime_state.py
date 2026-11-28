@@ -37,6 +37,7 @@ class _RuntimeState:
     phase: str = "idle"
     detail: str | None = None
     api_server_address: _ApiServerAddress | None = None
+    multi_user_rooms_ready: bool = False
 
 
 _state = _RuntimeState()
@@ -50,6 +51,7 @@ def get_runtime_state() -> _RuntimeState:
             phase=_state.phase,
             detail=_state.detail,
             api_server_address=_state.api_server_address,
+            multi_user_rooms_ready=_state.multi_user_rooms_ready,
         )
 
 
@@ -76,6 +78,13 @@ def set_runtime_starting(detail: str = "MindRoom startup in progress") -> None:
     with _lock:
         _state.phase = "starting"
         _state.detail = detail
+        _state.multi_user_rooms_ready = False
+
+
+def set_multi_user_rooms_ready(ready: bool) -> None:
+    """Publish the result of checking the hosted rooms' live Matrix policies."""
+    with _lock:
+        _state.multi_user_rooms_ready = ready
 
 
 def set_runtime_ready() -> None:
@@ -98,3 +107,4 @@ def reset_runtime_state() -> None:
         _state.phase = "idle"
         _state.detail = None
         _state.api_server_address = None
+        _state.multi_user_rooms_ready = False

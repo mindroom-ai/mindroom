@@ -42,6 +42,7 @@ CREATE FUNCTION auth.jwt() RETURNS jsonb LANGUAGE sql AS $$ SELECT '{}'::jsonb $
 
 ACCOUNT_A = "00000000-0000-0000-0000-00000000000a"
 ACCOUNT_B = "00000000-0000-0000-0000-00000000000b"
+ACCOUNT_C = "00000000-0000-0000-0000-00000000000c"
 
 DELETION_LIFECYCLE = f"""
 INSERT INTO auth.users (id, email) VALUES ('{ACCOUNT_A}', 'a@example.com'), ('{ACCOUNT_B}', 'b@example.com');
@@ -267,18 +268,77 @@ def test_member_writes_enforce_seats_and_keep_rows_private(postgres: Postgres) -
         DO $$ DECLARE seat instance_members; BEGIN
             SELECT * INTO STRICT seat FROM instance_members WHERE status = 'invited';
             SELECT * INTO STRICT seat FROM write_instance_member(
-                42, 'family', 2, jsonb_build_object('id', seat.id, 'account_id', '{ACCOUNT_B}'), seat.invited_at
+                42, 'family', 2, jsonb_build_object('id', seat.id, 'account_id', '{ACCOUNT_B}', 'invited_email', seat.invited_email),
+                seat.invited_at
             );
             ASSERT seat.status = 'active' AND seat.joined_at IS NOT NULL;
             UPDATE instance_members SET status = 'revoked', revoked_at = NOW() WHERE id = seat.id;
             SELECT * INTO STRICT seat FROM write_instance_member(
-                42, 'family', 2, jsonb_build_object('id', seat.id, 'invited_email', 'b@example.com'), NOW()
+                42, 'family', 2, jsonb_build_object('invited_email', upper(seat.invited_email), 'matrix_localpart', 'unused')
             );
-            ASSERT seat.status = 'active' AND seat.revoked_at IS NULL;
-            DELETE FROM auth.users WHERE id = '{ACCOUNT_B}';
-            ASSERT NOT EXISTS (SELECT 1 FROM instance_members WHERE id = seat.id);
+            ASSERT seat.status = 'invited' AND seat.revoked_at IS NULL;
+            ASSERT seat.account_id = '{ACCOUNT_B}' AND seat.matrix_localpart <> 'unused';
+            INSERT INTO auth.users (id, email) VALUES ('{ACCOUNT_C}', seat.invited_email);
+            BEGIN
+                PERFORM write_instance_member(42, 'family', 2, jsonb_build_object(
+                    'id', seat.id, 'account_id', '{ACCOUNT_C}', 'invited_email', seat.invited_email,
+                    'matrix_localpart', seat.matrix_localpart
+                ), seat.invited_at);
+                RAISE EXCEPTION 'a claim cannot take a reserved Matrix localpart';
+            EXCEPTION WHEN unique_violation THEN NULL;
+            END;
+            ASSERT (SELECT status FROM instance_members WHERE id = seat.id) = 'invited';
+            PERFORM write_instance_member(42, 'family', 2, jsonb_build_object(
+                'id', seat.id, 'account_id', '{ACCOUNT_C}', 'invited_email', seat.invited_email,
+                'matrix_localpart', seat.matrix_localpart || '_2'
+            ), seat.invited_at);
+            ASSERT EXISTS (SELECT FROM instance_members WHERE id = seat.id AND status = 'revoked'
+                AND account_id = '{ACCOUNT_B}' AND matrix_localpart = seat.matrix_localpart);
+            ASSERT EXISTS (SELECT FROM instance_members WHERE id <> seat.id AND status = 'active'
+                AND account_id = '{ACCOUNT_C}' AND matrix_localpart = seat.matrix_localpart || '_2');
+            ASSERT (SELECT count(*) FROM instance_members WHERE status IN ('active', 'invited')) = 2;
+        END $$;
+    """,
+    )
+    assert lifecycle.returncode == 0, lifecycle.stderr
+
+
+def test_account_deletion_scrubs_joined_member_and_removes_unjoined_invite(postgres: Postgres) -> None:
+    database = "member_deletion"
+    postgres.create_database(database)
+    applied = postgres.apply(database, BASELINE)
+    assert applied.returncode == 0, applied.stderr
+    lifecycle = postgres.run(
+        database,
+        f"""
+        INSERT INTO auth.users (id, email) VALUES
+            ('{ACCOUNT_A}', 'owner@example.com'), ('{ACCOUNT_B}', 'lee@example.com'), ('{ACCOUNT_C}', 'unjoined@example.com');
+        INSERT INTO subscriptions (id, account_id, tier, status)
+            VALUES ('10000000-0000-0000-0000-00000000000a', '{ACCOUNT_A}', 'family', 'active');
+        INSERT INTO instances (instance_id, account_id, subscription_id, multi_user_ready_at)
+            VALUES (42, '{ACCOUNT_A}', '10000000-0000-0000-0000-00000000000a', NOW());
+        INSERT INTO instance_members (instance_id, account_id, invited_email, matrix_localpart, role, status, joined_at)
+            VALUES (42, '{ACCOUNT_B}', 'lee@example.com', 'lee', 'member', 'active', NOW()),
+                   (42, '{ACCOUNT_C}', 'unjoined@example.com', 'unjoined', 'member', 'invited', NULL);
+        DO $$ DECLARE frozen_id uuid; BEGIN
+            SELECT id INTO STRICT frozen_id FROM instance_members WHERE matrix_localpart = 'lee';
+            ASSERT NOT has_function_privilege('anon', 'scrub_deleted_account_instance_members()', 'EXECUTE');
+            ASSERT NOT has_function_privilege('authenticated', 'scrub_deleted_account_instance_members()', 'EXECUTE');
+            DELETE FROM auth.users WHERE id IN ('{ACCOUNT_B}', '{ACCOUNT_C}');
+            ASSERT NOT EXISTS (SELECT FROM instance_members WHERE matrix_localpart = 'unjoined');
+            ASSERT EXISTS (SELECT FROM instance_members WHERE id = frozen_id AND account_id IS NULL
+                AND invited_email = '' AND matrix_localpart = 'lee' AND status = 'revoked' AND revoked_at IS NOT NULL);
+            ASSERT NOT EXISTS (SELECT FROM write_instance_member(42, 'family', 2,
+                '{{"invited_email":"","matrix_localpart":"blank"}}'));
+            BEGIN
+                PERFORM write_instance_member(42, 'family', 2, '{{"invited_email":"lee@example.com","matrix_localpart":"lee"}}');
+                RAISE EXCEPTION 'the localpart must remain reserved';
+            EXCEPTION WHEN unique_violation THEN NULL;
+            END;
+            ASSERT EXISTS (SELECT FROM write_instance_member(42, 'family', 2,
+                '{{"invited_email":"lee@example.com","matrix_localpart":"lee_2"}}') WHERE id <> frozen_id AND status = 'invited');
             DELETE FROM instances WHERE instance_id = 42;
-            ASSERT NOT EXISTS (SELECT 1 FROM instance_members);
+            ASSERT NOT EXISTS (SELECT FROM instance_members);
         END $$;
     """,
     )

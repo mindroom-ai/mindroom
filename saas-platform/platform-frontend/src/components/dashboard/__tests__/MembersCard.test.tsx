@@ -105,12 +105,15 @@ it('shows unlimited seats and copies the workspace Chat login link', async () =>
   expect(await screen.findByText('Chat login link copied.')).toBeInTheDocument()
 })
 
-it.each(['active', 'invited'] as const)('gives accurate confirmation and feedback when removing an %s member', async status => {
-  list.mockResolvedValueOnce({ ...roster, seats_used: 2, members: [owner, { ...sam, status }] })
+it.each([
+  ['active', true], ['invited', true], ['invited', false],
+] as const)('gives accurate confirmation and feedback when removing a %s member (joined: %s)', async (status, joined) => {
+  const joined_at = joined ? '2026-11-28T13:00:00Z' : null
+  list.mockResolvedValueOnce({ ...roster, seats_used: 2, members: [owner, { ...sam, status, joined_at }] })
   remove.mockResolvedValue({
     success: true,
-    message: status === 'active' ? 'Member revoked' : 'Invite removed',
-    active_session_warning: status === 'active' ? 'Existing Matrix sessions stay active.' : null,
+    message: joined ? 'Member revoked' : 'Invite removed',
+    active_session_warning: joined ? 'Existing Matrix sessions stay active.' : null,
   })
   const confirm = jest.spyOn(window, 'confirm').mockReturnValue(true)
   showCard()
@@ -118,9 +121,9 @@ it.each(['active', 'invited'] as const)('gives accurate confirmation and feedbac
   fireEvent.click(await screen.findByRole('button', { name: 'Remove sam@example.com' }))
 
   expect(remove).toHaveBeenCalledWith(42, sam.id, 'account-1')
-  if (status === 'active') {
-    expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/Future sign-ins are blocked immediately.*Kick or ban/))
-    expect(await screen.findByText(/Existing Matrix sessions stay active/)).toHaveTextContent(/Kick or ban.*MindRoom Chat/)
+  if (joined) {
+    expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/Future sign-ins are blocked immediately.*Ban the member/))
+    expect(await screen.findByText(/Existing Matrix sessions stay active/)).toHaveTextContent(/Ban the member.*MindRoom Chat.*rejoin public rooms like #lobby/)
   } else {
     expect(confirm).toHaveBeenCalledWith('Remove the invitation for sam@example.com?')
     expect(await screen.findByText('Invite removed')).toBeInTheDocument()

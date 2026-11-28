@@ -5243,6 +5243,7 @@ depends_on = [
     "mindroom.entity_rooms",
     "mindroom.logging_config",
     "mindroom.requester_identity",
+    "mindroom.runtime_state",
 ]
 
 [[modules]]

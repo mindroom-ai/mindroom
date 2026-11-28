@@ -572,10 +572,12 @@ def _run_reset(reset: dict[str, Any], storage: Path) -> None:
     subprocess.run([*reset["command"], *reset["args"]], env={**os.environ, "STORAGE": str(storage)}, check=True)
 
 
-def _run_hosted_personal_migration(migration: dict[str, Any], storage: Path) -> None:
-    subprocess.run(
+def _run_hosted_personal_migration(migration: dict[str, Any], storage: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
         [sys.executable, *migration["command"][1:], *migration["args"]],
         env={"STORAGE": str(storage)},
+        capture_output=True,
+        text=True,
         check=True,
         timeout=10,
     )
@@ -650,6 +652,42 @@ def test_hosted_personal_migration_leaves_missing_or_unchanged_configs_alone(
     else:
         assert config_path.read_text() == original
     assert (tmp_path / ".hosted-personal-room-private-v1").exists() == marked
+
+
+@pytest.mark.parametrize("bad_yaml", ["rooms: [unterminated", "agents: !custom agents.yaml"])
+def test_hosted_personal_migration_leaves_unreadable_yaml_unmarked(tmp_path: Path, bad_yaml: str) -> None:
+    """Malformed YAML and unsupported tags never crash the init container or mark migration complete."""
+    deployment = _resource(_render_instance_chart(), "Deployment", "mindroom-demo")
+    migration = _init_container(deployment, "migrate-hosted-personal-room")
+    config_path = tmp_path / "config" / "config.yaml"
+    config_path.parent.mkdir()
+    config_path.write_text(bad_yaml)
+
+    result = _run_hosted_personal_migration(migration, tmp_path)
+
+    assert result.returncode == 0
+    assert "Warning: hosted personal-room migration skipped" in result.stderr
+    assert config_path.read_text() == bad_yaml
+    assert not (tmp_path / ".hosted-personal-room-private-v1").exists()
+
+
+def test_hosted_personal_migration_preserves_yaml_include_and_mode(tmp_path: Path) -> None:
+    """An included agents file survives a successful migration, as do the config's permissions."""
+    deployment = _resource(_render_instance_chart(), "Deployment", "mindroom-demo")
+    migration = _init_container(deployment, "migrate-hosted-personal-room")
+    config_path = tmp_path / "config" / "config.yaml"
+    config_path.parent.mkdir()
+    config_path.write_text("agents: !include agents.yaml\nroom_defaults: {join_policy: public}\n")
+    config_path.chmod(0o640)
+
+    _run_hosted_personal_migration(migration, tmp_path)
+
+    source = config_path.read_text()
+    assert "!include" in source
+    assert "agents.yaml" in source
+    assert "join_policy: invite" in source
+    assert config_path.stat().st_mode & 0o777 == 0o640
+    assert (tmp_path / ".hosted-personal-room-private-v1").exists()
 
 
 def test_instance_chart_resets_synapse_matrix_state_once(tmp_path: Path) -> None:

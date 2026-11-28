@@ -26,6 +26,7 @@ from mindroom.matrix.state import load_rooms, matrix_state_for_runtime, resolve_
 from mindroom.matrix.users import INTERNAL_USER_ACCOUNT_KEY
 from mindroom.matrix_identifiers import extract_server_name_from_homeserver, split_concrete_matrix_user_ids
 from mindroom.requester_identity import is_human_requester_id
+from mindroom.runtime_state import set_multi_user_rooms_ready
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
@@ -138,6 +139,23 @@ def warn_about_foreign_homeserver_authorities(config: Config, runtime_paths: Run
         )
 
 
+async def _multi_user_rooms_ready(client: nio.AsyncClient, config: Config, room_ids: dict[str, str]) -> bool:
+    # Reconciliation may return pre-write snapshots or log a failed write. Read back the actual Matrix policy.
+    managed = config.managed_room_keys()
+    if "lobby" not in managed or not (lobby_id := room_ids.get("lobby")):
+        return False
+    if "personal" in managed:
+        personal_id = room_ids.get("personal")
+        personal = await read_room_state(client, personal_id) if personal_id else None
+        if personal is None or personal.events.get(("m.room.join_rules", ""), {}).get("join_rule") != "invite":
+            return False
+        history = personal.events.get(("m.room.history_visibility", ""), {"history_visibility": "shared"})
+        if history.get("history_visibility") not in ("invited", "joined", "shared"):
+            return False
+    lobby = await read_room_state(client, lobby_id)
+    return lobby is not None and lobby.events.get(("m.room.join_rules", ""), {}).get("join_rule") == "public"
+
+
 @dataclass
 class RoomSetup:
     """Create managed rooms and reconcile their policy through the owner account, and bring bots into their rooms."""
@@ -155,6 +173,7 @@ class RoomSetup:
 
         This shared flow is used during both initial startup and config updates.
         """
+        set_multi_user_rooms_ready(False)
         if self.owner_client() is None:
             logger.info("room_setup_without_owner_account")
         # Ensure all configured rooms exist before reconciling memberships.
@@ -172,10 +191,10 @@ class RoomSetup:
                 await bot.ensure_rooms()
         client = self.owner_client()
         snapshots = (
-            {}
-            if client is None
-            else await reconcile_managed_rooms(client, self.config_provider(), self.runtime_paths, room_ids)
+            {} if client is None else await reconcile_managed_rooms(client, config, self.runtime_paths, room_ids)
         )
+        if client is not None:
+            set_multi_user_rooms_ready(await _multi_user_rooms_ready(client, config, room_ids))
         await self._ensure_room_invitations(snapshots)
         all_rooms = load_rooms(runtime_paths=self.runtime_paths)
         all_room_ids = {room_key: room.room_id for room_key, room in all_rooms.items()}

@@ -19,6 +19,7 @@ from uuid import uuid4
 
 import httpx
 import jwt
+import nio
 import pytest
 import yaml
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -51,6 +52,7 @@ from mindroom.oauth.credential_lifecycle import resolve_oauth_credential_context
 from mindroom.oauth.credential_store import oauth_credential_transaction
 from mindroom.oauth.github import github_oauth_provider
 from mindroom.oauth.google import google_oauth_provider
+from mindroom.orchestration import rooms as room_setup
 from mindroom.personal_agents import _append_personal_agent_roster_entry
 from mindroom.runtime_state import reset_runtime_state, set_runtime_ready, set_runtime_starting
 from mindroom.tool_system import dependencies as tool_dependencies
@@ -1100,8 +1102,80 @@ def test_readiness_check_reports_ready(test_client: TestClient) -> None:
     response = test_client.get("/api/ready")
 
     assert response.status_code == 200
-    assert response.json() == {"status": "ready"}
+    assert response.json() == {"status": "ready", "multi_user_rooms_ready": False}
     reset_runtime_state()
+
+
+@pytest.mark.parametrize(
+    ("personal_join", "personal_history", "lobby_join", "ready"),
+    [
+        ("public", "shared", "public", False),
+        ("invite", "world_readable", "public", False),
+        ("invite", "shared", "invite", False),
+        ("invite", "shared", None, False),
+        ("invite", "shared", "public", True),
+        (None, None, "public", True),
+    ],
+)
+def test_readiness_check_reports_live_room_policies(
+    test_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    personal_join: str | None,
+    personal_history: str | None,
+    lobby_join: str | None,
+    *,
+    ready: bool,
+) -> None:
+    """Room setup must confirm actual Matrix state before allowing hosted multi-user logins."""
+    set_runtime_starting()
+    set_runtime_ready()
+    try:
+        assert test_client.get("/api/ready").json() == {"status": "ready", "multi_user_rooms_ready": False}
+        room_ids = {"lobby": "!lobby:example.test"} if lobby_join else {}
+        managed = {"lobby": {"join_policy": "public"}}
+        if personal_join:
+            room_ids["personal"] = "!personal:example.test"
+            managed["personal"] = {"join_policy": "invite"}
+        config = Config.model_validate({"rooms": managed})
+        owner = MagicMock(spec=nio.AsyncClient)
+        reconcile = AsyncMock(return_value={})
+
+        async def live_state(room_id: str) -> nio.RoomGetStateResponse:
+            reconcile.assert_awaited_once()
+            key = "personal" if room_id == room_ids.get("personal") else "lobby"
+            join_rule = personal_join if key == "personal" else lobby_join
+            events = [{"type": "m.room.join_rules", "state_key": "", "content": {"join_rule": join_rule}}]
+            if key == "personal":
+                events.append(
+                    {
+                        "type": "m.room.history_visibility",
+                        "state_key": "",
+                        "content": {"history_visibility": personal_history},
+                    },
+                )
+            return nio.RoomGetStateResponse(events=events, room_id=room_id)
+
+        owner.room_get_state.side_effect = live_state
+        setup = room_setup.RoomSetup(
+            main._app_runtime_paths(main.app),
+            lambda: config,
+            lambda: owner,
+            AsyncMock(),
+            AsyncMock(),
+        )
+        monkeypatch.setattr(setup, "ensure_rooms_exist", AsyncMock(return_value=room_ids))
+        monkeypatch.setattr(setup, "link_root_space", AsyncMock())
+        monkeypatch.setattr(setup, "ensure_server_emoji_room", AsyncMock())
+        monkeypatch.setattr(setup, "_ensure_room_invitations", AsyncMock())
+        monkeypatch.setattr(room_setup, "reconcile_managed_rooms", reconcile)
+
+        asyncio.run(setup.setup([]))
+
+        response = test_client.get("/api/ready")
+        assert response.status_code == 200
+        assert response.json() == {"status": "ready", "multi_user_rooms_ready": ready}
+    finally:
+        reset_runtime_state()
 
 
 def test_readiness_check_reports_startup_detail(test_client: TestClient) -> None:
@@ -3988,7 +4062,7 @@ def test_api_key_readiness_stays_open(api_key_client: TestClient) -> None:
     response = api_key_client.get("/api/ready")
 
     assert response.status_code == 200
-    assert response.json() == {"status": "ready"}
+    assert response.json() == {"status": "ready", "multi_user_rooms_ready": False}
     reset_runtime_state()
 
 

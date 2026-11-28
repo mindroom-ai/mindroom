@@ -4,9 +4,11 @@ import base64
 import json
 import os
 from datetime import datetime
+from functools import partial
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 import pytest
 
 # Set test environment before importing any modules that use config
@@ -237,8 +239,8 @@ class TestProvisionerCommandValidation:
         assert [args[0] for args in calls] == ["apply", "get"]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("has_migration", [False, True])
-    async def test_helm_install_command_honors_instance_overrides(self, tmp_path, has_migration):
+    @pytest.mark.parametrize("rooms_ready", [False, True])
+    async def test_helm_install_command_honors_instance_overrides(self, rooms_ready):
         """Provisioner should forward configured instance chart overrides to Helm."""
         from backend.routes.provisioner import provision_instance
 
@@ -262,7 +264,16 @@ class TestProvisionerCommandValidation:
                 ],
             }
         )
-        chart_path = Path(__file__).resolve().parents[3] / "cluster/k8s/instance" if has_migration else tmp_path
+        checks = []
+
+        def readiness(request: httpx.Request) -> httpx.Response:
+            checks.append(request.url)
+            # The pod can be ready one poll before the runtime confirms the hosted rooms.
+            return httpx.Response(
+                200, json={"status": "ready", "multi_user_rooms_ready": rooms_ready and len(checks) > 1}
+            )
+
+        client_factory = partial(httpx.AsyncClient, transport=httpx.MockTransport(readiness))
 
         async def capture_helm_command(args):
             captured_helm_args.append(args)
@@ -279,7 +290,6 @@ class TestProvisionerCommandValidation:
                 "backend.services.provisioner_service",
                 PROVISIONER_API_KEY="test-key",
                 PLATFORM_DOMAIN="platform.example.test",
-                _INSTANCE_CHART_PATH=chart_path,
                 INSTANCE_BASE_DOMAIN="local",
                 INSTANCE_STORAGE_CLASS_NAME="standard",
                 INSTANCE_MINDROOM_IMAGE="ghcr.io/mindroom-ai/mindroom:latest",
@@ -306,6 +316,8 @@ class TestProvisionerCommandValidation:
             patch("backend.services.provisioner_service.run_kubectl", side_effect=capture_kubectl_command),
             patch("backend.services.provisioner_service.wait_for_deployment_ready", return_value=True),
             patch("backend.routes.provisioner.ensure_supabase", return_value=db),
+            patch.object(provisioner_service.httpx, "AsyncClient", client_factory),
+            patch.object(provisioner_service.anyio, "sleep", AsyncMock()),
         ):
             await provision_instance(
                 None,
@@ -357,7 +369,9 @@ class TestProvisionerCommandValidation:
         assert set_string_args["roomDefaults.admins[0]"] == "@frozen:123.local"
         assert set_string_args["roomDefaults.inviteUsers[0]"] == "@frozen:123.local"
         assert instance["status"] == "running"
-        if has_migration:
+        assert len(checks) == (2 if rooms_ready else 5)
+        assert all(url == httpx.URL("https://123.api.local/api/ready") for url in checks)
+        if rooms_ready:
             assert datetime.fromisoformat(instance["multi_user_ready_at"]).tzinfo is not None
         else:
             assert instance.get("multi_user_ready_at") is None
