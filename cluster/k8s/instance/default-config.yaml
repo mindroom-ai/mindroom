@@ -156,6 +156,11 @@ room_defaults:
 rooms:
   personal:
     description: Your private room with Mind, who remembers across sessions 🧠
+  lobby:
+    description: Shared room for everyone on this MindRoom instance
+    join_policy: public
+    listed: false
+    invite_users: []
 matrix_space:
   enabled: true
   name: MindRoom

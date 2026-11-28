@@ -120,6 +120,76 @@ spec:
           capabilities:
             drop:
               - ALL
+      # Make existing tenants' personal room private before the runtime reconciles Matrix room policy.
+      - name: migrate-hosted-personal-room
+        image: {{ .Values.mindroom_image | default "ghcr.io/mindroom-ai/mindroom:latest" }}
+        imagePullPolicy: {{ .Values.mindroom_image_pull_policy | default "Always" }}
+        command: ["/app/.venv/bin/python", "-c"]
+        args:
+        - |
+          import os
+          from pathlib import Path
+          from tempfile import NamedTemporaryFile
+
+          import yaml
+
+          storage = Path(os.environ["STORAGE"])
+          marker = storage / ".hosted-personal-room-private-v1"
+          if marker.exists():
+              raise SystemExit(0)
+
+          path = storage / "config" / "config.yaml"
+          if not path.exists():
+              # First boot will copy the already-private chart template instead.
+              marker.touch()
+              raise SystemExit(0)
+          config = yaml.safe_load(path.read_text(encoding="utf-8"))
+          if not isinstance(config, dict):
+              raise SystemExit(0)
+
+          changed = False
+          defaults = config.get("room_defaults")
+          if isinstance(defaults, dict) and defaults.get("join_policy") == "public":
+              config["room_defaults"] = {**defaults, "join_policy": "invite"}
+              changed = True
+
+          rooms = config.get("rooms")
+          rooms = dict(rooms) if isinstance(rooms, dict) else {}
+          personal = rooms.get("personal")
+          if isinstance(personal, dict) and personal.get("join_policy") == "public":
+              rooms["personal"] = dict(personal)
+              del rooms["personal"]["join_policy"]
+              changed = True
+          if "lobby" not in rooms:
+              rooms["lobby"] = {
+                  "description": "Shared room for everyone on this MindRoom instance",
+                  "join_policy": "public",
+                  "listed": False,
+                  "invite_users": [],
+              }
+              changed = True
+
+          if changed:
+              config["rooms"] = rooms
+              temp = NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False)
+              try:
+                  with temp:
+                      yaml.safe_dump(config, temp, sort_keys=False, allow_unicode=True)
+                  os.replace(temp.name, path)
+              finally:
+                  Path(temp.name).unlink(missing_ok=True)
+          marker.touch()
+        env:
+        - name: STORAGE
+          value: {{ .Values.storagePath | quote }}
+        volumeMounts:
+        - name: storage
+          mountPath: {{ .Values.storagePath }}
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+              - ALL
       # Create the sandbox runner's storage subPaths as the runtime user; kubelet would create missing ones as root.
       - name: prepare-sandbox-runner-storage
         image: {{ .Values.mindroom_image | default "ghcr.io/mindroom-ai/mindroom:latest" }}

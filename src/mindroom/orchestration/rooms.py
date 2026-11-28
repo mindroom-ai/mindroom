@@ -25,6 +25,7 @@ from mindroom.matrix.rooms import (
 from mindroom.matrix.state import load_rooms, matrix_state_for_runtime, resolve_room_aliases
 from mindroom.matrix.users import INTERNAL_USER_ACCOUNT_KEY
 from mindroom.matrix_identifiers import extract_server_name_from_homeserver, split_concrete_matrix_user_ids
+from mindroom.requester_identity import is_human_requester_id
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
@@ -80,6 +81,41 @@ def _root_space_user_ids_to_invite(config: Config) -> set[str]:
         user_ids,
         warning_message="Skipping non-concrete membership root-space invite user IDs",
     )
+
+
+async def invite_configured_user_to_managed_rooms(
+    client: nio.AsyncClient,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    joined_room_id: str,
+    user_id: str,
+) -> None:
+    """Retry a human's configured room and Space invitations once they reach a managed room."""
+    state = matrix_state_for_runtime(runtime_paths)
+    managed_keys = config.managed_room_keys()
+    managed_room_ids = {room.room_id for key, room in state.rooms.items() if key in managed_keys}
+    if joined_room_id not in managed_room_ids or not is_human_requester_id(user_id, config, runtime_paths):
+        return
+
+    target_room_ids = [
+        room_id
+        for room_id in sorted(managed_room_ids - {joined_room_id})
+        if user_id in _room_user_ids_to_invite(config, room_id, runtime_paths)
+    ]
+    if config.matrix_space.enabled and state.space_room_id and user_id in _root_space_user_ids_to_invite(config):
+        target_room_ids.append(state.space_room_id)
+
+    for room_id in target_room_ids:
+        try:
+            # The joined-member roster does not include pending invites or bans.
+            snapshot = await read_room_state(client, room_id)
+            if snapshot is None:
+                continue
+            membership = snapshot.events.get(("m.room.member", user_id), {}).get("membership")
+            if membership not in {"join", "invite", "ban"} and not await invite_to_room(client, room_id, user_id):
+                logger.warning("room_invite_failed", room_id=room_id, user_id=user_id)
+        except Exception:
+            logger.warning("room_invite_failed", room_id=room_id, user_id=user_id, exc_info=True)
 
 
 def warn_about_foreign_homeserver_authorities(config: Config, runtime_paths: RuntimePaths) -> None:

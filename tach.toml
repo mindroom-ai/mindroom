@@ -5242,6 +5242,7 @@ depends_on = [
     "mindroom.access_policy",
     "mindroom.entity_rooms",
     "mindroom.logging_config",
+    "mindroom.requester_identity",
 ]
 
 [[modules]]
@@ -18058,6 +18059,7 @@ depends_on = [
     "mindroom.matrix.room_member_joins",
     "mindroom.matrix.room_thread_mode",
     "mindroom.matrix.state_failures",
+    "mindroom.orchestration.rooms",
     "mindroom.room_settings",
 ]
 

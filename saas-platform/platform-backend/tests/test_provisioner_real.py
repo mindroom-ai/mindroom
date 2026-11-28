@@ -262,11 +262,7 @@ class TestProvisionerCommandValidation:
                 ],
             }
         )
-        if has_migration:
-            (tmp_path / "templates").mkdir()
-            (tmp_path / "templates/deployment-mindroom.yaml").write_text(
-                "- name: migrate-hosted-personal-room\n", encoding="utf-8"
-            )
+        chart_path = Path(__file__).resolve().parents[3] / "cluster/k8s/instance" if has_migration else tmp_path
 
         async def capture_helm_command(args):
             captured_helm_args.append(args)
@@ -283,7 +279,7 @@ class TestProvisionerCommandValidation:
                 "backend.services.provisioner_service",
                 PROVISIONER_API_KEY="test-key",
                 PLATFORM_DOMAIN="platform.example.test",
-                _INSTANCE_CHART_PATH=tmp_path,
+                _INSTANCE_CHART_PATH=chart_path,
                 INSTANCE_BASE_DOMAIN="local",
                 INSTANCE_STORAGE_CLASS_NAME="standard",
                 INSTANCE_MINDROOM_IMAGE="ghcr.io/mindroom-ai/mindroom:latest",

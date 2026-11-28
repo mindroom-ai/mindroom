@@ -5,15 +5,17 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import nio
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom.config.agent import AgentConfig
+from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.config.agent import AgentConfig, RoomConfig
 from mindroom.config.main import Config
 from mindroom.constants import ROUTER_AGENT_NAME
+from mindroom.matrix.state import update_matrix_state
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.room_steward import room_steward
 from mindroom.steward_duties import (
@@ -29,6 +31,7 @@ from tests.identity_helpers import entity_ids
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.matrix.state import MatrixState
     from mindroom.runtime_protocols import OrchestratorRuntime
 
 ROOM_ID = "!room:localhost"
@@ -134,6 +137,112 @@ async def _publish(duties: StewardDuties, *, every_room: bool = False) -> None:
     """Publish the marked rooms in the background, as a settled sync frame does, and wait for that publish."""
     duties.publish_joined_room_state(every_room=every_room)
     await asyncio.gather(*duties._room_state_publishes)
+
+
+def _member_join(user_id: str, *, prev_membership: str = "leave") -> nio.RoomMemberEvent:
+    event = nio.RoomMemberEvent.from_dict(
+        {
+            "type": "m.room.member",
+            "event_id": "$join",
+            "sender": user_id,
+            "state_key": user_id,
+            "origin_server_ts": 1,
+            "content": {"membership": "join"},
+            "unsigned": {"prev_content": {"membership": prev_membership}},
+        },
+    )
+    assert isinstance(event, nio.RoomMemberEvent)
+    return event
+
+
+def _record_managed_rooms(room: _Room, room_ids: dict[str, str], space_id: str | None = None) -> None:
+    def record_rooms(state: MatrixState) -> None:
+        for key, room_id in room_ids.items():
+            state.add_room(key, room_id, f"#{key}:localhost", key)
+        state.set_space_room_id(space_id)
+
+    update_matrix_state(room.paths, record_rooms)
+
+
+@pytest.mark.asyncio
+async def test_owner_invites_configured_human_after_lobby_join_without_blocking_sync(tmp_path: Path) -> None:
+    """The owner retries configured invitations independently of steward hooks and other rooms' failures."""
+    room = _Room(tmp_path, ("agent1", ROUTER_AGENT_NAME))
+    room.config.room_defaults.invite_users = [PERSON]
+    room.config.matrix_space.enabled = True
+    memberships = {"lobby": "join", "joined": "join", "invited": "invite", "banned": "ban", "failed": "leave"}
+    room.config.rooms = {key: RoomConfig() for key in (*memberships, "personal")}
+    room.config.rooms["lobby"] = RoomConfig(join_policy="public", invite_users=[])
+    room.config.rooms["not-listed"] = RoomConfig(invite_users=[])
+    room_ids = {key: f"!{key}:localhost" for key in room.config.rooms}
+    room_ids["lobby"] = ROOM_ID
+    space_id = "!space:localhost"
+    _record_managed_rooms(room, room_ids, space_id)
+    owner = room.duties(ROUTER_AGENT_NAME)
+    owner.deps.hook_context.registry.has_hooks.return_value = False
+    owner.deps.personal_rooms.onboards_from.return_value = False
+    client = room.bots[ROUTER_AGENT_NAME].client
+    release = asyncio.Event()
+    room_memberships = {room_ids[key]: membership for key, membership in memberships.items()}
+
+    async def read_state(room_id: str) -> nio.RoomGetStateResponse:
+        await release.wait()
+        membership = room_memberships.get(room_id)
+        events = (
+            []
+            if membership is None
+            else [
+                {"type": "m.room.member", "state_key": PERSON, "content": {"membership": membership}},
+            ]
+        )
+        return nio.RoomGetStateResponse(events, room_id)
+
+    async def invite(room_id: str, _user_id: str) -> nio.RoomInviteResponse:
+        if room_id == room_ids["failed"]:
+            raise TimeoutError
+        return nio.RoomInviteResponse(room_id)
+
+    client.room_get_state.side_effect = read_state
+    client.room_invite.side_effect = invite
+    with capture_logs() as logs:
+        try:
+            await asyncio.wait_for(owner.member_event(client.rooms[ROOM_ID], _member_join(PERSON)), timeout=1)
+            client.room_invite.assert_not_awaited()
+        finally:
+            release.set()
+            assert await wait_for_background_tasks(timeout=2, owner=owner.deps.runtime)
+    assert client.room_invite.await_count == 3
+    client.room_invite.assert_has_awaits(
+        [call(room_ids["personal"], PERSON), call(room_ids["failed"], PERSON), call(space_id, PERSON)],
+        any_order=True,
+    )
+    assert any(log["log_level"] == "warning" and log.get("room_id") == room_ids["failed"] for log in logs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["profile-edit", "unlisted", "bot", "unmanaged-room", "non-owner-observer"])
+async def test_join_invites_ignore_ineligible_member_events(tmp_path: Path, case: str) -> None:
+    """Only the owner observing a new human join in a managed room acts on configured invites."""
+    room = _Room(tmp_path, ("agent1", ROUTER_AGENT_NAME))
+    external_bot = "@bridge:localhost"
+    room.config.bot_accounts = [external_bot]
+    room.config.room_defaults.invite_users = [PERSON, external_bot]
+    room.config.rooms = {"lobby": RoomConfig(invite_users=[]), "personal": RoomConfig()}
+    _record_managed_rooms(room, {"lobby": ROOM_ID, "personal": "!personal:localhost"})
+    observer = "agent1" if case == "non-owner-observer" else ROUTER_AGENT_NAME
+    duties = room.duties(observer)
+    duties.deps.hook_context.registry.has_hooks.return_value = False
+    duties.deps.personal_rooms.onboards_from.return_value = False
+    client = room.bots[observer].client
+    source = (
+        nio.MatrixRoom("!unmanaged:localhost", client.user_id) if case == "unmanaged-room" else client.rooms[ROOM_ID]
+    )
+    user_id = {"bot": external_bot, "unlisted": "@another:localhost"}.get(case, PERSON)
+    previous = "join" if case == "profile-edit" else "leave"
+    await duties.member_event(source, _member_join(user_id, prev_membership=previous))
+    assert await wait_for_background_tasks(timeout=2, owner=duties.deps.runtime)
+    client.room_get_state.assert_not_awaited()
+    client.room_invite.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import textwrap
 import tomllib
 from pathlib import Path, PurePosixPath
@@ -435,21 +436,19 @@ def test_instance_chart_sets_public_url_for_oauth_redirects() -> None:
 
 
 def test_instance_chart_configures_owner_room_access_for_oidc_tenants() -> None:
-    """OIDC tenants should authorize and auto-join the platform owner to managed rooms."""
+    """OIDC accounts auto-join the unlisted lobby, not the owner's private room."""
     docs = _render_chart(
         Path("cluster/k8s/instance"),
         "customer=42",
         "baseDomain=example.test",
         "matrixOidc.enabled=true",
         "matrixOidc.issuer=https://api.example.test/matrix-oidc",
-        "roomDefaults.joinPolicy=public",
         "roomDefaults.listed=false",
         set_string_args=(
             "administrators[0]=@owner:42.example.test",
             "roomDefaults.inviteUsers[0]=@owner:42.example.test",
             "roomDefaults.admins[0]=@owner:42.example.test",
             "matrixAutoJoinRoomKeys[0]=lobby",
-            "matrixAutoJoinRoomKeys[1]=dev",
         ),
     )
     mindroom_config = yaml.safe_load(_resource(docs, "ConfigMap", "mindroom-config-42")["data"]["config.yaml"])
@@ -457,14 +456,24 @@ def test_instance_chart_configures_owner_room_access_for_oidc_tenants() -> None:
     assert "access_model" not in mindroom_config
     assert mindroom_config["administrators"] == ["@owner:42.example.test"]
     assert mindroom_config["room_defaults"] == {
-        "join_policy": "public",
+        "join_policy": "invite",
         "listed": False,
         "encrypted": False,
         "invite_users": ["@owner:42.example.test"],
         "admins": ["@owner:42.example.test"],
     }
+    assert "join_policy" not in mindroom_config["rooms"]["personal"]
+    assert "invite_users" not in mindroom_config["rooms"]["personal"]
+    assert mindroom_config["rooms"]["lobby"] == {
+        "description": "Shared room for everyone on this MindRoom instance",
+        "join_policy": "public",
+        "listed": False,
+        "invite_users": [],
+    }
+    assert mindroom_config["agents"]["mind"]["rooms"] == ["personal"]
+    assert mindroom_config["agents"]["mind"]["access"]["members_of_rooms"] == ["personal"]
     Config.model_validate(mindroom_config)
-    assert _tuwunel_config(docs, "42")["auto_join_rooms"] == ["#lobby:42.example.test", "#dev:42.example.test"]
+    assert _tuwunel_config(docs, "42")["auto_join_rooms"] == ["#lobby:42.example.test"]
 
 
 @pytest.mark.parametrize(
@@ -561,6 +570,86 @@ def _reset_container() -> dict[str, Any]:
 
 def _run_reset(reset: dict[str, Any], storage: Path) -> None:
     subprocess.run([*reset["command"], *reset["args"]], env={**os.environ, "STORAGE": str(storage)}, check=True)
+
+
+def _run_hosted_personal_migration(migration: dict[str, Any], storage: Path) -> None:
+    subprocess.run(
+        [sys.executable, *migration["command"][1:], *migration["args"]],
+        env={"STORAGE": str(storage)},
+        check=True,
+        timeout=10,
+    )
+
+
+def test_instance_chart_migrates_hosted_personal_room_once(tmp_path: Path) -> None:
+    """Only the hosted defaults and personal join rule change, while custom rooms and later edits survive."""
+    docs = _render_chart(Path("cluster/k8s/instance"), f"storagePath={tmp_path}")
+    deployment = _resource(docs, "Deployment", "mindroom-demo")
+    migration = _init_container(deployment, "migrate-hosted-personal-room")
+    assert migration["securityContext"] == {"allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}}
+    assert migration["volumeMounts"] == [{"name": "storage", "mountPath": str(tmp_path)}]
+    assert migration["command"] == ["/app/.venv/bin/python", "-c"]
+    assert _env_by_name(migration)["STORAGE"]["value"] == str(tmp_path)
+    config_path = tmp_path / "config" / "config.yaml"
+    config_path.parent.mkdir()
+    config_path.write_text(
+        "room_defaults: {join_policy: public, listed: false, invite_users: ['@owner:example.test']}\n"
+        "rooms:\n"
+        "  personal: {join_policy: public, description: Custom personal topic}\n"
+        "  custom: {join_policy: public, listed: true}\n",
+    )
+
+    original_inode = config_path.stat().st_ino
+    _run_hosted_personal_migration(migration, tmp_path)
+
+    assert config_path.stat().st_ino != original_inode
+    config = yaml.safe_load(config_path.read_text())
+    assert config["room_defaults"] == {
+        "join_policy": "invite",
+        "listed": False,
+        "invite_users": ["@owner:example.test"],
+    }
+    assert config["rooms"]["personal"] == {"description": "Custom personal topic"}
+    assert config["rooms"]["custom"] == {"join_policy": "public", "listed": True}
+    seed = yaml.safe_load(_resource(docs, "ConfigMap", "mindroom-config-demo")["data"]["config.yaml"])
+    assert config["rooms"]["lobby"] == seed["rooms"]["lobby"]
+    assert (tmp_path / ".hosted-personal-room-private-v1").is_file()
+
+    # Even an operator override that would have changed on the first run is left alone after the marker.
+    config["rooms"]["personal"]["join_policy"] = "public"
+    edited = yaml.safe_dump(config)
+    config_path.write_text(edited)
+    inode = config_path.stat().st_ino
+    _run_hosted_personal_migration(migration, tmp_path)
+    assert config_path.read_text() == edited
+    assert config_path.stat().st_ino == inode
+
+
+@pytest.mark.parametrize(
+    ("original", "marked"),
+    [(None, True), ("[not, a, mapping]\n", False), ("rooms: {lobby: {description: Existing lobby}}\n", True)],
+)
+def test_hosted_personal_migration_leaves_missing_or_unchanged_configs_alone(
+    tmp_path: Path,
+    original: str | None,
+    *,
+    marked: bool,
+) -> None:
+    """A fresh tenant needs only the marker; an existing lobby or non-mapping config is not rewritten."""
+    deployment = _resource(_render_instance_chart(), "Deployment", "mindroom-demo")
+    migration = _init_container(deployment, "migrate-hosted-personal-room")
+    config_path = tmp_path / "config" / "config.yaml"
+    if original is not None:
+        config_path.parent.mkdir()
+        config_path.write_text(original)
+
+    _run_hosted_personal_migration(migration, tmp_path)
+
+    if original is None:
+        assert not config_path.exists()
+    else:
+        assert config_path.read_text() == original
+    assert (tmp_path / ".hosted-personal-room-private-v1").exists() == marked
 
 
 def test_instance_chart_resets_synapse_matrix_state_once(tmp_path: Path) -> None:
