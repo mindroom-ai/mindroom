@@ -39,6 +39,10 @@ _SAVED_OUTPUT_KEY = "mindroom_tool_output"
 _PROTECTED_TOOL_NAMES = frozenset({"tool_search"})
 _PLACEHOLDER = "[Earlier tool output omitted from replay ("
 _RENDERED = re.compile(rf"{SHELL_RESULT_HEADER}{re.escape(_PLACEHOLDER)}")
+_AUTO_BACKGROUND = re.compile(
+    rf"{SHELL_RESULT_HEADER}Still running after [0-9]+(?:\.[0-9]+)?(?:e[+-][0-9]+)?s; "
+    r"moved to the background \(PID [0-9]+\)\.\nLog: ",
+)
 
 
 def _byte_size(text: str) -> int:
@@ -47,15 +51,14 @@ def _byte_size(text: str) -> int:
 
 def _looks_like_saved_output(text: str) -> bool:
     # A truncated receipt may still have its path even if its status did not survive.
-    return (
-        _SAVED_OUTPUT_KEY in text
-        and text.lstrip().removeprefix("[").lstrip().startswith("{")
-        and ("saved_to_file" in text or '"path"' in text or "'path'" in text)
+    return _SAVED_OUTPUT_KEY in text and (
+        "saved_to_file" in text
+        or (text.lstrip().removeprefix("[").lstrip().startswith("{") and ('"path"' in text or "'path'" in text))
     )
 
 
 def is_prunable_tool_output(message: Message) -> bool:
-    """Keep small results, media, tool discovery schemas and unreadable receipts verbatim."""
+    """Keep small results, media, tool discovery schemas, and live or unreadable receipts verbatim."""
     return (
         message.role == "tool"
         and bool(message.id and message.tool_call_id)
@@ -64,7 +67,12 @@ def is_prunable_tool_output(message: Message) -> bool:
         and not (message.images or message.audio or message.videos or message.files)
         and _byte_size(message.content) >= TOOL_OUTPUT_PRUNE_MIN_BYTES
         and _RENDERED.match(message.content) is None
-        and (not _looks_like_saved_output(message.content) or _saved_output(message.content) is not None)
+        and _AUTO_BACKGROUND.match(message.content) is None
+        and (
+            not _looks_like_saved_output(message.content)
+            or extract_shell_spill_receipt(message.content) is not None
+            or _saved_output(message.content) is not None
+        )
     )
 
 
@@ -108,14 +116,14 @@ def render_pruned_tool_output(
     if saved := _saved_output(text):
         path, size = saved
         return f"{_PLACEHOLDER}saved to {path}, {size:,} bytes); inspect in parts with read_file if needed.]"
-    if _looks_like_saved_output(text):
-        return text
     size = _byte_size(text)
     if spill := extract_shell_spill_receipt(text):
         return (
             f"{spill.header}{_PLACEHOLDER}{size:,} bytes). {spill.saved_clause}"
             " — inspect in parts with read_file if needed.]"
         )
+    if _AUTO_BACKGROUND.match(text) is not None or _looks_like_saved_output(text):
+        return text
     error = "; error" if message.tool_call_error else ""
     return f"{_PLACEHOLDER}{size:,} bytes{error}).]"
 

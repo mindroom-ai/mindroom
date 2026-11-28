@@ -47,6 +47,7 @@ from mindroom.history.tool_pruning import (
     PRUNED_TOOL_OUTPUT_VERSION,
     apply_pruned_tool_outputs,
     can_prune_tool_outputs,
+    is_prunable_tool_output,
     live_tool_output_ids,
     select_mid_turn_tier1_prune_ids,
     tier1_pruning_avoids_compaction,
@@ -327,7 +328,12 @@ async def _prune_before_fold(
     ):
         return False
     pruned = read_scope_state(session).pruned_tool_output_map()
-    if not (ids := select_mid_turn_tier1_prune_ids(state.messages, already_pruned=pruned)):
+    if not (candidates := select_mid_turn_tier1_prune_ids(state.messages, already_pruned=pruned)):
+        return False
+    visible_runs = scope_visible_runs(session)
+    # Replay can strip media that made a stored result ineligible for sticky pruning.
+    eligible = {msg.id for run in visible_runs for msg in run.messages if is_prunable_tool_output(msg)}
+    if not (ids := tuple(result_id for result_id in candidates if result_id in eligible)):
         return False
     messages = apply_pruned_tool_outputs(state.messages, dict.fromkeys(ids, PRUNED_TOOL_OUTPUT_VERSION))
     trial_request = replace(state.request(messages), native_compaction=None)
@@ -346,7 +352,7 @@ async def _prune_before_fold(
             update_pruned_tool_outputs,
             session=session,
             add_ids=ids,
-            live_ids=live_tool_output_ids(scope_visible_runs(session)),
+            live_ids=live_tool_output_ids(visible_runs),
         ),
     )
     state.messages[:] = messages

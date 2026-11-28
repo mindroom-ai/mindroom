@@ -40,6 +40,7 @@ from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunStatus
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.shell.output import ShellOutputBuffer, format_auto_background_message, format_shell_completion
 from mindroom.shell.spill_receipt import extract_shell_spill_receipt
 from mindroom.tool_system.output_files import (
     ToolOutputFilePolicy,
@@ -158,7 +159,13 @@ async def test_cli_outcome_keeps_the_path_from_the_live_response_receipt(tmp_pat
     try:
         assert receipt["status"] == "completed"
         outcome = receipt["outcome"]["mindroom_tool_output"]
-        _assert_replay_keeps_artifact(root, canonical_json(receipt), outcome, content)
+        text = canonical_json(receipt)
+        _assert_replay_keeps_artifact(root, text, outcome, content)
+
+        failed = _result("shell", format_shell_completion(text, None, return_code=1))
+        assert len(failed.get_content_string().encode()) > 2048
+        assert not select_pre_reply_tier1_prune_ids([_run("old", failed), _run("new")], already_pruned={})
+        assert apply_pruned_tool_outputs([failed], {failed.id: _VERSION}) == [failed]
     finally:
         await owner.close()
 
@@ -218,6 +225,28 @@ def test_shell_parser_and_projection_preserve_status_and_the_spill_reference(
         f"{header}[Earlier tool output omitted from replay ({len(text.encode()):,} bytes). {clause}"
         " — inspect in parts with read_file if needed.]"
     )
+
+
+@pytest.mark.parametrize("header", ["", "[worker: sandbox]\n"], ids=["local", "worker"])
+def test_auto_background_log_receipt_stays_verbatim(tmp_path: Path, header: str) -> None:
+    """A verbose background response still carries the log path and live process controls."""
+    stdout = ShellOutputBuffer()
+    stdout.append(_RESULT)
+    text = header + format_auto_background_message(
+        pid=123,
+        timeout=2.5,
+        log_path=tmp_path / ".mindroom" / "shell-logs" / "123-abcdef01.log",
+        display_root=str(tmp_path),
+        max_runtime_seconds=None,
+        no_output_path=None,
+        stdout_buf=stdout,
+        stderr_buf=ShellOutputBuffer(),
+        tail=100,
+    )
+    assert len(text.encode()) > 2048
+    raw = _result("shell", text)
+    assert not select_pre_reply_tier1_prune_ids([_run("old", raw), _run("new")], already_pruned={})
+    assert apply_pruned_tool_outputs([raw], {raw.id: _VERSION}) == [raw]
 
 
 def test_selection_protects_recent_results_even_if_they_would_not_be_pruned() -> None:

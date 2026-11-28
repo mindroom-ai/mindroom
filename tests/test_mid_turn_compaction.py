@@ -2122,7 +2122,7 @@ def _ping() -> str:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "guard",
-    ["", "strict prefix", "in-turn fallback", "explicit compact_context", "reported over limit"],
+    ["", "strict prefix", "in-turn fallback", "explicit compact_context", "reported over limit", "projected media"],
 )
 async def test_mid_turn_tier1_prunes_only_stored_results_and_skips_guarded_turns(
     tmp_path: Path,
@@ -2139,7 +2139,14 @@ async def test_mid_turn_tier1_prunes_only_stored_results_and_skips_guarded_turns
         messages=[
             Message(role="user", content="Inspect a file"),
             Message(role="assistant", tool_calls=[tool_call("read_file", "old-call", path="old.txt")]),
-            Message(role="tool", id="old-result", tool_name="read_file", tool_call_id="old-call", content=raw),
+            Message(
+                role="tool",
+                id="old-result",
+                tool_name="read_file",
+                tool_call_id="old-call",
+                content=raw,
+                images=[Image(content=b"pixels")] if guard == "projected media" else None,
+            ),
             Message(role="assistant", content="Read it"),
         ],
     )
@@ -2192,12 +2199,16 @@ async def test_mid_turn_tier1_prunes_only_stored_results_and_skips_guarded_turns
     saved = storage.load_session("session-1")
     assert saved is not None
     after = model.requests[-1].messages
+    if guard == "projected media":
+        assert [(m.content, m.from_history, m.images) for m in model.requests[0].messages if m.id == "old-result"] == [
+            (raw, True, None),
+        ]
     if guard:
+        assert not read_scope_state(saved).pruned_tool_outputs
         assert len(summary_calls.inputs) == 1
         if reported:
             [start] = (event for event in lifecycle.events if isinstance(event, CompactionLifecycleStart))
             assert start.before_tokens == 10_203
-        assert not read_scope_state(saved).pruned_tool_outputs
         assert any(is_scope_summary(m) for m in after)
     else:
         assert not summary_calls.inputs
