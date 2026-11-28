@@ -18,6 +18,7 @@ from pydantic import BaseModel, ValidationError
 
 from mindroom.api import config_lifecycle, oauth
 from mindroom.api.auth import require_connections_user
+from mindroom.api.config_lifecycle import snapshot_oauth_providers
 from mindroom.api.connection_agents import (
     CONNECTIONS_HEADERS,
     EmptyMutation,
@@ -55,7 +56,7 @@ from mindroom.config.egress_broker import EgressService
 from mindroom.config.egress_presets import EGRESS_PRESETS
 from mindroom.config.main import validation_issue_message
 from mindroom.credentials.manager import get_runtime_credentials_manager
-from mindroom.egress_broker.env import EgressAgentScope, egress_agent_scope
+from mindroom.egress_broker.agent_scope import EgressAgentScope, egress_agent_scope
 from mindroom.egress_broker.key_access import egress_key_access
 from mindroom.egress_broker.oauth_reuse import set_oauth_reuse
 from mindroom.egress_broker.oauth_source import broker_credential_context
@@ -76,7 +77,6 @@ from mindroom.egress_broker.user_services import (
     user_service_hosts_error,
 )
 from mindroom.oauth.credential_lifecycle import reset_oauth_credentials_blocking, resolve_oauth_credential_context
-from mindroom.oauth.registry import snapshot_oauth_providers
 from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.tool_system.plugins import config_plugins
 
