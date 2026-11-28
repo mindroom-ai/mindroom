@@ -12,6 +12,7 @@ import pytest
 
 from mindroom import ai
 from mindroom.approval import manager as approval_manager
+from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.sessions import reserve_subagent_turn
@@ -20,6 +21,7 @@ from mindroom.event_journal import BackgroundApprovalDecision
 from mindroom.history.conversation_text import utterances
 from mindroom.history.interrupted_replay import _is_turn_input
 from mindroom.history.mid_turn_compaction import _current_prompt
+from mindroom.history.summary_message import is_compaction_summary
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import Message, MessageMeta, is_parent_steering_message
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -27,8 +29,10 @@ from mindroom.tool_jobs.execution import wait_mode
 from mindroom.tool_jobs.execution_authority import JobTool
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_toolkit
+from tests.conftest import install_model_providers
 from tests.delegation_helpers import registered_report_tool, turn_tool_context
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.fakes.summary_model import summary_model
 from tests.scripted_agent_helpers import PROBE_TOOL, registered_probe_tools
 from tests.test_background_subagent_behavior import _IDENTITY, _Conversation
 from tests.tool_job_helpers import JOB_TEST_TIMEOUT, JobApprovalCards, answer_of, delegating_config, wait_for_status
@@ -114,6 +118,79 @@ async def test_steer_during_tool_batch_appends_after_results(tmp_path: Path, mon
         finally:
             release.set()
             await conversation.close()
+
+
+@pytest.mark.asyncio
+async def test_unread_steering_triggers_compaction_without_being_folded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A steer that alone puts the next request over-budget must survive the fold it triggers."""
+    budget = 4_000
+    config = delegating_config(child_tools=["report"])
+    config.models["default"] = ModelConfig(provider="openai", id="child-model", context_window=budget)
+    config.models["summary"] = ModelConfig(provider="openai", id="summary-model", context_window=16_000)
+    config.defaults.compaction = CompactionConfig(model="summary", reserve_tokens=0)
+    entered: asyncio.Queue[asyncio.Event] = asyncio.Queue()
+    tool_result = "Raw report entry. " * 670
+    older_steer = "Earlier parent criteria"
+    unread_steer = ("Use the alternative procedure. " * 115).strip()
+
+    async def hold() -> None:
+        release = asyncio.Event()
+        entered.put_nowait(release)
+        await release.wait()
+
+    async def write_report(_toolkit: object) -> str:
+        """Return the intermediate report."""
+        await hold()
+        return tool_result
+
+    conversation = _Conversation(tmp_path, monkeypatch, config=config)
+    summary = summary_model("Intermediate report summary")
+    report_call = tool_call("write_report", "report")
+    with registered_report_tool() as reports:
+        monkeypatch.setattr(reports, "write_report", write_report)
+        await conversation.open([Await(hold), *answer("Draft")], calls(report_call), answer("Revised"))
+        install_model_providers(monkeypatch, {"summary": summary})
+        try:
+            job_id, subagent_id = await _start(conversation)
+            for update in (older_steer, unread_steer):
+                release = await asyncio.wait_for(entered.get(), JOB_TEST_TIMEOUT)
+                try:
+                    assert json.loads(await _steer(conversation, subagent_id, update))["status"] == "queued"
+                finally:
+                    release.set()
+            await wait_for_status(conversation.runtime, job_id, "completed")
+        finally:
+            await conversation.close()
+
+    model = _child_model(conversation)
+    _, saw_older, compacted = model.requests
+    with_tool = (
+        *saw_older.messages,
+        Message(role="assistant", tool_calls=[report_call]),
+        Message(role="tool", content=tool_result, tool_name="write_report", tool_call_id="report"),
+    )
+    unread = compacted.messages[-1]
+    assert (
+        model.request_tokens(replace(saw_older, messages=with_tool))
+        <= budget
+        < model.request_tokens(
+            replace(saw_older, messages=(*with_tool, unread)),
+        )
+    )
+    assert (unread.role, unread.content) == ("user", f"[PARENT STEERING UPDATE from leader]\n{unread_steer}")
+    assert model.request_tokens(compacted) <= budget
+    assert is_compaction_summary(compacted.messages[-2])
+    assert [
+        message for message in compacted.messages if message.role == "tool" or is_parent_steering_message(message)
+    ] == [unread]
+    (summary_request,) = summary.requests
+    transcript = "\n".join(message.get_content_string() for message in summary_request.messages)
+    assert older_steer in transcript
+    assert "Raw report entry." in transcript
+    assert "Use the alternative procedure." not in transcript
 
 
 @pytest.mark.asyncio
@@ -267,8 +344,13 @@ async def test_steering_scope_live_grant_and_native_schema(tmp_path: Path, monke
             subagent_id=uuid4().hex,
             workflow_run_id="wf",
         )
-        await reserve_subagent_turn(workflow, owner=context.execution_identity, runtime_paths=conversation.paths)
+        direct = replace(workflow, subagent_id=uuid4().hex, workflow_run_id=None)
+        for retained in (workflow, direct):
+            await reserve_subagent_turn(retained, owner=context.execution_identity, runtime_paths=conversation.paths)
         with tool_runtime_context(context):
+            refusal = await toolkit.steer_subagent(direct.subagent_id, "Probe")
+            assert "running without an active steering channel" in refusal
+            assert "continue_subagent" not in refusal
             assert await toolkit.steer_subagent(workflow.subagent_id, "Probe") == STEERING_UNAVAILABLE
             assert await toolkit.steer_subagent(uuid4().hex, "Probe") == STEERING_UNAVAILABLE
         revoked = config.model_copy(deep=True)
@@ -295,7 +377,6 @@ async def test_steering_bounds_and_history(tmp_path: Path, monkeypatch: pytest.M
             steering_channel(
                 storage_root=conversation.paths.storage_root,
                 subagent_id=subagent_id,
-                delegation_id=uuid4().hex,
                 child_agent_name="code",
                 caller_agent_name="leader",
                 owner=context.execution_identity,

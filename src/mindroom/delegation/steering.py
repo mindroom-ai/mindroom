@@ -26,7 +26,7 @@ STEERING_UNAVAILABLE = "Subagent ID is not available in this conversation."
 STEERING_ID_PATTERN = re.compile(r"[a-f0-9]{8,32}")
 
 
-def canonical_steering_owner(identity: ToolExecutionIdentity) -> dict[str, object]:
+def _canonical_steering_owner(identity: ToolExecutionIdentity) -> dict[str, object]:
     """Bind to the resolved conversation, independent of the source event's raw thread ID."""
     return serialize_tool_execution_identity(replace(identity, thread_id=identity.resolved_thread_id))
 
@@ -56,7 +56,6 @@ class SteeringChannel:
     """A bounded mailbox whose enqueue and end-of-turn decision are mutually exclusive."""
 
     subagent_id: str
-    delegation_id: str
     child_agent_name: str
     caller_agent_name: str
     owner: dict[str, object]
@@ -131,7 +130,6 @@ def steering_channel(
     *,
     storage_root: Path,
     subagent_id: str,
-    delegation_id: str,
     child_agent_name: str,
     caller_agent_name: str,
     owner: ToolExecutionIdentity,
@@ -142,10 +140,9 @@ def steering_channel(
     key = (storage_root.resolve(), subagent_id)
     channel = SteeringChannel(
         subagent_id,
-        delegation_id,
         child_agent_name,
         caller_agent_name,
-        canonical_steering_owner(owner),
+        _canonical_steering_owner(owner),
         caller_depth,
         storage_bindings,
     )
@@ -160,14 +157,6 @@ def steering_channel(
                 del _channels[key]
 
 
-def active_steering_channel(storage_root: Path, *, subagent_id: str, delegation_id: str) -> SteeringChannel | None:
-    """Find the channel for this exact child turn, not another turn of the same subagent."""
-    key = (storage_root.resolve(), subagent_id)
-    with _registry_lock:
-        channel = _channels.get(key)
-        return channel if channel is not None and channel.delegation_id == delegation_id else None
-
-
 def find_owned_steering_channel(
     storage_root: Path,
     subagent_id: str,
@@ -178,7 +167,7 @@ def find_owned_steering_channel(
     """Resolve a full ID or unique prefix among this caller's active children only."""
     if not STEERING_ID_PATTERN.fullmatch(subagent_id):
         return None
-    root, canonical = storage_root.resolve(), canonical_steering_owner(owner)
+    root, canonical = storage_root.resolve(), _canonical_steering_owner(owner)
     with _registry_lock:
         matches = [
             channel

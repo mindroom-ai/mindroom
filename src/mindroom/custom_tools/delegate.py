@@ -352,7 +352,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         return await self._run_direct(CONTINUE_SUBAGENT, {"subagent_id": subagent_id, "message": message})
 
     @tool(offer_background_after=False, offer_output_path=False)
-    async def steer_subagent(self, subagent_id: str, message: str) -> str:  # noqa: PLR0911
+    async def steer_subagent(self, subagent_id: str, message: str) -> str:
         """Queue context or redirection for a running subagent's next model step without cancelling or losing progress.
 
         Non-blocking. Requires an active subagent from this caller and conversation.
@@ -362,8 +362,6 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             message: The update for the subagent.
 
         """
-        if not isinstance(subagent_id, str) or not isinstance(message, str):
-            return "Cannot steer: subagent_id and message must be strings."
         message = message.strip()
         if not message:
             return "Cannot steer: message must not be empty."
@@ -437,7 +435,6 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             )
             child = await load_subagent(
                 resolved_id,
-                allow_workflow=False,
                 owner=owner,
                 config=self._config,
                 runtime_paths=self._runtime_paths,
@@ -445,7 +442,14 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             )
         except SubagentSessionError as error:
             return STEERING_UNAVAILABLE if error.unavailable else str(error)
-        status = "finishing" if finishing or child.status == "running" else child.status
+        if child.workflow_run_id is not None:
+            return STEERING_UNAVAILABLE
+        if not finishing and child.status in ("running", "paused"):
+            return (
+                f"Subagent {resolved_id} is {child.status} without an active steering channel. "
+                "Wait for its current turn to end before sending a follow-up."
+            )
+        status = "finishing" if finishing else child.status
         return (
             f"Subagent {resolved_id} is no longer running (status: {status}). "
             'Collect its result with job(action="collect") or job(action="wait", ...), or send a follow-up with '

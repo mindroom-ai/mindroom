@@ -112,6 +112,7 @@ if TYPE_CHECKING:
         ChildResponseRunner,
         DelegationTerminalStatus,
     )
+    from mindroom.delegation.steering import SteeringChannel
     from mindroom.event_journal import ApprovalCall
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.events import RunEvent
@@ -269,6 +270,7 @@ async def _run_child(
     fresh: bool,
     prompt: str | None = None,
     receipts: Mapping[str, float] | None = None,
+    steering: SteeringChannel | None = None,
 ) -> _ChildOutcome:
     """Run the reserved child in its execution scope; the caller holds its liveness through settlement.
 
@@ -283,6 +285,7 @@ async def _run_child(
         runtime_paths=runtime_paths,
         receipts=receipts,
         resume=not fresh,
+        steering=steering,
     ) as observation:
         with approval_receipt_call_ids(partial(child_call_id, child.delegation_id)):
             response = await _execute_child(
@@ -742,7 +745,6 @@ async def _run_job_child(  # noqa: C901
                     steering_channel(
                         storage_root=runtime_paths.storage_root,
                         subagent_id=child.subagent_id,
-                        delegation_id=child.delegation_id,
                         child_agent_name=child.child_agent_name,
                         caller_agent_name=child.caller_agent_name,
                         owner=owner,
@@ -756,6 +758,7 @@ async def _run_job_child(  # noqa: C901
                 fresh=True,
                 prompt=prompt,
                 receipts=receipts,
+                steering=steering,
             )
             while outcome.response.status == RunStatus.paused:
                 if steering is not None:
@@ -780,6 +783,7 @@ async def _run_job_child(  # noqa: C901
                     config=live_delegation_config(config),
                     approval_calls=calls,
                     fresh=False,
+                    steering=steering,
                 )
         except (Exception, asyncio.CancelledError) as error:
             if steering is not None:

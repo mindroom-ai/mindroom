@@ -87,8 +87,8 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
     """Both runs share one policy; the leader has no gate, job definitions, tool search, or skill capture.
 
     The job definitions project first, so the participation decision and mid-turn compaction see the definitions the
-    request sends. The approval receipt joins the request before mid-turn compaction sizes it, on every run. An
-    agent's run publishes a delegated child's usage before any of them, so before a compaction the request waits for.
+    request sends. The approval receipt and any parent steering join the request before mid-turn compaction sizes it.
+    An agent publishes child usage before any of them, and only an agent can continue for unread parent steering.
     """
     runtime_paths = test_runtime_paths(tmp_path)
     config = bind_runtime_paths(
@@ -120,6 +120,7 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
         "participation_hook",
         "approval_receipt_hook",
         "_prune_in_turn_tool_images_hook",
+        "child_steering_before_request_hook",
         "mid_turn_compaction_hook",
     ]
     assert _stages(leader.before_request) == [
@@ -127,6 +128,8 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
         "_prune_in_turn_tool_images_hook",
         "mid_turn_compaction_hook",
     ]
+    assert _stages(agent.continue_after_text) == ["child_steering_continue_hook"]
+    assert leader.continue_after_text == ()
     assert agent.answer_tool_calls is not None
     assert leader.answer_tool_calls is not None
     assert agent.rewrite_tool_calls is resolve_call_tool_calls

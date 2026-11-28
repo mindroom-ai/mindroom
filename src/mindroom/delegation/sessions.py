@@ -7,7 +7,7 @@ import fcntl
 import json
 import re
 from contextlib import asynccontextmanager, contextmanager, suppress
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import run_blocking_until_complete
@@ -19,10 +19,10 @@ from mindroom.delegation.parent_updates import (
     serialize_parent_channel,
 )
 from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, DelegationChild
-from mindroom.delegation.steering import STEERING_UNAVAILABLE, canonical_steering_owner
 from mindroom.delegation.storage import freeze_delegation_storage
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
+from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-_UNAVAILABLE = STEERING_UNAVAILABLE
+_UNAVAILABLE = "Subagent ID is not available in this conversation."
 SUBAGENT_BUSY = "Subagent is busy or awaiting approval. Finish its current turn before sending a follow-up."
 _SUBAGENT_ID_PATTERN = re.compile(r"[a-f0-9]{32}")
 SUBAGENT_PREFIX_PATTERN = re.compile(r"[a-f0-9]{8,31}")
@@ -70,11 +70,17 @@ def _path(subagent_id: str, paths: RuntimePaths) -> Path:
     return path
 
 
+def _owner(identity: ToolExecutionIdentity) -> dict[str, object]:
+    # A root event and a later thread reply have different raw thread IDs.
+    # Their canonical conversation, requester, and transport scope are identical.
+    return serialize_tool_execution_identity(replace(identity, thread_id=identity.resolved_thread_id))
+
+
 def _read(path: Path, owner: ToolExecutionIdentity) -> DelegationChild:
     if not owner.session_id or not path.exists():
         raise SubagentSessionError(_UNAVAILABLE)
     payload = json.loads(path.read_text())
-    if payload["owner"] != canonical_steering_owner(owner):
+    if payload["owner"] != _owner(owner):
         raise SubagentSessionError(_UNAVAILABLE)
     return DelegationChild.from_dict(payload["child"])
 
@@ -126,16 +132,10 @@ async def load_subagent(
     config: Config,
     runtime_paths: RuntimePaths,
     depth: int,
-    allow_workflow: bool = True,
 ) -> DelegationChild:
     """Resolve an authorized conversation handle without claiming another turn."""
     child = await asyncio.to_thread(_read, _path(subagent_id, runtime_paths), owner)
-    if (
-        child.subagent_id != subagent_id
-        or child.caller_agent_name != owner.agent_name
-        or child.depth != depth + 1
-        or (not allow_workflow and child.workflow_run_id is not None)
-    ):
+    if child.subagent_id != subagent_id or child.caller_agent_name != owner.agent_name or child.depth != depth + 1:
         raise SubagentSessionError(_UNAVAILABLE)
     if any(name not in config.agents for name in child.storage_bindings):
         msg = "Subagent target or caller is no longer configured."
@@ -251,8 +251,7 @@ async def reserve_subagent_turn(
                     raise RuntimeError(msg)
             elif child.previous_delegation_id is not None:
                 raise SubagentSessionError(_UNAVAILABLE)
-            payload = {"owner": canonical_steering_owner(owner), "child": asdict(child)}
-            write_json_file_durable(path, payload, strict_atomic_replace=True)
+            write_json_file_durable(path, {"owner": _owner(owner), "child": asdict(child)}, strict_atomic_replace=True)
         return None
 
     return await run_blocking_until_complete(reserve)

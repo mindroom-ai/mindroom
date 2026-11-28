@@ -29,7 +29,6 @@ from mindroom.delegation.audit import (
     record_child_event,
     record_child_response,
     record_child_steering,
-    record_undelivered_child_steering,
     start_child_record,
 )
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost, stored_receipts
@@ -49,7 +48,7 @@ from mindroom.delegation.state import (
     DelegationChild,
     child_execution_identity,
 )
-from mindroom.delegation.steering import active_steering_channel, format_steering_message
+from mindroom.delegation.steering import format_steering_message
 from mindroom.delegation.storage import freeze_delegation_storage
 from mindroom.delegation.workers import child_placement
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
@@ -436,7 +435,7 @@ def child_usage_hook(config: Config) -> BeforeRequestHook:
 
 
 def child_steering_before_request_hook() -> BeforeRequestHook:
-    """Append unread steering to the owning child run, after compaction and before checkpointing."""
+    """Append unread steering to the owning child run before sizing and checkpointing its request."""
 
     async def inject(state: LoopState) -> SendRequest:
         observation = _CHILD_RUN.get()
@@ -446,14 +445,7 @@ def child_steering_before_request_hook() -> BeforeRequestHook:
             state.messages.append(
                 Message(role="user", content=format_steering_message(notes), meta=MessageMeta(parent_steering=True)),
             )
-            for note in notes:
-                await record_child_steering(
-                    observation.audit,
-                    seq=note.seq,
-                    caller_agent_name=note.caller_agent_name,
-                    message=note.message,
-                    created_at=note.created_at,
-                )
+            await record_child_steering(observation.audit, notes)
         return SendRequest()
 
     return inject
@@ -573,6 +565,7 @@ async def child_run_context(
     runtime_paths: RuntimePaths,
     receipts: Mapping[str, float] | None = None,
     resume: bool = False,
+    steering: SteeringChannel | None = None,
 ) -> AsyncIterator[ChildRunObservation]:
     """Observe and audit one child attempt, then settle it even when its last buffered output fails to record.
 
@@ -588,11 +581,6 @@ async def child_run_context(
     previews = parent.previews if parent is not None else context is not None and context.tool_calls_shown
     received = SubagentCost(dict(receipts or {}), unknown=child.subagents_cost_unknown)
     retained = await load_paused_child_tools(child, runtime_paths) if resume else PausedChildTools()
-    steering = active_steering_channel(
-        runtime_paths.storage_root,
-        subagent_id=child.subagent_id,
-        delegation_id=child.delegation_id,
-    )
     observation = ChildRunObservation(
         child,
         audit,
@@ -632,13 +620,7 @@ async def child_run_context(
                 undelivered = ()
                 if steering is not None and (response is None or response.status != RunStatus.paused):
                     undelivered = steering.close()
-                    await record_undelivered_child_steering(
-                        child,
-                        undelivered,
-                        config=config,
-                        runtime_paths=runtime_paths,
-                        audit=audit,
-                    )
+                    await record_child_steering(audit, undelivered, delivered=False)
                 if response is not None:
                     await settle_child_response(
                         child,

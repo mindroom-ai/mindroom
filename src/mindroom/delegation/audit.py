@@ -141,66 +141,50 @@ async def flush_child_audit(audit: ChildAudit) -> DelegationRecordHandle:
     return handle
 
 
-async def record_child_steering(
-    audit: ChildAudit,
-    *,
-    seq: int,
-    caller_agent_name: str,
-    message: str,
-    created_at: str,
-    delivered: bool = True,
-) -> None:
+def _steering_event(delegation_id: str, note: SteeringNote, *, delivered: bool) -> DelegationEvent:
+    delivery = "delivered" if delivered else "undelivered"
+    return DelegationEvent(
+        kind="parent_steering",
+        event_id=f"steer:{delegation_id}:{note.seq}:{delivery}",
+        timestamp=note.created_at,
+        data={
+            "seq": note.seq,
+            "caller_agent_name": note.caller_agent_name,
+            "message": note.message,
+            "delivered": delivered,
+        },
+    )
+
+
+async def record_child_steering(audit: ChildAudit, notes: Sequence[SteeringNote], *, delivered: bool = True) -> None:
     """Audit steering after the child's preceding output; never interrupt delivery or settlement."""
+    if not notes:
+        return
+    delegation_id = audit.child.delegation_id
     try:
         handle = await flush_child_audit(audit)
-        await audit.owner.append_event(
-            handle,
-            DelegationEvent(
-                kind="parent_steering",
-                event_id=f"steer:{audit.child.delegation_id}:{seq}:{'delivered' if delivered else 'undelivered'}",
-                timestamp=created_at,
-                data={"seq": seq, "caller_agent_name": caller_agent_name, "message": message, "delivered": delivered},
-            ),
-        )
+        for note in notes:
+            await audit.owner.append_event(handle, _steering_event(delegation_id, note, delivered=delivered))
     except Exception:
-        logger.warning(
-            "Could not audit parent steering",
-            delegation_id=audit.child.delegation_id,
-            seq=seq,
-            exc_info=True,
-        )
+        logger.exception("Could not audit parent steering", delegation_id=delegation_id)
 
 
 async def record_undelivered_child_steering(
     child: DelegationChild,
-    notes: tuple[SteeringNote, ...],
+    notes: Sequence[SteeringNote],
     *,
     config: Config,
     runtime_paths: RuntimePaths,
-    audit: ChildAudit | None = None,
 ) -> None:
-    """Audit unread steering before the child record becomes terminal, including exits outside its run."""
+    """Audit unread steering when a child job ends outside its run, before the record becomes terminal."""
     if not notes or not child.record_locator:
         return
-    if audit is None:
-        try:
-            audit = await open_child_audit(child, config=config, runtime_paths=runtime_paths)
-        except Exception:
-            logger.warning(
-                "Could not reopen child audit for unread steering",
-                delegation_id=child.delegation_id,
-                exc_info=True,
-            )
-            return
-    for note in notes:
-        await record_child_steering(
-            audit,
-            seq=note.seq,
-            caller_agent_name=note.caller_agent_name,
-            message=note.message,
-            created_at=note.created_at,
-            delivered=False,
-        )
+    try:
+        owner, handle = await _open_record(child, config=config, runtime_paths=runtime_paths)
+        for note in notes:
+            await owner.append_event(handle, _steering_event(child.delegation_id, note, delivered=False))
+    except Exception:
+        logger.exception("Could not audit unread steering", delegation_id=child.delegation_id)
 
 
 async def record_child_response(

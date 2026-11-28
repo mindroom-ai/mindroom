@@ -142,7 +142,7 @@ def agent_loop_hooks(
         queued_notices=queued_notices,
         steering=steering,
         skill_review_capture=skill_review_capture,
-        before_checkpoint=(child_steering_before_request_hook(),),
+        before_compaction=(child_steering_before_request_hook(),),
         continue_after_text=(child_steering_continue_hook(),),
     )
     # First, so a delegated child's usage shows before a compaction the request may wait for.
@@ -203,7 +203,7 @@ def _loop_hooks(
     queued_notices: bool,
     steering: bool,
     skill_review_capture: SkillReviewCapture | None,
-    before_checkpoint: tuple[BeforeRequestHook, ...] = (),
+    before_compaction: tuple[BeforeRequestHook, ...] = (),
     continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
 ) -> LoopHooks:
     """Return the hooks of one run or resume, in the order the loop applies them before each request.
@@ -213,9 +213,9 @@ def _loop_hooks(
     compaction's sizing see the definitions the request sends; the participation gate decides next, so a reply that
     stays silent never compacts or requests; the bound approval receipt then joins the messages of a run that reads
     it, before its first request as a reader; in-turn tool-image pruning next batch-prunes older seen tool images
-    unless the route enforces strict thinking prefixes or a fallback already answered in this turn; mid-turn
-    compaction last sizes the request that is sent, rewrites the
-    live messages, keeping the receipt, and folds into the scope only when the run replays it; the checkpoint then
+    unless the route enforces strict thinking prefixes or a fallback already answered in this turn. Any parent
+    steering joins the request before mid-turn compaction sizes it, so unread updates count toward the budget but
+    are kept verbatim. The checkpoint then
     saves the run as that request finds it, and again before each tool batch runs. Queued-message notices
     follow every tool batch and a resume's entry when ``queued_notices`` is on, and a ``steering`` run ends at such a
     batch for a message that steers it instead; the run hears of the ended jobs of
@@ -228,6 +228,7 @@ def _loop_hooks(
         before_request.append(participation_hook(participation, model))
     before_request.append(approval_receipt_hook)
     before_request.append(_prune_in_turn_tool_images_hook(model))
+    before_request.extend(before_compaction)
     before_request.append(
         mid_turn_compaction_hook(
             config=turn.config,
@@ -245,7 +246,6 @@ def _loop_hooks(
             allow_tool_output_pruning=turn.allow_tool_output_pruning,
         ),
     )
-    before_request.extend(before_checkpoint)
     checkpoint = checkpoint_hooks(turn.storage, on_saved=acknowledge_saved_run) if turn.checkpoints else None
     if checkpoint is not None:
         before_request.append(checkpoint.before_request)
