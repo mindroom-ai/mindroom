@@ -25,6 +25,7 @@ from mindroom.custom_tools.matrix_message_idempotency import (
     claim_matrix_message_send,
 )
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
+from mindroom.delegation.lifecycle import running_child_run
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.thread_summary.notices import ThreadSummaryWriteError, validate_thread_summary_text
 from mindroom.tool_system.authoring import Toolkit
@@ -78,6 +79,38 @@ def _contact_target_error(
     if report and personal_room_of(config, paths, record.party(side).local_owner) == (context.agent_name, room_id):
         return None
     return _CONTACT_TURN_ERROR
+
+
+async def _subagent_parent_thread_error(
+    context: ToolRuntimeContext,
+    thread_id: str | None,
+    *,
+    stored: bool,
+    workflow: bool,
+) -> tuple[str | None, str | None]:
+    """Canonicalize a same-room child send once, and refuse the inherited destination."""
+    if not stored and thread_id is not None and thread_id != "room":
+        thread_id = await explicit_thread_root(context, room_id=context.room_id, thread_id=thread_id)
+    # Stored intents already know their exact target, including a room timeline with no thread.
+    effective = (
+        thread_id
+        if stored
+        else resolve_context_thread_id(
+            context,
+            room_id=context.room_id,
+            thread_id=thread_id,
+            room_timeline_sentinel="room",
+        )
+    )
+    if effective != context.resolved_thread_id:
+        return thread_id, None
+    alternative = (
+        '`workflow_peers.send_peer_message(to="script", ...)`' if workflow else "`notify_parent` (toolkit `subagent`)"
+    )
+    return (
+        thread_id,
+        f"Subagents cannot send to the inherited conversation. Use {alternative} or return a final answer to your caller.",
+    )
 
 
 def _optional_string(value: str | None, name: str) -> str | None:
@@ -262,8 +295,19 @@ class MatrixMessageTools(Toolkit):
             thread_id = stored_intent.thread_id
             new_thread = stored_intent.starts_thread
             title = stored_intent.title
-        if (rate_error := self._check_rate_limit(context, room_id, weight=1 + len(attachments))) is not None:
-            return self._payload("error", room_id=room_id, message=rate_error)
+        child = running_child_run() if action == "send" and room_id == context.room_id and not new_thread else None
+        thread_id, parent_error = (
+            await _subagent_parent_thread_error(
+                context,
+                thread_id,
+                stored=stored_intent is not None,
+                workflow=child.child.workflow_run_id is not None,
+            )
+            if child is not None
+            else (thread_id, None)
+        )
+        if (error := parent_error or self._check_rate_limit(context, room_id, weight=1 + len(attachments))) is not None:
+            return self._payload("error", room_id=room_id, message=error)
         recipient_user_id = None
         # A team member posts from the team's account, so its message follows the team's thread mode.
         room_mode = (
@@ -304,7 +348,7 @@ class MatrixMessageTools(Toolkit):
                     )
                 thread_id = "room"
         # A replayed keyed send delivers its stored target, so only a new request resolves its thread.
-        if stored_intent is None and thread_id is not None and thread_id != "room":
+        if child is None and stored_intent is None and thread_id is not None and thread_id != "room":
             thread_id = await explicit_thread_root(context, room_id=room_id, thread_id=thread_id)
         effective_thread_id = resolve_context_thread_id(
             context,

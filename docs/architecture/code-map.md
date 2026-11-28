@@ -141,6 +141,7 @@ Matrix sync callback
 | `response_payload_preparation.py` | Execution-side, under-lock assembly of one response's payload from immutable ingress inputs |
 | `delivery_gateway.py` | Visible Matrix delivery for already-generated responses (send, edit, finalize) |
 | `custom_tools/matrix_message_idempotency.py` | Bounded durable keyed Matrix sends: preparation, receipts, retention, replay, and current authorization checks |
+| `custom_tools/subagent_parent.py`, `delegation/parent_updates.py` | Child-only notifications and explicit artifact handoffs to the immediate caller |
 | `personal_room_lifecycle.py` | Personal-room command and membership policy, personal-agent provisioning from a template, target-service routing, reconciliation, and separate rejoin/cleanup retention projections |
 | `personal_agents.py` | Onboarding one user's personal agent: name choice, Matrix account registration, then the roster entry |
 | `config/contacts.py` | Opt-in `contacts` agent settings (rules, default tools, judgment) and the control tools a contact never offers |

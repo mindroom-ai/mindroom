@@ -1054,6 +1054,7 @@ visibility = [
 [[modules]]
 path = "mindroom.agents"
 depends_on = [
+    "mindroom.delegation.lifecycle",
     "mindroom.custom_tools.subagent_parent",
     "mindroom.preload_cap",
     "mindroom.knowledge.search",
@@ -4247,6 +4248,7 @@ visibility = [
 [[modules]]
 path = "mindroom.custom_tools.matrix_message"
 depends_on = [
+    "mindroom.delegation.lifecycle",
     "mindroom.contacts.parties",
     "mindroom.contacts.turns",
     "mindroom.custom_tools.attachment_helpers",
@@ -12249,6 +12251,8 @@ depends_on = [
     "mindroom.requester_identity",
 ]
 visibility = [
+    "mindroom.custom_tools.matrix_message",
+    "mindroom.agents",
     "mindroom.custom_tools.subagent_parent",
     "mindroom.custom_tools.workflow",
     "mindroom.custom_tools.workflow_peers",

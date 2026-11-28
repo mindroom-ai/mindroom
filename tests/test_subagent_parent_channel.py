@@ -12,6 +12,7 @@ import pytest
 
 from mindroom import ai
 from mindroom.agent_cli.protocol import ToolCallOperation
+from mindroom.attachments.storage import register_local_attachment
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.subagent_parent import SubagentParentTools
@@ -24,6 +25,7 @@ from mindroom.delegation.lifecycle import (
     start_child_turn,
 )
 from mindroom.llm.messages import Message
+from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.tool_jobs.follow_ups import follow_up_event
 from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
 from mindroom.tool_jobs.notices import JobNotices, job_notice_context, job_notice_hook
@@ -108,15 +110,32 @@ async def test_inline_handoff_is_explicit(tmp_path: Path) -> None:
     for name in ("private.txt", "report.txt"):
         (tmp_path / name).write_text(name)
 
+    foreign = register_local_attachment(tmp_path, tmp_path / "report.txt", kind="file", room_id="!foreign:example.org")
+    assert foreign is not None
+    ephemeral = RuntimeEncryptedMediaAttachment(
+        "att_ephemeral",
+        "image.png",
+        "mxc://example.org/image",
+        "key",
+        "iv",
+        "hash",
+        "image/png",
+        1,
+    )
+
     async def child_body(turn: DelegationChild, **_kwargs: object) -> str:
-        context = child_tool_runtime_context(parent, turn, config=config)
+        context = replace(
+            child_tool_runtime_context(parent, turn, config=config),
+            runtime_media_attachments={ephemeral.attachment_id: ephemeral},
+        )
         with tool_runtime_context(context):
             toolkit = SubagentParentTools.build(enabled=True)
             assert toolkit is not None
             assert not toolkit.matches_caller(owner)
             assert "Provide a message" in await toolkit.notify_parent()
-            context.runtime_attachment_ids.append("att_missing")
-            assert "must be available" in await toolkit.notify_parent(attachment_ids=["att_missing"])
+            context.runtime_attachment_ids.extend(("att_missing", foreign.attachment_id))
+            for unavailable in ("att_missing", foreign.attachment_id, ephemeral.attachment_id):
+                assert "must be available" in await toolkit.notify_parent(attachment_ids=[unavailable])
             for name in ("private.txt", "report.txt"):
                 registered = await attachment.attachment(action="register", path=name)
                 assert isinstance(registered, str)
@@ -167,7 +186,11 @@ async def test_foreground_blocker_then_bounded_idle_wakes(  # noqa: PLR0915
 
     async def operation() -> BackgroundOutcome:
         await start_child_turn(
-            child, parent_run_id=None, config=config, runtime_paths=paths, caller_execution_identity=owner
+            child,
+            parent_run_id=None,
+            config=config,
+            runtime_paths=paths,
+            caller_execution_identity=owner,
         )
         async with child_run_context(child, config=config, runtime_paths=paths):
             ctx = child_tool_runtime_context(parent, child, config=config)
@@ -338,6 +361,9 @@ async def test_minimal_child_hands_off_png_to_a_fresh_parent_turn(  # noqa: PLR0
             job, claim = await admit_delegation_spec(runtime, turn, spec, owner=owner)
             await runtime.release_wait(job.job_id, claim)
         await asyncio.wait_for(ready.wait(), JOB_TEST_TIMEOUT)
+        system = "\n".join(str(m.content) for m in child.requests[0].messages if m.role == "system")
+        assert "subagent running for `leader`" in system
+        assert "mindroom-agent tools call subagent.notify_parent" in system
         assert artifact, [message.content for message in child.requests[-1].messages if message.role == "tool"]
         assert live.runtime_attachment_ids == []
         fresh = replace(live, attachment_ids=(), runtime_attachment_ids=[])

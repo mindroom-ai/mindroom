@@ -39,6 +39,7 @@ from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
+from mindroom.delegation.lifecycle import running_child_run
 from mindroom.delegation.personas import (
     caller_toolkit_names,
     persona_allows,
@@ -1592,6 +1593,29 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     return assembly
 
 
+def _subagent_context(config: Config, depth: int, toolkit_names: Sequence[str], *, minimal: bool = False) -> str:
+    """Describe the immediate caller and the private channel this particular child can use."""
+    if depth == 0:
+        return ""
+    obs = running_child_run()
+    caller = f"`{obs.child.caller_agent_name}`" if obs is not None else "your calling agent"
+    guidance = "Return your result in your final answer, not in the inherited Matrix conversation."
+    if "subagent" in toolkit_names:
+        guidance += (
+            ' Use `mindroom-agent tools call subagent.notify_parent \'{"message":"...","kind":"update"}\'` '
+            "for private updates, blockers or registered attachments."
+            if minimal
+            else ' Use `notify_parent` for updates or blockers and pass IDs from `attachment(action="register")` to hand off files.'
+        )
+    elif "workflow_peers" in toolkit_names:
+        guidance += (
+            " Use `mindroom-agent tools call workflow_peers.send_peer_message` to message the script or peers."
+            if minimal
+            else ' Use `workflow_peers.send_peer_message(to="script", ...)` to message the script.'
+        )
+    return config.render_prompt("SUBAGENT_IDENTITY_CONTEXT_TEMPLATE", caller=caller, guidance=guidance)
+
+
 def _build_agent_role_context(
     agent_name: str,
     agent_config: AgentConfig,
@@ -1609,6 +1633,7 @@ def _build_agent_role_context(
     tools: ToolRegistry,
     file_access: FileAccess,
     include_identity: bool,
+    subagent_context: str,
 ) -> _AgentRoleContext:
     """Render the identity, the runtime facts, the preloaded files, and the authored role into the role, as sections.
 
@@ -1650,13 +1675,13 @@ def _build_agent_role_context(
         ),
     )
     if not include_identity:
-        return _AgentRoleContext(role=runtime_facts, context_documents=())
+        return _AgentRoleContext(role=join_sections((subagent_context, runtime_facts)), context_documents=())
 
     model_config = config.models.get(model_name)
     model_provider = model_config.provider.title() if model_config is not None else "AI"
     model_id = model_config.id if model_config is not None else model_name
     with _agent_create_timing("identity_context"):
-        identity_context = _render_agent_identity_context(
+        identity_context = subagent_context or _render_agent_identity_context(
             agent_name,
             agent_config,
             config,
@@ -1965,7 +1990,7 @@ def _create_sandbox_agent(
             worker_routed_tool_names=tool_assembly.worker_routed_tool_names,
             has_persona=persona_prompt is not None,
         ),
-        instructions=(),
+        instructions=tuple(filter(None, (_subagent_context(config, delegation_depth, ()),))),
         markdown=False,
         tool_instructions=tool_assembly.instructions,
         turn_context=render_session_context(config, agent.timezone),
@@ -1980,6 +2005,7 @@ def _create_sandbox_agent(
         context_files=(),
         knowledge_sources=(),
         identity=persona_prompt,
+        subagent_context=_subagent_context(config, delegation_depth, (), minimal=True),
         toolkit_names=(),
         memory_root=None,
         runtime_context="",
@@ -2251,6 +2277,7 @@ def create_agent(
         and not (tool_assembly.local_tool_names or tool_assembly.worker_routed_tool_names),
         file_access=agent.file_access,
         include_identity=persona is None,
+        subagent_context=_subagent_context(config, delegation_depth, tool_assembly.local_tool_names),
     )
     deferred_names = tool_assembly.deferred_wire_tool_names
     deferred_tools = DeferredTools(names=deferred_names, portable=portable_deferred_tools and bool(deferred_names))
@@ -2354,6 +2381,7 @@ def create_agent(
         surface = replace(
             surface,
             identity=persona_prompt,
+            subagent_context=_subagent_context(config, delegation_depth, tool_assembly.local_tool_names, minimal=True),
             toolkit_names=(*roster, *(deferred.name for deferred in tool_assembly.cli_deferred)),
             memory_root=(
                 workspace.file_memory_path.relative_to(workspace.root)

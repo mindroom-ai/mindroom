@@ -1309,7 +1309,8 @@ async def _claimed_human_follow_up_turn(
     return replace(turn, claims=(claim,)), notice
 
 
-async def test_follow_up_yields_while_human_turn_prepares_before_lock(tmp_path: Path) -> None:
+@pytest.mark.parametrize("blocker", [False, True])
+async def test_follow_up_yields_while_human_turn_prepares_before_lock(tmp_path: Path, blocker: bool) -> None:  # noqa: PLR0915
     """A human follow-up keeps its notice across pre-lock prep so a racing job follow-up yields instead of stealing the lock."""
     bot = _bot(tmp_path)
     await bot._take_over_replies()
@@ -1336,8 +1337,33 @@ async def test_follow_up_yields_while_human_turn_prepares_before_lock(tmp_path: 
         yield "Human reply"
         human_done.set()
 
+    async def running_child() -> BackgroundOutcome:
+        await never_finishes.wait()
+        return BackgroundOutcome("completed", "done")
+
+    never_finishes = asyncio.Event()
     try:
-        await _ended(runtime, "work", BackgroundOutcome("completed", "done"), owner=_runner_owner(key))
+        if blocker:
+            await start_job(
+                runtime,
+                "work",
+                tool_name="helper",
+                depth=0,
+                kind="delegation",
+                owner=_runner_owner(key),
+                adapter={"child": {"delegation_id": "child", "subagent_id": "child"}},
+                operation=running_child,
+            )
+            await runtime.record_parent_update(
+                "work",
+                delegation_id="child",
+                message="Need input",
+                attachment_ids=(),
+                kind="blocker",
+            )
+            assert await runner._follow_up_due(runner._job_follow_up_request(key, "job-follow-up:1", blocker=True))
+        else:
+            await _ended(runtime, "work", BackgroundOutcome("completed", "done"), owner=_runner_owner(key))
         await _follow_up(bot.journal_principal(), key, "job-follow-up:1")
         turn, notice = await _claimed_human_follow_up_turn(bot, runner, key)
         real_prepare = bot._turn_dispatcher._prepare_text_dispatch
@@ -1368,7 +1394,7 @@ async def test_follow_up_yields_while_human_turn_prepares_before_lock(tmp_path: 
                 # While the human turn is paused in pre-lock dispatch prep, its notice is still active.
                 assert notice.active
                 assert lifecycle.has_waiting_messages_from(target, key.requester_id)
-                follow_up_request = runner._job_follow_up_request(key, "job-follow-up:1")
+                follow_up_request = runner._job_follow_up_request(key, "job-follow-up:1", blocker=blocker)
                 assert not await runner._follow_up_due(follow_up_request)
                 assert await runner._generate_job_follow_up(follow_up_request) == Unclaimed(UnclaimedReason.NOT_DUE)
                 assert prompts == []

@@ -22,6 +22,7 @@ def minimal_system_message(
     runtime_context: str = "",
     named_workers: bool = False,
     sandbox_note: str | None = None,
+    subagent_context: str = "",
 ) -> str:
     """Identify the same agent's workspace, memory, and discoverable CLI tools.
 
@@ -34,6 +35,7 @@ def minimal_system_message(
             part.strip()
             for part in [
                 identity if identity is not None else "You are a sandboxed subagent running in minimal mode.",
+                subagent_context,
                 sandbox_note,
             ]
             if part.strip()
@@ -71,6 +73,7 @@ def minimal_system_message(
         part.strip()
         for part in [
             identity if identity is not None else f"You are {display_name} ({agent_name}) in minimal mode.",
+            subagent_context,
             "Bash starts in your workspace.",
             *guidance,
             "Other tools and full agent context: mindroom-agent --help; "

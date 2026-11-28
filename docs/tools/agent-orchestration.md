@@ -689,3 +689,12 @@ claude_agent_read(session_label="bugfix")
 claude_agent_write(action="interrupt", session_label="bugfix")
 claude_agent_write(action="end", session_label="bugfix")
 ```
+
+### Private subagent updates
+
+A delegated subagent can call `notify_parent` (toolkit `subagent`) to send its immediate caller a private update without posting to Matrix.
+Use `kind="blocker"` when the caller needs to act: it releases a foreground wait without stopping the child and can wake an idle caller.
+Routine updates do not wake the caller; it can see them on its next tool call or in `job(action="list")`.
+To hand off a file, register it using `attachment(action="register", path=...)` and pass its returned ID in `attachment_ids`; the caller can open it with `attachment(action="get", attachment_id=..., view=True)`, including after collecting a finished job in a later turn.
+In minimal mode call `mindroom-agent tools call subagent.notify_parent '{"message":"...","kind":"update"}'`.
+Workflow agents use `workflow_peers` instead.

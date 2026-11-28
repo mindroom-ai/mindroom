@@ -57,6 +57,7 @@ __all__ = [
     "ROUTER_THREAD_CONTEXT_HEADER",
     "SKILLS_TOOL_USAGE_PROMPT",
     "SKILL_REVIEW_PROMPT",
+    "SUBAGENT_IDENTITY_CONTEXT_TEMPLATE",
     "SUBAGENT_RESTART_CONTINUATION_PROMPT",
     "SUBAGENT_UPDATE_FOLLOW_UP_PROMPT",
     "TEAM_LEADER_IDENTITY_CONTEXT_TEMPLATE",
@@ -93,6 +94,8 @@ Model: {{model_provider}} (`{{model_id}}`).
 {{openai_compat_history_guidance}}{_MATRIX_MENTION_GUIDE}
 MindRoom selects which messages reach you (explicit Matrix mentions, routing, single-responder rooms, thread continuation, or enabled automations); plain-text display names are not Matrix mentions. If asked why an earlier message went unanswered, note you may not have been dispatched for it.
 """
+
+SUBAGENT_IDENTITY_CONTEXT_TEMPLATE = "You are a subagent running for {caller}. {guidance}"
 
 # The team leader's identity: the team's name and purpose, and how conversation history reaches it.
 TEAM_LEADER_IDENTITY_CONTEXT_TEMPLATE = f"""## Your Identity
@@ -688,6 +691,7 @@ PROMPT_TEMPLATE_FIELDS = MappingProxyType(
                 "openai_compat_history_guidance",
             },
         ),
+        "SUBAGENT_IDENTITY_CONTEXT_TEMPLATE": frozenset({"caller", "guidance"}),
         "TEAM_LEADER_IDENTITY_CONTEXT_TEMPLATE": frozenset({"display_name", "team_purpose"}),
         "OPENAI_COMPAT_TEAM_LEADER_IDENTITY_CONTEXT_TEMPLATE": frozenset(
             {"display_name", "team_purpose", "openai_compat_history_guidance"},
