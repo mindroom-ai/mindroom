@@ -128,7 +128,7 @@ _CONFIG_LOAD_PROBE = """
 import json, sys, tempfile
 from pathlib import Path
 
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 
 with tempfile.TemporaryDirectory() as root:

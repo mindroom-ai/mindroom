@@ -196,6 +196,9 @@ def _validate_model_references(config: Config) -> None:
 
 def _validate_model_extra_kwargs(config: Config, runtime_paths: RuntimePaths) -> None:
     """Reject an ``extra_kwargs`` key the route serving its model does not accept, naming the model."""
+    if not config.models:
+        return
+
     # why-lazy: the provider registry pulls tiktoken and httpx2 into the sandbox runner.
     from mindroom.providers.registry import check_extra_kwargs  # noqa: PLC0415
 
@@ -494,7 +497,10 @@ def _validate_listen_tools(config: Config, tools: ToolRegistry) -> None:
     A silent turn narrows the agent's own tools to this list and never adds one, so the default list is checked too:
     a listening agent without ``memory`` or ``react`` must name the tools it listens with.
     """
-    # why-lazy: personas pulls json5 and sqlite3 into the sandbox runner.
+    if not any(agent.listen is not None for agent in config.agents.values()):
+        return
+
+    # why-lazy: personas pulls json5 and tiktoken into the sandbox runner.
     from mindroom.delegation.personas import declared_function_names, missing_persona_tool  # noqa: PLC0415
 
     for agent_name, agent in config.agents.items():

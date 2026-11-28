@@ -12,7 +12,7 @@ from kubernetes import client
 from kubernetes.config import load_incluster_config
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.config.main import load_config
+from mindroom.config.runtime import load_config
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.tailnet_ssh.links import connect, desired_links
 from mindroom.tailnet_ssh.store import read_links
