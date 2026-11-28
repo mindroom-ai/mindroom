@@ -111,7 +111,7 @@ from mindroom.workers.sandbox_mounts import resolve_worker_sandbox_mount
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.models import WorkflowRunState
-from mindroom.workflow_runs.peers import NodeRef, send
+from mindroom.workflow_runs.peers import NodeRef, PeerUnreachableError, send
 from mindroom.workflow_runs.store import SupersededAttemptError
 from tests.access_schema_support import with_responder_access
 from tests.conftest import bind_runtime_paths
@@ -1468,6 +1468,39 @@ async def test_workflow_sandboxed_agent_fenced_retirement_and_schema_retry_refus
 
 
 @pytest.mark.asyncio
+async def test_workflow_peer_mail_skips_sandboxed_sessions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Peer mail reaches only unsandboxed sessions and still queues for future names."""
+    monkeypatch.setattr(agent_nodes, "schedule_subagent_worker_retirement", lambda *_args: None)
+    with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack:
+        _enable_sandbox_on_stack(stack)
+        await stack.open_jobs()
+        stack.script_agents(monkeypatch)
+        await stack.start()
+        release = asyncio.Event()
+        stack.child_script(Await(release.wait), answer("done"))
+        try:
+            await stack.result("@0", "session", {"name": "plain"}, meta={"name": "plain"})
+            await stack.result("@1", "session", {"name": "box", "mount_dir": "repo"}, meta={"name": "box"})
+            turn = await stack.submit(
+                "@2",
+                "turn",
+                {"session": "@1", "turn": 1, "message": "Run"},
+                meta={"name": "box"},
+            )
+            assert turn.state == "running"
+            sender = NodeRef("script", 1, "script")
+            with pytest.raises(PeerUnreachableError, match="'box' is sandboxed"):
+                send(stack.store, stack.run_id, op_id="direct", sender=sender, to="box", text="hi")
+            broadcast = send(stack.store, stack.run_id, op_id="broadcast", sender=sender, to="*", text="hi all")
+            assert broadcast == {"delivered": 1, "held": False}
+            queued = send(stack.store, stack.run_id, op_id="queued", sender=sender, to="later", text="hi later")
+            assert queued == {"delivered": 0, "held": True}
+        finally:
+            release.set()
+            await stack.close()
+
+
+@pytest.mark.asyncio
 async def test_workflow_sandboxed_spawn_peer_closure_refusal_and_end_run_retirement(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1488,12 +1521,7 @@ async def test_workflow_sandboxed_spawn_peer_closure_refusal_and_end_run_retirem
         stack.script_agents(monkeypatch)
         await stack.start()
 
-        model_s = stack.child_script(answer("s1"), answer("s2"))
-        await stack.result("@0", "session", {"name": "sb", "sandbox": True, "mount_dir": "repo"}, meta={"name": "sb"})
-        assert (
-            await stack.result("@1", "turn", {"session": "@0", "turn": 1, "message": "Turn one"}, meta={"name": "sb"})
-            == "s1"
-        )
+        # Mail queued before a name is claimed must still not get into a sandbox.
         send(
             stack.engine.store,
             stack.run_id,
@@ -1501,6 +1529,12 @@ async def test_workflow_sandboxed_spawn_peer_closure_refusal_and_end_run_retirem
             sender=NodeRef("script", 1, "script"),
             to="sb",
             text="SECRET_DIRECT_MAIL",
+        )
+        model_s = stack.child_script(answer("s1"), answer("s2"))
+        await stack.result("@0", "session", {"name": "sb", "sandbox": True, "mount_dir": "repo"}, meta={"name": "sb"})
+        assert (
+            await stack.result("@1", "turn", {"session": "@0", "turn": 1, "message": "Turn one"}, meta={"name": "sb"})
+            == "s1"
         )
         send(
             stack.engine.store,
