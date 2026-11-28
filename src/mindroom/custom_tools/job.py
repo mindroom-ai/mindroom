@@ -7,16 +7,20 @@ import json
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.active_runs import pause_current_active_run
-from mindroom.tool_jobs.consumption import StagedConsumptions, job_failure_text, job_outcome
+from mindroom.tool_jobs.consumption import (
+    StagedConsumptions,
+    job_failure_text,
+    job_outcome,
+    present_job_handle,
+    present_job_summary,
+)
 from mindroom.tool_jobs.control import waiting_on_jobs
 from mindroom.tool_jobs.conversation import current_approval_wait_timeout, current_ended_jobs
 from mindroom.tool_jobs.runtime import (
     JobAccessError,
     JobUnavailableError,
     describe_job,
-    format_job_handle,
     get_background_runtime,
-    job_summary,
 )
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.output_files import (
@@ -218,7 +222,7 @@ class JobTools(Toolkit):
             if action == "list":
                 return json.dumps(
                     [
-                        job_summary(job)
+                        present_job_summary(job)
                         for job in await runtime.list_jobs(owner=owner, depth=0, limit=limit, offset=offset)
                     ],
                 )
@@ -240,9 +244,9 @@ class JobTools(Toolkit):
                     )
                 if waited.claim is not None:
                     return await _claimed_result(runtime, waited.job, waited.claim)
-                return format_job_handle(waited.job)
+                return present_job_handle(waited.job)
             # The job stops on its own time; the next notice reports how it ended.
-            return format_job_handle(await runtime.cancel(job_id, owner=owner, depth=0))
+            return present_job_handle(await runtime.cancel(job_id, owner=owner, depth=0))
         except JobUnavailableError:
             return _UNAVAILABLE
         except ValueError as error:

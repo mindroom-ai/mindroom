@@ -13010,6 +13010,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.tool_jobs.follow_ups",
     "mindroom.custom_tools.subagent_parent",
     "mindroom.custom_tools.workflow",
     "mindroom.tool_jobs.publication",
@@ -13073,6 +13074,7 @@ visibility = [
 [[modules]]
 path = "mindroom.orchestration.tool_job_runtime"
 depends_on = [
+    "mindroom.delegation.parent_updates",
     "mindroom.custom_tools.subagent_parent",
     "mindroom.contacts.parties",
     "mindroom.tool_system.catalog",
@@ -13198,6 +13200,8 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_jobs.consumption"
 depends_on = [
+    "mindroom.tool_system.runtime_context",
+    "mindroom.delegation.parent_updates",
     "mindroom.llm",
     "mindroom.tool_jobs.execution_authority",
     "mindroom.tool_jobs.results",
@@ -13527,6 +13531,7 @@ visibility = ["mindroom.orchestration.tool_job_runtime"]
 [[modules]]
 path = "mindroom.tool_jobs.notices"
 depends_on = [
+    "mindroom.delegation.parent_updates",
     "mindroom.hooks.types",
     "mindroom.tool_jobs.conversation",
     "mindroom.tool_jobs.runtime",
@@ -13554,6 +13559,8 @@ visibility = ["mindroom.delegation.execution"]
 [[modules]]
 path = "mindroom.tool_jobs.follow_ups"
 depends_on = [
+    "mindroom.tool_jobs.runtime",
+    "mindroom.delegation.parent_updates",
     "mindroom.event_journal",
     "mindroom.hooks.context",
     "mindroom.tool_jobs.conversation",

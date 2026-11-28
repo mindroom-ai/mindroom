@@ -7,9 +7,10 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from mindroom.delegation.parent_updates import format_parent_updates, grant_parent_attachments, undelivered_updates
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.tool_jobs.conversation import current_conversation, current_ended_jobs
-from mindroom.tool_jobs.runtime import describe_job
+from mindroom.tool_jobs.runtime import describe_job, parent_channel
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
 
 if TYPE_CHECKING:
@@ -25,6 +26,7 @@ class JobNotices:
     """The ended jobs one reply has told its model about, across all of its attempts."""
 
     noticed: set[str] = field(default_factory=set)
+    noticed_updates: dict[str, int] = field(default_factory=dict)
     # The note every attempt of the reply opens with, once the first attempt has looked.
     start_note: str | None = None
     started: bool = False
@@ -59,10 +61,34 @@ async def _unnoticed_notice(notices: JobNotices) -> str | None:
     if context is None:
         return None
     jobs = [job for job in await current_ended_jobs() if job.job_id not in notices.noticed]
-    if not jobs:
-        return None
-    notices.noticed.update(job.job_id for job in jobs)
-    return _job_notice_text(jobs, context.current_config.get_prompt("BACKGROUND_JOBS_ENDED_NOTICE"))
+    notes = []
+    if jobs:
+        notices.noticed.update(job.job_id for job in jobs)
+        notes.append(_job_notice_text(jobs, context.current_config.get_prompt("BACKGROUND_JOBS_ENDED_NOTICE")))
+    if (current := current_conversation()) is not None:
+        runtime, key = current
+        for job in await runtime.active_parent_update_jobs(key):
+            updates = tuple(
+                note
+                for note in undelivered_updates(parent_channel(job))
+                if note.seq > notices.noticed_updates.get(job.job_id, 0)
+            )
+            if not updates:
+                continue
+            grant_parent_attachments(context, [aid for note in updates for aid in note.attachment_ids])
+            await runtime.acknowledge_parent_updates(job.job_id, updates[-1].seq)
+            notices.noticed_updates[job.job_id] = updates[-1].seq
+            subagent_id = job.adapter["child"]["subagent_id"]
+            notes.append(
+                format_parent_updates(
+                    updates,
+                    storage_path=context.storage_path,
+                    room_id=context.room_id,
+                    thread_id=context.resolved_thread_id,
+                    heading=f"Running subagent `{subagent_id}`, job {describe_job(job)}:",
+                ),
+            )
+    return "\n\n".join(notes) or None
 
 
 def _continued_jobs() -> list[BackgroundJob]:

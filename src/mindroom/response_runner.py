@@ -145,7 +145,12 @@ from mindroom.teams.spec import TeamMode
 from mindroom.thread_models import set_thread_model_override
 from mindroom.timing import bind_reply_pipeline_timing, timed
 from mindroom.tool_jobs.conversation import unheld_jobs
-from mindroom.tool_jobs.follow_ups import follow_up_envelope, follow_up_jobs, follow_up_key
+from mindroom.tool_jobs.follow_ups import (
+    follow_up_envelope,
+    follow_up_jobs,
+    follow_up_key,
+    is_subagent_update_follow_up,
+)
 from mindroom.tool_jobs.runtime import get_background_runtime, saved_jobs
 from mindroom.tool_system.agent_tools import room_turn_offers
 from mindroom.tool_system.context_bound_streams import closing_async_stream
@@ -897,9 +902,15 @@ class ResponseRunner:
 
     async def _run_job_follow_up(self, event: JournalEvent) -> None:
         """Run the turn a follow-up asks for, then settle a follow-up no reply took."""
-        fate = await self._generate_job_follow_up(
-            self._job_follow_up_request(follow_up_key(event, self.deps.agent_name), event.event_id),
-        )
+        key = follow_up_key(event, self.deps.agent_name)
+        runtime = get_background_runtime(self.deps.runtime_paths)
+        blocker = is_subagent_update_follow_up(event)
+        if runtime is not None:
+            active = follow_up_jobs(await runtime.active_blocker_jobs(key))
+            ended = follow_up_jobs(await runtime.ended_jobs(key, include_cancelled=False))
+            # The child can finish before the queued turn runs; then the normal collect prompt applies.
+            blocker = bool(active) and (blocker or not ended)
+        fate = await self._generate_job_follow_up(self._job_follow_up_request(key, event.event_id, blocker=blocker))
         if isinstance(fate, Unclaimed):
             await self.deps.settle_ignored_sources((event.event_id,))
 
@@ -1009,13 +1020,23 @@ class ResponseRunner:
             jobs = follow_up_jobs(await runtime.ended_jobs(key))
             if await unheld_jobs(jobs, replies):
                 return True
+            if await unheld_jobs(follow_up_jobs(await runtime.active_blocker_jobs(key)), replies):
+                return True
         # A follow-up whose own reply a restart cut short answers again, though that reply collected the jobs.
         reply = await replies.for_sources((request.response_envelope.source_event_id,))
         return reply is not None and not reply.terminal
 
-    def _job_follow_up_request(self, key: ConversationKey, follow_up_id: str) -> ResponseRequest:
+    def _job_follow_up_request(
+        self,
+        key: ConversationKey,
+        follow_up_id: str,
+        *,
+        blocker: bool = False,
+    ) -> ResponseRequest:
         """Build the turn that reports a conversation's ended jobs in a new reply; its start note lists the jobs."""
         prompt_name = "BACKGROUND_JOBS_SILENT_FOLLOW_UP_PROMPT" if key.silent else "BACKGROUND_JOBS_FOLLOW_UP_PROMPT"
+        if blocker:
+            prompt_name = "SUBAGENT_UPDATE_FOLLOW_UP_PROMPT"
         prompt = self.deps.runtime.config.get_prompt(prompt_name)
         requester_entity_name = entity_identity_registry(
             self.deps.runtime.config,

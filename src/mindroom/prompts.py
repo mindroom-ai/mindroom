@@ -58,6 +58,7 @@ __all__ = [
     "SKILLS_TOOL_USAGE_PROMPT",
     "SKILL_REVIEW_PROMPT",
     "SUBAGENT_RESTART_CONTINUATION_PROMPT",
+    "SUBAGENT_UPDATE_FOLLOW_UP_PROMPT",
     "TEAM_LEADER_IDENTITY_CONTEXT_TEMPLATE",
     "TEAM_MODE_SELECTION_PROMPT_TEMPLATE",
     "THREAD_FORK_CONTEXT_TEMPLATE",
@@ -229,6 +230,10 @@ BACKGROUND_JOBS_SILENT_FOLLOW_UP_PROMPT = (
     "[RUNTIME UPDATE, NOT A USER MESSAGE] Background jobs a silent scheduled run started earlier in this conversation "
     'have ended; this turn\'s background jobs context lists them. Call job(action="collect") once to read their '
     "results; report findings or failures if any, otherwise follow the silent delivery instructions."
+)
+SUBAGENT_UPDATE_FOLLOW_UP_PROMPT = (
+    "[RUNTIME UPDATE, NOT A USER MESSAGE] A still-running subagent sent a blocker. Read the background_jobs "
+    "context and address what it needs. Do not collect a running job; let it continue if you can."
 )
 INLINE_MEDIA_FALLBACK_PROMPT = (
     "The model or provider adapter could not accept some inline attachments for this request. "
