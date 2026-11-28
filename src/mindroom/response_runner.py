@@ -149,7 +149,6 @@ from mindroom.tool_jobs.follow_ups import (
     follow_up_envelope,
     follow_up_jobs,
     follow_up_key,
-    is_subagent_update_follow_up,
 )
 from mindroom.tool_jobs.runtime import get_background_runtime, saved_jobs
 from mindroom.tool_system.agent_tools import room_turn_offers
@@ -904,7 +903,7 @@ class ResponseRunner:
         """Run the turn a follow-up asks for, then settle a follow-up no reply took."""
         key = follow_up_key(event, self.deps.agent_name)
         runtime = get_background_runtime(self.deps.runtime_paths)
-        blocker = is_subagent_update_follow_up(event)
+        blocker = event.source.get("subagent_update") is True
         if runtime is not None:
             active = follow_up_jobs(await runtime.active_blocker_jobs(key))
             ended = follow_up_jobs(await runtime.ended_jobs(key, include_cancelled=False))

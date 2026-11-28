@@ -154,3 +154,7 @@ A send whose device changed fails with `Idempotent Matrix send belongs to anothe
 Completed sends are remembered for eight days, after which reusing the key may post a new message.
 Unfinished sends never expire, so retrying one later still delivers its original message.
 Each requester, agent, and room keeps at most 10,000 remembered sends, 1,024 of them unfinished; beyond that, new keys fail with `Matrix message send capacity is exhausted; retry existing keys or wait for completed receipts to expire.` while existing keys keep working.
+
+A subagent cannot send into its caller's inherited Matrix thread or room timeline, even by naming a reply in that thread or sending only attachments.
+Use [private subagent updates](https://docs.mindroom.chat/tools/agent-orchestration/#private-subagent-updates), `workflow_peers` in a workflow, or the final answer to report back to the caller.
+Subagents can still read the conversation and, if otherwise authorized, send to a new thread or a different conversation.

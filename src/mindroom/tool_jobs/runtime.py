@@ -12,7 +12,6 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from operator import attrgetter
-from time import time
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 from weakref import WeakValueDictionary
@@ -64,7 +63,7 @@ from mindroom.tool_system.progress import cap_progress, tool_progress_reporter
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, parse_tool_execution_identity_payload
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
     from contextlib import AbstractContextManager
 
     from mindroom.constants import RuntimePaths
@@ -480,6 +479,21 @@ def _follow_up_candidate_key(job: BackgroundJob | None) -> FollowUpKey | None:
     ):
         return None
     return _follow_up_key(job)
+
+
+def _active_parent_entries(
+    entries: Iterable[_Entry],
+    include: Callable[[ParentChannelState], bool],
+) -> Iterator[_Entry]:
+    """Filter to running subagent jobs that can deliver the requested notes without competing with a waiter."""
+    return (
+        entry
+        for entry in entries
+        if entry.claim is None
+        and entry.job.status in _RUNNING_STATUSES
+        and PARENT_CHANNEL_KEY in entry.job.adapter
+        and include(parent_channel(entry.job))
+    )
 
 
 def _follow_up_key(job: BackgroundJob) -> FollowUpKey | None:
@@ -1282,54 +1296,43 @@ class ToolJobRuntime:
                     await self._publish(
                         entry,
                         entry.job,
-                        parent_channel=mark_blocker_woke(state, up_to_seq, now=time()),
+                        parent_channel=mark_blocker_woke(state, up_to_seq),
                     )
 
-    async def active_parent_update_jobs(self, key: ConversationKey) -> tuple[BackgroundJob, ...]:
-        """Return readable running subagent jobs with unacknowledged updates, excluding active waits."""
+    async def _active_parent_jobs(
+        self,
+        key: ConversationKey,
+        include: Callable[[ParentChannelState], bool],
+    ) -> tuple[BackgroundJob, ...]:
         async with self._lock:
+            entries = self._by_conversation.get((key.recipient, key.room_id, key.thread_id, key.requester_id), {})
             return tuple(
                 [
                     await self._snapshot(entry)
-                    for entry in self._by_conversation.get(
-                        (key.recipient, key.room_id, key.thread_id, key.requester_id),
-                        {},
-                    ).values()
-                    if entry.claim is None
-                    and entry.job.status in _RUNNING_STATUSES
-                    and (entry.job.source_kind == SILENT_SCHEDULE_SOURCE_KIND) == key.silent
-                    and PARENT_CHANNEL_KEY in entry.job.adapter
+                    for entry in _active_parent_entries(entries.values(), include)
+                    if (entry.job.source_kind == SILENT_SCHEDULE_SOURCE_KIND) == key.silent
                     and self._grant(entry.job) == "allowed"
-                    and (state := parent_channel(entry.job)).next_seq - 1 > state.delivered_seq
                 ],
             )
 
+    async def active_parent_update_jobs(self, key: ConversationKey) -> tuple[BackgroundJob, ...]:
+        """Return readable running subagent jobs with unacknowledged updates, excluding active waits."""
+        return await self._active_parent_jobs(key, lambda state: state.next_seq - 1 > state.delivered_seq)
+
     async def active_blocker_jobs(self, key: ConversationKey) -> tuple[BackgroundJob, ...]:
         """Return unread blockers, including those already admitted for a wake."""
-        return tuple(
-            job for job in await self.active_parent_update_jobs(key) if has_unseen_blocker(parent_channel(job))
-        )
+        return await self._active_parent_jobs(key, has_unseen_blocker)
 
     async def wakeable_blocker_jobs(self, key: ConversationKey) -> tuple[BackgroundJob, ...]:
         """Return jobs still eligible to wake their idle caller."""
-        now = time()
-        return tuple(
-            job
-            for job in await self.active_parent_update_jobs(key)
-            if can_wake_for_blocker(parent_channel(job), now=now)
-        )
+        return await self._active_parent_jobs(key, can_wake_for_blocker)
 
     def blocker_follow_up_candidate_keys(self) -> set[FollowUpKey]:
         """Return conversations that may have an idle blocker to admit."""
-        now = time()
         return {
             key
-            for entry in self._live.values()
-            if entry.claim is None
-            and entry.job.status in _RUNNING_STATUSES
-            and PARENT_CHANNEL_KEY in entry.job.adapter
-            and can_wake_for_blocker(parent_channel(entry.job), now=now)
-            and (key := _follow_up_key(entry.job)) is not None
+            for entry in _active_parent_entries(self._live.values(), can_wake_for_blocker)
+            if (key := _follow_up_key(entry.job)) is not None
         }
 
     async def set_awaiting_approval(self, job_id: str, *, awaiting: bool) -> None:

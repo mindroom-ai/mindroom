@@ -194,7 +194,8 @@ A denied card, and one that expired after `tool_approval.timeout_days`, denies t
 A `tool()` or `shell()` call of the script that needs an approval shows `waiting` in the same way, and a denial raises `ToolError` with kind `denied`.
 
 An agent of a run acts in the room and the thread the run was started in, for the run's requester.
-A message it sends with `matrix_message` and no other target lands in that thread.
+Use `workflow_peers.send_peer_message(to="script", text=...)` to report back to the script.
+`matrix_message(action="send")` refuses the inherited conversation; an agent can still read it, start a new thread with `new_thread=True`, or send to another thread or room it can access.
 
 The agents of a run are not listed among the conversation's background jobs: the run reports them, and `workflow_read(action="get", ...)` shows each as a node whose `links` hold the IDs of its job and subagent and the agent and model it ran as.
 An agent keeps running when the attempt that asked for it ends, and the next attempt waits for the same turn instead of starting another.

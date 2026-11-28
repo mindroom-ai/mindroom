@@ -36,7 +36,8 @@ An empirical audit of DevAgent delegation logs found **20 unprompted `matrix_mes
 - Nested subagents (`obs.parent is not None`, `depth >= 2`) must never read or mutate an outer depth-1 `current_job_id()`; updates stay strictly scoped to the immediate child observation `obs` and return to `obs.parent`.
 - `SubagentParentTools` always runs inline/natively (`wait_mode -> "native"`, `approval_can_run_as_job -> False`), never behind approval rules, and authorizes in `ToolJobService` via `matches_caller(owner)` (mirroring `WorkflowPeerTools`).
 - `child_tool_runtime_context` isolates `runtime_attachment_ids=list(context.runtime_attachment_ids)` so child registrations only become available to the parent when explicitly handed off via `notify_parent` and re-validated against retained storage and conversation scope.
-- Idle-parent blocker wakes reuse `EventKind.JOB_FOLLOW_UP`, respect `_FOLLOW_UP_LIMIT`, and cap wakes per child turn (`MAX_BLOCKER_WAKES_PER_TURN = 3`) with a cooldown (`BLOCKER_WAKE_COOLDOWN_SECONDS = 30.0`) so a chatty subagent cannot spam turns.
+- Idle-parent blocker wakes reuse `EventKind.JOB_FOLLOW_UP`, respect `_FOLLOW_UP_LIMIT`, and cap wakes per child turn (`MAX_BLOCKER_WAKES_PER_TURN = 3`).
+- One wake covers all eligible blockers in its conversation at admission; `woke_seq` prevents waking again for the same blocker.
 - All `notify_parent` messages are redacted with `redact_sensitive_text`, capped at `MAX_PARENT_UPDATE_CHARS = 4_000`, `MAX_ATTACHMENTS_PER_NOTIFY = 5`, and `MAX_RETAINED_UPDATES = 10` (pruning routine updates before unread blockers).
 - `MatrixMessageTools` refuses `action="send"` when `running_child_run() is not None` and the resolved destination matches the inherited caller conversation (`room_id == context.room_id`, `not new_thread`, `effective_thread_id == context.resolved_thread_id`), before rate limiting, attachment upload, or delivery.
 - Privacy boundary: `notify_parent` never posts to Matrix, uploads media to Matrix, or adds report text to room job state; existing diagnostic tool traces/audit logs remain unchanged.
@@ -46,16 +47,16 @@ An empirical audit of DevAgent delegation logs found **20 unprompted `matrix_mes
 ### 1. Leaf State & Formatting Module: `src/mindroom/delegation/parent_updates.py`
 Pure dataclasses and serialization helpers (acyclic Tach leaf; depends only on `mindroom.attachments.storage`, `mindroom.redaction`, `mindroom.tool_system.runtime_context`):
 - `ParentUpdate(seq: int, kind: Literal["update", "blocker"], message: str, attachment_ids: tuple[str, ...], created_at: str)`
-- `ParentChannelState(next_seq: int = 1, updates: tuple[ParentUpdate, ...] = (), delivered_seq: int = 0, woke_seq: int = 0, blocker_wakes: int = 0, last_blocker_wake_at: float | None = None, attachment_ids: tuple[str, ...] = ())`
+- `ParentChannelState(next_seq: int = 1, updates: tuple[ParentUpdate, ...] = (), delivered_seq: int = 0, woke_seq: int = 0, blocker_wakes: int = 0, attachment_ids: tuple[str, ...] = ())`
 - `PARENT_CHANNEL_KEY = "parent_channel"` (stored in `job.adapter[PARENT_CHANNEL_KEY]`).
 - Functions:
   - `record_parent_update(state: ParentChannelState, *, message: str, attachment_ids: Sequence[str], kind: Literal["update", "blocker"], created_at: str) -> tuple[ParentChannelState, ParentUpdate]`
   - `undelivered_updates(state: ParentChannelState) -> tuple[ParentUpdate, ...]`
   - `latest_blocker_seq(state: ParentChannelState) -> int`
   - `has_unseen_blocker(state: ParentChannelState, *, after_seq: int = 0) -> bool`
-  - `can_wake_for_blocker(state: ParentChannelState, *, now: float) -> bool`
+  - `can_wake_for_blocker(state: ParentChannelState) -> bool`
   - `mark_delivered(state: ParentChannelState, up_to_seq: int) -> ParentChannelState`
-  - `mark_blocker_woke(state: ParentChannelState, up_to_seq: int, *, now: float) -> ParentChannelState`
+  - `mark_blocker_woke(state: ParentChannelState, up_to_seq: int) -> ParentChannelState`
   - `parse_parent_channel(raw: object) -> ParentChannelState` / `serialize_parent_channel(state: ParentChannelState) -> dict[str, Any]`
   - `format_parent_updates(updates: Sequence[ParentUpdate], *, storage_path: Path | None, room_id: str | None, thread_id: str | None, heading: str | None = None) -> str`
   - `format_artifact_manifest(attachment_ids: Sequence[str], *, storage_path: Path | None, room_id: str | None, thread_id: str | None) -> str`
@@ -98,9 +99,9 @@ Mirrors `WorkflowPeerTools`:
   - `_unnoticed_notice` and `_turn_start_job_note` also inspect active depth-0 delegation jobs for `current_conversation()` with undelivered updates (`seq > max(state.delivered_seq, notices.noticed_updates.get(job_id, 0))`).
   - For each such job: call `grant_parent_attachments(context, update_attachment_ids)`, mark delivered on `ToolJobRuntime` (`acknowledge_parent_updates(job_id, max_seq)`), record in `notices.noticed_updates`, and render a compact notice block telling the parent the running subagent sent an update/blocker (with `job_id`, `subagent_id`, message, and `att_*` manifest).
 - **Idle parent (`kind="blocker"` via `tool_jobs/follow_ups.py`, `tool_jobs/runtime.py`, `orchestration/tool_job_runtime.py`, `response_runner.py`, `prompts.py`):**
-  - `ToolJobRuntime`: track blocker follow-up candidates (active depth-0 non-workflow delegation jobs where `has_unseen_blocker(state)` and `can_wake_for_blocker(state, now=time.time())`, excluding jobs currently held by an active foreground wait `entry.claim is not None`!). Expose `blocker_follow_up_candidate_revisions()` and `active_blocker_jobs(key)`.
-  - `tool_jobs/follow_ups.py`: add `next_blocker_follow_up_id(key, jobs)` and `blocker_follow_up_event(key, follow_up_id, ...)` (setting `source["subagent_update"] = True`), reusing `EventKind.JOB_FOLLOW_UP` and `_FOLLOW_UP_LIMIT`.
-  - `orchestration/tool_job_runtime.py`: in `_admit_follow_ups`, also admit one blocker follow-up per conversation that has eligible active blocker jobs (and no ended-job follow-up already admitted for that conversation), calling `runtime.mark_blocker_woke(job.job_id, latest_seq)` so the same blocker is never re-admitted and respects `MAX_BLOCKER_WAKES_PER_TURN` + cooldown.
+  - `ToolJobRuntime`: track blocker follow-up candidates (active depth-0 non-workflow delegation jobs where `can_wake_for_blocker(state)` is true, excluding jobs currently held by an active foreground wait `entry.claim is not None`!). Expose `blocker_follow_up_candidate_keys()`, `active_blocker_jobs(key)`, and `wakeable_blocker_jobs(key)`.
+  - `tool_jobs/follow_ups.py`: add `next_blocker_follow_up_id(key, jobs)` and `follow_up_event(key, follow_up_id, ..., subagent_update=True)` (setting `source["subagent_update"] = True` without interpreting the ID), reusing `EventKind.JOB_FOLLOW_UP` and `_FOLLOW_UP_LIMIT`.
+  - `orchestration/tool_job_runtime.py`: in `_admit_follow_ups`, also admit one blocker follow-up per conversation that has eligible active blocker jobs (and no ended-job follow-up newly admitted or still pending for that conversation), calling `runtime.mark_blocker_woke(job.job_id, latest_seq)` so the same blocker is never re-admitted and respects `MAX_BLOCKER_WAKES_PER_TURN`.
   - `response_runner.py`:
     - `_job_follow_up_has_work`: for `subagent_update` follow-ups (and ordinary follow-ups), check `await runtime.active_blocker_jobs(key)` (with unheld check) alongside `ended_jobs`.
     - `_job_follow_up_request`: when `subagent_update` is set (or no ended jobs exist and active blocker jobs exist), use `SUBAGENT_UPDATE_FOLLOW_UP_PROMPT` telling the parent a still-running subagent sent an urgent blocker/update (listed in `background_jobs`), without instructing it to call `job(action="collect")` on a running job.

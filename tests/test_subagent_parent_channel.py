@@ -26,6 +26,7 @@ from mindroom.delegation.lifecycle import (
 )
 from mindroom.llm.messages import Message
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
+from mindroom.tool_jobs.conversation import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_event
 from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
 from mindroom.tool_jobs.notices import JobNotices, job_notice_context, job_notice_hook
@@ -46,7 +47,7 @@ from tests.test_background_delegation import _prepared_child
 from tests.test_browser_mcp_outputs import PNG_BYTES
 from tests.test_delegation_direct_audit import _identity
 from tests.test_delegation_minimal_mode import _config, _live_context, _workspace
-from tests.test_tool_job_follow_ups import _admitting_bot, _key
+from tests.test_tool_job_follow_ups import _admitting_bot
 from tests.tool_job_helpers import (
     JOB_TEST_TIMEOUT,
     admit_delegation_job,
@@ -63,7 +64,6 @@ if TYPE_CHECKING:
     from mindroom.delegation.state import DelegationChild
 
 from mindroom.delegation.parent_updates import (
-    BLOCKER_WAKE_COOLDOWN_SECONDS,
     MAX_BLOCKER_WAKES_PER_TURN,
     MAX_RETAINED_UPDATES,
     PARENT_CHANNEL_KEY,
@@ -176,7 +176,6 @@ async def test_inline_handoff_is_explicit(tmp_path: Path, *, failure: bool) -> N
 @pytest.mark.asyncio
 async def test_foreground_blocker_then_bounded_idle_wakes(  # noqa: PLR0915
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Nested notes stay local; a blocker releases the waiter, and idle wakes are coalesced and capped."""
     paths = _runtime_paths(tmp_path)
@@ -188,9 +187,6 @@ async def test_foreground_blocker_then_bounded_idle_wakes(  # noqa: PLR0915
     bot = _admitting_bot()
     bot.has_active_response_for_target.return_value = False
     coordinator = job_coordinator(tmp_path, runtime, bot)
-    key = _key(owner)
-    clock = 100.0
-    monkeypatch.setattr("mindroom.tool_jobs.runtime.time", lambda: clock)
     routine, blocker, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def operation() -> BackgroundOutcome:
@@ -261,23 +257,24 @@ async def test_foreground_blocker_then_bounded_idle_wakes(  # noqa: PLR0915
                         attachment_ids=(),
                         kind="blocker",
                     )
-                if wake:
-                    await coordinator._admit_follow_ups(runtime)
-                    assert bot.admit_job_follow_up.await_count == wake
-                    clock += BLOCKER_WAKE_COOLDOWN_SECONDS
+                # Two new blockers coalesce; repeating the pass cannot wake for the same sequence again.
+                await coordinator._admit_follow_ups(runtime)
                 await coordinator._admit_follow_ups(runtime)
                 assert bot.admit_job_follow_up.await_count == min(wake + 1, MAX_BLOCKER_WAKES_PER_TURN)
-            event = follow_up_event(
-                key,
-                bot.admit_job_follow_up.await_args.args[1],
-                sender_id="@leader:example.org",
-                now_ms=1,
-            )
-            assert event.source["subagent_update"] is True
+            assert bot.admit_job_follow_up.await_args.kwargs == {"subagent_update": True}
     finally:
         finish.set()
         await runtime.shutdown()
         release_background_tool_jobs(paths, instance)
+
+
+def test_follow_up_source_flag_is_independent_of_event_id() -> None:
+    """An event's source, not the spelling of its ID, classifies a blocker wake."""
+    key = ConversationKey("leader", "!room:example.org", None, "@alice:example.org", False)
+    blocker = follow_up_event(key, "opaque", sender_id="@leader:example.org", now_ms=1, subagent_update=True)
+    ordinary = follow_up_event(key, "job-follow-up:room:jobs:blocker:1", sender_id="@leader:example.org", now_ms=1)
+    assert blocker.source["subagent_update"] is True
+    assert "subagent_update" not in ordinary.source
 
 
 @pytest.mark.asyncio

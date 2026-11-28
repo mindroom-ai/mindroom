@@ -66,23 +66,19 @@ def next_blocker_follow_up_id(key: ConversationKey, jobs: Sequence[BackgroundJob
     )
 
 
-def is_subagent_update_follow_up(event: JournalEvent) -> bool:
-    """Identify the private blocker follow-up source."""
-    return event.source.get("subagent_update") is True
-
-
 def follow_up_event(
     key: ConversationKey,
     follow_up_id: str,
     *,
     sender_id: str,
     now_ms: int,
+    subagent_update: bool = False,
 ) -> InboundEvent:
     """Return a follow-up's journal source, which is not a Matrix event."""
     source: dict[str, object] = {"requester_id": key.requester_id}
     if key.silent:
         source["silent"] = True
-    if follow_up_id.split(":")[-2] == "blocker":
+    if subagent_update:
         source["subagent_update"] = True
     return InboundEvent(
         event_id=follow_up_id,

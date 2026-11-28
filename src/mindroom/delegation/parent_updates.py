@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.attachments.storage import load_attachment
@@ -16,7 +16,6 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 __all__ = [
-    "BLOCKER_WAKE_COOLDOWN_SECONDS",
     "MAX_ATTACHMENTS_PER_NOTIFY",
     "MAX_BLOCKER_WAKES_PER_TURN",
     "MAX_RETAINED_UPDATES",
@@ -43,7 +42,6 @@ _MAX_PARENT_UPDATE_CHARS = 4_000
 MAX_RETAINED_UPDATES = 10
 MAX_ATTACHMENTS_PER_NOTIFY = 5
 MAX_BLOCKER_WAKES_PER_TURN = 3
-BLOCKER_WAKE_COOLDOWN_SECONDS = 30.0
 
 
 @dataclass(frozen=True)
@@ -66,7 +64,6 @@ class ParentChannelState:
     delivered_seq: int = 0
     woke_seq: int = 0
     blocker_wakes: int = 0
-    last_blocker_wake_at: float | None = None
     attachment_ids: tuple[str, ...] = ()
 
 
@@ -114,13 +111,9 @@ def has_unseen_blocker(state: ParentChannelState, *, after_seq: int = 0) -> bool
     return latest_blocker_seq(state) > max(state.delivered_seq, after_seq)
 
 
-def can_wake_for_blocker(state: ParentChannelState, *, now: float) -> bool:
-    """Whether an unseen blocker may start another idle follow-up."""
-    return (
-        has_unseen_blocker(state, after_seq=state.woke_seq)
-        and state.blocker_wakes < MAX_BLOCKER_WAKES_PER_TURN
-        and (state.last_blocker_wake_at is None or now >= state.last_blocker_wake_at + BLOCKER_WAKE_COOLDOWN_SECONDS)
-    )
+def can_wake_for_blocker(state: ParentChannelState) -> bool:
+    """Whether a new unread blocker may start another idle follow-up."""
+    return state.blocker_wakes < MAX_BLOCKER_WAKES_PER_TURN and has_unseen_blocker(state, after_seq=state.woke_seq)
 
 
 def mark_delivered(state: ParentChannelState, up_to_seq: int) -> ParentChannelState:
@@ -128,21 +121,21 @@ def mark_delivered(state: ParentChannelState, up_to_seq: int) -> ParentChannelSt
     return replace(state, delivered_seq=max(state.delivered_seq, up_to_seq))
 
 
-def mark_blocker_woke(state: ParentChannelState, up_to_seq: int, *, now: float) -> ParentChannelState:
+def mark_blocker_woke(state: ParentChannelState, up_to_seq: int) -> ParentChannelState:
     """Count a wake and remember the blockers covered by it without marking them delivered."""
-    return replace(state, woke_seq=up_to_seq, blocker_wakes=state.blocker_wakes + 1, last_blocker_wake_at=now)
+    return replace(state, woke_seq=up_to_seq, blocker_wakes=state.blocker_wakes + 1)
 
 
 def parse_parent_channel(raw: object) -> ParentChannelState:
     """Read the private job adapter data, including jobs with no channel yet."""
     if not isinstance(raw, dict):
         return ParentChannelState()
-    fields = raw.copy()
+    values = {field.name: raw[field.name] for field in fields(ParentChannelState) if field.name in raw}
     updates = tuple(
-        ParentUpdate(**(item | {"attachment_ids": tuple(item["attachment_ids"])})) for item in fields.pop("updates", ())
+        ParentUpdate(**(item | {"attachment_ids": tuple(item["attachment_ids"])})) for item in values.pop("updates", ())
     )
-    ids = tuple(fields.pop("attachment_ids", ()))
-    return ParentChannelState(**fields, updates=updates, attachment_ids=ids)
+    ids = tuple(values.pop("attachment_ids", ()))
+    return ParentChannelState(**values, updates=updates, attachment_ids=ids)
 
 
 def serialize_parent_channel(state: ParentChannelState) -> dict[str, Any]:

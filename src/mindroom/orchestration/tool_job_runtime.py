@@ -776,7 +776,7 @@ class ToolJobRuntimeCoordinator:
             active = await runtime.wakeable_blocker_jobs(key)
             jobs = follow_up_jobs(await unheld_jobs(active, principal.replies))
             if jobs:
-                await bot.admit_job_follow_up(key, next_blocker_follow_up_id(key, jobs))
+                await bot.admit_job_follow_up(key, next_blocker_follow_up_id(key, jobs), subagent_update=True)
                 for job in jobs:
                     await runtime.mark_blocker_woke(job.job_id, latest_blocker_seq(parent_channel(job)))
 
