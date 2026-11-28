@@ -64,13 +64,7 @@ class SubagentParentTools(Toolkit):
             if (
                 context is None
                 or not attachment_id_available_in_tool_runtime_context(context, aid)
-                or scoped_parent_attachment(
-                    aid,
-                    storage_path=context.storage_path,
-                    room_id=context.room_id,
-                    thread_id=context.resolved_thread_id,
-                )
-                is None
+                or scoped_parent_attachment(context, aid) is None
             ):
                 return f"Attachment {aid!r} must be available to you and retained in this conversation; use attachment(register)."
         update = None

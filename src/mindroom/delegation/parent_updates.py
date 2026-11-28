@@ -10,8 +10,7 @@ from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.runtime_context import append_tool_runtime_attachment_id, get_tool_runtime_context
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-    from pathlib import Path
+    from collections.abc import Iterator, Sequence
 
     from mindroom.attachments.storage import AttachmentRecord
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -20,14 +19,11 @@ __all__ = [
     "BLOCKER_WAKE_COOLDOWN_SECONDS",
     "MAX_ATTACHMENTS_PER_NOTIFY",
     "MAX_BLOCKER_WAKES_PER_TURN",
-    "MAX_PARENT_UPDATE_CHARS",
     "MAX_RETAINED_UPDATES",
     "PARENT_CHANNEL_KEY",
     "ParentChannelState",
     "ParentUpdate",
     "can_wake_for_blocker",
-    "format_artifact_manifest",
-    "format_parent_updates",
     "grant_parent_attachments",
     "has_unseen_blocker",
     "latest_blocker_seq",
@@ -36,13 +32,14 @@ __all__ = [
     "parent_channel_result",
     "parse_parent_channel",
     "record_parent_update",
+    "render_parent_handoff",
     "scoped_parent_attachment",
     "serialize_parent_channel",
     "undelivered_updates",
 ]
 
 PARENT_CHANNEL_KEY = "parent_channel"
-MAX_PARENT_UPDATE_CHARS = 4_000
+_MAX_PARENT_UPDATE_CHARS = 4_000
 MAX_RETAINED_UPDATES = 10
 MAX_ATTACHMENTS_PER_NOTIFY = 5
 MAX_BLOCKER_WAKES_PER_TURN = 3
@@ -85,7 +82,7 @@ def record_parent_update(
     update = ParentUpdate(
         state.next_seq,
         kind,
-        redact_sensitive_text(message.strip())[:MAX_PARENT_UPDATE_CHARS],
+        redact_sensitive_text(message.strip())[:_MAX_PARENT_UPDATE_CHARS],
         tuple(dict.fromkeys(attachment_ids)),
         created_at,
     )
@@ -153,95 +150,49 @@ def serialize_parent_channel(state: ParentChannelState) -> dict[str, Any]:
     return asdict(state)
 
 
-def scoped_parent_attachment(
-    attachment_id: str,
-    *,
-    storage_path: Path | None,
-    room_id: str | None,
-    thread_id: str | None,
-) -> AttachmentRecord | None:
-    """Resolve only a retained attachment from this exact conversation."""
-    record = (
-        load_attachment(storage_path, attachment_id)
-        if storage_path is not None and attachment_id.startswith("att_")
+def scoped_parent_attachment(context: ToolRuntimeContext, attachment_id: str) -> AttachmentRecord | None:
+    """Resolve a retained attachment from this exact conversation."""
+    if context.storage_path is None or not attachment_id.startswith("att_"):
+        return None
+    record = load_attachment(context.storage_path, attachment_id)
+    return (
+        record
+        if record is not None and (record.room_id, record.thread_id) == (context.room_id, context.resolved_thread_id)
         else None
     )
-    return record if record is not None and (record.room_id, record.thread_id) == (room_id, thread_id) else None
 
 
-def grant_parent_attachments(context: ToolRuntimeContext | None, attachment_ids: Sequence[str]) -> tuple[str, ...]:
-    """Add validated handed-off IDs to the current caller's turn, including a fresh turn with no incoming attachments."""
-    if context is None or context is not get_tool_runtime_context():
-        return ()
-    granted = []
-    for attachment_id in dict.fromkeys(attachment_ids):
-        if (
-            scoped_parent_attachment(
-                attachment_id,
-                storage_path=context.storage_path,
-                room_id=context.room_id,
-                thread_id=context.resolved_thread_id,
-            )
-            is not None
-        ):
-            append_tool_runtime_attachment_id(attachment_id)
-            granted.append(attachment_id)
-    return tuple(granted)
+def _grant_parent_records(attachment_ids: Sequence[str]) -> Iterator[AttachmentRecord]:
+    if (context := get_tool_runtime_context()) is not None:
+        for attachment_id in dict.fromkeys(attachment_ids):
+            if (record := scoped_parent_attachment(context, attachment_id)) is not None:
+                append_tool_runtime_attachment_id(record.attachment_id)
+                yield record
 
 
-def format_artifact_manifest(
+def grant_parent_attachments(attachment_ids: Sequence[str]) -> tuple[str, ...]:
+    """Grant validated artifacts to the current caller, returning only the IDs now available."""
+    return tuple(record.attachment_id for record in _grant_parent_records(attachment_ids))
+
+
+def render_parent_handoff(
+    updates: Sequence[ParentUpdate],
     attachment_ids: Sequence[str],
     *,
-    storage_path: Path | None,
-    room_id: str | None,
-    thread_id: str | None,
+    heading: str = "Subagent notes:",
 ) -> str:
-    """List retained artifact IDs and names, not local paths or media bytes."""
-    lines = [
+    """Render unread notes and grant the artifacts listed by ID and filename, not local path."""
+    lines = [heading, *(f"- {note.kind}: {note.message}" for note in updates)] if updates else []
+    artifacts = [
         f"- {record.attachment_id}: {record.filename or record.kind}"
-        for aid in dict.fromkeys(attachment_ids)
-        if (record := scoped_parent_attachment(aid, storage_path=storage_path, room_id=room_id, thread_id=thread_id))
+        for record in _grant_parent_records(attachment_ids)
     ]
-    return "\n".join(["Subagent artifacts (use attachment to open):", *lines]) if lines else ""
-
-
-def format_parent_updates(
-    updates: Sequence[ParentUpdate],
-    *,
-    storage_path: Path | None,
-    room_id: str | None,
-    thread_id: str | None,
-    heading: str | None = None,
-) -> str:
-    """Render notes and their artifact manifest for the caller only."""
-    if not updates:
-        return ""
-    manifest = format_artifact_manifest(
-        [aid for note in updates for aid in note.attachment_ids],
-        storage_path=storage_path,
-        room_id=room_id,
-        thread_id=thread_id,
-    )
-    return "\n".join(filter(None, (_format_notes(updates, heading), manifest)))
-
-
-def _format_notes(updates: Sequence[ParentUpdate], heading: str | None) -> str:
-    return (
-        "\n".join([heading or "Subagent notes:", *(f"- {note.kind}: {note.message}" for note in updates)])
-        if updates
-        else ""
-    )
+    if artifacts:
+        lines.extend(("Subagent artifacts (use attachment to open):", *artifacts))
+    return "\n".join(lines)
 
 
 def parent_channel_result(state: ParentChannelState, text: str) -> str:
-    """Grant the channel's artifacts and append notes and the full manifest to a collected result."""
-    context = get_tool_runtime_context()
-    grant_parent_attachments(context, state.attachment_ids)
-    notes = _format_notes(undelivered_updates(state), None)
-    manifest = format_artifact_manifest(
-        state.attachment_ids,
-        storage_path=context.storage_path if context else None,
-        room_id=context.room_id if context else None,
-        thread_id=context.resolved_thread_id if context else None,
-    )
-    return "\n\n".join(filter(None, (text, notes, manifest)))
+    """Return an outcome with unread notes and all its explicitly handed-off artifacts."""
+    handoff = render_parent_handoff(undelivered_updates(state), state.attachment_ids)
+    return "\n\n".join(filter(None, (text, handoff)))

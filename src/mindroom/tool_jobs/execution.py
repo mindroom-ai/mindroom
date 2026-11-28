@@ -37,7 +37,7 @@ from mindroom.tool_jobs.background_after import (
     background_after_schema,
     read_background_after,
 )
-from mindroom.tool_jobs.consumption import consume_tool_job, job_outcome, present_job_handle, session_state_delta
+from mindroom.tool_jobs.consumption import consume_tool_job, job_outcome, session_state_delta
 from mindroom.tool_jobs.control import counted_tool_call, job_checkpoint, job_owns_execution
 from mindroom.tool_jobs.conversation import current_approval_wait_timeout
 from mindroom.tool_jobs.execution_authority import (
@@ -55,6 +55,7 @@ from mindroom.tool_jobs.runtime import (
     JobSpec,
     ManagedJobToolkit,
     call_job_id,
+    format_job_handle,
     get_background_runtime,
 )
 from mindroom.tool_jobs.settings import toolkit_is_background_excluded
@@ -524,7 +525,7 @@ async def _run_managed_call(
             pause_on_human_wait=pause_current_active_run,
         )
         if waited.claim is None:
-            result = (job.handle or present_job_handle)(waited.job)
+            result = (job.handle or format_job_handle)(waited.job)
         else:
             value, payload = await consume_tool_job(
                 runtime,

@@ -184,6 +184,7 @@ def child_tool_runtime_context(
         parent_turn_id=context.turn_id,
         tool_calls_shown=False,
         runtime_attachment_ids=list(context.runtime_attachment_ids),
+        runtime_media_attachments=dict(context.runtime_media_attachments),
     )
 
 
@@ -484,6 +485,7 @@ async def child_run_context(
     config: Config,
     runtime_paths: RuntimePaths,
     receipts: Mapping[str, float] | None = None,
+    parent_channel: ParentChannelState | None = None,
 ) -> AsyncIterator[ChildRunObservation]:
     """Observe and audit one child attempt, then settle it even when its last buffered output fails to record.
 
@@ -498,7 +500,14 @@ async def child_run_context(
     context = get_tool_runtime_context()
     previews = parent.previews if parent is not None else context is not None and context.tool_calls_shown
     received = SubagentCost(dict(receipts or {}), unknown=child.subagents_cost_unknown)
-    observation = ChildRunObservation(child, audit, parent=parent, previews=previews, subagent_cost=received)
+    observation = ChildRunObservation(
+        child,
+        audit,
+        parent=parent,
+        previews=previews,
+        subagent_cost=received,
+        parent_channel=parent_channel or ParentChannelState(),
+    )
     _open_feed(observation, context)
     token = _CHILD_RUN.set(observation)
     # What an attempt that settles no outcome is published with; the text its caller is handed for the same exit.

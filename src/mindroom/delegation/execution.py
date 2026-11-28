@@ -36,7 +36,12 @@ from mindroom.delegation.lifecycle import (
     settle_child_response,
     start_child_turn,
 )
-from mindroom.delegation.parent_updates import ParentChannelState, parent_channel_result
+from mindroom.delegation.parent_updates import (
+    ParentChannelState,
+    parent_channel_result,
+    parse_parent_channel,
+    serialize_parent_channel,
+)
 from mindroom.delegation.recovery import interrupt_child, interrupt_stopped_child, read_child_run
 from mindroom.delegation.sessions import subagent_liveness
 from mindroom.delegation.state import (
@@ -266,6 +271,7 @@ async def _run_child(
     fresh: bool,
     prompt: str | None = None,
     receipts: Mapping[str, float] | None = None,
+    parent_channel: ParentChannelState | None = None,
 ) -> _ChildOutcome:
     """Reserve the child and run it in its execution scope; the caller holds its liveness through settlement.
 
@@ -275,7 +281,13 @@ async def _run_child(
     its turn starts from having received.
     """
     await reserve_child_turn(child, owner=caller_identity, runtime_paths=runtime_paths)
-    async with child_run_context(child, config=config, runtime_paths=runtime_paths, receipts=receipts) as observation:
+    async with child_run_context(
+        child,
+        config=config,
+        runtime_paths=runtime_paths,
+        receipts=receipts,
+        parent_channel=parent_channel,
+    ) as observation:
         with approval_receipt_call_ids(partial(child_call_id, child.delegation_id)):
             response = await _execute_child(
                 child,
@@ -555,6 +567,8 @@ def _pending_child(state: DelegationState, child: DelegationChild, outcome: _Chi
         msg = "Delegated child paused without supported exact approval requirements"
         raise RuntimeError(msg)
     state.pending_child_id = child.delegation_id
+    if outcome.parent_channel.next_seq > 1:
+        state.pending_parent_channel = serialize_parent_channel(outcome.parent_channel)
     state.pending_agent_name = paused.approval_agent_name or child.child_agent_name
     child_state = DelegationState.from_metadata(response.metadata)
     for tool in paused.tools:
@@ -1137,7 +1151,7 @@ async def advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             worker_sandbox=target.sandbox,
         )
         state.children.append(child)
-    channel = ParentChannelState()
+    channel = parse_parent_channel(previous_state.pending_parent_channel if waited_child is not None else None)
     # The liveness claim spans the child's run and its settlement, so recovery never takes the child mid-failure.
     async with subagent_liveness(child, runtime_paths):
         if child.result is None:
@@ -1164,6 +1178,7 @@ async def advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
                     refresh_scheduler=refresh_scheduler,
                     approval_calls=child_calls,
                     fresh=fresh,
+                    parent_channel=channel,
                 )
                 channel = child_outcome.parent_channel
                 if child_calls is not None and on_event is not None:

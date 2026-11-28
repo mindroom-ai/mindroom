@@ -55,6 +55,7 @@ async def run_direct_child_turn(
         except asyncio.CancelledError:
             await _settle_cancelled(child, config=config, runtime_paths=runtime_paths)
             raise
+        observation = None
         try:
             await start_child_turn(
                 child,
@@ -94,20 +95,22 @@ async def run_direct_child_turn(
                 status="failed",
                 reason=reason,
             )
-            return _DirectChildResult(f"Delegation to '{child.child_agent_name}' failed: {reason}", receipt, False)
-        receipt = await finish_child_turn(
-            child,
-            config=config,
-            runtime_paths=runtime_paths,
-            status="failed",
-            reason="Delegated run ended without a retained terminal outcome.",
-        )
-        text = response or "Agent completed the task but returned no content."
-        return _DirectChildResult(
-            parent_channel_result(observation.parent_channel, text),
-            receipt,
-            child.status == "completed",
-        )
+            text, completed = f"Delegation to '{child.child_agent_name}' failed: {reason}", False
+        else:
+            receipt = await finish_child_turn(
+                child,
+                config=config,
+                runtime_paths=runtime_paths,
+                status="failed",
+                reason="Delegated run ended without a retained terminal outcome.",
+            )
+            text, completed = (
+                response or "Agent completed the task but returned no content.",
+                child.status == "completed",
+            )
+        if observation is not None:
+            text = parent_channel_result(observation.parent_channel, text)
+        return _DirectChildResult(text, receipt, completed)
 
 
 async def _settle_cancelled(child: DelegationChild, *, config: Config, runtime_paths: RuntimePaths) -> None:

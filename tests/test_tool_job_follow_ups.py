@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal
@@ -12,6 +13,7 @@ import nio
 import pytest
 
 from mindroom import reply_lifecycle as rl
+from mindroom.attachments.storage import register_local_attachment
 from mindroom.coalescing.batch import PreparedTurn, active_follow_up_coalescing_key, build_prepared_turn
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.contacts import ContactsConfig
@@ -20,6 +22,7 @@ from mindroom.config.personal_agents import PersonalAgentInstance
 from mindroom.constants import CONVERSATION_CONTENT_KEY, EXACT_MENTIONS_KEY
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
 from mindroom.custom_tools.job import JobTools
+from mindroom.delegation.parent_updates import undelivered_updates
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import (
     ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND,
@@ -56,7 +59,7 @@ from mindroom.tool_jobs.follow_ups import (
 )
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.notices import JobNotices, _turn_start_job_note, job_notice_context
-from mindroom.tool_jobs.runtime import BackgroundOutcome, register_background_runtime
+from mindroom.tool_jobs.runtime import BackgroundOutcome, parent_channel, register_background_runtime
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import DispatchPlan, ResponseAction, TurnPolicy
@@ -64,6 +67,7 @@ from mindroom.turn_record import TurnRecord
 from mindroom.turn_store import TurnClaim
 from tests.bot_helpers import unique_room_send_responses
 from tests.conftest import (
+    install_model_providers,
     make_pending_event,
     make_turn_context,
     message_origin,
@@ -71,6 +75,7 @@ from tests.conftest import (
     test_runtime_paths,
     unwrap_extracted_collaborator,
 )
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
 from tests.response_runner_helpers import _bot, _envelope, _noop_typing, _target
 from tests.tool_job_helpers import (
@@ -805,6 +810,95 @@ async def test_a_follow_up_runs_a_model_turn_that_posts_its_reply(tmp_path: Path
         reply = await bot._reply_runtime.store.replies.for_sources(("job-follow-up:1",))
         assert reply is not None
         assert reply.state is rl.ReplyState.COMPLETED
+    finally:
+        await runtime.shutdown()
+
+
+async def test_settled_follow_up_does_not_hide_sibling_blocker(  # noqa: PLR0915
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A settled uncollected job leaves room for the sibling's blocker, whose turn opens the handed-off file."""
+    bot = _bot(tmp_path)
+    bot.config.agents[bot.agent_name].tools = ["attachments"]
+    await bot._take_over_replies()
+    unique_room_send_responses(bot.client)
+    principal = bot.journal_principal()
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    key = _runner_key(bot)
+    owner = _runner_owner(key)
+    runtime = await _runner_runtime(bot, tmp_path)
+    admitting = _admitting_bot()
+    admitting.has_active_response_for_target.return_value = False
+    admitting.journal_principal.return_value = principal
+    admitting.admit_job_follow_up.side_effect = bot.admit_job_follow_up
+    coordinator = job_coordinator(tmp_path, runtime, admitting)
+    file = tmp_path / "handoff.txt"
+    file.write_text("work so far")
+    record = register_local_attachment(
+        bot.storage_path,
+        file,
+        kind="file",
+        room_id=key.room_id,
+        thread_id=key.thread_id,
+    )
+    assert record is not None
+    finish = asyncio.Event()
+
+    async def run_child() -> BackgroundOutcome:
+        await finish.wait()
+        return BackgroundOutcome("completed", "done")
+
+    try:
+        await _ended(runtime, "ended", BackgroundOutcome("completed", "uncollected"), owner=owner)
+        await coordinator._admit_follow_ups(runtime)
+        ordinary_id = admitting.admit_job_follow_up.await_args.args[1]
+        assert await principal.is_pending(ordinary_id)
+        await start_job(
+            runtime,
+            "running",
+            owner=owner,
+            depth=0,
+            kind="delegation",
+            tool_name="helper",
+            adapter={"child": {"delegation_id": "child", "subagent_id": "helper-id"}},
+            operation=run_child,
+        )
+        await runtime.record_parent_update(
+            "running",
+            delegation_id="child",
+            message="Need input on the report",
+            attachment_ids=(record.attachment_id,),
+            kind="blocker",
+        )
+        await coordinator._admit_follow_ups(runtime)
+        admitting.admit_job_follow_up.assert_awaited_once()
+        await principal.settle(ordinary_id)
+        await coordinator._admit_follow_ups(runtime)
+        assert admitting.admit_job_follow_up.await_count == 2
+        blocker_id = admitting.admit_job_follow_up.await_args.args[1]
+        event = await principal.load_event(blocker_id)
+        assert event is not None
+        assert event.source.get("subagent_update") is True
+        model = ScriptedModel(
+            [
+                calls(tool_call("attachment", "open-handoff", action="get", attachment_id=record.attachment_id)),
+                answer("I read the report"),
+            ],
+        )
+        install_model_providers(monkeypatch, {"default": model})
+        with patch_response_runner_module(typing_indicator=_noop_typing):
+            await runner._run_job_follow_up(event)
+        prompt = str([m.content for m in model.requests[0].messages])
+        assert "A still-running subagent sent a blocker" in prompt
+        assert "Need input on the report" in prompt
+        assert record.attachment_id in prompt
+        opened = next(str(m.content) for m in model.requests[1].messages if m.tool_call_id == "open-handoff")
+        assert json.loads(opened)["status"] == "ok"
+        assert await runtime.active_blocker_jobs(key) == ()
+        running = next(job for job in runtime.live_jobs() if job.job_id == "running")
+        assert not undelivered_updates(parent_channel(running))
+        assert [job.job_id for job in await runtime.ended_jobs(key)] == ["ended"]
     finally:
         await runtime.shutdown()
 

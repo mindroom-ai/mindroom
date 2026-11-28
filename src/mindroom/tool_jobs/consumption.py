@@ -10,16 +10,15 @@ from typing import TYPE_CHECKING, Any
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.delegation.background import ACKNOWLEDGED_BY, delegation_child
 from mindroom.delegation.cost import receive_subagent_cost
-from mindroom.delegation.parent_updates import format_artifact_manifest, grant_parent_attachments, parent_channel_result
+from mindroom.delegation.parent_updates import parent_channel_result
 from mindroom.llm.runs import RunRecord, TeamRunRecord
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.tool_jobs.execution_authority import current_job_call
 from mindroom.tool_jobs.results import read_result_payload
-from mindroom.tool_jobs.runtime import AcknowledgeWait, format_job_handle, job_summary, parent_channel
+from mindroom.tool_jobs.runtime import AcknowledgeWait, parent_channel
 from mindroom.tool_system.invocation import tool_outcome
 from mindroom.tool_system.output_files import saved_output_envelope
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from mindroom.tool_system.tool_function import ToolValue
 
 if TYPE_CHECKING:
@@ -50,28 +49,6 @@ _JOB_FAILED_TEXT = "Background tool job failed."
 # Coverage: tests/test_tool_job_execution.py::test_a_reattached_call_reads_a_job_saved_failed_without_error_text_as_failed;
 # tests/test_job_tools.py::test_job_wait_reads_a_job_saved_failed_without_error_text_as_failed;
 # tests/test_job_tools.py::test_collect_reads_a_job_saved_failed_without_error_text_as_failed
-def _grant_job_artifacts(job: BackgroundJob) -> str:
-    context = get_tool_runtime_context()
-    if context is not None and (ids := grant_parent_attachments(context, parent_channel(job).attachment_ids)):
-        return format_artifact_manifest(
-            ids,
-            storage_path=context.storage_path,
-            room_id=context.room_id,
-            thread_id=context.resolved_thread_id,
-        )
-    return ""
-
-
-def present_job_summary(job: BackgroundJob) -> dict[str, Any]:
-    """Show the caller a job's metadata and grant the artifacts shown there."""
-    return job_summary(job, artifacts=_grant_job_artifacts(job))
-
-
-def present_job_handle(job: BackgroundJob) -> str:
-    """Return a machine-readable handle with any authorized artifact manifest."""
-    return format_job_handle(job, artifacts=_grant_job_artifacts(job))
-
-
 def job_failure_text(value: Any, payload: ToolResultPayload) -> str:  # noqa: ANN401 - A consumed job's value.
     """Return a consumed job's failure text: the payload's error, else the value's text."""
     return str(payload.error or (value.content if isinstance(value, ToolValue) else value) or _JOB_FAILED_TEXT)

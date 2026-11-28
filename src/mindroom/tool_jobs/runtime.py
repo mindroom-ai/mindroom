@@ -27,6 +27,7 @@ from mindroom.background_tasks import (
 from mindroom.delegation.parent_updates import (
     PARENT_CHANNEL_KEY,
     can_wake_for_blocker,
+    grant_parent_attachments,
     has_unseen_blocker,
     latest_blocker_seq,
     mark_blocker_woke,
@@ -34,6 +35,7 @@ from mindroom.delegation.parent_updates import (
     parse_parent_channel,
     record_parent_update,
     serialize_parent_channel,
+    undelivered_updates,
 )
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal import (
@@ -345,8 +347,8 @@ def parent_channel(job: BackgroundJob) -> ParentChannelState:
     return parse_parent_channel(job.adapter.get(PARENT_CHANNEL_KEY))
 
 
-def job_summary(job: BackgroundJob, *, artifacts: str = "") -> dict[str, Any]:
-    """Describe a job for the model with its bounded outcome summary and, for a subagent, its reusable ID."""
+def job_summary(job: BackgroundJob) -> dict[str, Any]:
+    """Describe a job for the caller, including unread notes and any artifact IDs it can open."""
     summary: dict[str, Any] = {
         "job_id": job.job_id,
         "tool": job.tool_name,
@@ -357,12 +359,12 @@ def job_summary(job: BackgroundJob, *, artifacts: str = "") -> dict[str, Any]:
     if job.kind == "delegation":
         summary["subagent_id"] = job.adapter["child"]["subagent_id"]
         state = parent_channel(job)
-        if state.updates:
-            summary["parent_updates"] = [asdict(note) for note in state.updates]
-        if state.attachment_ids:
-            summary["attachment_ids"] = list(state.attachment_ids)
-    if artifacts:
-        summary["artifacts"] = artifacts
+        if updates := undelivered_updates(state):
+            summary["parent_updates"] = [
+                {"seq": note.seq, "kind": note.kind, "message": note.message} for note in updates
+            ]
+        if ids := grant_parent_attachments(state.attachment_ids):
+            summary["attachment_ids"] = list(ids)
     if job.progress is not None and job.status not in TERMINAL_STATUSES:
         summary["progress"] = job.progress
     return summary
@@ -395,9 +397,9 @@ def _stopped_outcome(*, cancelled: bool, cause: Literal["restart", "shutdown"]) 
     )
 
 
-def format_job_handle(job: BackgroundJob, *, artifacts: str = "") -> str:
+def format_job_handle(job: BackgroundJob) -> str:
     """Return the job's summary as the machine-readable handle a detached or queued call returns."""
-    return json.dumps(job_summary(job, artifacts=artifacts))
+    return json.dumps(job_summary(job))
 
 
 @dataclass(frozen=True)
@@ -477,6 +479,10 @@ def _follow_up_candidate_key(job: BackgroundJob | None) -> FollowUpKey | None:
         or is_workflow_node_job(job)
     ):
         return None
+    return _follow_up_key(job)
+
+
+def _follow_up_key(job: BackgroundJob) -> FollowUpKey | None:
     owner = job.owner
     if owner.room_id is None or owner.requester_id is None:
         return None
@@ -1246,8 +1252,6 @@ class ToolJobRuntime:
             if (
                 entry is None
                 or entry.job.status not in _RUNNING_STATUSES
-                or entry.job.depth != 0
-                or is_workflow_node_job(entry.job)
                 or job_delegation_id_from_payload(entry.job.kind, entry.job.adapter) != delegation_id
             ):
                 return None
@@ -1300,47 +1304,33 @@ class ToolJobRuntime:
                 ],
             )
 
-    async def active_blocker_jobs(
-        self,
-        key: ConversationKey,
-        *,
-        for_admission: bool = False,
-    ) -> tuple[BackgroundJob, ...]:
-        """Find unseen blockers; admission also applies the per-turn wake limit and cooldown."""
+    async def active_blocker_jobs(self, key: ConversationKey) -> tuple[BackgroundJob, ...]:
+        """Return unread blockers, including those already admitted for a wake."""
+        return tuple(
+            job for job in await self.active_parent_update_jobs(key) if has_unseen_blocker(parent_channel(job))
+        )
+
+    async def wakeable_blocker_jobs(self, key: ConversationKey) -> tuple[BackgroundJob, ...]:
+        """Return jobs still eligible to wake their idle caller."""
         now = time()
         return tuple(
             job
             for job in await self.active_parent_update_jobs(key)
-            if (
-                can_wake_for_blocker(parent_channel(job), now=now)
-                if for_admission
-                else has_unseen_blocker(parent_channel(job))
-            )
+            if can_wake_for_blocker(parent_channel(job), now=now)
         )
 
-    def blocker_follow_up_candidate_revisions(self) -> dict[FollowUpKey, int]:
-        """Return conversations with an eligible idle blocker and their latest candidate sequence."""
+    def blocker_follow_up_candidate_keys(self) -> set[FollowUpKey]:
+        """Return conversations that may have an idle blocker to admit."""
         now = time()
-        candidates: dict[FollowUpKey, int] = {}
-        for entry in self._live.values():
-            job, owner = entry.job, entry.job.owner
-            if (
-                entry.claim is None
-                and job.status in _RUNNING_STATUSES
-                and PARENT_CHANNEL_KEY in job.adapter
-                and owner.room_id is not None
-                and owner.requester_id is not None
-                and can_wake_for_blocker(state := parent_channel(job), now=now)
-            ):
-                key = (
-                    owner.recipient,
-                    owner.room_id,
-                    owner.resolved_thread_id,
-                    owner.requester_id,
-                    job.source_kind == SILENT_SCHEDULE_SOURCE_KIND,
-                )
-                candidates[key] = max(candidates.get(key, 0), latest_blocker_seq(state))
-        return candidates
+        return {
+            key
+            for entry in self._live.values()
+            if entry.claim is None
+            and entry.job.status in _RUNNING_STATUSES
+            and PARENT_CHANNEL_KEY in entry.job.adapter
+            and can_wake_for_blocker(parent_channel(entry.job), now=now)
+            and (key := _follow_up_key(entry.job)) is not None
+        }
 
     async def set_awaiting_approval(self, job_id: str, *, awaiting: bool) -> None:
         """Publish whether a running job waits for human decisions on the approval cards it posted."""
@@ -1546,8 +1536,9 @@ class ToolJobRuntime:
                         return _JobWait(snapshot, claim)
                     state = parent_channel(entry.job)
                     if has_unseen_blocker(state, after_seq=start_blocker_seq):
+                        snapshot = await self._snapshot(entry)
                         await self._publish(entry, entry.job, parent_channel=mark_delivered(state, state.next_seq - 1))
-                        return _JobWait(await self._snapshot(entry))
+                        return _JobWait(snapshot)
                     now = asyncio.get_running_loop().time()
                     approval_deadline = _approval_deadline(entry.job, approval_timeout, approval_deadline, now)
                     work_deadline = None if work is None else work.deadline(entry.job, now)

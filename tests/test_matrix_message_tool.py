@@ -31,6 +31,7 @@ from mindroom.constants import (
     THREAD_SUMMARY_CONTENT_KEY,
 )
 from mindroom.custom_tools.attachments import AttachmentTools
+from mindroom.custom_tools.matrix_agent_discovery import _MatrixRoomAgent
 from mindroom.custom_tools.matrix_conversation_operations import MatrixMessageOperationResult
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.subagent_parent import SubagentParentTools
@@ -2897,7 +2898,9 @@ async def test_matrix_message_send_new_thread_recipient_with_attachments_and_tit
 
 
 @pytest.mark.asyncio
-async def test_subagent_cannot_send_into_its_parent_conversation(tmp_path: Path) -> None:
+async def test_subagent_cannot_send_into_its_parent_conversation(
+    tmp_path: Path,
+) -> None:
     """Guard the canonical thread before rate limiting or delivering any text or attachment."""
     ctx = replace(
         _make_context(storage_path=tmp_path),
@@ -2915,6 +2918,13 @@ async def test_subagent_cannot_send_into_its_parent_conversation(tmp_path: Path)
     with (
         patch("mindroom.custom_tools.matrix_message.room_access_allowed", return_value=True),
         patch(
+            "mindroom.custom_tools.matrix_message.available_room_agents",
+            return_value=[
+                _MatrixRoomAgent(child.caller_agent_name, "@leader:localhost", "", "thread"),
+                _MatrixRoomAgent("room_agent", "@room_agent:localhost", "", "room"),
+            ],
+        ),
+        patch(
             "mindroom.custom_tools.matrix_conversation_operations.send_message_result",
             new=AsyncMock(side_effect=delivered_matrix_side_effect("$sent")),
         ) as send,
@@ -2931,6 +2941,7 @@ async def test_subagent_cannot_send_into_its_parent_conversation(tmp_path: Path)
                 refused = json.loads(await tool.matrix_message(action="send", **args))
                 assert refused["status"] == "error"
                 assert "notify_parent" in refused["message"]
+                assert "new_thread=True" in refused["message"]
             room = replace(ctx, target=MessageTarget.resolve(ctx.room_id, None, None))
             with tool_runtime_context(room):
                 refused = json.loads(await tool.matrix_message(action="send", message="timeline"))
@@ -2946,6 +2957,17 @@ async def test_subagent_cannot_send_into_its_parent_conversation(tmp_path: Path)
             send.assert_not_awaited()
             read = json.loads(await tool.matrix_message(action="read"))
             assert read["status"] == "ok"
+            to_room = json.loads(
+                await tool.matrix_message(action="send", message="room update", recipient="room_agent"),
+            )
+            assert to_room["status"] == "ok", to_room
+            assert to_room["thread_id"] is None
+            with tool_runtime_context(room):
+                to_thread = json.loads(
+                    await tool.matrix_message(action="send", message="start work", recipient=child.caller_agent_name),
+                )
+            assert to_thread["status"] == "ok", to_thread
+            assert to_thread["thread_id"] == to_thread["event_id"]
             # The special reply fixture serves the same reply for every lookup; restore normal root resolution.
             with tool_runtime_context(replace(ctx, relations=make_relation_lookup())):
                 for destination in ({"new_thread": True}, {"thread_id": "$other"}, {"room_id": "!other:localhost"}):
@@ -2953,4 +2975,4 @@ async def test_subagent_cannot_send_into_its_parent_conversation(tmp_path: Path)
                     assert allowed["status"] == "ok", (destination, allowed)
         allowed = json.loads(await tool.matrix_message(action="send", message="depth zero"))
         assert allowed["status"] == "ok"
-        assert send.await_count == 4
+        assert send.await_count == 6

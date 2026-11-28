@@ -1593,7 +1593,14 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     return assembly
 
 
-def _subagent_context(config: Config, depth: int, toolkit_names: Sequence[str], *, minimal: bool = False) -> str:
+def _subagent_context(
+    config: Config,
+    agent_name: str,
+    depth: int,
+    toolkit_names: Sequence[str],
+    *,
+    minimal: bool = False,
+) -> str:
     """Describe the immediate caller and the private channel this particular child can use."""
     if depth == 0:
         return ""
@@ -1613,7 +1620,13 @@ def _subagent_context(config: Config, depth: int, toolkit_names: Sequence[str], 
             if minimal
             else ' Use `workflow_peers.send_peer_message(to="script", ...)` to message the script.'
         )
-    return config.render_prompt("SUBAGENT_IDENTITY_CONTEXT_TEMPLATE", caller=caller, guidance=guidance)
+    return config.render_prompt(
+        "SUBAGENT_IDENTITY_CONTEXT_TEMPLATE",
+        display_name=config.agents[agent_name].display_name,
+        agent_name=agent_name,
+        caller=caller,
+        guidance=guidance,
+    )
 
 
 def _build_agent_role_context(
@@ -1990,7 +2003,7 @@ def _create_sandbox_agent(
             worker_routed_tool_names=tool_assembly.worker_routed_tool_names,
             has_persona=persona_prompt is not None,
         ),
-        instructions=tuple(filter(None, (_subagent_context(config, delegation_depth, ()),))),
+        instructions=tuple(filter(None, (_subagent_context(config, agent_name, delegation_depth, ()),))),
         markdown=False,
         tool_instructions=tool_assembly.instructions,
         turn_context=render_session_context(config, agent.timezone),
@@ -2005,7 +2018,7 @@ def _create_sandbox_agent(
         context_files=(),
         knowledge_sources=(),
         identity=persona_prompt,
-        subagent_context=_subagent_context(config, delegation_depth, (), minimal=True),
+        subagent_context=_subagent_context(config, agent_name, delegation_depth, (), minimal=True),
         toolkit_names=(),
         memory_root=None,
         runtime_context="",
@@ -2277,7 +2290,7 @@ def create_agent(
         and not (tool_assembly.local_tool_names or tool_assembly.worker_routed_tool_names),
         file_access=agent.file_access,
         include_identity=persona is None,
-        subagent_context=_subagent_context(config, delegation_depth, tool_assembly.local_tool_names),
+        subagent_context=_subagent_context(config, agent_name, delegation_depth, tool_assembly.local_tool_names),
     )
     deferred_names = tool_assembly.deferred_wire_tool_names
     deferred_tools = DeferredTools(names=deferred_names, portable=portable_deferred_tools and bool(deferred_names))
@@ -2381,7 +2394,13 @@ def create_agent(
         surface = replace(
             surface,
             identity=persona_prompt,
-            subagent_context=_subagent_context(config, delegation_depth, tool_assembly.local_tool_names, minimal=True),
+            subagent_context=_subagent_context(
+                config,
+                agent_name,
+                delegation_depth,
+                tool_assembly.local_tool_names,
+                minimal=True,
+            ),
             toolkit_names=(*roster, *(deferred.name for deferred in tool_assembly.cli_deferred)),
             memory_root=(
                 workspace.file_memory_path.relative_to(workspace.root)

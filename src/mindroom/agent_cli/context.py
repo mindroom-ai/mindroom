@@ -30,6 +30,8 @@ def minimal_system_message(
     shell commands may run in workers it names, which Bash reaches only through the CLI. When ``sandbox_note`` is
     set, only the identity (or neutral sandbox role) and ``sandbox_note`` are rendered.
     """
+    if identity is None and subagent_context:
+        identity = ""
     if sandbox_note is not None:
         return "\n".join(
             part.strip()

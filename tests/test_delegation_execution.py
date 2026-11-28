@@ -24,6 +24,7 @@ from mindroom.ai import run_delegated_child_response
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE, queued_message_signal_context
 from mindroom.approval.response import require_ordered_pause_presentation
 from mindroom.approval.tool_approval import evaluate_tool_approval
+from mindroom.attachments.storage import register_local_attachment
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig, ModelConfig
@@ -51,9 +52,10 @@ from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.schema import TableNames, quote_identifier
 from mindroom.session_storage.store import ConversationStore, persist_to
 from mindroom.tool_system.progress import tool_progress_reporter
-from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.runtime_context import append_tool_runtime_attachment_id, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
+from tests import delegation_helpers
 from tests.access_schema_support import with_responder_access
 from tests.approval_continuation_helpers import answered_calls, approval_continuation, repeats_each_request
 from tests.conftest import record_store_threads
@@ -91,6 +93,7 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.store import SaveOutcome
     from mindroom.session_storage.types import ConversationSession
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.usage.storage import IndependentUsageKind
 
 REQUESTER = "@alice:example.org"
@@ -631,6 +634,81 @@ async def test_a_child_resumed_after_its_approval_hands_its_parent_everything_it
     assert isinstance(result_message, str)
     # The child's result comes first, then the delegation's record line.
     assert result_message.partition("\n\nDelegation ")[0] == handed_over
+
+
+@pytest.mark.asyncio
+async def test_nested_child_handoff_survives_reconstructed_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A depth-2 child keeps its pre-approval handoff, visible only to its immediate caller after resume."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths)
+    identity = _leader_identity()
+    report_path = tmp_path / "report.txt"
+    report_path.write_text("partial report")
+    artifact = register_local_attachment(
+        tmp_path,
+        report_path,
+        kind="file",
+        room_id=identity.room_id,
+        thread_id=identity.resolved_thread_id,
+    )
+    assert artifact is not None
+    context_for_turn = delegation_helpers._delegate_runtime_context
+
+    def with_storage(*args: Any, **kwargs: Any) -> ToolRuntimeContext:  # noqa: ANN401 - Delegate to the shared fixture.
+        return replace(context_for_turn(*args, **kwargs), storage_path=tmp_path)
+
+    async def seed_child_attachment() -> None:
+        append_tool_runtime_attachment_id(artifact.attachment_id)
+
+    monkeypatch.setattr(delegation_helpers, "_delegate_runtime_context", with_storage)
+    leader = ScriptedModel(
+        [calls(tool_call("run_subagent", "outer", agent_name="code", task="Parent task")), answer("Leader done")],
+    )
+    code = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "inner", agent_name="code", task="Nested task")),
+            [
+                Await(seed_child_attachment),
+                *calls(
+                    tool_call(
+                        "notify_parent",
+                        "pre",
+                        message="Before approval",
+                        attachment_ids=[artifact.attachment_id],
+                    ),
+                ),
+            ],
+            calls(tool_call("write_report", "gated")),
+            calls(tool_call("notify_parent", "post", message="After approval")),
+            answer("Nested done"),
+            answer("Outer done"),
+        ],
+    )
+    ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
+    with registered_report_tool() as report:
+        paused = await respond(
+            "leader",
+            "delegate",
+            config=config,
+            runtime_paths=paths,
+            identity=identity,
+            run_id="parent-run",
+        )
+        assert isinstance(paused, PausedAttempt)
+        result = await _approve_the_child_s_pending_call(config, paths, paused, "card-0")
+    assert isinstance(result, CompletedApprovalRun)
+    assert report.written == ["written"]
+    nested_result = next(str(m.content) for m in code.requests[-1].messages if m.tool_call_id == "inner")
+    assert nested_result.count("Before approval") == 1
+    assert "After approval" in nested_result
+    assert artifact.attachment_id in nested_result
+    outer_result = next(str(m.content) for m in leader.requests[-1].messages if m.tool_call_id == "outer")
+    assert "Outer done" in outer_result
+    assert "Before approval" not in outer_result
+    assert artifact.attachment_id not in outer_result
 
 
 @pytest.mark.asyncio

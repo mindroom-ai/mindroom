@@ -13204,7 +13204,6 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_jobs.consumption"
 depends_on = [
-    "mindroom.tool_system.runtime_context",
     "mindroom.delegation.parent_updates",
     "mindroom.llm",
     "mindroom.tool_jobs.execution_authority",

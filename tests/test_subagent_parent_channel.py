@@ -29,8 +29,8 @@ from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.tool_jobs.follow_ups import follow_up_event
 from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
 from mindroom.tool_jobs.notices import JobNotices, job_notice_context, job_notice_hook
-from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec, parent_channel, register_background_runtime
-from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec, format_job_handle, register_background_runtime
+from mindroom.tool_system.runtime_context import register_tool_runtime_media_attachment, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolValue
 from tests.delegation_helpers import ScriptedAgents, _runtime_paths, turn_tool_context
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
@@ -58,6 +58,7 @@ from tests.tool_job_helpers import (
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import Literal
 
     from mindroom.delegation.state import DelegationChild
 
@@ -100,7 +101,8 @@ def test_updates_do_not_hide_an_unread_blocker() -> None:
 
 
 @pytest.mark.asyncio
-async def test_inline_handoff_is_explicit(tmp_path: Path) -> None:
+@pytest.mark.parametrize("failure", [False, True])
+async def test_inline_handoff_is_explicit(tmp_path: Path, *, failure: bool) -> None:
     """Only a notified artifact, not every registration, comes back to the caller."""
     paths = _runtime_paths(tmp_path)
     config, owner, child = _prepared_child(paths)
@@ -123,11 +125,13 @@ async def test_inline_handoff_is_explicit(tmp_path: Path) -> None:
         1,
     )
 
+    inherited = replace(ephemeral, attachment_id="att_inherited")
+    register_tool_runtime_media_attachment(parent, inherited)
+
     async def child_body(turn: DelegationChild, **_kwargs: object) -> str:
-        context = replace(
-            child_tool_runtime_context(parent, turn, config=config),
-            runtime_media_attachments={ephemeral.attachment_id: ephemeral},
-        )
+        context = child_tool_runtime_context(parent, turn, config=config)
+        assert context.runtime_media_attachments == {inherited.attachment_id: inherited}
+        register_tool_runtime_media_attachment(context, ephemeral)
         with tool_runtime_context(context):
             toolkit = SubagentParentTools.build(enabled=True)
             assert toolkit is not None
@@ -144,7 +148,10 @@ async def test_inline_handoff_is_explicit(tmp_path: Path) -> None:
                 ids.append(payload["attachment_id"])
             receipt = json.loads(await toolkit.notify_parent("See report", attachment_ids=[ids[1]]))
             assert receipt["delivery"] == "on_return"
-            assert parent.runtime_attachment_ids == []
+            assert parent.runtime_attachment_ids == [inherited.attachment_id]
+        if failure:
+            msg = "Child failed after notifying"
+            raise RuntimeError(msg)
         return "Final answer"
 
     with tool_runtime_context(parent):
@@ -158,7 +165,9 @@ async def test_inline_handoff_is_explicit(tmp_path: Path) -> None:
             refresh_scheduler=None,
             run_child=child_body,
         )
-    assert parent.runtime_attachment_ids == ids[1:]
+    assert parent.runtime_attachment_ids == [inherited.attachment_id, ids[1]]
+    assert parent.runtime_media_attachments == {inherited.attachment_id: inherited}
+    assert ("Child failed after notifying" if failure else "Final answer") in result.text
     assert "See report" in result.text
     assert ids[1] in result.text
     assert ids[0] not in result.text
@@ -238,7 +247,9 @@ async def test_foreground_blocker_then_bounded_idle_wakes(  # noqa: PLR0915
                 released = waited.result()
                 assert released.claim is None
                 assert released.job.status == "running"
-                assert parent_channel(released.job).updates[-1].message == "need input"
+                handle = json.loads(format_job_handle(released.job))
+                assert handle["parent_updates"][-1]["message"] == "need input"
+                assert "parent_updates" not in json.loads(await JobTools(paths).job(action="list"))[0]
                 await coordinator._admit_follow_ups(runtime)
                 bot.admit_job_follow_up.assert_not_awaited()
             for wake in range(MAX_BLOCKER_WAKES_PER_TURN + 1):
@@ -362,7 +373,7 @@ async def test_minimal_child_hands_off_png_to_a_fresh_parent_turn(  # noqa: PLR0
             await runtime.release_wait(job.job_id, claim)
         await asyncio.wait_for(ready.wait(), JOB_TEST_TIMEOUT)
         system = "\n".join(str(m.content) for m in child.requests[0].messages if m.role == "system")
-        assert "subagent running for `leader`" in system
+        assert "You are Helper (helper), a subagent running for `leader`" in system
         assert "mindroom-agent tools call subagent.notify_parent" in system
         assert artifact, [message.content for message in child.requests[-1].messages if message.role == "tool"]
         assert live.runtime_attachment_ids == []
@@ -370,12 +381,16 @@ async def test_minimal_child_hands_off_png_to_a_fresh_parent_turn(  # noqa: PLR0
         with tool_runtime_context(fresh), job_notice_context(JobNotices()):
             hook = job_notice_hook(fresh.recipient)
             first, second = Message(role="tool", content="step one"), Message(role="tool", content="step two")
+            listed = json.loads(await JobTools(paths).job(action="list"))
+            assert listed[0]["parent_updates"][0]["message"] == "See PNG"
+            assert listed[0]["attachment_ids"] == [artifact]
+            assert "attachment_ids" not in listed[0]["parent_updates"][0]
             await hook([first], ())
             await hook([second], ())
             assert "See PNG" in str(first.content)
             assert second.content == "step two"
             assert fresh.runtime_attachment_ids == [artifact]
-            assert "See PNG" in str(await JobTools(paths).job(action="list"))
+            assert "See PNG" not in str(await JobTools(paths).job(action="list"))
         finish.set()
         await wait_for_status(runtime, job.job_id, "completed")
         with tool_runtime_context(replace(fresh, runtime_attachment_ids=[])):
@@ -385,6 +400,52 @@ async def test_minimal_child_hands_off_png_to_a_fresh_parent_turn(  # noqa: PLR0
             assert opened.images[0].content == PNG_BYTES
         live.client.room_send.assert_not_called()
         live.client.upload.assert_not_called()
+    finally:
+        await runtime.shutdown()
+        release_background_tool_jobs(paths, instance)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["cancelled", "interrupted"])
+async def test_collect_keeps_unread_terminal_handoffs(
+    tmp_path: Path,
+    status: Literal["cancelled", "interrupted"],
+) -> None:
+    """A job that stopped still gives its caller the notes and artifacts it already recorded."""
+    paths = _runtime_paths(tmp_path)
+    config, owner, child = _prepared_child(paths)
+    context = replace(turn_tool_context(config, paths, owner), storage_path=tmp_path)
+    source = tmp_path / "report.txt"
+    source.write_text("partial work")
+    record = register_local_attachment(tmp_path, source, kind="file", room_id=context.room_id)
+    assert record is not None
+    finish = asyncio.Event()
+    runtime = await tool_job_runtime(tmp_path)
+    instance = pin_background_tool_jobs(config, paths)
+    register_background_runtime(paths, runtime)
+
+    async def operation() -> BackgroundOutcome:
+        await finish.wait()
+        return BackgroundOutcome(status, "Work stopped")
+
+    try:
+        job, claim = await admit_delegation_job(runtime, child, owner=owner, operation=operation)
+        await runtime.release_wait(job.job_id, claim)
+        await runtime.record_parent_update(
+            job.job_id,
+            delegation_id=child.delegation_id,
+            message="Partial report",
+            attachment_ids=(record.attachment_id,),
+            kind="update",
+        )
+        finish.set()
+        await wait_for_status(runtime, job.job_id, status)
+        with tool_runtime_context(context):
+            result = await JobTools(paths).job(action="collect")
+        assert "Work stopped" in result
+        assert "Partial report" in result
+        assert record.attachment_id in result
+        assert context.runtime_attachment_ids == [record.attachment_id]
     finally:
         await runtime.shutdown()
         release_background_tool_jobs(paths, instance)
