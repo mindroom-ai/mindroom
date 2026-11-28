@@ -2458,10 +2458,77 @@
       "status": "requires_config"
     },
     {
-      "agent_override_fields": null,
+      "agent_override_fields": [
+        {
+          "authored_override": true,
+          "default": null,
+          "description": "Extra env var names or glob patterns exposed to shell execution for this agent only.",
+          "env": [],
+          "label": "Env Passthrough",
+          "name": "extra_env_passthrough",
+          "options": null,
+          "placeholder": "GITEA_TOKEN",
+          "required": false,
+          "type": "string[]",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": null,
+          "description": "Path entries prepended to PATH for this agent's shell tool only.",
+          "env": [],
+          "label": "PATH Prepend",
+          "name": "shell_path_prepend",
+          "options": null,
+          "placeholder": "/run/wrappers/bin",
+          "required": false,
+          "type": "string[]",
+          "validation": null
+        }
+      ],
       "auth_provider": null,
       "category": "development",
-      "config_fields": null,
+      "config_fields": [
+        {
+          "authored_override": false,
+          "default": null,
+          "description": null,
+          "env": [],
+          "label": "Base Dir",
+          "name": "base_dir",
+          "options": null,
+          "placeholder": null,
+          "required": false,
+          "type": "text",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": null,
+          "description": "Comma or newline-separated env var names or glob patterns to expose to shell execution in addition to the committed runtime env.",
+          "env": [],
+          "label": "Extra Env Passthrough",
+          "name": "extra_env_passthrough",
+          "options": null,
+          "placeholder": "MY_SERVICE_URL, MY_SERVICE_*",
+          "required": false,
+          "type": "text",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": null,
+          "description": "Comma or newline-separated path entries to prepend to PATH for shell execution.",
+          "env": [],
+          "label": "Shell PATH Prepend",
+          "name": "shell_path_prepend",
+          "options": null,
+          "placeholder": "/opt/custom/bin, /run/wrappers/bin",
+          "required": false,
+          "type": "text",
+          "validation": null
+        }
+      ],
       "consumes_workspace_paths": true,
       "default_execution_target": "worker",
       "dependencies": null,

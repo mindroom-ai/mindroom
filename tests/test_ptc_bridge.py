@@ -263,6 +263,7 @@ async def test_python_filters_large_result_and_gets_nonzero_shell_exit(
         functions=(with_output_files(adapted.functions[0], ToolOutputFilePolicy(tmp_path)),),
     )
     owner = await _owner(tmp_path, running_api, [_toolkit("rows", read_rows), saved_shell])
+
     async def command() -> AsyncIterator[object]:
         yield await owner.run_native_shell(
             lambda: _python(
@@ -280,10 +281,15 @@ assert json.loads(receipt["output"])["mindroom_tool_output"]["path"] == "explici
             ),
             cancel_on_exit=True,
         )
+
     try:
         events = [event async for event in stream_cli_events(command())]
         result = events[-1]
-        [row_trace] = [event.call.result for event in events if isinstance(event, ToolCompleted) and event.call.tool_name == "read_rows"]
+        [row_trace] = [
+            event.call.result
+            for event in events
+            if isinstance(event, ToolCompleted) and event.call.tool_name == "read_rows"
+        ]
         assert isinstance(row_trace, str)
         assert row_trace.endswith("[Tool result preview truncated]")
         assert len(row_trace.encode()) <= 4096
@@ -430,7 +436,8 @@ async def test_inline_deadline_does_not_join_a_started_sync_tool(
     before = time.monotonic()
     try:
         result = await owner.run_native_shell(
-            lambda: _python(tmp_path, 'tool("test", "slow_tool")', seconds=1), cancel_on_exit=True,
+            lambda: _python(tmp_path, 'tool("test", "slow_tool")', seconds=1),
+            cancel_on_exit=True,
         )
         assert started.is_set()
         assert time.monotonic() - before < 3
@@ -465,7 +472,11 @@ async def test_late_raw_result_is_not_retained_after_inline_window_closes(
 
     owner = await _owner(tmp_path, running_api, [_toolkit("test", finishes_on_cancel)])
     operation = ToolCallOperation(
-        operation="tools.call", call_id=uuid4(), toolkit="test", function="finishes_on_cancel", raw_result=True,
+        operation="tools.call",
+        call_id=uuid4(),
+        toolkit="test",
+        function="finishes_on_cancel",
+        raw_result=True,
     )
     try:
         async with asyncio.timeout(2):

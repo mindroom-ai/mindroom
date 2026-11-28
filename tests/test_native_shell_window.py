@@ -94,7 +94,10 @@ def test_a_confirmed_or_foreign_shell_command_stays_unwindowed() -> None:
     """
     reachable = frozenset({"shell"})
     for toolkits in (
-        _toolkits(gate=ToolGate.POLICY), _toolkits(gate=ToolGate.CONFIRM), _toolkits(shell_owner="plugin"), _toolkits()[:1],
+        _toolkits(gate=ToolGate.POLICY),
+        _toolkits(gate=ToolGate.CONFIRM),
+        _toolkits(shell_owner="plugin"),
+        _toolkits()[:1],
     ):
         assert wrap_native_shell_window(toolkits, reachable=reachable) == (toolkits, frozenset())
     assert wrap_native_shell_window(_toolkits(gate=ToolGate.JOB), reachable=reachable)[1] == {"shell"}
@@ -155,6 +158,7 @@ async def test_with_the_response_cli_bound_the_shell_command_runs_in_its_own_win
 @pytest.mark.asyncio
 async def test_inline_python_opens_its_own_window(tmp_path: Path) -> None:
     """Code execution needs no shell toolkit and exports its own grant and window."""
+
     async def run_code() -> str:
         cli_env = current_agent_cli_shell_env()
         assert cli_env is not None

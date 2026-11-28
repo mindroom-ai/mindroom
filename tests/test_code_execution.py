@@ -120,7 +120,9 @@ async def test_foreground_code_spills_and_can_save_to_an_explicit_path(
         [
             (
                 "run_code",
-                {"code": f"from pathlib import Path\nassert Path.cwd() == Path({str(workspace)!r})\nprint('xyz' * 1200)"},
+                {
+                    "code": f"from pathlib import Path\nassert Path.cwd() == Path({str(workspace)!r})\nprint('xyz' * 1200)",
+                },
             ),
             ("run_code", {"code": "print('one\\ntwo')", "tail": 1, "mindroom_output_path": "full.txt"}),
         ],

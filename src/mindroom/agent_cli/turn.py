@@ -640,7 +640,9 @@ class LiveTurnTools(TurnToolBridge):
     def _forget_detached_task(self, task: asyncio.Task[None]) -> None:
         self._active.pop(task, None)
         if not task.cancelled() and (error := task.exception()) is not None:
-            task.get_loop().call_exception_handler({"message": "Detached Agent CLI operation failed", "exception": error})
+            task.get_loop().call_exception_handler(
+                {"message": "Detached Agent CLI operation failed", "exception": error},
+            )
 
     def _cancel_window(self, window: str, *, detach: bool = False) -> None:
         """Cancel this window; detached tasks stay owned (and count against capacity) until they finish or close joins them."""

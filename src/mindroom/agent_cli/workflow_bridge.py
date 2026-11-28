@@ -67,19 +67,19 @@ class CliBackend:
         items: list[dict[str, object]] = []
         cursor: object = None
         while True:
-            page = self._operation({"operation": "tools.list", "limit": min(1000, limit - len(items)), "cursor": cursor})
+            page = self._operation(
+                {"operation": "tools.list", "limit": min(1000, limit - len(items)), "cursor": cursor},
+            )
             items.extend(cast("list[dict[str, object]]", page["items"]))
             cursor = page.get("next_cursor")
             if cursor is None or len(items) >= limit:
                 return items
-
 
     def search_tools(self, query: str, *, toolkit: str | None = None, limit: int = 20) -> list[dict[str, object]]:
         """Search the inline/CLI catalog by name or description."""
         self._check_limit(limit)
         page = self._operation({"operation": "tools.search", "query": query, "toolkit": toolkit, "limit": limit})
         return cast("list[dict[str, object]]", page["items"])
-
 
     def describe_tool(self, toolkit: str, function: str) -> dict[str, object]:
         """Read a tool's description and exact argument schema from the inline/CLI catalog."""

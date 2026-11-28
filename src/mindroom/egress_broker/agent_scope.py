@@ -57,7 +57,11 @@ def broker_serves_primary_shell(
     return _primary_execution_uses_broker(_agent_tools(config, agent_name, runtime_paths), runtime_paths, {toolkit})
 
 
-def _primary_execution_uses_broker(agent_tools: AgentTools, runtime_paths: RuntimePaths, toolkits: AbstractSet[str]) -> bool:
+def _primary_execution_uses_broker(
+    agent_tools: AgentTools,
+    runtime_paths: RuntimePaths,
+    toolkits: AbstractSet[str],
+) -> bool:
     if EGRESS_TOOL_NAME not in agent_tools.tool_names:
         return False
     candidates = SHELL_EXECUTION_TOOL_NAMES.intersection(agent_tools.tool_names, toolkits)
@@ -79,4 +83,6 @@ def _uses_broker(agent_tools: AgentTools, runtime_paths: RuntimePaths) -> bool:
     """The default broker has no worker-facing URL, so only primary execution tools can reach it."""
     if not runtime_paths.env_value(EGRESS_BROKER_ENV_BY_KEY["port"], default="").strip():
         return _primary_execution_uses_broker(agent_tools, runtime_paths, SHELL_EXECUTION_TOOL_NAMES)
-    return EGRESS_TOOL_NAME in agent_tools.tool_names and bool(SHELL_EXECUTION_TOOL_NAMES.intersection(agent_tools.tool_names))
+    return EGRESS_TOOL_NAME in agent_tools.tool_names and bool(
+        SHELL_EXECUTION_TOOL_NAMES.intersection(agent_tools.tool_names),
+    )
