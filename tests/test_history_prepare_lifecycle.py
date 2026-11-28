@@ -2023,9 +2023,9 @@ class _RecordingSizer(RequestSizer):
 
     sized: list[ModelRequest] = field(default_factory=list)
 
-    def size(self, request: ModelRequest) -> RequestSize:
+    def size(self, request: ModelRequest, *, now: float | None = None) -> RequestSize:
         self.sized.append(request)
-        return super().size(request)
+        return super().size(request, now=now)
 
 
 class _AnswerHeavyModel(ScriptedModel):

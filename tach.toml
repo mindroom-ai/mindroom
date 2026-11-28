@@ -1449,6 +1449,14 @@ depends_on = []
 
 # A configured model's identity, read from its config; every provider builder and pricing take it from here.
 [[modules]]
+path = "mindroom.providers.prompt_cache_policy"
+depends_on = ["mindroom.llm", "mindroom.providers.names", "mindroom.providers.openai.openrouter_cache"]
+
+[[modules]]
+path = "mindroom.providers.openai.openrouter_cache"
+depends_on = ["mindroom.providers.cache_ladder"]
+
+[[modules]]
 path = "mindroom.providers.identity"
 depends_on = ["mindroom.llm", "mindroom.providers.names", "mindroom.model_defaults"]
 
@@ -4747,7 +4755,7 @@ path = "mindroom.providers.cache_ladder"
 depends_on = ["mindroom.hooks.enrichment", "mindroom.providers.claude_wire_blocks"]
 visibility = [
     "mindroom.providers.anthropic.prompt_cache",
-    "mindroom.providers.openai",
+    "mindroom.providers.openai.openrouter_cache",
 ]
 
 [[modules]]
@@ -4774,6 +4782,7 @@ visibility = ["mindroom.providers.anthropic.messages"]
 [[modules]]
 path = "mindroom.providers.anthropic.messages"
 depends_on = [
+    "mindroom.providers.prompt_cache_policy",
     "mindroom.constants",
     "mindroom.credentials.environment",
     "mindroom.llm",
@@ -4877,6 +4886,7 @@ visibility = [
 [[modules]]
 path = "mindroom.history.runtime"
 depends_on = [
+    "mindroom.llm",
     "mindroom.constants",
     "mindroom.session_storage.lanes",
     "mindroom.history.compaction",
@@ -6021,7 +6031,7 @@ visibility = ["mindroom.memory.auto_flush"]
 
 [[modules]]
 path = "mindroom.memory._entrypoint_snapshots"
-depends_on = ["mindroom.constants", "mindroom.file_locks", "mindroom.yaml_io"]
+depends_on = ["mindroom.file_locks", "mindroom.llm", "mindroom.yaml_io"]
 visibility = ["mindroom.memory", "mindroom.memory.functions"]
 
 [[modules]]
@@ -9487,11 +9497,12 @@ depends_on = ["mindroom.logging_config", "mindroom.redaction"]
 [[modules]]
 path = "mindroom.providers.openai"
 depends_on = [
+    "mindroom.providers.prompt_cache_policy",
     "mindroom.constants",
     "mindroom.llm",
     "mindroom.native_compaction",
     "mindroom.providers.assistant_turn",
-    "mindroom.providers.cache_ladder",
+    "mindroom.providers.openai.openrouter_cache",
     "mindroom.providers.credentials",
     "mindroom.providers.errors",
     "mindroom.providers.extra_kwargs",
@@ -12084,6 +12095,7 @@ depends_on = ["mindroom.llm", "mindroom.logging_config"]
 [[modules]]
 path = "mindroom.providers.gemini"
 depends_on = [
+    "mindroom.providers.prompt_cache_policy",
     "mindroom.constants",
     "mindroom.credentials.environment",
     "mindroom.llm",
@@ -12107,6 +12119,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.providers.ollama.adapter"
 depends_on = [
+    "mindroom.providers.prompt_cache_policy",
     "mindroom.credentials.sync",
     "mindroom.llm",
     "mindroom.providers.assistant_turn",
@@ -12135,6 +12148,7 @@ depends_on = ["mindroom.providers.extra_kwargs"]
 [[modules]]
 path = "mindroom.providers.claude_code"
 depends_on = [
+    "mindroom.providers.prompt_cache_policy",
     "mindroom.atomic_file",
     "mindroom.llm",
     "mindroom.path_confinement",
@@ -12158,6 +12172,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.providers.synthetic_adapter"
 depends_on = [
+    "mindroom.providers.prompt_cache_policy",
     "mindroom.llm",
     "mindroom.providers.assistant_turn",
     "mindroom.providers.extra_kwargs",
@@ -12168,7 +12183,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.config.cold_cache"
-depends_on = ["mindroom.config.judgment", "mindroom.constants"]
+depends_on = ["mindroom.config.judgment"]
 visibility = ["mindroom.config.agent"]
 
 [[modules]]
@@ -13809,7 +13824,14 @@ depends_on = ["mindroom.judgment.client", "mindroom.model_defaults"]
 
 [[modules]]
 path = "mindroom.judgment.cold_cache"
-depends_on = ["mindroom.judgment.evaluator", "mindroom.judgment.state", "mindroom.logging_config"]
+depends_on = [
+    "mindroom.constants",
+    "mindroom.judgment.evaluator",
+    "mindroom.judgment.state",
+    "mindroom.llm",
+    "mindroom.logging_config",
+    "mindroom.providers.prompt_cache_policy",
+]
 visibility = ["mindroom.response_runner"]
 
 [[modules]]

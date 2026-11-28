@@ -59,7 +59,7 @@ if TYPE_CHECKING:
         ResolvedReplayPlan,
     )
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import ModelProvider, StopReason
+    from mindroom.llm.provider import ModelProvider, ModelRequest, StopReason
     from mindroom.participation import ParticipationGate
     from mindroom.run_storage import RunStorage
     from mindroom.skill_learning.capture import SkillReviewCapture
@@ -111,9 +111,8 @@ def agent_loop_hooks(
     The run compacts as its build's agent, and a top-level agent hears of its ended jobs. ``queued_notices`` is off
     for a team member, whose leader owns the turn's notices; ``steering`` is on for a run that owns its reply, which a
     completed batch then ends for a steering message, and off for a delegated child, whose owner it leaves that to.
-    ``skill_review_capture`` records the run's final request. Every request of a run whose turn sends its
-    conversation's MEMORY.md copy (``turn.memory_copy``) restarts the idle time after which the conversation loads
-    the file again.
+    ``skill_review_capture`` records the run's final request. A completed request that sent the conversation's
+    MEMORY.md copy (``turn.memory_copy``) restarts the idle time before the conversation loads the file again.
     """
     jobs = build.tool_jobs
     agent_name = build.spec.id
@@ -139,12 +138,15 @@ def agent_loop_hooks(
     if memory_copy is None:
         return hooks
 
-    async def stamp_request(_state: LoopState) -> SendRequest:
-        """Stamp the conversation's prompt cache as read now; last, so only for a request that is sent."""
-        await asyncio.to_thread(stamp_entrypoint_snapshot, memory_copy, now=time.time())
-        return SendRequest()
+    async def stamp_turn(_state: LoopState, request: ModelRequest, message: Message) -> None:
+        if (
+            request.overrides.prompt_cache
+            and not message.meta.attempt_rewritten
+            and message.meta.fallback_model is None
+        ):
+            await asyncio.to_thread(stamp_entrypoint_snapshot, memory_copy, now=time.time())
 
-    return replace(hooks, before_request=(*hooks.before_request, stamp_request))
+    return replace(hooks, after_turn=(*hooks.after_turn, stamp_turn))
 
 
 def leader_loop_hooks(

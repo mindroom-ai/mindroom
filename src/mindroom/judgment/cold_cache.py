@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from mindroom.constants import PROMPT_CACHE_IDLE_SECONDS
 from mindroom.judgment.evaluator import create_judgment_evaluator
 from mindroom.judgment.state import JudgmentMessage, JudgmentQuestion, fit_judgment_request
+from mindroom.llm.prompt_cache import PromptCachePolicy, assess_idle_prompt_cache
 from mindroom.logging_config import get_logger
+from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -117,8 +120,14 @@ async def _judge(
     if idle_seconds is None:
         # A new thread has no cache yet, and its first request says little about the rest.
         return None, "no_earlier_reply"
-    if idle_seconds < settings.idle_seconds:
-        return None, "warm"
+    policy = configured_prompt_cache_policy(config.models[agent_model])
+    if settings.idle_seconds is not None or policy is None:
+        threshold = float(settings.idle_seconds or PROMPT_CACHE_IDLE_SECONDS)
+        policy = PromptCachePolicy(warm_ttl_seconds=threshold, cold_ttl_seconds=threshold)
+    # The Matrix reply's idle time is already relative to its last touch.
+    cache = assess_idle_prompt_cache(policy, last_touched_at=0.0, now=idle_seconds)
+    if not cache.is_cold:
+        return None, cache.reason
     if context is None:
         return None, "history_unavailable"
     request = fit_judgment_request(

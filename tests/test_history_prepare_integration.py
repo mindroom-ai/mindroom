@@ -46,8 +46,8 @@ from mindroom.history.types import HistoryPolicy, HistoryScope, PreparedHistoryS
 from mindroom.hooks import render_transient_context
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import Audio, File, Image, Video
-from mindroom.llm.messages import Message, stable_serialize, system_text
-from mindroom.llm.provider import TokenCounter
+from mindroom.llm.messages import Message, MessageMeta, stable_serialize, system_text
+from mindroom.llm.provider import TokenCounter, TurnCompleted
 from mindroom.llm.runs import RunStatus
 from mindroom.media_inputs import MediaInputs
 from mindroom.memory import MemoryPromptParts
@@ -1249,9 +1249,9 @@ async def test_memory_md_reloads_in_the_request_that_carries_a_compaction(
     session = storage.load_session("session-1")
     assert session is not None
     storage.update_metadata(session, with_force_compaction)
-    # The compaction model builds as the agent's provider; its summary is the patched one.
-    with patch("mindroom.history.summarizer.generate_compaction_summary", new=AsyncMock(return_value="merged summary")):
-        compacted_turn = await system_prompt_of_turn("Third prompt")
+    # The warm fork can summarize on the same route even though the previous answer reported no tokens.
+    provider.model.turns.insert(0, answer("merged summary"))
+    compacted_turn = await system_prompt_of_turn("Third prompt")
     assert "Fact two." in compacted_turn
     assert any("merged summary" in str(message.content) for message in provider.model.requests[-1].messages)
 
@@ -1335,12 +1335,30 @@ async def test_memory_md_stays_while_the_cache_may_be_warm_and_reloads_once_it_i
     assert "Fact one." in first
     assert conversation.snapshot.stat().st_mtime == pytest.approx(time.time(), abs=60)
 
-    conversation.add_after_idling("Fact two.", 3000)
+    conversation.add_after_idling("Fact two.", 300)
     assert await conversation.system_prompt_of_turn("Second prompt") == first
     assert conversation.snapshot.stat().st_mtime == pytest.approx(time.time(), abs=60)
 
-    conversation.add_after_idling("Fact three.", 4000)
+    conversation.add_after_idling("Fact three.", 400)
     assert "Fact three." in await conversation.system_prompt_of_turn("Third prompt")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("meta", [None, MessageMeta(attempt_rewritten=True), MessageMeta(fallback_model="other")])
+async def test_only_a_completed_unchanged_primary_request_stamps_the_copy(
+    tmp_path: Path,
+    provider: _Provider,
+    meta: MessageMeta | None,
+) -> None:
+    conversation = _MemoryConversation.start(tmp_path, provider)
+    first = await conversation.system_prompt_of_turn("First prompt")
+    conversation.add_after_idling("Fact two.", 300)
+    idle_since = conversation.snapshot.stat().st_mtime
+    provider.model.turns[0] = (
+        [] if meta is None else [TurnCompleted(message=Message(role="assistant", content="ok", meta=meta))]
+    )
+    assert await conversation.system_prompt_of_turn("Second prompt") == first
+    assert conversation.snapshot.stat().st_mtime == idle_since
 
 
 @pytest.mark.asyncio
@@ -1415,7 +1433,7 @@ async def test_two_requesters_private_instances_keep_their_memory_copies_apart(
 
 @pytest.mark.asyncio
 async def test_an_agent_that_keeps_no_memory_copy_stamps_nothing(tmp_path: Path, provider: _Provider) -> None:
-    """Only a run whose requests send a kept MEMORY.md copy touches a copy file before its requests."""
+    """Only a run whose requests send a kept MEMORY.md copy touches a copy file after its requests complete."""
     with patch("mindroom.loop_hooks.stamp_entrypoint_snapshot") as stamp:
         await _three_turns(tmp_path, provider)
 

@@ -2111,6 +2111,39 @@ async def test_the_review_replays_the_stored_conversation_when_it_cannot_fork(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["cold", "route disabled", "override disabled", "rewritten"])
+async def test_skill_review_replays_when_cache_reuse_is_not_proven(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reason: str,
+) -> None:
+    """The review sends a small digest instead of writing another copy of the whole conversation."""
+    config, paths = _learning_agent_with_a_skill(tmp_path)
+    primary = _model()
+    if reason == "route disabled":
+        primary.capabilities = replace(primary.capabilities, prompt_cache=None)
+    settings = replace(
+        EMPTY_REQUEST,
+        overrides=replace(EMPTY_REQUEST.overrides, prompt_cache=reason != "override disabled"),
+    )
+    capture = SkillReviewCapture()
+    await _answer(primary, capture, _agent_tools(config, paths, []), settings=settings)
+    captured = capture.latest
+    assert captured is not None
+    answer = captured.request.messages[-1]
+    if reason == "cold":
+        answer.created_at -= 360
+    elif reason == "rewritten":
+        answer.meta = replace(answer.meta, attempt_rewritten=True)
+    replay = _model()
+    install_model_providers(monkeypatch, {"default": replay})
+    await _review(config, paths, captured=captured)
+    assert len(primary.requests) == 1
+    assert len(replay.requests) == 1
+    assert "<conversation>" in replay.requests[0][-1]
+
+
+@pytest.mark.asyncio
 async def test_the_capture_keeps_only_its_attempts_final_request_as_sent() -> None:
     """The hook records the run it is installed on, and later edits of the messages never change the capture."""
     capture = SkillReviewCapture()

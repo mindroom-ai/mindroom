@@ -36,7 +36,7 @@ from mindroom.history.replay import (
     prompt_visible_history,
     scope_visible_runs,
 )
-from mindroom.history.request_size import request_sizer
+from mindroom.history.request_size import RequestSize, request_sizer
 from mindroom.history.storage import (
     read_scope_state,
     set_force_compaction,
@@ -64,6 +64,7 @@ from mindroom.history.types import (
     ResolvedHistoryExecutionPlan,
     owner_scope,
 )
+from mindroom.llm.prompt_cache import PromptCacheState, PromptCacheStatus
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.session_storage.lanes import run_session_storage_operation
@@ -74,7 +75,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.history.request_size import RequestFrame, RequestSize, RequestSizer
+    from mindroom.history.request_size import RequestFrame, RequestSizer
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.summary_fork import SummaryFork
     from mindroom.history.types import CompactionLifecycle, CompactionOutcome, NativeHistory
@@ -201,8 +202,8 @@ async def _sized_without_held_updates(
     """Return the size and compaction decision of ``request``, which ``sizer`` sized as ``size``.
 
     Updates of a held prompt alone must not fold or trim a history the current prompt fits with within ``limit``:
-    then the conversation's hold starts over, and the size and decision are those of the request with the current
-    prompt, ``size`` less what the route estimates the held prompt and its updates add.
+    then the conversation's hold starts over. Compare using the same baseline so discarding the hold does not
+    throw out a provider's evidence that the history itself needs compaction.
     """
     decision = decide(request_tokens=size.tokens)
 
@@ -213,7 +214,11 @@ async def _sized_without_held_updates(
         return size, decision
     fresh = replace(request, prompt_hold=None)
     added = await asyncio.to_thread(lambda: sizer.model.request_tokens(request) - sizer.model.request_tokens(fresh))
-    fresh_size = replace(size, tokens=size.tokens - added)
+    fresh_size = RequestSize(
+        size.tokens - added,
+        reported=False,
+        cache=PromptCacheState(status=PromptCacheStatus.UNKNOWN, reason="prefix_mismatch", policy=size.cache.policy),
+    )
     fresh_decision = decide(request_tokens=fresh_size.tokens)
     if loses_history(fresh_size.tokens, fresh_decision):
         return size, decision

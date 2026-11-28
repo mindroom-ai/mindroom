@@ -9,11 +9,13 @@ the route estimates the whole request (``ModelProvider.request_tokens``).
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from mindroom.history.native import with_native_history
 from mindroom.history.request_messages import request_layout
+from mindroom.llm.prompt_cache import PromptCacheState, PromptCacheStatus, assess_request_prompt_cache
 from mindroom.llm.request_identity import request_prefixes
 from mindroom.model_usage import message_context_tokens
 from mindroom.native_compaction import native_replay
@@ -61,6 +63,10 @@ class RequestSize:
     reported: bool
     anchor_index: int | None = field(default=None, compare=False)
     answered_at: float | None = field(default=None, compare=False)
+    cache: PromptCacheState = field(
+        default=PromptCacheState(status=PromptCacheStatus.UNKNOWN, reason="no_history"),
+        compare=False,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,11 +76,23 @@ class RequestSizer:
     model: ModelProvider
     configured_provider: str | None
 
-    def size(self, request: ModelRequest) -> RequestSize:
-        """Return the size of ``request``, anchored on the latest answer whose request it extends."""
-        anchor = self._anchor(request)
+    def size(self, request: ModelRequest, *, now: float | None = None) -> RequestSize:
+        """Size ``request`` and assess its cache against the same replayed prefixes."""
+        current_time = time.time() if now is None else now
+        prefixes = request_prefixes(self.model, request)
+        route = request.native_compaction.route if request.native_compaction is not None else None
+        scope = self.model.capabilities.replay_reset_scope
+        replay = native_replay(request.messages, route, reset_scope=scope, stripped=request.strip_encrypted_replay)
+        anchor = self._anchor(request, prefixes, replay.boundary)
+        cache = assess_request_prompt_cache(
+            self.model,
+            request,
+            now=current_time,
+            prefixes=prefixes,
+            boundary=replay.boundary,
+        )
         if anchor is None:
-            return RequestSize(self.model.request_tokens(request), reported=False)
+            return RequestSize(self.model.request_tokens(request), reported=False, cache=cache)
         index, reported = anchor
         created_at = request.messages[index].created_at
         return RequestSize(
@@ -82,9 +100,10 @@ class RequestSizer:
             reported=True,
             anchor_index=index,
             answered_at=float(created_at) if created_at is not None else None,
+            cache=cache,
         )
 
-    def _anchor(self, request: ModelRequest) -> tuple[int, int] | None:
+    def _anchor(self, request: ModelRequest, prefixes: Sequence[str | None], boundary: int) -> tuple[int, int] | None:
         """Return the index and reported size of the latest answer whose request ``request`` extends.
 
         The replay's boundary bounds the search (``native_replay``): the latest native checkpoint for the request's
@@ -92,13 +111,9 @@ class RequestSizer:
         describe; an answer before a later encrypted-replay reset sized a request that still sent the checkpoint; and
         an answer whose request sent inline audio that later requests omit does not anchor them.
         """
-        prefixes = request_prefixes(self.model, request)
-        route = request.native_compaction.route if request.native_compaction is not None else None
-        scope = self.model.capabilities.replay_reset_scope
-        replay = native_replay(request.messages, route, reset_scope=scope, stripped=request.strip_encrypted_replay)
         identity = self.model.identity
         sends_audio = "audio" not in self.model.capabilities.omitted_media
-        for index in range(len(request.messages) - 1, replay.boundary, -1):
+        for index in range(len(request.messages) - 1, boundary, -1):
             message = request.messages[index]
             recorded = message.meta.request_identity
             if (

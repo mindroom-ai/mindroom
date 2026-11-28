@@ -39,8 +39,6 @@ from mindroom.constants import PROVIDER_ENV_KEYS
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.provider import (
-    EXTENDED_PROMPT_CACHE_TTL_SECONDS,
-    STANDARD_PROMPT_CACHE_TTL_SECONDS,
     STRUCTURED_OUTPUT_TOOL,
     Capabilities,
     ModelIdentity,
@@ -109,6 +107,7 @@ from mindroom.providers.google_adc import load_ambient_google_credentials, with_
 from mindroom.providers.identity import model_identity
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.names import provider_route
+from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.runtime_env_policy import AWS_ENV_BY_KEY, VERTEXAI_CLAUDE_ENV_BY_KEY
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import route_context_key, route_request_tokens
@@ -917,11 +916,12 @@ def _structured_output(route: ClaudeRouteKind, model_id: str, settings: ClaudeSe
 
 def _claude_capabilities(
     route: ClaudeRouteKind,
-    model_id: str,
+    model_config: ModelConfig,
     settings: ClaudeSettings,
     endpoint: str | None,
 ) -> Capabilities:
     """Return what one Claude route offers for this model."""
+    model_id = model_config.id
     return Capabilities(
         structured_output=_structured_output(route, model_id, settings),
         omitted_media=frozenset({"audio", "video"}),
@@ -934,13 +934,7 @@ def _claude_capabilities(
         ),
         # Only a model that keeps API version 2023-06-01 sends sampling controls (``_SAMPLING_CONTROL_NAMES``).
         provider_default_sampling=not _keeps_legacy_api_version(route, model_id, settings),
-        prompt_cache_ttl_seconds=(
-            None
-            if not settings.cache_system_prompt
-            else (
-                EXTENDED_PROMPT_CACHE_TTL_SECONDS if settings.extended_cache_time else STANDARD_PROMPT_CACHE_TTL_SECONDS
-            )
-        ),
+        prompt_cache=configured_prompt_cache_policy(model_config),
     )
 
 
@@ -1054,7 +1048,7 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Cl
     settings = parse_claude_settings(route, model_config.id, authored)
     endpoint = _route_endpoint(route, settings)
     identity = model_identity(model_config, endpoint=endpoint)
-    capabilities = _claude_capabilities(route, model_config.id, settings, endpoint)
+    capabilities = _claude_capabilities(route, model_config, settings, endpoint)
     if capabilities.provider_default_sampling:
         _warn_dropped_sampling(route, model_config.id, settings)
     provider = ClaudeProvider(identity=identity, capabilities=capabilities, route=route, settings=settings)

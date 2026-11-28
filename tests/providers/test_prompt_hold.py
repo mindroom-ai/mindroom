@@ -753,7 +753,7 @@ async def test_an_answer_records_the_identity_of_its_request_as_it_was_sent(
     assert held == request_prefixes(provider, conversation.request(second))[-1] != as_built
 
     # A request whose hold cannot be stored is sent as it was built, though the file still tells its update.
-    monkeypatch.setattr(prompt_hold.os, "utime", _refuse)
+    monkeypatch.setattr(prompt_hold, "advisory_file_lock", _refuse)
     assert await conversation.send(second) == second
     assert _recorded(conversation) == as_built
     monkeypatch.undo()
@@ -853,7 +853,8 @@ async def test_holds_are_kept_per_conversation_pruned_when_idle_and_survive_conc
     requests = [conversation.request([*_system(text), _user("one")]) for text in (_A, _B, _C) * 5]
 
     def commit(request: ModelRequest) -> list[str]:
-        return _shape(prompt_hold._commit(conversation.model, request).messages)
+        sent, _ = prompt_hold._commit(conversation.model, request)
+        return _shape(sent.messages)
 
     with ThreadPoolExecutor(8) as pool:
         shapes = list(pool.map(commit, requests))
@@ -864,7 +865,9 @@ async def test_holds_are_kept_per_conversation_pruned_when_idle_and_survive_conc
     # A state root that cannot be written sends the request as built.
     monkeypatch.setattr(prompt_hold, "write_text_atomic", _refuse)
     request = conversation.request([*_system(_C), _user("another conversation")])
-    assert prompt_hold._commit(conversation.model, request).messages == request.messages
+    sent, version = prompt_hold._commit(conversation.model, request)
+    assert sent.messages == request.messages
+    assert version is None
 
 
 @pytest.mark.asyncio

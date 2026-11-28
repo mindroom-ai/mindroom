@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from mindroom.llm.errors import incomplete_stream_error
+from mindroom.llm.prompt_cache import FIXED_5M_PROMPT_CACHE, PromptCachePolicy
 from mindroom.llm.usage import add_usage
 
 if TYPE_CHECKING:
@@ -46,10 +47,6 @@ class ModelIdentity:
     endpoint: str | None = None
 
 
-STANDARD_PROMPT_CACHE_TTL_SECONDS = 240.0
-EXTENDED_PROMPT_CACHE_TTL_SECONDS = 3300.0
-
-
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Capabilities:
     """What a provider route supports, so policy code stops probing adapter classes.
@@ -63,9 +60,8 @@ class Capabilities:
     the answer to that retry records the route's ``replay_reset_scope``, from which the route's replay and its size
     read where encrypted state starts over (``native_compaction.native_replay``). ``strict_thinking_prefix`` tells
     whether rewriting earlier in-turn messages on a request would invalidate active signed thinking blocks (for
-    example on prefix-checked Claude routes without ``drop_block``). ``prompt_cache_ttl_seconds`` is the
-    conservative warm prompt-cache lifetime in seconds for prefix reuse, or None when caching is disabled or
-    unsupported by the route.
+    example on prefix-checked Claude routes without ``drop_block``). ``prompt_cache`` brackets the route's cache lifetime,
+    or is None when caching is disabled or unsupported.
     """
 
     structured_output: StructuredOutput = "json_mode"
@@ -78,7 +74,7 @@ class Capabilities:
     strict_thinking_prefix: Callable[[ModelRequest], bool] | None = None
     sticky_replay_recovery: Callable[[ModelRequest, ProviderError], ModelRequest | None] | None = None
     replay_reset_scope: str | None = None
-    prompt_cache_ttl_seconds: float | None = STANDARD_PROMPT_CACHE_TTL_SECONDS
+    prompt_cache: PromptCachePolicy | None = FIXED_5M_PROMPT_CACHE
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -543,8 +539,6 @@ def count_turn_usage(metrics: RunMetrics, turn: ModelTurn, default: ModelIdentit
 
 
 __all__ = [
-    "EXTENDED_PROMPT_CACHE_TTL_SECONDS",
-    "STANDARD_PROMPT_CACHE_TTL_SECONDS",
     "STRUCTURED_OUTPUT_TOOL",
     "Capabilities",
     "DeferredTools",

@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
     from mindroom.history.request_size import RequestSizer
     from mindroom.history.types import HistoryScope, ScopeSummary
+    from mindroom.llm.prompt_cache import PromptCacheReason
     from mindroom.llm.provider import ModelIdentity
     from mindroom.llm.runs import AnyRunRecord
 
@@ -185,7 +186,7 @@ def _static_skip_reason(fork: SummaryFork, summary_model_identity: ModelIdentity
     base = fork.request
     checks = (
         (model.identity != summary_model_identity, "different_model"),
-        (model.capabilities.prompt_cache_ttl_seconds is None, "prompt_cache_disabled"),
+        (model.capabilities.prompt_cache is None, "prompt_cache_disabled"),
         (base.native_compaction is not None, "native_compaction_active"),
         (base.output_schema is not None, "output_schema_set"),
         (base.tool_choice is not None, "tool_choice_set"),
@@ -205,13 +206,6 @@ def prepare_fork_request(
         return None, reason
 
     base = fork.request
-    newest_assistant_index = max(
-        (index for index, message in enumerate(base.messages) if message.role == "assistant"),
-        default=None,
-    )
-    if newest_assistant_index is None:
-        return None, "no_assistant_anchor"
-
     prompt_message = Message(
         role="user",
         content=render_transient_context([build_fork_compaction_prompt(summary_prompt, mid_turn=fork.mid_turn)]),
@@ -229,24 +223,32 @@ def prepare_fork_request(
         retry_budget=None,
     )
 
-    size = fork.sizer.size(fork_request)
-    current_time = time.time() if now is None else now
-    ttl = fork.sizer.model.capabilities.prompt_cache_ttl_seconds
-    assert ttl is not None
-    expected_routing = cache_routing_digest(fork.sizer.model.model_params)
-    recorded_routing = base.messages[newest_assistant_index].meta.cache_routing
-    dynamic_checks = (
-        (not size.reported or size.anchor_index != newest_assistant_index, "prefix_not_anchored"),
-        (recorded_routing != expected_routing, "routing_key_mismatch"),
-        (size.answered_at is None or not (0 <= current_time - size.answered_at < ttl), "cache_cold"),
-        (
-            fork.context_window <= 0 or size.tokens > fork_input_limit_tokens(fork.context_window, fork.reserve_tokens),
-            "exceeds_context_window",
-        ),
-    )
-    if (reason := next((label for failed, label in dynamic_checks if failed), None)) is not None:
-        return None, reason
+    size = fork.sizer.size(fork_request, now=time.time() if now is None else now)
+    if not size.cache.is_warm:
+        return None, _cache_skip_reason(fork, size.cache.reason)
+    if fork.context_window <= 0 or size.tokens > fork_input_limit_tokens(fork.context_window, fork.reserve_tokens):
+        return None, "exceeds_context_window"
     return fork_request, None
+
+
+def _cache_skip_reason(fork: SummaryFork, reason: PromptCacheReason) -> str:
+    """Translate the cache assessment to the existing fork diagnostics."""
+    if reason in {"route_disabled", "override_disabled"}:
+        return "prompt_cache_disabled"
+    if reason == "no_history":
+        return "no_assistant_anchor"
+    if reason == "routing_mismatch":
+        return "routing_key_mismatch"
+    if reason == "prefix_unverified":
+        # A legacy answer without a routing stamp cannot prove warmth on a keyed route.
+        newest = next(message for message in reversed(fork.request.messages) if message.role == "assistant")
+        if newest.meta.request_identity is not None and newest.meta.cache_routing != cache_routing_digest(
+            fork.sizer.model.model_params,
+        ):
+            return "routing_key_mismatch"
+    if reason in {"prefix_mismatch", "prefix_unverified", "route_mismatch"}:
+        return "prefix_not_anchored"
+    return "cache_cold"
 
 
 __all__ = [

@@ -18,6 +18,7 @@ from mindroom.llm.provider import Capabilities, ModelIdentity, TextDelta, ToolCa
 from mindroom.providers.assistant_turn import TurnTimer, finished_turn
 from mindroom.providers.extra_kwargs import SECRET, settings_from_extra_kwargs, settings_params
 from mindroom.providers.identity import model_identity
+from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import plain_request_parts, route_context_key, route_request_tokens
 
@@ -166,7 +167,7 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Sy
     del runtime_paths
     return SyntheticProvider(
         identity=model_identity(model_config),
-        capabilities=Capabilities(),
+        capabilities=Capabilities(prompt_cache=configured_prompt_cache_policy(model_config)),
         settings=settings_from_extra_kwargs(
             SyntheticSettings,
             model_config.extra_kwargs,

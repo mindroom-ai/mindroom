@@ -35,6 +35,7 @@ class GeminiSettings:
     frequency_penalty: float | None = None
     seed: int | None = None
     cached_content: str | None = None
+    cache_system_prompt: bool = True
     thinking_budget: int | None = None
     include_thoughts: bool | None = None
     thinking_level: str | None = None

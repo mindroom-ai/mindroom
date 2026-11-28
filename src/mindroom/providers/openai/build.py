@@ -16,8 +16,6 @@ from mindroom.constants import PROVIDER_ENV_KEYS
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.llm.errors import MISSING_API_KEY, AuthenticationFailed, ProviderError
 from mindroom.llm.provider import (
-    EXTENDED_PROMPT_CACHE_TTL_SECONDS,
-    STANDARD_PROMPT_CACHE_TTL_SECONDS,
     Capabilities,
     MediaKind,
     StructuredOutput,
@@ -46,7 +44,6 @@ from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.chat_wire import ChatWire, deepseek_request_thinks
 from mindroom.providers.openai.codex_auth import CODEX_BASE_URL, CodexAuthError, borrow_codex_key
 from mindroom.providers.openai.kimi_auth import KIMI_BASE_URL, KimiAuthError, borrow_kimi_token
-from mindroom.providers.openai.openrouter_cache import openrouter_prompt_cache_control
 from mindroom.providers.openai.responses import ResponsesAdapter, recover_sticky_replay
 from mindroom.providers.openai.responses_wire import ResponsesWire
 from mindroom.providers.openai.settings import (
@@ -60,6 +57,7 @@ from mindroom.providers.openai.settings import (
 )
 from mindroom.providers.openai.tool_search import openai_native_tool_search_supported
 from mindroom.providers.prompt_cache_key import derive_agent_prompt_cache_key, derive_session_routing_key
+from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.runtime_env_policy import AZURE_OPENAI_ENV_BY_KEY
 
 if TYPE_CHECKING:
@@ -112,6 +110,7 @@ class _ChatRoute:
 
 _CHAT_ROUTES: dict[str, _ChatRoute] = {
     "openai": _ChatRoute(
+        accepted=CHAT_FIELDS | {"prompt_cache_retention"},
         base_url=OPENAI_BASE_URL_DEFAULT,
         api_key_env=PROVIDER_ENV_KEYS["openai"],
         base_url_variable="OPENAI_BASE_URL",
@@ -124,7 +123,7 @@ _CHAT_ROUTES: dict[str, _ChatRoute] = {
     "openrouter": _ChatRoute(
         base_url=OPENROUTER_BASE_URL_DEFAULT,
         api_key_env=PROVIDER_ENV_KEYS["openrouter"],
-        accepted=CHAT_FIELDS | {"models", "cache_system_prompt", "extended_cache_time"},
+        accepted=CHAT_FIELDS | {"models", "extended_cache_time"},
         omitted_media=frozenset(),
     ),
     "deepseek": _ChatRoute(
@@ -411,23 +410,6 @@ def _sends_system_updates(route_key: str, model_id: str, base_url: str, settings
     )
 
 
-def _chat_prompt_cache_ttl(route_key: str, model_id: str, settings: ChatSettings) -> float | None:
-    if not settings.cache_system_prompt:
-        return None
-    control = (
-        openrouter_prompt_cache_control(
-            model_id,
-            cache_system_prompt=True,
-            extended_cache_time=settings.extended_cache_time,
-        )
-        if route_key == "openrouter"
-        else None
-    )
-    if control is not None and control.get("ttl") == "1h":
-        return EXTENDED_PROMPT_CACHE_TTL_SECONDS
-    return STANDARD_PROMPT_CACHE_TTL_SECONDS
-
-
 def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRuntime) -> ChatAdapter:
     route = _CHAT_ROUTES[route_key]
     extra_kwargs = dict(model_config.extra_kwargs or {})
@@ -461,7 +443,7 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
         omitted_media=route.omitted_media,
         url_media=frozenset({"image"}),
         provider_default_sampling=_provider_default_sampling(identity.id),
-        prompt_cache_ttl_seconds=_chat_prompt_cache_ttl(route_key, identity.id, settings),
+        prompt_cache=configured_prompt_cache_policy(model_config),
     )
     adapter = ChatAdapter(
         identity=identity,
@@ -571,7 +553,7 @@ def _build_responses(
         native_compaction=_native_compaction_supported(model_id, endpoint, store, settings, openrouter=openrouter),
         provider_default_sampling=_provider_default_sampling(model_id),
         replay_reset_scope=reset_scope,
-        prompt_cache_ttl_seconds=STANDARD_PROMPT_CACHE_TTL_SECONDS if settings.cache_system_prompt else None,
+        prompt_cache=configured_prompt_cache_policy(model_config),
     )
     wire = ResponsesWire(
         route=route_key,

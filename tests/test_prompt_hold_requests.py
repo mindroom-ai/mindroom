@@ -23,7 +23,7 @@ from mindroom.history.summary_message import is_compaction_summary
 from mindroom.hooks import EnrichmentItem
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message, system_text
-from mindroom.llm.provider import Capabilities, ModelRequest, ToolSpec, complete
+from mindroom.llm.provider import Capabilities, ModelRequest, ToolSpec, TurnCompleted, complete
 from mindroom.media_inputs import MediaInputs
 from mindroom.participation import ParticipationGate
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
@@ -37,7 +37,7 @@ from mindroom.skill_learning.capture import SkillReviewCapture
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from tests.approval_continuation_helpers import RECEIPT_CALLS
 from tests.conftest import bind_runtime_paths, install_model_providers, make_turn_context
-from tests.fakes.scripted_model import answer, calls, tool_call, usage
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import _make_config, compact_runs
 from tests.providers.golden_support import Wire, pipeline_provider, sse_response
@@ -215,6 +215,36 @@ def _takes_updates(_request: ModelRequest) -> bool:
     return True
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route_change", ["provider", "routing key"])
+async def test_a_warm_hold_does_not_carry_across_routes(tmp_path: Path, route_change: str) -> None:
+    """Keep the same model ID and tools but change the destination of the prompt cache."""
+    model = ScriptedModel([answer("ok"), answer("ok")], capabilities=Capabilities(system_updates=_takes_updates))
+    hold = tmp_path / "hold.json"
+    first = ModelRequest(
+        messages=(Message(role="system", content="First system prompt"), Message(role="user", content="First")),
+        prompt_hold=hold,
+    )
+    reply = [event async for event in prompt_hold.prompt_hold_stream(model, first)][-1]
+    assert isinstance(reply, TurnCompleted)
+    if route_change == "provider":
+        model.identity = replace(model.identity, provider="Different provider")
+    else:
+        model.model_params["prompt_cache_key"] = "different routing key"
+    second = replace(
+        first,
+        messages=(
+            Message(role="system", content="Updated system prompt"),
+            first.messages[1],
+            reply.message,
+            Message(role="user", content="Second"),
+        ),
+    )
+    async for _event in prompt_hold.prompt_hold_stream(model, second):
+        pass
+    assert model.requests[-1].messages == second.messages
+
+
 def _assistant(text: str = "ok") -> dict[str, Any]:
     return {"role": "assistant", "content": [{"type": "text", "text": text}]}
 
@@ -326,9 +356,14 @@ async def test_a_turn_that_failed_before_storing_its_update_is_followed_by_one_t
     refused = httpx.Response(400, json={"error": {"message": "refused", "code": 400}})
     conversation = _Conversation.start(tmp_path, monkeypatch, _answer(), refused, _answer())
     [first] = await conversation.turn("First question")
+    # Past the warm bound but not the cold bound: even writing a pending update must leave the timestamp alone.
+    conversation.idle(3500)
+    old_mtime = conversation.hold.stat().st_mtime
     conversation.write_rules(_VIOLET)
     [failed] = await conversation.turn("Second question")
+    assert conversation.hold.stat().st_mtime == old_mtime
     [third] = await conversation.turn("Third question")
+    assert conversation.hold.stat().st_mtime > old_mtime
 
     # The failed turn replays as its question and a note that it failed, around the update it was sent with.
     added = _extends(third, first, _assistant())
@@ -924,7 +959,7 @@ async def test_an_approval_resumed_by_a_later_runner_reads_the_hold_and_never_wr
     model.capabilities = _route(system_updates=_takes_updates if held or "touched" in case else None)
     with monkeypatch.context() as pause:
         if "touched" in case:
-            pause.setattr(prompt_hold.os, "utime", _refuse)
+            pause.setattr(prompt_hold, "advisory_file_lock", _refuse)
         paused = await _paused_adding(replace(ctx, prompt="Add them."), paths, config, image=image)
     model.capabilities = _route(system_updates=_takes_updates)
     pausing = model.requests[-1]
@@ -1091,7 +1126,8 @@ async def test_usage_reported_for_a_held_request_sizes_only_a_request_sent_the_s
             inner, sent = streamed[-1]
             system = tuple(message for message in sent.messages if message.role == "system")
             other = replace(sent, messages=(*system, Message(role="user", content="Another window.")))
-            assert prompt_hold._commit(inner, other).messages == other.messages
+            replaced, _ = prompt_hold._commit(inner, other)
+            assert replaced.messages == other.messages
         return respond(request)
 
     monkeypatch.setattr(conversation, "respond", respond_while_the_hold_changes)
@@ -1127,7 +1163,7 @@ async def test_usage_reported_for_a_request_sent_as_built_sizes_only_requests_se
     [edited] = await conversation.turn("Second question")
     assert len(_updates(edited)) == 1
     with monkeypatch.context() as unwritable:
-        unwritable.setattr(prompt_hold.os, "utime", _refuse)
+        unwritable.setattr(prompt_hold, "advisory_file_lock", _refuse)
         [fresh] = await conversation.turn("Third question", skill_review_capture=capture)
     assert _updates(fresh) == []
     size, _estimate = _next_size(capture)

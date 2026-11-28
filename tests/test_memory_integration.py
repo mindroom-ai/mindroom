@@ -6,7 +6,7 @@ from collections.abc import Generator  # noqa: TC003
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -100,15 +100,18 @@ class TestMemoryIntegration:
 
         # Verify memory enhancement was applied
         database = create_session_storage("general", config, runtime_paths, execution_identity=None).path
-        conversation = ConversationRef((None, None), entrypoint_snapshot_path(database, "test_session"))
         mock_build.assert_called_once_with(
             "What is 2+2?",
             "general",
             config,
             runtime_paths,
             execution_identity=None,
-            conversation=conversation,
+            conversation=ANY,
         )
+        conversation = mock_build.call_args.kwargs["conversation"]
+        assert isinstance(conversation, ConversationRef)
+        assert conversation.snapshot == entrypoint_snapshot_path(database, "test_session")
+        assert conversation.route_key
 
         # The recalled memory follows the prompt as turn context, which the run stores there.
         [request] = model.requests
@@ -267,17 +270,25 @@ def test_memory_conversation_skips_turns_without_a_cached_system_prompt_to_keep(
         memory={"backend": "file"},
     )
 
-    assert _memory_conversation(ctx, config, scope_context) == ConversationRef(
-        ("Earlier work.", None),
-        entrypoint_snapshot_path(database, "thread"),
-    )
-    assert _memory_conversation(ctx, mem0, scope_context) is None
-    assert _memory_conversation(replace(ctx, agent_mode="minimal"), config, scope_context) is None
-    assert _memory_conversation(ctx, limited, scope_context) is None
+    provider = ScriptedModel([])
+    snapshot = _memory_conversation(ctx, config, scope_context, provider=provider)
+    assert snapshot is not None
+    assert snapshot.compaction == ("Earlier work.", None)
+    assert snapshot.snapshot == entrypoint_snapshot_path(database, "thread")
+    assert snapshot.cache_policy == provider.capabilities.prompt_cache
+    routed = replace(provider, model_params={"prompt_cache_key": "new routing key"})
+    switched = _memory_conversation(ctx, config, scope_context, provider=routed)
+    assert switched is not None
+    assert switched.route_key != snapshot.route_key
+    disabled = replace(provider, capabilities=replace(provider.capabilities, prompt_cache=None))
+    assert _memory_conversation(ctx, config, scope_context, provider=disabled) is None
+    assert _memory_conversation(ctx, mem0, scope_context, provider=provider) is None
+    assert _memory_conversation(replace(ctx, agent_mode="minimal"), config, scope_context, provider=provider) is None
+    assert _memory_conversation(ctx, limited, scope_context, provider=provider) is None
     scheduled = replace(ctx, scheduled_history_budget=ScheduledHistoryBudget(limit=0, source_event_id="$schedule"))
-    assert _memory_conversation(scheduled, config, scope_context) is None
+    assert _memory_conversation(scheduled, config, scope_context, provider=provider) is None
     persona = replace(ctx, persona=_inline_persona("You are a reviewer.", None, None, None))
-    assert _memory_conversation(persona, config, scope_context) is None
+    assert _memory_conversation(persona, config, scope_context, provider=provider) is None
     # Compaction nobody configured never runs on its own, so a long conversation drops its oldest runs instead.
     unauthored = Config(
         agents={"general": AgentConfig(display_name="General")},
@@ -285,4 +296,4 @@ def test_memory_conversation_skips_turns_without_a_cached_system_prompt_to_keep(
         models={"default": ModelConfig(provider="openai", id="test-model")},
         memory={"backend": "file"},
     )
-    assert _memory_conversation(ctx, unauthored, scope_context) is None
+    assert _memory_conversation(ctx, unauthored, scope_context, provider=provider) is None

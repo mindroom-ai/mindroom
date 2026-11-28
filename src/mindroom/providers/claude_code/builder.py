@@ -10,6 +10,7 @@ from mindroom.providers.claude_code.settings import ClaudeCodeSettings
 from mindroom.providers.extra_kwargs import settings_from_extra_kwargs
 from mindroom.providers.identity import model_identity
 from mindroom.providers.prompt_cache_key import derive_session_routing_key
+from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment
 
 if TYPE_CHECKING:
@@ -42,7 +43,7 @@ def build_provider(
             structured_output="json_mode",
             omitted_media=frozenset({"audio", "video", "file"}),
             provider_default_sampling=True,
-            prompt_cache_ttl_seconds=None,
+            prompt_cache=configured_prompt_cache_policy(model_config),
         ),
         settings=settings,
         storage_root=storage_root,
