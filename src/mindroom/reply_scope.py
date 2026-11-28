@@ -55,6 +55,7 @@ from mindroom.stop import SpanRegistry
 from mindroom.streaming import ProgressPermission, UnfinishedStreamedReply
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.events import (
+    DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
     ToolTraceEntry,
     deserialize_tool_trace,
     format_tool_combined,
@@ -70,6 +71,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal import ApprovalContinuation, PrincipalStore
     from mindroom.event_journal.matrix_delivery import ReplyRowEnqueuer
     from mindroom.event_journal.replies import PostCommitEffect
+    from mindroom.tool_system.events import ToolTracePreviewLimits
 
 
 @dataclass
@@ -256,13 +258,14 @@ class _SpanToolCalls:
     """Records each tool call on the span the calling task runs, before the tool runs."""
 
     runtime: ReplyRuntime
+    preview_limits: ToolTracePreviewLimits
 
     async def started(self, tool_name: str, args: Mapping[str, object]) -> str | None:
         handle = current_span()
         if handle is None:
             return None
         call_id = _new_id()
-        _, entry = format_tool_combined(tool_name, dict(args), None)
+        _, entry = format_tool_combined(tool_name, dict(args), None, preview_limits=self.preview_limits)
         if not await self.runtime.store.replies.start_tool_call(
             span_id=handle.span_id,
             call_id=call_id,
@@ -284,7 +287,13 @@ class _SpanToolCalls:
             # A value that carries text and media is recorded as the text the model reads.
             is_error = isinstance(result, ToolOutcome) and result.is_error
             result = result.content if isinstance(result, ToolValue) else result
-        _, entry = format_tool_combined(tool_name, dict(args), result, is_error=is_error)
+        _, entry = format_tool_combined(
+            tool_name,
+            dict(args),
+            result,
+            is_error=is_error,
+            preview_limits=self.preview_limits,
+        )
         try:
             await self.runtime.store.replies.record_tool_call(
                 span_id=handle.span_id,
@@ -344,6 +353,9 @@ class ReplyRuntime:
     release_sources: Callable[[tuple[str, ...]], None] = _no_release_sources
     # The task of each span this bot instance executes, which a Stop cancels.
     spans: SpanRegistry = field(default_factory=SpanRegistry)
+    tool_trace_preview_limits: Callable[[], ToolTracePreviewLimits] = field(
+        default=lambda: DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
+    )
     # Sources whose claim waited until the reply could be claimed, by reply.
     _waiting_claims: dict[str, list[tuple[str, tuple[str, ...]]]] = field(
         default_factory=dict,
@@ -555,7 +567,7 @@ class ReplyRuntime:
         slot = SpanSlot()
         token = _current_slot.set(slot)
         try:
-            with recording_tool_calls(_SpanToolCalls(self)):
+            with recording_tool_calls(_SpanToolCalls(self, self.tool_trace_preview_limits())):
                 yield slot
         finally:
             _current_slot.reset(token)

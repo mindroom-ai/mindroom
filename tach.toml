@@ -5796,6 +5796,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.config.models"
 depends_on = [
+    "mindroom.tool_system.events",
     "mindroom.config.judgment",
     "mindroom.config.automations",
     "mindroom.constants",
@@ -6410,6 +6411,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.matrix.client_delivery"
 depends_on = [
+    "mindroom.constants",
     "mindroom.llm",
     "mindroom.matrix.client_session",
     "mindroom.matrix.guarded_rooms",
@@ -10875,10 +10877,12 @@ from = ["mindroom.history.turn_recorder"]
 [[interfaces]]
 expose = [
     "CollectedStreamPresentation",
+    "DEFAULT_TOOL_TRACE_PREVIEW_LIMITS",
     "FailedReply",
     "StreamingToolTracker",
     "StructuredStreamChunk",
     "ToolTraceEntry",
+    "ToolTracePreviewLimits",
     "append_stream_text",
     "body_with_tool_tags",
     "body_without_tool_markers",

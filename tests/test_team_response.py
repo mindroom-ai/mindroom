@@ -399,6 +399,7 @@ async def test_a_member_pause_shows_the_member_s_text_and_pending_call_beside_th
         approval_rules=[GATED],
     )
 
+    team.config.defaults.tool_trace_preview.max_args_chars = 9
     paused = await _paused(team)
 
     assert probe.calls == []
@@ -410,6 +411,8 @@ async def test_a_member_pause_shows_the_member_s_text_and_pending_call_beside_th
         ("call-touch", "general"),
         ("call-team", None),
     ]
+    assert restored.tool_trace[0].args_preview == "label=da…"
+    assert restored.tool_trace[0].truncated
     assert paused.team_member_model_names == (("general", "general-model"),)
     record, [member] = team.stored_runs()
     assert (record.run_id, record.status, member.status) == (paused.run_id, RunStatus.paused, RunStatus.paused)

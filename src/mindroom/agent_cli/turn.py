@@ -812,7 +812,11 @@ class LiveTurnTools(TurnToolBridge):
                 raise RuntimeError(msg)
             # Native iterator has closed; no catalog mutation lock spans human time.
             await self.checkpoint.persist_approval(parent)
-            presentation = CollectedStreamPresentation(show_tool_calls=True, track_hidden_tools=True)
+            presentation = CollectedStreamPresentation(
+                show_tool_calls=True,
+                track_hidden_tools=True,
+                preview_limits=self.catalog.runtime_context.config.defaults.tool_trace_preview.to_limits(),
+            )
             presentation.start_tool(waiting.tool_execution.call, origin=ToolCallOrigin(parent, binding.key.toolkit))
             resolved = await self._approved(
                 call_id,
@@ -915,7 +919,11 @@ class LiveTurnTools(TurnToolBridge):
                 msg = "CLI approval requires its response owner"
                 raise RuntimeError(msg)
             await self.checkpoint.persist_approval(parent)
-            presentation = CollectedStreamPresentation(show_tool_calls=True, track_hidden_tools=True)
+            presentation = CollectedStreamPresentation(
+                show_tool_calls=True,
+                track_hidden_tools=True,
+                preview_limits=self.catalog.runtime_context.config.defaults.tool_trace_preview.to_limits(),
+            )
             for tool in result.tools:
                 child_toolkit = result.toolkit_owners.get(
                     (result.approval_agent_name or self.catalog.runtime_context.agent_name, tool.tool_name),

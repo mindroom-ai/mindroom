@@ -496,6 +496,7 @@ class _TeamTurn:
             members.requested_agent_names,
             members.display_names,
             show_tool_calls=self.ctx.show_tool_calls,
+            preview_limits=config.defaults.tool_trace_preview.to_limits(),
         )
         attempt = TeamAttempt(
             run_id=continuation_state.active_run_id or str(uuid4()),

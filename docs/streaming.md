@@ -107,7 +107,8 @@ When an agent calls tools, MindRoom builds each reply with a marker line per cal
 🔧 `web_search` [1]          ← tool call completed
 ```
 
-The number in brackets counts tool calls within the message, and `io.mindroom.tool_trace.events[N-1]` in the event content holds the tool name, argument preview, result preview, and `tool_call_id` for call `[N]`.
+The number in brackets counts tool calls within the message, and `io.mindroom.tool_trace.events[N-1]` holds the tool name, argument preview, result preview, and `tool_call_id` for call `[N]`.
+In Matrix edits, the trace and inline media metadata are stored only inside `m.new_content`, not repeated on the edit fallback.
 Live frames carry the marker lines, but messages and edits go to Matrix without them (`io.mindroom.tool_trace` version 3), so clients without tool support show only the text.
 Each call's trace entry says where its line was instead: `body_line` counts the lines of the sent `body` before it, and `at` counts the top-level HTML blocks of the sent `formatted_body` before it.
 The conversion is the last step of every send, on the whole event: an edit's fallback text is converted as its replacement is, after `* `.
@@ -124,6 +125,10 @@ A secret request card (`io.mindroom.secret_request`) that a reply's tool call po
 Tools that start in quick succession appear together in one edit.
 Markers and tool-trace metadata are shown by default; to hide them, set `show_tool_calls: false` on one agent or under `defaults` for every agent that leaves it unset (see [Agent Configuration](configuration/agents.md#defaults)).
 With tool calls hidden, the agent still shows typing activity, and a tool that needs an isolated worker may show generic progress such as `Preparing isolated worker... 17s elapsed.` without naming the tool.
+
+[`defaults.tool_trace_preview`](configuration/agents.md#defaults) caps each redacted argument value at 2,000 characters, the whole argument preview at 2,500, and the result preview at 2,000 by default.
+The limits apply per tool call in both streamed and non-streamed replies and to the inline tool previews in OpenAI-compatible streams, not to tool execution or the model's tool output.
+Matrix event size limits still apply, and live frames and approval prompts have their own size budgets.
 
 ## Reasoning
 

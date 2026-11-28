@@ -22,7 +22,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DebugConfig, ModelConfig
 from mindroom.config.plugin import PluginEntryConfig
-from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY
+from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, TOOL_TRACE_CONTENT_KEY
 from mindroom.hooks import (
     BUILTIN_EVENT_NAMES,
     EVENT_MESSAGE_RECEIVED,
@@ -43,6 +43,7 @@ from mindroom.hooks import (
 )
 from mindroom.hooks.types import default_timeout_ms_for_event, validate_event_name
 from mindroom.llm.events import ReportedCall
+from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.oauth.providers import OAuthConnectionRequired
@@ -55,7 +56,7 @@ from mindroom.tool_jobs.runtime import JobAccessError, register_background_runti
 from mindroom.tool_system import tool_hooks
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.call_record import recording_tool_calls
-from mindroom.tool_system.events import build_tool_trace_content, format_tool_started_event
+from mindroom.tool_system.events import format_tool_started_event
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import (
@@ -815,40 +816,70 @@ async def test_a_call_tells_its_hooks_whether_its_reply_shows_it(tmp_path: Path,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("arguments", "preview"),
+    ("arguments", "value_limit", "args_limit", "preview"),
     [
         (
             {"api_key": "sk-live-123", "body": "first line\nsecond " + "x" * 300},
+            250,
+            2500,
             "api_key=***redacted***, body=first line second " + "x" * 231 + "…",
         ),
-        ({"sk-abcdefghijklmnopqrstuvwxyz0123": 1}, "***redacted***=1"),
-        ({"cmd": "export TOKEN=abc123\necho"}, "cmd=export TOKEN=***redacted***"),
+        ({"sk-abcdefghijklmnopqrstuvwxyz0123": 1}, 250, 2500, "***redacted***=1"),
+        ({"cmd": "export TOKEN=abc123\necho"}, 250, 2500, "cmd=export TOKEN=***redacted***"),
+        ({"api_key": "example"}, 250, 12, "api_key…"),
+        ({"body": "text", "api_key": "example"}, 250, 24, "body=text, api_key…"),
+        ({"api_key": "example", "body": "text"}, 250, 22, "api_key=***redacted***"),
+        ({"api_key": "example", "body": "text"}, 4, 2500, "api_key…, body=text"),
+        ({"api_key": "example", "body": "text"}, 1, 2500, "api_key…, body=…"),
+        ({"api_key": "example"}, 250, 1, "…"),
     ],
-    ids=["secret-value-and-long-value", "secret-key", "secret-assignment"],
+    ids=[
+        "secret-value-and-long-value",
+        "secret-key",
+        "secret-assignment",
+        "clipped-redaction-total",
+        "clipped-redaction-after-another-arg",
+        "full-marker-exactly-fits",
+        "clipped-redaction-value",
+        "one-char-value",
+        "one-char-total",
+    ],
 )
 async def test_a_shown_call_s_chat_preview_is_what_the_reply_s_tool_trace_shows(
     tmp_path: Path,
     arguments: dict[str, object],
+    value_limit: int,
+    args_limit: int,
     preview: str,
 ) -> None:
-    """The preview redacts secrets as the trace a reply carries does, keeps values on one line, and cuts them at 250."""
+    """Both hooks mirror the reply's configured redacted preview and keep values on one line."""
     previews: list[str | None] = []
 
     @hook(EVENT_TOOL_BEFORE_CALL)
     async def before(ctx: ToolBeforeCallContext) -> None:
         previews.append(ctx.chat_preview())
 
-    registry = HookRegistry.from_plugins([_plugin("tool-policy", [before])])
+    @hook(EVENT_TOOL_AFTER_CALL)
+    async def after(ctx: ToolAfterCallContext) -> None:
+        previews.append(ctx.chat_preview())
+
+    registry = HookRegistry.from_plugins([_plugin("tool-policy", [before, after])])
     bridge = tool_policy(registry)
 
     context = replace(_tool_runtime_context(tmp_path, hook_registry=registry), tool_calls_shown=True)
+    limits = context.config.defaults.tool_trace_preview
+    limits.max_arg_value_chars = value_limit
+    limits.max_args_chars = args_limit
     with tool_runtime_context(context):
         await bridge("post", AsyncMock(return_value="ok"), arguments)
 
-    _text, entry = format_tool_started_event(ReportedCall(tool_call_id="call-1", tool_name="post", tool_args=arguments))
-    trace = build_tool_trace_content([entry])
-    assert trace is not None
-    assert previews == [preview] == [trace["io.mindroom.tool_trace"]["events"][0]["args_preview"]]
+    text, entry = format_tool_started_event(
+        ReportedCall(tool_call_id="call-1", tool_name="post", tool_args=arguments),
+        tool_index=1,
+        preview_limits=limits.to_limits(),
+    )
+    content = format_message_with_mentions(context.config, context.runtime_paths, text, tool_trace=[entry])
+    assert (previews, content[TOOL_TRACE_CONTENT_KEY]["events"][0]["args_preview"]) == ([preview, preview], preview)
 
 
 @pytest.mark.asyncio

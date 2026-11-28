@@ -58,6 +58,8 @@ from mindroom.tool_system.events import (
     StructuredStreamChunk,
     append_stream_text,
     complete_pending_tool_block,
+    format_tool_completed_event,
+    format_tool_started_event,
     remap_visible_tool_marker_indices,
     serialize_tool_trace_entry,
     strip_visible_tool_markers,
@@ -337,9 +339,9 @@ def _tool_traces_match(
     )
 
 
-def _tool_entry_live_started_at(entry: ToolTraceEntry) -> float | None:
-    """Return a running entry's live-only start timestamp, or None once completed."""
-    return entry.started_at if entry.type == "tool_call_started" else None
+def _tool_entry_live_identity(entry: ToolTraceEntry) -> tuple[int, float | None]:
+    """Identify the ephemeral call and running timestamp without comparing raw arguments or results."""
+    return id(entry.call), entry.started_at if entry.type == "tool_call_started" else None
 
 
 def _copy_changed_tool_trace(
@@ -351,7 +353,7 @@ def _copy_changed_tool_trace(
         existing[index]
         if index < len(existing)
         and _tool_trace_identity(existing[index]) == _tool_trace_identity(entry)
-        and _tool_entry_live_started_at(existing[index]) == _tool_entry_live_started_at(entry)
+        and _tool_entry_live_identity(existing[index]) == _tool_entry_live_identity(entry)
         else replace(entry)
         for index, entry in enumerate(incoming)
     ]
@@ -822,7 +824,7 @@ class StreamingResponse:
         existing = self.tool_trace if prefix_len == 0 else self.tool_trace[prefix_len:]
         durable_changed = not _tool_traces_match(existing, incoming)
         if not durable_changed and all(
-            _tool_entry_live_started_at(a) == _tool_entry_live_started_at(b)
+            _tool_entry_live_identity(a) == _tool_entry_live_identity(b)
             for a, b in zip(existing, incoming, strict=True)
         ):
             return False
@@ -865,14 +867,32 @@ class StreamingResponse:
         for index, entry in enumerate(trace):
             running = entry.type == "tool_call_started"
             progress = progress_map.get(entry.tool_call_id) if running and entry.tool_call_id is not None else None
-            started_at = entry.started_at if running else None
-            key = (_tool_trace_identity(entry), progress, started_at)
-            if index < len(cache) and cache[index][0] == key:
-                continue
-            event = serialize_tool_trace_entry(entry)
+            live_identity = _tool_entry_live_identity(entry)
+            render_key = (_tool_trace_identity(entry), live_identity)
+            key = (render_key, progress)
+            cached = cache[index] if index < len(cache) else None
+            if cached is not None and cached[0][0] == render_key:
+                if cached[0] == key:
+                    continue
+                # Reuse serialized previews on progress changes, but reinsert both live fields in wire order.
+                event = cached[1].copy()
+                event.pop("progress", None)
+                event.pop("started_at", None)
+            else:
+                live_entry = entry
+                if (call := entry.call) is not None:
+                    # The frame fitter owns the wire cap. Feed it redacted previews independent of the saved limits.
+                    formatted = format_tool_started_event(call)[1] if running else format_tool_completed_event(call)
+                    live_entry = replace(
+                        entry,
+                        args_preview=formatted.args_preview,
+                        result_preview=formatted.result_preview,
+                        truncated=formatted.truncated,
+                    )
+                event = serialize_tool_trace_entry(live_entry)
             if progress is not None:
                 event["progress"] = progress
-            if started_at is not None:
+            if (started_at := live_identity[1]) is not None:
                 event["started_at"] = started_at
             if index < len(cache):
                 cache[index] = (key, event)
@@ -1991,7 +2011,7 @@ async def _consume_streaming_chunks(  # noqa: C901, PLR0912, PLR0915
     delivery_queue: asyncio.Queue[_DeliveryRequest | None],
 ) -> None:
     """Consume stream chunks and apply incremental message updates."""
-    tool_tracker = StreamingToolTracker()
+    tool_tracker = StreamingToolTracker(preview_limits=streaming.config.defaults.tool_trace_preview.to_limits())
 
     # The stream is closed here, in this task, however consumption ends: a Stop or a shutdown that lands
     # while a write is in flight reaches the turn driver as this task's, not at garbage collection.

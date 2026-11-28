@@ -582,6 +582,7 @@ class AgentBot:
             approval_ended=self._settle_reply_debt_later,
             reply_stopped=partial(cancel_stopped_reply_jobs, self.runtime_paths),
             release_sources=self._journal_dispatcher.release_delivered_turn_sources,
+            tool_trace_preview_limits=lambda: self.config.defaults.tool_trace_preview.to_limits(),
         )
 
         async def should_suppress_final_push(

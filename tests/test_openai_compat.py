@@ -13,6 +13,7 @@ from contextlib import contextmanager, suppress
 from contextvars import Context
 from dataclasses import dataclass, replace
 from functools import partial
+from html import unescape
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -2014,8 +2015,15 @@ class TestStreamingCompletion:
         assert '<tool id="1" state="done">search(query=X)\n3 results</tool>' in full_content
         assert "Result:" not in full_content
 
-    def test_streaming_tool_events_escape_payload_and_truncate_result(self, app_client: TestClient) -> None:
+    def test_streaming_tool_events_escape_payload_and_truncate_result(
+        self,
+        app_client: TestClient,
+        test_config: Config,
+    ) -> None:
         """Tool SSE payloads escape XML and keep large results bounded."""
+        result_limit = 32
+        test_config.defaults.tool_trace_preview.max_result_chars = result_limit
+        raw_result = "</tool><i>boom</i>" + ("x" * 600)
         tool_started = ToolExecution(
             tool_name="search",
             tool_args={"query": "</tool><b>pwn</b>"},
@@ -2025,7 +2033,7 @@ class TestStreamingCompletion:
             tool_name="search",
             tool_args={"query": "</tool><b>pwn</b>"},
             tool_call_id="tc-stream-escape-1",
-            result="</tool><i>boom</i>" + ("x" * 600),
+            result=raw_result,
         )
 
         async def mock_stream(*_args: object, **_kw: object) -> AsyncIterator[object]:
@@ -2044,14 +2052,15 @@ class TestStreamingCompletion:
 
         assert response.status_code == 200
         full_content = "".join(_sse_contents(response.text))
+        done_tag = '<tool id="1" state="done">'
         assert full_content.count('<tool id="1" state="start">') == 1
-        assert full_content.count('<tool id="1" state="done">') == 1
+        assert full_content.count(done_tag) == 1
         assert "query=&lt;/tool&gt;&lt;b&gt;pwn&lt;/b&gt;" in full_content
         assert "&lt;/tool&gt;&lt;i&gt;boom&lt;/i&gt;" in full_content
         assert "</tool><b>pwn</b>" not in full_content
         assert "</tool><i>boom</i>" not in full_content
-        assert "…" in full_content
-        assert ("x" * 550) not in full_content
+        _, escaped_result = full_content.split(done_tag, 1)[1].removesuffix("</tool>").split("\n", 1)
+        assert unescape(escaped_result) == raw_result[: result_limit - 1] + "…"
 
     def test_streaming_tool_ids_increment_for_multiple_calls(self, app_client: TestClient) -> None:
         """Tool ids start at 1 and increment for each new started tool call in a stream."""

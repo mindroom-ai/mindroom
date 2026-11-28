@@ -2438,6 +2438,7 @@ class ResponseRunner:
                 show_tool_calls=runtime.show_tool_calls,
                 track_hidden_tools=True,
                 replaces_text=turn.streaming_cls.replaces_text,
+                preview_limits=runtime.tool_context.config.defaults.tool_trace_preview.to_limits(),
             )
             # A compaction sits where the collected reply stands; the one final message carries the entries.
             compactions.bind(presentation)

@@ -15,7 +15,7 @@ from mindroom.config.calls import CascadedCallProfile, LiveCallProfile, LiveCust
 from mindroom.config.judgment import OpenAIDecisionsJudgmentConfig
 from mindroom.config.knowledge import KnowledgeRerankerConfig
 from mindroom.config.main import Config, config_validation_issues
-from mindroom.config.models import DefaultsConfig, EmbedderConfig, ToolConfigEntry
+from mindroom.config.models import DefaultsConfig, EmbedderConfig, ToolConfigEntry, ToolTracePreviewConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.validation import duplicate_items, validate_history_limit_choice
 from mindroom.config.voice import SpeechServiceConfig, VoiceSTTConfig
@@ -25,6 +25,35 @@ from tests.conftest import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+def test_tool_trace_preview_config_defaults_and_independent_overrides() -> None:
+    """Overriding only the total cap does not require lowering the per-value cap."""
+    assert DefaultsConfig().tool_trace_preview.model_dump() == {
+        "max_arg_value_chars": 2000,
+        "max_args_chars": 2500,
+        "max_result_chars": 2000,
+    }
+    config = Config.model_validate({"defaults": {"tool_trace_preview": {"max_args_chars": 7}}})
+    limits = config.defaults.tool_trace_preview.to_limits()
+    assert (limits.max_arg_value_chars, limits.max_args_chars, limits.max_result_chars) == (2000, 7, 2000)
+    custom = ToolTracePreviewConfig(max_arg_value_chars=4, max_args_chars=9, max_result_chars=1).to_limits()
+    assert (custom.max_arg_value_chars, custom.max_args_chars, custom.max_result_chars) == (4, 9, 1)
+
+
+@pytest.mark.parametrize("field", ["max_arg_value_chars", "max_args_chars", "max_result_chars"])
+def test_tool_trace_preview_config_rejects_nonpositive_limits(field: str) -> None:
+    """Every cap must be positive at load time and on assignment."""
+    with pytest.raises(ValidationError, match=field):
+        ToolTracePreviewConfig.model_validate({field: 0})
+    with pytest.raises(ValidationError, match=field):
+        setattr(ToolTracePreviewConfig(), field, 0)
+
+
+def test_tool_trace_preview_config_rejects_extra_fields() -> None:
+    """A misspelled limit is a config error, not a silent default."""
+    with pytest.raises(ValidationError, match="max_arg_chars"):
+        ToolTracePreviewConfig.model_validate({"max_arg_chars": 3})
 
 
 def test_duplicate_items_preserves_first_duplicate_encounter_order() -> None:

@@ -31,6 +31,9 @@ from mindroom.config.validation import (
 )
 from mindroom.constants import (
     DEFAULT_COMPACTION_TIMEOUT_SECONDS,
+    DEFAULT_MAX_TOOL_ARG_VALUE_PREVIEW_CHARS,
+    DEFAULT_MAX_TOOL_ARGS_PREVIEW_CHARS,
+    DEFAULT_MAX_TOOL_RESULT_DISPLAY_CHARS,
     DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES,
 )
 from mindroom.credentials.manager import validate_service_name
@@ -38,6 +41,7 @@ from mindroom.credentials.policy import credential_service_policy
 from mindroom.matrix.identity import valid_matrix_server_name
 from mindroom.model_defaults import OPENAI_EMBEDDING_SMALL
 from mindroom.providers.names import PROVIDER_ROUTES, provider_route
+from mindroom.tool_system.events import ToolTracePreviewLimits
 from mindroom.tool_system.worker_routing import WorkerScope  # noqa: TC001
 
 
@@ -133,6 +137,32 @@ class CoalescingConfig(BaseModel):
             "marked as part of a composer submission wait for its last event instead"
         ),
     )
+
+
+class ToolTracePreviewConfig(BaseModel):
+    """Character limits for redacted tool trace previews, not for tool execution."""
+
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
+
+    max_arg_value_chars: int = Field(
+        default=DEFAULT_MAX_TOOL_ARG_VALUE_PREVIEW_CHARS,
+        ge=1,
+        description="Maximum characters per argument value before fitting the whole argument preview",
+    )
+    max_args_chars: int = Field(
+        default=DEFAULT_MAX_TOOL_ARGS_PREVIEW_CHARS,
+        ge=1,
+        description="Maximum characters in the whole argument preview per tool call",
+    )
+    max_result_chars: int = Field(
+        default=DEFAULT_MAX_TOOL_RESULT_DISPLAY_CHARS,
+        ge=1,
+        description="Maximum characters in the result preview per tool call",
+    )
+
+    def to_limits(self) -> ToolTracePreviewLimits:
+        """Take an immutable snapshot for the trace formatter."""
+        return ToolTracePreviewLimits(self.max_arg_value_chars, self.max_args_chars, self.max_result_chars)
 
 
 class BackgroundToolJobsConfig(BaseModel):
@@ -624,6 +654,10 @@ class DefaultsConfig(BaseModel):
     show_tool_calls: bool = Field(
         default=True,
         description="Whether to show tool call details inline in responses",
+    )
+    tool_trace_preview: ToolTracePreviewConfig = Field(
+        default_factory=ToolTracePreviewConfig,
+        description="Character limits for redacted tool call previews in responses",
     )
     show_reasoning: bool = Field(
         default=True,

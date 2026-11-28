@@ -6,24 +6,31 @@ from dataclasses import replace
 import pytest
 
 from mindroom import redaction
+from mindroom.judgment.state import JudgmentMessage, build_judgment_request
 from mindroom.llm.events import ReportedCall, ToolCallOrigin
 from mindroom.llm.runs import ToolExecution
 from mindroom.matrix.message_builder import markdown_to_html
+from mindroom.mid_turn import MID_TURN_QUESTION
 from mindroom.tool_system.events import (
     _MAX_TOOL_RESULT_DISPLAY_CHARS,
     _TOOL_TRACE_KEY,
     StreamingToolTracker,
     ToolTraceEntry,
+    ToolTracePreviewLimits,
+    _format_structured_result_preview,
     _format_tool_started,
     append_stream_text,
+    body_with_tool_tags,
     build_tool_trace_content,
     complete_pending_tool_block,
     deserialize_tool_trace,
     ensure_visible_tool_marker_spacing,
     format_tool_combined,
     format_tool_completed_event,
+    format_tool_started_event,
     message_tool_trace,
     serialize_tool_trace,
+    tool_args_chat_preview,
     with_stored_calls,
 )
 
@@ -121,6 +128,65 @@ def test_format_tool_started_uses_plain_marker_and_truncates() -> None:
     assert trace.truncated is True
 
 
+def test_default_tool_trace_preview_caps_one_value_and_the_total() -> None:
+    """Default previews show up to 2,000 characters per value and 2,500 in total."""
+    call = ReportedCall(tool_call_id="call-1", tool_name="save", tool_args={"a": "x" * 2100, "b": "y" * 1000})
+    _, trace = format_tool_started_event(call)
+    assert trace.args_preview == f"a={'x' * 1999}…, b={'y' * 493}…"
+    assert len(trace.args_preview) == 2500
+    assert trace.truncated
+
+
+def test_custom_argument_value_and_total_tool_trace_preview_caps() -> None:
+    """The start, completion, and chat preview apply the value cap first, then the total cap."""
+    args = {"a": "abcdefgh", "b": "12345678"}
+    call = ReportedCall(tool_call_id="call-1", tool_name="save", tool_args=args)
+    limits = ToolTracePreviewLimits(max_arg_value_chars=4, max_args_chars=11, max_result_chars=3)
+    _, started = format_tool_started_event(call, preview_limits=limits)
+    completed = format_tool_completed_event(replace(call, result="done"), preview_limits=limits)
+    assert started.args_preview == completed.args_preview == tool_args_chat_preview(args, preview_limits=limits)
+    assert completed.args_preview == "a=abc…, b=…"
+    assert completed.result_preview == "do…"
+    assert started.truncated
+    assert completed.truncated
+    assert tool_args_chat_preview(args, preview_limits=ToolTracePreviewLimits(max_args_chars=3)) == "a=…"
+
+
+@pytest.mark.parametrize("structured", [False, True])
+def test_smallest_tool_trace_result_cap(structured: bool) -> None:
+    """One character leaves room for an ellipsis even when structured JSON cannot fit."""
+    result = _room_threads_result(thread_count=1, body_len=0)[0] if structured else "done"
+    _, trace = format_tool_combined("list", {}, result, preview_limits=ToolTracePreviewLimits(max_result_chars=1))
+    assert trace.result_preview == "…"
+    assert trace.truncated
+
+
+@pytest.mark.parametrize(("limit", "preview"), [(12, "api_key…"), (1, "…")])
+def test_clipped_secret_previews_remain_judgeable_after_serialization(limit: int, preview: str) -> None:
+    """The judge accepts bounded previews without relaxing its redaction check."""
+    limits = ToolTracePreviewLimits(max_arg_value_chars=4, max_result_chars=limit)
+    marker, trace = format_tool_combined(
+        "fetch",
+        {"api_key": "example", "body": "text"},
+        "api_key=example",
+        tool_index=1,
+        preview_limits=limits,
+    )
+    stored = serialize_tool_trace([trace], include_internal=True)
+    restored = deserialize_tool_trace(stored)
+
+    evidence = body_with_tool_tags(marker, restored)
+    request = build_judgment_request(
+        MID_TURN_QUESTION,
+        (JudgmentMessage("user", "Read the file."), JudgmentMessage("assistant", evidence)),
+        instructions="",
+    )
+    assert request.complete, request.incomplete_reason
+    assert (stored[0]["args_preview"], stored[0]["result_preview"]) == ("api_key…, body=text", preview)
+    assert stored[0]["truncated"] is True
+    assert serialize_tool_trace(restored) == stored
+
+
 def test_format_tool_combined_with_result() -> None:
     """Combined formatting should produce a completed plain marker and trace metadata."""
     text, trace = format_tool_combined("run_shell_command", {"cmd": "pwd"}, "/app", tool_index=2)
@@ -161,6 +227,22 @@ def test_format_tool_combined_redacts_sensitive_args_and_results() -> None:
     assert "***redacted***" in trace_event["result_preview"]
 
 
+@pytest.mark.parametrize("field", ["args_preview", "result_preview"])
+def test_trace_redacts_url_keys_before_clipping(field: str) -> None:
+    """Clipping must not separate URL credentials from the @ that lets redaction find them."""
+    payload = {"https://alice:example@host.test/file": "ok"}
+    limits = ToolTracePreviewLimits(max_arg_value_chars=24, max_result_chars=24)
+    _, trace = format_tool_combined("fetch", {"payload": payload}, payload, preview_limits=limits)
+    (event,) = serialize_tool_trace([trace])
+
+    preview = event[field]
+    assert isinstance(preview, str)
+    assert "alice" not in preview
+    assert "example" not in preview
+    assert preview.removeprefix("payload=") == '{"https://***@host.test…'
+    assert event["truncated"] is True
+
+
 def test_format_tool_combined_redacts_key_value_secret_result() -> None:
     """Tool result previews should redact key/value style secret containers."""
     _text, trace = format_tool_combined(
@@ -180,18 +262,63 @@ def test_format_tool_combined_truncates_long_result() -> None:
 
     assert text == "🔧 `run_shell_command`"
     assert trace.type == "tool_call_completed"
-    assert trace.result_preview is not None
+    assert trace.result_preview == f"done {'y' * 1994}…"
     assert trace.truncated is True
 
 
-def test_format_tool_combined_truncates_structured_room_threads_by_entry() -> None:
-    """Structured room-thread previews should drop whole entries and preserve metadata."""
-    result, thread_ids = _room_threads_result(thread_count=4, body_len=400)
+def test_minified_file_write_keeps_the_start_of_the_content_at_default_limits() -> None:
+    """A long unbroken argument still shows its label and the start of its value."""
+    contents = "[" + "0," * 35_000 + "0]"
+    _, trace = format_tool_combined("write_file", {"path": "data.json", "content": contents}, "ok")
+    (event,) = serialize_tool_trace([trace])
 
-    _text, trace = format_tool_combined("matrix_room", {"action": "threads"}, result)
+    assert event["args_preview"] == f"path=data.json, content={contents[:1999]}…"
+    assert event["truncated"] is True
+
+
+@pytest.mark.parametrize("limit", [64, 65536])
+def test_oversized_multiline_tool_result_keeps_a_useful_redacted_prefix(limit: int) -> None:
+    """The display budget can exceed the standalone redactor's scan guard."""
+    header = 'API_KEY="example-do-not-display"\n'
+    contents = (header + "Another ordinary line of text.\n" * 3_000)[: 70 * 1024]
+    limits = ToolTracePreviewLimits(max_result_chars=limit)
+    _, trace = format_tool_combined("read_file", {}, contents, preview_limits=limits)
+    (event,) = serialize_tool_trace([trace])
+
+    redacted = contents.replace("example-do-not-display", "***redacted***")
+    assert event["result_preview"] == f"{redacted[: limit - 1]}…"
+    assert event["truncated"] is True
+
+
+def test_structured_result_formatter_uses_default_or_supplied_limits_for_a_dict() -> None:
+    """The structured formatter accepts a redacted dict and an optional preview limit."""
+    text, _ = _room_threads_result(thread_count=1, body_len=500)
+    result = json.loads(text)
+    assert _format_structured_result_preview(result) == (text, False)
+
+    limits = ToolTracePreviewLimits(max_result_chars=500)
+    fitted = _format_structured_result_preview(result, preview_limits=limits)
+    assert fitted is not None
+    preview, truncated = fitted
+    assert len(preview) <= limits.max_result_chars
+    assert truncated
+    assert json.loads(preview)["threads"][0]["body_preview"].endswith("…")
+
+
+@pytest.mark.parametrize("limit", [500, _MAX_TOOL_RESULT_DISPLAY_CHARS])
+def test_format_tool_combined_truncates_structured_room_threads_by_entry(limit: int) -> None:
+    """Structured room-thread previews should drop whole entries and preserve metadata."""
+    result, thread_ids = _room_threads_result(thread_count=4, body_len=1000)
+
+    _text, trace = format_tool_combined(
+        "matrix_room",
+        {"action": "threads"},
+        result,
+        preview_limits=ToolTracePreviewLimits(max_result_chars=limit),
+    )
 
     assert trace.result_preview is not None
-    assert len(trace.result_preview) <= _MAX_TOOL_RESULT_DISPLAY_CHARS
+    assert len(trace.result_preview) <= limit
     assert trace.truncated is True
 
     preview = json.loads(trace.result_preview)
@@ -205,11 +332,12 @@ def test_format_tool_combined_truncates_structured_room_threads_by_entry() -> No
     assert all(not item["thread_id"].endswith("…") for item in preview["threads"])
 
 
-def test_format_tool_combined_truncates_body_preview_without_dropping_only_entry() -> None:
-    """Single-entry structured previews should shorten body_preview before dropping the entry."""
+@pytest.mark.parametrize("body_len", [_MAX_TOOL_RESULT_DISPLAY_CHARS, 70_000])
+def test_format_tool_combined_truncates_body_preview_without_dropping_only_entry(body_len: int) -> None:
+    """Single-entry structured previews should shorten even oversized bodies before dropping the entry."""
     result, thread_ids = _room_threads_result(
         thread_count=1,
-        body_len=400,
+        body_len=body_len,
         has_more=False,
         next_token=None,
     )
@@ -230,9 +358,36 @@ def test_format_tool_combined_truncates_body_preview_without_dropping_only_entry
     assert preview["threads"][0]["body_preview"].endswith("…")
 
 
+def test_structured_result_fits_a_clipped_redaction_marker_without_breaking_json() -> None:
+    """A clipped secret in a thread's body preview stays clipped when the trace is serialized."""
+    result = {"threads": [{"thread_id": "$thread", "body_preview": "api_key=example"}]}
+    expected = {"threads": [{"thread_id": "$thread", "body_preview": "api_key…"}]}
+    # The budget could fit the old "api_key=***…" but not the full redaction marker.
+    limits = ToolTracePreviewLimits(max_result_chars=len(json.dumps(expected, ensure_ascii=False)) + 4)
+    _, trace = format_tool_combined("matrix_room", {}, result, preview_limits=limits)
+    (event,) = serialize_tool_trace([trace])
+
+    assert len(event["result_preview"]) <= limits.max_result_chars
+    assert json.loads(event["result_preview"]) == expected
+    assert redaction.redact_sensitive_text(event["result_preview"]) == event["result_preview"]
+    assert event["truncated"] is True
+
+
+def test_structured_result_fits_a_thread_with_a_redacted_url_key() -> None:
+    """Fit the safe JSON, not the longer original key that would force the thread out."""
+    result = {"threads": [{"thread_id": "$thread", "body_preview": "ready", "https://alice:example@host.test": "ok"}]}
+    expected = {"threads": [{"thread_id": "$thread", "body_preview": "ready", "https://***@host.test": "ok"}]}
+    limits = ToolTracePreviewLimits(max_result_chars=len(json.dumps(expected)))
+    _, trace = format_tool_combined("matrix_room", {}, result, preview_limits=limits)
+    (event,) = serialize_tool_trace([trace])
+
+    assert len(event["result_preview"]) == limits.max_result_chars
+    assert json.loads(event["result_preview"]) == expected
+
+
 def test_format_tool_combined_falls_back_for_matrix_message_read_payload() -> None:
     """Read payloads keep the original char-based truncation path."""
-    result = _read_result(message_count=3, body_len=300)
+    result = _read_result(message_count=3, body_len=1000)
 
     _text, trace = format_tool_combined("matrix_message", {"action": "read"}, result)
 
@@ -250,7 +405,7 @@ def test_format_tool_combined_falls_back_for_empty_threads_list_over_limit() -> 
             "action": "threads",
             "count": 0,
             "has_more": True,
-            "next_token": "N" * 600,
+            "next_token": "N" * _MAX_TOOL_RESULT_DISPLAY_CHARS,
             "status": "ok",
             "threads": [],
             "tool": "matrix_room",
@@ -588,7 +743,7 @@ def test_build_tool_trace_content_redacts_raw_trace_entries() -> None:
             ToolTraceEntry(
                 type="tool_call_completed",
                 tool_name="call_api",
-                args_preview="api_key=plain-arg-secret",
+                args_preview="api_key=***…, token=plain-arg-secret",
                 result_preview="token=plain-result-secret",
             ),
         ],
@@ -596,7 +751,7 @@ def test_build_tool_trace_content_redacts_raw_trace_entries() -> None:
 
     assert payload is not None
     event = payload[_TOOL_TRACE_KEY]["events"][0]
-    assert event["args_preview"] == "api_key=***redacted***"
+    assert event["args_preview"] == "api_key=***redacted***, token=***redacted***"
     assert event["result_preview"] == "token=***redacted***"
 
 
@@ -663,7 +818,7 @@ def test_format_tool_started_survives_structured_redaction_failure(monkeypatch: 
         {"command": "password=hunter2"},
     )
 
-    assert trace.args_preview == "command=[redaction failed]"
+    assert trace.args_preview == "[redaction failed]"
 
 
 def test_serializing_a_trace_again_redacts_each_preview_once(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -810,6 +810,38 @@ async def test_tool_calls_ride_in_frames_until_the_checkpoint(tmp_path: Path, fr
 
 
 @pytest.mark.asyncio
+async def test_a_job_handle_survives_live_frames_with_tiny_saved_previews(tmp_path: Path, frames: _Frames) -> None:
+    """The same background call keeps its safe live handle and obeys the saved-result and saved-args caps."""
+    config = _config(tmp_path)
+    config.defaults.tool_trace_preview.max_args_chars = 12
+    config.defaults.tool_trace_preview.max_result_chars = 64
+    records = _records()
+    started = ReportedCall(
+        tool_call_id="call-1",
+        tool_name="shell",
+        tool_args={"command": "python report.py", "api_key": "test-arg-credential"},
+    )
+    handle = {"job_id": "a" * 32, "tool": "shell", "status": "running"}
+    result = json.dumps({**handle, "summary": "API_KEY=test-result-credential", "summary_truncated": False})
+    completed = ReportedCall(started.tool_call_id, started.tool_name, started.tool_args, result=result)
+    stream = _stream("Working", 0.05, ToolStarted(started), 0.05, ToolCompleted(completed), 0.05)
+    await _run(config, stream, records, _Edits())
+
+    entries = [state[0] for state in _tool_states(frames.sent) if state]
+    assert entries[-1]["type"] == "tool_call_completed"
+    (bare,) = fitted_tools((entries[-1],), bare=1)
+    assert json.loads(bare["result_preview"]) == handle
+    assert json.loads(entries[-1]["result_preview"])["summary"] == "API_KEY=***redacted***"
+    assert all(entry["args_preview"] == "command=python report.py, api_key=***redacted***" for entry in entries)
+
+    (stored,) = _terminal(records)["io.mindroom.tool_trace"]["events"]
+    assert stored["tool_call_id"] == entries[-1]["tool_call_id"] == started.tool_call_id
+    assert stored["args_preview"] == "command=pyt…"
+    assert stored["result_preview"] == f"{result[:63]}…"
+    assert stored["truncated"] is True
+
+
+@pytest.mark.asyncio
 async def test_a_failed_call_says_so_in_frames_and_the_final_event(tmp_path: Path, frames: _Frames) -> None:
     """A client draws a failed call as failed from its entry, live and once the reply ends."""
     records, edits = _records(), _Edits()
