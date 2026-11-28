@@ -14,6 +14,7 @@ from mindroom.constants import (
     DEFAULT_MAX_TOOL_ARGS_PREVIEW_CHARS,
     DEFAULT_MAX_TOOL_RESULT_DISPLAY_CHARS,
     DURABLE_DELIVERY_ID_KEY,
+    MAX_TOOL_TRACE_PREVIEW_CHARS,
     NONTERMINAL_STREAM_STATUSES,
     STREAM_STATUS_KEY,
     STREAM_VISIBLE_BODY_KEY,
@@ -412,7 +413,8 @@ def _parse_structured_result(result: object) -> _StructuredResultDict | None:
 
 def _bounded_rendered_preview(text: str, limit: int) -> tuple[str, bool]:
     """Scan with the redactor's conservative input bound, since rendered mapping keys may still hold secrets."""
-    safe = redact_sensitive_text(text, max_length=limit + len(_REDACTION_TRUNCATION_SUFFIX))
+    scan_limit = min(limit + len(_REDACTION_TRUNCATION_SUFFIX), MAX_TOOL_TRACE_PREVIEW_CHARS)
+    safe = redact_sensitive_text(text, max_length=scan_limit)
     head = safe.removesuffix(_REDACTION_TRUNCATION_SUFFIX)
     return head, head != safe or (safe == REDACTION_FAILED and len(text) > limit)
 
@@ -1122,11 +1124,14 @@ def _format_tool_args(
             truncated = True
             continue
         prefix = f"{safe_key}="
+        remaining = limit - len(prefix)
         if isinstance(value, str) and isinstance(tool_args.get(key), str):
-            scan_limit = limit - len(prefix)
-            value_text, value_cut = value[:scan_limit], len(value) > scan_limit
+            value_text, value_cut = value[:remaining], len(value) > remaining
         else:
-            value_text, value_cut = _bounded_rendered_preview(_to_compact_text(value), value_limit)
+            scan_limit = min(value_limit, remaining)
+            value_text, value_cut = _bounded_rendered_preview(_to_compact_text(value), scan_limit)
+            if len(value_text) > scan_limit:
+                value_text, value_cut = value_text[:scan_limit], True
         # Rendering can introduce patterns not present in the original, e.g. a password split from '=' by a newline.
         part = redact_sensitive_text(prefix + value_text.replace("\n", " "))
         part_limit = min(limit, value_limit + (len(prefix) if part.startswith(prefix) else 0))

@@ -127,6 +127,7 @@ Markers and tool-trace metadata are shown by default; to hide them, set `show_to
 With tool calls hidden, the agent still shows typing activity, and a tool that needs an isolated worker may show generic progress such as `Preparing isolated worker... 17s elapsed.` without naming the tool.
 
 [`defaults.tool_trace_preview`](configuration/agents.md#defaults) caps each redacted argument value at 2,000 characters, the whole argument preview at 2,500, and the result preview at 2,000 by default.
+Each limit can be set from 1 to 65,024 characters, inclusive.
 The limits apply per tool call in both streamed and non-streamed replies and to the inline tool previews in OpenAI-compatible streams, not to tool execution or the model's tool output.
 Matrix event size limits still apply, and live frames and approval prompts have their own size budgets.
 

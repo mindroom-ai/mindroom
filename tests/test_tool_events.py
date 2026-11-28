@@ -6,6 +6,7 @@ from dataclasses import replace
 import pytest
 
 from mindroom import redaction
+from mindroom.constants import MAX_TOOL_TRACE_PREVIEW_CHARS
 from mindroom.judgment.state import JudgmentMessage, build_judgment_request
 from mindroom.llm.events import ReportedCall, ToolCallOrigin
 from mindroom.llm.runs import ToolExecution
@@ -30,6 +31,7 @@ from mindroom.tool_system.events import (
     format_tool_started_event,
     message_tool_trace,
     serialize_tool_trace,
+    serialize_tool_trace_entry,
     tool_args_chat_preview,
     with_stored_calls,
 )
@@ -320,14 +322,21 @@ def test_large_preview_cut_does_not_reveal_partial_credentials(credential: str) 
     assert not trace.truncated  # The fully redacted text fits.
 
 
-def test_large_preview_redacts_a_secret_assignment_formed_by_newline_collapse() -> None:
-    """The second scan sees the assignment that the first scan could not."""
+@pytest.mark.parametrize(
+    "value_limit",
+    [ToolTracePreviewLimits().max_arg_value_chars, len('password ="***redacted***" ordinary…')],
+    ids=["default", "credential-crosses-value-cap"],
+)
+def test_large_preview_redacts_a_secret_assignment_formed_by_newline_collapse(value_limit: int) -> None:
+    """The second scan sees the full assignment even if its value crosses the display cap."""
     contents = 'password\n="preview-demonstration-value"\n' + "ordinary line\n" * 120_000
-    _, trace = format_tool_combined("write_file", {"content": contents}, "ok")
+    limits = ToolTracePreviewLimits(max_arg_value_chars=value_limit)
+    _, trace = format_tool_combined("write_file", {"content": contents}, "ok", preview_limits=limits)
     (event,) = serialize_tool_trace([trace])
 
-    assert event["args_preview"].startswith('content=password ="***redacted***" ordinary line ')
-    assert len(event["args_preview"]) == len("content=") + ToolTracePreviewLimits().max_arg_value_chars
+    assert event["args_preview"].startswith('content=password ="***redacted***" ordinary')
+    assert len(event["args_preview"]) == len("content=") + value_limit
+    assert event["args_preview"].endswith("…")
     assert event["truncated"] is True
 
 
@@ -346,9 +355,9 @@ def test_large_preview_cut_does_not_split_url_userinfo_in_a_rendered_mapping_key
     assert event["truncated"] is True
 
 
-@pytest.mark.parametrize("limit", [64, 65536])
+@pytest.mark.parametrize("limit", [64, MAX_TOOL_TRACE_PREVIEW_CHARS])
 def test_oversized_multiline_tool_result_keeps_a_useful_redacted_prefix(limit: int) -> None:
-    """The display budget can exceed the standalone redactor's scan guard."""
+    """Large results keep useful text and hide credentials at small and maximum display budgets."""
     header = 'API_KEY="example-do-not-display"\n'
     contents = (header + "Another ordinary line of text.\n" * 3_000)[: 70 * 1024]
     limits = ToolTracePreviewLimits(max_result_chars=limit)
@@ -358,6 +367,53 @@ def test_oversized_multiline_tool_result_keeps_a_useful_redacted_prefix(limit: i
     redacted = contents.replace("example-do-not-display", "***redacted***")
     assert event["result_preview"] == f"{redacted[: limit - 1]}…"
     assert event["truncated"] is True
+
+
+@pytest.mark.parametrize("kind", ["string-arg", "dict-arg", "plain-result", "dict-result", "threads-result"])
+@pytest.mark.parametrize("separator", [" ", ""], ids=["spaced", "unbroken"])
+def test_maximum_tool_trace_limits_keep_useful_previews(kind: str, separator: str) -> None:
+    """Formatting and serialization keep a useful prefix of oversized tool data within the configured cap."""
+    limit = MAX_TOOL_TRACE_PREVIEW_CHARS
+    limits = ToolTracePreviewLimits(limit, limit, limit)
+    contents = f"sample{separator}" * 12_000
+    args: dict[str, object] = {}
+    result: object | None = None
+    if kind == "string-arg":
+        args = {"payload": contents}
+        prefix = "payload=sample"
+    elif kind == "dict-arg":
+        # The label alone uses more than the gap between the preview cap and the redactor's guard.
+        label = "payload" + "x" * 1024
+        args = {label: {"kind": "demo", "text": contents}}
+        prefix = f'{label}={{"kind": "demo", "text": '
+        if separator:
+            prefix += '"sample'
+    elif kind == "plain-result":
+        result = contents
+        prefix = "sample"
+    elif kind == "dict-result":
+        result = {"kind": "demo", "text": contents}
+        prefix = '{"kind": "demo", "text": '
+    else:
+        result = {"threads": [{"thread_id": "$thread", "body_preview": contents}]}
+        prefix = '{"threads": '
+
+    _, trace = format_tool_combined("example", args, result, preview_limits=limits)
+    event = serialize_tool_trace_entry(trace)
+    preview = trace.args_preview if args else trace.result_preview
+    assert preview is not None
+    assert event["args_preview" if args else "result_preview"] == preview
+    assert len(preview) <= limit
+    assert redaction.REDACTION_FAILED not in preview
+    assert preview.startswith(prefix)
+    assert trace.truncated is True
+    assert event["truncated"] is True
+    if kind == "threads-result":
+        (thread,) = json.loads(preview)["threads"]
+        assert thread["thread_id"] == "$thread"
+        preview = thread["body_preview"]
+        assert preview.startswith("sample")
+    assert preview.endswith("…")
 
 
 @pytest.mark.parametrize(

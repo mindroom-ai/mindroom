@@ -35,6 +35,7 @@ from mindroom.constants import (
     DEFAULT_MAX_TOOL_ARGS_PREVIEW_CHARS,
     DEFAULT_MAX_TOOL_RESULT_DISPLAY_CHARS,
     DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES,
+    MAX_TOOL_TRACE_PREVIEW_CHARS,
     ToolTracePreviewLimits,
 )
 from mindroom.credentials.manager import validate_service_name
@@ -147,16 +148,20 @@ class ToolTracePreviewConfig(BaseModel):
     max_arg_value_chars: int = Field(
         default=DEFAULT_MAX_TOOL_ARG_VALUE_PREVIEW_CHARS,
         ge=1,
+        # Leave room for the redactor's lookahead when scanning oversized text.
+        le=MAX_TOOL_TRACE_PREVIEW_CHARS,
         description="Maximum characters per argument value before fitting the whole argument preview",
     )
     max_args_chars: int = Field(
         default=DEFAULT_MAX_TOOL_ARGS_PREVIEW_CHARS,
         ge=1,
+        le=MAX_TOOL_TRACE_PREVIEW_CHARS,
         description="Maximum characters in the whole argument preview per tool call",
     )
     max_result_chars: int = Field(
         default=DEFAULT_MAX_TOOL_RESULT_DISPLAY_CHARS,
         ge=1,
+        le=MAX_TOOL_TRACE_PREVIEW_CHARS,
         description="Maximum characters in the result preview per tool call",
     )
 

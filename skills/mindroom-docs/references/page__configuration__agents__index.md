@@ -337,7 +337,7 @@ These defaults apply to each agent that leaves the same field unset:
 | `automations` | `[]`; private agents inherit them only as `personal_rooms.agent`, and agents without file memory skip the built-ins. See [Automations](https://docs.mindroom.chat/scheduling/#automations) |
 
 `defaults.tool_trace_preview` sets global character limits for redacted tool details in streamed and non-streamed replies and cannot be overridden per agent.
-Each field accepts an integer of at least `1` and can be set independently:
+Each field accepts an integer from `1` to `65024` inclusive and can be set independently:
 
 - `max_arg_value_chars` (default `2000`): Maximum characters per argument value before the whole argument preview is capped.
 - `max_args_chars` (default `2500`): Maximum characters in the whole argument preview, including names and separators.

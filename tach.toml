@@ -17880,7 +17880,7 @@ depends_on = ["mindroom.bounded_bytes", "mindroom.server_fetch_url"]
 
 [[modules]]
 path = "mindroom.redaction"
-depends_on = []
+depends_on = ["mindroom.constants"]
 
 [[modules]]
 path = "mindroom.requester_identity"

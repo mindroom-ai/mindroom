@@ -50,6 +50,18 @@ def test_tool_trace_preview_config_rejects_nonpositive_limits(field: str) -> Non
         setattr(ToolTracePreviewConfig(), field, 0)
 
 
+@pytest.mark.parametrize("field", ["max_arg_value_chars", "max_args_chars", "max_result_chars"])
+def test_tool_trace_preview_config_validates_the_maximum(field: str) -> None:
+    """Every cap reserves room for the redactor's lookahead."""
+    maximum = 65_024
+    config = ToolTracePreviewConfig.model_validate({field: maximum})
+    assert getattr(config, field) == maximum
+    with pytest.raises(ValidationError, match=field):
+        ToolTracePreviewConfig.model_validate({field: maximum + 1})
+    with pytest.raises(ValidationError, match=field):
+        setattr(config, field, maximum + 1)
+
+
 def test_tool_trace_preview_config_rejects_extra_fields() -> None:
     """A misspelled limit is a config error, not a silent default."""
     with pytest.raises(ValidationError, match="max_arg_chars"):

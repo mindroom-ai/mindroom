@@ -6215,6 +6215,7 @@
         "max_arg_value_chars": {
           "default": 2000,
           "description": "Maximum characters per argument value before fitting the whole argument preview",
+          "maximum": 65024,
           "minimum": 1,
           "title": "Max Arg Value Chars",
           "type": "integer"
@@ -6222,6 +6223,7 @@
         "max_args_chars": {
           "default": 2500,
           "description": "Maximum characters in the whole argument preview per tool call",
+          "maximum": 65024,
           "minimum": 1,
           "title": "Max Args Chars",
           "type": "integer"
@@ -6229,6 +6231,7 @@
         "max_result_chars": {
           "default": 2000,
           "description": "Maximum characters in the result preview per tool call",
+          "maximum": 65024,
           "minimum": 1,
           "title": "Max Result Chars",
           "type": "integer"
