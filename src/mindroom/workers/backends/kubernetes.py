@@ -416,6 +416,7 @@ class KubernetesWorkerBackend:
                     state_scope_worker_key=spec.state_scope_worker_key,
                     resource_profile=spec.resource_profile,
                     sandbox=spec.sandbox,
+                    sandbox_agent_name=spec.sandbox_agent_name,
                     recreate=replacing_stale_worker,
                 )
                 startup_triggered = should_restart or recreated
@@ -993,6 +994,7 @@ class KubernetesWorkerBackend:
                 state_scope_worker_key=state_scope_worker_key,
                 resource_profile=resource_profile,
                 sandbox=sandbox,
+                sandbox_agent_name=annotations.get(resources.ANNOTATION_SANDBOX_AGENT_NAME),
             )
         except WorkerBackendError:
             logger.warning(
@@ -1030,6 +1032,7 @@ class KubernetesWorkerBackend:
                 state_scope_worker_key=resources.parse_state_scope_worker_key_annotation(annotations),
                 resource_profile=resources.parse_resource_profile_annotation(annotations),
                 sandbox=resources.parse_sandbox_annotation(annotations),
+                sandbox_agent_name=annotations.get(resources.ANNOTATION_SANDBOX_AGENT_NAME),
             )
         except WorkerBackendError:
             logger.warning(
@@ -1128,6 +1131,7 @@ class KubernetesWorkerBackend:
             resolved_agent_policies=launch.agent_policies,
             create_shared=create_shared,
             sandbox=spec.sandbox,
+            sandbox_agent_name=spec.sandbox_agent_name,
         )
 
     def _plan_shared_directory_mounts(

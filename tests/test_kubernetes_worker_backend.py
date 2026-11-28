@@ -22,13 +22,14 @@ from functools import cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import MethodType, SimpleNamespace
-from typing import TYPE_CHECKING, Any, Self, cast
+from typing import TYPE_CHECKING, Any, Literal, Self, cast
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config, load_config
 from mindroom.constants import (
     DEFAULT_WORKER_GRANTABLE_CREDENTIALS,
@@ -8642,28 +8643,46 @@ def test_kubernetes_sandbox_mount_dir_refuses_missing_file_and_symlink(tmp_path:
     assert apps_api.created_bodies == []
 
 
-def test_kubernetes_sandbox_reconcile_preserves_sandbox_and_blocks_extra_label(tmp_path: Path) -> None:
+@pytest.mark.parametrize("scope", ["user_agent", "user"])
+def test_kubernetes_sandbox_reconcile_preserves_sandbox_and_blocks_extra_label(
+    tmp_path: Path,
+    scope: Literal["user_agent", "user"],
+) -> None:
     """Reconciliation preserves sandbox mounts/labels via annotation, and extra_labels cannot forge the label."""
     storage_root = tmp_path / "storage"
     (storage_root / "agents" / "general" / "workspace" / "sub").mkdir(parents=True)
+    (storage_root / "agents" / "other" / "workspace" / "sub").mkdir(parents=True)
+    config = Config(agents={name: AgentConfig(display_name=name, worker_scope=scope) for name in ("general", "other")})
     runtime_paths = resolve_primary_runtime_paths(config_path=Path("config.yaml"), storage_path=storage_root)
     backend, apps_api, _core_api = _backend(
         runtime_paths=runtime_paths,
         reconcile_pod_templates=True,
+        applied_config=config,
     )
     with pytest.raises(WorkerBackendError, match=r"must not set mindroom\.ai/worker-sandbox"):
         replace(backend.config, extra_labels={"mindroom.ai/tenant": "test", LABEL_WORKER_SANDBOX: "true"})
 
-    user_agent_key = "v1:tenant-123:user_agent:@alice:example.org:general"
+    state_key = f"v1:tenant-123:{scope}:@alice:example.org"
+    if scope == "user_agent":
+        state_key += ":general"
     sandbox = WorkerSandboxConfig(mount_dir="sub", mount_read_only=True)
-    sandbox_key = named_worker_key(user_agent_key, "f" * 32)
+    make_worker_key = subagent_worker_key if scope == "user" else named_worker_key
+    sandbox_key = make_worker_key(state_key, "f" * 32)
     spec = WorkerSpec(
         sandbox_key,
         private_agent_names=frozenset(),
-        state_scope_worker_key=user_agent_key,
+        state_scope_worker_key=state_key,
         sandbox=sandbox,
+        sandbox_agent_name="general" if scope == "user" else None,
         mirror_grantable_credentials=False,
     )
+    if scope == "user":
+        with pytest.raises(WorkerBackendError, match="single agent workspace"):
+            backend._plan_workspace_mounts(
+                replace(spec, sandbox_agent_name=None),
+                _launch_of(backend),
+                create_shared=False,
+            )
     handle = backend.ensure_worker(spec, now=10.0)
     deployment = apps_api.deployments[handle.worker_id]
     deployment.spec.replicas = 0

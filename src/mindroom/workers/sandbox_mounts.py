@@ -119,6 +119,7 @@ def resolve_worker_sandbox_mount(
     private_agent_names: frozenset[str] | None,
     config: Config | None,
     sandbox: WorkerSandboxConfig,
+    sandbox_agent_name: str | None = None,
     validate: bool = True,
 ) -> Path | None:
     """Return the storage-relative mount path for ``sandbox`` (None for empty scratch), validating on disk."""
@@ -131,6 +132,7 @@ def resolve_worker_sandbox_mount(
         worker_key,
         policies,
         private_agent_names=private_agent_names or frozenset(),
+        user_scope_agent_name=sandbox_agent_name,
     )
     try:
         target_rel, _ = resolve_sandbox_mount_target(

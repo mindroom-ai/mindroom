@@ -479,6 +479,7 @@ def sandbox_mount_relative_path(
     private_agent_names: frozenset[str] | None,
     config: Config | None,
     sandbox: WorkerSandboxConfig,
+    sandbox_agent_name: str | None = None,
     validate: bool = True,
 ) -> Path | None:
     """Return the storage-relative mount path for ``sandbox`` (None for empty scratch), validating on disk."""
@@ -489,6 +490,7 @@ def sandbox_mount_relative_path(
             private_agent_names=private_agent_names,
             config=config,
             sandbox=sandbox,
+            sandbox_agent_name=sandbox_agent_name,
             validate=validate,
         )
     except ValueError as exc:

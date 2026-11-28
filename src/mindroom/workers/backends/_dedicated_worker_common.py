@@ -186,6 +186,7 @@ def _scoped_workspaces(
     storage_root: Path,
     private_agent_names: frozenset[str] | None,
     resolved_agent_policies: Mapping[str, ResolvedAgentPolicy],
+    sandbox_agent_name: str | None,
 ) -> tuple[Path, ...]:
     scope = resolved_worker_key_scope(worker_key)
     if scope is None:
@@ -205,6 +206,7 @@ def _scoped_workspaces(
         worker_key,
         resolved_agent_policies,
         private_agent_names=private_agent_names or frozenset(),
+        user_scope_agent_name=sandbox_agent_name,
     )
     if not workspaces and scope != "user":
         msg = f"Unsupported worker key for scoped storage mounts: {worker_log_id(worker_key)}"
@@ -254,6 +256,7 @@ def plan_scoped_workspace_mounts(
     resolved_agent_policies: Mapping[str, ResolvedAgentPolicy],
     create_shared: bool = False,
     sandbox: WorkerSandboxConfig | None = None,
+    sandbox_agent_name: str | None = None,
 ) -> tuple[ScopedWorkspaceMount, ...]:
     """Return the workspaces one dedicated worker mounts, at their canonical paths.
 
@@ -270,6 +273,7 @@ def plan_scoped_workspace_mounts(
         storage_root=storage_root,
         private_agent_names=private_agent_names,
         resolved_agent_policies=resolved_agent_policies,
+        sandbox_agent_name=sandbox_agent_name if sandbox is not None else None,
     )
     if sandbox is not None:
         return _plan_sandbox_workspace_mounts(

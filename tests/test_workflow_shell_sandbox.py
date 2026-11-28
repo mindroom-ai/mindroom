@@ -13,6 +13,7 @@ import pytest
 import pytest_asyncio
 
 from mindroom import workflow as sdk
+from mindroom.config.agent import AgentPrivateConfig
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_system.progress import report_tool_metadata
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -119,7 +120,16 @@ def _shell_call(cmd: str, **kwargs: object) -> dict[str, object]:
 
 
 def _persisted_lock(db: WorkflowRunStore, run_id: str, name: str) -> WorkflowRunWorker | None:
-    return db.admit_run_worker(run_id, name, 0, owner_scope="", resource_profile=None, sandbox_json=None, commit=False)
+    return db.admit_run_worker(
+        run_id,
+        name,
+        0,
+        owner_scope="",
+        workspace_root="",
+        resource_profile=None,
+        sandbox_json=None,
+        commit=False,
+    )
 
 
 def test_sdk_shell_forwarding_and_legacy_digest_identity(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -271,6 +281,7 @@ async def test_restart_resume_persisted_worker_lock_order_independence_and_tampe
         assert _persisted_lock(stack.store, stack.run_id, "unrelated") is None
         lock = _persisted_lock(stack.store, stack.run_id, "box")
         assert lock is not None
+        assert lock.workspace_root == "agents/watcher/workspace"
         assert (lock.resource_profile, lock.sandbox_json) == ("small", '{"mount_dir":"repo","mount_read_only":true}')
         assert requests1[-1]["request"].sandbox is True
 
@@ -349,12 +360,61 @@ async def test_restart_resume_persisted_worker_lock_order_independence_and_tampe
             with pytest.raises(NodeFailed) as exc_info:
                 await stack.result(f"@{idx}", "tool", _shell_call("x", worker="box"))
             assert exc_info.value.kind == "failed"
+        with stack.store.write_transaction() as conn:
+            conn.execute(
+                "UPDATE workflow_run_workers SET workspace_root = '', resource_profile = ? "
+                "WHERE run_id = ? AND worker_name = 'box'",
+                (lock.resource_profile, stack.run_id),
+            )
+        with pytest.raises(NodeFailed, match="different workspace"):
+            await stack.result("@6", "tool", _shell_call("x", worker="box"))
         assert len(backend2.specs) == before
 
         # Verify store.prune() cascades deletion of workflow_run_workers via ON DELETE CASCADE.
         await stack.engine.end_run(stack.store.get_run(stack.run_id), WorkflowRunState.COMPLETED, None)
         assert stack.store.prune("2999-01-01T00:00:00Z") == 1
         assert _persisted_lock(stack.store, stack.run_id, "box") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_private_root", [None, "moved"], ids=["shared", "different-private-root"])
+async def test_resumed_named_worker_refuses_workspace_change(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    new_private_root: str | None,
+) -> None:
+    """A flagless follow-up must refuse a different workspace even when both mount targets exist."""
+
+    def use_private_workspace(private: AgentPrivateConfig) -> None:
+        ctx = stack.context
+        watcher = ctx.config.agents["watcher"].model_copy(update={"worker_scope": None, "private": private})
+        cfg = ctx.config.model_copy(update={"agents": {**ctx.config.agents, "watcher": watcher}})
+        stack.context = stack.resolver.context = replace(ctx, config=cfg)
+        root = shared_storage_root(ctx.runtime_paths.storage_root)
+        key = resolve_worker_key("user_agent", ctx.execution_identity, agent_name="watcher")
+        assert key is not None
+        (workspace,) = visible_workspace_roots(
+            root,
+            key,
+            cfg.get_agent_policies(),
+            private_agent_names=frozenset({"watcher"}),
+        )
+        (workspace / "repo").mkdir(parents=True, exist_ok=True)
+
+    with _k8s_shell_harness(stack, monkeypatch) as (backend, _, _):
+        use_private_workspace(AgentPrivateConfig(per="user_agent"))
+        await stack.result("@0", "tool", _shell_call("init", worker="box", mount_dir="repo"))
+        await stack.engine.end_run(stack.store.get_run(stack.run_id), WorkflowRunState.INTERRUPTED, "restart")
+        await _wait_retired(backend, {backend.specs[0].worker_key})
+
+    await stack.restart()
+    with _k8s_shell_harness(stack, monkeypatch) as (backend, requests, _):
+        if new_private_root is not None:
+            use_private_workspace(AgentPrivateConfig(per="user_agent", root=new_private_root))
+        await stack.resume(stack.run_id)
+        with pytest.raises(NodeFailed, match="different workspace"):
+            await stack.result("@1", "tool", _shell_call("check", worker="box"))
+        assert backend.specs == requests == []
 
 
 @pytest.mark.asyncio

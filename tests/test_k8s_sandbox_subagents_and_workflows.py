@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import threading
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
@@ -91,6 +92,7 @@ from mindroom.tool_system.worker_routing import (
     ResolvedWorkerTarget,
     ToolExecutionIdentity,
     agent_workspace_root_path,
+    resolve_worker_key,
     serialize_tool_execution_identity,
     subagent_worker_key,
     worker_root_path,
@@ -105,6 +107,7 @@ from mindroom.workers.named import NamedWorkerError, named_worker_call, resolve_
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION
 from mindroom.workers.runtime import idle_worker_cleanup_owner
+from mindroom.workers.sandbox_mounts import resolve_worker_sandbox_mount
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.models import WorkflowRunState
@@ -113,8 +116,8 @@ from mindroom.workflow_runs.store import SupersededAttemptError
 from tests.access_schema_support import with_responder_access
 from tests.conftest import bind_runtime_paths
 from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, default_delegation_executor
-from tests.fakes.scripted_model import Await, ScriptedModel, answer
-from tests.test_kubernetes_worker_backend import _named_backend, _named_spec
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.test_kubernetes_worker_backend import _backend, _named_backend, _named_spec
 from tests.test_kubernetes_worker_backend import _spec as _k8s_spec
 from tests.tool_job_helpers import tool_job_journal
 from tests.workflow_helpers import NodeFailed, workflow_stack
@@ -123,6 +126,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping
     from pathlib import Path
 
+    from mindroom.workers.protocol import ExecuteRequest
     from tests.workflow_helpers import WorkflowStack
 
 _K8S_ENV = {
@@ -440,16 +444,16 @@ def test_sandbox_persona_and_profile_tool_skill_knowledge_enforcement(tmp_path: 
     assert no_tools_err is not None
     assert "no worker-routed sandbox tools" in no_tools_err
 
-    shared_err = validate_sandbox_execution(
-        caller_name="shared_agent",
-        child_name="shared_agent",
-        config=cfg,
-        runtime_paths=paths,
-        execution_identity=_identity("shared_agent"),
-        sandbox=WorkerSandboxConfig(mount_dir="repo"),
-    )
-    assert shared_err is not None
-    assert "single agent workspace" in shared_err
+    key = resolve_worker_key("user", _identity("shared_agent"), agent_name="shared_agent")
+    assert key is not None
+    with pytest.raises(ValueError, match="single agent workspace"):
+        resolve_worker_sandbox_mount(
+            storage_root=paths.storage_root,
+            worker_key=key,
+            private_agent_names=None,
+            config=cfg,
+            sandbox=WorkerSandboxConfig(mount_dir="repo"),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1265,7 +1269,7 @@ def test_workflow_sdk_agent_options_preserve_digests_and_forward_contradictions(
     }
 
 
-def _enable_sandbox_on_stack(stack: WorkflowStack) -> None:
+def _enable_sandbox_on_stack(stack: WorkflowStack, *, user_scope: bool = False) -> None:
     """Configure workflow stack's watcher agent for Kubernetes sandboxed subagents."""
     new_paths = replace(
         stack.context.runtime_paths,
@@ -1275,20 +1279,81 @@ def _enable_sandbox_on_stack(stack: WorkflowStack) -> None:
         {
             **stack.context.config.agents["watcher"].model_dump(),
             "dedicated_subagent_workers": True,
-            "worker_scope": "user_agent",
+            "delegate_to": ["watcher"],
+            "worker_scope": "user" if user_scope else "user_agent",
             "tools": ["counter", "shell", "filesystem", "workflow"],
             "worker_tools": ["shell", "filesystem"],
         },
     )
-    new_cfg = bind_runtime_paths(
-        stack.context.config.model_copy(update={"agents": {**stack.context.config.agents, "watcher": watcher}}),
-        new_paths,
-    )
+    agents = {**stack.context.config.agents, "watcher": watcher}
+    if user_scope:
+        agents["other"] = AgentConfig(display_name="Other", worker_scope="user")
+        (agent_workspace_root_path(new_paths.storage_root, "other") / "repo").mkdir(parents=True)
+    new_cfg = bind_runtime_paths(stack.context.config.model_copy(update={"agents": agents}), new_paths)
     stack.context = replace(stack.context, config=new_cfg, runtime_paths=new_paths)
     stack.runtime_paths = new_paths
     stack.engine.agents = lambda: agent_nodes.AgentRuntime(stack.jobs, new_cfg, new_paths)
     ws = agent_workspace_root_path(new_paths.storage_root, "watcher")
     (ws / "repo").mkdir(parents=True, exist_ok=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["delegate", "agent", "spawn"])
+async def test_user_scoped_sandbox_mounts_only_the_self_copy_workspace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+) -> None:
+    """Every self-copy entry point sends its own mount through the proxy to the Kubernetes Deployment."""
+    monkeypatch.setattr(agent_nodes, "RECHECK_SECONDS", 0.05)
+    monkeypatch.setattr(agent_nodes, "schedule_subagent_worker_retirement", lambda *_args: None)
+    with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack:
+        _enable_sandbox_on_stack(stack, user_scope=True)
+        cfg, paths = stack.context.config, stack.context.runtime_paths
+        backend, apps, _ = _backend(runtime_paths=paths, applied_config=cfg)
+        seen: list[str | None] = []
+
+        def record_request(*, request: ExecuteRequest, **_kwargs: object) -> str:
+            seen.append(request.base_dir)
+            return "tool-ok"
+
+        monkeypatch.setattr(sandbox_proxy_module, "lease_worker_manager", lambda *_a, **_kw: nullcontext(backend))
+        monkeypatch.setattr(sandbox_proxy_module, "execute_worker_proxy_request", record_request)
+        stack.script_agents(monkeypatch)
+        model = stack.child_script(calls(tool_call("run_shell_command", "c1", args="echo ok")), answer("child-ok"))
+        if entry == "delegate":
+            identity = _identity("watcher")
+            tools = DelegateTools(
+                "watcher",
+                paths,
+                cfg,
+                agent_workspace_root_path(paths.storage_root, "watcher"),
+                identity,
+                delegation_executor=default_delegation_executor(),
+            )
+            context = _delegate_runtime_context(cfg, paths, agent_name="watcher", execution_identity=identity)
+            with tool_runtime_context(context):
+                assert "child-ok" in await tools.run_subagent(task="Run checks", mount_dir="repo")
+        else:
+            await stack.open_jobs()
+            await stack.start()
+            if entry == "agent":
+                assert await stack.result("@0", "agent", {"prompt": "Run checks", "mount_dir": "repo"}) == "child-ok"
+            else:
+                await stack.result("@0", "session", {"name": "box", "mount_dir": "repo"}, meta={"name": "box"})
+                req = {"session": "@0", "turn": 1, "message": "Run checks"}
+                assert await stack.result("@1", "turn", req, meta={"name": "box"}) == "child-ok"
+
+        assert seen == ["agents/watcher/workspace/repo"], [
+            m.content for m in model.requests[-1].messages if m.role == "tool"
+        ]
+        (body,) = apps.created_bodies
+        mounts = body["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
+        assert [m["subPath"] for m in mounts if m.get("subPath", "").startswith("agents/")] == seen
+        if entry == "delegate":
+            await stack.engine.close()
+        else:
+            await stack.close()
 
 
 @pytest.mark.asyncio

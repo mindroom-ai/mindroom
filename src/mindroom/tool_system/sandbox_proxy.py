@@ -273,9 +273,15 @@ def _worker_route_with_sandbox(
     if spec is not None:
         # The runner launches a streamed command itself, without the runtime that a worker's setup prepares.
         streamed = tool_name == "shell" and get_call_output_stream() is not None
+        spec = _placed_worker_spec(spec, placement=placement, named=named)
         spec = replace(
-            _placed_worker_spec(spec, placement=placement, named=named),
+            spec,
             wait_for_setup=not streamed,
+            sandbox_agent_name=(
+                routing_agent_name
+                if worker_scope == "user" and spec.sandbox is not None and spec.sandbox.mount_dir is not None
+                else None
+            ),
         )
     _assert_sandbox_spec(placement, spec)
     worker_handle = None
@@ -392,6 +398,7 @@ def _ensure_route_worker(
         worker_key=state_scope_key,
         private_agent_names=private_agent_names,
         config=runtime_config,
+        sandbox_agent_name=spec.sandbox_agent_name,
         validate=True,
     )
     sandbox = named.locked_sandbox(state_scope_key) if named is not None else spec.sandbox
@@ -424,6 +431,7 @@ def _resolve_route_base_dir(
             private_agent_names=private_agent_names,
             config=runtime_config,
             sandbox=spec.sandbox,
+            sandbox_agent_name=spec.sandbox_agent_name,
             validate=False,
         )
         return sandbox_rel.as_posix() if sandbox_rel is not None else None

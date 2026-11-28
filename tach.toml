@@ -3786,6 +3786,7 @@ path = "mindroom.workflow_runs.nodes"
 depends_on = [
     "mindroom.delegation.state",
     "mindroom.tool_jobs.resources",
+    "mindroom.tool_system.worker_routing",
     "mindroom.workers.models",
     "mindroom.workers.named",
     "mindroom.workflow_runs.agent_nodes",

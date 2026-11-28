@@ -23,6 +23,7 @@ from mindroom.script_runs.store import (
     ScriptRunStoreError,
 )
 from mindroom.tool_jobs.resources import ExecutionResources, bind_execution_resources, execution_resources
+from mindroom.tool_system.worker_routing import shared_storage_root, visible_workspace_roots
 from mindroom.workers.models import SCRIPT_RESOURCE_PROFILE_NAMES
 from mindroom.workers.named import (
     LockedWorkerSpec,
@@ -399,6 +400,7 @@ def _verify_locked_worker(
     *,
     worker_name: str,
     owner_scope: str,
+    workspace_root: str,
     profile: ScriptResourceProfileName | None,
     sandbox_config: WorkerSandboxConfig | None,
     sandbox_specified: bool,
@@ -412,6 +414,9 @@ def _verify_locked_worker(
     locked_sandbox = deserialize_sandbox_config(existing.sandbox_json)
     if existing.owner_scope != owner_scope:
         msg = f"Worker '{worker_name}' belongs to a different owner scope in this run."
+        raise NamedWorkerError(msg)
+    if existing.workspace_root != workspace_root:
+        msg = f"Worker '{worker_name}' belongs to a different workspace in this run."
         raise NamedWorkerError(msg)
     return resolve_locked_worker_options(
         (locked_profile, locked_sandbox),
@@ -465,11 +470,20 @@ def _prepare_shell_worker(
             f"workflow-call:{node.run_id}:{node.key}:{node.generation}",
         )
 
+    storage_root = shared_storage_root(runtime_paths.storage_root)
+    (workspace,) = visible_workspace_roots(
+        storage_root,
+        owner_scope,
+        config.get_agent_policies(),
+        private_agent_names=private_names or frozenset(),
+    )
+    workspace_root = workspace.relative_to(storage_root).as_posix()
     persisted = engine.store.admit_run_worker(
         run.run_id,
         worker_name,
         run.epoch,
         owner_scope=owner_scope,
+        workspace_root=workspace_root,
         resource_profile=profile,
         sandbox_json=serialize_sandbox_config(sandbox_config),
         commit=commit,
@@ -481,6 +495,7 @@ def _prepare_shell_worker(
             persisted,
             worker_name=worker_name,
             owner_scope=owner_scope,
+            workspace_root=workspace_root,
             profile=profile,
             sandbox_config=sandbox_config,
             sandbox_specified=sandbox_specified,

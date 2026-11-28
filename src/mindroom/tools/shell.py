@@ -318,6 +318,21 @@ def _shell_subprocess_args(args: list[str], env: dict[str, str]) -> list[str]:
     return adjusted_args
 
 
+def _shell_log_root_writable(root: Path) -> bool:
+    """Check the workspace and any existing log directories without creating them."""
+    try:
+        for directory in (root, root / ".mindroom", root / ".mindroom" / "shell"):
+            if directory != root and not directory.exists():
+                break
+            if not directory.is_dir() or not os.access(directory, os.W_OK):
+                return False
+            if hasattr(os, "statvfs") and os.statvfs(directory).f_flag & getattr(os, "ST_RDONLY", 0):
+                return False
+    except OSError:
+        return False
+    return True
+
+
 def _shell_output_policies(*, allow_spill: bool) -> tuple[ShellOutputDestination | None, ShellSpillPolicy | None]:
     request = active_tool_output_file_request()
     if request is None:
@@ -607,8 +622,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 return _NO_NAMED_WORKERS_ERROR
             return None
 
-        def _background_log_policy(self) -> BackgroundLogPolicy:
-            log_root = self._resolved_workspace_dir or self._resolved_base_dir
+        def _background_log_policy(self, log_root: Path | None) -> BackgroundLogPolicy:
             if log_root is None:
                 temp_root = (
                     self._process_environ.get("TMPDIR") if self._process_environ else None
@@ -633,7 +647,9 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             *,
             bg_scope: ShellBackgroundScope | None,
             timeout: int | None,
+            log_root: Path | None,
         ) -> Callable[..., Awaitable[ShellRunResult]]:
+            background_log = self._background_log_policy(log_root) if bg_scope is not None else None
             if self._supervisor_socket is not None:
                 return functools.partial(
                     run_command_via_supervisor,
@@ -641,7 +657,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                     namespace=bg_scope.namespace if bg_scope is not None else _SHELL_NAMESPACE,
                     on_timeout="background" if bg_scope is not None else "kill",
                     max_runtime_seconds=timeout if bg_scope is not None else None,
-                    background_log=self._background_log_policy() if bg_scope is not None else None,
+                    background_log=background_log,
                 )
             if bg_scope is not None:
                 return functools.partial(
@@ -650,7 +666,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                     # Never the terminal MindRoom runs in, where a prompting command would wait forever.
                     stdin=subprocess.DEVNULL,
                     max_runtime_seconds=timeout,
-                    background_log=self._background_log_policy(),
+                    background_log=background_log,
                 )
             return functools.partial(run_foreground, stdin=subprocess.DEVNULL)
 
@@ -715,11 +731,17 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                     raise
                 return refused
             argv = _shell_subprocess_args(command_args, subprocess_env)
-            output_destination, spill_policy = _shell_output_policies(allow_spill=not mount_read_only)
+            log_root = self._resolved_workspace_dir or self._resolved_base_dir
+            read_only = mount_read_only or (log_root is not None and not _shell_log_root_writable(log_root))
+            output_destination, spill_policy = _shell_output_policies(allow_spill=not read_only)
             scope = current_shell_background_scope()
             wait_limit = default_run_timeout_seconds()
             bg_scope = scope if scope is not None and (timeout is None or timeout > wait_limit) else None
-            result = await self._command_runner(bg_scope=bg_scope, timeout=timeout)(
+            result = await self._command_runner(
+                bg_scope=bg_scope,
+                timeout=timeout,
+                log_root=None if read_only else log_root,
+            )(
                 argv=argv,
                 env=subprocess_env,
                 cwd=cwd,

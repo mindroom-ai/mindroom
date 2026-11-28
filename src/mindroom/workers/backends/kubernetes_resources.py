@@ -122,6 +122,7 @@ _ANNOTATION_PRIVATE_AGENT_NAMES = "mindroom.ai/private-agent-names"
 _ANNOTATION_STATE_SCOPE_WORKER_KEY = "mindroom.ai/state-scope-worker-key"
 _ANNOTATION_RESOURCE_PROFILE = "mindroom.ai/resource-profile"
 _ANNOTATION_SANDBOX = "mindroom.ai/worker-sandbox"
+ANNOTATION_SANDBOX_AGENT_NAME = "mindroom.ai/sandbox-agent-name"
 # The template hash this release wrote, so a template an older release rewrote after a downgrade reads as old.
 ANNOTATION_WORKSPACE_TEMPLATE_HASH = "mindroom.ai/workspace-template-hash"
 
@@ -828,6 +829,7 @@ class KubernetesResourceManager:
         state_scope_worker_key: str | None = None,
         resource_profile: str | None = None,
         sandbox: WorkerSandboxConfig | None = None,
+        sandbox_agent_name: str | None = None,
         recreate: bool = False,
     ) -> tuple[bool, bool]:
         """Create-or-patch one worker Deployment, recreating it for pod-template drift or when asked.
@@ -846,6 +848,7 @@ class KubernetesResourceManager:
             state_scope_worker_key=state_scope_worker_key,
             resource_profile=resource_profile,
             sandbox=sandbox,
+            sandbox_agent_name=sandbox_agent_name,
         )
         desired_metadata = cast("dict[str, object]", manifest.get("metadata", {}))
         ssh = cast("dict[str, str]", desired_metadata["labels"]).get(LABEL_TAILNET_SSH) == "true"
@@ -1267,6 +1270,7 @@ class KubernetesResourceManager:
         state_scope_worker_key: str | None = None,
         resource_profile: str | None = None,
         sandbox: WorkerSandboxConfig | None = None,
+        sandbox_agent_name: str | None = None,
     ) -> bool:
         """Return whether one Deployment's recorded pod template differs from the one ``launch`` renders."""
         workspace_mounts = self._plan_workspace_mounts_for_template(
@@ -1275,6 +1279,7 @@ class KubernetesResourceManager:
             agent_policies=launch.agent_policies,
             state_scope_worker_key=state_scope_worker_key,
             sandbox=sandbox,
+            sandbox_agent_name=sandbox_agent_name,
         )
         startup_manifest_hash = self._startup_manifest_hash(
             worker_key=worker_key,
@@ -1449,6 +1454,7 @@ class KubernetesResourceManager:
         state_scope_worker_key: str | None = None,
         resource_profile: str | None = None,
         sandbox: WorkerSandboxConfig | None = None,
+        sandbox_agent_name: str | None = None,
     ) -> dict[str, object]:
         workspace_mounts = self._plan_workspace_mounts_for_template(
             worker_key,
@@ -1456,6 +1462,7 @@ class KubernetesResourceManager:
             agent_policies=launch.agent_policies,
             state_scope_worker_key=state_scope_worker_key,
             sandbox=sandbox,
+            sandbox_agent_name=sandbox_agent_name,
         )
         startup_manifest_hash = self.write_startup_manifest(
             worker_key=worker_key,
@@ -1510,6 +1517,10 @@ class KubernetesResourceManager:
             )
         else:
             desired_annotations.pop(_ANNOTATION_SANDBOX, None)
+        if sandbox is not None and sandbox_agent_name is not None:
+            desired_annotations[ANNOTATION_SANDBOX_AGENT_NAME] = sandbox_agent_name
+        else:
+            desired_annotations.pop(ANNOTATION_SANDBOX_AGENT_NAME, None)
         metadata["annotations"] = desired_annotations
 
         return {
@@ -1867,6 +1878,7 @@ class KubernetesResourceManager:
         agent_policies: Mapping[str, ResolvedAgentPolicy],
         state_scope_worker_key: str | None,
         sandbox: WorkerSandboxConfig | None = None,
+        sandbox_agent_name: str | None = None,
     ) -> tuple[ScopedWorkspaceMount, ...]:
         if sandbox is not None and sandbox.mount_dir is not None and self.config.runtime_class_name is not None:
             raise WorkerBackendError(sandbox_mount_dir_runtime_class_refusal(self.config.runtime_class_name))
@@ -1877,6 +1889,7 @@ class KubernetesResourceManager:
             private_agent_names=private_agent_names,
             resolved_agent_policies=agent_policies,
             sandbox=sandbox,
+            sandbox_agent_name=sandbox_agent_name,
         )
 
     def _workspace_storage_mounts(

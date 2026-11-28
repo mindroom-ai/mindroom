@@ -1337,6 +1337,58 @@ async def test_scoped_auto_background_untimed_streams_log_and_exits_cleanly(tmp_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("read_only", ["permissions", "log-parent", "mount", "explicit"])
+async def test_read_only_workspace_backgrounds_with_temp_log(
+    tmp_path: Path,
+    read_only: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An in-turn command survives handoff and logs in scratch without writing to its workspace."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr("mindroom.tools.shell.tempfile.gettempdir", lambda: str(scratch))
+    paths = _make_runtime_paths(tmp_path, process_env={"MINDROOM_SANDBOX_RUNNER_MODE": "1"})
+    tool = shell_tools()(base_dir=workspace, runtime_paths=paths, in_sandbox_request=True)
+    log_parent = workspace / ".mindroom" if read_only == "log-parent" else workspace
+    log_parent.mkdir(exist_ok=True)
+    if read_only in {"permissions", "log-parent"}:
+        if os.geteuid() == 0:
+            pytest.skip("root ignores directory permissions")
+        log_parent.chmod(0o555)
+    if read_only == "mount":
+        statvfs = os.statvfs
+        monkeypatch.setattr(
+            os,
+            "statvfs",
+            lambda path: SimpleNamespace(f_flag=os.ST_RDONLY) if path == workspace else statvfs(path),
+        )
+
+    try:
+        with (
+            patch("mindroom.shell.policy._DEFAULT_RUN_TIMEOUT_SECONDS", 0.2),
+            patch("mindroom.tools.shell._shell_output_policies", wraps=_shell_output_policies) as output_policies,
+        ):
+            async with shell_background_scope() as scope:
+                receipt = await tool.functions["run_shell_command"](
+                    "echo before; sleep 0.5; echo after",
+                    mount_read_only=True if read_only == "explicit" else None,
+                )
+                assert scope.had_backgrounded
+                assert isinstance(receipt, str)
+                _, log = _parse_background_receipt(receipt)
+                log_path = Path(log)
+                assert log_path.parent == scratch / f"mindroom-shell-logs-{os.getuid()}"
+                log_text = await _wait_for_log_marker(log_path, "[MindRoom: exited with code 0]")
+                assert log_text == "before\nafter\n\n[MindRoom: exited with code 0]\n"
+            output_policies.assert_called_once_with(allow_spill=False)
+        assert list(workspace.rglob("*")) == ([log_parent] if read_only == "log-parent" else [])
+    finally:
+        log_parent.chmod(0o755)
+
+
+@pytest.mark.asyncio
 async def test_scoped_short_timeout_kills_inline_without_backgrounding(tmp_path: Path) -> None:
     """A scoped command with timeout <= wait limit is killed inline rather than backgrounded."""
     workspace, fn = _workspace_shell_entrypoint(tmp_path)

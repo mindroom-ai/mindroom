@@ -81,6 +81,7 @@ class WorkflowRunWorker:
     run_id: str
     worker_name: str
     owner_scope: str
+    workspace_root: str
     resource_profile: str | None
     sandbox_json: str | None
     created_at: str
@@ -570,6 +571,7 @@ class WorkflowRunStore:
         epoch: int,
         *,
         owner_scope: str,
+        workspace_root: str,
         resource_profile: str | None,
         sandbox_json: str | None,
         commit: bool = True,
@@ -587,15 +589,16 @@ class WorkflowRunStore:
                 run_id,
                 worker_name,
                 owner_scope,
+                workspace_root,
                 resource_profile,
                 sandbox_json,
                 utc_timestamp(),
             )
             connection.execute(
                 "INSERT INTO workflow_run_workers "
-                "(run_id, worker_name, owner_scope, resource_profile, sandbox_json, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (created.run_id, created.worker_name, owner_scope, resource_profile, sandbox_json, created.created_at),
+                "(run_id, worker_name, owner_scope, workspace_root, resource_profile, sandbox_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (run_id, worker_name, owner_scope, workspace_root, resource_profile, sandbox_json, created.created_at),
             )
             return created
 
@@ -982,6 +985,7 @@ _SCHEMA_STATEMENTS = (
         run_id TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
         worker_name TEXT NOT NULL,
         owner_scope TEXT NOT NULL,
+        workspace_root TEXT NOT NULL,
         resource_profile TEXT,
         sandbox_json TEXT,
         created_at TEXT NOT NULL,
@@ -993,7 +997,7 @@ _SCHEMA_STATEMENTS = (
 
 def _select_run_worker(connection: sqlite3.Connection, run_id: str, worker_name: str) -> WorkflowRunWorker | None:
     row = connection.execute(
-        "SELECT run_id, worker_name, owner_scope, resource_profile, sandbox_json, created_at "
+        "SELECT run_id, worker_name, owner_scope, workspace_root, resource_profile, sandbox_json, created_at "
         "FROM workflow_run_workers WHERE run_id = ? AND worker_name = ?",
         (run_id, worker_name),
     ).fetchone()

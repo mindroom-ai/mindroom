@@ -232,6 +232,7 @@ def validate_sandbox_execution(  # noqa: PLR0911
                 private_agent_names=worker_target.private_agent_names,
                 config=config,
                 sandbox=sandbox,
+                sandbox_agent_name=child_name,
             )
         except ValueError as exc:
             return f"Cannot delegate: {exc}"

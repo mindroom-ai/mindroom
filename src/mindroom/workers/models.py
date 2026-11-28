@@ -123,6 +123,8 @@ class WorkerSpec:
     resource_profile: ScriptResourceProfileName | None = None
     sandbox: WorkerSandboxConfig | None = None
     wait_for_setup: bool = field(default=True, compare=False)
+    # The authorized self-copy agent when mount_dir needs to narrow a shared user scope.
+    sandbox_agent_name: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

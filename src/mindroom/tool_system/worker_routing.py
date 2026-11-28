@@ -792,12 +792,14 @@ def visible_workspace_roots(
     policies: Mapping[str, ResolvedAgentPolicy],
     *,
     private_agent_names: frozenset[str],
+    user_scope_agent_name: str | None = None,
 ) -> tuple[Path, ...]:
     """Return the canonical workspaces one worker key may mount and work in.
 
     Workers see only workspaces, never the state roots or private scopes around them.
     A ``user`` key is a per-requester workstation that sees every ``worker_scope: user``
-    agent's workspace, private ones below its own scope. A ``user_agent`` key of an
+    agent's workspace, private ones below its own scope, unless narrowed to one
+    authorized ``user_scope_agent_name``. A ``user_agent`` key of an
     agent in ``private_agent_names`` sees only that private workspace, so a stale
     policy never widens it to the shared one.
     """
@@ -813,6 +815,7 @@ def visible_workspace_roots(
             else agent_workspace_root_path(base_storage_path, agent_name)
             for agent_name, policy in sorted(policies.items())
             if policy.effective_execution_scope == "user"
+            and (user_scope_agent_name is None or agent_name == user_scope_agent_name)
         )
     agent_name = worker_key_agent_name(worker_key) if scope is not None else None
     if agent_name is None:
