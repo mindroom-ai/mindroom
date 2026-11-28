@@ -32,7 +32,7 @@ from mindroom.history.message_content import has_in_turn_fallback
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.replay import HistorySummaryBudgetError, scope_visible_runs
 from mindroom.history.request_size import request_sizer
-from mindroom.history.runtime import log_tool_output_pruning, run_scope_compaction_with_lifecycle
+from mindroom.history.runtime import run_scope_compaction_with_lifecycle
 from mindroom.history.storage import new_scope_session, read_fold_basis, read_scope_state, update_pruned_tool_outputs
 from mindroom.history.summarizer import load_summarizer, summarize_runs
 from mindroom.history.summary_fork import SummaryFork, holds_fold_basis, remember_fork_frame, warm_frame_key
@@ -49,6 +49,7 @@ from mindroom.history.tool_pruning import (
     can_prune_tool_outputs,
     is_prunable_tool_output,
     live_tool_output_ids,
+    log_tool_output_pruning,
     select_mid_turn_tier1_prune_ids,
     tier1_pruning_avoids_compaction,
 )
@@ -346,25 +347,24 @@ async def _prune_before_fold(
         allows_prefix_mutation=before.cache.allows_prefix_mutation,
     ):
         return False
-    await run_session_storage_operation(
-        lambda: store,
-        partial(
-            update_pruned_tool_outputs,
-            session=session,
-            add_ids=ids,
-            live_ids=live_tool_output_ids(visible_runs),
-        ),
-    )
+    live_ids = live_tool_output_ids(visible_runs)
+    update = partial(update_pruned_tool_outputs, session=session, add_ids=ids, live_ids=live_ids)
+    try:
+        await run_session_storage_operation(lambda: store, update)
+    except Exception:
+        logger.warning("Could not persist mid-turn tool output pruning", run_id=state.record.run_id, exc_info=True)
+        return False
     state.messages[:] = messages
     state.request_template = replace(state.request_template, native_compaction=None)
     scope = owner_scope(session)
     remember_fork_frame(warm_frame_key(store.path, scope, session.session_id), trial_request)
     log_tool_output_pruning(
         "Tier-1 mid-turn tool output pruning avoided LLM compaction",
-        scope,
+        scope.key,
         len(ids),
-        before,
-        trial,
+        before.tokens,
+        trial.tokens,
+        before.cache,
     )
     return True
 

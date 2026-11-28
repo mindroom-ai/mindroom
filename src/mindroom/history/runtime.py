@@ -54,6 +54,7 @@ from mindroom.history.tool_pruning import (
     PRUNED_TOOL_OUTPUT_VERSION,
     can_prune_tool_outputs,
     live_tool_output_ids,
+    log_tool_output_pruning,
     select_cold_turn_prune_ids,
     select_pre_reply_tier1_prune_ids,
     tier1_pruning_avoids_compaction,
@@ -263,25 +264,6 @@ async def _size_tier1_trial(
     return trial, replace(decision, reason="pruned_tool_outputs")
 
 
-def log_tool_output_pruning(
-    event: str,
-    scope: HistoryScope,
-    pruned_count: int,
-    before: RequestSize,
-    after: RequestSize,
-) -> None:
-    """Report effective pruning, without logging any tool output."""
-    logger.info(
-        event,
-        scope=scope.key,
-        pruned_count=pruned_count,
-        before_tokens=before.tokens,
-        after_tokens=after.tokens,
-        cache_status=before.cache.status,
-        cache_reason=before.cache.reason,
-    )
-
-
 @dataclass(frozen=True, slots=True)
 class _SizedScopeReplay:
     request: ModelRequest
@@ -341,7 +323,14 @@ async def _size_scope_replay(
         pruned = await persist(ids)
         probe_request = request(history=project(), native=native_history)
         sized = await asyncio.to_thread(sizer.size_after_pruning, *sizing_basis, probe_request)
-        log_tool_output_pruning("Cold-turn tool output pruning", scope_context.scope, len(ids), request_size, sized)
+        log_tool_output_pruning(
+            "Cold-turn tool output pruning",
+            scope_context.scope.key,
+            len(ids),
+            request_size.tokens,
+            sized.tokens,
+            request_size.cache,
+        )
         request_size = sized
     summary_tokens = await asyncio.to_thread(estimate_summary_tokens, session, sizer.model)
     decide = partial(
@@ -380,10 +369,11 @@ async def _size_scope_replay(
             sized, compaction_decision = trial
             log_tool_output_pruning(
                 "Tier-1 pre-compaction tool output pruning avoided LLM compaction",
-                scope_context.scope,
+                scope_context.scope.key,
                 len(ids),
-                request_size,
-                sized,
+                request_size.tokens,
+                sized.tokens,
+                request_size.cache,
             )
             return _SizedScopeReplay(trial_request, trial_native, sized, compaction_decision)
     return _SizedScopeReplay(probe_request, native_history, request_size, compaction_decision)

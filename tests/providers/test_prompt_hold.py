@@ -745,14 +745,14 @@ async def test_dropping_a_hold_preserves_reported_sizing_but_not_its_anchor(conv
     local = sizer.model.request_tokens(replace(request, prompt_hold=None))
     held = sizer.model.request_tokens(request)
     assert held > local
-    size = RequestSize(held + 1000, reported=True, anchor_index=3, answered_at=time.time())
+    size = RequestSize(held + 1000, reported=True, anchor_index=3)
 
     def decide(*, request_tokens: int) -> CompactionDecision:
         return CompactionDecision(mode="none", reason="auto_disabled", request_tokens=request_tokens)
 
     fresh, decision = await _sized_without_held_updates(sizer, request, size, decide, local + 1000)
     assert fresh == RequestSize(local + 1000, reported=True)
-    assert (fresh.anchor_index, fresh.answered_at, fresh.cache.reason) == (None, None, "prefix_mismatch")
+    assert (fresh.anchor_index, fresh.cache.reason) == (None, "prefix_mismatch")
     assert decision.request_tokens == fresh.tokens
     assert not conversation.path.exists()
 

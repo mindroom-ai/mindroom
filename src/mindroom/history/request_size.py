@@ -65,13 +65,12 @@ class RequestSize:
     """Size and cache assessment for one request.
 
     ``reported`` means the count uses provider usage, even if adjusted by estimated pruning savings. Only a
-    directly matching usage report sets ``anchor_index`` and its timestamp (when known) as ``answered_at``.
+    directly matching usage report sets ``anchor_index``.
     """
 
     tokens: int
     reported: bool
     anchor_index: int | None = field(default=None, compare=False)
-    answered_at: float | None = field(default=None, compare=False)
     cache: PromptCacheState = field(
         default=PromptCacheState(status=PromptCacheStatus.UNKNOWN, reason="no_history"),
         compare=False,
@@ -103,14 +102,8 @@ class RequestSizer:
         if anchor is None:
             return RequestSize(self.model.request_tokens(request), reported=False, cache=cache)
         index, reported = anchor
-        created_at = request.messages[index].created_at
-        return RequestSize(
-            reported + self.model.request_tokens(request, start=index),
-            reported=True,
-            anchor_index=index,
-            answered_at=float(created_at) if created_at is not None else None,
-            cache=cache,
-        )
+        tokens = reported + self.model.request_tokens(request, start=index)
+        return RequestSize(tokens, reported=True, anchor_index=index, cache=cache)
 
     def size_after_pruning(self, original: ModelRequest, before: RequestSize, pruned: ModelRequest) -> RequestSize:
         """Size a pruned request without crediting a lost or older usage anchor as savings."""
@@ -119,7 +112,7 @@ class RequestSizer:
             estimated_saved = max(0, self.model.request_tokens(original) - self.model.request_tokens(pruned))
             effective = max(after.tokens, before.tokens - estimated_saved)
             if effective > after.tokens:
-                return replace(after, tokens=effective, reported=True, anchor_index=None, answered_at=None)
+                return replace(after, tokens=effective, reported=True, anchor_index=None)
         return after
 
     def _anchor(self, request: ModelRequest, prefixes: Sequence[str | None], boundary: int) -> tuple[int, int] | None:

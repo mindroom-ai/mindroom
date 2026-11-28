@@ -4542,7 +4542,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.history.tool_pruning"
-depends_on = ["mindroom.llm", "mindroom.shell.spill_receipt"]
+depends_on = ["mindroom.llm", "mindroom.logging_config", "mindroom.shell.spill_receipt"]
 visibility = [
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.native",

@@ -1,8 +1,5 @@
 # ruff: noqa: D100, B018, F821
 # Names vulture would otherwise report as unused (tests/test_vulture_whitelist.py keeps every entry needed); each comment names where vulture reported it.
-answered_at  # Reported-size anchor timestamp (src/mindroom/history/request_size.py)
-warm_remaining_seconds  # Prompt-cache interval evidence (src/mindroom/llm/prompt_cache.py)
-cold_remaining_seconds  # Prompt-cache interval evidence (src/mindroom/llm/prompt_cache.py)
 _.validate_personal_rooms  # Pydantic model validator (src/mindroom/config/main.py)
 _.validate_personal_agent_templates  # Pydantic model validator (src/mindroom/config/main.py)
 _.validate_budgets  # Pydantic model validator (src/mindroom/config/main.py)

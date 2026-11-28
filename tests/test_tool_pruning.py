@@ -573,8 +573,8 @@ async def test_cold_pruning_preserves_reported_budget_for_replay_fitting_without
     assert (final.replay_plan.mode, final.replay_plan.num_history_runs) == ("limited", 1)
     size = prepared.request_size
     assert size is not None
-    assert (size.tokens, size.reported, size.anchor_index, size.answered_at) == (9716, True, None, None)
-    assert (size.cache.status, size.cache.anchor_index) == (PromptCacheStatus.COLD, None)
+    assert (size.tokens, size.reported, size.anchor_index) == (9716, True, None)
+    assert size.cache.status is PromptCacheStatus.COLD
 
 
 @pytest.mark.asyncio
@@ -621,8 +621,9 @@ class _NativeRoute:
 
 
 @pytest.mark.asyncio
-async def test_native_owner_and_sticky_projection_never_overlap(tmp_path: Path) -> None:
-    """An active native checkpoint skips cold pruning, and active marks keep future requests portable."""
+@pytest.mark.parametrize("version", [_VERSION, _VERSION + 1], ids=["active mark", "future mark"])
+async def test_native_owner_and_sticky_projection_never_overlap(tmp_path: Path, version: int) -> None:
+    """An active native checkpoint skips cold pruning, and only active marks disable native compaction."""
     scope = _scope(tmp_path, age=400)
     scope.model.native_history_route = _NativeRoute()
     first = await scope.prepare()
@@ -631,10 +632,10 @@ async def test_native_owner_and_sticky_projection_never_overlap(tmp_path: Path) 
     assert not read_scope_state(scope.reload()).pruned_tool_outputs
 
     session = scope.reload()
-    update_pruned_tool_outputs(scope.store, session=session, add_ids=["a"])
+    scope.store.update_metadata(session, lambda metadata: with_pruned_tool_outputs(metadata, {"a": version}))
     second = await scope.prepare()
     assert second.native_history is not None
-    assert second.native_history.native_compaction is None
+    assert (second.native_history.native_compaction is None) is (version == _VERSION)
     assert second.native_history.portable_replay
 
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from enum import StrEnum
 from math import isfinite
 from typing import TYPE_CHECKING, Literal
@@ -70,16 +70,11 @@ type PromptCacheReason = Literal[
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PromptCacheState:
-    """Cache assessment and the evidence behind it, when known."""
+    """Cache assessment for a route's policy."""
 
     status: PromptCacheStatus
     reason: PromptCacheReason
     policy: PromptCachePolicy | None = None
-    last_touched_at: float | None = None
-    age_seconds: float | None = None
-    warm_remaining_seconds: float | None = None
-    cold_remaining_seconds: float | None = None
-    anchor_index: int | None = None
 
     @property
     def is_warm(self) -> bool:
@@ -135,12 +130,7 @@ def assess_idle_prompt_cache(
     warm_age = now - earliest
     cold_age = now - last_touched_at
     if not (earliest <= last_touched_at <= now and isfinite(warm_age) and isfinite(cold_age)):
-        return PromptCacheState(
-            status=PromptCacheStatus.UNKNOWN,
-            reason="clock_skew",
-            policy=policy,
-            last_touched_at=last_touched_at,
-        )
+        return PromptCacheState(status=PromptCacheStatus.UNKNOWN, reason="clock_skew", policy=policy)
     status: PromptCacheStatus
     reason: PromptCacheReason
     if warm_age < policy.warm_ttl_seconds:
@@ -149,15 +139,7 @@ def assess_idle_prompt_cache(
         status, reason = PromptCacheStatus.COLD, "idle_expired"
     else:
         status, reason = PromptCacheStatus.EXPIRING, "expiring"
-    return PromptCacheState(
-        status=status,
-        reason=reason,
-        policy=policy,
-        last_touched_at=last_touched_at,
-        age_seconds=cold_age,
-        warm_remaining_seconds=max(0.0, policy.warm_ttl_seconds - warm_age),
-        cold_remaining_seconds=max(0.0, policy.cold_ttl_seconds - cold_age),
-    )
+    return PromptCacheState(status=status, reason=reason, policy=policy)
 
 
 def carried_answered_audio(messages: Sequence[Message], answer_index: int) -> bool:
@@ -199,7 +181,7 @@ def _assess_unanchored(
     idle = assess_idle_prompt_cache(policy, last_touched_at=latest, now=now)
     if idle.is_cold or idle.status is PromptCacheStatus.UNKNOWN:
         return idle
-    return replace(idle, status=PromptCacheStatus.UNKNOWN, reason=reason, warm_remaining_seconds=None)
+    return PromptCacheState(status=PromptCacheStatus.UNKNOWN, reason=reason, policy=policy)
 
 
 def assess_request_prompt_cache(
@@ -240,8 +222,7 @@ def assess_request_prompt_cache(
         and not answered_audio
     ):
         earliest, latest = prompt_activity_window(newest) or (None, None)
-        idle = assess_idle_prompt_cache(policy, last_touched_at=latest, earliest_touched_at=earliest, now=now)
-        return replace(idle, anchor_index=newest_index)
+        return assess_idle_prompt_cache(policy, last_touched_at=latest, earliest_touched_at=earliest, now=now)
     reason: PromptCacheReason = (
         "prefix_mismatch"
         if not answered_audio

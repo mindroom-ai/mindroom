@@ -36,24 +36,22 @@ def test_fixed_policy_rejects_unusable_retention(nominal: float) -> None:
 
 
 @pytest.mark.parametrize(
-    ("now", "status", "warm_left", "cold_left"),
+    ("now", "status", "reason"),
     [
-        (1239.0, PromptCacheStatus.WARM, 1.0, 181.0),
-        (1240.0, PromptCacheStatus.EXPIRING, 0.0, 180.0),
-        (1419.0, PromptCacheStatus.EXPIRING, 0.0, 1.0),
-        (1420.0, PromptCacheStatus.COLD, 0.0, 0.0),
+        (1239.0, PromptCacheStatus.WARM, "warm"),
+        (1240.0, PromptCacheStatus.EXPIRING, "expiring"),
+        (1419.0, PromptCacheStatus.EXPIRING, "expiring"),
+        (1420.0, PromptCacheStatus.COLD, "idle_expired"),
     ],
 )
 def test_warm_and_cold_use_opposite_ends_of_the_activity_window(
     now: float,
     status: PromptCacheStatus,
-    warm_left: float,
-    cold_left: float,
+    reason: str,
 ) -> None:
     """The twilight zone lasts until expiry is certain even for a long-running request."""
     state = assess_idle_prompt_cache(FIXED_5M_PROMPT_CACHE, earliest_touched_at=1000, last_touched_at=1060, now=now)
-    assert (state.status, state.warm_remaining_seconds, state.cold_remaining_seconds) == (status, warm_left, cold_left)
-    assert state.age_seconds == now - 1060
+    assert (state.status, state.reason, state.policy) == (status, reason, FIXED_5M_PROMPT_CACHE)
     assert state.is_warm is (status is PromptCacheStatus.WARM)
     assert state.is_cold is (status is PromptCacheStatus.COLD)
     assert state.should_preserve_prefix is not state.is_cold
@@ -113,7 +111,7 @@ def test_memory_reload_does_not_mask_expiry_and_token_estimates_do_not_mask_warm
     sizer = RequestSizer(model, "openai")
     size = sizer.size(request, now=1100)
     assert not size.reported
-    assert (size.cache.status, size.cache.anchor_index) == (PromptCacheStatus.WARM, 2)
+    assert size.cache.status is PromptCacheStatus.WARM
     changed = replace(request, messages=(Message(role="system", content="Reloaded memory"), *request.messages[1:]))
     recent = sizer.size(changed, now=1359).cache
     assert (recent.status, recent.reason) == (PromptCacheStatus.UNKNOWN, "prefix_mismatch")
@@ -168,6 +166,7 @@ def test_an_override_disables_even_an_exact_anchor() -> None:
         ("ollama", {"keep_alive": 30, "request_params": {"keep_alive": True}}, None),
         ("ollama", {"keep_alive": "0"}, None),
         ("ollama", {"keep_alive": "0s"}, None),
+        ("ollama", {"keep_alive": "-0s"}, None),
         ("ollama", {"keep_alive": -1}, ELASTIC_PROMPT_CACHE),
         ("ollama", {"keep_alive": "1h30m"}, PromptCachePolicy.fixed(5400)),
         ("ollama", {"keep_alive": 60}, PromptCachePolicy.fixed(60)),

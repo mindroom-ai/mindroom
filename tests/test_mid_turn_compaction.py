@@ -2119,10 +2119,30 @@ def _ping() -> str:
     return "pong"
 
 
+@pytest.fixture
+def guard(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
+    def fail(*_args: object, **_kwargs: object) -> Never:
+        msg = "Cannot write pruning marks"
+        raise sqlite3.OperationalError(msg)
+
+    if request.param == "mark write failure":
+        monkeypatch.setattr(mid_turn_compaction, "update_pruned_tool_outputs", fail)
+    return str(request.param)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "guard",
-    ["", "strict prefix", "in-turn fallback", "explicit compact_context", "reported over limit", "projected media"],
+    [
+        "",
+        "strict prefix",
+        "in-turn fallback",
+        "explicit compact_context",
+        "reported over limit",
+        "projected media",
+        "mark write failure",
+    ],
+    indirect=True,
 )
 async def test_mid_turn_tier1_prunes_only_stored_results_and_skips_guarded_turns(
     tmp_path: Path,

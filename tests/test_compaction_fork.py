@@ -352,7 +352,7 @@ async def test_guidance_retry_stream_skips_retry_when_caller_retries() -> None:
     assert (turn.content, len(retry_inner.requests)) == ("recovered", 2)
 
 
-def test_request_size_exposes_anchor_index_and_answered_at() -> None:
+def test_request_size_exposes_usage_anchor_index() -> None:
     model = ScriptedModel([])
     sizer = RequestSizer(model, "openai")
     first = ModelRequest(messages=(*_SYS, _msg("user", "Hi")))
@@ -362,10 +362,10 @@ def test_request_size_exposes_anchor_index_and_answered_at() -> None:
     )
 
     anchored = sizer.size(later)
-    assert (anchored.reported, anchored.anchor_index, anchored.answered_at) == (True, 2, float(_TS + 123))
+    assert (anchored.reported, anchored.anchor_index) == (True, 2)
     assert anchored == RequestSize(1_200 + model.request_tokens(later, start=2), reported=True)
     unanchored = sizer.size(first)
-    assert (unanchored.reported, unanchored.anchor_index, unanchored.answered_at) == (False, None, None)
+    assert (unanchored.reported, unanchored.anchor_index) == (False, None)
 
 
 def test_execution_plan_exposes_compaction_context_window(tmp_path: Path) -> None:

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.history.replay import current_summary_text
 from mindroom.history.summary_message import compaction_summary_message
-from mindroom.history.tool_pruning import is_prunable_tool_output
+from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION, is_prunable_tool_output
 from mindroom.history.types import NativeHistory, history_scope_state_from_metadata
 from mindroom.native_compaction import recorded_native_settings, request_replay_basis
 
@@ -68,7 +68,9 @@ def _has_projected_tool_outputs(session: ConversationSession | None, runs: Seque
         return False
     pruned = history_scope_state_from_metadata(session.metadata).pruned_tool_output_map()
     return bool(pruned) and any(
-        message.id in pruned and is_prunable_tool_output(message) for run in runs for message in run.messages
+        pruned.get(message.id) == PRUNED_TOOL_OUTPUT_VERSION and is_prunable_tool_output(message)
+        for run in runs
+        for message in run.messages
     )
 
 

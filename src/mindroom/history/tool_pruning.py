@@ -9,12 +9,14 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindroom.llm.runs import RunStatus
+from mindroom.logging_config import get_logger
 from mindroom.shell.spill_receipt import SHELL_RESULT_HEADER, extract_shell_spill_receipt
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
 
     from mindroom.llm.messages import Message
+    from mindroom.llm.prompt_cache import PromptCacheState
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord
 
@@ -25,6 +27,7 @@ __all__ = [
     "can_prune_tool_outputs",
     "is_prunable_tool_output",
     "live_tool_output_ids",
+    "log_tool_output_pruning",
     "render_pruned_tool_output",
     "select_cold_turn_prune_ids",
     "select_mid_turn_tier1_prune_ids",
@@ -32,6 +35,8 @@ __all__ = [
     "tier1_min_headroom",
     "tier1_pruning_avoids_compaction",
 ]
+
+logger = get_logger(__name__)
 
 PRUNED_TOOL_OUTPUT_VERSION = 1
 TOOL_OUTPUT_PRUNE_MIN_BYTES = 2_048
@@ -43,6 +48,26 @@ _AUTO_BACKGROUND = re.compile(
     rf"{SHELL_RESULT_HEADER}Still running after [0-9]+(?:\.[0-9]+)?(?:e[+-][0-9]+)?s; "
     r"moved to the background \(PID [0-9]+\)\.\nLog: ",
 )
+
+
+def log_tool_output_pruning(
+    event: str,
+    scope_key: str,
+    pruned_count: int,
+    before_tokens: int,
+    after_tokens: int,
+    cache: PromptCacheState,
+) -> None:
+    """Report effective pruning, without logging any tool output."""
+    logger.info(
+        event,
+        scope=scope_key,
+        pruned_count=pruned_count,
+        before_tokens=before_tokens,
+        after_tokens=after_tokens,
+        cache_status=cache.status,
+        cache_reason=cache.reason,
+    )
 
 
 def _byte_size(text: str) -> int:

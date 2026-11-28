@@ -36,10 +36,11 @@ def _ollama_prompt_cache(keep_alive: object) -> PromptCachePolicy | None:
     if isinstance(keep_alive, (int, float)):
         seconds = float(keep_alive)
     elif isinstance(keep_alive, str):
-        duration = keep_alive.removeprefix("+")
+        duration = keep_alive[1:] if keep_alive.startswith(("+", "-")) else keep_alive
         parts = list(_DURATION_PART.finditer(duration))
         if parts and "".join(part[0] for part in parts) == duration:
-            seconds = sum(float(part[1]) * _SECONDS_PER_UNIT[part[2]] for part in parts)
+            sign = -1 if keep_alive.startswith("-") else 1
+            seconds = sign * sum(float(part[1]) * _SECONDS_PER_UNIT[part[2]] for part in parts)
     if seconds == 0:
         return None
     return PromptCachePolicy.fixed(seconds) if seconds > 0 and isfinite(seconds) else ELASTIC_PROMPT_CACHE
