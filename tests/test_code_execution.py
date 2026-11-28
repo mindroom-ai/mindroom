@@ -93,8 +93,8 @@ async def test_run_code_validates_limits_and_refuses_local_execution_by_default(
 
 @pytest.mark.asyncio
 async def test_foreground_code_spills_and_can_save_to_an_explicit_path(
-    tmp_path: Path,,
-    monkeypatch: pytest.MonkeyPatch,,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
 ) -> None:
     """Keep code out of background jobs and preserve the shell output-file contract."""
@@ -207,8 +207,8 @@ def test_runner_executes_python_in_the_worker_interpreter(tmp_path: Path) -> Non
 
 @pytest.mark.parametrize("worker_tool", ["shell", "code_execution"])
 def test_mixed_placement_uses_the_url_reachable_from_each_tool(
-    tmp_path: Path,,
-    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture,
+    tmp_path: Path,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
     worker_tool: str,
 ) -> None:
     """Resolve separate loopback and worker URLs when only one execution tool is routed."""

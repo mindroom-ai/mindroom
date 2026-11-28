@@ -63,9 +63,9 @@ def _build(runtime: ToolRuntimeContext, *, enable_cli: bool = True) -> agents.Ag
 @pytest.mark.asyncio
 @pytest.mark.parametrize("defer_code", [False, True])
 async def test_standard_python_only_calls_deferred_calculator(
-    tmp_path: Path,,
-    monkeypatch: pytest.MonkeyPatch,,
-    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
     defer_code: bool,
 ) -> None:
     """Call real worker-independent tools and discovery from an eager or deferred Python snippet."""
@@ -103,7 +103,7 @@ rows = foreach(range(5), lambda v: [v, json.loads(tool("calculator", "calculate"
 
 
 def test_standard_prompt_unchanged_when_no_execution_tool(
-    tmp_path: Path,,
+    tmp_path: Path,
     running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
 ) -> None:
     """Do not advertise the CLI when no function can open its window."""
@@ -116,7 +116,7 @@ def test_standard_prompt_unchanged_when_no_execution_tool(
 
 @pytest.mark.asyncio
 async def test_standard_deferred_bind_filters_before_dispatch(
-    tmp_path: Path,,
+    tmp_path: Path,
     running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
 ) -> None:
     """A truly lazy toolkit is filtered too, not just functions already prepared in the provider's surface."""
@@ -211,7 +211,7 @@ async def _owner(tmp_path: Path, registry: TurnToolRegistry, toolkits: Sequence[
 
 @pytest.mark.asyncio
 async def test_python_filters_large_result_and_gets_nonzero_shell_exit(
-    tmp_path: Path,,
+    tmp_path: Path,
     running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
 ) -> None:
     """Fetch structured data without spilling it, and keep shell nonzero exits as values."""
@@ -242,8 +242,8 @@ assert receipt["mindroom_tool_output"]["path"] == "explicit.txt"
 
 @pytest.mark.asyncio
 async def test_raw_result_limits_and_authority(
-    tmp_path: Path,,
-    monkeypatch: pytest.MonkeyPatch,,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
 ) -> None:
     """Fence raw HTTP results by window and grant, with a hard byte budget."""
@@ -303,7 +303,7 @@ async def test_raw_result_limits_and_authority(
 
 @pytest.mark.asyncio
 async def test_timeout_kills_snippet_and_cancels_in_flight_rpc(
-    tmp_path: Path,,
+    tmp_path: Path,
     running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
 ) -> None:
     """A child timing out cancels its admitted tool call and drains the window."""
