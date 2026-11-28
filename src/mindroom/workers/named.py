@@ -39,7 +39,7 @@ from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kin
 from mindroom.workers.backends.kubernetes_config import (
     NAMED_WORKERS_MAX_ENV,
     configured_named_workers_max,
-    configured_runtime_class_name,
+    configured_sandbox_mount_blocking_runtime_class,
 )
 from mindroom.workers.models import SCRIPT_RESOURCE_PROFILE_NAMES, WorkerSandboxConfig
 from mindroom.workers.runtime import idle_worker_cleanup_runs, lease_configured_primary_worker_manager
@@ -226,10 +226,12 @@ class _NamedWorkerFleet:
             sandbox_specified=call.sandbox_specified,
             scope="reply",
         )
-        if effective_sandbox is not None and effective_sandbox.mount_dir is not None:
-            runtime_class_name = configured_runtime_class_name(call.runtime_paths)
-            if runtime_class_name is not None:
-                raise NamedWorkerError(sandbox_mount_dir_runtime_class_refusal(runtime_class_name))
+        if (
+            effective_sandbox is not None
+            and effective_sandbox.mount_dir is not None
+            and (runtime_class := configured_sandbox_mount_blocking_runtime_class(call.runtime_paths)) is not None
+        ):
+            raise NamedWorkerError(sandbox_mount_dir_runtime_class_refusal(runtime_class))
         if worker is None:
             worker = self.workers[worker_key] = _NamedWorker(effective_profile, effective_sandbox)
         self.runtime_paths = call.runtime_paths
@@ -366,7 +368,9 @@ def parse_named_worker_sandbox(
             sandbox,
             mount_dir,
             mount_read_only,
-            runtime_class_name=configured_runtime_class_name(runtime_paths) if runtime_paths is not None else None,
+            blocking_runtime_class_name=(
+                configured_sandbox_mount_blocking_runtime_class(runtime_paths) if runtime_paths is not None else None
+            ),
         )
     except ValueError as exc:
         raise NamedWorkerError(str(exc)) from exc
@@ -460,7 +464,7 @@ def validate_effective_sandbox(
         )
         raise NamedWorkerError(msg)
     if sandbox.mount_dir is not None:
-        if (runtime_class := configured_runtime_class_name(runtime_paths)) is not None:
+        if (runtime_class := configured_sandbox_mount_blocking_runtime_class(runtime_paths)) is not None:
             raise NamedWorkerError(sandbox_mount_dir_runtime_class_refusal(runtime_class))
         sandbox_mount_relative_path(
             storage_root=runtime_paths.storage_root,

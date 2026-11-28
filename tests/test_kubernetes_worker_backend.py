@@ -777,6 +777,7 @@ def _backend(
     reconcile_pod_templates: bool = True,
     seccomp_profile: _WorkerSeccompProfile | None = None,
     runtime_class_name: str | None = None,
+    runtime_class_preserves_inodes: bool = False,
     applied_config: Config | None = None,
     tmp_size_limit: str | None = None,
     user_resources: dict[str, dict[str, dict[str, str]]] | None = None,
@@ -820,6 +821,7 @@ def _backend(
         reconcile_pod_templates=reconcile_pod_templates,
         seccomp_profile=seccomp_profile,
         runtime_class_name=runtime_class_name,
+        runtime_class_preserves_inodes=runtime_class_preserves_inodes,
         tmp_size_limit=tmp_size_limit,
         user_resources=user_resources or {},
         image_pull_secrets=image_pull_secrets,
@@ -5722,6 +5724,34 @@ def test_kubernetes_backend_recreates_ready_worker_for_changed_runtime_class(tmp
     assert apps_api.created_bodies[-1]["spec"]["template"]["spec"]["runtimeClassName"] == "sandboxed"
 
 
+def test_kubernetes_runtime_class_assertion_refreshes_backend_without_recreating_worker(tmp_path: Path) -> None:
+    """Changing mount admission refreshes the manager, not pod templates or script recovery authority."""
+    paths = resolve_primary_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
+    backend, apps_api, core_api = _backend(runtime_paths=paths, runtime_class_name="runc-overhead")
+    updated, _, _ = _backend(
+        runtime_paths=paths,
+        runtime_class_name="runc-overhead",
+        runtime_class_preserves_inodes=True,
+    )
+    _wire_fake_apis(updated, apps_api, core_api)
+    signature = kubernetes_config_module.kubernetes_backend_config_signature
+    before = signature(backend.config, paths, auth_token=_TEST_AUTH_TOKEN, storage_root=paths.storage_root)
+    after = signature(updated.config, paths, auth_token=_TEST_AUTH_TOKEN, storage_root=paths.storage_root)
+    assert "runtime-class-preserves-inodes" not in before
+    assert tuple(part for part in after if part != "runtime-class-preserves-inodes") == before
+    assert after != before
+    assert updated.script_recovery_signature() == backend.script_recovery_signature()
+    recovery_config = updated._script_recovery_payload()["config"]
+    assert isinstance(recovery_config, dict)
+    assert "runtime_class_preserves_inodes" not in recovery_config
+
+    spec = _spec(_TEST_SCOPED_WORKER_KEY_A)
+    original = backend.ensure_worker(spec, now=0.0)
+    assert updated.ensure_worker(spec, now=10.0).worker_id == original.worker_id
+    assert apps_api.deleted_names == []
+    assert len(apps_api.created_bodies) == 1
+
+
 def test_kubernetes_backend_maintenance_lists_deployments_once(tmp_path: Path) -> None:
     """Cleanup and reconciliation should share one lightweight Kubernetes list response."""
     runtime_paths = resolve_primary_runtime_paths(
@@ -8861,10 +8891,13 @@ def test_kubernetes_sandbox_pod_filters_extra_env_and_authenticated_proxy_urls(t
     assert ordinary_manifest_env["MINDROOM_CUSTOM_EXTRA"] == "should-be-dropped-on-sandbox"
 
 
-def test_kubernetes_sandbox_mount_dir_fails_fast_when_runtime_class_name_is_set(tmp_path: Path) -> None:
-    """Kubernetes backend refuses mount_dir when runtimeClassName is set (e.g. gVisor) while empty scratch succeeds."""
+@pytest.mark.parametrize("raw_flag", [None, "false", "invalid", "true"])
+def test_kubernetes_sandbox_mount_dir_respects_runtime_class_assertion(tmp_path: Path, raw_flag: str | None) -> None:
+    """Only an affirmative override allows a pinned mount with a RuntimeClass; empty scratch always works."""
     storage_root = tmp_path / "storage"
-    (storage_root / "agents" / "general" / "workspace" / "scratch" / "job1").mkdir(parents=True)
+    mount_dir = storage_root / "agents" / "general" / "workspace" / "scratch" / "job1"
+    mount_dir.mkdir(parents=True)
+    flag_env = "MINDROOM_KUBERNETES_WORKER_RUNTIME_CLASS_PRESERVES_INODES"
     user_agent_key = "v1:tenant-123:user_agent:@alice:example.org:general"
     runtime_paths = resolve_primary_runtime_paths(
         config_path=Path("config.yaml"),
@@ -8872,14 +8905,17 @@ def test_kubernetes_sandbox_mount_dir_fails_fast_when_runtime_class_name_is_set(
         process_env={
             "MINDROOM_KUBERNETES_WORKER_IMAGE": "ghcr.io/mindroom-ai/mindroom:latest",
             "MINDROOM_KUBERNETES_WORKER_STORAGE_PVC_NAME": "mindroom-storage",
-            "MINDROOM_KUBERNETES_WORKER_RUNTIME_CLASS_NAME": "gvisor",
+            "MINDROOM_KUBERNETES_WORKER_RUNTIME_CLASS_NAME": "runc-overhead",
+            **({flag_env: raw_flag} if raw_flag is not None else {}),
         },
     )
     config_from_env = KubernetesWorkerBackendConfig.from_runtime(runtime_paths)
-    assert config_from_env.runtime_class_name == "gvisor"
+    assert config_from_env.runtime_class_name == "runc-overhead"
+    assert config_from_env.runtime_class_preserves_inodes is (raw_flag == "true")
     backend, apps_api, _core_api = _backend(
         runtime_paths=runtime_paths,
         runtime_class_name=config_from_env.runtime_class_name,
+        runtime_class_preserves_inodes=config_from_env.runtime_class_preserves_inodes,
     )
 
     mounted_spec = WorkerSpec(
@@ -8889,9 +8925,20 @@ def test_kubernetes_sandbox_mount_dir_fails_fast_when_runtime_class_name_is_set(
         sandbox=WorkerSandboxConfig(mount_dir="scratch/job1"),
         mirror_grantable_credentials=False,
     )
-    with pytest.raises(WorkerBackendError, match=r"runtimeClassName.*gvisor.*sandbox=true without mount_dir"):
+    if raw_flag == "true":
         backend.ensure_worker(mounted_spec, now=10.0)
-    assert apps_api.created_bodies == []
+        manifest = _load_startup_manifest(backend, worker_key=mounted_spec.worker_key)
+        assert manifest[STARTUP_MANIFEST_SANDBOX_MOUNT] == {
+            "path": "/app/worker/agents/general/workspace/scratch/job1",
+            "ino": mount_dir.stat().st_ino,
+        }
+        template = apps_api.created_bodies[0]["spec"]["template"]["spec"]
+        assert template["runtimeClassName"] == "runc-overhead"
+        assert flag_env not in {item["name"] for item in template["containers"][0]["env"]}
+    else:
+        with pytest.raises(WorkerBackendError, match=r"runc-overhead.*runtimeClassPreservesInodes=true"):
+            backend.ensure_worker(mounted_spec, now=10.0)
+        assert apps_api.created_bodies == []
 
     scratch_key = named_worker_key(user_agent_key, "b" * 32)
     scratch_spec = WorkerSpec(
@@ -8902,8 +8949,7 @@ def test_kubernetes_sandbox_mount_dir_fails_fast_when_runtime_class_name_is_set(
         mirror_grantable_credentials=False,
     )
     backend.ensure_worker(scratch_spec, now=10.0)
-    assert len(apps_api.created_bodies) == 1
-    assert apps_api.created_bodies[0]["spec"]["template"]["spec"]["runtimeClassName"] == "gvisor"
+    assert apps_api.created_bodies[-1]["spec"]["template"]["spec"]["runtimeClassName"] == "runc-overhead"
     assert STARTUP_MANIFEST_SANDBOX_MOUNT not in _load_startup_manifest(backend, worker_key=scratch_key)
 
 

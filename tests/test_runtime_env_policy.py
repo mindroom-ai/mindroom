@@ -473,6 +473,9 @@ def test_worker_backend_config_names_are_classified_and_filter_public_startup() 
     env = dict.fromkeys(backend_names, "value")
 
     assert all(runtime_env_policy.is_worker_backend_config_env_name(name) for name in backend_names)
+    inode_flag = "MINDROOM_KUBERNETES_WORKER_RUNTIME_CLASS_PRESERVES_INODES"
+    assert inode_flag in backend_names
+    assert runtime_env_policy.worker_extra_env({inode_flag: "true"}) == {}
     assert runtime_env_policy.public_worker_startup_env(env) == {
         "MINDROOM_KUBERNETES_WORKER_STORAGE_SUBPATH_PREFIX": "value",
     }

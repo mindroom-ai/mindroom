@@ -32,7 +32,9 @@ def sandbox_mount_dir_runtime_class_refusal(runtime_class_name: str) -> str:
     return (
         f"mount_dir is not supported when workers.kubernetes.runtimeClassName is set ({runtime_class_name!r}) "
         "because runtimes such as gVisor do not preserve host inode numbers for mount verification; "
-        "use sandbox=true without mount_dir."
+        "use sandbox=true without mount_dir. If the RuntimeClass handler (for example, runc) and mounted storage "
+        "preserve host inode numbers, set workers.kubernetes.runtimeClassPreservesInodes=true "
+        "(MINDROOM_KUBERNETES_WORKER_RUNTIME_CLASS_PRESERVES_INODES=true)."
     )
 
 
@@ -56,7 +58,7 @@ def parse_sandbox_config(
     mount_dir: object,
     mount_read_only: object,
     *,
-    runtime_class_name: str | None = None,
+    blocking_runtime_class_name: str | None = None,
 ) -> tuple[WorkerSandboxConfig | None, bool]:
     """Validate and normalize ``sandbox``/``mount_dir``/``mount_read_only`` options without touching disk."""
     if sandbox is not None and not isinstance(sandbox, bool):
@@ -81,8 +83,8 @@ def parse_sandbox_config(
         except ValueError as exc:
             msg = f"Invalid mount_dir: {exc}"
             raise ValueError(msg) from exc
-        if runtime_class_name is not None:
-            raise ValueError(sandbox_mount_dir_runtime_class_refusal(runtime_class_name))
+        if blocking_runtime_class_name is not None:
+            raise ValueError(sandbox_mount_dir_runtime_class_refusal(blocking_runtime_class_name))
     sandbox_specified = sandbox is not None or mount_dir is not None or mount_read_only is not None
     sandbox_config = (
         WorkerSandboxConfig(mount_dir=normalized_mount_dir, mount_read_only=bool(mount_read_only))
