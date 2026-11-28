@@ -94,6 +94,7 @@ _IMAGE_PULL_SECRETS_JSON_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["imag
 _PORT_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["port"]
 _SERVICE_ACCOUNT_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["service_account"]
 _RUNTIME_CLASS_NAME_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["runtime_class_name"]
+_RUNTIME_CLASS_PRESERVES_INODES_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["runtime_class_preserves_inodes"]
 _STORAGE_PVC_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["storage_pvc"]
 _STORAGE_MOUNT_PATH_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["storage_mount_path"]
 _STORAGE_SUBPATH_PREFIX_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["storage_subpath_prefix"]
@@ -496,6 +497,7 @@ class KubernetesWorkerBackendConfig:
     extra_containers: tuple[dict[str, object], ...] = ()
     extra_volumes: tuple[dict[str, object], ...] = ()
     runtime_class_name: str | None = None
+    runtime_class_preserves_inodes: bool = False
     tmp_size_limit: str | None = None
     user_resources: dict[str, dict[str, dict[str, str]]] = field(default_factory=dict)
     image_pull_secrets: tuple[str, ...] = ()
@@ -583,6 +585,11 @@ class KubernetesWorkerBackendConfig:
                 return {}
         return {}
 
+    @property
+    def sandbox_mount_blocking_runtime_class(self) -> str | None:
+        """Return the RuntimeClass that blocks sandbox ``mount_dir``, if any."""
+        return _sandbox_mount_blocking_runtime_class(self.runtime_class_name, self.runtime_class_preserves_inodes)
+
     @classmethod
     def from_runtime(cls, runtime_paths: RuntimePaths) -> KubernetesWorkerBackendConfig:
         """Build Kubernetes worker configuration from one explicit runtime context."""
@@ -598,6 +605,7 @@ class KubernetesWorkerBackendConfig:
             msg = f"{_STORAGE_PVC_ENV} must be set when {WORKER_BACKEND_ENV}=kubernetes."
             raise WorkerBackendError(msg)
 
+        runtime_class_name, runtime_class_preserves_inodes = _read_runtime_class_env(env)
         resource_requests = {
             "memory": read_env(env, _MEMORY_REQUEST_ENV, _DEFAULT_MEMORY_REQUEST) or _DEFAULT_MEMORY_REQUEST,
             "cpu": read_env(env, _CPU_REQUEST_ENV, _DEFAULT_CPU_REQUEST) or _DEFAULT_CPU_REQUEST,
@@ -615,7 +623,8 @@ class KubernetesWorkerBackendConfig:
             worker_port=read_int_env(env, _PORT_ENV, _DEFAULT_WORKER_PORT),
             service_account_name=read_env(env, _SERVICE_ACCOUNT_ENV, _DEFAULT_SERVICE_ACCOUNT_NAME)
             or _DEFAULT_SERVICE_ACCOUNT_NAME,
-            runtime_class_name=read_env(env, _RUNTIME_CLASS_NAME_ENV) or None,
+            runtime_class_name=runtime_class_name,
+            runtime_class_preserves_inodes=runtime_class_preserves_inodes,
             storage_pvc_name=storage_pvc_name,
             storage_mount_path=read_env(env, _STORAGE_MOUNT_PATH_ENV, _DEFAULT_STORAGE_MOUNT_PATH)
             or _DEFAULT_STORAGE_MOUNT_PATH,
@@ -674,9 +683,17 @@ def configured_named_workers_max(runtime_paths: RuntimePaths) -> int:
         return _DEFAULT_NAMED_WORKERS_MAX
 
 
-def configured_runtime_class_name(runtime_paths: RuntimePaths) -> str | None:
-    """Read the configured Kubernetes RuntimeClass name without loading the full backend config."""
-    return read_env(runtime_env_values(runtime_paths), _RUNTIME_CLASS_NAME_ENV) or None
+def _read_runtime_class_env(env: Mapping[str, str]) -> tuple[str | None, bool]:
+    return read_env(env, _RUNTIME_CLASS_NAME_ENV) or None, read_bool_env(env, _RUNTIME_CLASS_PRESERVES_INODES_ENV)
+
+
+def _sandbox_mount_blocking_runtime_class(name: str | None, preserves_inodes: bool) -> str | None:
+    return None if preserves_inodes else name
+
+
+def configured_sandbox_mount_blocking_runtime_class(runtime_paths: RuntimePaths) -> str | None:
+    """Check the mount policy without loading unrelated Kubernetes backend config."""
+    return _sandbox_mount_blocking_runtime_class(*_read_runtime_class_env(runtime_env_values(runtime_paths)))
 
 
 def kubernetes_backend_config_signature(
@@ -735,6 +752,8 @@ def kubernetes_backend_config_signature(
     )
     if config.runtime_class_name is not None:
         signature = (*signature, f"runtime-class:{config.runtime_class_name}")
+    if config.runtime_class_preserves_inodes:
+        signature = (*signature, "runtime-class-preserves-inodes")
     if config.tailnet_ssh_release_id is not None:
         signature = (*signature, f"tailnet-ssh-release:{config.tailnet_ssh_release_id}")
     if config.tmp_size_limit is not None:

@@ -466,6 +466,8 @@ workers:
     enableServiceLinks: false
     # Optional RuntimeClass applied to every generated worker pod.
     runtimeClassName: ""
+    # Allow sandbox mount_dir only if the handler and mounted storage preserve host inodes.
+    runtimeClassPreservesInodes: false
     # Optional node-installed profile applied only to the main worker container.
     # Example: {type: Localhost, localhostProfile: profiles/worker-computer.json}
     seccompProfile: {}

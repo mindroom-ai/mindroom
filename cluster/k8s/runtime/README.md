@@ -862,6 +862,9 @@ workers:
 - With `workers.kubernetes.reconcilePodTemplates` (default `true`), each cleanup pass recreates scaled-down worker Deployments whose pod template (image, env, resources) drifted from the configured spec, so existing workers do not need manual recycling after upgrades.
   Running workers are recreated on their next provisioning after they scale down.
 - `workers.kubernetes.runtimeClassName` optionally applies one RuntimeClass to the entire generated worker pool, including background-script workers. Verify the RuntimeClass handler on every eligible node and validate that it supports the worker storage driver and access mode before enabling it. Changing the value can recreate existing workers when they are next ensured, so finish active work first.
+- `workers.kubernetes.runtimeClassPreservesInodes` (default `false`) allows sandbox `mount_dir` with a configured RuntimeClass.
+  Set it only after verifying that both the runtime handler (for example, a scheduling or overhead RuntimeClass with `handler: runc`) and the mounted storage preserve host inode numbers.
+  The worker runner still verifies pinned host inodes at startup and on every request. Changing the assertion does not recreate existing worker Deployments.
 - Dedicated worker pods also get the chart's `imagePullSecrets`, so they can pull a worker image from a private registry.
   Pod-level pull secrets replace the worker ServiceAccount's `imagePullSecrets`, so list every Secret workers need in `imagePullSecrets`.
 - If workers run in a different namespace, provide storage, service accounts, and network policy behavior that are valid for that namespace.

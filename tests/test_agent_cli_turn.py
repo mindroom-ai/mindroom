@@ -1268,78 +1268,83 @@ async def test_real_cli_call_wait_completes_inside_outer_bash(
 
 
 @pytest.mark.asyncio
-async def test_provider_batch_serializes_bash_but_independent_turns_progress(
-    tmp_path: Path,
-) -> None:
+async def test_provider_batches_run_parallel_bash_and_keep_receipts_and_media_separate(tmp_path: Path) -> None:
+    """Four Bash calls per turn overlap, including their bridged lookup and subagent-like calls."""
+    both_batches_running = asyncio.Event()
+    active: set[str] = set()
+    commands = {f"{name}-{i}": "run_subagent" if i < 2 else "lookup" for name in ("one", "two") for i in range(4)}
 
-    entered: dict[str, int] = {}
-    maximum: dict[str, int] = {}
-    both_turns = asyncio.Event()
-    shells_started = set()
-    order = []
-    owners = []
+    async def run_subagent(label: str) -> ToolValue:
+        active.add(label)
+        if active == commands.keys():
+            both_batches_running.set()
+        await both_batches_running.wait()
+        return ToolValue(content=label, images=(Image(content=label.encode(), mime_type="image/png"),))
 
-    async def authorize(key, arguments):
-        return None
+    async def lookup(label: str) -> ToolValue:
+        return await run_subagent(label)
 
-    for name in ("one", "two"):
+    async def drive(name: str) -> None:
+        receipts = {}
 
-        async def run_shell_command(args: str, name=name) -> str:
-            entered[name] = entered.get(name, 0) + 1
-            maximum[name] = max(maximum.get(name, 0), entered[name])
-            order.append((name, args))
-            shells_started.add(name)
-            if len(shells_started) == 2:
-                both_turns.set()
-            await both_turns.wait()
-            await asyncio.sleep(0)
-            entered[name] -= 1
-            return args
+        async def run_shell_command(args: str) -> str:
+            function = commands[args]
+            toolkit = "delegate" if function == "run_subagent" else "tools"
+            receipts[args] = await _start_call(owner, toolkit, function, label=args)
+            return args  # Leaves the call running; Bash must drain its own window and collect its media.
 
-        catalog = await _catalog(tmp_path / name, [_toolkit("shell", run_shell_command)])
+        catalog = await _catalog(
+            tmp_path / name,
+            [_toolkit("shell", run_shell_command), _toolkit("delegate", run_subagent), _toolkit("tools", lookup)],
+        )
         catalog.store = create_agent_state_storage("helper", tmp_path / name)
         owner = live_turn_tools_for_test(
             CliTurnOwner(catalog.runtime_context.execution_identity, name, "run"),
             catalog=catalog,
-            authorize=authorize,
+            authorize=_allow,
             output_file_policy=ToolOutputFilePolicy(tmp_path / "workspace"),
         )
         owner.shell_env = _SHELL_ENV
-        owners.append(owner)
-
-    async def drive(owner):
-        call_ids = [f"{owner.owner.turn_id}-{index}" for index in range(2)]
-        async with response_cli_lifetime():
-            await capture_bash_batch(owner, *((call_id, {"command": "batch"}) for call_id in call_ids))
+        ids = [f"{name}-{i}" for i in range(4)]
+        try:
+            await capture_bash_batch(owner, *((label, {"command": label}) for label in ids))
             outcomes = await asyncio.gather(
-                *(
-                    owner.execute_bash(ToolKey("shell", "run_shell_command"), {"args": str(index)}, call_id)
-                    for index, call_id in enumerate(call_ids)
-                ),
+                *(owner.execute_bash(ToolKey("shell", "run_shell_command"), {"args": label}, label) for label in ids),
             )
-            return [outcome.content for outcome in outcomes]
-
-    try:
-        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-            assert await asyncio.gather(*(drive(owner) for owner in owners)) == [["0", "1"], ["0", "1"]]
-        assert maximum == {"one": 1, "two": 1}
-        assert [args for name, args in order if name == "one"] == ["0", "1"]
-    finally:
-        for owner in owners:
+            for label, outcome in zip(ids, outcomes, strict=True):
+                assert outcome.content == label
+                assert [image.content for image in outcome.images] == [label.encode()]
+                receipt = await owner.get_call(receipts[label]["call_id"])
+                assert (receipt["status"], receipt["parent_bash_call_id"], receipt["outcome"]) == (
+                    "completed",
+                    label,
+                    label,
+                )
+        finally:
             await owner.close()
+
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
+        for name in ("one", "two"):
+            tasks.create_task(drive(name))
 
 
 @pytest.mark.asyncio
-async def test_catalog_rebind_retains_shell_env_and_rejects_between_attempt_calls(
+async def test_retirement_joins_active_bash_fences_new_calls_and_keeps_shell_env_on_rebind(
     tmp_path: Path,
 ) -> None:
 
     calls = []
     receipts = []
+    running, retiring, release = (asyncio.Event() for _ in range(3))
+    key = ToolKey("shell", "run_shell_command")
 
     async def run_shell_command(args: str) -> str:
         assert cli_window() is not None
         assert current_agent_cli_shell_env() == replace(_SHELL_ENV, window=cli_window())
+        if args == "old":
+            running.set()
+            await release.wait()
+            return args
         receipt = await owner.operation(
             window=cli_window(),
             operation=ToolCallOperation(operation="tools.call", call_id=uuid4(), toolkit="state", function="change"),
@@ -1355,7 +1360,8 @@ async def test_catalog_rebind_retains_shell_env_and_rejects_between_attempt_call
     async def authorize(key, arguments):
         return None
 
-    old = await _catalog(tmp_path, [])
+    old = await _catalog(tmp_path, [_toolkit("shell", run_shell_command)])
+    old.store = create_agent_state_storage("helper", tmp_path)
     owner = live_turn_tools_for_test(
         CliTurnOwner(old.runtime_context.execution_identity, "turn", "run"),
         catalog=old,
@@ -1363,7 +1369,27 @@ async def test_catalog_rebind_retains_shell_env_and_rejects_between_attempt_call
         output_file_policy=ToolOutputFilePolicy(tmp_path / "workspace"),
     )
     owner.shell_env = _SHELL_ENV
-    await owner.retire_binding()
+
+    async def retire() -> None:
+        retiring.set()
+        await owner.retire_binding()
+
+    await capture_bash_batch(owner, ("old-bash", {"command": "old"}), ("too-late", {"command": "late"}))
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
+        active = tasks.create_task(owner.execute_bash(key, {"args": "old"}, "old-bash"))
+        await running.wait()
+        retirement = tasks.create_task(retire())
+        await retiring.wait()
+        try:
+            assert not retirement.done()
+            assert old.owns(await old.bind(key))
+            with pytest.raises(ValueError, match="Bash binding is unavailable"):
+                await owner.execute_bash(key, {"args": "late"}, "too-late")
+        finally:
+            release.set()
+        assert (await active).content == "old"
+    with pytest.raises(RuntimeError, match="closed"):
+        await old.bind(key)
     with pytest.raises(CliOperationError, match="being rebuilt"):
         await owner.operation(window=None, operation=ToolListOperation(operation="tools.list"))
     with pytest.raises(CliBashWindowRequiredError, match="Bash call has ended"):

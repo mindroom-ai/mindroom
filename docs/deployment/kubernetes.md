@@ -271,6 +271,7 @@ workers:
     idleTimeoutSeconds: 1800
     readyTimeoutSeconds: 60
     runtimeClassName: ""
+    runtimeClassPreservesInodes: false
 ```
 
 #### Worker settings
@@ -294,6 +295,7 @@ Further options, such as extra labels, annotations, volumes, containers, and the
 | `workers.kubernetes.reconcilePodTemplates` | `MINDROOM_KUBERNETES_WORKER_RECONCILE_POD_TEMPLATES` | `true` | Recreate workers whose image, env, or resources changed |
 | `workers.kubernetes.namePrefix` | `MINDROOM_KUBERNETES_WORKER_NAME_PREFIX` | `mindroom-worker` | Prefix for worker resource names |
 | `workers.kubernetes.runtimeClassName` | `MINDROOM_KUBERNETES_WORKER_RUNTIME_CLASS_NAME` | Cluster default | RuntimeClass for all dedicated workers, including background-script workers |
+| `workers.kubernetes.runtimeClassPreservesInodes` | `MINDROOM_KUBERNETES_WORKER_RUNTIME_CLASS_PRESERVES_INODES` | `false` | Allow sandbox `mount_dir` with a configured RuntimeClass; asserts that both its handler and mounted storage preserve host inode numbers |
 | `workers.kubernetes.resources` | `MINDROOM_KUBERNETES_WORKER_CPU_REQUEST`, `_CPU_LIMIT`, `_MEMORY_REQUEST`, `_MEMORY_LIMIT` | `100m`, `500m`, `256Mi`, `1Gi` | Worker container resources |
 | `workers.kubernetes.scriptResources` | `MINDROOM_KUBERNETES_DEFAULT_SCRIPT_RESOURCE_PROFILE`, `MINDROOM_KUBERNETES_SCRIPT_RESOURCE_PROFILES_JSON` | `small`; profiles in `values.yaml` | The `small`, `standard`, and `large` [background script](../tools/background-scripts.md) resource profiles, all three required; a [dedicated subagent worker](../tools/agent-orchestration.md#dedicated-workers) or a [named worker](../tools/execution-and-coding.md#named-workers) that names a profile uses it too |
 | `workers.kubernetes.nodeName`, `colocateWithControlPlaneNode` | `MINDROOM_KUBERNETES_WORKER_NODE_NAME`, `MINDROOM_KUBERNETES_WORKER_COLOCATE_WITH_CONTROL_PLANE_NODE` | Unset, `false` | Pin workers to one node (see [Storage Requirements](#storage-requirements)) |
@@ -306,6 +308,8 @@ Further options, such as extra labels, annotations, volumes, containers, and the
 
 Changing the image, environment, resources, or RuntimeClass recreates scaled-down workers on the next cleanup pass and running workers on their next use, so no manual recycling is needed; finish active work before changing them.
 Before selecting a RuntimeClass, verify that its handler is available on every eligible worker node and supports the configured storage driver, access mode, and mount behavior.
+Only opt in to `runtimeClassPreservesInodes` after verifying inode preservation for that handler and storage, for example with a scheduling or overhead RuntimeClass using `handler: runc`.
+The worker runner still verifies pinned host inodes at startup and on every request. Changing this assertion does not recreate worker Deployments.
 
 A worker that just started is ready as soon as it answers, and then prepares its Python environment, shell, and tool runtime in the background.
 The call that started it shows `worker <name>: preparing (<n>s)` while it waits for that, for at most the setup timeout; a preparation that fails or takes longer never fails the worker, and the call then prepares what is missing itself.

@@ -1880,8 +1880,12 @@ class KubernetesResourceManager:
         sandbox: WorkerSandboxConfig | None = None,
         sandbox_agent_name: str | None = None,
     ) -> tuple[ScopedWorkspaceMount, ...]:
-        if sandbox is not None and sandbox.mount_dir is not None and self.config.runtime_class_name is not None:
-            raise WorkerBackendError(sandbox_mount_dir_runtime_class_refusal(self.config.runtime_class_name))
+        if (
+            sandbox is not None
+            and sandbox.mount_dir is not None
+            and (runtime_class := self.config.sandbox_mount_blocking_runtime_class) is not None
+        ):
+            raise WorkerBackendError(sandbox_mount_dir_runtime_class_refusal(runtime_class))
         return plan_scoped_workspace_mounts(
             worker_key=resolve_state_scope_worker_key(worker_key, state_scope_worker_key),
             local_shared_storage_root=self.storage_root,

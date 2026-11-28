@@ -2954,20 +2954,27 @@ def test_runtime_chart_passes_localhost_seccomp_profile_to_worker_manager() -> N
     }
 
 
-def test_runtime_chart_passes_worker_runtime_class_to_worker_manager() -> None:
-    """The runtime chart can opt the whole generated worker pool into one RuntimeClass."""
+@pytest.mark.parametrize("flag", [None, "true", "false", "invalid"])
+def test_runtime_chart_passes_worker_runtime_class_to_worker_manager(flag: str | None) -> None:
+    """The runtime chart passes inode preservation only for an explicit boolean true."""
     docs = _render_chart(
         Path("cluster/k8s/runtime"),
         "workers.backend=kubernetes",
         "workers.sandbox.proxyToken.value=test-token",
         "eventCache.postgres.auth.password=test-password",
-        "workers.kubernetes.runtimeClassName=sandboxed",
+        "workers.kubernetes.runtimeClassName=runc-overhead",
+        *((f"workers.kubernetes.runtimeClassPreservesInodes={flag}",) if flag is not None else ()),
         release_name="mindroom-runtime",
     )
     deployment = _resource(docs, "Deployment", "mindroom-runtime")
     env = _env_by_name(_container(deployment, "mindroom"))
 
-    assert env["MINDROOM_KUBERNETES_WORKER_RUNTIME_CLASS_NAME"]["value"] == "sandboxed"
+    assert env["MINDROOM_KUBERNETES_WORKER_RUNTIME_CLASS_NAME"]["value"] == "runc-overhead"
+    name = "MINDROOM_KUBERNETES_WORKER_RUNTIME_CLASS_PRESERVES_INODES"
+    if flag == "true":
+        assert env[name]["value"] == "true"
+    else:
+        assert name not in env
 
 
 def test_runtime_chart_rejects_unsupported_worker_seccomp_profile() -> None:
