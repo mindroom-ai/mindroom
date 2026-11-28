@@ -4,18 +4,26 @@ import { useAuth } from '@/hooks/useAuth'
 import { useInstance } from '@/hooks/useInstance'
 import { useSubscription } from '@/hooks/useSubscription'
 import { InstanceCard } from '@/components/dashboard/InstanceCard'
+import { SharedWorkspacesCard } from '@/components/dashboard/SharedWorkspacesCard'
 import { QuickActions } from '@/components/dashboard/QuickActions'
 import { DashboardLoader } from '@/components/dashboard/DashboardLoader'
 import { Card } from '@/components/ui/Card'
 import { useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
-import { setSsoCookie, setupAccount } from '@/lib/api'
+import Link from 'next/link'
+import { listMyMemberships, setSsoCookie, setupAccount, type SharedWorkspace } from '@/lib/api'
+import { planState } from '@/lib/plan-state'
 import { logger } from '@/lib/logger'
 
 export default function DashboardPage() {
   const { user, loading: authLoading } = useAuth()
   const { instance, loading: instanceLoading } = useInstance()
   const { subscription, loading: subscriptionLoading } = useSubscription()
+  const userId = user?.id
+  const [membershipResult, setMembershipResult] = useState<{ userId: string; workspaces: SharedWorkspace[] } | null>(null)
+  const workspaces = membershipResult && membershipResult.userId === userId ? membershipResult.workspaces : undefined
+  const noOwnedPlan = !instance && planState(subscription) === 'none'
+  const sharedOnly = noOwnedPlan && !!workspaces?.length
   const [isSettingUp, setIsSettingUp] = useState(false)
   const [setupAttempted, setSetupAttempted] = useState(false)
   const router = useRouter()
@@ -30,13 +38,28 @@ export default function DashboardPage() {
   }, [])
 
   useEffect(() => {
+    if (authLoading || !userId) return
+    let current = true
+    listMyMemberships(userId)
+      .then(({ memberships }) => {
+        if (current) setMembershipResult({ userId, workspaces: memberships })
+      })
+      .catch(error => {
+        if (!current) return
+        logger.warn('Failed to load shared workspaces', error)
+        setMembershipResult({ userId, workspaces: [] })
+      })
+    return () => { current = false }
+  }, [authLoading, userId])
+
+  useEffect(() => {
     // Set up the account (with no plan yet) if the user has no subscription row
     const ensureAccount = async () => {
-      // Skip if: not logged in, already has subscription, already setting up,
-      // or we've already attempted setup once in this session.
+      // Wait for membership lookup; invitees don't need a subscription of their own.
       if (
         !user ||
         subscription ||
+        workspaces?.length !== 0 ||
         isSettingUp ||
         setupAttempted
       ) {
@@ -66,7 +89,7 @@ export default function DashboardPage() {
     }
 
     ensureAccount()
-  }, [authLoading, user, subscriptionLoading, subscription, isSettingUp, setupAttempted, router])
+  }, [authLoading, user, subscriptionLoading, subscription, isSettingUp, setupAttempted, router, workspaces])
 
   // Only show loading if we're still loading auth AND have no cached data
   // This prevents the flash of loading screen when navigating between pages
@@ -79,6 +102,11 @@ export default function DashboardPage() {
     return <DashboardLoader />
   }
 
+  // Avoid briefly showing the offline paywall while identifying invite-only accounts.
+  if (userId && noOwnedPlan && (instanceLoading || subscriptionLoading || !workspaces)) {
+    return <DashboardLoader />
+  }
+
   // Show setup message only when actively setting up AND no instance exists yet
   if (isSettingUp && !subscription && !instance) {
     return <DashboardLoader message="Setting up your MindRoom account..." />
@@ -88,17 +116,26 @@ export default function DashboardPage() {
     <div className="space-y-6 max-w-7xl mx-auto">
       {/* Welcome Header */}
       <Card>
-        <h1 className="text-3xl font-bold bg-gradient-to-r from-gray-900 to-gray-600 dark:from-white dark:to-gray-300 bg-clip-text text-transparent">Welcome back!</h1>
-        <p className="text-gray-600 dark:text-gray-400 mt-2 text-lg">
-          Your MindRoom is {instance?.status === 'running' ? '✅ up and running' : instance?.status === 'provisioning' ? '🔄 starting up' : '⏸️ currently offline'}
-        </p>
+        <h1 className="text-3xl font-bold bg-gradient-to-r from-gray-900 to-gray-600 dark:from-white dark:to-gray-300 bg-clip-text text-transparent">{sharedOnly ? 'Welcome! You have access to shared MindRoom workspaces.' : 'Welcome back!'}</h1>
+        {!sharedOnly && (
+          <p className="text-gray-600 dark:text-gray-400 mt-2 text-lg">
+            Your MindRoom is {instance?.status === 'running' ? '✅ up and running' : instance?.status === 'provisioning' ? '🔄 starting up' : '⏸️ currently offline'}
+          </p>
+        )}
       </Card>
 
-      {/* Instance Status and Quick Actions */}
-      <div className="grid lg:grid-cols-2 gap-6">
-        <InstanceCard instance={instance} subscription={subscription} subscriptionLoading={subscriptionLoading} />
-        <QuickActions subscription={subscription} subscriptionLoading={subscriptionLoading} />
-      </div>
+      {!sharedOnly && (
+        <div className="grid lg:grid-cols-2 gap-6">
+          <InstanceCard instance={instance} subscription={subscription} subscriptionLoading={subscriptionLoading} />
+          <QuickActions subscription={subscription} subscriptionLoading={subscriptionLoading} />
+        </div>
+      )}
+      {!!workspaces?.length && <SharedWorkspacesCard workspaces={workspaces} />}
+      {sharedOnly && (
+        <Link href="/dashboard/billing/upgrade" className="inline-block text-sm text-gray-600 underline underline-offset-2 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200">
+          Want your own hosted MindRoom? Choose a plan
+        </Link>
+      )}
     </div>
   )
 }

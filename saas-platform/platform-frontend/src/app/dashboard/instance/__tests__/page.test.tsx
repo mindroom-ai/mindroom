@@ -9,6 +9,7 @@ import { cache, instanceCache } from '@/lib/cache'
 import { cacheInstance, getCachedInstance, loadInstance } from '@/lib/instance-resource'
 
 jest.mock('@/hooks/useAuth', () => ({ useAuth: jest.fn() }))
+jest.mock('@/components/dashboard/MembersCard', () => ({ MembersCard: () => <h2>Members</h2> }))
 jest.mock('@/hooks/useSubscription', () => ({ useSubscription: jest.fn() }))
 
 jest.mock('@/lib/api', () => ({
@@ -182,6 +183,7 @@ describe('InstancePage', () => {
     await act(async () => { jest.advanceTimersByTime(1) })
     expect(listInstances).toHaveBeenCalledTimes(2)
     expect(screen.getByText('Instance is running and accessible')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Members' })).toBeInTheDocument()
     await act(async () => { jest.advanceTimersByTime(10000) })
     expect(listInstances).toHaveBeenCalledTimes(2)
   })

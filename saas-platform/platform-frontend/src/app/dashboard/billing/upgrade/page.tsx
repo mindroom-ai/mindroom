@@ -32,14 +32,15 @@ export default function UpgradePage() {
     if (loading || !pricingConfig) return
     const currentTier = currentPlanTier(subscription)
     const requestedPlan = new URLSearchParams(window.location.search).get('plan')
+    const { plans } = pricingConfig
     const isPlan = (plan: string | null | undefined): plan is string =>
-      !!plan && plan !== 'free' && Object.hasOwn(pricingConfig.plans, plan)
+      !!plan && plan !== 'free' && Object.hasOwn(plans, plan)
     let initialPlan: string | undefined
     if (currentTier) {
-      initialPlan = isPlan(requestedPlan) && planRank(requestedPlan) > planRank(currentTier) ? requestedPlan : undefined
+      initialPlan = isPlan(requestedPlan) && planRank(plans, requestedPlan) > planRank(plans, currentTier) ? requestedPlan : undefined
     } else {
       const endedPlan = planState(subscription) === 'ended' ? subscription?.tier : null
-      const recommendedPlan = Object.entries(pricingConfig.plans).find(([_, plan]) => plan.recommended)?.[0]
+      const recommendedPlan = Object.entries(plans).find(([_, plan]) => plan.recommended)?.[0]
       initialPlan = [requestedPlan, endedPlan, recommendedPlan].find(isPlan)
     }
     if (initialPlan) {
@@ -90,11 +91,10 @@ export default function UpgradePage() {
   const trialDayCount = trialDays(pricingConfig)
   const discountPercentage = pricingConfig.discounts?.annual_percentage || 20
 
-  // Filter out free plan and sort plans
+  // Keep the pricing config order, omitting the no-plan state.
   const plans = Object.entries(pricingConfig.plans)
     .filter(([key]) => key !== 'free')
     .map(([key, plan]) => ({ ...plan, id: key }))
-    .sort((a, b) => planRank(a.id) - planRank(b.id))
 
   return (
     <div className="max-w-6xl mx-auto p-6">
@@ -159,7 +159,7 @@ export default function UpgradePage() {
       <div className="grid md:grid-cols-3 gap-6 mb-8">
         {plans.map((plan) => {
           const isCurrentPlan = plan.id === activeTier
-          const downgrade = isDowngrade(activeTier, plan.id)
+          const downgrade = isDowngrade(pricingConfig.plans, activeTier, plan.id)
 
           // Parse prices and calculate display values ('custom' is the backend literal)
           const monthlyPrice = plan.price_monthly === 'custom' ? 'Custom' : plan.price_monthly

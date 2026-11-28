@@ -73,6 +73,17 @@ Plan changes keep the instance's existing OpenRouter key and its accumulated usa
 Downgrading never shrinks an instance's storage volumes, so a downgrade from `pro` keeps its larger volumes.
 Each Stripe customer gets a plan's trial only once, so cancelling and checking out again starts a paid subscription.
 
+## Hosted Workspace Members
+
+Your own keys (BYOK) has one seat, Hobby has five, Pro has 20, and Enterprise has no seat limit. The owner and pending invites both count toward the limit.
+
+To share your workspace, open **Dashboard → Instance → Members**, invite someone by email, and send them the copied Chat login link. If invites aren't enabled yet, update or re-provision the instance first.
+Invitees open that link or choose **Open Chat** under **Shared Workspaces** on their platform dashboard. They sign in via Platform OIDC with a platform account whose confirmed email matches the invite. They do not need a paid plan of their own.
+Members start in `#lobby`. The owner's `#personal` room stays private by default, and members do not get access to the workspace's billing or admin dashboard.
+
+If a downgrade leaves more active seats than the new plan allows, non-owners can't sign in again until the owner removes enough members or upgrades. The owner can still sign in while the subscription is entitled.
+Removing a member blocks future sign-ins right away, but it does not sign them out of an existing Matrix session. Kick or ban them from shared rooms in MindRoom Chat to remove their room access immediately.
+
 ## Account Deletion
 
 Request deletion of a hosted account from the platform dashboard under `Settings` -> `Delete Account`, or with `POST /my/gdpr/request-deletion` and the JSON body `{"confirmation": true}`.

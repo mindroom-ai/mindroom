@@ -11,6 +11,7 @@ import { getCachedInstance, loadInstance } from '@/lib/instance-resource'
 import { buildChatLoginUrl } from '@/lib/chat'
 import { getRuntimeConfig } from '@/lib/runtime-config'
 import { logger } from '@/lib/logger'
+import { MembersCard } from '@/components/dashboard/MembersCard'
 import { Card, CardHeader, CardSection } from '@/components/ui/Card'
 
 type InstanceStatus = Instance['status']
@@ -434,6 +435,9 @@ function InstanceDetails({ userId, authLoading }: { userId: string | null; authL
         </Card>
       )}
 
+      {userId && (
+        <MembersCard key={`${instance.instance_id}:${instance.status}`} instanceId={instance.instance_id} userId={userId} />
+      )}
     </div>
   )
 }

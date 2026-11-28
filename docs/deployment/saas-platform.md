@@ -157,10 +157,24 @@ Without `TRUSTED_PROXY_CIDRS`, as in the Docker Compose setup, every caller is k
 
 ### Matrix SSO
 
-With `matrixOidc.enabled: "true"` (default `"false"`), instance owners sign into their instance's Matrix server with their platform login.
+With `matrixOidc.enabled: "true"` (default `"false"`), owners and invited members sign into the instance's Matrix server through Platform OIDC.
 Enabling it requires `matrixOidc.clientSecret`, a random shared secret, and `matrixOidc.privateKey`, a PEM-encoded RSA private key such as one from `openssl genrsa 2048`; an external Secret holds them as `matrix_oidc_client_secret` and `matrix_oidc_private_key`.
 `matrixOidc.issuer` defaults to `https://api.{domain}/matrix-oidc`, `matrixOidc.clientId` to `mindroom-matrix`, and `matrixOidc.keyId` to `mindroom-platform`.
 Existing instances pick up the setting when they are re-provisioned, for example with `deploy-release.sh`.
+
+### Hosted multi-user workspaces
+
+`max_members` in `saas-platform/pricing-config.yaml` sets the total number of human seats: Your own keys (`byok`) has 1, Hobby has 5, Pro has 20, and Enterprise is unlimited.
+The owner counts toward the limit, and pending invites reserve seats.
+Keep paid plans in ascending order in the config so the frontend lists them in upgrade order.
+
+Owners invite by email in **Dashboard → Instance → Members** and share the workspace's Chat login link.
+Invitees sign in or create a platform account with the invited email, confirm it, and use Platform OIDC to join Matrix. Public Matrix registration and federation stay disabled.
+Invitees land in `#lobby`; `#personal` is invite-only and stays private to the owner by default. Billing, instance lifecycle, and the instance admin dashboard remain owner-only.
+Update or re-provision older instances before inviting members so the hosted room migration can make `#personal` private and create `#lobby`.
+
+After a downgrade, an active seat count above the new limit blocks future non-owner sign-ins until the owner removes enough members or upgrades. Pending invites cannot be claimed once active seats reach the cap.
+Removing a member blocks future OIDC sign-ins immediately but does not terminate an existing Matrix session. Kick or ban the member from affected rooms in MindRoom Chat to revoke room access immediately.
 
 ## Local Development with Kind
 

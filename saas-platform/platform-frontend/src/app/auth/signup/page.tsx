@@ -1,20 +1,33 @@
 import { AuthShell } from '@/components/auth/auth-shell'
 import { AuthWrapper } from '@/components/auth/auth-wrapper'
+import { authPageRedirect } from '@/lib/auth/redirect'
+import { getServerRuntimeConfig } from '@/lib/runtime-config'
+import { headers } from 'next/headers'
 import Link from 'next/link'
 
-export default async function SignupPage({ searchParams }: { searchParams: Promise<{ plan?: string }> }) {
-  // A plan picked on the landing page opens preselected on the upgrade page once the account exists
-  const { plan } = await searchParams
-  const redirectTo = plan
+export default async function SignupPage({ searchParams }: { searchParams: Promise<{ plan?: string; redirect_to?: string }> }) {
+  const { plan, redirect_to } = await searchParams
+  // Without an auth continuation, keep the plan picked on the landing page preselected.
+  let redirectTo = plan
     ? `/auth/callback?next=${encodeURIComponent(`/dashboard/billing/upgrade?plan=${encodeURIComponent(plan)}`)}`
     : undefined
+  let switchHref = '/auth/login'
+
+  if (redirect_to) {
+    const { platformDomain } = getServerRuntimeConfig({ requireSupabase: false })
+    const { nextTarget, switchQuery } = authPageRedirect(redirect_to, platformDomain)
+    const host = (await headers()).get('host')
+    const base = platformDomain ? `https://app.${platformDomain}` : (host ? `https://${host}` : '')
+    redirectTo = `${base}/auth/callback?next=${encodeURIComponent(nextTarget)}`
+    switchHref += switchQuery
+  }
 
   return (
     <AuthShell
       title="Create your MindRoom"
       subtitle="Start with a hosted workspace and bring agents into rooms."
       switchText="Already have an account?"
-      switchHref="/auth/login"
+      switchHref={switchHref}
       switchLabel="Sign in"
       footer={(
         <>

@@ -623,6 +623,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/my/instances/{instance_id}/members": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Members
+         * @description Return the member roster and seat usage for an owned workspace.
+         */
+        get: operations["list_members_my_instances__instance_id__members_get"];
+        put?: never;
+        /**
+         * Invite Member
+         * @description Reserve a seat for an email address.
+         */
+        post: operations["invite_member_my_instances__instance_id__members_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/my/instances/{instance_id}/members/{member_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove Member
+         * @description Remove an invite or block a member's future Matrix sign-ins.
+         */
+        delete: operations["remove_member_my_instances__instance_id__members__member_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/my/instances/{instance_id}/restart": {
         parameters: {
             query?: never;
@@ -677,6 +721,26 @@ export interface paths {
          * @description Stop user's instance.
          */
         post: operations["stop_user_instance_my_instances__instance_id__stop_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/my/memberships": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Memberships
+         * @description Return only the caller's shared workspace Matrix sign-in information.
+         */
+        get: operations["list_memberships_my_memberships_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1287,6 +1351,10 @@ export interface components {
             instances: {
                 [key: string]: unknown;
             }[];
+            /** Memberships */
+            memberships: {
+                [key: string]: unknown;
+            }[];
             /** Payments */
             payments: {
                 [key: string]: unknown;
@@ -1347,6 +1415,40 @@ export interface components {
             supabase: boolean;
         };
         /**
+         * InstanceMemberOut
+         * @description An identity on the workspace's Matrix homeserver, visible to its owner.
+         */
+        InstanceMemberOut: {
+            /** Account Id */
+            account_id?: string | null;
+            /** Chat Login Url */
+            chat_login_url: string;
+            /** Id */
+            id: string;
+            /** Invited At */
+            invited_at: string;
+            /** Invited Email */
+            invited_email: string;
+            /** Joined At */
+            joined_at?: string | null;
+            /** Matrix Localpart */
+            matrix_localpart: string;
+            /** Matrix User Id */
+            matrix_user_id: string;
+            /** Revoked At */
+            revoked_at?: string | null;
+            /**
+             * Role
+             * @enum {string}
+             */
+            role: "owner" | "member";
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "invited" | "active" | "revoked";
+        };
+        /**
          * InstanceOut
          * @description Instance information output model.
          */
@@ -1394,6 +1496,17 @@ export interface components {
             instances: components["schemas"]["InstanceOut"][];
         };
         /**
+         * InviteMember
+         * @description The platform email address to invite to a workspace.
+         */
+        InviteMember: {
+            /**
+             * Email
+             * Format: email
+             */
+            email: string;
+        };
+        /**
          * LifecycleInstanceOut
          * @description An instance as seen by the subscription lifecycle.
          */
@@ -1418,6 +1531,34 @@ export interface components {
             subscription_status?: string | null;
             /** Teardown After */
             teardown_after?: string | null;
+        };
+        /**
+         * MembersOut
+         * @description The owner roster and workspace seat limit.
+         */
+        MembersOut: {
+            /** Active Seats */
+            active_seats: number;
+            /** Chat Login Url */
+            chat_login_url: string;
+            /** Instance Id */
+            instance_id: number;
+            /** Max Members */
+            max_members: number | null;
+            /** Members */
+            members: components["schemas"]["InstanceMemberOut"][];
+            /** Multi User Ready */
+            multi_user_ready: boolean;
+            /** Seats Used */
+            seats_used: number;
+        };
+        /**
+         * MembershipsOut
+         * @description The caller's shared workspaces, excluding workspaces they own.
+         */
+        MembershipsOut: {
+            /** Memberships */
+            memberships: components["schemas"]["SharedWorkspace"][];
         };
         /**
          * PricingConfigResponse
@@ -1482,6 +1623,11 @@ export interface components {
             features: string[];
             /** Included Ai Budget Usd */
             included_ai_budget_usd: number;
+            /**
+             * Max Members
+             * @default 1
+             */
+            max_members: number | null;
             /** Name */
             name: string;
             /** Price Monthly */
@@ -1501,6 +1647,46 @@ export interface components {
             stripe_price_id_monthly?: string | null;
             /** Stripe Price Id Yearly */
             stripe_price_id_yearly?: string | null;
+        };
+        /**
+         * RemoveMemberOut
+         * @description Result of removing an invite or revoking a member.
+         */
+        RemoveMemberOut: {
+            /** Active Session Warning */
+            active_session_warning: string | null;
+            /** Message */
+            message: string;
+            /** Success */
+            success: boolean;
+        };
+        /**
+         * SharedWorkspace
+         * @description Only the Matrix entry point for a workspace shared with the caller.
+         */
+        SharedWorkspace: {
+            /** Instance Id */
+            instance_id: number;
+            /** Matrix Localpart */
+            matrix_localpart: string;
+            /** Matrix Server Url */
+            matrix_server_url: string;
+            /** Matrix User Id */
+            matrix_user_id: string;
+            /**
+             * Membership Status
+             * @enum {string}
+             */
+            membership_status: "invited" | "active";
+            /** Name */
+            name: string | null;
+            /**
+             * Role
+             * @constant
+             */
+            role: "member";
+            /** Status */
+            status: string;
         };
         /**
          * StatusResponse
@@ -1547,6 +1733,11 @@ export interface components {
             current_period_start?: string | null;
             /** Id */
             id: string;
+            /**
+             * Max Members
+             * @default 1
+             */
+            max_members: number | null;
             /** Price Cents */
             price_cents?: number | null;
             /**
@@ -1560,11 +1751,8 @@ export interface components {
             stripe_subscription_ended: boolean;
             /** Stripe Subscription Id */
             stripe_subscription_id?: string | null;
-            /**
-             * Tier
-             * @enum {string}
-             */
-            tier: "free" | "byok" | "hobby" | "pro" | "enterprise";
+            /** Tier */
+            tier: string;
             /** Trial Days Remaining */
             trial_days_remaining?: number | null;
             /** Trial Ends At */
@@ -2719,6 +2907,110 @@ export interface operations {
             };
         };
     };
+    list_members_my_instances__instance_id__members_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string;
+            };
+            path: {
+                instance_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MembersOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    invite_member_my_instances__instance_id__members_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string;
+            };
+            path: {
+                instance_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InviteMember"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InstanceMemberOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_member_my_instances__instance_id__members__member_id__delete: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string;
+            };
+            path: {
+                instance_id: number;
+                member_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RemoveMemberOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     restart_user_instance_my_instances__instance_id__restart_post: {
         parameters: {
             query?: never;
@@ -2805,6 +3097,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ActionResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_memberships_my_memberships_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MembershipsOut"];
                 };
             };
             /** @description Validation Error */
