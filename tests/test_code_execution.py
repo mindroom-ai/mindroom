@@ -25,7 +25,7 @@ from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, agent_workspace_root_path
 from mindroom.tools.code_execution import code_execution_tools
-from mindroom.workers.named import NamedWorkerError
+from mindroom.workers.named import NamedWorkerError, named_worker_owner
 from mindroom.workers.protocol import CallEnvironment
 from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.api.sandbox_runner_support import execute_call
@@ -291,7 +291,7 @@ async def test_named_sandbox_code_request_isolated(tmp_path: Path, mount: str | 
     toolkit = code_execution_tools()(runtime_paths=paths, named_workers=True)
     argv = {"code": "1 + 1", "worker": "box", "sandbox": True, "mount_dir": mount, "mount_read_only": read_only}
     async with execution_resources(response=True, jobs_enabled=False):
-        with idle_worker_cleanup_owner():
+        with idle_worker_cleanup_owner(), named_worker_owner("sandbox-probe"):
             named = sandbox_proxy._named_worker_call(stand_ins, toolkit.run_code, (), argv)
         assert named is not None
         assert named.sandbox is not None

@@ -255,11 +255,13 @@ async def test_python_filters_large_result_and_gets_nonzero_shell_exit(
             lambda: _python(
                 tmp_path,
                 """\
+import json
 rows = tool("rows", "read_rows")
 result = shell("printf warning; exit 7")
 print(result.ok, result.exit_code, "warning" in result.output)
 receipt = tool("shell", "run_shell_command", args="printf saved", mindroom_output_path="explicit.txt")
-assert receipt["mindroom_tool_output"]["path"] == "explicit.txt"
+assert receipt["exit_code"] == 0
+assert json.loads(receipt["output"])["mindroom_tool_output"]["path"] == "explicit.txt"
 [next(row["id"] for row in rows if row["id"] == 999), len(rows)]
 """,
             ),
