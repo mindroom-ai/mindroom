@@ -57,19 +57,16 @@ class ExternalTriggerHeartbeatMonitor:
         self._memberships = memberships
         self._check_interval_seconds = check_interval_seconds
         self._loop = SupervisedLoop(self.name, self._run)
-        self._started_at: int | None = None
 
     async def sync(self, config: Config) -> None:
         """Run the monitor only when API ingress, the store, and policy are available."""
         if self._store is None or not config.external_trigger_policy.enabled:
             await self.stop()
-        elif not self._loop.running:
-            self._started_at = int(time.time())
+        else:
             self._loop.start()
 
     async def stop(self) -> None:
         """Stop checking triggers and wait for the loop to exit."""
-        self._started_at = None
         await self._loop.stop()
 
     async def _run(self) -> None:
@@ -83,15 +80,13 @@ class ExternalTriggerHeartbeatMonitor:
         if store is None or not self._config_provider().external_trigger_policy.enabled:
             return 0
         current_time = int(time.time()) if now is None else now
-        started_at = self._started_at
         posted = 0
         for record in await asyncio.to_thread(store.list_records):
             interval = record.heartbeat_interval_seconds
             if not record.enabled or record.delivery_mode != "reusable" or interval is None:
                 continue
             anchor = heartbeat_activity_anchor(record)
-            window_start = anchor if started_at is None else max(anchor, started_at)
-            deadline = window_start + interval + heartbeat_grace_seconds(interval)
+            deadline = anchor + interval + heartbeat_grace_seconds(interval)
             if record.heartbeat_alerted_at is not None or current_time < deadline:
                 continue
             config = self._config_provider()

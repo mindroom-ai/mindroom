@@ -1388,48 +1388,48 @@ def test_heartbeat_monitor_and_signed_deliveries_share_activity(
 @pytest.mark.usefixtures("enforce_turn_authorization")
 @pytest.mark.parametrize("api_enabled", [False, True])
 @pytest.mark.asyncio
-async def test_heartbeat_monitor_startup_grace(
+async def test_heartbeat_monitor_preserves_deadline_and_alert_across_restarts(
     heartbeat_target: AgentBot,
     monkeypatch: pytest.MonkeyPatch,
     *,
     api_enabled: bool,
 ) -> None:
-    """With the API enabled, an overdue trigger gets a full window from startup, not from resync."""
+    """With the API enabled, a reboot neither delays nor repeats an overdue alert."""
     config, runtime_paths = config_lifecycle.read_app_committed_runtime_config(api_main.app)
     store = ExternalTriggerStore(runtime_paths)
-    armed = store.update_heartbeat("campground", heartbeat_interval_seconds=60, actor_user_id=_OWNER, config=config)
-    now = armed.updated_at + 90  # Already due without startup grace.
+    interval = 7 * 86400
+    armed = store.update_heartbeat(
+        "campground",
+        heartbeat_interval_seconds=interval,
+        actor_user_id=_OWNER,
+        config=config,
+    )
+    now = armed.updated_at + interval + 301  # One second past the deadline, including 300s grace.
     monkeypatch.setattr(trigger_heartbeat, "time", SimpleNamespace(time=lambda: now))
     monkeypatch.setattr(ExternalTriggerHeartbeatMonitor, "_run", lambda _: asyncio.Event().wait())
     send = AsyncMock(return_value=DeliveredMatrixEvent(event_id="$notice", content_sent={}))
     monkeypatch.setattr(trigger_executor, "send_matrix_message", send)
-    monitor = ExternalTriggerHeartbeatMonitor(
-        runtime_paths=runtime_paths,
-        api_enabled=api_enabled,
-        config_provider=lambda: config,
-        bots=lambda: {"research": heartbeat_target},
-        memberships=config_lifecycle.app_state(api_main.app).runtime.agent_reply_memberships,
-    )
 
-    await monitor.sync(config)
-    try:
-        assert monitor._loop.running is api_enabled
-        assert await monitor.check_once() == 0
-        now += 89
+    expected_record = armed.model_copy(update={"heartbeat_alerted_at": now if api_enabled else None})
+    expected_transaction_ids = [f"mindroom-heartbeat-quiet:{armed.uid}:{armed.updated_at}"] if api_enabled else []
+    for expected_posts in (int(api_enabled), 0):
+        monitor = ExternalTriggerHeartbeatMonitor(
+            runtime_paths=runtime_paths,
+            api_enabled=api_enabled,
+            config_provider=lambda: config,
+            bots=lambda: {"research": heartbeat_target},
+            memberships=config_lifecycle.app_state(api_main.app).runtime.agent_reply_memberships,
+        )
         await monitor.sync(config)
-        assert await monitor.check_once() == 0
+        try:
+            assert monitor._loop.running is api_enabled
+            assert await monitor.check_once() == expected_posts
+        finally:
+            await monitor.stop()
+        assert not monitor._loop.running
+        assert store.get_record("campground") == expected_record
+        assert [call.kwargs["transaction_id"] for call in send.await_args_list] == expected_transaction_ids
         now += 1
-        assert await monitor.check_once() == int(api_enabled)
-    finally:
-        await monitor.stop()
-    assert not monitor._loop.running
-    assert monitor._started_at is None
-    assert store.get_record("campground") == armed.model_copy(
-        update={"heartbeat_alerted_at": now if api_enabled else None},
-    )
-    assert [call.kwargs["transaction_id"] for call in send.await_args_list] == (
-        [f"mindroom-heartbeat-quiet:{armed.uid}:{armed.updated_at}"] if api_enabled else []
-    )
 
 
 @pytest.fixture
