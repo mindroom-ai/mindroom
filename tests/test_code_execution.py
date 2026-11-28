@@ -354,7 +354,6 @@ foreach(range(3), lambda i: i*i)
     if mount is not None and not read_only:
         function = with_output_files(adapt_toolkit(isolated).functions[0], policy)
         result = await function.entrypoint(code="print('x' * 3500)")
-        assert isinstance(result, str)
         final = sandbox_proxy._format_named_worker_result(result, header="[worker: box]", admitted_sandbox=admitted)
-        assert isinstance(final, str)
-        assert "repo/mindroom_tool_outputs/" in final
+        assert isinstance(final, dict)
+        assert final["mindroom_tool_output"]["path"].startswith("repo/mindroom_tool_outputs/")
