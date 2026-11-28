@@ -61,6 +61,7 @@ from mindroom.providers import registry as provider_registry
 from mindroom.runtime_resolution import (
     ResolvedAgentRuntime,
     resolve_agent_runtime,
+    resolve_agent_storage,
 )
 from mindroom.scheduling.scheduled_tool_calls import bind_live_tools
 from mindroom.shared_directories.paths import describe_agent_pending_invitations, describe_agent_shared_directories
@@ -1896,12 +1897,12 @@ def _create_sandbox_agent(
 ) -> AgentBuild:
     """Build a sandboxed subagent strictly by allowlist (no workspace scaffold, memory, skills, knowledge, or ambient prompt)."""
     with _agent_create_timing("resolve_runtime"):
-        agent_runtime = resolve_agent_runtime(
-            agent_name,
-            config,
-            runtime_paths,
-            execution_identity=execution_identity,
-            create=False,
+        storage = resolve_agent_storage(agent_name, config, runtime_paths, execution_identity=execution_identity)
+        agent_runtime = ResolvedAgentRuntime(
+            execution=storage.execution,
+            state_root=storage.state_root,
+            session_state_root=storage.session_state_root,
+            workspace=storage.workspace(config, runtime_paths, create=False),
         )
     agent_config = config.get_agent(agent_name)
     if provider is None:

@@ -879,6 +879,34 @@ async def test_execute_child_approval_resume_verifies_sandbox_placement_and_excl
 # ---------------------------------------------------------------------------
 
 
+def test_scratch_sandbox_agent_leaves_workspace_knowledge_links_untouched(tmp_path: Path) -> None:
+    """Building a scratch-only child must not reconcile the parent workspace's knowledge links."""
+    paths = _paths(tmp_path, _K8S_ENV)
+    cfg = _config(paths)
+    workspace = agent_workspace_root_path(paths.storage_root, "leader")
+    docs = workspace / "docs"
+    docs.mkdir(parents=True)
+    link = workspace / "knowledge" / "unconfigured"
+    link.parent.mkdir()
+    link.symlink_to(docs, target_is_directory=True)
+
+    create_agent(
+        "leader",
+        cfg,
+        paths,
+        _identity("leader"),
+        knowledge=None,
+        model=TurnModel("default", "default", None, False),
+        provider=ScriptedModel(answer("ok")),
+        plugins=config_plugins(cfg, paths),
+        delegation_depth=1,
+        worker_sandbox=WorkerSandboxConfig(),
+    )
+
+    assert link.is_symlink()
+    assert link.readlink() == docs
+
+
 def test_sandbox_create_agent_uses_allowlist_prompt_and_strips_ambient_context(tmp_path: Path) -> None:
     """create_agent(..., worker_sandbox=...) exposes only shell/filesystem and strips all ambient prompt/memory/skills/KB."""
     paths = _paths(tmp_path, _K8S_ENV)

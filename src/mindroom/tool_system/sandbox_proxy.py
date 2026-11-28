@@ -1100,8 +1100,13 @@ def _named_worker_call(
         return None
     try:
         arguments = inspect.signature(local).bind(*args, **_authored_arguments(kwargs)).arguments
-    except TypeError:
-        # The worker's own validation answers a call its function cannot take, as for every other tool.
+    except TypeError as exc:
+        if any(kwargs.get(key) is not None for key in ("worker", "resource_profile", "mount_dir")) or any(
+            flag is not None and flag is not False for flag in (kwargs.get("sandbox"), kwargs.get("mount_read_only"))
+        ):
+            msg = f"Invalid shell arguments: {exc}"
+            raise NamedWorkerError(msg) from exc
+        # The worker's own validation answers malformed calls that don't carry routing options.
         return None
     worker_target = stand_ins.worker_target
     context = get_tool_runtime_context()

@@ -512,6 +512,19 @@ async def test_pre_dispatch_refusals_settle_failed_with_zero_pods(
 
 
 @pytest.mark.asyncio
+async def test_malformed_sandbox_shell_arguments_fail_before_worker_routing(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A misspelled shell argument must not send sandboxed work to an ordinary worker."""
+    with _k8s_shell_harness(stack, monkeypatch) as (backend, requests, _workspace):
+        with pytest.raises(NodeFailed, match="Invalid shell arguments") as exc_info:
+            await stack.result("@0", "tool", tool_args("shell", "run_shell_command", cmd="echo hi", sandbox=True))
+        assert exc_info.value.kind == "failed"
+        assert backend.specs == requests == []
+
+
+@pytest.mark.asyncio
 async def test_post_dispatch_lost_response_remains_indeterminate(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
