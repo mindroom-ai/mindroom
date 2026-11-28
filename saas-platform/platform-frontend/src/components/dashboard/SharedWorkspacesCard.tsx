@@ -30,7 +30,7 @@ export function SharedWorkspacesCard({ workspaces }: { workspaces: SharedWorkspa
                     </span>
                   </div>
                   <p className="mt-1 break-all font-mono text-sm text-gray-600 dark:text-gray-300">
-                    {workspace.matrix_user_id}
+                    {invited ? 'Handle assigned on first sign-in' : workspace.matrix_user_id}
                   </p>
                   {workspace.status !== 'running' && (
                     <p className="mt-1 text-xs text-gray-600 dark:text-gray-300">

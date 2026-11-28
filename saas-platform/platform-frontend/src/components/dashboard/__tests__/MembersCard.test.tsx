@@ -56,7 +56,8 @@ it('reserves a seat with an email invite and refreshes the roster', async () => 
   completeInvite(sam)
 
   expect(await screen.findByText('2 of 5 seats used')).toBeInTheDocument()
-  expect(screen.getByText('@sam:42.example.com')).toBeInTheDocument()
+  expect(screen.getByText('Handle assigned on first sign-in')).toBeInTheDocument()
+  expect(screen.queryByText('@sam:42.example.com')).not.toBeInTheDocument()
   expect(screen.getByText('Invited')).toBeInTheDocument()
   expect(screen.getByRole('textbox', { name: 'Email address' })).toHaveValue('')
 })
@@ -65,7 +66,7 @@ it('offers a Hobby upgrade for a single-seat plan', async () => {
   list.mockResolvedValue({ ...roster, max_members: 1 })
   showCard()
 
-  expect(await screen.findByRole('link', { name: 'Upgrade to Hobby ($20/mo) to invite up to 5 members.' }))
+  expect(await screen.findByRole('link', { name: 'Upgrade to Hobby ($20/mo) for up to 5 seats (including you).' }))
     .toHaveAttribute('href', '/dashboard/billing/upgrade')
 })
 
@@ -118,7 +119,9 @@ it.each([
   const confirm = jest.spyOn(window, 'confirm').mockReturnValue(true)
   showCard()
 
-  fireEvent.click(await screen.findByRole('button', { name: 'Remove sam@example.com' }))
+  const button = await screen.findByRole('button', { name: 'Remove sam@example.com' })
+  if (status === 'active') expect(screen.getByText('@sam:42.example.com')).toBeInTheDocument()
+  fireEvent.click(button)
 
   expect(remove).toHaveBeenCalledWith(42, sam.id, 'account-1')
   if (joined) {

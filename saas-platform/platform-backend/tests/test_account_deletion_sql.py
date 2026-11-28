@@ -35,7 +35,7 @@ DO $$ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role NOLOGIN BYPASSRLS; END IF;
 END $$;
 CREATE SCHEMA auth;
-CREATE TABLE auth.users (id uuid PRIMARY KEY, email text, raw_user_meta_data jsonb DEFAULT '{}');
+CREATE TABLE auth.users (id uuid PRIMARY KEY, email text, email_confirmed_at timestamptz, raw_user_meta_data jsonb DEFAULT '{}');
 CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql AS $$ SELECT NULL::uuid $$;
 CREATE FUNCTION auth.jwt() RETURNS jsonb LANGUAGE sql AS $$ SELECT '{}'::jsonb $$;
 """
@@ -315,8 +315,12 @@ def test_member_writes_enforce_seats_and_keep_rows_private(postgres: Postgres) -
     assert lifecycle.returncode == 0, lifecycle.stderr
 
 
-def test_account_deletion_scrubs_joined_member_and_removes_unjoined_invite(postgres: Postgres) -> None:
-    database = "member_deletion"
+@pytest.mark.parametrize("delete_auth_user", [True, False])
+def test_account_deletion_scrubs_joined_member_and_removes_unjoined_invite(
+    postgres: Postgres, *, delete_auth_user: bool
+) -> None:
+    database = f"member_deletion_{int(delete_auth_user)}"
+    delete_from = "auth.users" if delete_auth_user else "public.accounts"
     postgres.create_database(database)
     applied = postgres.apply(database, BASELINE)
     assert applied.returncode == 0, applied.stderr
@@ -324,7 +328,8 @@ def test_account_deletion_scrubs_joined_member_and_removes_unjoined_invite(postg
         database,
         f"""
         INSERT INTO auth.users (id, email) VALUES
-            ('{ACCOUNT_A}', 'owner@example.com'), ('{ACCOUNT_B}', 'lee@example.com'), ('{ACCOUNT_C}', 'unjoined@example.com');
+            ('{ACCOUNT_A}', 'owner@example.com'), ('{ACCOUNT_B}', 'lee@example.com'), ('{ACCOUNT_C}', 'signup@example.com');
+        UPDATE auth.users SET email = 'unjoined@example.com', email_confirmed_at = NOW() WHERE id = '{ACCOUNT_C}';
         INSERT INTO subscriptions (id, account_id, tier, status)
             VALUES ('10000000-0000-0000-0000-00000000000a', '{ACCOUNT_A}', 'family', 'active');
         INSERT INTO instances (instance_id, account_id, subscription_id, multi_user_ready_at)
@@ -333,14 +338,16 @@ def test_account_deletion_scrubs_joined_member_and_removes_unjoined_invite(postg
             VALUES (42, '{ACCOUNT_B}', 'lee@example.com', 'lee', 'member', 'active', NOW()),
                    (42, '{ACCOUNT_C}', 'old@example.com', 'unjoined', 'member', 'invited', NULL),
                    (42, NULL, 'Unjoined@EXAMPLE.COM', 'pending', 'member', 'invited', NULL),
+                   (42, NULL, 'signup@example.com', 'old_signup', 'member', 'invited', NULL),
                    (42, '{ACCOUNT_A}', 'unjoined@example.com', 'other_bound', 'member', 'revoked', NULL),
                    (42, NULL, 'unjoined@example.com', 'previously_joined', 'member', 'revoked', NOW());
         DO $$ DECLARE frozen_id uuid; BEGIN
             SELECT id INTO STRICT frozen_id FROM instance_members WHERE matrix_localpart = 'lee';
             ASSERT NOT has_function_privilege('anon', 'scrub_deleted_account_instance_members()', 'EXECUTE');
             ASSERT NOT has_function_privilege('authenticated', 'scrub_deleted_account_instance_members()', 'EXECUTE');
-            DELETE FROM auth.users WHERE id IN ('{ACCOUNT_B}', '{ACCOUNT_C}');
+            DELETE FROM {delete_from} WHERE id IN ('{ACCOUNT_B}', '{ACCOUNT_C}');
             ASSERT NOT EXISTS (SELECT FROM instance_members WHERE matrix_localpart IN ('unjoined', 'pending'));
+            ASSERT EXISTS (SELECT FROM instance_members WHERE matrix_localpart = 'old_signup');
             ASSERT EXISTS (SELECT FROM instance_members WHERE matrix_localpart = 'other_bound' AND account_id = '{ACCOUNT_A}');
             ASSERT EXISTS (SELECT FROM instance_members WHERE matrix_localpart = 'previously_joined' AND joined_at IS NOT NULL);
             ASSERT EXISTS (SELECT FROM instance_members WHERE id = frozen_id AND account_id IS NULL

@@ -302,10 +302,17 @@ CREATE TRIGGER update_instance_members_updated_at BEFORE UPDATE ON instance_memb
 -- Keep the Matrix localpart of every joined member reserved, without retaining the deleted account's email.
 CREATE OR REPLACE FUNCTION scrub_deleted_account_instance_members()
 RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+DECLARE v_confirmed_email TEXT;
 BEGIN
+    SELECT email INTO v_confirmed_email FROM auth.users WHERE id = OLD.id AND email_confirmed_at IS NOT NULL;
+    IF v_confirmed_email IS NOT NULL AND v_confirmed_email <> '' THEN
+        DELETE FROM public.instance_members
+            WHERE account_id IS NULL AND joined_at IS NULL AND lower(invited_email) = lower(v_confirmed_email);
+    END IF;
+    IF TG_TABLE_SCHEMA = 'auth' THEN
+        RETURN OLD;  -- Bound memberships are scrubbed by the accounts trigger on cascade.
+    END IF;
     DELETE FROM public.instance_members WHERE account_id = OLD.id AND joined_at IS NULL;
-    DELETE FROM public.instance_members
-        WHERE account_id IS NULL AND joined_at IS NULL AND lower(invited_email) = lower(OLD.email);
     UPDATE public.instance_members SET account_id = NULL, invited_email = '', status = 'revoked',
         revoked_at = COALESCE(revoked_at, NOW()), updated_at = NOW()
         WHERE account_id = OLD.id AND joined_at IS NOT NULL;
@@ -315,6 +322,9 @@ $$;
 
 REVOKE EXECUTE ON FUNCTION scrub_deleted_account_instance_members() FROM PUBLIC, anon, authenticated;
 CREATE TRIGGER scrub_deleted_account_instance_members BEFORE DELETE ON accounts
+    FOR EACH ROW EXECUTE FUNCTION scrub_deleted_account_instance_members();
+-- A cascaded accounts deletion runs after the auth row is no longer visible.
+CREATE TRIGGER scrub_deleted_account_instance_members BEFORE DELETE ON auth.users
     FOR EACH ROW EXECUTE FUNCTION scrub_deleted_account_instance_members();
 
 -- Serialize operations that can increase occupied or active seats across API workers.

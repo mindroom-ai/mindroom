@@ -136,7 +136,7 @@ export function MembersCard({ instanceId, userId }: { instanceId: Instance['inst
             <p className={mutedText}>Pending invites reserve a seat. Share the Chat login link so invitees can sign in with the email you invited.</p>
             {roster.max_members === 1 ? (
               <Link href="/dashboard/billing/upgrade" className="inline-block text-sm font-medium text-brand-700 underline dark:text-brand-300">
-                Upgrade to Hobby ($20/mo) to invite up to 5 members.
+                Upgrade to Hobby ($20/mo) for up to 5 seats (including you).
               </Link>
             ) : atCapacity && !overLimit && <p className={mutedText}>All seats are reserved.</p>}
             <form onSubmit={invite} className="flex flex-wrap items-center gap-2">
@@ -174,7 +174,9 @@ export function MembersCard({ instanceId, userId }: { instanceId: Instance['inst
                 <li key={member.id} className="flex flex-wrap items-center gap-x-4 gap-y-2 py-3">
                   <div className="min-w-0 flex-1 break-all">
                     <p className="font-medium">{member.invited_email}</p>
-                    <p className={`font-mono ${mutedText}`}>{member.matrix_user_id}</p>
+                    <p className={`font-mono ${mutedText}`}>
+                      {member.status === 'invited' ? 'Handle assigned on first sign-in' : member.matrix_user_id}
+                    </p>
                   </div>
                   <span className="rounded-full bg-gray-100 px-2.5 py-1 text-xs font-medium text-gray-700 dark:bg-gray-700 dark:text-gray-200">
                     {member.role === 'owner' ? 'Owner' : member.status === 'active' ? 'Active' : 'Invited'}

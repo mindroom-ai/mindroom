@@ -140,6 +140,7 @@ _CALLBACK = "https://1.matrix.mindroom.chat/_matrix/client/unstable/login/sso/ca
 
 @pytest.fixture
 def oidc_workspace(monkeypatch):
+    monkeypatch.setattr("backend.services.members_service.INSTANCE_MATRIX_OIDC_ENABLED", "true")
     matrix_oidc = _patch_oidc(monkeypatch)
     owner = {"id": "owner", "email": "_Alice=Ops@Example.com", "status": "active"}
     guest = {"id": "guest", "email": "guest@example.com", "status": "active"}

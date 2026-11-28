@@ -11,11 +11,11 @@ from fastapi import HTTPException
 from postgrest.exceptions import APIError
 from supabase_auth.errors import AuthError
 
-from backend.config import INSTANCE_BASE_DOMAIN, PLATFORM_DOMAIN
+from backend.config import INSTANCE_BASE_DOMAIN, INSTANCE_MATRIX_OIDC_ENABLED, PLATFORM_DOMAIN
 from backend.deps import account_is_active
 from backend.entitlements import assert_instance_entitlement, subscription_max_members
 from backend.services import instances_data
-from backend.services.provisioner_service import matrix_localpart_from_email
+from backend.services.provisioner_service import _env_flag_enabled, matrix_localpart_from_email
 from backend.utils.paging import select_all_pages
 
 if TYPE_CHECKING:
@@ -113,8 +113,12 @@ def _workspace(
     return instance, owner, subscription
 
 
+def _multi_user_ready(instance: dict[str, Any]) -> bool:
+    return bool(instance.get("multi_user_ready_at")) and _env_flag_enabled(INSTANCE_MATRIX_OIDC_ENABLED)
+
+
 def _require_multi_user_ready(instance: dict[str, Any]) -> None:
-    if instance.get("multi_user_ready_at") is None:
+    if not _multi_user_ready(instance):
         raise HTTPException(status_code=403, detail="Upgrade the workspace before using member invites")
 
 
@@ -178,7 +182,7 @@ def list_instance_members(sb: Client, *, instance_id: int, owner_account_id: str
         "max_members": subscription_max_members(subscription),
         "seats_used": sum(row["status"] in _OCCUPIED for row in members),
         "active_seats": sum(row["status"] == "active" for row in members),
-        "multi_user_ready": instance.get("multi_user_ready_at") is not None,
+        "multi_user_ready": _multi_user_ready(instance),
         "chat_login_url": _chat_login_url(instance_id),
         "members": [_member_response(instance_id, row) for row in members],
     }
@@ -264,7 +268,7 @@ def list_user_memberships(sb: Client, *, user: dict[str, Any]) -> list[dict[str,
         if (
             instance
             and instance["status"] != "deprovisioned"
-            and instance.get("multi_user_ready_at") is not None
+            and _multi_user_ready(instance)
             and str(instance.get("account_id")) != str(user["account_id"])
         ):
             workspaces[instance_id] = {

@@ -135,12 +135,17 @@ spec:
 
           import yaml
 
-          class Include(str): pass
+          class Include:
+              def __init__(self, node): self.node = node
           class Loader(yaml.SafeLoader): pass
           class Dumper(yaml.SafeDumper): pass
 
-          Loader.add_constructor("!include", lambda loader, node: Include(loader.construct_scalar(node)))
-          Dumper.add_representer(Include, lambda dumper, value: dumper.represent_scalar("!include", value))
+          # Preserve tagged scalars, sequences and mappings without resolving any includes.
+          def preserve_include(loader, tag, node):
+              return Include(node) if tag.startswith("include") or tag == "expand" else loader.construct_undefined(node)
+
+          Loader.add_multi_constructor("!", preserve_include)
+          Dumper.add_representer(Include, lambda dumper, include: include.node)
 
           storage = Path(os.environ["STORAGE"])
           marker = storage / ".hosted-personal-room-private-v1"

@@ -671,20 +671,29 @@ def test_hosted_personal_migration_leaves_unreadable_yaml_unmarked(tmp_path: Pat
     assert not (tmp_path / ".hosted-personal-room-private-v1").exists()
 
 
-def test_hosted_personal_migration_preserves_yaml_include_and_mode(tmp_path: Path) -> None:
-    """An included agents file survives a successful migration, as do the config's permissions."""
+@pytest.mark.parametrize(
+    "agents",
+    [
+        "!include agents.yaml",
+        "!include_dir_merge_named agents/",
+        "{researcher: {tools: [!expand tools.yaml]}}",
+        "!include [agents.yaml]",
+        "!include {path: agents.yaml}",
+    ],
+)
+def test_hosted_personal_migration_preserves_yaml_include_and_mode(tmp_path: Path, agents: str) -> None:
+    """Include tags survive a successful migration, as do the config's permissions."""
     deployment = _resource(_render_instance_chart(), "Deployment", "mindroom-demo")
     migration = _init_container(deployment, "migrate-hosted-personal-room")
     config_path = tmp_path / "config" / "config.yaml"
     config_path.parent.mkdir()
-    config_path.write_text("agents: !include agents.yaml\nroom_defaults: {join_policy: public}\n")
+    config_path.write_text(f"agents: {agents}\nroom_defaults: {{join_policy: public}}\n")
     config_path.chmod(0o640)
 
     _run_hosted_personal_migration(migration, tmp_path)
 
     source = config_path.read_text()
-    assert "!include" in source
-    assert "agents.yaml" in source
+    assert repr(yaml.compose(source).value[0][1]) == repr(yaml.compose(agents))
     assert "join_policy: invite" in source
     assert config_path.stat().st_mode & 0o777 == 0o640
     assert (tmp_path / ".hosted-personal-room-private-v1").exists()

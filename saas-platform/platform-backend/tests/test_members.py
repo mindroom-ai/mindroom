@@ -17,6 +17,7 @@ MEMBERS = "/my/instances/42/members"
 
 @pytest.fixture
 def workspace(monkeypatch):
+    monkeypatch.setattr(members_service, "INSTANCE_MATRIX_OIDC_ENABLED", "true")
     sb = FakeSupabase(
         {
             "accounts": [
@@ -170,6 +171,18 @@ def test_inviting_requires_readiness_and_current_paid_seat_limit(workspace):
     assert client.post(MEMBERS, json=email).status_code == 200
     sb.row("accounts", id=OWNER)["deleted_at"] = datetime.now(UTC).isoformat()
     assert client.get(MEMBERS).status_code == 403
+
+
+def test_disabled_instance_oidc_overrides_stamped_readiness(workspace, monkeypatch):
+    client, _, user = workspace
+    assert client.post(MEMBERS, json={"email": "guest@example.com"}).status_code == 200
+
+    monkeypatch.setattr(members_service, "INSTANCE_MATRIX_OIDC_ENABLED", "false")
+
+    assert client.get(MEMBERS).json()["multi_user_ready"] is False
+    assert client.post(MEMBERS, json={"email": "another@example.com"}).status_code == 403
+    user.update(account_id=GUEST, email="guest@example.com")
+    assert client.get("/my/memberships").json() == {"memberships": []}
 
 
 @pytest.mark.parametrize(("status", "ready_at"), [("deprovisioned", "now"), ("running", None)])
