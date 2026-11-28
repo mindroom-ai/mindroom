@@ -52,7 +52,7 @@ from mindroom.history.summary_fork import (
 )
 from mindroom.history.tool_pruning import (
     PRUNED_TOOL_OUTPUT_VERSION,
-    has_paused_run,
+    can_prune_tool_outputs,
     live_tool_output_ids,
     select_cold_turn_prune_ids,
     select_pre_reply_tier1_prune_ids,
@@ -226,7 +226,7 @@ async def _sized_without_held_updates(
     added = await asyncio.to_thread(lambda: sizer.model.request_tokens(request) - sizer.model.request_tokens(fresh))
     fresh_size = RequestSize(
         size.tokens - added,
-        reported=False,
+        reported=size.reported,
         cache=PromptCacheState(status=PromptCacheStatus.UNKNOWN, reason="prefix_mismatch", policy=size.cache.policy),
     )
     fresh_decision = decide(request_tokens=fresh_size.tokens)
@@ -314,13 +314,10 @@ async def _size_scope_replay(
     # Both pruning passes measure savings from the same unpruned request and its usage evidence.
     sizing_basis = (probe_request, request_size)
     native_route = native_history_route(native_history)
-    strict_thinking = sizer.model.capabilities.strict_thinking_prefix
     can_prune = (
-        allow_tool_output_pruning
-        and resolved_inputs.history_settings.replays_whole_history
+        resolved_inputs.history_settings.replays_whole_history
         and not state.force_compact_before_next_run
-        and not has_paused_run(session.runs)
-        and (strict_thinking is None or not strict_thinking(probe_request))
+        and can_prune_tool_outputs(sizer.model, probe_request, session.runs, allowed=allow_tool_output_pruning)
     )
     pruned = state.pruned_tool_output_map()
 

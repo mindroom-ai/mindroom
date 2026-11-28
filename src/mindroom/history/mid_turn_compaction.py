@@ -46,7 +46,7 @@ from mindroom.history.summary_message import (
 from mindroom.history.tool_pruning import (
     PRUNED_TOOL_OUTPUT_VERSION,
     apply_pruned_tool_outputs,
-    has_paused_run,
+    can_prune_tool_outputs,
     live_tool_output_ids,
     select_mid_turn_tier1_prune_ids,
     tier1_pruning_avoids_compaction,
@@ -117,6 +117,7 @@ class _MidTurnCompaction:
     prompt_id: str | None
     lifecycle: CompactionLifecycle | None
     turn_recorder: TurnRecorder | None
+    allow_tool_output_pruning: bool
     # Set when compaction failed or cannot bring the request under the limit; this run is not compacted again. An
     # approval resume builds a new hook, so it may try once more.
     stopped: bool = False
@@ -162,6 +163,7 @@ def mid_turn_compaction_hook(
     lifecycle: CompactionLifecycle | None,
     turn_recorder: TurnRecorder | None,
     inputs: HistoryPreparationInputs | None = None,
+    allow_tool_output_pruning: bool = True,
 ) -> BeforeRequestHook:
     """Return the pre-request hook that compacts one run's long turn before a request that would exceed its window.
 
@@ -196,6 +198,7 @@ def mid_turn_compaction_hook(
         prompt_id=prompt_id,
         lifecycle=lifecycle,
         turn_recorder=turn_recorder,
+        allow_tool_output_pruning=allow_tool_output_pruning,
     )
 
     async def hook(state: LoopState) -> RequestDecision:
@@ -260,7 +263,14 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
     if (
         not requested
         and scope_fold is not None
-        and await _prune_before_fold(policy, state, scope_fold, live_request, request_size)
+        and await _prune_before_fold(
+            policy,
+            state,
+            scope_fold,
+            live_request,
+            request_size,
+            allowed=compaction.allow_tool_output_pruning,
+        )
     ):
         return
     layout = _layout(messages, compaction.prompt_id, scoped=scope_fold is not None)
@@ -306,14 +316,14 @@ async def _prune_before_fold(
     scope_fold: tuple[ConversationStore, ConversationSession],
     live_request: ModelRequest,
     before: RequestSize,
+    *,
+    allowed: bool,
 ) -> bool:
     store, session = scope_fold
-    strict_prefix = policy.sizer.model.capabilities.strict_thinking_prefix
     if (
         policy.limit is None
-        or (strict_prefix is not None and strict_prefix(live_request))
         or has_in_turn_fallback(state.messages)
-        or has_paused_run(session.runs)
+        or not can_prune_tool_outputs(policy.sizer.model, live_request, session.runs, allowed=allowed)
     ):
         return False
     pruned = read_scope_state(session).pruned_tool_output_map()

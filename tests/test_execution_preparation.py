@@ -535,6 +535,7 @@ def test_scheduled_limit_zero_disables_replay_plan() -> None:
     capped = _prepared_history_with_scheduled_limit(prepared, 0)
 
     assert capped.replays_persisted_history is False
+    assert not capped.allow_tool_output_pruning
     assert capped.replay_plan == ResolvedReplayPlan(mode="disabled", estimated_tokens=0, add_history_to_context=False)
 
 
@@ -552,6 +553,7 @@ def test_scheduled_limit_caps_larger_plans_only() -> None:
     )
     capped = _prepared_history_with_scheduled_limit(runs_plan, 2)
     assert capped.replays_persisted_history is True
+    assert not capped.allow_tool_output_pruning
     assert capped.replay_plan is not None
     assert capped.replay_plan.mode == "limited"
     assert capped.replay_plan.num_history_runs == 3
@@ -567,17 +569,20 @@ def test_scheduled_limit_caps_larger_plans_only() -> None:
         replays_persisted_history=True,
         native_history=None,
     )
-    assert _prepared_history_with_scheduled_limit(tighter_plan, 2) is tighter_plan
+    capped = _prepared_history_with_scheduled_limit(tighter_plan, 2)
+    assert capped == replace(tighter_plan, allow_tool_output_pruning=False)
 
     disabled_plan = PreparedHistoryState(
         replay_plan=ResolvedReplayPlan(mode="disabled", estimated_tokens=0, add_history_to_context=False),
         replays_persisted_history=False,
         native_history=None,
     )
-    assert _prepared_history_with_scheduled_limit(disabled_plan, 2) is disabled_plan
+    capped = _prepared_history_with_scheduled_limit(disabled_plan, 2)
+    assert capped == replace(disabled_plan, allow_tool_output_pruning=False)
 
     no_plan = PreparedHistoryState(native_history=None)
-    assert _prepared_history_with_scheduled_limit(no_plan, 2) is no_plan
+    capped = _prepared_history_with_scheduled_limit(no_plan, 2)
+    assert capped == replace(no_plan, allow_tool_output_pruning=False)
 
 
 def test_scheduled_limit_does_not_widen_a_run_limited_plan() -> None:

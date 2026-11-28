@@ -95,6 +95,7 @@ class HookTurn:
     memory_copy: Path | None = None
     history_inputs: HistoryPreparationInputs | None = None
     on_usage_updated: TurnProgressHook | None = None
+    allow_tool_output_pruning: bool = True
 
 
 def agent_loop_hooks(
@@ -227,6 +228,7 @@ def _loop_hooks(
             lifecycle=turn.lifecycle,
             turn_recorder=turn.turn_recorder,
             inputs=turn.history_inputs,
+            allow_tool_output_pruning=turn.allow_tool_output_pruning,
         ),
     )
     checkpoint = checkpoint_hooks(turn.storage, on_saved=acknowledge_saved_run) if turn.checkpoints else None

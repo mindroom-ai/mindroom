@@ -38,6 +38,7 @@ class PromptCachePolicy:
 
 FIXED_5M_PROMPT_CACHE = PromptCachePolicy.fixed(300.0)
 EXTENDED_PROMPT_CACHE = PromptCachePolicy.fixed(3600.0)
+FIXED_24H_PROMPT_CACHE = PromptCachePolicy.fixed(24 * 3600.0)
 ELASTIC_PROMPT_CACHE = PromptCachePolicy(warm_ttl_seconds=240.0, cold_ttl_seconds=3600.0)
 
 

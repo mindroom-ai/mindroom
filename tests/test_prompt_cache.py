@@ -163,6 +163,9 @@ def test_an_override_disables_even_an_exact_anchor() -> None:
     [
         ("ollama", {}, FIXED_5M_PROMPT_CACHE),
         ("ollama", {"keep_alive": 0}, None),
+        ("ollama", {"keep_alive": False}, None),
+        ("ollama", {"keep_alive": True}, None),
+        ("ollama", {"keep_alive": 30, "request_params": {"keep_alive": True}}, None),
         ("ollama", {"keep_alive": "0"}, None),
         ("ollama", {"keep_alive": "0s"}, None),
         ("ollama", {"keep_alive": -1}, ELASTIC_PROMPT_CACHE),

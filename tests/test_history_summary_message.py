@@ -165,7 +165,10 @@ def test_scheduled_history_limits_keep_or_drop_the_summary() -> None:
         native_history=None,
     )
 
-    assert _prepared_history_with_scheduled_limit(summary_only, 3) is summary_only
+    assert _prepared_history_with_scheduled_limit(summary_only, 3) == replace(
+        summary_only,
+        allow_tool_output_pruning=False,
+    )
     no_history = _prepared_history_with_scheduled_limit(summary_only, 0).replay_plan
     assert no_history is not None
     assert no_history.add_history_to_context is False

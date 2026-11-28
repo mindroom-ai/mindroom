@@ -42,7 +42,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.file_locks import advisory_file_lock
 from mindroom.llm.messages import Message, MessageMeta, stable_serialize
-from mindroom.llm.prompt_cache import assess_idle_prompt_cache
+from mindroom.llm.prompt_cache import FIXED_24H_PROMPT_CACHE, assess_idle_prompt_cache
 from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.request_identity import cache_routing_digest, message_digest, request_prefixes
 from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
@@ -61,8 +61,8 @@ __all__ = ["held_request", "prompt_hold_path", "prompt_hold_stream"]
 type _State = dict[str, Any]
 type _Plan = tuple[Sequence[Message], _State]
 
-# A hold no request continues any more is deleted once it has been idle this long.
-_PRUNE_IDLE_SECONDS = 24 * 3600
+# Sibling routes share this directory; even a shorter route must honor the longest built-in cold bound.
+_PRUNE_IDLE_SECONDS = FIXED_24H_PROMPT_CACHE.cold_ttl_seconds
 # An update longer than this reads better as a new prompt.
 _MAX_UPDATE_CHARS = 8000
 # The unchanged lines an update quotes around each change.
@@ -298,12 +298,16 @@ def _commit(inner: ModelProvider, request: ModelRequest) -> tuple[ModelRequest, 
     sent = replace(request, prompt_hold=None)
     if not _holds(inner, request):
         return sent, None
+    policy = inner.capabilities.prompt_cache
+    prune_idle_seconds = (
+        max(_PRUNE_IDLE_SECONDS, policy.cold_ttl_seconds) if policy is not None else _PRUNE_IDLE_SECONDS
+    )
     try:
         with advisory_file_lock(path.parent / ".lock"):
             for other in path.parent.glob("*.json"):
                 # A hold a compaction check dropped outside the lock may be gone already.
                 with suppress(FileNotFoundError):
-                    if now - other.stat().st_mtime >= _PRUNE_IDLE_SECONDS:
+                    if now - other.stat().st_mtime >= prune_idle_seconds:
                         other.unlink()
             state = _read(inner, request, path, now)
             plan = _plan(inner, request, state)

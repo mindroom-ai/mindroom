@@ -483,3 +483,5 @@ class PreparedHistoryState:
     prepared_context_tokens: int | None = None
     native_history: NativeHistory | None
     resolved_inputs: HistoryPreparationInputs | None = None
+    # A scheduled replay budget does not grant permission to mark scope history for future turns.
+    allow_tool_output_pruning: bool = True

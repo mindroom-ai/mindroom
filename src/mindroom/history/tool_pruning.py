@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from ast import literal_eval
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -14,13 +15,14 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
 
     from mindroom.llm.messages import Message
+    from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord
 
 __all__ = [
     "PRUNED_TOOL_OUTPUT_VERSION",
     "TOOL_OUTPUT_PRUNE_MIN_BYTES",
     "apply_pruned_tool_outputs",
-    "has_paused_run",
+    "can_prune_tool_outputs",
     "is_prunable_tool_output",
     "live_tool_output_ids",
     "render_pruned_tool_output",
@@ -33,6 +35,7 @@ __all__ = [
 
 PRUNED_TOOL_OUTPUT_VERSION = 1
 TOOL_OUTPUT_PRUNE_MIN_BYTES = 2_048
+_SAVED_OUTPUT_KEY = "mindroom_tool_output"
 _PROTECTED_TOOL_NAMES = frozenset({"tool_search"})
 _PLACEHOLDER = "[Earlier tool output omitted from replay ("
 _RENDERED = re.compile(rf"{SHELL_RESULT_HEADER}{re.escape(_PLACEHOLDER)}")
@@ -42,8 +45,17 @@ def _byte_size(text: str) -> int:
     return len(text.encode("utf-8", "surrogatepass"))
 
 
+def _looks_like_saved_output(text: str) -> bool:
+    # A truncated receipt may still have its path even if its status did not survive.
+    return (
+        _SAVED_OUTPUT_KEY in text
+        and text.lstrip().removeprefix("[").lstrip().startswith("{")
+        and ("saved_to_file" in text or '"path"' in text or "'path'" in text)
+    )
+
+
 def is_prunable_tool_output(message: Message) -> bool:
-    """Keep small results, media, and tool discovery schemas verbatim."""
+    """Keep small results, media, tool discovery schemas and unreadable receipts verbatim."""
     return (
         message.role == "tool"
         and bool(message.id and message.tool_call_id)
@@ -52,20 +64,32 @@ def is_prunable_tool_output(message: Message) -> bool:
         and not (message.images or message.audio or message.videos or message.files)
         and _byte_size(message.content) >= TOOL_OUTPUT_PRUNE_MIN_BYTES
         and _RENDERED.match(message.content) is None
+        and (not _looks_like_saved_output(message.content) or _saved_output(message.content) is not None)
     )
 
 
 def _saved_output(text: str) -> tuple[str, int] | None:
-    if not text.lstrip().startswith("{"):
+    text = text.lstrip()
+    if not text.startswith("{"):
         return None
     try:
         receipt = json.loads(text)
-    except (ValueError, RecursionError):
+    except RecursionError:
         return None
-    envelope = receipt.get("mindroom_tool_output") if isinstance(receipt, dict) else None
+    except ValueError:
+        try:
+            receipt = literal_eval(text) if _looks_like_saved_output(text) else None
+        except (SyntaxError, ValueError, TypeError, RecursionError, MemoryError):
+            return None
+    if not isinstance(receipt, dict):
+        return None
+    outcome = receipt.get("outcome")
+    if _SAVED_OUTPUT_KEY not in receipt and isinstance(outcome, dict):
+        receipt = outcome
+    envelope = receipt.get(_SAVED_OUTPUT_KEY)
     if isinstance(envelope, dict) and envelope.get("status") == "saved_to_file":
         path, size = envelope.get("path"), envelope.get("bytes")
-        if isinstance(path, str) and type(size) is int:
+        if isinstance(path, str) and path.strip() and type(size) is int and size >= 0:
             return path, size
     return None
 
@@ -84,6 +108,8 @@ def render_pruned_tool_output(
     if saved := _saved_output(text):
         path, size = saved
         return f"{_PLACEHOLDER}saved to {path}, {size:,} bytes); inspect in parts with read_file if needed.]"
+    if _looks_like_saved_output(text):
+        return text
     size = _byte_size(text)
     if spill := extract_shell_spill_receipt(text):
         return (
@@ -183,6 +209,15 @@ def tier1_min_headroom(target_tokens: int) -> int:
     return min(8_000, max(1_000, target_tokens // 10))
 
 
-def has_paused_run(runs: Sequence[AnyRunRecord]) -> bool:
-    """A paused request must be able to reconstruct the exact prefix it sent."""
-    return any(run.status == RunStatus.paused for run in runs)
+def can_prune_tool_outputs(
+    model: ModelProvider,
+    request: ModelRequest,
+    runs: Sequence[AnyRunRecord],
+    *,
+    allowed: bool,
+) -> bool:
+    """Require permission to prune and preserve exact replay for paused runs and strict thinking prefixes."""
+    if not allowed or any(run.status == RunStatus.paused for run in runs):
+        return False
+    strict = model.capabilities.strict_thinking_prefix
+    return strict is None or not strict(request)

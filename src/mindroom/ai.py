@@ -592,6 +592,7 @@ def _agent_loop_hooks(
             checkpoints=not ctx.inline_tools,
             memory_copy=prepared.memory_copy,
             history_inputs=prepared.prepared_history.resolved_inputs,
+            allow_tool_output_pruning=prepared.prepared_history.allow_tool_output_pruning,
             on_usage_updated=on_usage_updated,
         ),
         participation=ctx.participation,

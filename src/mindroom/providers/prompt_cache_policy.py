@@ -10,6 +10,7 @@ from mindroom.llm.prompt_cache import (
     ELASTIC_PROMPT_CACHE,
     EXTENDED_PROMPT_CACHE,
     FIXED_5M_PROMPT_CACHE,
+    FIXED_24H_PROMPT_CACHE,
     PromptCachePolicy,
 )
 from mindroom.providers.names import provider_route
@@ -19,7 +20,6 @@ if TYPE_CHECKING:
     from mindroom.config.models import ModelConfig
 
 _CLAUDE_ROUTES = frozenset({"anthropic", "bedrock_claude", "vertexai_claude"})
-_24H_PROMPT_CACHE = PromptCachePolicy.fixed(24 * 3600.0)
 _DURATION_PART = re.compile(r"(\d+(?:\.\d*)?|\.\d+)(ns|[uµμ]s|ms|s|m|h)")
 _SECONDS_PER_UNIT = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "μs": 1e-6, "ms": 1e-3, "s": 1, "m": 60, "h": 3600}
 
@@ -28,6 +28,8 @@ def _ollama_prompt_cache(keep_alive: object) -> PromptCachePolicy | None:
     """Read Ollama's seconds or Go duration string; a negative value keeps the model loaded until evicted."""
     if keep_alive is None:
         return FIXED_5M_PROMPT_CACHE
+    if isinstance(keep_alive, bool):
+        return None
     seconds = -1.0
     if keep_alive in ("0", "+0", "-0"):
         return None
@@ -74,5 +76,5 @@ def configured_prompt_cache_policy(model_config: ModelConfig) -> PromptCachePoli
             )
             == "24h"
         ):
-            return _24H_PROMPT_CACHE
+            return FIXED_24H_PROMPT_CACHE
     return ELASTIC_PROMPT_CACHE

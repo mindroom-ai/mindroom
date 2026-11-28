@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from mindroom.agent_cli.json_io import canonical_json
 from mindroom.config.models import CompactionConfig
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.replay import prompt_visible_history, scope_visible_runs
@@ -40,6 +41,11 @@ from mindroom.llm.runs import RunStatus
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.shell.spill_receipt import extract_shell_spill_receipt
+from mindroom.tool_system.output_files import (
+    ToolOutputFilePolicy,
+    ToolOutputFileRequest,
+    finalize_tool_output_file,
+)
 from tests.conftest import install_model_providers, request_frame, seed_session
 from tests.fakes.scripted_model import ScriptedModel, answer, scripted_body, tool_call
 from tests.history_helpers import (
@@ -52,8 +58,10 @@ from tests.history_helpers import (
     stamp_request_identity,
     summary_tool_work,
 )
+from tests.test_agent_cli_media import _run as run_cli_tool
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from mindroom.config.main import Config
@@ -127,26 +135,61 @@ def test_rendering_is_utf8_bounded_versioned_and_idempotent() -> None:
     assert raw.content == "é" * 1024
 
 
-def test_saved_receipt_keeps_the_path_and_original_file_size_not_the_preview() -> None:
-    """A large JSON tool-output receipt can be reduced without losing its recovery path."""
-    raw = _result(
-        "saved",
-        json.dumps(
-            {
-                "mindroom_tool_output": {
-                    "status": "saved_to_file",
-                    "path": "output/run.json",
-                    "bytes": 94210,
-                    "preview": _RESULT,
-                },
-            },
-        ),
-    )
+@pytest.mark.parametrize("serialize", [json.dumps, str], ids=["json", "invocation-repr"])
+def test_saved_receipt_keeps_the_path_and_original_file_size_not_the_preview(
+    tmp_path: Path,
+    serialize: Callable[[object], str],
+) -> None:
+    """The auto-save writer returns a dict; normal invocation exposes it as str(result.value)."""
+    content = "Tool's full output\n" * 2000
+    request = ToolOutputFileRequest(ToolOutputFilePolicy(tmp_path, auto_save_threshold_bytes=100), "test_tool", None)
+    receipt = finalize_tool_output_file(request, content)
+    assert isinstance(receipt, dict)
+    _assert_replay_keeps_artifact(tmp_path, serialize(receipt), receipt["mindroom_tool_output"], content)
+
+
+@pytest.mark.asyncio
+async def test_cli_outcome_keeps_the_path_from_the_live_response_receipt(tmp_path: Path) -> None:
+    """The live CLI projects the outcome before wrapping it in the response receipt sent on the wire."""
+    content = "Long CLI output\n" * 2000
+    root = tmp_path / "workspace"
+    root.mkdir()
+    owner, _, receipt = await run_cli_tool(tmp_path, content)
+    try:
+        assert receipt["status"] == "completed"
+        outcome = receipt["outcome"]["mindroom_tool_output"]
+        _assert_replay_keeps_artifact(root, canonical_json(receipt), outcome, content)
+    finally:
+        await owner.close()
+
+
+def _assert_replay_keeps_artifact(root: Path, text: str, receipt: dict[str, object], content: str) -> None:
+    path = receipt["path"]
+    assert isinstance(path, str)
+    assert (root / path).read_text(encoding="utf-8") == content
+    raw = _result("saved", text)
+    assert select_pre_reply_tier1_prune_ids([_run("old", raw), _run("new")], already_pruned={}) == (raw.id,)
     [pruned] = apply_pruned_tool_outputs([raw], {raw.id: _VERSION})
     assert pruned.content == (
-        "[Earlier tool output omitted from replay (saved to output/run.json, 94,210 bytes); "
+        f"[Earlier tool output omitted from replay (saved to {path}, {len(content.encode()):,} bytes); "
         "inspect in parts with read_file if needed.]"
     )
+
+
+@pytest.mark.parametrize(
+    "bytes_field",
+    ["broken(", "True", "[" * 1000 + "]" * 1000],
+    ids=["syntax-error", "invalid-size", "deep-nesting"],
+)
+def test_unreadable_saved_receipts_stay_verbatim_even_with_a_sticky_mark(bytes_field: str) -> None:
+    """An unparseable or invalid receipt must not lose its only link to the original output."""
+    text = (
+        "{'mindroom_tool_output': {'status': 'saved_to_file', 'path': 'output/run.json', "
+        f"'preview': {_RESULT!r}, 'bytes': {bytes_field}}}}}"
+    )
+    raw = _result("saved", text)
+    assert not select_pre_reply_tier1_prune_ids([_run("old", raw), _run("new")], already_pruned={})
+    assert apply_pruned_tool_outputs([raw], {raw.id: _VERSION}) == [raw]
 
 
 @pytest.mark.parametrize(
@@ -165,6 +208,7 @@ def test_shell_parser_and_projection_preserve_status_and_the_spill_reference(
     path = f"/workspace/mindroom_tool_outputs/shell-spill-{'a' * 32}.txt"
     clause = f"{saved} saved to {path}"
     text = f"{header}[{clipped}{clause} (inspect in parts with read_file offset/limit or grep/sed).]\n{_RESULT}"
+    text += '\n{"mindroom_tool_output": {"status": "saved_to_file", "path": "printed-by-command.txt"}}'
     parsed = extract_shell_spill_receipt(text)
     assert parsed is not None
     assert (parsed.header, parsed.saved_clause, parsed.path) == (header, clause, path)
