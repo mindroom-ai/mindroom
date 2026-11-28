@@ -20,7 +20,9 @@ from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope, ScopeSummary
 from mindroom.hooks import render_transient_context
+from mindroom.llm.prompt_cache import PromptCachePolicy
 from mindroom.memory import ConversationRef, MemoryPromptParts, entrypoint_snapshot_path
+from mindroom.providers.identity import model_identity
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from tests.conftest import install_model_providers, make_turn_context
@@ -280,8 +282,17 @@ def test_memory_conversation_skips_turns_without_a_cached_system_prompt_to_keep(
     switched = _memory_conversation(ctx, config, scope_context, provider=routed)
     assert switched is not None
     assert switched.route_key != snapshot.route_key
-    disabled = replace(provider, capabilities=replace(provider.capabilities, prompt_cache=None))
+    disabled = replace(
+        provider,
+        identity=model_identity(config.models["default"]),
+        capabilities=replace(provider.capabilities, prompt_cache=None),
+    )
     assert _memory_conversation(ctx, config, scope_context, provider=disabled) is None
+    # Claude Code cannot fork a prompt cache, but its live process can reuse a stable system prompt.
+    cli = replace(disabled, identity=model_identity(ModelConfig(provider="claude_code", id="claude-sonnet-5-5")))
+    cli_snapshot = _memory_conversation(ctx, config, scope_context, provider=cli)
+    assert cli_snapshot is not None
+    assert cli_snapshot.cache_policy == PromptCachePolicy(warm_ttl_seconds=240.0, cold_ttl_seconds=1800.0)
     assert _memory_conversation(ctx, mem0, scope_context, provider=provider) is None
     assert _memory_conversation(replace(ctx, agent_mode="minimal"), config, scope_context, provider=provider) is None
     assert _memory_conversation(ctx, limited, scope_context, provider=provider) is None

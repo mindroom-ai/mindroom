@@ -15,7 +15,13 @@ from typing import TYPE_CHECKING
 
 from mindroom.history.native import with_native_history
 from mindroom.history.request_messages import request_layout
-from mindroom.llm.prompt_cache import PromptCacheState, PromptCacheStatus, assess_request_prompt_cache
+from mindroom.history.tool_pruning import effective_pruned_tokens
+from mindroom.llm.prompt_cache import (
+    PromptCacheState,
+    PromptCacheStatus,
+    assess_request_prompt_cache,
+    carried_answered_audio,
+)
 from mindroom.llm.request_identity import request_prefixes
 from mindroom.model_usage import message_context_tokens
 from mindroom.native_compaction import native_replay
@@ -103,6 +109,21 @@ class RequestSizer:
             cache=cache,
         )
 
+    def size_after_pruning(self, original: ModelRequest, before: RequestSize, pruned: ModelRequest) -> RequestSize:
+        """Size a pruned request without mistaking the loss of a usage anchor for token savings."""
+        after = self.size(pruned)
+        if not before.reported or after.reported:
+            return after
+        return replace(
+            after,
+            tokens=effective_pruned_tokens(
+                before=before,
+                after=after,
+                estimated_before=self.model.request_tokens(original),
+                estimated_after=after.tokens,  # The unanchored size is already the full route estimate.
+            ),
+        )
+
     def _anchor(self, request: ModelRequest, prefixes: Sequence[str | None], boundary: int) -> tuple[int, int] | None:
         """Return the index and reported size of the latest answer whose request ``request`` extends.
 
@@ -120,7 +141,7 @@ class RequestSizer:
                 message.role != "assistant"
                 or recorded is None
                 or recorded != prefixes[index]
-                or (sends_audio and _carried_answered_audio(request.messages, index))
+                or (sends_audio and carried_answered_audio(request.messages, index))
             ):
                 continue
             context = message_context_tokens(
@@ -132,16 +153,6 @@ class RequestSizer:
             if context is not None:
                 return index, context.tokens
         return None
-
-
-def _carried_answered_audio(messages: Sequence[Message], answer_index: int) -> bool:
-    """Return whether ``messages[:answer_index]`` sent inline audio that a request containing ``answer_index`` drops."""
-    for message in reversed(messages[:answer_index]):
-        if message.role == "assistant":
-            return False
-        if message.audio:
-            return True
-    return False
 
 
 def request_sizer(model: ModelProvider, config: Config, model_name: str) -> RequestSizer:

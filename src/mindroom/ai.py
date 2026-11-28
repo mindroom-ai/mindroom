@@ -31,6 +31,7 @@ from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.approval.resume import resume_from_session
 from mindroom.budgets.pricing import model_prices
 from mindroom.config.resolution import memory_backend as agent_memory_backend
+from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import delegation_call_job, drive_delegation_stream
 from mindroom.delegation.lifecycle import (
@@ -62,6 +63,7 @@ from mindroom.hooks import (
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import ReasoningDelta, RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.messages import Message, stable_serialize
+from mindroom.llm.prompt_cache import PromptCachePolicy
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
 from mindroom.llm.request_identity import cache_routing_digest
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -78,6 +80,7 @@ from mindroom.memory import (
 from mindroom.metadata_merge import deep_merge_metadata
 from mindroom.pre_model_preparation import build_agent_off_loop, prepare_prompt_branches
 from mindroom.providers import registry as provider_registry
+from mindroom.providers.names import ROUTE_PROVIDERS
 from mindroom.providers.pipeline.prompt_hold import prompt_hold_path
 from mindroom.redaction import redact_sensitive_text
 from mindroom.response_turn import (
@@ -772,6 +775,10 @@ def _memory_conversation(
     The copy lies beside the conversation's database, so in a private agent's own state root.
     """
     policy = provider.capabilities.prompt_cache
+    identity = provider.identity
+    if policy is None and identity.provider in {"claude_code", ROUTE_PROVIDERS["claude_code"]}:
+        # A stable system prompt can continue the live CLI process, even though the route cannot fork a prompt cache.
+        policy = PromptCachePolicy(warm_ttl_seconds=240.0, cold_ttl_seconds=CLAUDE_CODE_PARKED_TTL_SECONDS)
     if (
         policy is None
         or ctx.worker_sandbox is not None
@@ -788,7 +795,6 @@ def _memory_conversation(
         return None
     session = scope_context.session
     compaction = compaction_marker(session) if session is not None else (None, None)
-    identity = provider.identity
     route = (identity.id, identity.provider, identity.endpoint, cache_routing_digest(provider.model_params))
     return ConversationRef(
         compaction,

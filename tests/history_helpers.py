@@ -88,6 +88,7 @@ from tests.conftest import (
     seed_session_row,
 )
 from tests.fakes.request_sizing import PlainRequestSizing
+from tests.fakes.scripted_model import ScriptedModel
 from tests.fakes.summary_model import summary_model
 from tests.fakes.token_counter import fake_token_counter, quarter_tokens
 
@@ -662,6 +663,22 @@ BIG_TOOL = ToolSpec(
     strict=None,
 )
 _TEST_MODEL = ModelIdentity(id="test-model", provider="test")
+
+
+@dataclass
+class PruningBudgetModel(ScriptedModel):
+    """Model the regression where pruning saves 487 estimated tokens from a 10,203-token reported request."""
+
+    result_id: str = "a"
+
+    def request_tokens(self, request: ModelRequest, *, start: int = 0) -> int:
+        """Estimate the whole before/after request separately from its reported anchor's remaining tail."""
+        result = next((message for message in request.messages if message.id == self.result_id), None)
+        if result is None:
+            return super().request_tokens(request, start=start)
+        if start:
+            return 203
+        return 3043 if result.get_content_string().startswith("[Earlier tool output omitted") else 3530
 
 
 @dataclass

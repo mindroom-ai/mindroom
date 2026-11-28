@@ -30,9 +30,9 @@ from mindroom.history.compaction import (
 from mindroom.history.conversation_text import is_own_thread_message
 from mindroom.history.message_content import has_in_turn_fallback
 from mindroom.history.policy import resolve_history_preparation_inputs
-from mindroom.history.replay import HistorySummaryBudgetError
+from mindroom.history.replay import HistorySummaryBudgetError, scope_visible_runs
 from mindroom.history.request_size import request_sizer
-from mindroom.history.runtime import log_tool_output_pruning, run_scope_compaction_with_lifecycle, tier1_has_headroom
+from mindroom.history.runtime import log_tool_output_pruning, run_scope_compaction_with_lifecycle
 from mindroom.history.storage import new_scope_session, read_fold_basis, read_scope_state, update_pruned_tool_outputs
 from mindroom.history.summarizer import load_summarizer, summarize_runs
 from mindroom.history.summary_fork import SummaryFork, holds_fold_basis, remember_fork_frame, warm_frame_key
@@ -47,7 +47,9 @@ from mindroom.history.tool_pruning import (
     PRUNED_TOOL_OUTPUT_VERSION,
     apply_pruned_tool_outputs,
     has_paused_run,
+    live_tool_output_ids,
     select_mid_turn_tier1_prune_ids,
+    tier1_pruning_avoids_compaction,
 )
 from mindroom.history.types import owner_scope
 from mindroom.hooks import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
@@ -319,12 +321,23 @@ async def _prune_before_fold(
         return False
     messages = apply_pruned_tool_outputs(state.messages, dict.fromkeys(ids, PRUNED_TOOL_OUTPUT_VERSION))
     trial_request = replace(state.request(messages), native_compaction=None)
-    trial = await asyncio.to_thread(policy.sizer.size, trial_request)
-    if trial.tokens > policy.limit or not tier1_has_headroom(before, trial, policy.limit):
+    trial = await asyncio.to_thread(policy.sizer.size_after_pruning, live_request, before, trial_request)
+    if not tier1_pruning_avoids_compaction(
+        before_tokens=before.tokens,
+        effective_after_tokens=trial.tokens,
+        target_tokens=policy.limit,
+        limit_tokens=None,
+        allows_prefix_mutation=before.cache.allows_prefix_mutation,
+    ):
         return False
     await run_session_storage_operation(
         lambda: store,
-        partial(update_pruned_tool_outputs, session=session, add_ids=ids),
+        partial(
+            update_pruned_tool_outputs,
+            session=session,
+            add_ids=ids,
+            live_ids=live_tool_output_ids(scope_visible_runs(session)),
+        ),
     )
     state.messages[:] = messages
     state.request_template = replace(state.request_template, native_compaction=None)

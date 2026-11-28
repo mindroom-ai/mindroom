@@ -276,13 +276,12 @@ def update_pruned_tool_outputs(
     session: ConversationSession,
     add_ids: Collection[str],
     live_ids: Collection[str] | None = None,
-    version: int = PRUNED_TOOL_OUTPUT_VERSION,
 ) -> dict[str, int]:
-    """Merge replay marks atomically; only forget ids known to be gone, not those a summary temporarily covers."""
+    """Merge new marks atomically and discard marks outside the visible history when given its live ids."""
 
     def change(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
         previous = history_scope_state_from_metadata(metadata).pruned_tool_output_map()
-        pruned = {**dict.fromkeys(add_ids, version), **previous}
+        pruned = {**dict.fromkeys(add_ids, PRUNED_TOOL_OUTPUT_VERSION), **previous}
         if live_ids is not None:
             pruned = {key: kept for key, kept in pruned.items() if key in live_ids}
         return metadata if pruned == previous else with_pruned_tool_outputs(metadata, pruned)

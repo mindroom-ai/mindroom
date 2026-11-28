@@ -16,7 +16,12 @@ from mindroom.history.replay import prompt_visible_history, scope_visible_runs
 from mindroom.history.request_size import RequestSizer
 from mindroom.history.runtime import prepare_scope_history
 from mindroom.history.session_context import ScopeSessionContext
-from mindroom.history.storage import read_scope_state, set_force_compaction, update_pruned_tool_outputs
+from mindroom.history.storage import (
+    read_scope_state,
+    set_force_compaction,
+    update_pruned_tool_outputs,
+    with_pruned_tool_outputs,
+)
 from mindroom.history.summary_fork import build_scope_fork, holds_fold_basis, prepare_fork_request
 from mindroom.history.tool_pruning import (
     PRUNED_TOOL_OUTPUT_VERSION,
@@ -32,12 +37,14 @@ from mindroom.llm.prompt_cache import PromptCacheStatus
 from mindroom.llm.provider import NativeCompactionReplay, complete
 from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunStatus
+from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.shell.spill_receipt import extract_shell_spill_receipt
 from tests.conftest import install_model_providers, request_frame, seed_session
 from tests.fakes.scripted_model import ScriptedModel, answer, scripted_body, tool_call
 from tests.history_helpers import (
     TEST_AGENT_SCOPE,
+    PruningBudgetModel,
     RecordingCompactionLifecycle,
     _completed_run,
     _make_config,
@@ -176,7 +183,6 @@ def test_selection_protects_recent_results_even_if_they_would_not_be_pruned() ->
     old = _run("old", _result("a"), _result("b"))
     latest = _run("latest", _result("c"), _result("d", "tiny"), _result("e"))
     assert select_cold_turn_prune_ids([old, latest], already_pruned={"a": 1}) == ("b",)
-    assert select_cold_turn_prune_ids([old, latest], already_pruned={}, after_index=2) == ("b",)
     assert select_pre_reply_tier1_prune_ids([old, latest], already_pruned={}) == ("a", "b", "c")
     replay = [replace(m, from_history=True) for m in [*old.messages, *latest.messages]]
     assert select_mid_turn_tier1_prune_ids(replay, already_pruned={}) == ("a", "b", "c")
@@ -236,6 +242,8 @@ def _scope(
     age: int = 0,
     trigger: int = 30_000,
     guard: str = "",
+    model: ScriptedModel | None = None,
+    newest: RunRecord | None = None,
 ) -> _Scope:
     config, paths = _make_config(
         tmp_path,
@@ -250,13 +258,15 @@ def _scope(
         config,
         paths,
         store,
-        ScriptedModel([]),
+        model if model is not None else ScriptedModel([]),
         inputs,
         request_frame("Question C", system="Same system"),
         clock,
     )
-    older, newest = _run("a", _result("a", "A" * size)), _run("b", _result("b", "B" * 2100))
-    newest.messages[-1].created_at = clock - age
+    older = _run("a", _result("a", "A" * size))
+    newest = newest if newest is not None else _run("b", _result("b", "B" * 2100))
+    for message in (*older.messages, *newest.messages):
+        message.created_at = clock - age
     session = _session("session-1", runs=[older, newest])
     request = scope.request(session)
     stamp_request_identity(newest.messages[-1], scope.model, replace(request, messages=request.messages[:-2]))
@@ -339,6 +349,7 @@ async def test_cold_pruning_is_sticky_across_a_sqlite_reload_and_warm_fork(tmp_p
         (0, "", PromptCacheStatus.WARM),
         (300, "", PromptCacheStatus.EXPIRING),
         (0, "unverified", PromptCacheStatus.UNKNOWN),
+        (400, "disabled", PromptCacheStatus.DISABLED),
         (400, "paused", PromptCacheStatus.COLD),
         (400, "limited", PromptCacheStatus.COLD),
     ],
@@ -351,6 +362,8 @@ async def test_cold_turn_pruning_leaves_possible_cache_hits_and_protected_replay
 ) -> None:
     """Neither unsure cache state nor a paused or limited replay may advance the sticky map."""
     scope = _scope(tmp_path, age=age, guard=guard)
+    if guard == "disabled":
+        scope.model.capabilities = replace(scope.model.capabilities, prompt_cache=None)
     result = await scope.prepare()
     assert result.request_size is not None
     assert result.request_size.cache.status is status
@@ -369,6 +382,8 @@ async def test_pre_reply_tier1_commits_only_if_automatic_compaction_is_avoided(
     scope = _scope(tmp_path, size=2200 if small else 20_000, trigger=850 if small else 3000)
     if mode == "manual":
         set_force_compaction(scope.store, session=scope.reload(), forced=True)
+    if mode == "enough":
+        update_pruned_tool_outputs(scope.store, session=scope.reload(), add_ids=["already folded"])
     scope.model.turns.append(answer("Short summary"))
     install_model_providers(monkeypatch, {"default": scope.model})
     xml_summary = AsyncMock(return_value="Unexpected XML summary")
@@ -390,6 +405,80 @@ async def test_pre_reply_tier1_commits_only_if_automatic_compaction_is_avoided(
         [fork_request] = scope.model.requests
         assert any(m.id == "a" and m.content == "A" * (2200 if small else 20_000) for m in fork_request.messages)
         assert not read_scope_state(saved).pruned_tool_outputs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["warm", "cold", "cold then Tier-1"])
+async def test_pre_reply_pruning_credits_only_local_savings_when_it_loses_reported_usage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """A 487-token cut still leaves 9,716 tokens, not the 3,043-token local estimate."""
+    cold = mode != "warm"
+    results = (
+        (_result("tier1-only"), _result("b"), _result("recent", "Keep this"))
+        if mode == "cold then Tier-1"
+        else (_result("b"),)
+    )
+    newest = _run("b", *results)
+    newest.messages[-1].metrics = MessageMetrics(tokens=TokenCounts(input_tokens=10_000))
+    scope = _scope(
+        tmp_path,
+        size=2048,
+        age=400 if cold else 0,
+        trigger=9000,
+        model=PruningBudgetModel([answer("Summary")]),
+        newest=newest,
+    )
+    scope.inputs = replace(scope.inputs, execution_plan=replace(scope.inputs.execution_plan, limit_tokens=9000))
+    probe = scope.request(scope.reload())
+    assert RequestSizer(scope.model, None).size(probe, now=scope.clock).tokens == 10_203
+    install_model_providers(monkeypatch, {"default": scope.model})
+    xml_summary = AsyncMock(return_value="Cold summary")
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", xml_summary)
+
+    prepared = await scope.prepare()
+    assert prepared.compaction_decision.reason == "request_exceeds_limit"
+    assert prepared.compaction_decision.request_tokens == (9_716 if cold else 10_203)
+    assert prepared.compaction_reply_outcome == "success"
+    assert read_scope_state(scope.reload()).pruned_tool_output_map() == ({"a": _VERSION} if cold else {})
+    if cold:
+        xml_summary.assert_awaited_once()
+    else:
+        xml_summary.assert_not_called()
+        [fork_request] = scope.model.requests
+        assert any(m.id == "a" and m.content == "A" * 2048 for m in fork_request.messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("age", [0, 400], ids=["warm Tier-1", "cold turn"])
+async def test_pre_reply_skips_pruning_on_strict_signed_thinking_prefixes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    age: int,
+) -> None:
+    """An old result before a signed block cannot be rewritten even if a pruning trial would fit."""
+    newest = _run("b", _result("b"))
+    newest.messages[-1].provider_data = {"signed_thinking": True}
+    scope = _scope(tmp_path, size=20_000, age=age, trigger=3000, newest=newest)
+
+    def strict(request: ModelRequest) -> bool:
+        return any((m.provider_data or {}).get("signed_thinking") is True for m in request.messages)
+
+    scope.model.capabilities = replace(scope.model.capabilities, strict_thinking_prefix=strict)
+    scope.model.turns.append(answer("Warm summary"))
+    install_model_providers(monkeypatch, {"default": scope.model})
+    xml_summary = AsyncMock(return_value="Cold summary")
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", xml_summary)
+
+    assert (await scope.prepare()).compaction_reply_outcome == "success"
+    assert not read_scope_state(scope.reload()).pruned_tool_outputs
+    if age == 0:
+        [fork_request] = scope.model.requests
+        assert any(m.id == "a" and m.content == "A" * 20_000 for m in fork_request.messages)
+    else:
+        xml_summary.assert_awaited_once()
 
 
 class _NativeRoute:
@@ -429,7 +518,7 @@ def test_metadata_updates_merge_without_reversion_and_garbage_collect_only_known
     stale = scope.reload()
     fresh = scope.reload()
     set_force_compaction(scope.store, session=fresh, forced=True)
-    update_pruned_tool_outputs(scope.store, session=fresh, add_ids=["a", "gone"], version=2)
+    scope.store.update_metadata(fresh, lambda metadata: with_pruned_tool_outputs(metadata, {"a": 2, "gone": 2}))
     merged = update_pruned_tool_outputs(scope.store, session=stale, add_ids=["a", "b"], live_ids={"a", "b"})
     assert merged == {"a": 2, "b": _VERSION}
     assert read_scope_state(scope.reload()).force_compact_before_next_run

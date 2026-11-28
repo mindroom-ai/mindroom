@@ -53,9 +53,10 @@ from mindroom.history.summary_fork import (
 from mindroom.history.tool_pruning import (
     PRUNED_TOOL_OUTPUT_VERSION,
     has_paused_run,
+    live_tool_output_ids,
     select_cold_turn_prune_ids,
     select_pre_reply_tier1_prune_ids,
-    tier1_min_headroom,
+    tier1_pruning_avoids_compaction,
 )
 from mindroom.history.types import (
     CompactionDecision,
@@ -244,26 +245,22 @@ async def _size_tier1_trial(
     before: RequestSize,
     original: CompactionDecision,
     decide: Callable[..., CompactionDecision],
+    *,
+    sizing_basis: tuple[ModelRequest, RequestSize],
 ) -> tuple[RequestSize, CompactionDecision] | None:
-    trial = await asyncio.to_thread(sizer.size, trial_request)
+    trial = await asyncio.to_thread(sizer.size_after_pruning, *sizing_basis, trial_request)
     decision = decide(request_tokens=trial.tokens, allow_native_compaction=False)
     target = original.target_tokens
     assert target is not None  # Automatic required compaction always has a trigger or limit target.
-    if (
-        decision.mode == "required"
-        or (original.limit_tokens is not None and trial.tokens > original.limit_tokens)
-        or not tier1_has_headroom(before, trial, target)
+    if decision.mode == "required" or not tier1_pruning_avoids_compaction(
+        before_tokens=before.tokens,
+        effective_after_tokens=trial.tokens,
+        target_tokens=target,
+        limit_tokens=original.limit_tokens,
+        allows_prefix_mutation=before.cache.allows_prefix_mutation,
     ):
         return None
     return trial, replace(decision, reason="pruned_tool_outputs")
-
-
-def tier1_has_headroom(before: RequestSize, trial: RequestSize, target_tokens: int) -> bool:
-    """Don't invalidate a possibly reusable prefix just to barely fit one request."""
-    headroom = tier1_min_headroom(target_tokens)
-    return before.cache.allows_prefix_mutation or (
-        trial.tokens <= target_tokens - headroom and before.tokens - trial.tokens >= headroom
-    )
 
 
 def log_tool_output_pruning(
@@ -309,26 +306,44 @@ async def _size_scope_replay(
     assert session is not None
     execution_plan = resolved_inputs.execution_plan
     project = partial(prompt_visible_history, session, resolved_inputs.history_settings)
-    request = partial(frame.request, summary=session.summary, history=project())
+    request = partial(frame.request, summary=session.summary)
+    probe_request = request(history=project(), native=native_history)
     # Large provider projections spend seconds in tokenizers that release the GIL.
-    request_size = await asyncio.to_thread(sizer.size, request(native=native_history))
+    request_size = await asyncio.to_thread(sizer.size, probe_request)
+    sizing_basis = (probe_request, request_size)
     native_route = native_history_route(native_history)
+    strict_thinking = sizer.model.capabilities.strict_thinking_prefix
     can_prune = (
         resolved_inputs.history_settings.replays_whole_history
         and not state.force_compact_before_next_run
         and not has_paused_run(session.runs)
+        and (strict_thinking is None or not strict_thinking(probe_request))
     )
     pruned = state.pruned_tool_output_map()
-    persist = partial(run_session_storage_operation, lambda: scope_context.storage)
+
+    async def persist(ids: tuple[str, ...]) -> dict[str, int]:
+        return await run_session_storage_operation(
+            lambda: scope_context.storage,
+            partial(
+                update_pruned_tool_outputs,
+                session=session,
+                add_ids=ids,
+                live_ids=live_tool_output_ids(visible_runs),
+            ),
+        )
+
     if (
         can_prune
         and native_route is None
-        and request_size.cache.allows_prefix_mutation
+        and request_size.cache.is_cold
         and (ids := select_cold_turn_prune_ids(visible_runs, already_pruned=pruned))
     ):
-        pruned = await persist(partial(update_pruned_tool_outputs, session=session, add_ids=ids))
-        request = partial(request, history=project())
-        sized = await asyncio.to_thread(sizer.size, request(native=native_history))
+        pruned = await persist(ids)
+        probe_request = request(history=project(), native=native_history)
+        sized = await asyncio.to_thread(sizer.size_after_pruning, *sizing_basis, probe_request)
+        # A following Tier-1 trial must still credit only the real savings from the pre-pruning usage anchor.
+        if sized.reported:
+            sizing_basis = (probe_request, sized)
         log_tool_output_pruning("Cold-turn tool output pruning", scope_context.scope, len(ids), request_size, sized)
         request_size = sized
     summary_tokens = await asyncio.to_thread(estimate_summary_tokens, session, sizer.model)
@@ -342,7 +357,7 @@ async def _size_scope_replay(
     )
     request_size, compaction_decision = await _sized_without_held_updates(
         sizer,
-        request(native=native_history),
+        probe_request,
         request_size,
         decide,
         execution_plan.limit_tokens,
@@ -361,9 +376,10 @@ async def _size_scope_replay(
             request_size,
             compaction_decision,
             decide,
+            sizing_basis=sizing_basis,
         )
         if trial is not None:
-            await persist(partial(update_pruned_tool_outputs, session=session, add_ids=ids))
+            await persist(ids)
             sized, compaction_decision = trial
             log_tool_output_pruning(
                 "Tier-1 pre-compaction tool output pruning avoided LLM compaction",
@@ -373,7 +389,7 @@ async def _size_scope_replay(
                 sized,
             )
             return _SizedScopeReplay(trial_request, trial_native, sized, compaction_decision)
-    return _SizedScopeReplay(request(native=native_history), native_history, request_size, compaction_decision)
+    return _SizedScopeReplay(probe_request, native_history, request_size, compaction_decision)
 
 
 @timed("system_prompt_assembly.history_prepare.scope_history")

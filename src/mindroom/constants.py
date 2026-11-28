@@ -39,6 +39,8 @@ DEFAULT_COMPACTION_TIMEOUT_SECONDS = 600.0
 # Idle time after which a thread's provider prompt cache counts as cold; most provider prompt caches expire
 # within an hour idle.
 PROMPT_CACHE_IDLE_SECONDS = 3600
+# Longest a Claude Code process can remain parked between requests.
+CLAUDE_CODE_PARKED_TTL_SECONDS = 30 * 60.0
 DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES = 50 * 1024
 DEFAULT_TOOL_OUTPUT_MAX_BYTES = 64 * 1024 * 1024
 # Largest attachment MindRoom retains, received from Matrix or registered by a tool;

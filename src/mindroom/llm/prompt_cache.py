@@ -159,6 +159,16 @@ def assess_idle_prompt_cache(
     )
 
 
+def carried_answered_audio(messages: Sequence[Message], answer_index: int) -> bool:
+    """Return whether ``messages[:answer_index]`` sent inline audio that a request containing ``answer_index`` drops."""
+    for message in reversed(messages[:answer_index]):
+        if message.role == "assistant":
+            return False
+        if message.audio:
+            return True
+    return False
+
+
 def _could_match_route(message: Message, identity: ModelIdentity) -> bool:
     stamp = message.meta.model
     return not isinstance(stamp, ModelProvenance) or (
@@ -220,18 +230,23 @@ def assess_request_prompt_cache(
     prefix = prefixes[newest_index]
     newest = messages[newest_index]
     meta = newest.meta
+    answered_audio = "audio" not in model.capabilities.omitted_media and carried_answered_audio(messages, newest_index)
     if (
         meta.request_identity is not None
         and prefix == meta.request_identity
         and meta.cache_routing == routing
         and not meta.attempt_rewritten
+        and not answered_audio
     ):
         earliest, latest = prompt_activity_window(newest) or (None, None)
         idle = assess_idle_prompt_cache(policy, last_touched_at=latest, earliest_touched_at=earliest, now=now)
         return replace(idle, anchor_index=newest_index)
     reason: PromptCacheReason = (
         "prefix_mismatch"
-        if meta.request_identity is not None and prefix is not None and prefix != meta.request_identity
+        if not answered_audio
+        and meta.request_identity is not None
+        and prefix is not None
+        and prefix != meta.request_identity
         else "prefix_unverified"
     )
     return _assess_unanchored(model, policy, messages[boundary + 1 :], now=now, routing=routing, reason=reason)

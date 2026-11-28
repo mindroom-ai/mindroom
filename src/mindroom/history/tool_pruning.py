@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import replace
-from itertools import islice
 from typing import TYPE_CHECKING
 
 from mindroom.llm.runs import RunStatus
@@ -14,6 +13,7 @@ from mindroom.shell.spill_receipt import SHELL_RESULT_HEADER, extract_shell_spil
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
 
+    from mindroom.history.request_size import RequestSize
     from mindroom.llm.messages import Message
     from mindroom.llm.runs import AnyRunRecord
 
@@ -21,13 +21,16 @@ __all__ = [
     "PRUNED_TOOL_OUTPUT_VERSION",
     "TOOL_OUTPUT_PRUNE_MIN_BYTES",
     "apply_pruned_tool_outputs",
+    "effective_pruned_tokens",
     "has_paused_run",
     "is_prunable_tool_output",
+    "live_tool_output_ids",
     "render_pruned_tool_output",
     "select_cold_turn_prune_ids",
     "select_mid_turn_tier1_prune_ids",
     "select_pre_reply_tier1_prune_ids",
     "tier1_min_headroom",
+    "tier1_pruning_avoids_compaction",
 ]
 
 PRUNED_TOOL_OUTPUT_VERSION = 1
@@ -113,11 +116,9 @@ def select_cold_turn_prune_ids(
     visible_runs: Sequence[AnyRunRecord],
     *,
     already_pruned: Mapping[str, int],
-    after_index: int = -1,
 ) -> tuple[str, ...]:
-    """Select older results after the flattened message boundary, leaving the last visible run untouched."""
-    older = (msg for run in visible_runs[:-1] for msg in run.messages)
-    return _prune_ids(islice(older, after_index + 1, None), already_pruned)
+    """Select older results, leaving the last visible run untouched."""
+    return _prune_ids((msg for run in visible_runs[:-1] for msg in run.messages), already_pruned)
 
 
 def _before_recent_results(messages: Sequence[Message], protect: int) -> Sequence[Message]:
@@ -155,6 +156,41 @@ def select_mid_turn_tier1_prune_ids(
     newest_answer = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].role == "assistant"), 0)
     older = _before_recent_results(messages, protect_recent_tool_outputs)[:newest_answer]
     return _prune_ids((message for message in older if message.from_history), already_pruned)
+
+
+def live_tool_output_ids(visible_runs: Sequence[AnyRunRecord]) -> set[str]:
+    """Return the ids that can still replay as tool results in the visible conversation."""
+    return {message.id for run in visible_runs for message in run.messages if message.role == "tool"}
+
+
+def effective_pruned_tokens(
+    *,
+    before: RequestSize,
+    after: RequestSize,
+    estimated_before: int,
+    estimated_after: int,
+) -> int:
+    """When pruning loses the usage anchor, credit only the savings estimated by the same route."""
+    if before.reported and not after.reported:
+        return max(after.tokens, before.tokens - max(0, estimated_before - estimated_after))
+    return after.tokens
+
+
+def tier1_pruning_avoids_compaction(
+    *,
+    before_tokens: int,
+    effective_after_tokens: int,
+    target_tokens: int,
+    limit_tokens: int | None,
+    allows_prefix_mutation: bool,
+) -> bool:
+    """Require a fit, with extra savings and room when the prefix may still be useful."""
+    if effective_after_tokens > target_tokens or (limit_tokens is not None and effective_after_tokens > limit_tokens):
+        return False
+    headroom = tier1_min_headroom(target_tokens)
+    return allows_prefix_mutation or (
+        effective_after_tokens <= target_tokens - headroom and before_tokens - effective_after_tokens >= headroom
+    )
 
 
 def tier1_min_headroom(target_tokens: int) -> int:

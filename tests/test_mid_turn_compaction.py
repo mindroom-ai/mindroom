@@ -38,6 +38,7 @@ from mindroom.history.storage import (
     has_queued_force_compaction,
     new_scope_session,
     read_scope_state,
+    update_pruned_tool_outputs,
     with_force_compaction,
 )
 from mindroom.history.summary_message import is_compaction_summary, is_scope_summary, summary_follows
@@ -97,6 +98,7 @@ from tests.fakes.summary_model import summary_model
 from tests.history_helpers import (
     TEST_AGENT_SCOPE,
     TOOL_RESULT,
+    PruningBudgetModel,
     RecordingCompactionLifecycle,
     SummaryCalls,
     ToolLoopModel,
@@ -2118,16 +2120,20 @@ def _ping() -> str:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("guard", ["", "strict prefix", "in-turn fallback", "explicit compact_context"])
+@pytest.mark.parametrize(
+    "guard",
+    ["", "strict prefix", "in-turn fallback", "explicit compact_context", "reported over limit"],
+)
 async def test_mid_turn_tier1_prunes_only_stored_results_and_skips_guarded_turns(
     tmp_path: Path,
     summary_calls: SummaryCalls,
     guard: str,
 ) -> None:
     """Fit the next request without summarizing, unless rewriting its prefix is forbidden or compaction requested."""
-    config, paths = _config(tmp_path)
+    reported = guard == "reported over limit"
+    config, paths = _config(tmp_path, context_window=9500 if reported else 4000)
     storage = seeded_storage(config, paths)
-    raw = "previous tool evidence " * 438
+    raw = "x" * 2048 if reported else "previous tool evidence " * 438
     old = _completed_run(
         "old",
         messages=[
@@ -2140,15 +2146,28 @@ async def test_mid_turn_tier1_prunes_only_stored_results_and_skips_guarded_turns
     tail_call = tool_call("read_file", "tail-call", path="more.txt")
     old.messages[1].tool_calls.append(tail_call)
     old.messages.insert(-1, Message(role="tool", tool_name="read_file", tool_call_id="tail-call", content="Keep this"))
-    seed_session(storage, _session("session-1", runs=[old]))
+    session = seed_session(storage, _session("session-1", runs=[old]))
+    if not guard:
+        update_pruned_tool_outputs(storage, session=session, add_ids=["already folded"])
     manual = guard == "explicit compact_context"
-    first = calls(tool_call("compact_context", "manual")) if manual else calls(tool_call("_ping", "live"))
+    first = (
+        calls(tool_call("compact_context", "manual"))
+        if manual
+        else calls(
+            tool_call("_ping", "live"),
+            metrics=MessageMetrics(tokens=TokenCounts(input_tokens=10_000)) if reported else None,
+        )
+    )
     last = first[-1]
     assert isinstance(last, TurnCompleted)
     if guard == "in-turn fallback":
         last.message.meta = replace(last.message.meta, fallback_model="other")
     strict = (lambda _request: True) if guard == "strict prefix" else None
-    model = ScriptedModel([first, answer("Done")], capabilities=Capabilities(strict_thinking_prefix=strict))
+    model = (
+        PruningBudgetModel([first, answer("Done")], result_id="old-result")
+        if reported
+        else ScriptedModel([first, answer("Done")], capabilities=Capabilities(strict_thinking_prefix=strict))
+    )
 
     def add_pressure(state: LoopState) -> None:
         if model.requests:
@@ -2175,6 +2194,9 @@ async def test_mid_turn_tier1_prunes_only_stored_results_and_skips_guarded_turns
     after = model.requests[-1].messages
     if guard:
         assert len(summary_calls.inputs) == 1
+        if reported:
+            [start] = (event for event in lifecycle.events if isinstance(event, CompactionLifecycleStart))
+            assert start.before_tokens == 10_203
         assert not read_scope_state(saved).pruned_tool_outputs
         assert any(is_scope_summary(m) for m in after)
     else:
