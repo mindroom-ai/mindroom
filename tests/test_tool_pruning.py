@@ -27,7 +27,9 @@ from mindroom.history.summary_fork import build_scope_fork, holds_fold_basis, pr
 from mindroom.history.tool_pruning import (
     PRUNED_TOOL_OUTPUT_VERSION,
     apply_pruned_tool_outputs,
+    is_inline_prunable_tool_output,
     is_prunable_tool_output,
+    render_pruned_tool_output,
     select_cold_turn_prune_ids,
     select_mid_turn_tier1_prune_ids,
     select_pre_reply_tier1_prune_ids,
@@ -114,26 +116,44 @@ def test_marked_results_that_are_not_eligible_stay_verbatim(change: dict[str, ob
     """Even an explicit mark must not prune small results, schemas, or media."""
     result = replace(_result("a"), **change)
     assert not is_prunable_tool_output(result)
+    assert not is_inline_prunable_tool_output(result)
     assert apply_pruned_tool_outputs([result], {result.id: _VERSION})[0] is result
 
 
-def test_rendering_is_utf8_bounded_versioned_and_idempotent() -> None:
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        (1, "[Earlier tool output omitted from replay (2,048 bytes; error).]"),
+        (
+            2,
+            "[Earlier tool output omitted from replay (2,048 bytes; error); "
+            r'call read_tool_output(tool_call_id="call-\n\u00e9", message_id="a\"b") if needed.]',
+        ),
+    ],
+)
+def test_rendering_is_utf8_bounded_versioned_and_idempotent(version: int, expected: str) -> None:
     """A result of 2 KiB in UTF-8 can shrink while its identifiers, timestamp and error survive."""
     raw = replace(
-        _result("a", "é" * 1024),
+        _result('a"b', "é" * 1024),
+        tool_call_id="call-\né",
         tool_call_error=True,
         compressed_content="old compression",
         from_history=True,
     )
-    [pruned] = apply_pruned_tool_outputs([raw], {raw.id: _VERSION})
-    assert pruned == replace(
-        raw,
-        compressed_content=None,
-        content="[Earlier tool output omitted from replay (2,048 bytes; error).]",
-    )
-    assert apply_pruned_tool_outputs([pruned], {raw.id: _VERSION})[0] is pruned
-    assert apply_pruned_tool_outputs([raw], {raw.id: _VERSION + 1})[0] is raw
+    assert is_inline_prunable_tool_output(raw)
+    [pruned] = apply_pruned_tool_outputs([raw], {raw.id: version})
+    assert pruned == replace(raw, compressed_content=None, content=expected)
+    assert apply_pruned_tool_outputs([pruned], {raw.id: version})[0] is pruned
     assert raw.content == "é" * 1024
+
+
+def test_unknown_projection_version_is_inert() -> None:
+    """A future mark must not rewrite replay and cannot be rendered directly."""
+    raw = _result("a")
+    future_version = _VERSION + 1
+    assert apply_pruned_tool_outputs([raw], {raw.id: future_version})[0] is raw
+    with pytest.raises(ValueError, match="Unsupported tool output pruning version"):
+        render_pruned_tool_output(raw, version=future_version)
 
 
 @pytest.mark.parametrize("serialize", [json.dumps, str], ids=["json", "invocation-repr"])
@@ -176,11 +196,14 @@ def _assert_replay_keeps_artifact(root: Path, text: str, receipt: dict[str, obje
     assert (root / path).read_text(encoding="utf-8") == content
     raw = _result("saved", text)
     assert select_pre_reply_tier1_prune_ids([_run("old", raw), _run("new")], already_pruned={}) == (raw.id,)
-    [pruned] = apply_pruned_tool_outputs([raw], {raw.id: _VERSION})
-    assert pruned.content == (
+    assert not is_inline_prunable_tool_output(raw)
+    expected = (
         f"[Earlier tool output omitted from replay (saved to {path}, {len(content.encode()):,} bytes); "
         "inspect in parts with read_file if needed.]"
     )
+    for version in (1, 2):
+        [pruned] = apply_pruned_tool_outputs([raw], {raw.id: version})
+        assert pruned.content == expected
 
 
 @pytest.mark.parametrize(
@@ -195,6 +218,7 @@ def test_unreadable_saved_receipts_stay_verbatim_even_with_a_sticky_mark(bytes_f
         f"'preview': {_RESULT!r}, 'bytes': {bytes_field}}}}}"
     )
     raw = _result("saved", text)
+    assert not is_inline_prunable_tool_output(raw)
     assert not select_pre_reply_tier1_prune_ids([_run("old", raw), _run("new")], already_pruned={})
     assert apply_pruned_tool_outputs([raw], {raw.id: _VERSION}) == [raw]
 
@@ -220,11 +244,15 @@ def test_shell_parser_and_projection_preserve_status_and_the_spill_reference(
     assert parsed is not None
     assert (parsed.header, parsed.saved_clause, parsed.path) == (header, clause, path)
     assert extract_shell_spill_receipt(f"quoted, not a receipt\n{text}") is None
-    [pruned] = apply_pruned_tool_outputs([_result("shell", text)], {"shell": _VERSION})
-    assert pruned.content == (
+    raw = _result("shell", text)
+    assert not is_inline_prunable_tool_output(raw)
+    expected = (
         f"{header}[Earlier tool output omitted from replay ({len(text.encode()):,} bytes). {clause}"
         " — inspect in parts with read_file if needed.]"
     )
+    for version in (1, 2):
+        [pruned] = apply_pruned_tool_outputs([raw], {raw.id: version})
+        assert pruned.content == expected
 
 
 @pytest.mark.parametrize("header", ["", "[worker: sandbox]\n"], ids=["local", "worker"])
@@ -245,6 +273,7 @@ def test_auto_background_log_receipt_stays_verbatim(tmp_path: Path, header: str)
     )
     assert len(text.encode()) > 2048
     raw = _result("shell", text)
+    assert not is_inline_prunable_tool_output(raw)
     assert not select_pre_reply_tier1_prune_ids([_run("old", raw), _run("new")], already_pruned={})
     assert apply_pruned_tool_outputs([raw], {raw.id: _VERSION}) == [raw]
 
@@ -621,8 +650,12 @@ class _NativeRoute:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("version", [_VERSION, _VERSION + 1], ids=["active mark", "future mark"])
-async def test_native_owner_and_sticky_projection_never_overlap(tmp_path: Path, version: int) -> None:
+@pytest.mark.parametrize(
+    ("version", "projected"),
+    [(1, True), (2, True), (_VERSION + 1, False)],
+    ids=["v1 mark", "v2 mark", "future mark"],
+)
+async def test_native_owner_and_sticky_projection_never_overlap(tmp_path: Path, version: int, projected: bool) -> None:
     """An active native checkpoint skips cold pruning, and only active marks disable native compaction."""
     scope = _scope(tmp_path, age=400)
     scope.model.native_history_route = _NativeRoute()
@@ -635,7 +668,7 @@ async def test_native_owner_and_sticky_projection_never_overlap(tmp_path: Path, 
     scope.store.update_metadata(session, lambda metadata: with_pruned_tool_outputs(metadata, {"a": version}))
     second = await scope.prepare()
     assert second.native_history is not None
-    assert (second.native_history.native_compaction is None) is (version == _VERSION)
+    assert (second.native_history.native_compaction is None) is projected
     assert second.native_history.portable_replay
 
 
@@ -645,9 +678,9 @@ def test_metadata_updates_merge_without_reversion_and_garbage_collect_only_known
     stale = scope.reload()
     fresh = scope.reload()
     set_force_compaction(scope.store, session=fresh, forced=True)
-    scope.store.update_metadata(fresh, lambda metadata: with_pruned_tool_outputs(metadata, {"a": 2, "gone": 2}))
+    scope.store.update_metadata(fresh, lambda metadata: with_pruned_tool_outputs(metadata, {"a": 1, "gone": 1}))
     merged = update_pruned_tool_outputs(scope.store, session=stale, add_ids=["a", "b"], live_ids={"a", "b"})
-    assert merged == {"a": 2, "b": _VERSION}
+    assert merged == {"a": 1, "b": _VERSION}
     assert read_scope_state(scope.reload()).force_compact_before_next_run
     update_pruned_tool_outputs(scope.store, session=stale, add_ids=[], live_ids=set())
     assert scope.reload().metadata == {"mindroom_history": {"force_compact_before_next_run": True}}

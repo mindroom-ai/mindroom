@@ -2234,9 +2234,12 @@ async def test_mid_turn_tier1_prunes_only_stored_results_and_skips_guarded_turns
         assert not summary_calls.inputs
         assert not lifecycle.events
         assert saved.summary is None
-        assert read_scope_state(saved).pruned_tool_output_map() == {"old-result": 1}
+        assert read_scope_state(saved).pruned_tool_output_map() == {"old-result": 2}
         assert any(
-            m.id == "old-result" and m.get_content_string().startswith("[Earlier tool output omitted") for m in after
+            m.id == "old-result"
+            and m.get_content_string().startswith("[Earlier tool output omitted")
+            and 'read_tool_output(tool_call_id="old-call", message_id="old-result")' in m.get_content_string()
+            for m in after
         )
         assert any(m.tool_call_id == "live" and m.content == "pong" and not m.from_history for m in after)
         stored = next(m for run in saved.runs for m in run.messages if m.id == "old-result")

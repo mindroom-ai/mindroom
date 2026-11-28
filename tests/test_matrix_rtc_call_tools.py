@@ -383,7 +383,7 @@ async def test_call_agent_keeps_chat_tool_surface_and_refuses_text_chat_function
     *,
     jobs: bool,
 ) -> None:
-    """The cached call agent offers chat's functions and prompt, less the Markdown line a spoken reply has no use for.
+    """The cached call agent keeps the chat surface except for history lookup and the Markdown format.
 
     No job runtime runs here, so chat's prompt has no background-job guidance for the call's to leave out either.
     A gated call is refused in a call whether chat would pause for it or ask as its job, before any other tool-call
@@ -408,7 +408,7 @@ async def test_call_agent_keeps_chat_tool_surface_and_refuses_text_chat_function
     call_functions = _functions(call_build)
     chat_functions = _functions(chat_build)
 
-    assert list(call_functions) == list(chat_functions)
+    assert list(chat_functions) == [*call_functions, "read_tool_output"]
     assert MATRIX_MARKDOWN_OUTPUT_FORMAT in system_text(prompt_for_turn(chat_build))
     assert MATRIX_MARKDOWN_OUTPUT_FORMAT not in system_text(prompt_for_turn(call_build))
     assert system_text(prompt_for_turn(call_build)) == system_text(

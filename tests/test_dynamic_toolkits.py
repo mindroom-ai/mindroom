@@ -857,8 +857,8 @@ def test_native_tool_search_attaches_deferred_toolkits_and_skips_portable_tool_s
     function_names = _function_names(agent)
     assert "sleep" in function_names
     assert "calculate" in function_names
-    # Only defer&&!initial tools go on the wire deferred; initial stays plain.
-    assert _native_deferred_names(agent) == frozenset({"sleep"})
+    # Lookup defers alongside sleep; the initial calculator stays eager.
+    assert _native_deferred_names(agent) == frozenset({"sleep", "read_tool_output"})
     assert "tool_search" not in function_names
     assert not any(block.startswith("## Deferred Tools\n") for block in agent.prompt.instructions)
 
@@ -962,7 +962,9 @@ def test_native_tool_search_does_not_defer_eager_local_collision_survivor(
         plugins=config_plugins(config, runtime_paths),
     )
 
-    expected_deferred_names = frozenset() if collide_all else frozenset({"demo_call_tool", "demo_connection_status"})
+    expected_deferred_names = (
+        frozenset() if collide_all else frozenset({"demo_call_tool", "demo_connection_status", "read_tool_output"})
+    )
     assert _native_deferred_names(agent) == expected_deferred_names
     assert "demo_list_tools" in {function.name for function in _toolkit(agent, "local").functions}
     discovery_blocks = [block for block in agent.prompt.instructions if block.startswith("## Deferred Tool Discovery")]
@@ -1025,9 +1027,10 @@ async def test_tool_search_lists_only_the_deferred_mcp_functions_the_run_offers(
         plugins=config_plugins(config, runtime_paths),
     )
 
-    assert _portable_deferred_names(agent) == frozenset({"demo_call_tool", "demo_connection_status"})
+    expected = frozenset({"demo_call_tool", "demo_connection_status", "read_tool_output"})
+    assert _portable_deferred_names(agent) == expected
     listed = (await _search(agent, ""))["functions"]
-    assert sorted(item["name"] for item in listed) == ["demo_call_tool", "demo_connection_status"]
+    assert sorted(item["name"] for item in listed) == ["demo_call_tool", "demo_connection_status", "read_tool_output"]
     assert "demo_list_tools" in built["mcp_demo"].functions
 
 
@@ -1051,7 +1054,7 @@ def test_native_tool_search_keeps_deferred_toolkit_instructions_in_the_prompt(
 
     agent = _code_agent(config, tmp_path)
 
-    assert _native_deferred_names(agent) == frozenset({"get_mindroom_update_status"})
+    assert _native_deferred_names(agent) == frozenset({"get_mindroom_update_status", "read_tool_output"})
     assert _build_prompt(agent).count(instruction_marker) == 1
     (function,) = _toolkit(agent, "update_awareness").functions
     assert instruction_marker not in (function.description or "")
@@ -1397,8 +1400,8 @@ def test_openai_native_tool_search_attaches_deferred_toolkits_and_skips_portable
     function_names = _function_names(agent)
     assert "sleep" in function_names
     assert "calculate" in function_names
-    # Only defer&&!initial tools go on the wire deferred; initial stays plain.
-    assert _native_deferred_names(agent) == frozenset({"sleep"})
+    # Lookup defers alongside sleep; the initial calculator stays eager.
+    assert _native_deferred_names(agent) == frozenset({"sleep", "read_tool_output"})
     assert "tool_search" not in function_names
     assert not any(block.startswith("## Deferred Tools\n") for block in agent.prompt.instructions)
 
@@ -1426,7 +1429,7 @@ def test_explicit_openai_api_uses_portable_tool_search_when_native_is_unavailabl
 
     agent = _code_agent(config, tmp_path)
 
-    assert _portable_deferred_names(agent) == frozenset({"sleep"})
+    assert _portable_deferred_names(agent) == frozenset({"sleep", "read_tool_output"})
 
 
 def test_codex_deferred_browser_uses_non_reserved_function_name(tmp_path: Path) -> None:
@@ -1443,7 +1446,7 @@ def test_codex_deferred_browser_uses_non_reserved_function_name(tmp_path: Path) 
     assert "browser_read" in function_names
     assert "browser_control" in function_names
     assert "browser" not in function_names
-    assert _native_deferred_names(agent) == frozenset({"browser_read", "browser_control"})
+    assert _native_deferred_names(agent) == frozenset({"browser_read", "browser_control", "read_tool_output"})
 
 
 def test_immutable_tool_schema_eagerly_materializes_every_deferred_tool(tmp_path: Path) -> None:
@@ -1508,8 +1511,8 @@ def test_unsupported_models_use_portable_tool_search(
     function_names = _function_names(agent)
     assert {"sleep", "calculate", "tool_search", "call_tool"} <= function_names
     assert "load_tool" not in function_names
-    # initial tools stay ordinary eager tools, so only sleep is hidden behind call_tool.
-    assert _portable_deferred_names(agent) == frozenset({"sleep"})
+    # The initial calculator stays eager; only sleep and lookup are hidden behind call_tool.
+    assert _portable_deferred_names(agent) == frozenset({"sleep", "read_tool_output"})
     catalog = next(block for block in agent.prompt.instructions if block.startswith("## Deferred Tools\n"))
     assert f"sleep - {builtin_tool_registry().entries['sleep'].description}" in catalog
     assert "calculator" not in catalog

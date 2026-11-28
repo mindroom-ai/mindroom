@@ -1,0 +1,491 @@
+"""Scoped lookup retrieves canonical pruned text without widening the tool or history surface."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import closing
+from dataclasses import FrozenInstanceError, replace
+from threading import current_thread
+from typing import TYPE_CHECKING
+
+import pytest
+
+from mindroom.agent_cli.minimal_agent import minimal_turn, prepare_minimal_catalog, presented_build
+from mindroom.agent_loop.model_loop import LoopHooks
+from mindroom.agent_loop.run import run_agent
+from mindroom.agent_loop.spec import RunContext
+from mindroom.agents import create_agent, team_tool_output_toolkit
+from mindroom.config.agent import AgentConfig
+from mindroom.history.storage import update_pruned_tool_outputs, with_pruned_tool_outputs
+from mindroom.history.tool_output_lookup import PrunedToolOutputLookupResult, bind_tool_output_reader
+from mindroom.history.tool_pruning import apply_pruned_tool_outputs
+from mindroom.history.types import HistoryScope
+from mindroom.llm.media import Image
+from mindroom.llm.messages import Message, system_text
+from mindroom.llm.provider import Capabilities
+from mindroom.llm.runs import RunStatus
+from mindroom.llm.tool_search import portable_tool_search_request, resolve_call_tool_calls
+from mindroom.loop_hooks import offered_tool_output_version
+from mindroom.run_storage import RunStorage
+from mindroom.session_storage import store as store_module
+from mindroom.session_storage.agent_storage import create_state_storage
+from mindroom.session_storage.store import ConversationStore
+from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.invocation import run_tool_call
+from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.registry import builtin_tool_registry
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.workers.models import WorkerSandboxConfig
+from tests.conftest import record_store_threads, seed_session
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.history_helpers import _session
+from tests.session_storage.test_store import _summary
+from tests.test_agent_cli_authority import _runtime_context as _cli_runtime
+from tests.test_dynamic_toolkits import _base_config_data, _build_prompt, _code_agent, _validated_config
+from tests.test_history_team_scope import _build_pair, _pair_config
+from tests.test_k8s_sandbox_subagents_and_workflows import _K8S_ENV
+from tests.test_k8s_sandbox_subagents_and_workflows import _config as _sandbox_config
+from tests.test_k8s_sandbox_subagents_and_workflows import _identity as _sandbox_identity
+from tests.test_k8s_sandbox_subagents_and_workflows import _paths as _sandbox_paths
+from tests.test_matrix_rtc_call_tools import _cached_call_build
+from tests.test_tool_pruning import _result
+from tests.test_tool_pruning import _run as pruning_run
+from tests.turn_model_helpers import turn_model
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from mindroom.llm.runs import RunRecord
+    from mindroom.session_storage.types import ConversationSession
+
+_SCOPE = HistoryScope(kind="agent", scope_id="code")
+_NAME = "read_tool_output"
+_MISS = ("not_found", None)
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> ConversationStore:
+    """Create a real database with an independent owner and session namespace."""
+    return create_state_storage("code", tmp_path, _SCOPE)
+
+
+def _run(run_id: str, *messages: Message) -> RunRecord:
+    run = pruning_run(run_id, *messages)
+    run.agent_id = _SCOPE.scope_id
+    run.messages[1].tool_calls = [tool_call("read_file", m.tool_call_id or m.id, path="out.txt") for m in messages]
+    return run
+
+
+def _seed(
+    store: ConversationStore,
+    *runs: RunRecord,
+    marks: dict[str, int],
+    session_id: str = "s1",
+) -> ConversationSession:
+    return seed_session(
+        store,
+        _session(session_id, agent_id=_SCOPE.scope_id, metadata=with_pruned_tool_outputs(None, marks), runs=list(runs)),
+    )
+
+
+def _lookup(store: ConversationStore, call_id: str, *, message_id: str | None = None) -> tuple[str, Message | None]:
+    return store.find_pruned_tool_output("s1", _SCOPE, call_id, supported_versions=(1, 2), message_id=message_id)
+
+
+def test_lookup_never_creates_or_follows_links(tmp_path: Path, store: ConversationStore) -> None:
+    """Only the existing database at the store's real sessions directory is eligible."""
+    missing = tmp_path / "absent" / "sessions" / "code.db"
+    assert _lookup(ConversationStore(missing), "call-a") == _MISS
+    assert not missing.parent.parent.exists()
+    assert _lookup(store, "call-a") == _MISS
+    assert not store.has_session("s1")
+
+    link = store.path.with_name("link.db")
+    link.symlink_to(store.path)
+    sessions = tmp_path / "sessions-link"
+    sessions.symlink_to(store.path.parent, target_is_directory=True)
+    for path in (link, sessions / store.path.name):
+        with pytest.raises(ValueError, match="link"):
+            _lookup(ConversationStore(path), "call-a")
+
+
+def test_lookup_respects_scope_and_summary_boundary(tmp_path: Path, store: ConversationStore) -> None:
+    """Duplicate IDs are ambiguous only among eligible results; a NULL summary still hides the covered run."""
+    first = _result("first")
+    second = replace(_result("second"), tool_call_id=first.tool_call_id)
+    foreign = _result("foreign")
+    marks = {"first": 1, "second": 2, "future": 3, "foreign": 2}
+    _seed(store, _run("old", first), _run("new", second, _result("future"), _result("unmarked")), marks=marks)
+    _seed(store, _run("outside", foreign), marks=marks, session_id="s2")
+    assert _lookup(store, "call-first") == ("ambiguous", None)
+    status, found = _lookup(store, "call-first", message_id="second")
+    assert status == "ok"
+    assert found is not None
+    assert found.id == "second"
+    assert _lookup(store, "call-first", message_id="unknown") == _MISS
+    for call_id in ("call-future", "call-unmarked", "call-foreign"):
+        assert _lookup(store, call_id) == _MISS
+    for scope in (HistoryScope(kind="agent", scope_id="other"), HistoryScope(kind="team", scope_id="code")):
+        assert store.find_pruned_tool_output("s1", scope, "call-first", supported_versions=(1, 2)) == _MISS
+    tenant = create_state_storage("code", tmp_path / "other-tenant", _SCOPE)
+    _seed(tenant, _run("old", first), marks={})
+    assert _lookup(tenant, "call-first") == _MISS
+
+    _summary(store, 0)
+    _summary(store, 1, summary=None)
+    _summary(store, 2, scope_key="agent:other")
+    status, found = _lookup(store, "call-first")
+    assert status == "ok"
+    assert found is not None
+    assert (found.id, found.content) == (second.id, second.content)
+    assert _lookup(store, "call-first", message_id="first") == _MISS
+
+
+def test_lookup_excludes_hidden_rows(store: ConversationStore) -> None:
+    """A mark cannot restore a result omitted by run visibility or by a mid-turn fold."""
+    exclusions = {
+        "paused": {"status": RunStatus.paused},
+        "error": {"status": RunStatus.error},
+        "cancelled": {"status": RunStatus.cancelled},
+        "nested": {"parent_run_id": "parent"},
+        "other-scope": {"agent_id": "other"},
+        "folded-run": {},
+        "folded-message": {},
+    }
+    runs = [replace(_run(name, _result(name)), **changes) for name, changes in exclusions.items()]
+    _seed(store, *runs, marks=dict.fromkeys(exclusions, 2))
+    fold_id = _summary(store, 0)
+    with store.transaction(write=True) as connection:
+        connection.execute("UPDATE code_sessions_log_runs SET folded_by = ? WHERE run_id = 'folded-run'", (fold_id,))
+        connection.execute(
+            "UPDATE code_sessions_log_messages SET folded_by = ? WHERE message_id = 'folded-message'",
+            (fold_id,),
+        )
+    for name in exclusions:
+        assert _lookup(store, f"call-{name}") == _MISS, name
+
+
+def test_lookup_uses_one_sqlite_snapshot(store: ConversationStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A barrier committed after the marks are read affects the next lookup, not the in-flight lookup."""
+    with closing(sqlite3.connect(store.path)) as connection:
+        assert connection.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    _seed(store, _run("a", _result("a")), marks={"a": 2})
+    real_connect = store_module._connect_read_only_by_name
+    commits: list[int] = []
+
+    def connect(path: Path) -> sqlite3.Connection | None:
+        connection = real_connect(path)
+        assert connection is not None
+
+        def before_query(action: int, table: str | None, *_details: str | None) -> int:
+            if not commits and action == sqlite3.SQLITE_READ and table == store.names.log_messages:
+                commits.append(_summary(store, 1, summary=None))
+            return sqlite3.SQLITE_OK
+
+        connection.set_authorizer(before_query)
+        return connection
+
+    monkeypatch.setattr(store_module, "_connect_read_only_by_name", connect)
+    assert _lookup(store, "call-a")[0] == "ok"
+    assert commits
+    assert _lookup(store, "call-a") == _MISS
+
+
+@pytest.mark.asyncio
+async def test_bound_lookup_checks_payload_off_thread(
+    store: ConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even marked artifact receipts and text with attached media are not readable inline."""
+    text = _result("text")
+    text.tool_call_error = True
+    receipt = _result(
+        "receipt",
+        json.dumps(
+            {
+                "mindroom_tool_output": {
+                    "status": "saved_to_file",
+                    "path": "big.txt",
+                    "bytes": 30_000,
+                    "preview": text.content,
+                },
+            },
+        ),
+    )
+    media = replace(_result("media"), images=[Image(content=b"pixels")])
+    session = _seed(store, _run("a", text, receipt, media), marks={"text": 1, "receipt": 2, "media": 2})
+    threads = record_store_threads(monkeypatch, "find_pruned_tool_output")
+    reader = bind_tool_output_reader(RunStorage(store, session, _SCOPE))
+    assert reader is not None
+    result = await reader("call-text", None)
+    assert result == PrunedToolOutputLookupResult("ok", text.get_content_string(), "read_file", tool_call_error=True)
+    with pytest.raises(FrozenInstanceError):
+        result.content = "changed"
+    for call_id in ("call-receipt", "call-media", "unknown"):
+        assert await reader(call_id, None) == PrunedToolOutputLookupResult("not_found")
+    assert len(threads["find_pruned_tool_output"]) == 4
+    assert current_thread().name not in threads["find_pruned_tool_output"]
+
+
+@pytest.mark.asyncio
+async def test_lookup_pages_and_searches_single_line_json(store: ConversationStore) -> None:
+    """The byte budget includes metadata and the exact continuation; offsets count characters, not bytes."""
+    # Two adjacent hits merge; the later Unicode excerpts exhaust bytes before characters.
+    line = "ERR4 " + "é" * 500 + "ERR[42] ERR[42] " + ("é" * 500 + "Err[42]") * 29
+    value = json.dumps({"log": line}, ensure_ascii=False)
+    original = _result("json", value)
+    duplicate = replace(_result("dup"), tool_call_id="call-json")
+    marks = {"json": 2, "dup": 1}
+    session = _seed(store, _run("a", original), _run("b", duplicate), marks=marks)
+    [function] = team_tool_output_toolkit().functions
+    reader = bind_tool_output_reader(RunStorage(store, session, _SCOPE))
+    ctx = RunContext(run_id="run", session=session, tool_output_reader=reader).call_context("read")
+
+    async def read(**arguments: object) -> str:
+        response = await run_tool_call(function, {"tool_call_id": "call-json", **arguments}, ctx, middleware=())
+        assert response.succeeded
+        assert isinstance(response.value, str)
+        return response.value
+
+    assert "pass message_id" in await read()
+    assert await read(tool_call_id="unknown") == await read(message_id="unknown")
+    original_after_prune = apply_pruned_tool_outputs([original], marks)[0]
+    assert 'tool_call_id="call-json", message_id="json"' in original_after_prune.get_content_string()
+    page = await read(message_id="json", limit=16_000)
+    header, body, hint = page.splitlines()
+    end = len(body)
+    assert len(page.encode()) <= 14_000
+    assert 0 < end < len(value)
+    assert header.endswith(f"chars=0-{end}/{len(value)}]")
+    assert body == value[:end]
+    assert (
+        hint
+        == f"[Truncated; call read_tool_output(tool_call_id='call-json', offset={end}, message_id='json') to continue.]"
+    )
+    assert (await read(message_id="json", offset=end, limit=5)).splitlines()[1] == value[end : end + 5]
+
+    query = "err[42]"
+    first = value.index("ERR[42]")
+    next_match = value.index("ERR[42]", first + 1)
+    tiny = await read(message_id="json", query=query, limit=1)
+    assert tiny.splitlines() == [
+        f"[offset {first}-{first + 1}]",
+        value[first : first + 1],
+        f"[Truncated; call read_tool_output(tool_call_id='call-json', offset={next_match}, "
+        "query='err[42]', message_id='json') to continue.]",
+    ]
+
+    capped = await read(message_id="json", query=query, limit=16_000)
+    assert len(capped.encode()) <= 14_000
+    assert capped.splitlines()[-1].startswith("[Truncated;")
+    merged_start, merged_end = first - 200, next_match + len(query) + 200
+    assert capped.splitlines()[:2] == [f"[offset {merged_start}-{merged_end}]", value[merged_start:merged_end]]
+
+    last = value.rindex("Err[42]")
+    matches = await read(message_id="json", offset=last, query=query)
+    assert matches.splitlines() == [f"[offset {last - 200}-{len(value)}]", value[last - 200 :]]
+    assert "No matches" in await read(message_id="json", query="ERR[4]")
+    for offset in (len(value), len(value) + 1):
+        assert (await read(message_id="json", offset=offset, query=query)).startswith("No matches")
+
+
+@pytest.mark.asyncio
+async def test_lookup_validates_before_access(store: ConversationStore) -> None:
+    """Model arguments do not coerce invalid values or provide an alternative lookup context."""
+
+    async def forbidden(_call_id: str, _message_id: str | None) -> PrunedToolOutputLookupResult:
+        pytest.fail("invalid arguments must not reach the reader")
+
+    [function] = team_tool_output_toolkit().functions
+    ctx_session = _session("s1")
+    ctx = RunContext(run_id="run", session=ctx_session, tool_output_reader=forbidden).call_context("read")
+    invalid = {"tool_call_id": "", "offset": True, "limit": 0, "query": "", "message_id": 3}
+    for name, value in invalid.items():
+        response = await run_tool_call(function, {"tool_call_id": "call-a", name: value}, ctx, middleware=())
+        assert isinstance(response.error, ValueError)
+        assert name in str(response.error)
+    reader = bind_tool_output_reader(RunStorage(store, ctx_session, _SCOPE))
+    unknown = await run_tool_call(
+        function,
+        {"tool_call_id": "call-a"},
+        replace(ctx, tool_output_reader=reader),
+        middleware=(),
+    )
+    assert unknown.succeeded
+    assert unknown.value == await function.entrypoint(tool_call_id="call-a")
+
+
+def test_lookup_reserves_its_runtime_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An authored name collision cannot take the generated function named by the replay hint."""
+
+    def read_tool_output() -> str:
+        return "authored collision"
+
+    monkeypatch.setattr(
+        "mindroom.tool_system.toolkit_builder.build_agent_toolkit",
+        lambda *_a, **_kw: Toolkit(name="sleep", tools=[read_tool_output]),
+    )
+    raw = _base_config_data()
+    raw["agents"]["code"]["tools"] = ["sleep"]
+    raw["tool_approval"] = {"rules": [{"match": "*", "action": "require_approval"}]}
+    build = _code_agent(_validated_config(tmp_path, raw), tmp_path, supports_native_tool_approval=True)
+    function = build.spec.functions[_NAME]
+    assert (function.toolkit, function.registered_toolkit, function.name) == (_NAME, _NAME, _NAME)
+    assert function.gate is None
+    assert not function.offer_output_path
+    assert not function.offer_background_after
+    assert _NAME not in builtin_tool_registry().entries
+    assert _NAME not in _build_prompt(build)
+
+
+@pytest.mark.parametrize("surface", ["empty", "filtered", "disabled", "narrowed", "deferred-removed"])
+def test_lookup_and_mark_version_follow_the_surface(tmp_path: Path, store: ConversationStore, surface: str) -> None:
+    """A reduced build advertises v1 if it cannot offer lookup, without rewriting existing marks."""
+    raw = _base_config_data()
+    raw["agents"]["code"]["tools"] = [] if surface == "empty" else ["sleep", "calculator"]
+    if surface == "deferred-removed":
+        raw["agents"]["code"]["tools"] = ["calculator", {"sleep": {"defer": True}}]
+    blocked = {"filtered": _NAME, "deferred-removed": "sleep"}.get(surface)
+    build = _code_agent(
+        _validated_config(tmp_path, raw),
+        tmp_path,
+        disable_runtime_capabilities=surface == "disabled",
+        tool_function_filter=lambda function: function.name != blocked,
+        tool_names=("sleep",) if surface == "narrowed" else None,
+        delegation_depth=int(surface == "narrowed"),
+    )
+    offered = surface in {"narrowed", "deferred-removed"}
+    assert (_NAME in build.spec.functions) is offered
+    assert not build.request_template.deferred_tools.names
+    version = offered_tool_output_version(build.spec)
+    assert version == (2 if offered else 1)
+    if surface == "disabled":
+        session = _seed(store, marks={"a": 1, "b": 2})
+        marks = update_pruned_tool_outputs(
+            store,
+            session=session,
+            add_ids=["a", "b", "c"],
+            pruned_tool_output_version=version,
+        )
+        assert marks == {"a": 1, "b": 2, "c": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [False, True], ids=["portable", "native"])
+async def test_lookup_is_discoverable_without_prompt_hint(
+    tmp_path: Path,
+    store: ConversationStore,
+    native: bool,
+) -> None:
+    """Find the projected schema and invoke it via the selected search mode in a real model loop."""
+    source = _result("a", "stored evidence " * 200)
+    session = _seed(store, _run("a", source), marks={"a": 2})
+    raw = _base_config_data()
+    raw["agents"]["code"]["tools"] = [{"sleep": {"defer": True}}]
+    args = {"tool_call_id": "call-a", "limit": 20}
+    lookup = tool_call(_NAME, "read", **args) if native else tool_call("call_tool", "read", name=_NAME, arguments=args)
+    turns = [] if native else [calls(tool_call("tool_search", "find", query="pruned tool output"))]
+    model = ScriptedModel([*turns, calls(lookup), answer("done")], capabilities=Capabilities(native_tool_search=native))
+    config = _validated_config(tmp_path, raw)
+    build = _code_agent(config, tmp_path, provider=model)
+    deferred = build.request_template.deferred_tools
+    assert deferred.names == {"sleep", _NAME}
+    assert deferred.portable is not native
+    assert _NAME not in _build_prompt(build)
+    eager = _code_agent(config, tmp_path, provider=model, eager_deferred_tools=True)
+    assert _NAME in eager.spec.functions
+    assert _NAME not in eager.request_template.deferred_tools.names
+
+    context = RunContext(
+        run_id="r",
+        session=session,
+        tool_output_reader=bind_tool_output_reader(RunStorage(store, session, _SCOPE)),
+    )
+    async for _ in run_agent(
+        build.spec,
+        [Message(role="user", content="Find the original output")],
+        ctx=context,
+        persist=None,
+        request_template=build.request_template,
+        hooks=LoopHooks(rewrite_tool_calls=None if native else resolve_call_tool_calls),
+    ):
+        pass
+    wire_names = {tool.name for tool in portable_tool_search_request(model.requests[0]).tools}
+    assert (_NAME in wire_names) is native
+    if not native:
+        search_result = next(m for m in model.requests[1].messages if m.tool_name == "tool_search")
+        assert _NAME in search_result.get_content_string()
+    assert any(
+        m.tool_name == _NAME and source.get_content_string()[:20] in m.get_content_string()
+        for m in model.requests[-1].messages
+    )
+
+
+def test_only_team_leader_and_not_voice_get_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Member and call builders retain their normal tools without inheriting the leader's reader surface."""
+    config, paths = _pair_config(tmp_path)
+    config.agents["alpha"].tools = ["calculator"]
+    team = _build_pair(config, paths, monkeypatch, configured_team_name=None)
+    assert _NAME in team.spec.leader.functions
+    member = next(member for member in team.spec.members if member.id == "alpha").build()
+    assert "calculate" in member.spec.functions
+    assert _NAME not in member.spec.functions
+    runtime = _cli_runtime(tmp_path / "rtc")
+    runtime.config.agents["helper"].tools = ["calculator"]
+    call = _cached_call_build(runtime.config, runtime.runtime_paths, runtime)
+    assert "calculate" in call.spec.functions
+    assert _NAME not in call.spec.functions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["minimal", "minimal-sandbox", "standard-sandbox"])
+async def test_lookup_in_minimal_or_sandbox_builds(tmp_path: Path, surface: str) -> None:
+    """Only ordinary minimal hides lookup behind Bash; sandboxes have no CLI."""
+    runtime = _cli_runtime(tmp_path)
+    sandboxed = surface.endswith("-sandbox")
+    if sandboxed:
+        paths = _sandbox_paths(tmp_path, _K8S_ENV)
+        config, name, identity = _sandbox_config(paths), "leader", _sandbox_identity()
+    else:
+        config, paths, name, identity = runtime.config, runtime.runtime_paths, "helper", runtime.execution_identity
+        config.agents[name] = AgentConfig(display_name="Helper", tools=["shell"])
+    build = create_agent(
+        name,
+        config,
+        paths,
+        identity,
+        knowledge=None,
+        agent_mode="standard" if surface == "standard-sandbox" else "minimal",
+        delegation_depth=int(sandboxed),
+        worker_sandbox=WorkerSandboxConfig() if sandboxed else None,
+        model=turn_model(config, paths, name),
+        provider=ScriptedModel([]),
+        plugins=config_plugins(config, paths),
+    )
+    if sandboxed:
+        assert not build.surface.cli_shell
+        if surface == "minimal-sandbox":
+            assert set(presented_build(build).spec.functions) == {"bash", _NAME}
+        else:
+            assert {"run_shell_command", _NAME} <= build.spec.functions.keys()
+            assert build.tool_jobs is not None
+            assert _NAME not in build.tool_jobs.tools
+        return
+
+    assert set(presented_build(build).spec.functions) == {"bash"}
+    turn = minimal_turn(build, session_preamble="", transient_memory="", system_enrichment=(), transient_enrichment=())
+    assert _NAME in system_text(turn.system_messages)
+    session = _session("s1", agent_id=name)
+    ctx = RunContext(run_id="r", user_id=runtime.requester_id, session=session)
+    with tool_runtime_context(runtime):
+        catalog = await prepare_minimal_catalog(
+            build,
+            run=ctx,
+            storage=RunStorage(None, session, None),
+            delegation_depth=0,
+        )
+        try:
+            assert any(item["toolkit"] == item["function"] == _NAME for item in catalog.metadata())
+        finally:
+            await catalog.close()

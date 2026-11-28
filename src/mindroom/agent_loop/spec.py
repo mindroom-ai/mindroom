@@ -10,6 +10,7 @@ from mindroom.tool_system.invocation import ToolCallContext
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from mindroom.history.tool_output_lookup import ToolOutputReader
     from mindroom.history.types import HistoryScope
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider
@@ -74,7 +75,8 @@ class RunContext:
     ``model_name`` is the configured model the run resolved, which its tool calls carry; a team's member runs carry
     the leader's. ``compaction_requests`` holds the history scopes for which tools in this run requested immediate
     mid-turn compaction before the next model request of that scope (a team's member runs share the leader's set), or
-    None for callers that execute tool calls without a following model loop.
+    None for callers that execute tool calls without a following model loop. ``tool_output_reader`` gives the
+    run's tools lookup access to its pruned history results, when one is bound.
     """
 
     run_id: str
@@ -85,6 +87,7 @@ class RunContext:
     history_scope: HistoryScope | None = None
     model_name: str | None = None
     compaction_requests: set[HistoryScope] | None = field(default_factory=set)
+    tool_output_reader: ToolOutputReader | None = None
 
     @property
     def session_id(self) -> str:
@@ -108,6 +111,7 @@ class RunContext:
             history_scope=self.history_scope,
             model_name=self.model_name,
             compaction_requests=self.compaction_requests,
+            tool_output_reader=self.tool_output_reader,
         )
 
 

@@ -6,11 +6,11 @@ import json
 import re
 from ast import literal_eval
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from mindroom.llm.runs import RunStatus
 from mindroom.logging_config import get_logger
-from mindroom.shell.spill_receipt import SHELL_RESULT_HEADER, extract_shell_spill_receipt
+from mindroom.shell.spill_receipt import SHELL_RESULT_HEADER, ShellSpillReceipt, extract_shell_spill_receipt
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -22,9 +22,11 @@ if TYPE_CHECKING:
 
 __all__ = [
     "PRUNED_TOOL_OUTPUT_VERSION",
+    "SUPPORTED_PRUNED_TOOL_OUTPUT_VERSIONS",
     "TOOL_OUTPUT_PRUNE_MIN_BYTES",
     "apply_pruned_tool_outputs",
     "can_prune_tool_outputs",
+    "is_inline_prunable_tool_output",
     "is_prunable_tool_output",
     "live_tool_output_ids",
     "log_tool_output_pruning",
@@ -38,7 +40,8 @@ __all__ = [
 
 logger = get_logger(__name__)
 
-PRUNED_TOOL_OUTPUT_VERSION = 1
+PRUNED_TOOL_OUTPUT_VERSION = 2
+SUPPORTED_PRUNED_TOOL_OUTPUT_VERSIONS = frozenset({1, 2})
 TOOL_OUTPUT_PRUNE_MIN_BYTES = 2_048
 _SAVED_OUTPUT_KEY = "mindroom_tool_output"
 _PROTECTED_TOOL_NAMES = frozenset({"tool_search"})
@@ -82,23 +85,37 @@ def _looks_like_saved_output(text: str) -> bool:
     )
 
 
-def is_prunable_tool_output(message: Message) -> bool:
-    """Keep small results, media, tool discovery schemas, and live or unreadable receipts verbatim."""
-    return (
+def _prunable_text(message: Message) -> str | None:
+    text = message.content
+    if (
         message.role == "tool"
-        and bool(message.id and message.tool_call_id)
-        and isinstance(message.content, str)
+        and message.id
+        and message.tool_call_id
+        and isinstance(text, str)
         and message.tool_name not in _PROTECTED_TOOL_NAMES
         and not (message.images or message.audio or message.videos or message.files)
-        and _byte_size(message.content) >= TOOL_OUTPUT_PRUNE_MIN_BYTES
-        and _RENDERED.match(message.content) is None
-        and _AUTO_BACKGROUND.match(message.content) is None
-        and (
-            not _looks_like_saved_output(message.content)
-            or extract_shell_spill_receipt(message.content) is not None
-            or _saved_output(message.content) is not None
-        )
+        and _byte_size(text) >= TOOL_OUTPUT_PRUNE_MIN_BYTES
+        and _RENDERED.match(text) is None
+    ):
+        return text
+    return None
+
+
+def is_prunable_tool_output(message: Message) -> bool:
+    """Keep small results, media, tool discovery schemas, and live or unreadable receipts verbatim."""
+    text = _prunable_text(message)
+    # Selection need not parse ordinary JSON; rendering and lookup still classify escaped receipts.
+    return (
+        text is not None
+        and _AUTO_BACKGROUND.match(text) is None
+        and (not _looks_like_saved_output(text) or _tool_output_source(text) != "verbatim")
     )
+
+
+def is_inline_prunable_tool_output(message: Message) -> bool:
+    """Return whether pruning can replace this inline text with a reference to the logged result."""
+    text = _prunable_text(message)
+    return text is not None and _tool_output_source(text) == "inline"
 
 
 def _saved_output(text: str) -> tuple[str, int] | None:
@@ -127,30 +144,49 @@ def _saved_output(text: str) -> tuple[str, int] | None:
     return None
 
 
+def _tool_output_source(text: str) -> tuple[str, int] | ShellSpillReceipt | Literal["inline", "verbatim"]:
+    if saved := _saved_output(text):
+        return saved
+    if spill := extract_shell_spill_receipt(text):
+        return spill
+    return "verbatim" if _AUTO_BACKGROUND.match(text) is not None or _looks_like_saved_output(text) else "inline"
+
+
 def render_pruned_tool_output(
     message: Message,
     *,
     version: int = PRUNED_TOOL_OUTPUT_VERSION,
 ) -> str:
     """Render a stable replacement, retaining receipts needed to recover already saved output."""
-    if version != 1:
+    if version not in SUPPORTED_PRUNED_TOOL_OUTPUT_VERSIONS:
         msg = f"Unsupported tool output pruning version: {version}"
         raise ValueError(msg)
     assert isinstance(message.content, str)
     text = message.content
-    if saved := _saved_output(text):
-        path, size = saved
+    source = _tool_output_source(text)
+    if isinstance(source, tuple):
+        path, size = source
         return f"{_PLACEHOLDER}saved to {path}, {size:,} bytes); inspect in parts with read_file if needed.]"
-    size = _byte_size(text)
-    if spill := extract_shell_spill_receipt(text):
+    if isinstance(source, ShellSpillReceipt):
         return (
-            f"{spill.header}{_PLACEHOLDER}{size:,} bytes). {spill.saved_clause}"
+            f"{source.header}{_PLACEHOLDER}{_byte_size(text):,} bytes). {source.saved_clause}"
             " — inspect in parts with read_file if needed.]"
         )
-    if _AUTO_BACKGROUND.match(text) is not None or _looks_like_saved_output(text):
+    if source == "verbatim":
         return text
     error = "; error" if message.tool_call_error else ""
-    return f"{_PLACEHOLDER}{size:,} bytes{error}).]"
+    prefix = f"{_PLACEHOLDER}{_byte_size(text):,} bytes{error})"
+    # LEGACY_COMPAT: Inline pruning marks without a lookup hint.
+    # Legacy format: session metadata marks a result with renderer version 1.
+    # Last legacy release: v2026.11.723 as of this change; version 2 adds the read_tool_output hint.
+    # Handling: keep version 1's projection byte identical so replay can retain its warm prefix.
+    # Coverage: tests/test_tool_pruning.py::test_rendering_is_utf8_bounded_versioned_and_idempotent
+    if version == 1:
+        return f"{prefix}.]"
+    return (
+        f"{prefix}; call read_tool_output(tool_call_id={json.dumps(message.tool_call_id)}, "
+        f"message_id={json.dumps(message.id)}) if needed.]"
+    )
 
 
 def apply_pruned_tool_outputs(messages: Sequence[Message], pruned_versions: Mapping[str, int]) -> list[Message]:
@@ -159,7 +195,9 @@ def apply_pruned_tool_outputs(messages: Sequence[Message], pruned_versions: Mapp
         return list(messages)
     return [
         replace(message, content=render_pruned_tool_output(message, version=version), compressed_content=None)
-        if (version := pruned_versions.get(message.id)) == 1 and is_prunable_tool_output(message)
+        if (version := pruned_versions.get(message.id)) is not None
+        and version in SUPPORTED_PRUNED_TOOL_OUTPUT_VERSIONS
+        and is_prunable_tool_output(message)
         else message
         for message in messages
     ]

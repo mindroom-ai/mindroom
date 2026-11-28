@@ -1924,14 +1924,15 @@ def test_auto_injected_skill_manage_deferral_rules(tmp_path: Path) -> None:
     assert "tool_search" not in {fn.name for tk in inline_only.spec.toolkits for fn in tk.functions}
 
     # 2. Another non-initial deferred tool survives -> auto-injected skill_manage auto-defers (portable & native).
+    auto_deferred = frozenset({"calculate", "skill_manage", "read_tool_output"})
     portable_auto = build_agent(tools=[{"calculator": {"defer": True}}], native_tool_search=False)
     assert portable_auto.request_template.deferred_tools.portable is True
-    assert "skill_manage" in portable_auto.request_template.deferred_tools.names
+    assert portable_auto.request_template.deferred_tools.names == auto_deferred
     assert "tool_search" in {fn.name for tk in portable_auto.spec.toolkits for fn in tk.functions}
 
     native_auto = build_agent(tools=[{"calculator": {"defer": True}}], native_tool_search=True)
     assert native_auto.request_template.deferred_tools.portable is False
-    assert "skill_manage" in native_auto.request_template.deferred_tools.names
+    assert native_auto.request_template.deferred_tools.names == auto_deferred
 
     # 3. Only initial: true deferred tool -> stays inline.
     initial_only = build_agent(tools=[{"calculator": {"defer": True, "initial": True}}])
@@ -1947,7 +1948,7 @@ def test_auto_injected_skill_manage_deferral_rules(tmp_path: Path) -> None:
     # 5. Explicitly authored defer: true on skill_manage alone -> activates tool search on its own.
     explicit_defer = build_agent(tools=[{"skill_manage": {"defer": True}}], skill_learning_enabled=False)
     assert explicit_defer.request_template.deferred_tools.portable is True
-    assert explicit_defer.request_template.deferred_tools.names == frozenset({"skill_manage"})
+    assert explicit_defer.request_template.deferred_tools.names == frozenset({"skill_manage", "read_tool_output"})
     assert "tool_search" in {fn.name for tk in explicit_defer.spec.toolkits for fn in tk.functions}
 
     # 6. Portable search blocked by filter or approval -> auto-injected skill_manage stays inline.

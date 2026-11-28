@@ -54,6 +54,7 @@ from mindroom.history.replay import compaction_marker
 from mindroom.history.request_messages import build_request, replayed_history
 from mindroom.history.runtime import note_prepared_history_timing
 from mindroom.history.session_context import ScopeSessionContext, load_scope_session
+from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.history.types import HistoryScope
 from mindroom.hooks import (
     render_enrichment_block,
@@ -68,7 +69,7 @@ from mindroom.llm.request_context import RequestAttribution, bind_llm_request_lo
 from mindroom.llm.request_identity import cache_routing_digest
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.logging_config import get_logger
-from mindroom.loop_hooks import HookTurn, agent_loop_hooks
+from mindroom.loop_hooks import HookTurn, agent_loop_hooks, offered_tool_output_version
 from mindroom.memory import (
     ConversationRef,
     MemoryPromptParts,
@@ -593,6 +594,7 @@ def _agent_loop_hooks(
             memory_copy=prepared.memory_copy,
             history_inputs=prepared.prepared_history.resolved_inputs,
             allow_tool_output_pruning=prepared.prepared_history.allow_tool_output_pruning,
+            pruned_tool_output_version=prepared.prepared_history.pruned_tool_output_version,
             on_usage_updated=on_usage_updated,
         ),
         participation=ctx.participation,
@@ -625,6 +627,7 @@ async def _start_agent_run(
         metadata=attempt.metadata,
         session=storage.session,
         model_name=prepared.runtime_model_name,
+        tool_output_reader=bind_tool_output_reader(storage),
     )
     spec = prepared.spec
     hooks = _agent_loop_hooks(run_context, storage, on_usage_updated=on_usage_updated)
@@ -928,9 +931,9 @@ async def _prepare_agent_and_prompt(
     turn's model as soon as it is resolved, before anything is built for it.
     """
     agent_name = ctx.entity_label
-    prompt = ctx.prompt
     execution_identity = ctx.execution_identity
     pipeline_timing = ctx.pipeline_timing
+    owns_scoped_replay = scope_context is not None and ctx.usage_kind is None
 
     runtime_model, provider = await _turn_model_and_provider(ctx, config, runtime_paths, on_model_resolved)
 
@@ -960,6 +963,7 @@ async def _prepare_agent_and_prompt(
                 persona=ctx.persona,
                 tool_names=ctx.tool_names,
                 worker_sandbox=ctx.worker_sandbox,
+                include_tool_output_lookup=owns_scoped_replay,
                 delegation_executor=DelegationExecutor(
                     run_child=run_delegated_child_response,
                     run_direct_child=run_delegated_child_response,
@@ -987,7 +991,7 @@ async def _prepare_agent_and_prompt(
             prompt_branches_memory_backend=memory_backend,
             prompt_branches_serial_reason=serial_reason,
         )
-    current_turn_prompt = _compose_current_turn_prompt(raw_prompt=prompt, model_prompt=ctx.model_prompt)
+    current_turn_prompt = _compose_current_turn_prompt(raw_prompt=ctx.prompt, model_prompt=ctx.model_prompt)
     if parallel_branches:
         _mark_pipeline_timing(pipeline_timing, "prompt_branches_start")
         with timed_block(
@@ -1045,7 +1049,7 @@ async def _prepare_agent_and_prompt(
     prepared_execution = await prepare_agent_execution_context(
         ctx,
         scope_context=scope_context,
-        # A minimal turn's requests offer only Bash, so its history budget is sized with Bash alone.
+        # Budget the wire tools, but choose the mark from the full surface, including the hidden CLI catalog.
         build=presented_build(build) if build.surface.mode == "minimal" else build,
         system_messages=system_messages,
         prompt=current_turn_prompt,
@@ -1065,6 +1069,7 @@ async def _prepare_agent_and_prompt(
         current_prompt_is_structured=ctx.current_prompt_is_structured,
         outside_matrix=ctx.outside_matrix,
         pipeline_timing=pipeline_timing,
+        pruned_tool_output_version=offered_tool_output_version(build.spec) if owns_scoped_replay else 1,
     )
     system_messages = await _system_messages_after_compaction(
         system_messages,
