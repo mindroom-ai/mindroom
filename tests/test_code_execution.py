@@ -23,10 +23,10 @@ from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.tool_environment import ToolEnvironment, collected_tool_environment
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.toolkits import adapt_toolkit
-from mindroom.tools.code_execution import code_execution_tools
-from mindroom.workers.protocol import CallEnvironment
-from mindroom.workers.named import NamedWorkerError
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, agent_workspace_root_path
+from mindroom.tools.code_execution import code_execution_tools
+from mindroom.workers.named import NamedWorkerError
+from mindroom.workers.protocol import CallEnvironment
 from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.api.sandbox_runner_support import execute_call
 from tests.conftest import test_runtime_paths
@@ -48,7 +48,9 @@ async def test_run_code_prints_expression_and_loads_workspace_modules(tmp_path: 
     (tmp_path / "mindroom").mkdir()
     (tmp_path / "mindroom" / "__init__.py").write_text("raise AssertionError('shadowed')\n")
     toolkit = code_execution_tools()(
-        tmp_path, extra_env_passthrough="PYTHONPATH", allow_without_worker=True,
+        tmp_path,
+        extra_env_passthrough="PYTHONPATH",
+        allow_without_worker=True,
         runtime_paths=replace(test_runtime_paths(tmp_path), process_env={"PYTHONPATH": str(tmp_path)}),
     )
     assert await toolkit.run_code('from local_helper import value\nprint("stdout", end="")\n{"✓": value}') == (
@@ -56,14 +58,20 @@ async def test_run_code_prints_expression_and_loads_workspace_modules(tmp_path: 
     )
     assert await toolkit.run_code('print("once")') == "once"
     assert await toolkit.run_code('{"not JSON"}') == "{'not JSON'}"
-    assert await toolkit.run_code('raise SystemExit(0)') == ""
-    for code, expected in (("if:", "SyntaxError"), ("1 / 0", "ZeroDivisionError"), ("raise SystemExit(3)", "Exit code 3")):
+    assert await toolkit.run_code("raise SystemExit(0)") == ""
+    for code, expected in (
+        ("if:", "SyntaxError"),
+        ("1 / 0", "ZeroDivisionError"),
+        ("raise SystemExit(3)", "Exit code 3"),
+    ):
         failure = await toolkit.run_code(code)
-        assert isinstance(failure, ToolOutcome) and failure.is_error and not failure.counts_as_tool_failure
+        assert isinstance(failure, ToolOutcome)
+        assert failure.is_error
+        assert not failure.counts_as_tool_failure
         assert expected in failure.content
-        assert 'ptc_runner.py' not in failure.content
+        assert "ptc_runner.py" not in failure.content
         if "Error" in expected:
-            assert '<run_code>' in failure.content
+            assert "<run_code>" in failure.content
 
 
 @pytest.mark.asyncio
@@ -73,7 +81,8 @@ async def test_run_code_validates_limits_and_refuses_local_execution_by_default(
     build = code_execution_tools()
     paths = test_runtime_paths(tmp_path)
     refused = await build(tmp_path, runtime_paths=paths).run_code("raise AssertionError")
-    assert isinstance(refused, ToolOutcome) and refused.is_error
+    assert isinstance(refused, ToolOutcome)
+    assert refused.is_error
     assert "allow_shell_without_worker" in refused.content
     toolkit = build(tmp_path, runtime_paths=paths, allow_without_worker=True)
     for code, kwargs, expected in (
@@ -85,7 +94,8 @@ async def test_run_code_validates_limits_and_refuses_local_execution_by_default(
         ("pass", {"worker": "box"}, "worker"),
     ):
         result = await toolkit.run_code(code, **kwargs)
-        assert isinstance(result, ToolOutcome) and result.is_error
+        assert isinstance(result, ToolOutcome)
+        assert result.is_error
         assert expected in result.content
     properties = adapt_toolkit(toolkit, key="code_execution").functions[0].parameters["properties"]
     assert not {"worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only"} & properties.keys()
@@ -104,13 +114,17 @@ async def test_foreground_code_spills_and_can_save_to_an_explicit_path(
     runtime.config.defaults.tool_output_auto_save_threshold_bytes = 1024
     provider = ScriptedProvider()
     provider.install(monkeypatch)
-    provider.steps = [[
-        ("run_code", {"code": "print('xyz' * 1200)"}),
-        ("run_code", {"code": "print('one\\ntwo')", "tail": 1, "mindroom_output_path": "full.txt"}),
-    ], "done"]
+    provider.steps = [
+        [
+            ("run_code", {"code": "print('xyz' * 1200)"}),
+            ("run_code", {"code": "print('one\\ntwo')", "tail": 1, "mindroom_output_path": "full.txt"}),
+        ],
+        "done",
+    ]
     assert "done" in await _respond(runtime)
     spill, saved = _tool_outputs(provider)
-    assert "mindroom_tool_outputs/" in spill and "full.txt" in saved
+    assert "mindroom_tool_outputs/" in spill
+    assert "full.txt" in saved
     workspace = runtime.agent_workspace_root()
     (artifact,) = (workspace / "mindroom_tool_outputs").iterdir()
     assert artifact.read_text().strip() == "xyz" * 1200
@@ -170,10 +184,18 @@ def test_inline_and_durable_sdk_capabilities(monkeypatch: pytest.MonkeyPatch) ->
         assert caught.value.kind == "unavailable"
     monkeypatch.setenv(AGENT_CLI_TOKEN_ENV, "unused-grant")
     durable = [
-        lambda: workflow.agent("question"), lambda: workflow.spawn("child"), lambda: workflow.ask_user("confirm"),
-        lambda: workflow.phase("test"), lambda: workflow.log("progress"), workflow.now, workflow.random,
-        lambda: workflow.send("child", "hello"), workflow.inbox, lambda: workflow.state.get("key"),
-        lambda: workflow.state.set("key", 1), lambda: workflow.run("child"),
+        lambda: workflow.agent("question"),
+        lambda: workflow.spawn("child"),
+        lambda: workflow.ask_user("confirm"),
+        lambda: workflow.phase("test"),
+        lambda: workflow.log("progress"),
+        workflow.now,
+        workflow.random,
+        lambda: workflow.send("child", "hello"),
+        workflow.inbox,
+        lambda: workflow.state.get("key"),
+        lambda: workflow.state.set("key", 1),
+        lambda: workflow.run("child"),
     ]
     for call in durable:
         with pytest.raises(workflow.WorkflowError, match="only available inside durable workflows"):
@@ -195,12 +217,18 @@ def test_runner_executes_python_in_the_worker_interpreter(tmp_path: Path) -> Non
     )
     paths = _paths(tmp_path, {"MINDROOM_SANDBOX_RUNNER_EXECUTION_MODE": "subprocess"})
     workspace = paths.storage_root / "agents/probe/workspace"
-    response = sandbox_runner._execute_request_subprocess_sync(execute_call(
-        paths,
-        tool_name="code_execution", function_name="run_code", routing_agent_name="probe", base_dir=str(workspace),
-        kwargs={"code": 'import os\n[os.environ.get("PROBE"), parallel([lambda: 7])]', "timeout": 5},
-        execution_env={"PROBE": "call-value"}, environment=CallEnvironment(set_names=["PROBE"]),
-    ))
+    response = sandbox_runner._execute_request_subprocess_sync(
+        execute_call(
+            paths,
+            tool_name="code_execution",
+            function_name="run_code",
+            routing_agent_name="probe",
+            base_dir=str(workspace),
+            kwargs={"code": 'import os\n[os.environ.get("PROBE"), parallel([lambda: 7])]', "timeout": 5},
+            execution_env={"PROBE": "call-value"},
+            environment=CallEnvironment(set_names=["PROBE"]),
+        )
+    )
     assert response.ok, response.error
     assert response.result == '["call-value", [7]]'
 
@@ -216,10 +244,14 @@ def test_mixed_placement_uses_the_url_reachable_from_each_tool(
     config = runtime.config
     config.agents["helper"].tools = ["code_execution", "shell"]
     config.agents["helper"].worker_tools = [worker_tool]
-    paths = replace(runtime.runtime_paths, process_env={
-        "MINDROOM_WORKER_BACKEND": "kubernetes", "MINDROOM_API_KEY": "test-key",
-        "MINDROOM_AGENT_CLI_PRIMARY_URL": "http://primary:8765",
-    })
+    paths = replace(
+        runtime.runtime_paths,
+        process_env={
+            "MINDROOM_WORKER_BACKEND": "kubernetes",
+            "MINDROOM_API_KEY": "test-key",
+            "MINDROOM_AGENT_CLI_PRIMARY_URL": "http://primary:8765",
+        },
+    )
     addr = get_api_server_address()
     assert addr is not None
     for name in ("code_execution", "shell"):
@@ -237,12 +269,22 @@ async def test_named_sandbox_code_request_isolated(tmp_path: Path, mount: str | 
     if mount is not None:
         (agent_workspace_root_path(paths.storage_root, "leader") / mount).mkdir(parents=True)
     target = ResolvedWorkerTarget(
-        worker_scope="user_agent", routing_agent_name="leader", execution_identity=_identity(),
-        tenant_id=None, account_id=None, worker_key=_NORMAL_KEY, private_agent_names=frozenset(),
+        worker_scope="user_agent",
+        routing_agent_name="leader",
+        execution_identity=_identity(),
+        tenant_id=None,
+        account_id=None,
+        worker_key=_NORMAL_KEY,
+        private_agent_names=frozenset(),
     )
     stand_ins = sandbox_proxy.worker_stand_ins(
-        "code_execution", object(), runtime_paths=paths, credentials_manager=None,
-        worker_target=target, runtime_config=config, tools=builtin_tool_registry(),
+        "code_execution",
+        object(),
+        runtime_paths=paths,
+        credentials_manager=None,
+        worker_target=target,
+        runtime_config=config,
+        tools=builtin_tool_registry(),
         extra_env_passthrough="EXTRA_SECRET",
     )
     stand_ins = replace(stand_ins, execution_env={"EXECUTION_SECRET": "hidden"})
@@ -251,7 +293,8 @@ async def test_named_sandbox_code_request_isolated(tmp_path: Path, mount: str | 
     async with execution_resources(response=True, jobs_enabled=False):
         with idle_worker_cleanup_owner():
             named = sandbox_proxy._named_worker_call(stand_ins, toolkit.run_code, (), argv)
-        assert named is not None and named.sandbox is not None
+        assert named is not None
+        assert named.sandbox is not None
         worker = MagicMock(named_workers_max=10)
         worker.named_worker_keys.return_value = frozenset()
         with (
@@ -259,22 +302,40 @@ async def test_named_sandbox_code_request_isolated(tmp_path: Path, mount: str | 
             collected_tool_environment(ToolEnvironment(values={"CALL_SECRET": "hidden"}, pass_through=("CALL_*",))),
         ):
             request, _, admitted = sandbox_proxy._build_execute_request(
-                stand_ins, worker_manager=worker, function_name="run_code", wire_args=[], wire_kwargs=argv,
-                start=False, named=named,
+                stand_ins,
+                worker_manager=worker,
+                function_name="run_code",
+                wire_args=[],
+                wire_kwargs=argv,
+                start=False,
+                named=named,
             )
-            assert request.sandbox and admitted == named.sandbox
-            assert request.execution_env == {} and request.environment == CallEnvironment()
+            assert request.sandbox
+            assert admitted == named.sandbox
+            assert request.execution_env == {}
+            assert request.environment == CallEnvironment()
             assert request.extra_env_passthrough is None
             with pytest.raises(NamedWorkerError, match="mindroom_output_path is not supported"):
                 sandbox_proxy._build_execute_request(
-                    stand_ins, worker_manager=worker, function_name="run_code", wire_args=[],
-                    wire_kwargs={**argv, "mindroom_output_path": "out.txt"}, start=False, named=named,
+                    stand_ins,
+                    worker_manager=worker,
+                    function_name="run_code",
+                    wire_args=[],
+                    wire_kwargs={**argv, "mindroom_output_path": "out.txt"},
+                    start=False,
+                    named=named,
                 )
     # Recreate the sandbox's request environment, with no CLI grant and a real interpreter.
     isolated = code_execution_tools()(
-        tmp_path, in_sandbox_request=True, runtime_paths=replace(paths, process_env={
-            SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"]: "1", **request.execution_env,
-        }),
+        tmp_path,
+        in_sandbox_request=True,
+        runtime_paths=replace(
+            paths,
+            process_env={
+                SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"]: "1",
+                **request.execution_env,
+            },
+        ),
     )
     code = """\
 import os
@@ -295,4 +356,5 @@ foreach(range(3), lambda i: i*i)
         result = await function.entrypoint(code="print('x' * 3500)")
         assert isinstance(result, str)
         final = sandbox_proxy._format_named_worker_result(result, header="[worker: box]", admitted_sandbox=admitted)
-        assert isinstance(final, str) and "repo/mindroom_tool_outputs/" in final
+        assert isinstance(final, str)
+        assert "repo/mindroom_tool_outputs/" in final

@@ -441,7 +441,9 @@ class LiveTurnTools(TurnToolBridge):
         return call.receipt.model_dump(mode="json")
 
     def _check_result_window(self, call: _Call, window: str | None) -> None:
-        if call.raw_result and (window is None or window not in self._windows or call.receipt.parent_bash_call_id != window):
+        if call.raw_result and (
+            window is None or window not in self._windows or call.receipt.parent_bash_call_id != window
+        ):
             msg = "Agent CLI authority is unavailable"
             raise CliAuthenticationError(msg)
 
@@ -774,7 +776,11 @@ class LiveTurnTools(TurnToolBridge):
                 yield AgentToolCallMedia(media)
 
     async def run_native_shell(
-        self, run: Callable[[], Awaitable[object]], *, cancel_on_exit: bool = False, shell_env: AgentCliShellEnv | None = None,
+        self,
+        run: Callable[[], Awaitable[object]],
+        *,
+        cancel_on_exit: bool = False,
+        shell_env: AgentCliShellEnv | None = None,
     ) -> object:
         """Run one standard-mode native shell call inside its own CLI window and environment."""
         self._check_live()
@@ -1077,11 +1083,14 @@ class LiveTurnTools(TurnToolBridge):
                 cancelled_never_ran = True
 
             structured = structured_tool_result() if operation.raw_result else nullcontext()
-            with structured as metadata, call_progress_sink_scope(
-                self._progress_reporter(call, asyncio.get_running_loop()),
-                on_refused=mark_refused,
-                on_cancelled_never_ran=mark_cancelled_never_ran,
-                stream=call.stream,
+            with (
+                structured as metadata,
+                call_progress_sink_scope(
+                    self._progress_reporter(call, asyncio.get_running_loop()),
+                    on_refused=mark_refused,
+                    on_cancelled_never_ran=mark_cancelled_never_ran,
+                    stream=call.stream,
+                ),
             ):
                 events = self._execute(
                     binding,
@@ -1089,7 +1098,8 @@ class LiveTurnTools(TurnToolBridge):
                     arguments,
                     parent=window,
                     shell_leaf=partial(self._invoke_shell, binding, window=window)
-                    if key == ToolKey("shell", SHELL_FUNCTION) else None,
+                    if key == ToolKey("shell", SHELL_FUNCTION)
+                    else None,
                     authorize=authorize,
                 )
                 async with closing_async_stream(events):
@@ -1146,7 +1156,8 @@ class LiveTurnTools(TurnToolBridge):
                     call.receipt = self._raw_receipt(call, call_id, window, data, result)
                 else:
                     data["outcome"] = (
-                        str(result)[:2048] if operation.raw_result
+                        str(result)[:2048]
+                        if operation.raw_result
                         else project_cli_result(result, self._output_file_policy, key.function)
                     )
                     call.receipt = ToolCallReceipt.model_validate(data)
@@ -1154,8 +1165,9 @@ class LiveTurnTools(TurnToolBridge):
                 call.receipt = call.receipt.model_copy(
                     update={
                         "status": "failed" if operation.raw_result else status,
-                        "outcome": "Tool result receipt could not be encoded" if operation.raw_result else
-                        {"error": "Tool result projection failed; execution status is retained"},
+                        "outcome": "Tool result receipt could not be encoded"
+                        if operation.raw_result
+                        else {"error": "Tool result projection failed; execution status is retained"},
                     },
                 )
             finally:
@@ -1165,7 +1177,12 @@ class LiveTurnTools(TurnToolBridge):
                 call.notify()
 
     def _raw_receipt(
-        self, call: _Call, call_id: str, window: str, data: dict[str, object], value: object,
+        self,
+        call: _Call,
+        call_id: str,
+        window: str,
+        data: dict[str, object],
+        value: object,
     ) -> ToolCallReceipt:
         try:
             raw = json.dumps(value, allow_nan=False, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()
@@ -1181,9 +1198,13 @@ class LiveTurnTools(TurnToolBridge):
                     len(raw) <= MAX_ENVELOPE_BYTES // 2
                     and len(canonical_json({**data, "call_id": call_id}).encode()) + len(raw) <= MAX_ENVELOPE_BYTES // 2
                 )
-                receipt = ToolCallReceipt.model_validate(data | {
-                    "outcome": read_json(raw) if inline else None, "result_ref": not inline,
-                })
+                receipt = ToolCallReceipt.model_validate(
+                    data
+                    | {
+                        "outcome": read_json(raw) if inline else None,
+                        "result_ref": not inline,
+                    }
+                )
                 call.raw_size = len(raw)
                 if not inline:
                     self._raw_results[call_id] = (window, raw)

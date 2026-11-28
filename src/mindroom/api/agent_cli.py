@@ -108,7 +108,10 @@ async def get_call(
         raise HTTPException(status_code=422, detail="Invalid Agent CLI wait duration")
     try:
         receipt = await owner.get_call(
-            str(UUID(call_id)), wait=wait, after_progress=after_progress, window=request.headers.get(AGENT_CLI_WINDOW_HEADER),
+            str(UUID(call_id)),
+            wait=wait,
+            after_progress=after_progress,
+            window=request.headers.get(AGENT_CLI_WINDOW_HEADER),
         )
     except (CliAuthenticationError, ValueError):
         raise HTTPException(status_code=401, detail="Agent CLI authority is unavailable") from None

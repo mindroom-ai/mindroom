@@ -558,7 +558,11 @@ def _request_runtime_overrides(call: _ExecuteCall) -> dict[str, object]:
     """Return runtime overrides for one runner-side tool rebuild: the route's workspace and shell pass-through."""
     request, route = call.request, call.route
     runtime_overrides: dict[str, object] = {"base_dir": str(route.workspace)} if route.workspace is not None else {}
-    if request.sandbox or request.tool_name not in constants.SHELL_EXECUTION_TOOL_NAMES or request.extra_env_passthrough is None:
+    if (
+        request.sandbox
+        or request.tool_name not in constants.SHELL_EXECUTION_TOOL_NAMES
+        or request.extra_env_passthrough is None
+    ):
         return runtime_overrides
 
     # Pre-resolve passthrough patterns against only the client's env snapshot
@@ -2186,7 +2190,9 @@ def _validated_execute_request(request: ExecuteRequest, *, tool_metadata: Mappin
     if request.execution_env and request.tool_name not in sandbox_exec.EXECUTION_ENV_TOOL_NAMES:
         raise HTTPException(status_code=400, detail="execution_env is only supported for execution tools.")
     if request.extra_env_passthrough is not None and request.tool_name not in constants.SHELL_EXECUTION_TOOL_NAMES:
-        raise HTTPException(status_code=400, detail="extra_env_passthrough is only supported for shell execution tools.")
+        raise HTTPException(
+            status_code=400, detail="extra_env_passthrough is only supported for shell execution tools."
+        )
     if request.shell_scope_id is not None and (
         not request.shell_scope_id.strip()
         or (request.tool_name, request.function_name) != ("shell", "run_shell_command")

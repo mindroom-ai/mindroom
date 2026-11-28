@@ -13,7 +13,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.ai import ai_response
 from mindroom.config.resolution import agent_knowledge_base_ids, memory_backend, memory_search, uses_knowledge_graph
 from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.constants import SHELL_EXECUTION_TOOL_NAMES, AI_RUN_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import AI_RUN_METADATA_KEY, SHELL_EXECUTION_TOOL_NAMES, resolve_runtime_paths
 from mindroom.delegation.lifecycle import running_child_run
 from mindroom.entity_resolution import persist_offline_entity_accounts
 from mindroom.llm.request_context import bind_request_headers

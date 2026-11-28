@@ -494,9 +494,7 @@ class ShellExecutionToolkit(Toolkit):
             )
         display_root = (
             str(self._resolved_base_dir)
-            if self._resolved_base_dir is not None
-            and not self._beside_workdir
-            and log_root == self._resolved_base_dir
+            if self._resolved_base_dir is not None and not self._beside_workdir and log_root == self._resolved_base_dir
             else None
         )
         return BackgroundLogPolicy(
@@ -533,7 +531,9 @@ class ShellExecutionToolkit(Toolkit):
         return functools.partial(run_foreground, stdin=subprocess.DEVNULL)
 
     def _execution_function(self, function: ToolFunction, *notes: str) -> ToolFunction:
-        hidden = () if self._named_workers else ("worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only")
+        hidden = (
+            () if self._named_workers else ("worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only")
+        )
         properties = {name: value for name, value in function.parameters["properties"].items() if name not in hidden}
         return replace(
             function,
@@ -543,9 +543,13 @@ class ShellExecutionToolkit(Toolkit):
             parameters=closed_parameters(function.entrypoint, {**function.parameters, "properties": properties}),
         )
 
-    def _output_policies(self, mount_read_only: bool | None) -> tuple[ShellOutputDestination | None, ShellSpillPolicy | None]:
+    def _output_policies(
+        self, mount_read_only: bool | None
+    ) -> tuple[ShellOutputDestination | None, ShellSpillPolicy | None]:
         root = self._resolved_workspace_dir or self._resolved_base_dir
-        return _shell_output_policies(allow_spill=not (mount_read_only or (root is not None and not _shell_directory_writable(root))))
+        return _shell_output_policies(
+            allow_spill=not (mount_read_only or (root is not None and not _shell_directory_writable(root)))
+        )
 
 
 @register_tool_with_metadata(
@@ -644,10 +648,15 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             in_sandbox_request: bool = False,
         ) -> None:
             super().__init__(
-                base_dir, extra_env_passthrough, shell_path_prepend,
-                name="shell_tools", tools=[self.run_shell_command] if all or enable_run_shell_command else [],
-                runtime_paths=runtime_paths, tool_output_workspace_root=tool_output_workspace_root,
-                allow_without_worker=allow_without_worker, named_workers=named_workers,
+                base_dir,
+                extra_env_passthrough,
+                shell_path_prepend,
+                name="shell_tools",
+                tools=[self.run_shell_command] if all or enable_run_shell_command else [],
+                runtime_paths=runtime_paths,
+                tool_output_workspace_root=tool_output_workspace_root,
+                allow_without_worker=allow_without_worker,
+                named_workers=named_workers,
                 in_sandbox_request=in_sandbox_request,
             )
 

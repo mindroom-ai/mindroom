@@ -158,13 +158,18 @@ def reachable_shell_toolkits(config: Config, runtime_paths: RuntimePaths, agent_
     tools = config_plugins(config, runtime_paths).tools
     names = resolve_agent_tools(config, agent_name, tools).tool_names
     return frozenset(
-        name for name in SHELL_EXECUTION_TOOL_NAMES.intersection(names)
+        name
+        for name in SHELL_EXECUTION_TOOL_NAMES.intersection(names)
         if not minimal_shell_problems(config, runtime_paths, agent_name, toolkit=name)
     )
 
 
 def minimal_shell_problems(
-    config: Config, runtime_paths: RuntimePaths, agent_name: str, *, toolkit: str | None = None,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    agent_name: str,
+    *,
+    toolkit: str | None = None,
 ) -> list[str]:
     """Return what keeps minimal Bash from reaching MindRoom where this agent's shell runs, each phrased as its fix."""
     # Only this process's API serves the response grants, wherever the shell runs.
@@ -182,7 +187,12 @@ def minimal_shell_problems(
 
 
 def agent_cli_shell_env(
-    config: Config, runtime_paths: RuntimePaths, agent_name: str, token: str, *, toolkit: str | None = None,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    agent_name: str,
+    token: str,
+    *,
+    toolkit: str | None = None,
 ) -> AgentCliShellEnv:
     """Return the CLI environment for one response's commands, once `minimal_shell_problems` found none."""
     toolkit = toolkit or _default_shell_toolkit(config, runtime_paths, agent_name)

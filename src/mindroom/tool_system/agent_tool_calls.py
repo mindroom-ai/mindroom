@@ -17,8 +17,8 @@ from functools import wraps
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
-from mindroom.constants import SHELL_EXECUTION_TOOL_NAMES
 from mindroom.agent_loop.spec import UnstoredSession
+from mindroom.constants import SHELL_EXECUTION_TOOL_NAMES
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.runs import RunRequirement
 from mindroom.tool_jobs.control import job_owns_execution

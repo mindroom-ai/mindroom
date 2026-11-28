@@ -20,10 +20,10 @@ import httpx
 
 from mindroom.browser.call_limit import browser_request_budget_seconds
 from mindroom.constants import (
-    SHELL_EXECUTION_TOOL_NAMES,
     DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES,
     EXECUTION_ENV_TOOL_NAMES,
     RETAINED_MEDIA_MAX_BYTES,
+    SHELL_EXECUTION_TOOL_NAMES,
     build_execution_tool_env,
 )
 from mindroom.egress_broker.agent_scope import egress_agent_scope
@@ -903,7 +903,8 @@ def _build_execute_request(
         # the runner passes a variable on only when told to, so the call's pass-through patterns join the configured ones.
         call_environment = (
             current_tool_environment()
-            if tool_name in SHELL_EXECUTION_TOOL_NAMES and include_execution_env else ToolEnvironment()
+            if tool_name in SHELL_EXECUTION_TOOL_NAMES and include_execution_env
+            else ToolEnvironment()
         )
         execution_env = (
             call_environment.applied(stand_ins.execution_env or {}, runtime_paths.process_env)

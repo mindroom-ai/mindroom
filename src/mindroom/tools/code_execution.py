@@ -6,11 +6,17 @@ import sys
 from typing import TYPE_CHECKING
 
 from mindroom.agent_cli.shell_contract import CODE_EXECUTION_FUNCTION
-from mindroom.tool_system.declarations import SetupType, ToolCategory, ToolExecutionTarget, ToolFileAccess, ToolManagedInitArg
+from mindroom.tool_system.declarations import (
+    SetupType,
+    ToolCategory,
+    ToolExecutionTarget,
+    ToolFileAccess,
+    ToolManagedInitArg,
+)
 from mindroom.tool_system.output_files import ToolOutputFileHandled
 from mindroom.tool_system.registration import register_tool_with_metadata
-from mindroom.tools.shell import ShellExecutionToolkit, _not_started
 from mindroom.tool_system.tool_function import ToolOutcome
+from mindroom.tools.shell import ShellExecutionToolkit, _not_started
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 
 if TYPE_CHECKING:
@@ -38,10 +44,16 @@ class _CodeExecutionTools(ShellExecutionToolkit):
         in_sandbox_request: bool = False,
     ) -> None:
         super().__init__(
-            base_dir, extra_env_passthrough, shell_path_prepend,
-            name="code_execution_tools", tools=[self.run_code], runtime_paths=runtime_paths,
-            tool_output_workspace_root=tool_output_workspace_root, allow_without_worker=allow_without_worker,
-            named_workers=named_workers, in_sandbox_request=in_sandbox_request,
+            base_dir,
+            extra_env_passthrough,
+            shell_path_prepend,
+            name="code_execution_tools",
+            tools=[self.run_code],
+            runtime_paths=runtime_paths,
+            tool_output_workspace_root=tool_output_workspace_root,
+            allow_without_worker=allow_without_worker,
+            named_workers=named_workers,
+            in_sandbox_request=in_sandbox_request,
         )
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
@@ -68,14 +80,21 @@ class _CodeExecutionTools(ShellExecutionToolkit):
         They cannot call tools in sandbox mode. Use workflow for durable/background work or
         agent(), spawn(), and ask_user().
         """
-        refusal = self._refusal(named_worker=(
-            worker is not None or resource_profile is not None or sandbox is True
-            or mount_dir is not None or mount_read_only is True
-        ))
+        refusal = self._refusal(
+            named_worker=(
+                worker is not None
+                or resource_profile is not None
+                or sandbox is True
+                or mount_dir is not None
+                or mount_read_only is True
+            )
+        )
         if refusal is not None:
             return _not_started(refusal)
         if not code.strip() or "\0" in code or len(code.encode()) > 64 * 1024:
-            return _not_started("Code must be non-blank UTF-8 without NUL bytes and at most 64 KiB. For longer code, write a file and use shell or workflow.")
+            return _not_started(
+                "Code must be non-blank UTF-8 without NUL bytes and at most 64 KiB. For longer code, write a file and use shell or workflow."
+            )
         timeout = 60 if timeout is None else timeout
         if not 0 < timeout <= 120:
             return _not_started("timeout must be between 1 and 120 seconds; use shell or workflow for longer work.")
@@ -91,14 +110,21 @@ class _CodeExecutionTools(ShellExecutionToolkit):
         destination, spill = self._output_policies(mount_read_only)
         result = await self._command_runner(bg_scope=None, timeout=None, log_root=None)(
             argv=[sys.executable, "-P", "-m", "mindroom.agent_cli.ptc_runner", "--code", code],
-            env=subprocess_env, cwd=cwd, tail=tail, timeout=timeout,
-            output_destination=destination, spill_policy=spill, kill_group_after_exit=True,
+            env=subprocess_env,
+            cwd=cwd,
+            tail=tail,
+            timeout=timeout,
+            output_destination=destination,
+            spill_policy=spill,
+            kill_group_after_exit=True,
         )
         value = (
             ToolOutcome(content=result.message, is_error=True, counts_as_tool_failure=result.execution_error)
-            if result.failed else result.message
+            if result.failed
+            else result.message
         )
         return ToolOutputFileHandled(value) if result.output_file_handled else value
+
 
 @register_tool_with_metadata(
     name="code_execution",

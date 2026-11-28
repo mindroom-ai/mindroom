@@ -536,7 +536,9 @@ def _validate_concurrency(max_concurrent: int | None) -> None:
 
 
 def _inline_fan_out(
-    calls: Sequence[Callable[[], object]], items: list[object] | None, max_concurrent: int | None,
+    calls: Sequence[Callable[[], object]],
+    items: list[object] | None,
+    max_concurrent: int | None,
 ) -> list[object]:
     _validate_concurrency(max_concurrent)
     if not calls:
@@ -752,10 +754,16 @@ class _CliBackend:
     def tool(self, toolkit: str, function: str, arguments: dict[str, object]) -> object:
         call_id = str(uuid4())
         try:
-            receipt = self.client.operation({
-                "operation": "tools.call", "call_id": call_id, "toolkit": toolkit, "function": function,
-                "arguments": arguments, "raw_result": True,
-            })
+            receipt = self.client.operation(
+                {
+                    "operation": "tools.call",
+                    "call_id": call_id,
+                    "toolkit": toolkit,
+                    "function": function,
+                    "arguments": arguments,
+                    "raw_result": True,
+                }
+            )
         except (ValueError, AgentCliRefusedError) as exc:
             raise ToolError(str(exc), kind="failed") from exc
         except AgentCliUnavailableError:

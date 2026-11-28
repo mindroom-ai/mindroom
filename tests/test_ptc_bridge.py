@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 from dataclasses import replace
 from typing import TYPE_CHECKING
@@ -53,8 +52,12 @@ if TYPE_CHECKING:
 
 def _build(runtime: ToolRuntimeContext, *, enable_cli: bool = True) -> agents.AgentBuild:
     return agents.create_agent(
-        "helper", runtime.config, runtime.runtime_paths, runtime.execution_identity,
-        agent_cli_in_shell=enable_cli, knowledge=None,
+        "helper",
+        runtime.config,
+        runtime.runtime_paths,
+        runtime.execution_identity,
+        agent_cli_in_shell=enable_cli,
+        knowledge=None,
         model=turn_model(runtime.config, runtime.runtime_paths, "helper"),
         plugins=config_plugins(runtime.config, runtime.runtime_paths),
     )
@@ -94,11 +97,13 @@ print("squares", end="")
 rows = foreach(range(5), lambda v: [v, json.loads(tool("calculator", "calculate", action="multiply", a=v, b=v))["result"]])
 [row for row in rows if row[1] > 4]
 """
-    call = ("call_tool", {"name": "run_code", "arguments": {"code": code}}) if defer_code else ("run_code", {"code": code})
+    call = (
+        ("call_tool", {"name": "run_code", "arguments": {"code": code}}) if defer_code else ("run_code", {"code": code})
+    )
     provider.steps = [[call], "done"]
     assert "done" in await _respond(runtime)
-    assert 'squares\n[[3, 9' in _tool_output(provider), _tool_output(provider)
-    assert '[4, 16' in _tool_output(provider)
+    assert "squares\n[[3, 9" in _tool_output(provider), _tool_output(provider)
+    assert "[4, 16" in _tool_output(provider)
     assert not running_api._owners
 
 
@@ -134,14 +139,17 @@ async def test_standard_deferred_bind_filters_before_dispatch(
     base = _toolkit("calculator", calculate, must_not_run)
     allowed, blocked = base.functions
     job = adapt_toolkit(JobTools(runtime.runtime_paths)).functions[0]
-    deferred = replace(base, functions=(
-        allowed,
-        replace(blocked, name="confirm", gate=ToolGate.CONFIRM),
-        replace(blocked, name="control", stop_after_call=True),
-        replace(blocked, name="run_subagent", registered_toolkit="delegate"),
-        replace(blocked, name="run_code", registered_toolkit="code_execution"),
-        job,
-    ))
+    deferred = replace(
+        base,
+        functions=(
+            allowed,
+            replace(blocked, name="confirm", gate=ToolGate.CONFIRM),
+            replace(blocked, name="control", stop_after_call=True),
+            replace(blocked, name="run_subagent", registered_toolkit="delegate"),
+            replace(blocked, name="run_code", registered_toolkit="code_execution"),
+            job,
+        ),
+    )
     materialized = []
 
     async def materialize() -> AdaptedToolkit:
@@ -150,23 +158,34 @@ async def test_standard_deferred_bind_filters_before_dispatch(
 
     build = replace(
         build,
-        spec=replace(build.spec, toolkits=tuple(
-            toolkit for toolkit in build.spec.toolkits
-            if not any(function.registered_toolkit == "calculator" for function in toolkit.functions)
-        )),
+        spec=replace(
+            build.spec,
+            toolkits=tuple(
+                toolkit
+                for toolkit in build.spec.toolkits
+                if not any(function.registered_toolkit == "calculator" for function in toolkit.functions)
+            ),
+        ),
         surface=replace(build.surface, deferred=(DeferredAgentToolkit("calculator", "lazy", materialize),)),
     )
     async with response_cli_lifetime() as lifetime:
         with tool_runtime_context(runtime):
             await bind_standard_cli(
-                build, run=catalog.run, storage=RunStorage(None, catalog.session, None),
-                response_context=_turn_context(), delegation_depth=0, refresh_scheduler=None,
+                build,
+                run=catalog.run,
+                storage=RunStorage(None, catalog.session, None),
+                response_context=_turn_context(),
+                delegation_depth=0,
+                refresh_scheduler=None,
             )
         owner = lifetime.owner
-        assert owner is not None and owner.code_execution_env is not None
+        assert owner is not None
+        assert owner.code_execution_env is not None
         assert materialized == []
         result = await owner.run_native_shell(
-            lambda: _python(tmp_path, """\
+            lambda: _python(
+                tmp_path,
+                """\
 assert tool("calculator", "calculate") == [1, 2, 3]
 for name in ("confirm", "control", "run_subagent", "run_code", "job"):
     try:
@@ -176,8 +195,10 @@ for name in ("confirm", "control", "run_subagent", "run_code", "job"):
     else:
         raise AssertionError(f"{name} was callable")
 [entry["function"] for entry in list_tools() if entry["toolkit"] == "calculator"]
-"""),
-            cancel_on_exit=True, shell_env=owner.code_execution_env,
+""",
+            ),
+            cancel_on_exit=True,
+            shell_env=owner.code_execution_env,
         )
         assert isinstance(result, str), result
         assert '["calculate"]' in result
@@ -186,7 +207,9 @@ for name in ("confirm", "control", "run_subagent", "run_code", "job"):
 
 async def _python(tmp_path: Path, code: str, *, seconds: int = 10) -> object:
     return await code_execution_tools()(
-        base_dir=tmp_path, runtime_paths=test_runtime_paths(tmp_path), allow_without_worker=True,
+        base_dir=tmp_path,
+        runtime_paths=test_runtime_paths(tmp_path),
+        allow_without_worker=True,
     ).run_code(code, timeout=seconds)
 
 
@@ -198,7 +221,9 @@ async def _owner(tmp_path: Path, registry: TurnToolRegistry, toolkits: Sequence[
 
     owner = live_turn_tools_for_test(
         CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
-        catalog=catalog, authorize=authorize, output_file_policy=ToolOutputFilePolicy(tmp_path),
+        catalog=catalog,
+        authorize=authorize,
+        output_file_policy=ToolOutputFilePolicy(tmp_path),
     )
     registry.register(owner)
     now = time.time_ns()
@@ -215,22 +240,31 @@ async def test_python_filters_large_result_and_gets_nonzero_shell_exit(
     running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
 ) -> None:
     """Fetch structured data without spilling it, and keep shell nonzero exits as values."""
+
     async def read_rows() -> list[dict[str, object]]:
         return [{"id": i, "data": "✓" * 200} for i in range(1000)]
 
     shell = shell_tools()(base_dir=tmp_path, runtime_paths=test_runtime_paths(tmp_path), allow_without_worker=True)
     adapted = adapt_toolkit(shell, key="shell")
-    saved_shell = replace(adapted, name="shell", functions=(with_output_files(adapted.functions[0], ToolOutputFilePolicy(tmp_path)),))
+    saved_shell = replace(
+        adapted, name="shell", functions=(with_output_files(adapted.functions[0], ToolOutputFilePolicy(tmp_path)),)
+    )
     owner = await _owner(tmp_path, running_api, [_toolkit("rows", read_rows), saved_shell])
     try:
-        result = await owner.run_native_shell(lambda: _python(tmp_path, """\
+        result = await owner.run_native_shell(
+            lambda: _python(
+                tmp_path,
+                """\
 rows = tool("rows", "read_rows")
 result = shell("printf warning; exit 7")
 print(result.ok, result.exit_code, "warning" in result.output)
 receipt = tool("shell", "run_shell_command", args="printf saved", mindroom_output_path="explicit.txt")
 assert receipt["mindroom_tool_output"]["path"] == "explicit.txt"
 [next(row["id"] for row in rows if row["id"] == 999), len(rows)]
-"""), cancel_on_exit=True)
+""",
+            ),
+            cancel_on_exit=True,
+        )
         assert isinstance(result, str), result
         assert "False 7 True\n[999, 1000]" in result
         assert not owner._raw_results
@@ -258,12 +292,20 @@ async def test_raw_result_limits_and_authority(
     assert shell_env is not None
     headers = {"Authorization": f"Bearer {shell_env.token}", AGENT_CLI_WINDOW_HEADER: "first"}
     async with httpx.AsyncClient(base_url=f"{shell_env.api_url}/api/agent-cli/", headers=headers) as client:
+
         async def call(size: int, *, nonfinite: bool = False) -> tuple[str, dict[str, object]]:
             call_id = str(uuid4())
-            response = await client.post("operations", json={
-                "operation": "tools.call", "call_id": call_id, "toolkit": "data", "function": "get_data",
-                "arguments": {"size": size, "nonfinite": nonfinite}, "raw_result": True,
-            })
+            response = await client.post(
+                "operations",
+                json={
+                    "operation": "tools.call",
+                    "call_id": call_id,
+                    "toolkit": "data",
+                    "function": "get_data",
+                    "arguments": {"size": size, "nonfinite": nonfinite},
+                    "raw_result": True,
+                },
+            )
             response.raise_for_status()
             while True:
                 response = await client.get(f"calls/{call_id}?wait=5")
@@ -274,7 +316,8 @@ async def test_raw_result_limits_and_authority(
 
         async with owner._window("first"), owner._window("second"):
             call_id, receipt = await call(200_000)
-            assert receipt["result_ref"] is True and receipt["outcome"] is None
+            assert receipt["result_ref"] is True
+            assert receipt["outcome"] is None
             route = f"calls/{call_id}/result"
             response = await client.get(route)
             assert response.status_code == 200
@@ -284,18 +327,25 @@ async def test_raw_result_limits_and_authority(
             assert (await client.get(route, headers=wrong)).status_code == 401
             assert (await client.get(route, headers={"Authorization": "Bearer bad-grant"})).status_code == 401
             small_id, small = await call(10)
-            assert small["result_ref"] is False and small["outcome"] == {"data": "x" * 10, "number": 42}
+            assert small["result_ref"] is False
+            assert small["outcome"] == {"data": "x" * 10, "number": 42}
             assert (await client.get(f"calls/{small_id}", headers=wrong)).status_code == 401
             assert (await client.post(f"calls/{small_id}/cancel", headers=wrong)).status_code == 401
-            for size, nonfinite, detail in ((300_000, False, "per-call limit"), (150_000, False, "live turn limit"), (1, True, "strict JSON")):
+            for size, nonfinite, detail in (
+                (300_000, False, "per-call limit"),
+                (150_000, False, "live turn limit"),
+                (1, True, "strict JSON"),
+            ):
                 _, failed = await call(size, nonfinite=nonfinite)
-                assert failed["status"] == "failed" and not failed["result_ref"]
+                assert failed["status"] == "failed"
+                assert not failed["result_ref"]
                 assert detail in str(failed["outcome"])
         assert (await client.get(route)).status_code == 401
         assert not owner._raw_results
         async with owner._window("first"):
             call_id, receipt = await call(200_000)
-            assert receipt["status"] == "completed" and receipt["result_ref"]
+            assert receipt["status"] == "completed"
+            assert receipt["result_ref"]
             owner.revoke()
             assert (await client.get(f"calls/{call_id}/result")).status_code == 401
     await owner.close()
@@ -322,12 +372,17 @@ async def test_timeout_kills_snippet_and_cancels_in_flight_rpc(
     try:
         async with asyncio.timeout(10):
             result = await owner.run_native_shell(
-                lambda: _python(tmp_path, 'tool("test", "wait_for_forever")', seconds=2), cancel_on_exit=True,
+                lambda: _python(tmp_path, 'tool("test", "wait_for_forever")', seconds=2),
+                cancel_on_exit=True,
             )
-        assert entered.is_set() and stopped.is_set()
-        assert isinstance(result, ToolOutcome) and result.is_error and not result.counts_as_tool_failure
+        assert entered.is_set()
+        assert stopped.is_set()
+        assert isinstance(result, ToolOutcome)
+        assert result.is_error
+        assert not result.counts_as_tool_failure
         assert "Stopped after 2s" in result.content
-        assert not owner._active and not owner._windows
+        assert not owner._active
+        assert not owner._windows
         assert {call.receipt.status for call in owner._calls.values()} == {"cancelled"}
     finally:
         await owner.close()

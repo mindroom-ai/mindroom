@@ -53,7 +53,9 @@ def _window_toolkit(function: ToolFunction) -> str | None:
 
 
 def wrap_native_shell_window(
-    toolkits: Sequence[AdaptedToolkit], *, reachable: frozenset[str],
+    toolkits: Sequence[AdaptedToolkit],
+    *,
+    reachable: frozenset[str],
 ) -> tuple[tuple[AdaptedToolkit, ...], frozenset[str]]:
     """Bind each reachable, ungated execution function, returning the toolkits actually windowed."""
     windowed = set()
@@ -64,7 +66,9 @@ def wrap_native_shell_window(
             name = _window_toolkit(function)
             if name is not None and name in reachable:
                 windowed.add(name)
-                functions.append(replace(function, entrypoint=_windowed(function.entrypoint, inline=name == "code_execution")))
+                functions.append(
+                    replace(function, entrypoint=_windowed(function.entrypoint, inline=name == "code_execution"))
+                )
             else:
                 functions.append(function)
         adapted.append(replace(toolkit, functions=tuple(functions)))
@@ -81,7 +85,9 @@ def _windowed(original: Callable[..., Any], *, inline: bool) -> Callable[..., An
             shell_env = owner.code_execution_env if inline else owner.shell_env
             if shell_env is not None:
                 return await owner.run_native_shell(
-                    functools.partial(original, *args, **kwargs), cancel_on_exit=inline, shell_env=shell_env,
+                    functools.partial(original, *args, **kwargs),
+                    cancel_on_exit=inline,
+                    shell_env=shell_env,
                 )
         return await original(*args, **kwargs)
 
