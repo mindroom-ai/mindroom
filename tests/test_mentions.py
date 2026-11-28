@@ -13,6 +13,7 @@ from mindroom import constants as constants_mod
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.matrix import mentions as mentions_module
 from mindroom.matrix.mentions import (
@@ -73,7 +74,7 @@ def _bind_config(
         teams=teams or {},
         models={"default": ModelConfig(provider="ollama", id="test-model")},
     )
-    bound = Config.validate_with_runtime(config.authored_model_dump(), runtime_paths)
+    bound = validate_config_with_runtime(config.authored_model_dump(), runtime_paths)
     persist_actual_entity_accounts(bound, runtime_paths)
     _BOUND_RUNTIME_PATHS[id(bound)] = runtime_paths
     return bound
@@ -347,7 +348,7 @@ class TestMentionParsing:
             agents={"calculator": AgentConfig(display_name="Calculator")},
             models={"default": ModelConfig(provider="ollama", id="test-model")},
         )
-        config = Config.validate_with_runtime(config.authored_model_dump(), runtime_paths)
+        config = validate_config_with_runtime(config.authored_model_dump(), runtime_paths)
 
         content = format_message_with_mentions(config, runtime_paths, "No mentions here.")
 

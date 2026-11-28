@@ -15,6 +15,7 @@ import mindroom.tools  # noqa: F401
 from mindroom.agents import create_agent
 from mindroom.approval.tool_owners import required_approval_tool_names
 from mindroom.config.main import Config, ConfigRuntimeValidationError
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.credentials.manager import (
     CredentialsManager,
     get_runtime_credentials_manager,
@@ -117,7 +118,7 @@ def test_desktop_supports_normal_and_private_agents(tmp_path: Path, private: dic
     }
     if private is not None:
         agent["private"] = private
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "defaults": {"tools": []},
             "models": {"default": {"provider": "openai", "id": "test-model"}},
@@ -132,7 +133,7 @@ def test_desktop_supports_normal_and_private_agents(tmp_path: Path, private: dic
 def test_desktop_rejects_authored_device_identity(tmp_path: Path) -> None:
     """Desktop device identity comes only from requester-agent pairing."""
     with pytest.raises(ConfigRuntimeValidationError, match=r"desktop\.device_user_id"):
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             {
                 "defaults": {"tools": []},
                 "models": {"default": {"provider": "openai", "id": "test-model"}},
@@ -1107,7 +1108,7 @@ def _build_assistant(
     defaults: dict[str, object] = {"tools": []}
     if desktop_pairing is not None:
         defaults["desktop_pairing"] = desktop_pairing
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "defaults": defaults,
             "models": {"default": {"provider": "openai", "id": "gpt-4o-mini"}},
@@ -1564,7 +1565,7 @@ async def test_unreadable_scoped_desktop_credentials_fail_closed(
     assert state.status is DesktopConfigurationStatus.INVALID
     assert "could not be read" in (state.error or "")
 
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "gpt-4o"}},
             "defaults": {"desktop_pairing": "self_service"},
@@ -1812,12 +1813,12 @@ async def test_desktop_split_boundaries_and_fail_closed_migration(
     }
     # Under default self_service pairing, bare match: desktop fails closed.
     with pytest.raises(Exception, match=r"desktop was split into desktop_read and desktop_control.*run_desktop_shell"):
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             {**base, "tool_approval": {"rules": [{"match": "desktop", "action": "require_approval"}]}},
             runtime_paths,
         )
     # Adding explicit desktop_read + desktop_control rules alongside match: desktop loads cleanly.
-    loaded = Config.validate_with_runtime(
+    loaded = validate_config_with_runtime(
         {
             **base,
             "tool_approval": {
@@ -1832,7 +1833,7 @@ async def test_desktop_split_boundaries_and_fail_closed_migration(
     assert len(loaded.tool_approval.rules) == 2
     # Retired include_tools/exclude_tools naming `desktop` fails closed mentioning run_desktop_shell.
     with pytest.raises(Exception, match=r"desktop_read.*desktop_control.*run_desktop_shell"):
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             {
                 **base,
                 "agents": {

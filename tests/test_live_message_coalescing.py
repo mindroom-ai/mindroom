@@ -32,6 +32,7 @@ from mindroom.commands.parsing import CommandType
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import (
     ACTING_REQUESTER_KEY,
     ATTACHMENT_IDS_KEY,
@@ -384,7 +385,7 @@ async def _admit_ready(
 def test_coalescing_config_rejects_removed_enabled_flag(tmp_path: Path) -> None:
     """Reject the removed defaults.coalescing.enabled toggle."""
     with pytest.raises(ValidationError, match="enabled"):
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             {
                 "agents": {"test_agent": {"display_name": "TestAgent"}},
                 "models": {"default": {"provider": "openai", "id": "test-model"}},

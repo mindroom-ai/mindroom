@@ -14,6 +14,7 @@ import serpapi
 from ddgs.exceptions import DDGSException, TimeoutException
 
 from mindroom.config.main import Config, ConfigRuntimeValidationError
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_primary_runtime_paths, resolve_runtime_paths
 from mindroom.credentials.manager import CredentialsManager
 from mindroom.custom_tools import baidusearch as baidusearch_module
@@ -607,7 +608,7 @@ def test_wave2_action_scoped_grants_and_fail_closed_migration(tmp_path: Path) ->
         ("youtube", "get_youtube_video_captions", "youtube_video"),
     ):
         with pytest.raises(ConfigRuntimeValidationError, match=replacement):
-            Config.validate_with_runtime(
+            validate_config_with_runtime(
                 {
                     "models": {"default": {"provider": "openai", "id": "test-model"}},
                     "agents": {"researcher": {"display_name": "Researcher", "tools": [toolkit]}},
@@ -619,7 +620,7 @@ def test_wave2_action_scoped_grants_and_fail_closed_migration(tmp_path: Path) ->
                 runtime_paths,
             )
         with pytest.raises(ConfigRuntimeValidationError, match=replacement) as exc_info:
-            Config.validate_with_runtime(
+            validate_config_with_runtime(
                 {
                     "models": {"default": {"provider": "openai", "id": "test-model"}},
                     "agents": {

@@ -12,6 +12,7 @@ from mindroom import constants as constants_mod
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix.identity import (
     MatrixID,
@@ -227,7 +228,7 @@ class TestMatrixID:
             room_models=self.config.room_models,
             models=self.config.models,
         )
-        config = Config.validate_with_runtime(config.authored_model_dump(), runtime_paths)
+        config = validate_config_with_runtime(config.authored_model_dump(), runtime_paths)
         domain = config.get_domain(runtime_paths)
         persist_entity_accounts(config, runtime_paths, usernames={"calculator": "actual_calculator"})
 

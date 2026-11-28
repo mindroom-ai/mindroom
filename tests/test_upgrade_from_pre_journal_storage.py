@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING
 import pytest
 import yaml
 
-from mindroom.config.main import load_config
+from mindroom.config.runtime import load_config
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.event_journal import turn_rows
 from mindroom.event_journal.legacy_ledger import import_legacy_ledger_file, legacy_responses_file_path

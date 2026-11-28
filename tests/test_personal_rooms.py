@@ -21,6 +21,7 @@ from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.matrix import MindRoomUserConfig
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.event_journal import EventClass, EventKind
@@ -496,7 +497,7 @@ async def test_generated_agent_service_serves_only_its_owner(tmp_path: Path, mon
     data = deepcopy(PERSONAL_AGENTS_BASE)
     # Bob may use alice's agent, so only ownership keeps him from a personal room through it.
     data["personal_agents"]["mind"]["agent"]["access"] = {"users": ["@bob:localhost"]}
-    config = Config.validate_with_runtime(data, paths)
+    config = validate_config_with_runtime(data, paths)
     persist_entity_accounts(config, paths)
     runtime = SimpleNamespace(config=config, client=server, agent_reply_memberships=AgentReplyMembershipIndex())
     monkeypatch.setattr("mindroom.matrix.personal_rooms.send_message_result", server.deliver)
@@ -527,7 +528,7 @@ async def test_generated_agent_service_serves_its_owners_bridge_alias(
     )
     data = deepcopy(PERSONAL_AGENTS_BASE)
     data["authorization"] = {"aliases": {"@alice:localhost": ["@bridge_alice:localhost"]}}
-    config = Config.validate_with_runtime(data, paths)
+    config = validate_config_with_runtime(data, paths)
     persist_entity_accounts(config, paths)
     runtime = SimpleNamespace(config=config, client=server, agent_reply_memberships=AgentReplyMembershipIndex())
     monkeypatch.setattr("mindroom.matrix.personal_rooms.send_message_result", server.deliver)

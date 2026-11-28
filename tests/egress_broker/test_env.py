@@ -8,6 +8,7 @@ from urllib.parse import quote, unquote, urlsplit
 import pytest
 
 from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.egress_broker.agent_scope import (
     EgressAgentScope,
@@ -420,7 +421,7 @@ def test_an_agent_does_not_use_a_broker_that_is_off(
         storage_path=tmp_path,
         process_env=process_env,
     )
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "gpt-6-astra"}},
             "agents": {"agent": _agent("shell", "egress_credentials")},

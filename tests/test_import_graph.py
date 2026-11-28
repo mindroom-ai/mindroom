@@ -57,6 +57,18 @@ _HEAVY_OPTIONAL_RUNTIME_ROOTS = (
     "transformers",
 )
 _SLIM_ONLY_ROOTS = ("mcp", "nio")
+# A schema-only consumer must not load the collaborators used to validate a running config.
+_CONFIG_RUNTIME_ROOTS = (
+    "mindroom.config.runtime",
+    "mindroom.delegation.personas",
+    "mindroom.providers.registry",
+    "mindroom.tool_system.agent_tools",
+    "mindroom.tool_system.catalog",
+    "mindroom.tool_system.plugin_imports",
+    "mindroom.tool_system.plugins",
+    "mindroom.tool_system.registry",
+    "mindroom.tool_system.settings",
+)
 
 # Small, stable third-party footprints shared by the config layer and the
 # registry chain: pydantic and yaml for config, structlog/rich for logging,
@@ -241,7 +253,11 @@ def _run_slim_probe(module: str) -> tuple[list[str], frozenset[str]]:
                 build_config="importlib.import_module('mindroom.config.main').Config(agents={})"
                 if module == "mindroom.config.main"
                 else "",
-                banned_roots=_PROVIDER_SDK_ROOTS + _SLIM_ONLY_ROOTS,
+                banned_roots=(
+                    _PROVIDER_SDK_ROOTS
+                    + _SLIM_ONLY_ROOTS
+                    + (_CONFIG_RUNTIME_ROOTS if module == "mindroom.config.main" else ())
+                ),
             ),
         ],
         capture_output=True,

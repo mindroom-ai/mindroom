@@ -43,7 +43,8 @@ from mindroom.agent_cli.shell_contract import AgentCliShellEnv, bound_agent_cli_
 from mindroom.api.sandbox_runner_app import app as sandbox_runner_app
 from mindroom.browser.call_limit import browser_request_budget_seconds
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
-from mindroom.config.main import Config, load_config
+from mindroom.config.main import Config
+from mindroom.config.runtime import load_config, validate_config_with_runtime
 from mindroom.constants import (
     RETAINED_MEDIA_MAX_BYTES,
     RuntimePaths,
@@ -6142,7 +6143,7 @@ _LIVE_CONFIG_SECRETS = (
 
 def _live_primary_config(runtime_paths: RuntimePaths) -> Config:
     """Return a primary config whose `mind` agent and secrets exist only in the live config."""
-    return Config.validate_with_runtime(
+    return validate_config_with_runtime(
         {
             "models": {
                 "default": {

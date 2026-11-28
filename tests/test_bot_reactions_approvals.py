@@ -22,8 +22,8 @@ from mindroom.approval.tool_approval import (
 from mindroom.coalescing.batch import PendingEvent, PreparedTurn, requester_coalescing_key
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
-from mindroom.config.main import Config
 from mindroom.config.models import ToolConfigEntry
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_handoff import PreparedIngress
@@ -2222,7 +2222,7 @@ class TestAgentBot(AgentBotTestBase):
                 "users": ["@user:localhost"],
             },
         }
-        config = Config.validate_with_runtime(membership_payload, runtime_paths)
+        config = validate_config_with_runtime(membership_payload, runtime_paths)
         router_user = replace(
             mock_agent_user,
             agent_name=ROUTER_AGENT_NAME,
@@ -2306,7 +2306,7 @@ class TestAgentBot(AgentBotTestBase):
                 "users": ["@user:localhost"],
             },
         }
-        config = Config.validate_with_runtime(membership_payload, runtime_paths)
+        config = validate_config_with_runtime(membership_payload, runtime_paths)
         router_user = replace(
             mock_agent_user,
             agent_name=ROUTER_AGENT_NAME,

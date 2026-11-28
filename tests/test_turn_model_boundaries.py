@@ -30,6 +30,7 @@ from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.models import ModelConfig, ModelPricing
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.thread_models import set_thread_model_override
 from mindroom.turn_model import (
     ModelScope,
@@ -182,7 +183,7 @@ def test_a_model_choice_naming_no_configured_model_fails_the_config_load(
     """An entity or room model that names no configured model is rejected at load, not at the reply that runs it."""
     paths = test_runtime_paths(tmp_path)
     with pytest.raises(ConfigRuntimeValidationError, match=re.escape(f"Unknown model for {reference}")):
-        Config.validate_with_runtime({"models": {"default": {"provider": "openai", "id": "d"}}, **raw}, paths)
+        validate_config_with_runtime({"models": {"default": {"provider": "openai", "id": "d"}}, **raw}, paths)
 
 
 def test_the_budget_swaps_the_model_a_turn_runs_and_keeps_the_one_it_asked_for(tmp_path: Path) -> None:

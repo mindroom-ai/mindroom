@@ -9,7 +9,8 @@ import pytest
 
 from mindroom.api import config_lifecycle
 from mindroom.api import main as api_main
-from mindroom.config.main import Config, load_config
+from mindroom.config.main import Config
+from mindroom.config.runtime import load_config
 from mindroom.constants import SOURCE_KIND_KEY
 from mindroom.dispatch_source import source_kind_allows_self_authored_ingress
 from mindroom.external_triggers.executor import execute_external_trigger

@@ -39,6 +39,7 @@ from mindroom.config.calls import (
 from mindroom.config.main import Config
 from mindroom.config.memory import MemoryConfig
 from mindroom.config.models import ModelConfig
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.voice import SpeechServiceConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.event_journal import IngestionRecordAdmission, IngestionRecordDisposition
@@ -7177,7 +7178,7 @@ def test_calls_config_allows_agents_sharing_a_resolved_room_and_runtime_fails_cl
     state.add_room("voice", ROOM_ID, "#voice:example.org", "Voice")
     save_matrix_state(state, runtime_paths)
 
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "gpt-4o"}},
             "agents": {
@@ -7207,7 +7208,7 @@ def test_calls_config_allows_agents_sharing_a_resolved_room_and_runtime_fails_cl
 
 def test_calls_config_allows_equivalent_room_refs_and_runtime_fails_closed(tmp_path: Path) -> None:
     """Managed room keys and full aliases validate cleanly, and neither call agent claims the live room."""
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "gpt-4o"}},
             "agents": {

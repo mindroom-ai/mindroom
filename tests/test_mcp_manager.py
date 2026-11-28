@@ -29,7 +29,7 @@ import mindroom.mcp.manager as mcp_manager_module
 import mindroom.oauth.service as oauth_service_module
 from mindroom.agents import create_agent
 from mindroom.config.auth import AuthorizationConfig
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import (
     CredentialsManager,
@@ -77,6 +77,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.mcp.manager import _MCPAuthorizationLease
     from mindroom.mcp.types import MCPServerCatalog
@@ -354,7 +355,7 @@ def _cross_server_collision_config(runtime_paths: RuntimePaths, *, include_other
     if include_other:
         servers["other"] = {"transport": "stdio", "command": "npx", "tool_prefix": "shared"}
         tools.append("mcp_other")
-    return Config.validate_with_runtime(
+    return validate_config_with_runtime(
         {
             "defaults": {"tools": []},
             "mcp_servers": servers,
@@ -373,7 +374,7 @@ def _cross_server_collision_config(runtime_paths: RuntimePaths, *, include_other
 
 def _oauth_non_oauth_collision_config(runtime_paths: RuntimePaths) -> Config:
     oauth_server = _oauth_mcp_config().model_copy(update={"tool_prefix": "shared"})
-    return Config.validate_with_runtime(
+    return validate_config_with_runtime(
         {
             "mcp_servers": {
                 "demo": oauth_server.model_dump(exclude_none=True),
@@ -2297,7 +2298,7 @@ async def test_mcp_manager_allows_same_oauth_typed_tools_for_multiple_requesters
     _save_mcp_oauth_credentials(runtime_paths, bob_target, "bob-token")
     credentials_manager = get_runtime_credentials_manager(runtime_paths)
     manager = MCPServerManager(runtime_paths)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "mcp_servers": {
                 "demo": _oauth_mcp_config().model_dump(exclude_none=True),
@@ -3779,7 +3780,7 @@ async def test_mcp_config_reload_retires_unreachable_oauth_scope(
     _FakeClientSession.tool_list = [_tool("echo")]
     runtime_paths = _runtime_paths(tmp_path)
     server_config = _oauth_mcp_config()
-    initial_config = Config.validate_with_runtime(
+    initial_config = validate_config_with_runtime(
         {
             "defaults": {"tools": []},
             "mcp_servers": {"demo": server_config.model_dump(exclude_none=True)},
@@ -3822,7 +3823,7 @@ async def test_mcp_config_reload_retires_unreachable_oauth_scope(
                 "worker_scope": "shared" if reload_kind == "tool_removed" else "user",
             },
         }
-    reloaded_config = Config.validate_with_runtime(
+    reloaded_config = validate_config_with_runtime(
         {
             "defaults": {"tools": []},
             "mcp_servers": {"demo": server_config.model_dump(exclude_none=True)},
@@ -3867,7 +3868,7 @@ async def test_mcp_config_reload_keeps_user_scope_reachable_from_another_agent(
     server_config = _oauth_mcp_config()
 
     def config_for_agents(agent_names: tuple[str, ...]) -> Config:
-        return Config.validate_with_runtime(
+        return validate_config_with_runtime(
             {
                 "defaults": {"tools": []},
                 "mcp_servers": {"demo": server_config.model_dump(exclude_none=True)},
@@ -4745,7 +4746,7 @@ async def test_agent_creation_hides_catalogless_oauth_bridge_collisions(tmp_path
     runtime_paths = _runtime_paths(tmp_path)
     manager = MCPServerManager(runtime_paths)
     oauth_server = _oauth_mcp_config().model_copy(update={"tool_prefix": "shared"})
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "mcp_servers": {
                 "demo": oauth_server.model_dump(exclude_none=True),
@@ -4811,7 +4812,7 @@ async def test_a_local_collision_keeps_the_server_and_leaves_out_only_its_mcp_fu
     _patch_manager(monkeypatch)
     _FakeClientSession.tool_list = [_tool("shell_command"), _tool("status")]
     runtime_paths = _runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "mcp_servers": {
                 "demo": {
@@ -4855,7 +4856,7 @@ async def test_mcp_manager_allows_memory_mcp_function_when_memory_backend_none(
     _patch_manager(monkeypatch)
     _FakeClientSession.tool_list = [_tool("memory")]
     runtime_paths = _runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "mcp_servers": {
                 "demo": {
@@ -4895,7 +4896,7 @@ async def test_oauth_mcp_catalog_projection_hides_function_colliding_with_deferr
     runtime_paths = _runtime_paths(tmp_path)
     worker_target = _worker_target("@alice:example.test")
     _save_mcp_oauth_credentials(runtime_paths, worker_target, "alice-token")
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "mcp_servers": {
                 "demo": {
@@ -4953,7 +4954,7 @@ async def test_failed_deferred_non_oauth_mcp_server_is_left_out_of_agent_constru
     _patch_manager(monkeypatch)
     _FakeClientSession.tool_list = [_tool("x" * 60)]
     runtime_paths = _runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "mcp_servers": {
                 "demo": {
@@ -5002,7 +5003,7 @@ async def test_agent_creation_omits_tools_of_failed_optional_mcp_server(
     _FakeClientSession.tool_list = [_tool("echo")]
     _FakeClientSession.initialize_delay_seconds = 0.05
     runtime_paths = _runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "mcp_servers": {
                 "demo": {
@@ -5058,7 +5059,7 @@ async def test_an_oauth_catalog_reusing_a_bridge_function_name_fails_its_discove
     _save_mcp_oauth_credentials(runtime_paths, worker_target, "alice-token")
     credentials_manager = get_runtime_credentials_manager(runtime_paths)
     manager = MCPServerManager(runtime_paths)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "mcp_servers": {
                 "demo": _oauth_mcp_config().model_dump(exclude_none=True),

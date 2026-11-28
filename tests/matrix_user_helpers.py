@@ -17,8 +17,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from aiohttp import ClientResponse
 
 from mindroom.config.approval import ApprovalRuleConfig
-from mindroom.config.main import Config
 from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentRosterEntry, personal_agent_roster_path
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.matrix_user import MatrixUserTools
 from mindroom.matrix.user_masquerade import create_user_masquerade_client
@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 
     import nio
 
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
 OWNER = "@alice:example.com"
@@ -368,7 +369,7 @@ def owner_config(paths: RuntimePaths) -> Config:
             },
         },
     }
-    config = Config.validate_with_runtime(data, paths)
+    config = validate_config_with_runtime(data, paths)
     persist_entity_accounts(config, paths, usernames={AGENT: AGENT})
     return config
 

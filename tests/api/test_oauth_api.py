@@ -34,6 +34,7 @@ from mindroom.api import oauth as oauth_api
 from mindroom.api.credentials_target import RequestCredentialsTarget
 from mindroom.api.oauth import router as oauth_router
 from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.credentials.manager import CredentialsManager, get_runtime_credentials_manager
 from mindroom.credentials.policy import OAUTH_DYNAMIC_CLIENT_REGISTERED_REDIRECT_URI_KEY
 from mindroom.mcp.errors import MCPConnectionError
@@ -2926,7 +2927,7 @@ def test_agent_users_reset_only_their_own_connections(
     runtime_paths = _runtime_paths(tmp_path, {"TEST_OAUTH_CLIENT_ID": "client-id"})
     payload = _config_payload(worker_scope=worker_scope, allowed_users=agent_users)
     payload["agents"]["general"]["credential_managers"] = []
-    config = Config.validate_with_runtime(payload, runtime_paths)
+    config = validate_config_with_runtime(payload, runtime_paths)
     identity = ToolExecutionIdentity(
         channel="matrix",
         agent_name="general",

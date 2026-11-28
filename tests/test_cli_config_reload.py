@@ -12,7 +12,7 @@ from typer.testing import CliRunner
 
 from mindroom.cli.config import activate_cli_runtime
 from mindroom.cli.main import app
-from mindroom.config.main import load_config
+from mindroom.config.runtime import load_config
 
 if TYPE_CHECKING:
     from pathlib import Path

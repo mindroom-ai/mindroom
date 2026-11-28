@@ -19,7 +19,8 @@ from mindroom.commands.config_commands import apply_config_change
 from mindroom.config import load_attempt
 from mindroom.config.commit import ConfigComposedFromIncludesError
 from mindroom.config.legacy_access import AccessMigrationError
-from mindroom.config.main import ConfigFileChangedError, ConfigRuntimeValidationError, load_config
+from mindroom.config.main import ConfigFileChangedError, ConfigRuntimeValidationError
+from mindroom.config.runtime import load_config
 from mindroom.custom_tools.config_manager import ConfigManagerTools
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.runtime_context import tool_runtime_context

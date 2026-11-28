@@ -30,6 +30,7 @@ from mindroom.config.personal_agents import (
     read_personal_agent_roster_file,
 )
 from mindroom.config.resolution import authored_tool_entries
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.slack import slack_answering_agents
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.users import AgentMatrixUser
@@ -84,7 +85,7 @@ MERGED_SHELL = {"extra_env_passthrough": ["TOKEN"], "shell_path_prepend": ["/opt
 
 
 def _config(tmp_path: Path) -> Config:
-    return Config.validate_with_runtime(deepcopy(BASE), test_runtime_paths(tmp_path))
+    return validate_config_with_runtime(deepcopy(BASE), test_runtime_paths(tmp_path))
 
 
 def _created(**kwargs: object) -> CreatedAgentEntry:
@@ -101,7 +102,7 @@ def _created(**kwargs: object) -> CreatedAgentEntry:
 def _validated_child(data: dict[str, Any], tmp_path: Path) -> Config:
     raw = deepcopy(BASE)
     raw["agents"]["child"] = data
-    return Config.validate_with_runtime(raw, test_runtime_paths(tmp_path))
+    return validate_config_with_runtime(raw, test_runtime_paths(tmp_path))
 
 
 def test_the_tool_ceiling_is_the_effective_tool_names(tmp_path: Path) -> None:
@@ -113,7 +114,7 @@ def test_a_stored_choice_naming_filesystem_by_an_old_name_is_dropped(tmp_path: P
     """A roster edit saved as file or coding is not read as the creator's filesystem toolkit."""
     raw = deepcopy(BASE)
     raw["agents"]["creator"]["tools"].append("coding")
-    config = Config.validate_with_runtime(raw, test_runtime_paths(tmp_path))
+    config = validate_config_with_runtime(raw, test_runtime_paths(tmp_path))
     assert "filesystem" in config.tool_ceiling("creator")
 
     stored = GeneratedAgentEdits.model_validate({"tools": ["coding", "file", "shell"]})
@@ -132,7 +133,7 @@ def test_chosen_tools_are_copied_whole_from_the_effective_list(tmp_path: Path) -
     assert data["include_default_tools"] is False
     raw = deepcopy(BASE)
     raw["agents"]["creator"]["tools"][0] = {"calculator": {"defer": True, "initial": True}}
-    config = Config.validate_with_runtime(raw, test_runtime_paths(tmp_path))
+    config = validate_config_with_runtime(raw, test_runtime_paths(tmp_path))
     data, _ = _generated_agent_data(config, "creator", GeneratedAgentEdits(tools=["calculator"]))
     assert data["tools"] == [{"name": "calculator", "overrides": {}, "defer": True, "initial": True}]
 
@@ -187,7 +188,7 @@ def test_a_created_agent_replaces_identity_fields(tmp_path: Path) -> None:
     raw["agents"]["creator"]["credential_managers"] = ["@carol:localhost"]
     raw["agents"]["creator"]["contacts"] = {}
     raw["agents"]["creator"]["matrix_username"] = "jarvis"
-    config = Config.validate_with_runtime(raw, test_runtime_paths(tmp_path))
+    config = validate_config_with_runtime(raw, test_runtime_paths(tmp_path))
     data, _ = _generated_agent_data(config, "creator", _created().edits, created=_created())
     owners = [OWNER, CO_OWNER]
     assert data["access"] == {"users": owners, "members_of_rooms": []}
@@ -296,7 +297,7 @@ def _load(
         PersonalAgentRoster(entries=list(entries), created=list(created)).model_dump_json(),
         encoding="utf-8",
     )
-    return Config.validate_with_runtime(deepcopy(BASE) if data is None else data, paths)
+    return validate_config_with_runtime(deepcopy(BASE) if data is None else data, paths)
 
 
 def _with_template() -> dict[str, Any]:
@@ -419,7 +420,7 @@ def test_a_created_agent_keeps_a_broken_plugin_s_tool_and_gets_it_back_once_the_
 
     def load(role: str) -> Config:
         data["agents"]["creator"]["role"] = role
-        return Config.validate_with_runtime(deepcopy(data), paths, tolerate_plugin_load_errors=True)
+        return validate_config_with_runtime(deepcopy(data), paths, tolerate_plugin_load_errors=True)
 
     def offered(config: Config) -> tuple[str, ...]:
         return resolve_agent_tools(config, "creator_research", config_plugins(config, paths).tools).tool_names
@@ -537,7 +538,7 @@ def test_authored_dump_leaves_out_created_agents(tmp_path: Path) -> None:
     authored = config.authored_model_dump()
     assert set(authored["agents"]) == {"creator"}
     assert {"creator_research", "mind_alice"} < set(config.runtime_model_dump()["agents"])
-    revalidated = Config.validate_with_runtime(authored, test_runtime_paths(tmp_path))
+    revalidated = validate_config_with_runtime(authored, test_runtime_paths(tmp_path))
     assert revalidated.agents == config.agents
 
 
@@ -718,7 +719,7 @@ async def test_a_tool_that_cannot_be_deferred_can_be_chosen(tmp_path: Path, tool
     _update(config, paths, {"tools": ["calculator", tool]})
     await _create(config, paths, _register(), name="writer", tools=[tool])
     with capture_logs() as logs:
-        reloaded = Config.validate_with_runtime(deepcopy(data), paths)
+        reloaded = validate_config_with_runtime(deepcopy(data), paths)
     assert "generated_agents_invalid" not in [log["event"] for log in logs]
     for name in ("creator_research", "creator_writer"):
         assert tool in [entry.name for entry in authored_tool_entries(reloaded, name)]
@@ -775,7 +776,7 @@ def test_null_restores_the_base_value(tmp_path: Path) -> None:
     paths = test_runtime_paths(tmp_path)
     _update(config, paths, {"role": None})
     assert read_personal_agent_roster_file(paths).created[0].edits == GeneratedAgentEdits(display_name="Research")
-    assert Config.validate_with_runtime(deepcopy(BASE), paths).agents["creator_research"].role == "Makes agents"
+    assert validate_config_with_runtime(deepcopy(BASE), paths).agents["creator_research"].role == "Makes agents"
 
 
 def test_settings_show_the_current_values_and_the_allowed_tools(tmp_path: Path) -> None:
@@ -811,7 +812,7 @@ def test_personal_agent_owner_may_update_but_not_delete(tmp_path: Path) -> None:
         _delete(config, paths, agent_name="mind_alice")
     edits = GeneratedAgentEdits(display_name="Scout", tools=["shell"])
     assert read_personal_agent_roster_file(paths).entries == [_personal(edits=edits)]
-    assert Config.validate_with_runtime(_with_template(), paths).agents["mind_alice"].display_name == "Scout"
+    assert validate_config_with_runtime(_with_template(), paths).agents["mind_alice"].display_name == "Scout"
 
 
 @pytest.mark.asyncio
@@ -835,7 +836,7 @@ async def test_create_names_the_agent_after_its_creator_and_registers_it(tmp_pat
             edits=GeneratedAgentEdits(display_name="Research", role="Finds things", tools=["shell"]),
         ),
     ]
-    reloaded = Config.validate_with_runtime(deepcopy(BASE), paths)
+    reloaded = validate_config_with_runtime(deepcopy(BASE), paths)
     assert reloaded.generated_agent("creator_research") is not None
     assert [entry.name for entry in authored_tool_entries(reloaded, "creator_research")] == ["shell"]
 
@@ -847,13 +848,13 @@ async def test_a_slack_answering_creator_creates_an_agent_without_its_room(
     tools: list[str] | None,
 ) -> None:
     """The created agent reads the creator's Slack channels, has no room to answer in, and loads."""
-    config = Config.validate_with_runtime(_slack_creator(), test_runtime_paths(tmp_path))
+    config = validate_config_with_runtime(_slack_creator(), test_runtime_paths(tmp_path))
     paths = test_runtime_paths(tmp_path)
 
     await _create(config, paths, _register(), tools=tools)
 
     assert [entry.agent_name for entry in read_personal_agent_roster_file(paths).created] == ["creator_research"]
-    reloaded = Config.validate_with_runtime(_slack_creator(), paths)
+    reloaded = validate_config_with_runtime(_slack_creator(), paths)
     assert reloaded.generated_agent("creator_research") is not None
     assert _slack_overrides(reloaded, "creator_research") == {"channels": ["C0123ABCD"]}
     assert _slack_overrides(reloaded, "creator") == {"channels": ["C0123ABCD"], "room": "lobby"}

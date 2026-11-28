@@ -11,6 +11,7 @@ import pytest
 
 from mindroom.config.main import Config
 from mindroom.config.matrix import MindRoomUserConfig
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ROUTER_AGENT_NAME, resolve_runtime_paths
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix.state import MatrixState
@@ -57,7 +58,7 @@ def _general_config(tmp_path: Path, extra_agents: dict[str, object] | None = Non
 def _internal_user_config(paths: RuntimePaths, username: str, display_name: str = "MindRoomUser") -> Config:
     """Return a config with only the router and the internal user, of which only the router's account is persisted."""
     _persist_account(paths, ROUTER_AGENT_NAME, "mindroom_router")
-    return Config.validate_with_runtime(
+    return validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "mindroom_user": {"username": username, "display_name": display_name},
@@ -157,7 +158,7 @@ async def test_account_preparation_requests_personal_agent_username(tmp_path: Pa
     """A generated agent's stored Matrix username is requested, so a wiped matrix_state recreates the same ID."""
     paths = test_runtime_paths(tmp_path)
     _append_personal_agent_roster_entry(paths, personal_agent_entry(matrix_username="alice.mind"))
-    config = Config.validate_with_runtime(deepcopy(PERSONAL_AGENTS_BASE), paths)
+    config = validate_config_with_runtime(deepcopy(PERSONAL_AGENTS_BASE), paths)
     requested: dict[str, str | None] = {}
 
     with patch("mindroom.orchestration.accounts.create_agent_user", new=_recording_user(paths, requested)):
@@ -178,7 +179,7 @@ async def test_account_preparation_requests_an_agents_configured_matrix_username
         storage_path=tmp_path / "mindroom_data",
         process_env={"MATRIX_HOMESERVER": "http://localhost:8008", "MINDROOM_NAMESPACE": namespace},
     )
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "agents": {"general": {"display_name": "GeneralAgent", "matrix_username": "jarvis"}},
             "teams": {"crew": {"display_name": "Crew", "role": "Crew", "agents": ["general"]}},
@@ -228,7 +229,7 @@ async def test_account_preparation_creates_no_account_while_a_requested_localpar
     """
     paths = test_runtime_paths(tmp_path)
     _append_personal_agent_roster_entry(paths, personal_agent_entry(matrix_username="alice.mind"))
-    config = Config.validate_with_runtime(deepcopy(PERSONAL_AGENTS_BASE) | {"mindroom_user": _MINDROOM_USER}, paths)
+    config = validate_config_with_runtime(deepcopy(PERSONAL_AGENTS_BASE) | {"mindroom_user": _MINDROOM_USER}, paths)
     _persist_account(paths, "other", "alice.mind")
     create = AsyncMock()
 
@@ -252,7 +253,7 @@ async def test_account_preparation_checks_entity_accounts_against_the_internal_a
 ) -> None:
     """A server may give the internal user another localpart; no entity account is created over the one it took."""
     paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "agents": {"general": {"display_name": "GeneralAgent", "model": "default"}},
             "models": {"default": {"provider": "openai", "id": "test-model"}},
@@ -487,7 +488,7 @@ async def test_internal_user_preparation_keeps_a_persisted_account_without_a_mat
 
 def _roomless_config(paths: RuntimePaths, rooms: list[str]) -> Config:
     """Return a config whose only agent lists ``rooms``, with no root Space or emoji room, and no account persisted."""
-    return Config.validate_with_runtime(
+    return validate_config_with_runtime(
         {
             "agents": {"general": {"display_name": "GeneralAgent", "model": "default", "rooms": rooms}},
             "models": {"default": {"provider": "openai", "id": "test-model"}},

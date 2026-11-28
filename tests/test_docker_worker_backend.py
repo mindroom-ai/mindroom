@@ -23,8 +23,8 @@ import pytest
 import yaml
 from structlog.testing import capture_logs
 
-from mindroom.config.main import load_config
 from mindroom.config.personal_agents import CreatedAgentEntry, GeneratedAgentEdits, PersonalAgentRoster
+from mindroom.config.runtime import load_config
 from mindroom.config.worker_projection import worker_config_data
 from mindroom.constants import (
     RuntimePaths,
@@ -1650,7 +1650,7 @@ def _projection_signature_for_hash_seed(hash_seed: str, workspace_root: Path) ->
 
         import yaml
 
-        from mindroom.config.main import load_config
+        from mindroom.config.runtime import load_config
         from mindroom.constants import resolve_runtime_paths
         from mindroom.workers.backends.docker_config import DockerWorkerBackendConfig
         from mindroom.workers.backends.docker_projection import DockerProjectionManager

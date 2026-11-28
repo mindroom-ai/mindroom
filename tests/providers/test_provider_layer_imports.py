@@ -137,7 +137,7 @@ with tempfile.TemporaryDirectory() as root:
     families = ("openai", "codex", "anthropic", "vertexai_claude", "google", "ollama")
     models = {name: {"provider": name, "id": "m", "extra_kwargs": {"timeout": 5}} for name in families}
     models["claude_code"] = {"provider": "claude_code", "id": "m", "extra_kwargs": {"effort": "high"}}
-    Config.validate_with_runtime({"models": {**models, "synthetic": {"provider": "synthetic", "id": "m"}}}, paths)
+    validate_config_with_runtime({"models": {**models, "synthetic": {"provider": "synthetic", "id": "m"}}}, paths)
     print(json.dumps(sorted(set(sys.argv[1:]) & set(sys.modules))))
 """
 

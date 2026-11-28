@@ -8,6 +8,7 @@ import pytest
 
 from mindroom.api.config_lifecycle import ApiSnapshot, snapshot_oauth_providers
 from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.oauth import registry as oauth_registry
 from mindroom.oauth.providers import OAuthProvider
@@ -123,7 +124,7 @@ def test_a_config_view_keeps_its_providers_and_merges_built_in_and_plugin_ones(
 def test_snapshot_providers_are_the_snapshot_config_s_providers(tmp_path: Path) -> None:
     """A snapshot's providers are its runtime config's providers."""
     runtime_paths = _runtime_paths(tmp_path)
-    runtime_config = Config.validate_with_runtime({"agents": {}}, runtime_paths)
+    runtime_config = validate_config_with_runtime({"agents": {}}, runtime_paths)
     snapshot = ApiSnapshot(
         generation=7,
         runtime_paths=runtime_paths,

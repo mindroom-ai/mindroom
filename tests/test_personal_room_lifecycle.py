@@ -16,6 +16,7 @@ from mindroom import personal_room_lifecycle
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.main import Config
 from mindroom.config.reload_status import ConfigReloadStatus
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
 from mindroom.matrix.personal_rooms import (
     PersonalRoomRosterMismatchError,
@@ -122,7 +123,7 @@ def template_coordination(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Te
         joined_members=AsyncMock(return_value=joined_members_response("!lobby:localhost", "@alice:localhost")),
         get_displayname=AsyncMock(return_value=nio.ProfileGetDisplayNameResponse("Alice")),
     )
-    runtime = SimpleNamespace(config=Config.validate_with_runtime(deepcopy(PERSONAL_AGENTS_BASE), paths), client=client)
+    runtime = SimpleNamespace(config=validate_config_with_runtime(deepcopy(PERSONAL_AGENTS_BASE), paths), client=client)
     target = Mock(spec=PersonalRoomService)
     lookup = Mock(
         side_effect=lambda name: PersonalRoomTarget(target, first_sync_complete=True) if name == "mind_alice" else None,
@@ -153,7 +154,7 @@ def add_alices_agent(lifecycle: PersonalRoomLifecycle, source_room_id: str = "!l
     """Record alice's own agent in the roster and reload the config that contains it."""
     paths = lifecycle.runtime_paths
     _append_personal_agent_roster_entry(paths, personal_agent_entry("@alice:localhost", source_room_id=source_room_id))
-    lifecycle.runtime.config = Config.validate_with_runtime(deepcopy(PERSONAL_AGENTS_BASE), paths)
+    lifecycle.runtime.config = validate_config_with_runtime(deepcopy(PERSONAL_AGENTS_BASE), paths)
     lifecycle.config_changed()
 
 
@@ -1850,7 +1851,7 @@ async def test_template_bridge_alias_onboards_onto_its_persons_agent(
     paths = lifecycle.runtime_paths
     data = deepcopy(PERSONAL_AGENTS_BASE)
     data["authorization"] = {"aliases": {"@alice:localhost": ["@bridge_alice:localhost"]}}
-    lifecycle.runtime.config = Config.validate_with_runtime(data, paths)
+    lifecycle.runtime.config = validate_config_with_runtime(data, paths)
     alias = "@bridge_alice:localhost"
     set_lobby_members(lifecycle, alias)
     await lifecycle.baseline_join(RoomMemberJoin(LOBBY.room_id, "$join", alias, alias, None, None, "join", None))
@@ -1860,7 +1861,7 @@ async def test_template_bridge_alias_onboards_onto_its_persons_agent(
         paths,
         personal_agent_entry("@alice:localhost", source_room_id="!lobby:localhost"),
     )
-    lifecycle.runtime.config = Config.validate_with_runtime(data, paths)
+    lifecycle.runtime.config = validate_config_with_runtime(data, paths)
     lifecycle.config_changed()
     await lifecycle._reconcile()
     assert (
@@ -1881,7 +1882,7 @@ async def test_template_alias_onboarding_survives_a_restart(template_coordinatio
         paths,
         personal_agent_entry("@alice:localhost", source_room_id="!lobby:localhost", source_user_id=alias),
     )
-    lifecycle.runtime.config = Config.validate_with_runtime(data, paths)
+    lifecycle.runtime.config = validate_config_with_runtime(data, paths)
     lifecycle.config_changed()
     await lifecycle._reconcile()
     assert template_coordination.target.ensure.await_args_list == [

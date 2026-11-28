@@ -15,6 +15,7 @@ from mindroom.agent_policy import (
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.tool_system.worker_routing import (
@@ -373,7 +374,7 @@ def test_agent_execution_carries_the_agent_worker_target(
         storage_path=tmp_path,
         process_env=process_env,
     )
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "ollama", "id": "test-model"}},
             "agents": {"general": {"display_name": "General", **agent_settings}},

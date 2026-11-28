@@ -11,8 +11,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from mindroom.config.main import Config
 from mindroom.config.personal_agents import personal_agent_roster_lock_path, read_personal_agent_roster
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.file_locks import file_lock_is_held
 from mindroom.matrix.identity import managed_account_key
@@ -30,6 +30,7 @@ from tests.test_personal_agents_config import BASE, _entry
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
 _USER_ID = "@Alice.Smith:localhost"
@@ -73,7 +74,7 @@ async def _provision(
 async def test_provision_creates_account_then_roster_entry(tmp_path: Path) -> None:
     """The account is created under the generated name and the roster records the user's agent."""
     paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(deepcopy(BASE), paths)
+    config = validate_config_with_runtime(deepcopy(BASE), paths)
     create_user = _create_agent_user()
 
     with patch("mindroom.personal_agents.create_agent_user", new=create_user):
@@ -101,7 +102,7 @@ async def test_provision_creates_account_then_roster_entry(tmp_path: Path) -> No
 async def test_provision_records_the_alias_that_onboarded_the_owner(tmp_path: Path) -> None:
     """The roster keeps the bridge alias whose join onboarded the owner, so recovery after a restart retries it."""
     paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(deepcopy(BASE), paths)
+    config = validate_config_with_runtime(deepcopy(BASE), paths)
 
     with patch("mindroom.personal_agents.create_agent_user", new=_create_agent_user()):
         await _provision(config, paths, source_user_id="@bridge_alice:localhost")
@@ -113,7 +114,7 @@ async def test_provision_records_the_alias_that_onboarded_the_owner(tmp_path: Pa
 async def test_provision_is_idempotent(tmp_path: Path) -> None:
     """A user who already has an agent gets the same name back without another registration."""
     paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(deepcopy(BASE), paths)
+    config = validate_config_with_runtime(deepcopy(BASE), paths)
     create_user = _create_agent_user()
 
     with patch("mindroom.personal_agents.create_agent_user", new=create_user):
@@ -129,7 +130,7 @@ async def test_provision_is_idempotent(tmp_path: Path) -> None:
 async def test_provision_suffixes_a_clashing_name(tmp_path: Path) -> None:
     """A name another roster entry already holds gets the user ID hash suffix."""
     paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(deepcopy(BASE), paths)
+    config = validate_config_with_runtime(deepcopy(BASE), paths)
     _append_personal_agent_roster_entry(paths, _entry("@alice_smith:example.org"))
     assert "mind_alice_smith" not in config.agents
     create_user = _create_agent_user()
@@ -145,7 +146,7 @@ async def test_provision_suffixes_a_clashing_name(tmp_path: Path) -> None:
 async def test_provision_suffixes_a_taken_matrix_localpart(tmp_path: Path) -> None:
     """A name whose Matrix localpart another managed account already uses gets the hash suffix."""
     paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(deepcopy(BASE), paths)
+    config = validate_config_with_runtime(deepcopy(BASE), paths)
     state = MatrixState.load(runtime_paths=paths)
     state.add_account("agent_other", "mindroom_mind_alice_smith", None, domain="localhost")
     save_matrix_state(state, paths)
@@ -164,7 +165,7 @@ async def test_provision_fails_when_both_names_are_taken(tmp_path: Path) -> None
     data: dict[str, Any] = deepcopy(BASE)
     data["agents"] = {"mind_alice_smith": {"display_name": "Authored", "model": "default"}}
     data["teams"] = {_SUFFIXED_NAME: {"display_name": "Team", "role": "Team", "agents": ["mind_alice_smith"]}}
-    config = Config.validate_with_runtime(data, paths)
+    config = validate_config_with_runtime(data, paths)
     create_user = _create_agent_user()
 
     with (
@@ -181,7 +182,7 @@ async def test_provision_fails_when_both_names_are_taken(tmp_path: Path) -> None
 async def test_failed_registration_leaves_only_a_pending_entry(tmp_path: Path) -> None:
     """A failed registration propagates and leaves a pending entry, which a reload does not load."""
     paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(deepcopy(BASE), paths)
+    config = validate_config_with_runtime(deepcopy(BASE), paths)
     create_user = AsyncMock(side_effect=ValueError("registration failed"))
 
     with (
@@ -191,7 +192,7 @@ async def test_failed_registration_leaves_only_a_pending_entry(tmp_path: Path) -
         await _provision(config, paths)
 
     assert [entry.pending for entry in read_personal_agent_roster(paths)] == [True]
-    assert "mind_alice_smith" not in Config.validate_with_runtime(deepcopy(BASE), paths).agents
+    assert "mind_alice_smith" not in validate_config_with_runtime(deepcopy(BASE), paths).agents
 
 
 @pytest.mark.asyncio
@@ -206,7 +207,7 @@ async def test_custom_matrix_username_gets_namespace(tmp_path: Path) -> None:
     )
     data: dict[str, Any] = deepcopy(BASE)
     data["personal_agents"]["mind"]["matrix_username"] = "{username}.mind"
-    config = Config.validate_with_runtime(data, paths)
+    config = validate_config_with_runtime(data, paths)
     create_user = _create_agent_user()
 
     with patch("mindroom.personal_agents.create_agent_user", new=create_user):
@@ -236,7 +237,7 @@ async def test_custom_matrix_username_gets_namespace(tmp_path: Path) -> None:
 async def test_unsupported_owner_id_gets_no_account_or_roster_entry(tmp_path: Path, user_id: str, reason: str) -> None:
     """An ID that would break the generated agent's access fails only that user's onboarding, before registration."""
     paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(deepcopy(BASE), paths)
+    config = validate_config_with_runtime(deepcopy(BASE), paths)
     create_user = _create_agent_user()
 
     with (
@@ -255,7 +256,7 @@ async def test_unsupported_owner_id_gets_no_account_or_roster_entry(tmp_path: Pa
 async def test_provision_does_not_adopt_a_leftover_account(tmp_path: Path) -> None:
     """An account already stored under the plain agent name, such as a removed agent's, counts as taken."""
     paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(deepcopy(BASE), paths)
+    config = validate_config_with_runtime(deepcopy(BASE), paths)
     state = MatrixState.load(runtime_paths=paths)
     state.add_account("agent_mind_alice_smith", "mindroom_mind_alice_smith", None, domain="localhost")
     save_matrix_state(state, paths)
@@ -271,7 +272,7 @@ async def test_provision_does_not_adopt_a_leftover_account(tmp_path: Path) -> No
 async def test_provision_refuses_a_mindroom_account(tmp_path: Path) -> None:
     """A MindRoom account the live config does not know yet never gets an agent of its own."""
     paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(deepcopy(BASE), paths)
+    config = validate_config_with_runtime(deepcopy(BASE), paths)
     state = MatrixState.load(runtime_paths=paths)
     state.add_account("agent_mind_bob", "mindroom_mind_bob", None, domain="localhost")
     save_matrix_state(state, paths)
@@ -290,7 +291,7 @@ async def test_provision_refuses_a_mindroom_account(tmp_path: Path) -> None:
 async def test_remote_user_always_gets_the_hashed_name(tmp_path: Path) -> None:
     """A user on another server gets the hashed name even when the plain one is free."""
     paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(deepcopy(BASE), paths)
+    config = validate_config_with_runtime(deepcopy(BASE), paths)
     create_user = _create_agent_user()
 
     with patch("mindroom.personal_agents.create_agent_user", new=create_user):
@@ -302,7 +303,7 @@ async def test_remote_user_always_gets_the_hashed_name(tmp_path: Path) -> None:
 async def test_provision_treats_saved_but_unloaded_names_as_taken(tmp_path: Path, section: str) -> None:
     """An agent, team, or template saved to the config file but not reloaded yet keeps its name from a new user's agent."""
     paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(deepcopy(BASE), paths)
+    config = validate_config_with_runtime(deepcopy(BASE), paths)
     paths.config_path.write_text(f"{section}:\n  mind_alice_smith:\n    display_name: Saved\n", encoding="utf-8")
 
     with patch("mindroom.personal_agents.create_agent_user", new=_create_agent_user()):
@@ -313,7 +314,7 @@ async def test_provision_treats_saved_but_unloaded_names_as_taken(tmp_path: Path
 async def test_interrupted_provisioning_resumes_with_its_own_account(tmp_path: Path) -> None:
     """A registration interrupted after its account was saved resumes under the same names instead of finding them taken."""
     paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(deepcopy(BASE), paths)
+    config = validate_config_with_runtime(deepcopy(BASE), paths)
     user_id = "@alice:example.org"  # A remote user has only the hashed name.
     registered = _create_agent_user().side_effect
     attempts = 0
@@ -343,13 +344,13 @@ async def test_interrupted_provisioning_resumes_with_its_own_account(tmp_path: P
     with patch("mindroom.personal_agents.create_agent_user", new=AsyncMock(side_effect=register)):
         with pytest.raises(RuntimeError, match="process died"):
             await _provision(config, paths, user_id)
-        assert _hashed("alice", user_id) not in Config.validate_with_runtime(deepcopy(BASE), paths).agents
+        assert _hashed("alice", user_id) not in validate_config_with_runtime(deepcopy(BASE), paths).agents
         assert await _provision(config, paths, user_id) == _hashed("alice", user_id)
 
     [entry] = read_personal_agent_roster(paths)
     assert entry.agent_name == _hashed("alice", user_id)
     assert not entry.pending
-    assert _hashed("alice", user_id) in Config.validate_with_runtime(deepcopy(BASE), paths).agents
+    assert _hashed("alice", user_id) in validate_config_with_runtime(deepcopy(BASE), paths).agents
 
 
 @pytest.mark.asyncio
@@ -362,12 +363,12 @@ async def test_failed_registration_without_an_account_retries_under_the_current_
         patch("mindroom.personal_agents.create_agent_user", new=AsyncMock(side_effect=RuntimeError("M_EXCLUSIVE"))),
         pytest.raises(RuntimeError, match="M_EXCLUSIVE"),
     ):
-        await _provision(Config.validate_with_runtime(data, paths), paths)
+        await _provision(validate_config_with_runtime(data, paths), paths)
 
     data["personal_agents"]["mind"]["matrix_username"] = "{username}.mind"
     create_user = _create_agent_user()
     with patch("mindroom.personal_agents.create_agent_user", new=create_user):
-        assert await _provision(Config.validate_with_runtime(data, paths), paths) == "mind_alice_smith"
+        assert await _provision(validate_config_with_runtime(data, paths), paths) == "mind_alice_smith"
 
     assert create_user.await_args.kwargs == {"username": "alice_smith.mind"}
     assert [(entry.matrix_username, entry.pending) for entry in read_personal_agent_roster(paths)] == [
@@ -379,7 +380,7 @@ async def test_failed_registration_without_an_account_retries_under_the_current_
 async def test_registration_runs_outside_the_roster_lock(tmp_path: Path) -> None:
     """The roster lock is free while the account registers, so config saves never wait on the homeserver."""
     paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(deepcopy(BASE), paths)
+    config = validate_config_with_runtime(deepcopy(BASE), paths)
     registered = _create_agent_user().side_effect
     lock_held: list[bool] = []
 
@@ -397,7 +398,7 @@ async def test_registration_runs_outside_the_roster_lock(tmp_path: Path) -> None
 async def test_concurrent_same_slug_users_get_distinct_names(tmp_path: Path) -> None:
     """Two users with the same slug onboarding at once get distinct agents, accounts, and roster entries."""
     paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(deepcopy(BASE), paths)
+    config = validate_config_with_runtime(deepcopy(BASE), paths)
     create_user = _create_agent_user()
     registered = create_user.side_effect
 
@@ -422,7 +423,7 @@ async def test_concurrent_same_slug_users_get_distinct_names(tmp_path: Path) -> 
 async def test_cancelled_provisioning_finishes_its_roster_write_under_the_lock(tmp_path: Path) -> None:
     """Cancelling provisioning mid-write waits for the write, so no other provisioning reads a stale roster."""
     paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(deepcopy(BASE), paths)
+    config = validate_config_with_runtime(deepcopy(BASE), paths)
     writing, release = threading.Event(), threading.Event()
 
     def slow_activate(*args: Any) -> None:  # noqa: ANN401

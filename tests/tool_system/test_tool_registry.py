@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.config.main import Config, ConfigRuntimeValidationError
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.tool_system import plugin_imports
 from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -195,14 +196,14 @@ def test_a_rejected_plugin_validates_once_its_source_is_repaired(tmp_path: Path)
     }
 
     with pytest.raises(ConfigRuntimeValidationError, match="missing optional plugin dependency"):
-        Config.validate_with_runtime(data, runtime_paths)
+        validate_config_with_runtime(data, runtime_paths)
     tools_path = plugin_root / "tools.py"
     tools_path.write_text(
         tools_path.read_text().replace("raise ImportError", "# raise ImportError"),
         encoding="utf-8",
     )
 
-    config = Config.validate_with_runtime(data, runtime_paths)
+    config = validate_config_with_runtime(data, runtime_paths)
 
     assert config.agents["code"].tool_names == ["repaired_tool"]
 

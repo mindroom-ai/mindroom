@@ -20,6 +20,7 @@ from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
 from mindroom.approval.transport import ApprovalMatrixTransport, _approval_delivery_content
 from mindroom.config.approval import ToolApprovalConfig
 from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.event_journal import (
     ApprovalCall,
     ApprovalCardView,
@@ -1296,13 +1297,13 @@ def test_retired_consolidated_approval_rules_fail_closed(
         "tool_approval": {"rules": [{"match": old_name, "action": "require_approval"}]},
     }
     with pytest.raises(ConfigRuntimeValidationError, match=new_name):
-        Config.validate_with_runtime(stale_data, runtime_paths)
+        validate_config_with_runtime(stale_data, runtime_paths)
 
     updated_data = {
         **stale_data,
         "tool_approval": {"rules": [{"match": new_name, "action": "require_approval"}]},
     }
-    loaded = Config.validate_with_runtime(updated_data, runtime_paths)
+    loaded = validate_config_with_runtime(updated_data, runtime_paths)
     assert loaded.tool_approval.rules[0].match == new_name
 
 
@@ -1333,7 +1334,7 @@ def test_retired_consolidated_approval_rules_fail_closed_across_agents_sharing_n
         },
     }
     with pytest.raises(ConfigRuntimeValidationError, match=r"searxng_search|memory|mem0_add"):
-        Config.validate_with_runtime(base_data, runtime_paths)
+        validate_config_with_runtime(base_data, runtime_paths)
 
     explicit_data = {
         **base_data,
@@ -1348,7 +1349,7 @@ def test_retired_consolidated_approval_rules_fail_closed_across_agents_sharing_n
             ],
         },
     }
-    loaded = Config.validate_with_runtime(explicit_data, runtime_paths)
+    loaded = validate_config_with_runtime(explicit_data, runtime_paths)
     assert [rule.match for rule in loaded.tool_approval.rules] == [
         "add_memory",
         "memory",
@@ -1405,7 +1406,7 @@ async def test_plugin_action_scoped_grants_scope_timed_approvals_per_action(
 
     plugin_root = _write_consolidated_plugin(tmp_path)
     runtime_paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "x"}},
             "plugins": [{"path": str(plugin_root)}],
@@ -1511,7 +1512,7 @@ def test_plugin_action_scoped_grants_stay_isolated_to_owning_toolkit(tmp_path: P
         retired_name=None,
     )
     runtime_paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "x"}},
             "plugins": [{"path": str(plugin_root)}],
@@ -1647,7 +1648,7 @@ async def test_plugin_action_scoped_grants_distinguish_same_named_tools_across_t
         retired_name=None,
     )
     runtime_paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "x"}},
             "plugins": [{"path": str(issues_root)}, {"path": str(deployments_root)}],
@@ -1757,7 +1758,7 @@ async def test_builtin_dispatch_scoped_tools_stay_isolated_from_same_named_plugi
         retired_name=None,
     )
     runtime_paths = test_runtime_paths(tmp_path)
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "x"}},
             "plugins": [{"path": str(plugin_root)}],
@@ -1871,20 +1872,20 @@ def test_plugin_retired_functions_fail_closed_in_config_validation(tmp_path: Pat
         },
     }
     with pytest.raises(ConfigRuntimeValidationError, match="demo_action_tool"):
-        Config.validate_with_runtime(stale_data, runtime_paths)
+        validate_config_with_runtime(stale_data, runtime_paths)
 
     explicit_rules = [
         {"match": "unlink_demo", "action": "require_approval"},
         {"match": "demo_action_tool", "action": "require_approval"},
     ]
-    loaded = Config.validate_with_runtime(
+    loaded = validate_config_with_runtime(
         {**stale_data, "tool_approval": {"default": "auto_approve", "rules": explicit_rules}},
         runtime_paths,
     )
     assert [rule.match for rule in loaded.tool_approval.rules] == ["unlink_demo", "demo_action_tool"]
 
     # When the plugin tool is not enabled on any agent or defaults, the legacy rule does not trigger.
-    Config.validate_with_runtime(
+    validate_config_with_runtime(
         {**stale_data, "agents": {"a": {"display_name": "A", "tools": [], "include_default_tools": False}}},
         runtime_paths,
     )
@@ -1909,7 +1910,7 @@ def test_plugin_named_like_builtin_approval_target_does_not_inherit_builtin_prob
         retired_name="old_poll",
     )
     runtime_paths = test_runtime_paths(tmp_path)
-    loaded = Config.validate_with_runtime(
+    loaded = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "x"}},
             "plugins": [{"path": str(plugin_root)}],
@@ -3307,18 +3308,18 @@ def test_secondary_google_workspace_retired_approval_rules_fail_closed(tmp_path:
         ("work_google_tasks_delete_task", "work_google_tasks_write"),
     ):
         with pytest.raises(ConfigRuntimeValidationError, match=replacement):
-            Config.validate_with_runtime(
+            validate_config_with_runtime(
                 {**base_data, "tool_approval": {"rules": [{"match": retired_match, "action": "require_approval"}]}},
                 runtime_paths,
             )
 
     (tmp_path / "check.py").write_text("def check(tool_name, arguments, agent_name): return True\n", encoding="utf-8")
     with pytest.raises(ConfigRuntimeValidationError, match=r"check\.py.*work_google_docs_read"):
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             {**base_data, "tool_approval": {"rules": [{"match": "work_google_docs_*", "script": "check.py"}]}},
             runtime_paths,
         )
-    with_explicit_script = Config.validate_with_runtime(
+    with_explicit_script = validate_config_with_runtime(
         {
             **base_data,
             "tool_approval": {
@@ -3337,7 +3338,7 @@ def test_secondary_google_workspace_retired_approval_rules_fail_closed(tmp_path:
         "work_google_docs_*",
     ]
     # Non-strict Google services (gmail) must not be forced into strict wildcard script rejection.
-    gmail_only = Config.validate_with_runtime(
+    gmail_only = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "x"}},
             "plugins": [str(plugin_root)],
@@ -3351,7 +3352,7 @@ def test_secondary_google_workspace_retired_approval_rules_fail_closed(tmp_path:
     # Secondary Google Workspace include_tools/exclude_tools filters fail closed with accurate guidance.
     for filter_key in ("include_tools", "exclude_tools"):
         with pytest.raises(ConfigRuntimeValidationError) as exc_info:
-            Config.validate_with_runtime(
+            validate_config_with_runtime(
                 {
                     "models": {"default": {"provider": "openai", "id": "x"}},
                     "plugins": [str(plugin_root)],
@@ -3375,7 +3376,7 @@ def test_secondary_google_workspace_retired_approval_rules_fail_closed(tmp_path:
         assert "remove" not in guidance
 
     with pytest.raises(ConfigRuntimeValidationError) as batch_exc_info:
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             {
                 "models": {"default": {"provider": "openai", "id": "x"}},
                 "plugins": [str(plugin_root)],
@@ -3393,7 +3394,7 @@ def test_secondary_google_workspace_retired_approval_rules_fail_closed(tmp_path:
     assert "replace `work_google_docs_batch_update` with `work_google_docs_write`" in batch_msg
     assert "removes all sibling actions in `work_google_docs_write`" in batch_msg
 
-    loaded = Config.validate_with_runtime(
+    loaded = validate_config_with_runtime(
         {**base_data, "tool_approval": {"rules": [{"match": "work_gmail_send", "action": "require_approval"}]}},
         runtime_paths,
     )
@@ -3537,9 +3538,9 @@ def test_wildcard_approval_script_rule_fails_closed_for_retired_attachment_and_s
     }
     if error_pattern is not None:
         with pytest.raises(ConfigRuntimeValidationError, match=error_pattern):
-            Config.validate_with_runtime(data, runtime_paths)
+            validate_config_with_runtime(data, runtime_paths)
         return
-    loaded = Config.validate_with_runtime(data, runtime_paths)
+    loaded = validate_config_with_runtime(data, runtime_paths)
     assert [rule.match for rule in loaded.tool_approval.rules] == matches
 
 
@@ -3565,7 +3566,7 @@ def test_wildcard_approval_script_with_shared_conditional_prefix_for_retired_ski
             ],
         },
     }
-    assert len(Config.validate_with_runtime(allowed, runtime_paths).tool_approval.rules) == 3
+    assert len(validate_config_with_runtime(allowed, runtime_paths).tool_approval.rules) == 3
 
     shared_argument_prefix = {
         **base,
@@ -3577,7 +3578,7 @@ def test_wildcard_approval_script_with_shared_conditional_prefix_for_retired_ski
             ],
         },
     }
-    assert len(Config.validate_with_runtime(shared_argument_prefix, runtime_paths).tool_approval.rules) == 3
+    assert len(validate_config_with_runtime(shared_argument_prefix, runtime_paths).tool_approval.rules) == 3
 
     leading_argument_script = {
         **base,
@@ -3589,7 +3590,7 @@ def test_wildcard_approval_script_with_shared_conditional_prefix_for_retired_ski
         },
     }
     with pytest.raises(ConfigRuntimeValidationError, match=r"review\.py.*skill"):
-        Config.validate_with_runtime(leading_argument_script, runtime_paths)
+        validate_config_with_runtime(leading_argument_script, runtime_paths)
 
     leading_script = {
         **base,
@@ -3601,7 +3602,7 @@ def test_wildcard_approval_script_with_shared_conditional_prefix_for_retired_ski
         },
     }
     with pytest.raises(ConfigRuntimeValidationError, match=r"review\.py.*skill"):
-        Config.validate_with_runtime(leading_script, runtime_paths)
+        validate_config_with_runtime(leading_script, runtime_paths)
 
     grouped_script = {
         **base,
@@ -3609,7 +3610,7 @@ def test_wildcard_approval_script_with_shared_conditional_prefix_for_retired_ski
             "rules": [{"match": ["skill", "get_*"], "script": "review.py"}],
         },
     }
-    assert len(Config.validate_with_runtime(grouped_script, runtime_paths).tool_approval.rules) == 1
+    assert len(validate_config_with_runtime(grouped_script, runtime_paths).tool_approval.rules) == 1
 
     agent_scoped_explicit_and_retired = {
         **base,
@@ -3620,7 +3621,7 @@ def test_wildcard_approval_script_with_shared_conditional_prefix_for_retired_ski
             ],
         },
     }
-    assert len(Config.validate_with_runtime(agent_scoped_explicit_and_retired, runtime_paths).tool_approval.rules) == 2
+    assert len(validate_config_with_runtime(agent_scoped_explicit_and_retired, runtime_paths).tool_approval.rules) == 2
 
     agent_scoped_explicit_action_and_retired_script = {
         **base,
@@ -3633,7 +3634,7 @@ def test_wildcard_approval_script_with_shared_conditional_prefix_for_retired_ski
     }
     assert (
         len(
-            Config.validate_with_runtime(
+            validate_config_with_runtime(
                 agent_scoped_explicit_action_and_retired_script,
                 runtime_paths,
             ).tool_approval.rules,
@@ -3651,7 +3652,7 @@ def test_wildcard_approval_script_with_shared_conditional_prefix_for_retired_ski
         },
     }
     with pytest.raises(ConfigRuntimeValidationError, match=r"review\.py.*skill"):
-        Config.validate_with_runtime(agent_scoped_explicit_before_unconditional_wildcard, runtime_paths)
+        validate_config_with_runtime(agent_scoped_explicit_before_unconditional_wildcard, runtime_paths)
 
 
 @pytest.mark.parametrize(
@@ -3686,9 +3687,9 @@ def test_wildcard_approval_script_rule_fails_closed_for_wave2_and_wave4_toolkits
     }
     if error_pattern is not None:
         with pytest.raises(ConfigRuntimeValidationError, match=error_pattern):
-            Config.validate_with_runtime(data, runtime_paths)
+            validate_config_with_runtime(data, runtime_paths)
         return
-    loaded = Config.validate_with_runtime(data, runtime_paths)
+    loaded = validate_config_with_runtime(data, runtime_paths)
     assert [rule.match for rule in loaded.tool_approval.rules] == matches
 
 
@@ -3740,9 +3741,9 @@ def test_wildcard_approval_script_rule_fails_closed_for_retired_workflow_and_thr
     }
     if error_pattern is not None:
         with pytest.raises(ConfigRuntimeValidationError, match=error_pattern):
-            Config.validate_with_runtime(data, runtime_paths)
+            validate_config_with_runtime(data, runtime_paths)
         return
-    loaded = Config.validate_with_runtime(data, runtime_paths)
+    loaded = validate_config_with_runtime(data, runtime_paths)
     assert [rule.match for rule in loaded.tool_approval.rules] == matches
 
 
@@ -3772,13 +3773,13 @@ def test_retired_attachments_include_exclude_overrides_fail_config_load(
         ConfigRuntimeValidationError,
         match=r"attachments\.(in|ex)clude_tools: .* was removed; .*attachment.*view_file.*tool_approval\.rules",
     ):
-        Config.validate_with_runtime(data, runtime_paths)
+        validate_config_with_runtime(data, runtime_paths)
 
 
 def test_attachments_exclude_view_file_override_loads_cleanly(tmp_path: Path) -> None:
     """Excluding standalone view_file remains a valid attachments override."""
     runtime_paths = test_runtime_paths(tmp_path)
-    valid = Config.validate_with_runtime(
+    valid = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "x"}},
             "agents": {
@@ -3883,7 +3884,7 @@ def test_runtime_crud_action_scoped_grants_and_fail_closed_migration(tmp_path: P
             },
         }
         with pytest.raises(ConfigRuntimeValidationError, match=r"check\.py"):
-            Config.validate_with_runtime(stale, runtime_paths)
+            validate_config_with_runtime(stale, runtime_paths)
         explicit = {
             **stale,
             "tool_approval": {
@@ -3894,7 +3895,7 @@ def test_runtime_crud_action_scoped_grants_and_fail_closed_migration(tmp_path: P
                 ],
             },
         }
-        loaded = Config.validate_with_runtime(explicit, runtime_paths)
+        loaded = validate_config_with_runtime(explicit, runtime_paths)
         assert [rule.match for rule in loaded.tool_approval.rules] == ["skill", *explicit_matches, "*"]
 
     # Retired include_tools/exclude_tools filters fail closed on multi-action consolidated targets.
@@ -3920,7 +3921,7 @@ def test_runtime_crud_action_scoped_grants_and_fail_closed_migration(tmp_path: P
             ConfigRuntimeValidationError,
             match=rf"{toolkit_name}\.(in|ex)clude_tools:.*{replacement}.*{expected_verb} all of `{replacement}`'s actions",
         ):
-            Config.validate_with_runtime(bad, runtime_paths)
+            validate_config_with_runtime(bad, runtime_paths)
 
     # Multi-action twilio/google_docs targets keep their consolidated/enable_* guidance.
     for toolkit_name, overrides, expected_pattern in (
@@ -3938,7 +3939,7 @@ def test_runtime_crud_action_scoped_grants_and_fail_closed_migration(tmp_path: P
             },
         }
         with pytest.raises(ConfigRuntimeValidationError, match=expected_pattern):
-            Config.validate_with_runtime(bad, runtime_paths)
+            validate_config_with_runtime(bad, runtime_paths)
 
     # Retired filters on toggleable toolkits point to their actual toggle names and tool_approval.rules.
     for toolkit_name, overrides, replacement, expected_toggle in (
@@ -3958,14 +3959,14 @@ def test_runtime_crud_action_scoped_grants_and_fail_closed_migration(tmp_path: P
             },
         }
         with pytest.raises(ConfigRuntimeValidationError, match=replacement) as exc_info:
-            Config.validate_with_runtime(bad, runtime_paths)
+            validate_config_with_runtime(bad, runtime_paths)
         message = str(exc_info.value)
         assert expected_toggle in message
         assert "tool_approval.rules" in message
         assert "no per-action allowlist filter" not in message
 
     # Kept name `terminal_read` in terminal include_tools still loads cleanly.
-    valid_terminal = Config.validate_with_runtime(
+    valid_terminal = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "x"}},
             "agents": {
@@ -4092,21 +4093,21 @@ def test_identity_access_graph_action_scoped_grants_and_fail_closed_migration(tm
         }
         expected_target = replacements[-1]
         with pytest.raises(ConfigRuntimeValidationError, match=expected_target):
-            Config.validate_with_runtime(
+            validate_config_with_runtime(
                 {**base, "tool_approval": {"rules": [{"match": exact_old, "action": "require_approval"}]}},
                 runtime_paths,
             )
         with pytest.raises(ConfigRuntimeValidationError, match="|".join(replacements)):
-            Config.validate_with_runtime(
+            validate_config_with_runtime(
                 {**base, "tool_approval": {"rules": [{"match": glob_old, "action": "require_approval"}]}},
                 runtime_paths,
             )
         with pytest.raises(ConfigRuntimeValidationError, match=r"check\.py"):
-            Config.validate_with_runtime(
+            validate_config_with_runtime(
                 {**base, "tool_approval": {"rules": [{"match": "*", "script": "check.py"}]}},
                 runtime_paths,
             )
-        loaded = Config.validate_with_runtime(
+        loaded = validate_config_with_runtime(
             {
                 **base,
                 "tool_approval": {
@@ -4195,7 +4196,7 @@ def test_template_only_personal_agents_fail_closed_for_retired_approval_rules(
         "tool_approval": {"rules": [{"match": retired_match, "action": "require_approval"}]},
     }
     with pytest.raises(ConfigRuntimeValidationError, match=replacement):
-        Config.validate_with_runtime(data, runtime_paths)
+        validate_config_with_runtime(data, runtime_paths)
 
 
 @pytest.mark.parametrize(
@@ -4239,10 +4240,10 @@ def test_retired_identity_access_graph_include_exclude_overrides_fail_config_loa
             ConfigRuntimeValidationError,
             match=rf"{toolkit}\.{filter_key}: {retired_name} was removed; .*`{replacement}`",
         ):
-            Config.validate_with_runtime(data, runtime_paths)
+            validate_config_with_runtime(data, runtime_paths)
 
     if kept_read is not None:
-        valid = Config.validate_with_runtime(
+        valid = validate_config_with_runtime(
             {
                 "models": {"default": {"provider": "openai", "id": "x"}},
                 "agents": {
@@ -4281,7 +4282,7 @@ def test_malformed_personal_agent_user_override_keeps_template_error_path_with_a
         "tool_approval": {"rules": [{"match": "agent_manager_write", "action": "require_approval"}]},
     }
     with pytest.raises(ConfigRuntimeValidationError, match="personal_agents"):
-        Config.validate_with_runtime(data, runtime_paths)
+        validate_config_with_runtime(data, runtime_paths)
 
 
 @pytest.mark.parametrize(
@@ -4431,9 +4432,9 @@ def test_atlassian_and_slack_retired_approval_rules_fail_closed(
     }
     if error_pattern is not None:
         with pytest.raises(ConfigRuntimeValidationError, match=error_pattern):
-            Config.validate_with_runtime(data, runtime_paths)
+            validate_config_with_runtime(data, runtime_paths)
         return
-    loaded = Config.validate_with_runtime(data, runtime_paths)
+    loaded = validate_config_with_runtime(data, runtime_paths)
     assert len(loaded.tool_approval.rules) == len(rules)
 
 
@@ -4481,11 +4482,11 @@ def test_microsoft_365_retired_approval_rules_fail_closed(
         "agents": {"a": {"display_name": "A", "tools": [toolkit_name], "include_default_tools": False}},
     }
     with pytest.raises(ConfigRuntimeValidationError, match=replacement_fn):
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             {**base_data, "tool_approval": {"rules": [{"match": retired_fn, "action": "require_approval"}]}},
             runtime_paths,
         )
-    Config.validate_with_runtime(
+    validate_config_with_runtime(
         {**base_data, "tool_approval": {"rules": [{"match": replacement_fn, "action": "require_approval"}]}},
         runtime_paths,
     )
@@ -4527,9 +4528,9 @@ def test_outlook_mail_send_and_reply_migration_rules_fail_closed(
         "agents": {"a": {"display_name": "A", "tools": ["outlook_mail"], "include_default_tools": False}},
     }
     with pytest.raises(ConfigRuntimeValidationError, match="outlook_mail_send_message"):
-        Config.validate_with_runtime({**base_data, "tool_approval": tool_approval}, runtime_paths)
+        validate_config_with_runtime({**base_data, "tool_approval": tool_approval}, runtime_paths)
 
-    migrated = Config.validate_with_runtime(
+    migrated = validate_config_with_runtime(
         {
             **base_data,
             "tool_approval": {
@@ -4605,9 +4606,9 @@ def test_wildcard_approval_script_rule_fails_closed_for_retired_microsoft_365_na
     }
     if error_pattern is not None:
         with pytest.raises(ConfigRuntimeValidationError, match=error_pattern):
-            Config.validate_with_runtime(data, runtime_paths)
+            validate_config_with_runtime(data, runtime_paths)
         return
-    loaded = Config.validate_with_runtime(data, runtime_paths)
+    loaded = validate_config_with_runtime(data, runtime_paths)
     assert [rule.match for rule in loaded.tool_approval.rules] == matches
 
 
@@ -4681,25 +4682,25 @@ def test_prefixed_atlassian_connection_grants_and_fail_closed_migrations(tmp_pat
     # Single-product partner_atlassian fails closed on retired Confluence names and wildcard scripts,
     # but does NOT complain about non-existent Jira functions.
     with pytest.raises(ConfigRuntimeValidationError, match="partner_confluence_write"):
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             _cfg(["partner_atlassian"], [{"match": "partner_confluence_create_page", "action": "require_approval"}]),
             runtime_paths,
         )
     with pytest.raises(ConfigRuntimeValidationError, match=r"check\.py.*partner_confluence_"):
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             _cfg(["partner_atlassian"], [{"match": "partner_confluence_*", "script": "check.py"}]),
             runtime_paths,
         )
-    Config.validate_with_runtime(
+    validate_config_with_runtime(
         _cfg(["partner_atlassian"], [{"match": "partner_jira_search_issues", "action": "require_approval"}]),
         runtime_paths,
     )
     # Exact documented rules for prefixed connections load cleanly under both defaults.
-    Config.validate_with_runtime(
+    validate_config_with_runtime(
         _cfg(["partner_atlassian"], [{"match": "partner_confluence_write", "action": "require_approval"}]),
         runtime_paths,
     )
-    Config.validate_with_runtime(
+    validate_config_with_runtime(
         _cfg(
             ["partner_atlassian"],
             [{"match": "partner_confluence_read", "action": "auto_approve"}],
@@ -4710,11 +4711,11 @@ def test_prefixed_atlassian_connection_grants_and_fail_closed_migrations(tmp_pat
 
     # Read-only archive_atlassian fails closed on retired read names, but does NOT ask for non-existent write rules.
     with pytest.raises(ConfigRuntimeValidationError, match="archive_jira_read"):
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             _cfg(["archive_atlassian"], [{"match": "archive_jira_search_issues", "action": "require_approval"}]),
             runtime_paths,
         )
-    loaded = Config.validate_with_runtime(
+    loaded = validate_config_with_runtime(
         _cfg(
             ["partner_atlassian", "archive_atlassian"],
             [
@@ -4732,11 +4733,11 @@ def test_prefixed_atlassian_connection_grants_and_fail_closed_migrations(tmp_pat
         ConfigRuntimeValidationError,
         match=r"partner_atlassian\.include_tools.*partner_confluence_read",
     ):
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             _cfg([{"partner_atlassian": {"include_tools": ["partner_confluence_search"]}}]),
             runtime_paths,
         )
-    Config.validate_with_runtime(
+    validate_config_with_runtime(
         _cfg([{"partner_atlassian": {"include_tools": ["partner_confluence_read"]}}]),
         runtime_paths,
     )
@@ -4784,11 +4785,11 @@ def test_plugin_declared_retired_functions_fail_closed_on_wildcard_scripts(tmp_p
         "agents": {"a": {"display_name": "A", "tools": ["demo_consolidated"], "include_default_tools": False}},
     }
     with pytest.raises(ConfigRuntimeValidationError, match=r"check\.py.*demo_action_tool"):
-        Config.validate_with_runtime(
+        validate_config_with_runtime(
             {**base_data, "tool_approval": {"rules": [{"match": "*demo*", "script": "check.py"}]}},
             runtime_paths,
         )
-    Config.validate_with_runtime(
+    validate_config_with_runtime(
         {
             **base_data,
             "tool_approval": {
@@ -4832,9 +4833,9 @@ def test_retired_atlassian_and_slack_include_exclude_overrides_fail_config_load(
     }
     if error_pattern is not None:
         with pytest.raises(ConfigRuntimeValidationError, match=error_pattern):
-            Config.validate_with_runtime(data, runtime_paths)
+            validate_config_with_runtime(data, runtime_paths)
         return
-    Config.validate_with_runtime(data, runtime_paths)
+    validate_config_with_runtime(data, runtime_paths)
 
 
 @pytest.mark.parametrize(
@@ -4871,7 +4872,7 @@ def test_retired_consolidated_filter_guidance_preserves_other_entries_and_names_
         "agents": {"a": {"display_name": "A", "tools": [{"slack": overrides}], "include_default_tools": False}},
     }
     with pytest.raises(ConfigRuntimeValidationError) as exc_info:
-        Config.validate_with_runtime(data, runtime_paths)
+        validate_config_with_runtime(data, runtime_paths)
     message = str(exc_info.value)
     assert f"replace `{old}` with `{new}`" in message
     assert "preserving any other entries" in message
@@ -4978,9 +4979,9 @@ def test_retired_action_argument_approval_rules_fail_closed(
     }
     if error_pattern is not None:
         with pytest.raises(ConfigRuntimeValidationError, match=error_pattern):
-            Config.validate_with_runtime(data, runtime_paths)
+            validate_config_with_runtime(data, runtime_paths)
     else:
-        loaded = Config.validate_with_runtime(data, runtime_paths)
+        loaded = validate_config_with_runtime(data, runtime_paths)
         assert len(loaded.tool_approval.rules) == len(rules)
 
 
@@ -5021,7 +5022,7 @@ def test_single_verb_renamed_filter_guidance_replaces_in_place(
         },
     }
     with pytest.raises(ConfigRuntimeValidationError) as exc_info:
-        Config.validate_with_runtime(data, runtime_paths)
+        validate_config_with_runtime(data, runtime_paths)
     message = str(exc_info.value)
     assert (
         f"replace `{old_name}` with `{new_name}` in `{toolkit_name}.{filter_key}` "
@@ -5040,7 +5041,7 @@ def test_normalized_integration_tool_names_fail_closed_and_stay_toolkit_scoped(t
     (tmp_path / "check.py").write_text("def check(tool_name, arguments, agent_name): return True\n", encoding="utf-8")
 
     def _validate(tools: list[object], rules: list[dict[str, object]]) -> Config:
-        return Config.validate_with_runtime(
+        return validate_config_with_runtime(
             {
                 "models": {"default": {"provider": "openai", "id": "x"}},
                 "defaults": {"tools": [], "desktop_pairing": "explicit_only"},
@@ -5113,7 +5114,7 @@ def test_shared_retired_bare_name_reports_all_enabled_replacements(tmp_path: Pat
     (tmp_path / "check.py").write_text("def check(tool_name, arguments, agent_name): return True\n", encoding="utf-8")
 
     def _validate(agents: dict[str, dict[str, object]], rules: list[dict[str, object]]) -> Config:
-        return Config.validate_with_runtime(
+        return validate_config_with_runtime(
             {
                 "models": {"default": {"provider": "openai", "id": "x"}},
                 "defaults": {"tools": [], "desktop_pairing": "explicit_only"},
@@ -5289,7 +5290,7 @@ def test_mega_tool_split_approval_rules_fail_closed(
         },
     }
     with pytest.raises(ConfigRuntimeValidationError, match=expected_pattern):
-        Config.validate_with_runtime(data, runtime_paths)
+        validate_config_with_runtime(data, runtime_paths)
 
 
 def test_desktop_partial_and_script_split_approval_errors_name_all_replacements(tmp_path: Path) -> None:
@@ -5317,7 +5318,7 @@ def test_desktop_partial_and_script_split_approval_errors_name_all_replacements(
         ConfigRuntimeValidationError,
         match=r"desktop was split into desktop_read and desktop_control \(desktop_control now gets a different approval decision\).*run_desktop_shell",
     ):
-        Config.validate_with_runtime(partial_data, runtime_paths)
+        validate_config_with_runtime(partial_data, runtime_paths)
 
     # Wildcard/exact approval script on retired `desktop` also names both replacements and run_desktop_shell.
     script_data: dict[str, object] = {
@@ -5333,7 +5334,7 @@ def test_desktop_partial_and_script_split_approval_errors_name_all_replacements(
         ConfigRuntimeValidationError,
         match=r"desktop was split into desktop_read and desktop_control; update the script and add explicit rules for desktop_read and desktop_control.*run_desktop_shell",
     ):
-        Config.validate_with_runtime(script_data, runtime_paths)
+        validate_config_with_runtime(script_data, runtime_paths)
 
 
 def test_preset_and_alias_toolkits_preserve_action_scoped_grant_operations() -> None:
@@ -5444,7 +5445,7 @@ def test_workflow_retired_filter_guidance_recommends_removal_and_approval_rules(
         r"matching `workflow_read`, `workflow_write` instead"
     )
     with pytest.raises(ConfigRuntimeValidationError, match=expected) as exc_info:
-        Config.validate_with_runtime(data, runtime_paths)
+        validate_config_with_runtime(data, runtime_paths)
     assert "replace `workflow`" not in str(exc_info.value)
 
     manager = get_runtime_credentials_manager(runtime_paths)

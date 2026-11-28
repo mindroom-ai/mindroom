@@ -20,6 +20,8 @@ from rich.console import Console
 import mindroom.constants as constants_mod
 from mindroom import avatar_generation as generate_avatars
 from mindroom import managed_avatars
+from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.matrix import avatar as avatar_module
 from mindroom.prompts import (
     AVATAR_AGENT_SYSTEM_PROMPT,
@@ -54,9 +56,9 @@ def _runtime_paths(tmp_path: Path, *, config_path: Path | None = None) -> consta
 def _config_with_runtime_paths(
     raw_config: dict[str, object],
     tmp_path: Path,
-) -> generate_avatars.Config:
+) -> Config:
     runtime_paths = _runtime_paths(tmp_path)
-    return generate_avatars.Config.validate_with_runtime(raw_config, runtime_paths)
+    return validate_config_with_runtime(raw_config, runtime_paths)
 
 
 @pytest.fixture
@@ -379,7 +381,7 @@ async def test_generation_uses_only_openai_for_prompts_and_images(
     monkeypatch.delenv("GOOGLE_API_KEY_FILE", raising=False)
     try:
         success = await generate_avatars._generate_missing_avatars(
-            generate_avatars.Config.model_validate({"agents": {"general": {"display_name": "General"}}}),
+            Config.model_validate({"agents": {"general": {"display_name": "General"}}}),
             _runtime_paths(workspace_avatar_dir.parent),
             {("agents", "general")},
         )
@@ -505,7 +507,7 @@ async def test_generation_preflights_openai_key_before_creating_client(
     monkeypatch.setattr(generate_avatars, "AsyncOpenAI", lambda **_kwargs: pytest.fail("preflight must happen first"))
 
     success = await generate_avatars._generate_missing_avatars(
-        generate_avatars.Config(),
+        Config(),
         _runtime_paths(tmp_path),
         {("agents", "router")},
     )
@@ -583,7 +585,7 @@ async def test_generate_prompt_uses_openai_prompt_model() -> None:
         return_value=SimpleNamespace(status="completed", output_text="teal and copper, visor eyes"),
     )
     client = SimpleNamespace(responses=SimpleNamespace(create=create_response))
-    config = generate_avatars.Config()
+    config = Config()
 
     prompt = await generate_avatars._generate_prompt(
         client,
@@ -630,7 +632,7 @@ async def test_invalid_prompt_preserves_existing_avatar_without_image_request(
             client,
             generate_avatars._AvatarTarget(entity_type="agents", entity_name="general", role="Helpful assistant"),
             _runtime_paths(workspace_avatar_dir.parent),
-            generate_avatars.Config(),
+            Config(),
             force=True,
         )
 
@@ -645,7 +647,7 @@ async def test_generate_prompt_uses_room_style_for_spaces() -> None:
         return_value=SimpleNamespace(status="completed", output_text="deep blue, doorway outline"),
     )
     client = SimpleNamespace(responses=SimpleNamespace(create=create_response))
-    config = generate_avatars.Config()
+    config = Config()
 
     prompt = await generate_avatars._generate_prompt(
         client,
@@ -687,7 +689,7 @@ async def test_generate_avatar_writes_generated_image(monkeypatch: pytest.Monkey
             role="Helpful assistant",
         ),
         _runtime_paths(tmp_path),
-        generate_avatars.Config(),
+        Config(),
     )
 
     assert avatar_path.read_bytes() == b"avatar-bytes"
@@ -721,7 +723,7 @@ async def test_generate_avatar_skips_existing_file_without_force(
             role="Helpful assistant",
         ),
         _runtime_paths(tmp_path),
-        generate_avatars.Config(),
+        Config(),
     )
 
     assert avatar_path.read_bytes() == b"existing-avatar"
@@ -754,7 +756,7 @@ async def test_generate_avatar_force_overwrites_existing_file(
             role="Helpful assistant",
         ),
         _runtime_paths(tmp_path),
-        generate_avatars.Config(),
+        Config(),
         force=True,
     )
 
@@ -784,7 +786,7 @@ async def test_generate_avatar_preserves_existing_file_when_forced_request_fails
                 role="Helpful assistant",
             ),
             _runtime_paths(tmp_path),
-            generate_avatars.Config(),
+            Config(),
             force=True,
         )
 
@@ -823,7 +825,7 @@ async def test_run_avatar_generation_includes_team_rooms_and_root_space(
         _image_client: object,
         target: generate_avatars._AvatarTarget,
         runtime_paths: constants_mod.RuntimePaths,
-        _config: generate_avatars.Config,
+        _config: Config,
         *,
         force: bool = False,
     ) -> None:

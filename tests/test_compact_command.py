@@ -32,6 +32,7 @@ from mindroom.config.main import Config
 from mindroom.config.memory import MemoryConfig
 from mindroom.config.models import CompactionConfig, DefaultsConfig, ModelConfig, ModelPricing
 from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentRosterEntry, personal_agent_roster_path
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import AI_RUN_METADATA_KEY, FORK_CONTENT_KEY, MATRIX_EVENT_ID_METADATA_KEY, SKIP_MENTIONS_KEY
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
 from mindroom.event_journal import EventClass, EventKind, InboundEvent, journal
@@ -1210,7 +1211,7 @@ def _personal_contact_config(tmp_path: Path) -> tuple[Config, RuntimePaths, Cont
         ).model_dump_json(),
         encoding="utf-8",
     )
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {
             "personal_agents": {"personal": {"agent": {"display_name": "Code", "contacts": {}}}},
             "agents": {"docs": {"display_name": "Docs"}},

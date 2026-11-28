@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.plugin_api import ManagedEntity, entity_directory, is_human_user, is_platform_administrator
 from tests.conftest import test_runtime_paths
 from tests.identity_helpers import persist_entity_accounts
@@ -12,6 +12,7 @@ from tests.identity_helpers import persist_entity_accounts
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
 ALICE = "@alice:localhost"
@@ -28,7 +29,7 @@ def _config(runtime_paths: RuntimePaths, **data: object) -> Config:
         "coder": {"display_name": "Coder", "tools": ["calculator", "delegate"], "delegate_to": ["writer"]},
         "writer": {"display_name": "Writer", "allow_self_config": True},
     }
-    return Config.validate_with_runtime(
+    return validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "defaults": {"tools": ["scheduler"]},

@@ -10,7 +10,7 @@ import pytest
 
 import mindroom.tool_system.sandbox_proxy as sandbox_proxy_module
 import mindroom.workers.runtime as workers_runtime_module
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -27,6 +27,8 @@ from tests.conftest import make_conversation_reader_mock, make_relation_lookup
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from pathlib import Path
+
+    from mindroom.config.main import Config
 
 _TOKEN = "worker-proxy-token"  # noqa: S105
 
@@ -153,7 +155,7 @@ def _runtime(tmp_path: Path, backend: str) -> RuntimePaths:
 
 
 def _config(runtime_paths: RuntimePaths) -> Config:
-    return Config.validate_with_runtime(
+    return validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "gpt-6-astra"}},
             "router": {"model": "default"},
@@ -257,7 +259,7 @@ def test_a_turn_built_before_a_reload_launches_its_worker_from_the_applied_confi
     """Workers launch from the applied config, so a turn still on the old config cannot restart them back to it."""
     runtime_paths = _runtime(tmp_path, backend)
     old_config = _config(runtime_paths)
-    new_config = Config.validate_with_runtime(
+    new_config = validate_config_with_runtime(
         {
             **old_config.authored_model_dump(),
             "defaults": {"worker_grantable_credentials": []},

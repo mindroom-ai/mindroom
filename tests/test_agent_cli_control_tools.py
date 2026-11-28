@@ -26,6 +26,7 @@ from mindroom.ai import run_delegated_child_response
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.custom_tools.compact_context import CompactContextTools
 from mindroom.custom_tools.memory import MemoryTools
 from mindroom.delegation.state import DelegationState
@@ -978,7 +979,7 @@ async def test_generated_skills_and_deferred_upstream_mcp_keep_live_catalog(tmp_
         'from mcp.server.mcpserver import MCPServer\nserver = MCPServer("echo")\n@server.tool()\ndef echo(text: str) -> str:\n    return "echo:" + text\nserver.run()\n',
     )
     paths = catalog.runtime_context.runtime_paths
-    config = Config.validate_with_runtime(
+    config = validate_config_with_runtime(
         {"mcp_servers": {"echo": {"transport": "stdio", "command": sys.executable, "args": [str(script)]}}},
         paths,
     )
