@@ -641,7 +641,7 @@ async def test_a_process_past_its_time_to_live_is_closed(tmp_path: Path, monkeyp
     await SESSIONS.close_expired()
     assert [key[2] for key in SESSIONS.resting] == [("toolu_a", "toolu_b")]
 
-    monkeypatch.setattr(session_module, "_PARKED_TTL_SECONDS", 0.0)
+    monkeypatch.setattr(session_module, "CLAUDE_CODE_PARKED_TTL_SECONDS", 0.0)
     await SESSIONS.close_expired()
     assert SESSIONS.resting == {}
     assert len(cli.events("exit")) == 2

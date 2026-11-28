@@ -1379,6 +1379,16 @@ def test_explicit_breakpoints_need_a_supported_model_on_the_public_api(
     assert responses_adapter(tmp_path, model_id=model_id, **extra_kwargs).wire.explicit_breakpoint is supported
 
 
+def test_responses_request_override_disables_the_explicit_breakpoint(tmp_path: Path) -> None:
+    """A cache-disabled request must not add a marker to the prompt it sends."""
+    adapter = responses_adapter(tmp_path, model_id="gpt-6.2-sol", prompt_cache_retention="24h")
+    request = _request(adapter, _messages("Monday"))
+    overridden = _request(adapter, _messages("Monday"), overrides=RequestOverrides(prompt_cache=False))
+    assert request["input"][0]["content"][0]["prompt_cache_breakpoint"] == {"mode": "explicit"}
+    assert overridden["input"][0]["content"] == "Shared agent instructions."
+    assert request["prompt_cache_retention"] == "24h"
+
+
 def test_codex_sends_the_stable_prompt_without_an_explicit_breakpoint(tmp_path: Path) -> None:
     """The Codex endpoint caches the prefix implicitly."""
     adapter = _codex(tmp_path)
@@ -1756,6 +1766,7 @@ _CHAT_BODY_VALUES: dict[str, Any] = {
     "service_tier": "auto",
     "repetition_penalty": 1.1,
     "top_k": 5,
+    "prompt_cache_retention": "24h",
 }
 # Request settings that are SDK options, a body to merge, or the request's own output format, not body fields.
 _CHAT_NON_BODY_FIELDS = frozenset({"extra_headers", "extra_query", "extra_body", "response_format"})

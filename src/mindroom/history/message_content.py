@@ -15,6 +15,14 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
 
 
+def has_in_turn_fallback(messages: Sequence[Message]) -> bool:
+    """Return whether a fallback model already answered inside the current turn."""
+    return any(
+        not message.from_history and message.role == "assistant" and message.meta.fallback_model is not None
+        for message in messages
+    )
+
+
 _MAX_HISTORY_VIEWED_IMAGES = 4
 _MAX_HISTORY_VIEWED_IMAGE_BYTES = 10 * 1024 * 1024
 

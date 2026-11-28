@@ -3,7 +3,6 @@
 from pydantic import BaseModel, ConfigDict, Field
 
 from mindroom.config.judgment import JudgmentConfig, LLMJudgmentConfig
-from mindroom.constants import PROMPT_CACHE_IDLE_SECONDS
 
 
 class ColdCacheConfig(BaseModel):
@@ -11,10 +10,10 @@ class ColdCacheConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    idle_seconds: int = Field(
-        default=PROMPT_CACHE_IDLE_SECONDS,
+    idle_seconds: int | None = Field(
+        default=None,
         ge=1,
-        description="Seconds since the agent's last reply in a thread after which its prompt cache counts as cold",
+        description="Idle seconds before a thread counts as cold; unset uses the route's cache lifetime, or 3600 without one",
     )
     judgment: JudgmentConfig | None = Field(
         default=None,

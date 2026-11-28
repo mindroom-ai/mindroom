@@ -1332,11 +1332,18 @@
       "description": "Let a judge move a thread to the agent's cheap model once its prompt cache went cold.",
       "properties": {
         "idle_seconds": {
-          "default": 3600,
-          "description": "Seconds since the agent's last reply in a thread after which its prompt cache counts as cold",
-          "minimum": 1,
-          "title": "Idle Seconds",
-          "type": "integer"
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Idle seconds before a thread counts as cold; unset uses the route's cache lifetime, or 3600 without one",
+          "title": "Idle Seconds"
         },
         "judgment": {
           "anyOf": [

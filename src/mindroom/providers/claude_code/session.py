@@ -32,6 +32,7 @@ from mindroom import __version__
 from mindroom.atomic_file import atomic_write_bytes_at
 from mindroom.background_tasks import create_background_task, wait_for_background_tasks
 from mindroom.claude_sdk_process import ClaudeProcess, user_message
+from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS
 from mindroom.llm.errors import AuthenticationFailed, ProviderError, ProviderUnavailable
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root
@@ -55,7 +56,6 @@ logger = get_logger(__name__)
 
 # The oldest binary this route was run against; before 2.1.295 the model could reach tools beyond ``--tools``.
 _MIN_VERSION = (2, 1, 328)
-_PARKED_TTL_SECONDS = 30 * 60.0
 _IDLE_TTL_SECONDS = 5 * 60.0
 # A process takes a few hundred megabytes. One that answers a request is never closed to make room for another.
 _MAX_PROCESSES = 8
@@ -81,7 +81,7 @@ _ISOLATION_ENV = {
     # MindRoom already bounds its tool results; Claude Code would replace a longer one with a file it cannot read.
     "MAX_MCP_OUTPUT_TOKENS": "200000",
     # A parked call waits for MindRoom's loop, such as for an approval: Claude Code must outwait the parked process.
-    "MCP_TOOL_TIMEOUT": str(int((_PARKED_TTL_SECONDS + 10 * _SWEEP_INTERVAL_SECONDS) * 1000)),
+    "MCP_TOOL_TIMEOUT": str(int((CLAUDE_CODE_PARKED_TTL_SECONDS + 10 * _SWEEP_INTERVAL_SECONDS) * 1000)),
 }
 # The SDK reads these in the parent during connect, with no options override.
 _SDK_PARENT_ENV = {"CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", "CLAUDE_CODE_STREAM_CLOSE_TIMEOUT"}
@@ -444,7 +444,7 @@ class _SessionRegistry:
         """Close each resting process past its time to live, and wait until they closed."""
         now = monotonic()
         for key, session in list(self.resting.items()):
-            if now - session.rested_at > (_PARKED_TTL_SECONDS if key[2] else _IDLE_TTL_SECONDS):
+            if now - session.rested_at > (CLAUDE_CODE_PARKED_TTL_SECONDS if key[2] else _IDLE_TTL_SECONDS):
                 self.retire(self.resting.pop(key))
         await wait_for_background_tasks(owner=self)
 

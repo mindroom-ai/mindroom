@@ -17,8 +17,9 @@ if TYPE_CHECKING:
 
 COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS = 1_000
 
-# The only field of the owner's history state, left out of the stored value at its default.
+# Fields of the owner's history state, left out of the stored value at their defaults.
 _FORCE_COMPACTION = "force_compact_before_next_run"
+_PRUNED_OUTPUTS = "pruned_tool_outputs"
 
 _ScopeKind = Literal["agent", "team"]
 _HistoryMode = Literal["all", "runs", "messages"]
@@ -151,6 +152,11 @@ class HistoryScopeState:
     """
 
     force_compact_before_next_run: bool = False
+    pruned_tool_outputs: tuple[tuple[str, int], ...] = ()
+
+    def pruned_tool_output_map(self) -> dict[str, int]:
+        """Return the replay-only tool result marks and the renderer version each chose."""
+        return dict(self.pruned_tool_outputs)
 
     @property
     def compaction_mode(self) -> CompactionMode:
@@ -160,7 +166,21 @@ class HistoryScopeState:
 
 def history_scope_state_from_metadata(metadata: dict[str, Any] | None) -> HistoryScopeState:
     """Return the owner scope's compaction state from session metadata."""
-    return HistoryScopeState(force_compact_before_next_run=_history_state(metadata).get(_FORCE_COMPACTION) is True)
+    state = _history_state(metadata)
+    raw = state.get(_PRUNED_OUTPUTS)
+    pruned = (
+        tuple(
+            (key, version)
+            for key, version in raw.items()
+            if isinstance(key, str) and key and type(version) is int and version > 0
+        )
+        if isinstance(raw, dict)
+        else ()
+    )
+    return HistoryScopeState(
+        force_compact_before_next_run=state.get(_FORCE_COMPACTION) is True,
+        pruned_tool_outputs=pruned,
+    )
 
 
 def _history_state(metadata: dict[str, Any] | None) -> dict[str, Any]:
@@ -185,8 +205,16 @@ def with_force_compaction_flag(metadata: dict[str, Any] | None, *, forced: bool)
 
     A false flag is left out, and an empty state removes the key.
     """
-    state = {**_history_state(metadata), _FORCE_COMPACTION: forced}
-    state = {name: stored for name, stored in state.items() if stored}
+    return _with_history_state(metadata, _FORCE_COMPACTION, forced)
+
+
+def with_pruned_tool_outputs(metadata: dict[str, Any] | None, pruned: Mapping[str, int]) -> dict[str, Any]:
+    """Copy the session metadata with the replay marks, leaving out an empty map."""
+    return _with_history_state(metadata, _PRUNED_OUTPUTS, dict(pruned))
+
+
+def _with_history_state(metadata: dict[str, Any] | None, key: str, value: object) -> dict[str, Any]:
+    state = {name: stored for name, stored in {**_history_state(metadata), key: value}.items() if stored}
     session_metadata = dict(metadata or {})
     if state:
         session_metadata[MINDROOM_HISTORY_METADATA_KEY] = state
@@ -455,3 +483,5 @@ class PreparedHistoryState:
     prepared_context_tokens: int | None = None
     native_history: NativeHistory | None
     resolved_inputs: HistoryPreparationInputs | None = None
+    # A scheduled replay budget does not grant permission to mark scope history for future turns.
+    allow_tool_output_pruning: bool = True

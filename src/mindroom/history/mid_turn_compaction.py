@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -27,11 +28,12 @@ from mindroom.history.compaction import (
     scope_usage_recorder,
 )
 from mindroom.history.conversation_text import is_own_thread_message
+from mindroom.history.message_content import has_in_turn_fallback
 from mindroom.history.policy import resolve_history_preparation_inputs
-from mindroom.history.replay import HistorySummaryBudgetError
+from mindroom.history.replay import HistorySummaryBudgetError, scope_visible_runs
 from mindroom.history.request_size import request_sizer
 from mindroom.history.runtime import run_scope_compaction_with_lifecycle
-from mindroom.history.storage import new_scope_session, read_fold_basis
+from mindroom.history.storage import new_scope_session, read_fold_basis, read_scope_state, update_pruned_tool_outputs
 from mindroom.history.summarizer import load_summarizer, summarize_runs
 from mindroom.history.summary_fork import SummaryFork, holds_fold_basis, remember_fork_frame, warm_frame_key
 from mindroom.history.summary_message import (
@@ -41,11 +43,22 @@ from mindroom.history.summary_message import (
     is_scope_summary,
     mark_summary_follows,
 )
+from mindroom.history.tool_pruning import (
+    PRUNED_TOOL_OUTPUT_VERSION,
+    apply_pruned_tool_outputs,
+    can_prune_tool_outputs,
+    is_prunable_tool_output,
+    live_tool_output_ids,
+    log_tool_output_pruning,
+    select_mid_turn_tier1_prune_ids,
+    tier1_pruning_avoids_compaction,
+)
 from mindroom.history.types import owner_scope
 from mindroom.hooks import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
 from mindroom.llm.messages import is_queued_notice_message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
+from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.summary_rows import Fold, summarized_tool_call_ids
 from mindroom.token_counting.counts import count, fit_text, utf8_byte_bound
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY, carry_request_usage
@@ -57,7 +70,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState, RequestDecision
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.history.request_size import RequestSizer
+    from mindroom.history.request_size import RequestSize, RequestSizer
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import (
         CompactionLifecycle,
@@ -106,6 +119,7 @@ class _MidTurnCompaction:
     prompt_id: str | None
     lifecycle: CompactionLifecycle | None
     turn_recorder: TurnRecorder | None
+    allow_tool_output_pruning: bool
     # Set when compaction failed or cannot bring the request under the limit; this run is not compacted again. An
     # approval resume builds a new hook, so it may try once more.
     stopped: bool = False
@@ -151,6 +165,7 @@ def mid_turn_compaction_hook(
     lifecycle: CompactionLifecycle | None,
     turn_recorder: TurnRecorder | None,
     inputs: HistoryPreparationInputs | None = None,
+    allow_tool_output_pruning: bool = True,
 ) -> BeforeRequestHook:
     """Return the pre-request hook that compacts one run's long turn before a request that would exceed its window.
 
@@ -185,6 +200,7 @@ def mid_turn_compaction_hook(
         prompt_id=prompt_id,
         lifecycle=lifecycle,
         turn_recorder=turn_recorder,
+        allow_tool_output_pruning=allow_tool_output_pruning,
     )
 
     async def hook(state: LoopState) -> RequestDecision:
@@ -246,6 +262,19 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
     request_size = await asyncio.to_thread(policy.sizer.size, live_request)
     if not requested and (policy.limit is None or request_size.tokens <= policy.limit):
         return
+    if (
+        not requested
+        and scope_fold is not None
+        and await _prune_before_fold(
+            policy,
+            state,
+            scope_fold,
+            live_request,
+            request_size,
+            allowed=compaction.allow_tool_output_pruning,
+        )
+    ):
+        return
     layout = _layout(messages, compaction.prompt_id, scoped=scope_fold is not None)
     if not layout.folded and all(is_compaction_summary(message) for message in layout.history):
         # Nothing but an earlier summary would fold, so compacting again cannot shrink the request.
@@ -281,6 +310,63 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
             run_id=state.record.run_id,
         )
         compaction.stopped = True
+
+
+async def _prune_before_fold(
+    policy: _Policy,
+    state: LoopState,
+    scope_fold: tuple[ConversationStore, ConversationSession],
+    live_request: ModelRequest,
+    before: RequestSize,
+    *,
+    allowed: bool,
+) -> bool:
+    store, session = scope_fold
+    if (
+        policy.limit is None
+        or has_in_turn_fallback(state.messages)
+        or not can_prune_tool_outputs(policy.sizer.model, live_request, session.runs, allowed=allowed)
+    ):
+        return False
+    pruned = read_scope_state(session).pruned_tool_output_map()
+    if not (candidates := select_mid_turn_tier1_prune_ids(state.messages, already_pruned=pruned)):
+        return False
+    visible_runs = scope_visible_runs(session)
+    # Replay can strip media that made a stored result ineligible for sticky pruning.
+    eligible = {msg.id for run in visible_runs for msg in run.messages if is_prunable_tool_output(msg)}
+    if not (ids := tuple(result_id for result_id in candidates if result_id in eligible)):
+        return False
+    messages = apply_pruned_tool_outputs(state.messages, dict.fromkeys(ids, PRUNED_TOOL_OUTPUT_VERSION))
+    trial_request = replace(state.request(messages), native_compaction=None)
+    trial = await asyncio.to_thread(policy.sizer.size_after_pruning, live_request, before, trial_request)
+    if not tier1_pruning_avoids_compaction(
+        before_tokens=before.tokens,
+        effective_after_tokens=trial.tokens,
+        target_tokens=policy.limit,
+        limit_tokens=None,
+        allows_prefix_mutation=before.cache.allows_prefix_mutation,
+    ):
+        return False
+    live_ids = live_tool_output_ids(visible_runs)
+    update = partial(update_pruned_tool_outputs, session=session, add_ids=ids, live_ids=live_ids)
+    try:
+        await run_session_storage_operation(lambda: store, update)
+    except Exception:
+        logger.warning("Could not persist mid-turn tool output pruning", run_id=state.record.run_id, exc_info=True)
+        return False
+    state.messages[:] = messages
+    state.request_template = replace(state.request_template, native_compaction=None)
+    scope = owner_scope(session)
+    remember_fork_frame(warm_frame_key(store.path, scope, session.session_id), trial_request)
+    log_tool_output_pruning(
+        "Tier-1 mid-turn tool output pruning avoided LLM compaction",
+        scope.key,
+        len(ids),
+        before.tokens,
+        trial.tokens,
+        before.cache,
+    )
+    return True
 
 
 def _consume_request(requests: set[HistoryScope] | None, scope: HistoryScope) -> bool:
@@ -478,6 +564,7 @@ async def _compact_scope(
         basis_summary=basis.summary,
         basis_runs=basis.runs,
         scope=scope,
+        pruned_tool_outputs=basis.pruned_tool_outputs,
     )
     fork = _mid_turn_fork(policy, live_request) if basis_matches else None
     if not basis_matches:

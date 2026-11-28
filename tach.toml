@@ -852,6 +852,8 @@ depends_on = ["mindroom.path_confinement", "mindroom.durable_write"]
 [[modules]]
 path = "mindroom.ai"
 depends_on = [
+    "mindroom.constants",
+    "mindroom.providers.names",
     "mindroom.agent_cli.session",
     "mindroom.agent_loop",
     "mindroom.agent_loop.build",
@@ -1448,6 +1450,14 @@ path = "mindroom.providers.names"
 depends_on = []
 
 # A configured model's identity, read from its config; every provider builder and pricing take it from here.
+[[modules]]
+path = "mindroom.providers.prompt_cache_policy"
+depends_on = ["mindroom.llm", "mindroom.providers.names", "mindroom.providers.openai.openrouter_cache"]
+
+[[modules]]
+path = "mindroom.providers.openai.openrouter_cache"
+depends_on = ["mindroom.providers.cache_ladder"]
+
 [[modules]]
 path = "mindroom.providers.identity"
 depends_on = ["mindroom.llm", "mindroom.providers.names", "mindroom.model_defaults"]
@@ -4531,8 +4541,21 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.history.tool_pruning"
+depends_on = ["mindroom.llm", "mindroom.logging_config", "mindroom.shell.spill_receipt"]
+visibility = [
+    "mindroom.history.mid_turn_compaction",
+    "mindroom.history.native",
+    "mindroom.history.request_messages",
+    "mindroom.history.runtime",
+    "mindroom.history.storage",
+]
+
+[[modules]]
 path = "mindroom.history.request_messages"
 depends_on = [
+    "mindroom.history.types",
+    "mindroom.history.tool_pruning",
     "mindroom.history.message_content",
     "mindroom.history.summary_message",
     "mindroom.history.run_visibility",
@@ -4650,6 +4673,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.history.native"
 depends_on = [
+    "mindroom.history.tool_pruning",
     "mindroom.history.replay",
     "mindroom.history.summary_message",
     "mindroom.history.types",
@@ -4747,7 +4771,7 @@ path = "mindroom.providers.cache_ladder"
 depends_on = ["mindroom.hooks.enrichment", "mindroom.providers.claude_wire_blocks"]
 visibility = [
     "mindroom.providers.anthropic.prompt_cache",
-    "mindroom.providers.openai",
+    "mindroom.providers.openai.openrouter_cache",
 ]
 
 [[modules]]
@@ -4774,6 +4798,7 @@ visibility = ["mindroom.providers.anthropic.messages"]
 [[modules]]
 path = "mindroom.providers.anthropic.messages"
 depends_on = [
+    "mindroom.providers.prompt_cache_policy",
     "mindroom.constants",
     "mindroom.credentials.environment",
     "mindroom.llm",
@@ -4815,6 +4840,7 @@ visibility = [
 [[modules]]
 path = "mindroom.history.storage"
 depends_on = [
+    "mindroom.history.tool_pruning",
     "mindroom.session_storage.lanes",
     "mindroom.session_storage.store",
     "mindroom.session_storage.summary_rows",
@@ -4877,6 +4903,8 @@ visibility = [
 [[modules]]
 path = "mindroom.history.runtime"
 depends_on = [
+    "mindroom.history.tool_pruning",
+    "mindroom.llm",
     "mindroom.constants",
     "mindroom.session_storage.lanes",
     "mindroom.history.compaction",
@@ -6021,7 +6049,7 @@ visibility = ["mindroom.memory.auto_flush"]
 
 [[modules]]
 path = "mindroom.memory._entrypoint_snapshots"
-depends_on = ["mindroom.constants", "mindroom.file_locks", "mindroom.yaml_io"]
+depends_on = ["mindroom.file_locks", "mindroom.llm", "mindroom.yaml_io"]
 visibility = ["mindroom.memory", "mindroom.memory.functions"]
 
 [[modules]]
@@ -9487,11 +9515,12 @@ depends_on = ["mindroom.logging_config", "mindroom.redaction"]
 [[modules]]
 path = "mindroom.providers.openai"
 depends_on = [
+    "mindroom.providers.prompt_cache_policy",
     "mindroom.constants",
     "mindroom.llm",
     "mindroom.native_compaction",
     "mindroom.providers.assistant_turn",
-    "mindroom.providers.cache_ladder",
+    "mindroom.providers.openai.openrouter_cache",
     "mindroom.providers.credentials",
     "mindroom.providers.errors",
     "mindroom.providers.extra_kwargs",
@@ -11906,6 +11935,7 @@ depends_on = [
 ]
 visibility = [
     "mindroom.history.legacy_stored_tool_calls",
+    "mindroom.history.mid_turn_compaction",
     "mindroom.history.request_messages",
     "mindroom.history.summary_input",
     "mindroom.loop_hooks",
@@ -12084,6 +12114,7 @@ depends_on = ["mindroom.llm", "mindroom.logging_config"]
 [[modules]]
 path = "mindroom.providers.gemini"
 depends_on = [
+    "mindroom.providers.prompt_cache_policy",
     "mindroom.constants",
     "mindroom.credentials.environment",
     "mindroom.llm",
@@ -12107,6 +12138,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.providers.ollama.adapter"
 depends_on = [
+    "mindroom.providers.prompt_cache_policy",
     "mindroom.credentials.sync",
     "mindroom.llm",
     "mindroom.providers.assistant_turn",
@@ -12135,6 +12167,8 @@ depends_on = ["mindroom.providers.extra_kwargs"]
 [[modules]]
 path = "mindroom.providers.claude_code"
 depends_on = [
+    "mindroom.constants",
+    "mindroom.providers.prompt_cache_policy",
     "mindroom.atomic_file",
     "mindroom.llm",
     "mindroom.path_confinement",
@@ -12158,6 +12192,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.providers.synthetic_adapter"
 depends_on = [
+    "mindroom.providers.prompt_cache_policy",
     "mindroom.llm",
     "mindroom.providers.assistant_turn",
     "mindroom.providers.extra_kwargs",
@@ -12168,7 +12203,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.config.cold_cache"
-depends_on = ["mindroom.config.judgment", "mindroom.constants"]
+depends_on = ["mindroom.config.judgment"]
 visibility = ["mindroom.config.agent"]
 
 [[modules]]
@@ -13808,7 +13843,14 @@ depends_on = ["mindroom.judgment.client", "mindroom.model_defaults"]
 
 [[modules]]
 path = "mindroom.judgment.cold_cache"
-depends_on = ["mindroom.judgment.evaluator", "mindroom.judgment.state", "mindroom.logging_config"]
+depends_on = [
+    "mindroom.constants",
+    "mindroom.judgment.evaluator",
+    "mindroom.judgment.state",
+    "mindroom.llm",
+    "mindroom.logging_config",
+    "mindroom.providers.prompt_cache_policy",
+]
 visibility = ["mindroom.response_runner"]
 
 [[modules]]
@@ -14464,6 +14506,9 @@ visibility = ["mindroom.automations.builtins"]
 [[modules]]
 path = "mindroom.history.mid_turn_compaction"
 depends_on = [
+    "mindroom.history.message_content",
+    "mindroom.session_storage.lanes",
+    "mindroom.history.tool_pruning",
     "mindroom.history.compaction",
     "mindroom.history.conversation_text",
     "mindroom.agent_loop",
@@ -15077,8 +15122,14 @@ visibility = [
 ]
 
 [[modules]]
+path = "mindroom.shell.spill_receipt"
+depends_on = []
+visibility = ["mindroom.history.tool_pruning", "mindroom.shell.output_capture"]
+
+[[modules]]
 path = "mindroom.shell.output_capture"
 depends_on = [
+    "mindroom.shell.spill_receipt",
     "mindroom.agent_cli.shell_contract",
     "mindroom.path_confinement",
     "mindroom.shell.background_log",

@@ -38,6 +38,7 @@ from mindroom.history.request_messages import TurnMessages
 from mindroom.history.session_context import ScopeSessionContext, load_scope_session
 from mindroom.history.storage import (
     read_scope_seen_event_ids,
+    read_scope_state,
     with_force_compaction,
 )
 from mindroom.history.summary_input import build_summary_input
@@ -46,8 +47,8 @@ from mindroom.history.types import HistoryPolicy, HistoryScope, PreparedHistoryS
 from mindroom.hooks import render_transient_context
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import Audio, File, Image, Video
-from mindroom.llm.messages import Message, stable_serialize, system_text
-from mindroom.llm.provider import TokenCounter
+from mindroom.llm.messages import Message, MessageMeta, stable_serialize, system_text
+from mindroom.llm.provider import TokenCounter, TurnCompleted
 from mindroom.llm.runs import RunStatus
 from mindroom.media_inputs import MediaInputs
 from mindroom.memory import MemoryPromptParts
@@ -64,7 +65,7 @@ from tests.conftest import (
     prepare_agent_and_prompt_for_test,
     seed_session,
 )
-from tests.fakes.scripted_model import ScriptedModel, answer
+from tests.fakes.scripted_model import ScriptedModel, answer, tool_call
 from tests.fakes.token_counter import quarter_tokens
 from tests.history_helpers import (
     _ALL_HISTORY_SETTINGS,
@@ -77,6 +78,7 @@ from tests.history_helpers import (
     stored_turn,
 )
 from tests.identity_helpers import persist_entity_accounts
+from tests.providers.openai_family_support import responses_adapter
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
@@ -1156,6 +1158,52 @@ async def test_prepare_agent_and_prompt_reads_seen_ids_off_the_event_loop(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_scheduled_turn_without_history_does_not_prune_a_cold_native_scope(
+    tmp_path: Path,
+    provider: _Provider,
+) -> None:
+    config, paths = _make_config(
+        tmp_path,
+        defaults_compaction=CompactionConfig(threshold_tokens=30_000, reserve_tokens=500),
+    )
+    provider.model.native_history_route = responses_adapter(tmp_path, store=False).native_history_route
+    result = Message(role="tool", content="x" * 8000, tool_name="read_file", tool_call_id="read-old")
+    old = _completed_run(
+        "old",
+        messages=[
+            Message(role="user", content="Read the old file"),
+            Message(role="assistant", tool_calls=[tool_call("read_file", "read-old", path="old.txt")]),
+            result,
+            Message(role="assistant", content="Read it"),
+        ],
+    )
+    recent = _completed_run("recent")
+    for message in (*old.messages, *recent.messages):
+        message.created_at = int(time.time()) - 400
+    storage = create_session_storage("test_agent", config, paths, execution_identity=None)
+    seed_session(storage, _session("session-1", runs=[old, recent]))
+    ctx = make_turn_context("test_agent", session_id="session-1")
+    scheduled = replace(
+        ctx,
+        prompt="Scheduled prompt",
+        scheduled_history_budget=ScheduledHistoryBudget(limit=0, source_event_id="$schedule"),
+    )
+    with _no_memory():
+        assert (await ai_response(scheduled, paths, config)).text == "ok"
+        [sent] = provider.model.requests
+        assert sent.native_compaction is None
+        assert not any(message.from_history for message in sent.messages)
+        session = storage.load_session("session-1")
+        assert session is not None
+        assert not read_scope_state(session).pruned_tool_outputs
+
+        assert (await ai_response(replace(ctx, prompt="Ordinary prompt"), paths, config)).text == "ok"
+    [_, ordinary] = provider.model.requests
+    assert ordinary.native_compaction is not None
+    assert any(message.id == result.id and message.content == result.content for message in ordinary.messages)
+
+
+@pytest.mark.asyncio
 async def test_prepare_agent_and_prompt_uses_native_history_with_unseen_thread_context(
     tmp_path: Path,
     provider: _Provider,
@@ -1249,9 +1297,9 @@ async def test_memory_md_reloads_in_the_request_that_carries_a_compaction(
     session = storage.load_session("session-1")
     assert session is not None
     storage.update_metadata(session, with_force_compaction)
-    # The compaction model builds as the agent's provider; its summary is the patched one.
-    with patch("mindroom.history.summarizer.generate_compaction_summary", new=AsyncMock(return_value="merged summary")):
-        compacted_turn = await system_prompt_of_turn("Third prompt")
+    # The warm fork can summarize on the same route even though the previous answer reported no tokens.
+    provider.model.turns.insert(0, answer("merged summary"))
+    compacted_turn = await system_prompt_of_turn("Third prompt")
     assert "Fact two." in compacted_turn
     assert any("merged summary" in str(message.content) for message in provider.model.requests[-1].messages)
 
@@ -1335,12 +1383,30 @@ async def test_memory_md_stays_while_the_cache_may_be_warm_and_reloads_once_it_i
     assert "Fact one." in first
     assert conversation.snapshot.stat().st_mtime == pytest.approx(time.time(), abs=60)
 
-    conversation.add_after_idling("Fact two.", 3000)
+    conversation.add_after_idling("Fact two.", 300)
     assert await conversation.system_prompt_of_turn("Second prompt") == first
     assert conversation.snapshot.stat().st_mtime == pytest.approx(time.time(), abs=60)
 
-    conversation.add_after_idling("Fact three.", 4000)
+    conversation.add_after_idling("Fact three.", 400)
     assert "Fact three." in await conversation.system_prompt_of_turn("Third prompt")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("meta", [None, MessageMeta(attempt_rewritten=True), MessageMeta(fallback_model="other")])
+async def test_only_a_completed_unchanged_primary_request_stamps_the_copy(
+    tmp_path: Path,
+    provider: _Provider,
+    meta: MessageMeta | None,
+) -> None:
+    conversation = _MemoryConversation.start(tmp_path, provider)
+    first = await conversation.system_prompt_of_turn("First prompt")
+    conversation.add_after_idling("Fact two.", 300)
+    idle_since = conversation.snapshot.stat().st_mtime
+    provider.model.turns[0] = (
+        [] if meta is None else [TurnCompleted(message=Message(role="assistant", content="ok", meta=meta))]
+    )
+    assert await conversation.system_prompt_of_turn("Second prompt") == first
+    assert conversation.snapshot.stat().st_mtime == idle_since
 
 
 @pytest.mark.asyncio
@@ -1415,7 +1481,7 @@ async def test_two_requesters_private_instances_keep_their_memory_copies_apart(
 
 @pytest.mark.asyncio
 async def test_an_agent_that_keeps_no_memory_copy_stamps_nothing(tmp_path: Path, provider: _Provider) -> None:
-    """Only a run whose requests send a kept MEMORY.md copy touches a copy file before its requests."""
+    """Only a run whose requests send a kept MEMORY.md copy touches a copy file after its requests complete."""
     with patch("mindroom.loop_hooks.stamp_entrypoint_snapshot") as stamp:
         await _three_turns(tmp_path, provider)
 

@@ -6,7 +6,7 @@ lines, anywhere in a file within its preload limit and at the end of a cut one (
 lines, so an appended line leaves it as it was), until it idles past the cache lifetime or its history is compacted; the
 conversation already shows the agent its own memory writes as tool calls. Each conversation's copy is a file in its
 agent's state root, so a restart keeps it and one requester's private memory stays out of another's; the file's
-modification time is the last model request of a turn that took the copy from it. A missing or unreadable file
+modification time records the last completed model request that took the copy from it. A missing or unreadable file
 starts the conversation from MEMORY.md again.
 """
 
@@ -17,16 +17,17 @@ import json
 import os
 from contextlib import suppress
 from dataclasses import dataclass
+from math import isfinite
 from typing import TYPE_CHECKING
 
-from mindroom.constants import PROMPT_CACHE_IDLE_SECONDS
 from mindroom.file_locks import advisory_file_lock
+from mindroom.llm.prompt_cache import FIXED_5M_PROMPT_CACHE, PromptCachePolicy, assess_idle_prompt_cache
 from mindroom.yaml_io import write_text_atomic
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-# A copy no turn reuses any more is deleted once it has been idle this long.
+# Retain idle copies for at least a day, or the route's cold bound if it is longer.
 _PRUNE_IDLE_SECONDS = 24 * 3600
 
 
@@ -41,6 +42,8 @@ class ConversationRef:
 
     compaction: tuple[str | None, str | None]
     snapshot: Path
+    cache_policy: PromptCachePolicy = FIXED_5M_PROMPT_CACHE
+    route_key: str = ""
 
 
 def entrypoint_snapshot_path(database: Path, session_id: str) -> Path:
@@ -54,7 +57,7 @@ def entrypoint_snapshot_path(database: Path, session_id: str) -> Path:
 
 
 def stamp_entrypoint_snapshot(path: Path, *, now: float) -> None:
-    """Record a model request at ``now`` of a turn that took the copy ``path`` keeps, which warms its cache.
+    """Record a completed model request that sent the copy ``path`` keeps.
 
     A request that sent another preamble must not, such as a scheduled turn's or a resumed run's, whose copy a
     later turn may have replaced: it would keep a copy whose cache is gone from loading the file again.
@@ -84,12 +87,15 @@ def _kept_preamble(
     """Return the preamble the conversation's file keeps when this turn may reuse it, else None."""
     path = conversation.snapshot
     try:
-        idle = now - path.stat().st_mtime
-        source, preamble, body, summary, checkpoint, kept_frame, kept_lines = json.loads(path.read_text("utf-8"))
+        cache = assess_idle_prompt_cache(conversation.cache_policy, last_touched_at=path.stat().st_mtime, now=now)
+        source, preamble, body, summary, checkpoint, kept_frame, kept_lines, route_key, _ = json.loads(
+            path.read_text("utf-8"),
+        )
     except (OSError, ValueError, TypeError):
         return None
     reusable = (
-        idle < PROMPT_CACHE_IDLE_SECONDS
+        cache.should_preserve_prefix
+        and route_key == conversation.route_key
         and source == str(source_path)
         and (summary, checkpoint) == conversation.compaction
         and kept_frame == frame
@@ -100,6 +106,18 @@ def _kept_preamble(
         )
     )
     return str(preamble) if reusable else None
+
+
+def _prunable(path: Path, now: float) -> bool:
+    """Use the idle copy's own retention, not that of the route doing the cleanup."""
+    idle = now - path.stat().st_mtime
+    if idle < _PRUNE_IDLE_SECONDS:
+        return False
+    try:
+        cold_ttl = json.loads(path.read_text("utf-8"))[-1]
+    except (ValueError, TypeError, KeyError, IndexError):
+        return True
+    return not isinstance(cold_ttl, (int, float)) or not isfinite(cold_ttl) or idle >= cold_ttl
 
 
 def stable_entrypoint_preamble(
@@ -133,12 +151,21 @@ def stable_entrypoint_preamble(
     try:
         with advisory_file_lock(path.parent / ".lock"):
             for other in path.parent.glob("*.json"):
-                if now - other.stat().st_mtime >= _PRUNE_IDLE_SECONDS:
+                if other != path and _prunable(other, now):
                     other.unlink()
             if (kept := _kept_preamble(conversation, source_path, fresh_body, frame, lines, now)) is None:
-                row = [str(source_path), fresh_preamble, fresh_body, *conversation.compaction, frame, lines]
+                row = [
+                    str(source_path),
+                    fresh_preamble,
+                    fresh_body,
+                    *conversation.compaction,
+                    frame,
+                    lines,
+                    conversation.route_key,
+                    conversation.cache_policy.cold_ttl_seconds,
+                ]
                 write_text_atomic(path, json.dumps(row))
-            os.utime(path, (now, now))
+                os.utime(path, (now, now))
     except OSError:
         return fresh_preamble
     return fresh_preamble if kept is None else kept

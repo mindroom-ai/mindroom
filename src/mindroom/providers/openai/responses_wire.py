@@ -484,7 +484,7 @@ def responses_request_kwargs(
         _codex_params(params, settings, wire)
     formatted_input = responses_input(
         replay,
-        cache_system_prompt=settings.cache_system_prompt,
+        cache_system_prompt=settings.cache_system_prompt and request.overrides.prompt_cache,
         explicit_breakpoint=wire.explicit_breakpoint,
         provider=provider,
     )

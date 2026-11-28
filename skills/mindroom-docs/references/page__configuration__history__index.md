@@ -18,7 +18,7 @@ An agent or team that leaves both `num_history_runs` and `num_history_messages` 
 History replay is unlimited only when the inherited values are also `null`.
 Each turn's context, such as retrieved memories, `persist=False` enrichment, and the note telling the agent how a tool approval was decided, replays with that turn until compaction, except under `num_history_messages`, which counts and replays only conversation messages.
 Text compaction summaries leave that context out, while a [native compaction](#native-compaction) summary can include it, and so can a later text summary that starts from a Claude checkpoint.
-Tool results replay unchanged.
+Tool results replay unchanged unless [large earlier results are pruned](#compacted-history-and-redaction).
 
 ## Context Window
 
@@ -105,6 +105,9 @@ Subagents and replies resuming after a tool approval compact the conversation li
 ### Compacted history and redaction
 
 Text compaction keeps every run in the conversation database and replays a merged summary in place of the older ones.
+On a cold turn or to avoid compaction, MindRoom may replay large earlier tool results as short notices instead of their full text.
+The original results remain in stored history, and a notice for saved output still names the file.
+
 Compaction deletes no stored history; only Matrix redaction, regenerating an edited message, and conversation deletion remove runs.
 Redacting a message, including one the agent never answered, removes the first stored run that read, answered, or wrote it, and every later run, from an agent's or team's history before that agent or team next replies in the conversation (for a private agent, its next reply to that requester).
 Until then the text stays in local storage; a reply that continues after a tool approval, and a voice-call reply, do not remove it first.

@@ -83,6 +83,7 @@ class ChatSettings:
     models: list[str] | None = None
     cache_system_prompt: bool = True
     extended_cache_time: bool = True
+    prompt_cache_retention: str | None = None
     # DeepSeek thinking mode.
     use_thinking: bool = True
     # Kimi Code login.
@@ -117,6 +118,7 @@ class ChatSettings:
             "service_tier": self.service_tier,
             "repetition_penalty": self.repetition_penalty,
             "top_k": self.top_k,
+            "prompt_cache_retention": self.prompt_cache_retention,
         }
 
 
@@ -146,6 +148,7 @@ class ResponsesSettings:
     request_params: dict[str, Any] | None = None
     # Mark the stable system message, the first, with an explicit prompt-cache breakpoint where the route takes one.
     cache_system_prompt: bool = True
+    prompt_cache_retention: str | None = None
     # Client parameters.
     api_key: str | None = field(default=None, metadata=SECRET)
     organization: str | None = None
@@ -168,6 +171,7 @@ class ResponsesSettings:
         return {
             "include": self.include,
             "max_output_tokens": self.max_output_tokens,
+            "prompt_cache_retention": self.prompt_cache_retention,
             "max_tool_calls": self.max_tool_calls,
             "metadata": self.metadata,
             "parallel_tool_calls": self.parallel_tool_calls,
@@ -183,11 +187,18 @@ class ResponsesSettings:
 
 
 # Each route accepts the request fields its API takes and the settings the wire or client reads otherwise.
-CHAT_FIELDS = _CLIENT_FIELDS | {*ChatSettings().request_fields(), "strict_output", "request_params"} - {
+CHAT_FIELDS = _CLIENT_FIELDS | {
+    *ChatSettings().request_fields(),
+    "strict_output",
+    "request_params",
+    "cache_system_prompt",
+} - {
+    "prompt_cache_retention",
     "repetition_penalty",
     "top_k",
 }
 GROQ_FIELDS = _CLIENT_FIELDS - {"organization"} | {
+    "cache_system_prompt",
     "frequency_penalty",
     "logit_bias",
     "logprobs",
@@ -204,6 +215,7 @@ GROQ_FIELDS = _CLIENT_FIELDS - {"organization"} | {
     "request_params",
 }
 CEREBRAS_FIELDS = _CLIENT_FIELDS - {"organization"} | {
+    "cache_system_prompt",
     "max_completion_tokens",
     "repetition_penalty",
     "temperature",

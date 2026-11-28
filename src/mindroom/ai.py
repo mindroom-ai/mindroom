@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
@@ -30,6 +31,7 @@ from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.approval.resume import resume_from_session
 from mindroom.budgets.pricing import model_prices
 from mindroom.config.resolution import memory_backend as agent_memory_backend
+from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import delegation_call_job, drive_delegation_stream
 from mindroom.delegation.lifecycle import (
@@ -60,8 +62,10 @@ from mindroom.hooks import (
 )
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import ReasoningDelta, RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, stable_serialize
+from mindroom.llm.prompt_cache import PromptCachePolicy
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
+from mindroom.llm.request_identity import cache_routing_digest
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.logging_config import get_logger
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks
@@ -76,6 +80,7 @@ from mindroom.memory import (
 from mindroom.metadata_merge import deep_merge_metadata
 from mindroom.pre_model_preparation import build_agent_off_loop, prepare_prompt_branches
 from mindroom.providers import registry as provider_registry
+from mindroom.providers.names import ROUTE_PROVIDERS
 from mindroom.providers.pipeline.prompt_hold import prompt_hold_path
 from mindroom.redaction import redact_sensitive_text
 from mindroom.response_turn import (
@@ -587,6 +592,7 @@ def _agent_loop_hooks(
             checkpoints=not ctx.inline_tools,
             memory_copy=prepared.memory_copy,
             history_inputs=prepared.prepared_history.resolved_inputs,
+            allow_tool_output_pruning=prepared.prepared_history.allow_tool_output_pruning,
             on_usage_updated=on_usage_updated,
         ),
         participation=ctx.participation,
@@ -757,6 +763,8 @@ def _memory_conversation(
     ctx: ResponseTurnContext,
     config: Config,
     scope_context: ScopeSessionContext | None,
+    *,
+    provider: ModelProvider,
 ) -> ConversationRef | None:
     """Name the conversation whose cached system prompt the turn's inlined MEMORY.md should keep unchanged.
 
@@ -767,8 +775,14 @@ def _memory_conversation(
     that stores no run (``usage_kind``), as its later turns replay none of its memory writes.
     The copy lies beside the conversation's database, so in a private agent's own state root.
     """
+    policy = provider.capabilities.prompt_cache
+    identity = provider.identity
+    if policy is None and identity.provider in {"claude_code", ROUTE_PROVIDERS["claude_code"]}:
+        # A stable system prompt can continue the live CLI process, even though the route cannot fork a prompt cache.
+        policy = PromptCachePolicy(warm_ttl_seconds=240.0, cold_ttl_seconds=CLAUDE_CODE_PARKED_TTL_SECONDS)
     if (
-        ctx.worker_sandbox is not None
+        policy is None
+        or ctx.worker_sandbox is not None
         or ctx.persona is not None
         or ctx.agent_mode == "minimal"
         or ctx.scheduled_history_budget is not None
@@ -782,9 +796,12 @@ def _memory_conversation(
         return None
     session = scope_context.session
     compaction = compaction_marker(session) if session is not None else (None, None)
+    route = (identity.id, identity.provider, identity.endpoint, cache_routing_digest(provider.model_params))
     return ConversationRef(
         compaction,
         entrypoint_snapshot_path(scope_context.storage.path, scope_context.session_id),
+        cache_policy=policy,
+        route_key=hashlib.sha256(stable_serialize(route).encode()).hexdigest(),
     )
 
 
@@ -845,7 +862,7 @@ async def _system_messages_after_compaction(
     That compaction already changes the request after the system prompt, so reloading here costs nothing, while
     waiting for the next turn would make it miss the cache on the whole compacted history.
     """
-    compacted = _memory_conversation(ctx, config, scope_context)
+    compacted = _memory_conversation(ctx, config, scope_context, provider=build.spec.model)
     if compacted is None or compacted == conversation:
         return system_messages
     fresh = await conversation_entrypoint_preamble(
@@ -952,7 +969,7 @@ async def _prepare_agent_and_prompt(
         return runtime_model, _with_prompt_hold(ctx, build, scope_context)
 
     memory_backend = agent_memory_backend(config, agent_name)
-    memory_conversation = _memory_conversation(ctx, config, scope_context)
+    memory_conversation = _memory_conversation(ctx, config, scope_context, provider=provider)
     parallel_branches = memory_backend == "mem0"
     serial_reason: str | None = None
     if memory_backend == "file":

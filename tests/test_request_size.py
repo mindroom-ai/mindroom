@@ -15,6 +15,7 @@ import pytest
 
 from mindroom.config.main import Config
 from mindroom.history.request_size import RequestSize, request_sizer
+from mindroom.history.summary_fork import SummaryFork, prepare_fork_request
 from mindroom.llm.media import Audio, File, Image
 from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
 from mindroom.llm.provider import (
@@ -304,9 +305,19 @@ def test_answered_audio_does_not_anchor_follow_up_sizing_on_audio_capable_routes
     tool_1 = Message(role="tool", tool_call_id="call_1", content="ok")
     req_2 = replace(req_1, messages=(*req_1.messages, asst_1, tool_1))
 
-    # First turn with no earlier answer: skips audio-inclusive asst_1 and estimates without audio allowance.
-    assert _sized(tmp_path, model, req_2) == RequestSize(model.request_tokens(req_2), reported=False)
-    assert model.request_tokens(req_2) < 5_000
+    # The transcript identity still matches, but the model no longer gets the audio it originally answered.
+    sizer = request_sizer(model, _config(tmp_path), "default")
+    now = float(asst_1.created_at)
+    size = sizer.size(req_2, now=now)
+    assert size == RequestSize(model.request_tokens(req_2), reported=False)
+    assert size.tokens < 5_000
+    assert not size.cache.is_warm
+    assert size.cache.reason == "prefix_unverified"
+    fork = SummaryFork(sizer=sizer, request=req_2, context_window=48_000, reserve_tokens=500, mid_turn=False)
+    assert prepare_fork_request(fork, summary_prompt="Summarize", summary_model_identity=model.identity, now=now) == (
+        None,
+        "prefix_not_anchored",
+    )
 
     # Request 3 anchors on asst_2 (which answered the audio-omitted request 2).
     asst_2 = _answered(model, req_2, "Calling tool 2", reported=61)

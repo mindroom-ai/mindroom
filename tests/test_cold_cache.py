@@ -205,8 +205,10 @@ async def _select(
     context: tuple[JudgmentMessage, ...] | None = (),
     prompt: str = "What time is it in Tokyo?",
     cold_cache: dict[str, Any] | None = None,
+    model_settings: dict[str, Any] | None = None,
 ) -> str:
     config = _config(cold_cache or {})
+    config.models["opus"].extra_kwargs = model_settings
     monkeypatch.setattr("mindroom.judgment.cold_cache.create_judgment_evaluator", lambda *_args, **_kwargs: judge)
     settings = config.agents["assistant"].cold_cache
     assert settings is not None
@@ -226,7 +228,13 @@ async def _select(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("idle_seconds", "cold_cache", "reason"),
-    [(None, {}, "no_earlier_reply"), (3599, {}, "warm"), (600, {"idle_seconds": 900}, "warm")],
+    [
+        (None, {}, "no_earlier_reply"),
+        (3599, {}, "expiring"),
+        (3899, {}, "expiring"),
+        (-1, {}, "clock_skew"),
+        (600, {"idle_seconds": 900}, "warm"),
+    ],
 )
 async def test_select_without_a_cold_cache_skips_judgment(
     tmp_path: Path,
@@ -242,6 +250,51 @@ async def test_select_without_a_cold_cache_skips_judgment(
     assert chosen == "opus"
     assert judge.requests == []
     assert [log["reason"] for log in logs if log["event"] == "Cold cache model selected"] == [reason]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("settings", "operator", "threshold"),
+    [
+        ({}, {}, 3900),
+        ({"extended_cache_time": False}, {}, 360),
+        ({"cache_system_prompt": False}, {}, 3600),
+        ({"cache_system_prompt": False}, {"idle_seconds": 90}, 90),
+    ],
+)
+async def test_the_effective_cold_bound_controls_the_judgment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settings: dict[str, Any],
+    operator: dict[str, Any],
+    threshold: int,
+) -> None:
+    """Use the route's upper bound unless the operator supplies an explicit threshold."""
+    judge = _FakeJudge()
+    assert (
+        await _select(
+            tmp_path,
+            monkeypatch,
+            judge,
+            idle_seconds=threshold - 1,
+            cold_cache=operator,
+            model_settings=settings,
+        )
+        == "opus"
+    )
+    assert not judge.requests
+    assert (
+        await _select(
+            tmp_path,
+            monkeypatch,
+            judge,
+            idle_seconds=threshold,
+            cold_cache=operator,
+            model_settings=settings,
+        )
+        == "haiku"
+    )
+    assert len(judge.requests) == 1
 
 
 @pytest.mark.asyncio

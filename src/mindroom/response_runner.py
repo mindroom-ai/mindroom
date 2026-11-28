@@ -2581,6 +2581,7 @@ class ResponseRunner:
             agent_name=self.deps.agent_name,
             agent_model=resolved_model,
             cheap_model=cheap_model,
+            # The run's stored session is loaded later, after the model is selected.
             idle_seconds=idle_seconds_before_turn(
                 request.thread_history,
                 agent_user_id=self.deps.matrix_full_id,

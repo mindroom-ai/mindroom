@@ -14,10 +14,12 @@ from typing import TYPE_CHECKING
 from mindroom.history.message_content import project_history_media_for_replay, with_tool_calls
 from mindroom.history.run_visibility import replays_in_scope
 from mindroom.history.summary_message import compaction_summary_message, is_scope_summary, summary_follows
+from mindroom.history.tool_pruning import apply_pruned_tool_outputs
+from mindroom.history.types import history_scope_state_from_metadata
 from mindroom.llm.messages import is_queued_notice_message
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
 
     from mindroom.history.types import HistoryScope, ResolvedHistorySettings, ResolvedReplayPlan, ScopeSummary
     from mindroom.llm.messages import Message
@@ -54,6 +56,7 @@ def scope_history_messages(
     num_history_runs: int | None,
     num_history_messages: int | None,
     max_tool_calls_from_history: int | None,
+    pruned_tool_outputs: Mapping[str, int] | None = None,
 ) -> list[Message]:
     """Return the stored history one request of ``scope`` replays, oldest first.
 
@@ -77,6 +80,8 @@ def scope_history_messages(
         newest = conversation[-num_history_messages:] if num_history_messages > 0 else []
         selected = list(dropwhile(lambda message: message.role == "tool", newest))
     history = [_history_copy(message) for message in selected]
+    if pruned_tool_outputs:
+        history = apply_pruned_tool_outputs(history, pruned_tool_outputs)
     if max_tool_calls_from_history is not None:
         history = filter_tool_calls(history, max_tool_calls_from_history)
     return project_history_media_for_replay(history)
@@ -100,6 +105,7 @@ def replayed_history(
         num_history_runs=plan.num_history_runs,
         num_history_messages=plan.num_history_messages,
         max_tool_calls_from_history=settings.max_tool_calls_from_history,
+        pruned_tool_outputs=history_scope_state_from_metadata(session.metadata).pruned_tool_output_map(),
     )
     return history, session.summary
 

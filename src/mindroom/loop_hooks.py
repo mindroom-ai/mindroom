@@ -29,7 +29,7 @@ from mindroom.agent_loop.output_limit import output_limit_policy
 from mindroom.agent_loop.tools import failed_answer
 from mindroom.approval.receipt import approval_receipt_hook
 from mindroom.delegation.lifecycle import child_usage_hook
-from mindroom.history.message_content import prune_in_turn_tool_images
+from mindroom.history.message_content import has_in_turn_fallback, prune_in_turn_tool_images
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
 from mindroom.history.run_checkpoint import checkpoint_hooks
@@ -59,7 +59,7 @@ if TYPE_CHECKING:
         ResolvedReplayPlan,
     )
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import ModelProvider, StopReason
+    from mindroom.llm.provider import ModelProvider, ModelRequest, StopReason
     from mindroom.participation import ParticipationGate
     from mindroom.run_storage import RunStorage
     from mindroom.skill_learning.capture import SkillReviewCapture
@@ -95,6 +95,7 @@ class HookTurn:
     memory_copy: Path | None = None
     history_inputs: HistoryPreparationInputs | None = None
     on_usage_updated: TurnProgressHook | None = None
+    allow_tool_output_pruning: bool = True
 
 
 def agent_loop_hooks(
@@ -111,9 +112,8 @@ def agent_loop_hooks(
     The run compacts as its build's agent, and a top-level agent hears of its ended jobs. ``queued_notices`` is off
     for a team member, whose leader owns the turn's notices; ``steering`` is on for a run that owns its reply, which a
     completed batch then ends for a steering message, and off for a delegated child, whose owner it leaves that to.
-    ``skill_review_capture`` records the run's final request. Every request of a run whose turn sends its
-    conversation's MEMORY.md copy (``turn.memory_copy``) restarts the idle time after which the conversation loads
-    the file again.
+    ``skill_review_capture`` records the run's final request. A completed request that sent the conversation's
+    MEMORY.md copy (``turn.memory_copy``) restarts the idle time before the conversation loads the file again.
     """
     jobs = build.tool_jobs
     agent_name = build.spec.id
@@ -139,12 +139,15 @@ def agent_loop_hooks(
     if memory_copy is None:
         return hooks
 
-    async def stamp_request(_state: LoopState) -> SendRequest:
-        """Stamp the conversation's prompt cache as read now; last, so only for a request that is sent."""
-        await asyncio.to_thread(stamp_entrypoint_snapshot, memory_copy, now=time.time())
-        return SendRequest()
+    async def stamp_turn(_state: LoopState, request: ModelRequest, message: Message) -> None:
+        if (
+            request.overrides.prompt_cache
+            and not message.meta.attempt_rewritten
+            and message.meta.fallback_model is None
+        ):
+            await asyncio.to_thread(stamp_entrypoint_snapshot, memory_copy, now=time.time())
 
-    return replace(hooks, before_request=(*hooks.before_request, stamp_request))
+    return replace(hooks, after_turn=(*hooks.after_turn, stamp_turn))
 
 
 def leader_loop_hooks(
@@ -225,6 +228,7 @@ def _loop_hooks(
             lifecycle=turn.lifecycle,
             turn_recorder=turn.turn_recorder,
             inputs=turn.history_inputs,
+            allow_tool_output_pruning=turn.allow_tool_output_pruning,
         ),
     )
     checkpoint = checkpoint_hooks(turn.storage, on_saved=acknowledge_saved_run) if turn.checkpoints else None
@@ -263,14 +267,6 @@ def _loop_hooks(
     )
 
 
-def _has_in_turn_fallback(messages: Sequence[Message]) -> bool:
-    """Return whether a fallback model already answered inside the current turn."""
-    return any(
-        not message.from_history and message.role == "assistant" and message.meta.fallback_model is not None
-        for message in messages
-    )
-
-
 def _prune_in_turn_tool_images_hook(model: ModelProvider) -> BeforeRequestHook:
     """Return a pre-request hook that batch-prunes older seen in-turn tool images.
 
@@ -281,7 +277,7 @@ def _prune_in_turn_tool_images_hook(model: ModelProvider) -> BeforeRequestHook:
 
     async def prune(state: LoopState) -> SendRequest:
         strict_thinking_prefix = model.capabilities.strict_thinking_prefix
-        if (strict_thinking_prefix is not None and strict_thinking_prefix(state.request())) or _has_in_turn_fallback(
+        if (strict_thinking_prefix is not None and strict_thinking_prefix(state.request())) or has_in_turn_fallback(
             state.messages,
         ):
             return SendRequest()

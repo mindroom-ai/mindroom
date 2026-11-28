@@ -33,7 +33,7 @@ from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND, ScheduledHisto
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.final_delivery import AwaitingApproval, Cancelled, Completed, FinalDeliveryOutcome
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
-from mindroom.history.storage import new_scope_session
+from mindroom.history.storage import new_scope_session, read_scope_state
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import CompactionOutcome, HistoryScope
 from mindroom.hooks import (
@@ -103,7 +103,7 @@ from tests.conftest import (
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
-from tests.history_helpers import RecordingCompactionLifecycle
+from tests.history_helpers import RecordingCompactionLifecycle, SummaryCalls
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import streamed_answer
 from tests.scripted_agent_helpers import (
@@ -1657,6 +1657,61 @@ async def test_mid_turn_compaction_folds_into_the_scope_only_when_the_turn_repla
     assert storage.scope == HistoryScope(kind="agent", scope_id="assistant")
     plan = bound["replay_plan"]
     assert (plan is not None and plan.add_history_to_context) is replays_history
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("probe")
+async def test_a_scheduled_tool_loop_does_not_prune_scope_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A positive history_limit still replays old tools but cannot mark them omitted for later replies."""
+    old = "older evidence " * 480
+    live = "live tool output " * 1150
+
+    def touch(self: _ProbeToolkit, label: str) -> str:  # noqa: ARG001
+        """Return tool evidence without also embedding it in the call arguments."""
+        return {"old": old, "live": live, "tail": "Keep this"}[label]
+
+    monkeypatch.setattr(_ProbeToolkit, "touch", touch)
+    reply = _reply(
+        tmp_path,
+        monkeypatch,
+        [
+            calls(tool_call("touch", "old", label="old"), tool_call("touch", "tail", label="tail")),
+            answer("Read it."),
+            calls(tool_call("touch", "live", label="live")),
+            answer("Scheduled work done."),
+            answer("Normal reply."),
+        ],
+        context_window=6500,
+    )
+    reply.model.capabilities = Capabilities(native_compaction=True, prompt_cache=None)
+    reply.model.native_history_route = _NativeRoute()
+    reply.config.defaults.compaction = CompactionConfig(threshold_tokens=5300, reserve_tokens=500)
+    # Let a normal text fold try, but don't let it legitimately replace the history this test inspects.
+    fold = SummaryCalls(fail=True)
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", fold)
+    await _respond(reply)
+    budget = ScheduledHistoryBudget(limit=10, source_event_id=EVENT_ID)
+    await _respond(reply, prompt="Scheduled work", run_id="scheduled", scheduled_history_budget=budget)
+
+    opening, pressured = reply.model.requests[2:4]
+    assert any(m.tool_call_id == "old" and m.content == old for m in opening.messages)
+    assert all(req.native_compaction is None for req in (opening, pressured))
+    saved = reply.storage.load_session(SESSION_ID)
+    assert saved is not None
+    assert not read_scope_state(saved).pruned_tool_outputs
+    assert reply.model.request_tokens(opening) <= 6000 < reply.model.request_tokens(pressured)
+    assert len(fold.inputs) == 1
+    assert any(m.tool_call_id == "live" and m.content == live for m in pressured.messages)
+
+    # Give the normal turn room for both full tool outputs; check eligibility, not automatic folding at that limit.
+    reply.config.models["default"].context_window = 12_000
+    await _respond(reply, prompt="Continue", run_id="normal")
+    normal = reply.model.requests[-1]
+    assert any(m.tool_call_id == "old" and m.content == old for m in normal.messages)
+    assert normal.native_compaction is not None
 
 
 @pytest.mark.asyncio

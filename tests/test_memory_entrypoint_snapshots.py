@@ -6,11 +6,12 @@ from pathlib import Path
 
 import pytest
 
-from mindroom.constants import PROMPT_CACHE_IDLE_SECONDS as HOUR
+from mindroom.llm.prompt_cache import FIXED_5M_PROMPT_CACHE, PromptCachePolicy
 from mindroom.memory import ConversationRef, entrypoint_snapshot_path
 from mindroom.memory import _entrypoint_snapshots as snapshots
 
 MEMORY = Path("/workspace/MEMORY.md")
+HOUR = 3600
 
 
 @pytest.fixture(autouse=True)
@@ -33,13 +34,15 @@ def _preamble(
     root: str = "agent",
     frame: tuple[str, ...] = ("header",),
     capped: bool = False,
+    route_key: str = "",
+    cache_policy: PromptCachePolicy = FIXED_5M_PROMPT_CACHE,
 ) -> str:
     """Return the preamble sent for a file whose inlined text is ``text``; the preamble names that text.
 
     Its body is ``text`` under the ``frame`` prompts, and a ``capped`` file withheld lines to fit its preload limit.
     """
     return snapshots.stable_entrypoint_preamble(
-        ConversationRef((summary, None), _snapshot(session, root)),
+        ConversationRef((summary, None), _snapshot(session, root), route_key=route_key, cache_policy=cache_policy),
         path,
         "\n".join((*frame, text)) if text else "",
         f"preamble of {text!r}",
@@ -49,12 +52,18 @@ def _preamble(
     )
 
 
-def test_active_conversation_keeps_its_preamble_while_entries_are_added() -> None:
-    """A memory added mid-conversation must not change the system prompt its cached requests share."""
+def test_reading_a_copy_in_the_twilight_zone_does_not_restart_its_idle_time() -> None:
+    """A subsequent failed or silent turn must not keep an abandoned cache around."""
     assert _preamble("a", now=0) == "preamble of 'a'"
-    assert _preamble("a\nb", now=3000) == "preamble of 'a'"
-    # Each turn starts the idle window again.
-    assert _preamble("a\nb\nc", now=6000) == "preamble of 'a'"
+    assert _preamble("a\nb", now=300) == "preamble of 'a'"
+    assert _snapshot().stat().st_mtime == 0
+    assert _preamble("a\nb\nc", now=360) == "preamble of 'a\\nb\\nc'"
+
+
+def test_route_change_reloads_the_memory_without_waiting_for_expiry() -> None:
+    """A warm snapshot is local to its route, not just its session."""
+    _preamble("a", route_key="first route")
+    assert _preamble("a\nb", route_key="second route") == "preamble of 'a\\nb'"
 
 
 def test_edited_or_deleted_lines_load_the_file_again() -> None:
@@ -137,7 +146,7 @@ def test_a_request_that_sent_the_copy_starts_its_idle_time_again() -> None:
     """A long turn reads the cache on each request, so its conversation stays warm past the turn's start."""
     _preamble("a", now=0)
     snapshots.stamp_entrypoint_snapshot(_snapshot(), now=3000)
-    assert _preamble("a\nb", now=3000 + HOUR - 1) == "preamble of 'a'"
+    assert _preamble("a\nb", now=3000 + FIXED_5M_PROMPT_CACHE.cold_ttl_seconds - 1) == "preamble of 'a'"
     # A request of a conversation that keeps no copy has nothing to stamp.
     snapshots.stamp_entrypoint_snapshot(_snapshot("unknown"), now=0)
     assert not _snapshot("unknown").exists()
@@ -169,6 +178,16 @@ def test_copies_idle_for_a_day_are_deleted() -> None:
     assert _preamble("a\nb", session="old", now=2 * HOUR) == "preamble of 'a\\nb'"
     _preamble("a", session="new", now=30 * HOUR)
     assert list(_snapshot().parent.glob("*.json")) == [_snapshot("new")]
+
+
+def test_another_route_does_not_prune_a_snapshot_before_its_cold_bound() -> None:
+    """A 24-hour route can still be in its twilight zone when shorter routes sweep old files."""
+    policy = PromptCachePolicy.fixed(24 * HOUR)
+    _preamble("a", cache_policy=policy)
+    _preamble("short", session="other", now=24 * HOUR)
+    assert _preamble("a\nb", cache_policy=policy, now=24 * HOUR) == "preamble of 'a'"
+    _preamble("short", session="other", now=policy.cold_ttl_seconds)
+    assert not _snapshot().exists()
 
 
 @pytest.mark.parametrize("content", ["[[", "{}", "null", '["/workspace/MEMORY.md"]'])

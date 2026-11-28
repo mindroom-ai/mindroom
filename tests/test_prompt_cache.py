@@ -1,0 +1,184 @@
+"""A verified prefix proves warmth; coldness must rule out a recent touch even when the prefix changes."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from math import inf, nan
+from typing import cast
+
+import pytest
+
+from mindroom.config.models import ModelConfig
+from mindroom.history.request_size import RequestSizer
+from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.prompt_cache import (
+    ELASTIC_PROMPT_CACHE,
+    FIXED_5M_PROMPT_CACHE,
+    PromptCachePolicy,
+    PromptCacheStatus,
+    assess_idle_prompt_cache,
+    assess_request_prompt_cache,
+    prompt_activity_window,
+)
+from mindroom.llm.provider import ModelRequest, RequestOverrides
+from mindroom.llm.request_identity import cache_routing_digest
+from mindroom.llm.usage import MessageMetrics
+from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
+from tests.fakes.scripted_model import ScriptedModel
+from tests.history_helpers import stamp_request_identity
+
+
+@pytest.mark.parametrize("nominal", [0.0, -1.0, nan, inf])
+def test_fixed_policy_rejects_unusable_retention(nominal: float) -> None:
+    """A fixed policy must have finite, positive bounds."""
+    with pytest.raises(ValueError, match="Prompt-cache TTLs"):
+        PromptCachePolicy.fixed(nominal)
+
+
+@pytest.mark.parametrize(
+    ("now", "status", "reason"),
+    [
+        (1239.0, PromptCacheStatus.WARM, "warm"),
+        (1240.0, PromptCacheStatus.EXPIRING, "expiring"),
+        (1419.0, PromptCacheStatus.EXPIRING, "expiring"),
+        (1420.0, PromptCacheStatus.COLD, "idle_expired"),
+    ],
+)
+def test_warm_and_cold_use_opposite_ends_of_the_activity_window(
+    now: float,
+    status: PromptCacheStatus,
+    reason: str,
+) -> None:
+    """The twilight zone lasts until expiry is certain even for a long-running request."""
+    state = assess_idle_prompt_cache(FIXED_5M_PROMPT_CACHE, earliest_touched_at=1000, last_touched_at=1060, now=now)
+    assert (state.status, state.reason, state.policy) == (status, reason, FIXED_5M_PROMPT_CACHE)
+    assert state.is_warm is (status is PromptCacheStatus.WARM)
+    assert state.is_cold is (status is PromptCacheStatus.COLD)
+    assert state.should_preserve_prefix is not state.is_cold
+
+
+@pytest.mark.parametrize(
+    ("earliest", "latest", "now", "reason"),
+    [
+        (None, None, 1000.0, "missing_timestamp"),
+        (1020.0, 1010.0, 1030.0, "clock_skew"),
+        (None, 1010.0, 1000.0, "clock_skew"),
+        (None, 1010.0, inf, "clock_skew"),
+        (nan, 1010.0, 1020.0, "clock_skew"),
+        (None, -inf, 1000.0, "clock_skew"),
+    ],
+)
+def test_uncertain_time_neither_proves_warmth_nor_allows_mutation(
+    earliest: float | None,
+    latest: float | None,
+    now: float,
+    reason: str,
+) -> None:
+    """Treat missing or implausible clocks conservatively, not as a fresh touch."""
+    state = assess_idle_prompt_cache(
+        FIXED_5M_PROMPT_CACHE,
+        earliest_touched_at=earliest,
+        last_touched_at=latest,
+        now=now,
+    )
+    assert (state.status, state.reason) == (PromptCacheStatus.UNKNOWN, reason)
+    assert (state.is_warm, state.is_cold, state.allows_prefix_mutation) == (False, False, False)
+
+
+@pytest.mark.parametrize("duration", [None, 0.0, -1.0, inf, nan])
+def test_activity_ignores_unusable_durations_but_requires_a_timestamp(duration: float | None) -> None:
+    """Timestamp gives the latest touch even if the duration is missing or invalid."""
+    answer = Message(role="assistant", created_at=42, metrics=MessageMetrics(duration=duration))
+    assert prompt_activity_window(answer) == (42.0, 42.0)
+    for unusable in (None, inf, nan):
+        assert prompt_activity_window(replace(answer, created_at=cast("int", unusable))) is None
+
+
+def _cache_request() -> tuple[ScriptedModel, ModelRequest]:
+    model = ScriptedModel([], model_params={"prompt_cache_key": "mine"})
+    sent = ModelRequest(
+        messages=(Message(role="system", content="Original memory"), Message(role="user", content="Ask")),
+    )
+    provenance = ModelProvenance(model.identity.id, model.identity.provider)
+    answer = Message(role="assistant", created_at=1000, meta=MessageMeta(model=provenance, aggregate_usage=True))
+    stamp_request_identity(answer, model, sent)
+    return model, replace(sent, messages=(*sent.messages, answer))
+
+
+def test_memory_reload_does_not_mask_expiry_and_token_estimates_do_not_mask_warmth() -> None:
+    """A changed system prompt can neither prove a hit nor hide an already-expired cache."""
+    model, request = _cache_request()
+    sizer = RequestSizer(model, "openai")
+    size = sizer.size(request, now=1100)
+    assert not size.reported
+    assert size.cache.status is PromptCacheStatus.WARM
+    changed = replace(request, messages=(Message(role="system", content="Reloaded memory"), *request.messages[1:]))
+    recent = sizer.size(changed, now=1359).cache
+    assert (recent.status, recent.reason) == (PromptCacheStatus.UNKNOWN, "prefix_mismatch")
+    assert recent.should_preserve_prefix
+    idle = sizer.size(changed, now=1360).cache
+    assert (idle.status, idle.reason) == (PromptCacheStatus.COLD, "idle_expired")
+
+
+def test_a_newer_other_route_answer_does_not_erase_recent_activity() -> None:
+    """Scan back to the native replay boundary before deciding it is safe to rewrite the prefix."""
+    model, original = _cache_request()
+    old = original.messages[-1]
+    other = replace(old, created_at=1350, meta=MessageMeta(model=ModelProvenance(model.identity.id, "Elsewhere")))
+    request = replace(original, messages=(*original.messages, other))
+    assert assess_request_prompt_cache(model, request, now=1359).reason == "prefix_unverified"
+    assert assess_request_prompt_cache(model, request, now=1360).reason == "idle_expired"
+    assert assess_request_prompt_cache(model, request, now=1359, boundary=2).reason == "route_mismatch"
+    assert assess_request_prompt_cache(model, request, now=1359, boundary=3).reason == "no_history"
+
+
+def test_cold_safety_scan_uses_the_newest_timestamp_on_matching_routing() -> None:
+    """Out-of-order answers and changed routing keys cannot hide recent activity on this route."""
+    model, original = _cache_request()
+    old = original.messages[-1]
+    recent = replace(old, created_at=1300, meta=replace(old.meta, request_identity=None, attempt_rewritten=True))
+    routing = cache_routing_digest({"prompt_cache_key": "other"})
+    different_key = replace(recent, created_at=1400, meta=replace(recent.meta, cache_routing=routing))
+    request = replace(original, messages=(*original.messages, recent, old, different_key))
+    assert assess_request_prompt_cache(model, request, now=1450).reason == "prefix_unverified"
+    assert assess_request_prompt_cache(model, request, now=1660).reason == "idle_expired"
+    assert assess_request_prompt_cache(model, request, now=1450, boundary=4).reason == "routing_mismatch"
+    assert assess_request_prompt_cache(model, request, now=1200).reason == "clock_skew"
+
+
+def test_an_override_disables_even_an_exact_anchor() -> None:
+    """Disabling the cache allows mutation but isn't evidence of expiration."""
+    model, request = _cache_request()
+    disabled = replace(request, overrides=RequestOverrides(prompt_cache=False))
+    state = assess_request_prompt_cache(model, disabled, now=1100)
+    assert (state.status, state.reason) == (PromptCacheStatus.DISABLED, "override_disabled")
+    assert state.allows_prefix_mutation
+    assert not state.is_cold
+
+
+@pytest.mark.parametrize(
+    ("provider", "extra", "expected"),
+    [
+        ("ollama", {}, FIXED_5M_PROMPT_CACHE),
+        ("ollama", {"keep_alive": 0}, None),
+        ("ollama", {"keep_alive": False}, None),
+        ("ollama", {"keep_alive": True}, None),
+        ("ollama", {"keep_alive": 30, "request_params": {"keep_alive": True}}, None),
+        ("ollama", {"keep_alive": "0"}, None),
+        ("ollama", {"keep_alive": "0s"}, None),
+        ("ollama", {"keep_alive": "-0s"}, None),
+        ("ollama", {"keep_alive": -1}, ELASTIC_PROMPT_CACHE),
+        ("ollama", {"keep_alive": "1h30m"}, PromptCachePolicy.fixed(5400)),
+        ("ollama", {"keep_alive": 60}, PromptCachePolicy.fixed(60)),
+        ("ollama", {"keep_alive": 30, "request_params": {"keep_alive": "0s"}}, None),
+        ("gemini", {}, ELASTIC_PROMPT_CACHE),
+        ("gemini", {"cache_system_prompt": False}, None),
+        ("codex", {"extra_body": {"prompt_cache_retention": "24h"}}, PromptCachePolicy.fixed(86400)),
+        ("synthetic", {}, None),
+    ],
+)
+def test_configured_cache_policy(provider: str, extra: dict[str, object], expected: PromptCachePolicy | None) -> None:
+    """Model config alone is enough to resolve the route policy and explicit overrides."""
+    assert (
+        configured_prompt_cache_policy(ModelConfig(provider=provider, id="test-model", extra_kwargs=extra)) == expected
+    )

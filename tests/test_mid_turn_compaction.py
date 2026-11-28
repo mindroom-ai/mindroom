@@ -30,14 +30,15 @@ from mindroom.custom_tools.compact_context import CompactContextTools
 from mindroom.helper_usage import HelperUsageOwner, helper_usage_owner_context
 from mindroom.history import compaction, mid_turn_compaction
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
-from mindroom.history.replay import configured_replay_plan, estimate_summary_text_tokens
+from mindroom.history.replay import configured_replay_plan, estimate_summary_text_tokens, prompt_visible_history
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
-from mindroom.history.request_messages import TurnMessages, build_request, scope_history_messages
+from mindroom.history.request_messages import TurnMessages, build_request
 from mindroom.history.request_size import RequestSize, RequestSizer
 from mindroom.history.storage import (
     has_queued_force_compaction,
     new_scope_session,
     read_scope_state,
+    update_pruned_tool_outputs,
     with_force_compaction,
 )
 from mindroom.history.summary_message import is_compaction_summary, is_scope_summary, summary_follows
@@ -62,9 +63,11 @@ from mindroom.llm.events import RunFinished
 from mindroom.llm.media import File, Image
 from mindroom.llm.messages import Message, MessageMeta
 from mindroom.llm.provider import (
+    Capabilities,
     ModelRequest,
     NativeCompactionReplay,
     TokenCounter,
+    TurnCompleted,
 )
 from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -95,6 +98,7 @@ from tests.fakes.summary_model import summary_model
 from tests.history_helpers import (
     TEST_AGENT_SCOPE,
     TOOL_RESULT,
+    PruningBudgetModel,
     RecordingCompactionLifecycle,
     SummaryCalls,
     ToolLoopModel,
@@ -241,17 +245,7 @@ async def _run(
         scope=TEST_AGENT_SCOPE,
     )
     settings = agent.config.resolve_scope("test_agent").history_settings
-    history = (
-        scope_history_messages(
-            session.runs,
-            scope=TEST_AGENT_SCOPE,
-            num_history_runs=settings.policy.limit if settings.policy.mode == "runs" else None,
-            num_history_messages=settings.policy.limit if settings.policy.mode == "messages" else None,
-            max_tool_calls_from_history=settings.max_tool_calls_from_history,
-        )
-        if agent.replays_history
-        else []
-    )
+    history = prompt_visible_history(session, settings) if agent.replays_history else []
     compaction_hook = mid_turn_compaction_hook(
         config=agent.config,
         runtime_paths=agent.runtime_paths,
@@ -2123,6 +2117,130 @@ def _compact_context_toolkit(config: Config, runtime_paths: RuntimePaths) -> Ada
 
 def _ping() -> str:
     return "pong"
+
+
+@pytest.fixture
+def guard(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
+    def fail(*_args: object, **_kwargs: object) -> Never:
+        msg = "Cannot write pruning marks"
+        raise sqlite3.OperationalError(msg)
+
+    if request.param == "mark write failure":
+        monkeypatch.setattr(mid_turn_compaction, "update_pruned_tool_outputs", fail)
+    return str(request.param)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "guard",
+    [
+        "",
+        "strict prefix",
+        "in-turn fallback",
+        "explicit compact_context",
+        "reported over limit",
+        "projected media",
+        "mark write failure",
+    ],
+    indirect=True,
+)
+async def test_mid_turn_tier1_prunes_only_stored_results_and_skips_guarded_turns(
+    tmp_path: Path,
+    summary_calls: SummaryCalls,
+    guard: str,
+) -> None:
+    """Fit the next request without summarizing, unless rewriting its prefix is forbidden or compaction requested."""
+    reported = guard == "reported over limit"
+    config, paths = _config(tmp_path, context_window=9500 if reported else 4000)
+    storage = seeded_storage(config, paths)
+    raw = "x" * 2048 if reported else "previous tool evidence " * 438
+    old = _completed_run(
+        "old",
+        messages=[
+            Message(role="user", content="Inspect a file"),
+            Message(role="assistant", tool_calls=[tool_call("read_file", "old-call", path="old.txt")]),
+            Message(
+                role="tool",
+                id="old-result",
+                tool_name="read_file",
+                tool_call_id="old-call",
+                content=raw,
+                images=[Image(content=b"pixels")] if guard == "projected media" else None,
+            ),
+            Message(role="assistant", content="Read it"),
+        ],
+    )
+    tail_call = tool_call("read_file", "tail-call", path="more.txt")
+    old.messages[1].tool_calls.append(tail_call)
+    old.messages.insert(-1, Message(role="tool", tool_name="read_file", tool_call_id="tail-call", content="Keep this"))
+    session = seed_session(storage, _session("session-1", runs=[old]))
+    if not guard:
+        update_pruned_tool_outputs(storage, session=session, add_ids=["already folded"])
+    manual = guard == "explicit compact_context"
+    first = (
+        calls(tool_call("compact_context", "manual"))
+        if manual
+        else calls(
+            tool_call("_ping", "live"),
+            metrics=MessageMetrics(tokens=TokenCounts(input_tokens=10_000)) if reported else None,
+        )
+    )
+    last = first[-1]
+    assert isinstance(last, TurnCompleted)
+    if guard == "in-turn fallback":
+        last.message.meta = replace(last.message.meta, fallback_model="other")
+    strict = (lambda _request: True) if guard == "strict prefix" else None
+    model = (
+        PruningBudgetModel([first, answer("Done")], result_id="old-result")
+        if reported
+        else ScriptedModel([first, answer("Done")], capabilities=Capabilities(strict_thinking_prefix=strict))
+    )
+
+    def add_pressure(state: LoopState) -> None:
+        if model.requests:
+            state.messages.append(Message(role="user", content="New context " * 510, is_turn_context=True))
+
+    lifecycle = RecordingCompactionLifecycle()
+    agent = _Agent(
+        model,
+        config,
+        paths,
+        store=storage,
+        replays_history=True,
+        folds_into_scope=True,
+        tools=[_ping],
+        extra_toolkits=(_compact_context_toolkit(config, paths),) if manual else (),
+        lifecycle=lifecycle,
+        before_request=(_before_each_request(add_pressure),),
+    )
+    hook_context, _ = _observed_compaction_hooks(config, paths)
+    with tool_runtime_context(hook_context):
+        await _run(agent, "Continue the work")
+    saved = storage.load_session("session-1")
+    assert saved is not None
+    after = model.requests[-1].messages
+    if guard == "projected media":
+        assert [(m.content, m.from_history, m.images) for m in model.requests[0].messages if m.id == "old-result"] == [
+            (raw, True, None),
+        ]
+    if guard:
+        assert not read_scope_state(saved).pruned_tool_outputs
+        assert len(summary_calls.inputs) == 1
+        if reported:
+            [start] = (event for event in lifecycle.events if isinstance(event, CompactionLifecycleStart))
+            assert start.before_tokens == 10_203
+        assert any(is_scope_summary(m) for m in after)
+    else:
+        assert not summary_calls.inputs
+        assert not lifecycle.events
+        assert saved.summary is None
+        assert read_scope_state(saved).pruned_tool_output_map() == {"old-result": 1}
+        assert any(
+            m.id == "old-result" and m.get_content_string().startswith("[Earlier tool output omitted") for m in after
+        )
+        assert any(m.tool_call_id == "live" and m.content == "pong" and not m.from_history for m in after)
+        stored = next(m for run in saved.runs for m in run.messages if m.id == "old-result")
+        assert stored.content == raw
 
 
 @pytest.mark.asyncio

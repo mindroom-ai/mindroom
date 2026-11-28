@@ -271,6 +271,7 @@ def _leader_run(
                 lifecycle=compaction_lifecycle,
                 turn_recorder=turn_recorder,
                 history_inputs=history.resolved_inputs,
+                allow_tool_output_pruning=history.allow_tool_output_pruning,
             ),
         ),
         request_template=with_native_history(

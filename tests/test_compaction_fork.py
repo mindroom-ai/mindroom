@@ -61,6 +61,12 @@ from mindroom.llm.errors import (
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.prompt_cache import (
+    ELASTIC_PROMPT_CACHE,
+    EXTENDED_PROMPT_CACHE,
+    FIXED_5M_PROMPT_CACHE,
+    PromptCachePolicy,
+)
 from mindroom.llm.provider import (
     Capabilities,
     ModelIdentity,
@@ -346,7 +352,7 @@ async def test_guidance_retry_stream_skips_retry_when_caller_retries() -> None:
     assert (turn.content, len(retry_inner.requests)) == ("recovered", 2)
 
 
-def test_request_size_exposes_anchor_index_and_answered_at() -> None:
+def test_request_size_exposes_usage_anchor_index() -> None:
     model = ScriptedModel([])
     sizer = RequestSizer(model, "openai")
     first = ModelRequest(messages=(*_SYS, _msg("user", "Hi")))
@@ -356,10 +362,10 @@ def test_request_size_exposes_anchor_index_and_answered_at() -> None:
     )
 
     anchored = sizer.size(later)
-    assert (anchored.reported, anchored.anchor_index, anchored.answered_at) == (True, 2, float(_TS + 123))
+    assert (anchored.reported, anchored.anchor_index) == (True, 2)
     assert anchored == RequestSize(1_200 + model.request_tokens(later, start=2), reported=True)
     unanchored = sizer.size(first)
-    assert (unanchored.reported, unanchored.anchor_index, unanchored.answered_at) == (False, None, None)
+    assert (unanchored.reported, unanchored.anchor_index) == (False, None)
 
 
 def test_execution_plan_exposes_compaction_context_window(tmp_path: Path) -> None:
@@ -451,29 +457,46 @@ async def test_request_compaction_summary_warns_on_usage_error_and_propagates_ti
 @pytest.mark.parametrize(
     ("family", "provider", "model_id", "extra", "api", "expected"),
     [
-        ("anthropic", "anthropic", "claude-sonnet-5", {}, None, 3300.0),
-        ("anthropic", "anthropic", "claude-sonnet-5", {"extended_cache_time": False}, None, 240.0),
+        ("anthropic", "anthropic", "claude-sonnet-5", {}, None, EXTENDED_PROMPT_CACHE),
+        ("anthropic", "anthropic", "claude-sonnet-5", {"extended_cache_time": False}, None, FIXED_5M_PROMPT_CACHE),
         ("anthropic", "anthropic", "claude-sonnet-5", {"cache_system_prompt": False}, None, None),
-        ("openai", "openrouter", "anthropic/claude-sonnet-5", {}, None, 3300.0),
-        ("openai", "openrouter", "~anthropic/claude-sonnet-5", {}, None, 3300.0),
-        ("openai", "openrouter", "anthropic/claude-sonnet-5", {"extended_cache_time": False}, None, 240.0),
+        ("openai", "openrouter", "anthropic/claude-sonnet-5", {}, None, EXTENDED_PROMPT_CACHE),
+        ("openai", "openrouter", "~anthropic/claude-sonnet-5", {}, None, EXTENDED_PROMPT_CACHE),
+        (
+            "openai",
+            "openrouter",
+            "anthropic/claude-sonnet-5",
+            {"extended_cache_time": False},
+            None,
+            FIXED_5M_PROMPT_CACHE,
+        ),
         ("openai", "openrouter", "anthropic/claude-sonnet-5", {"cache_system_prompt": False}, None, None),
-        ("openai", "openrouter", "openai/gpt-5", {}, None, 240.0),
+        ("openai", "openrouter", "openai/gpt-5", {}, None, ELASTIC_PROMPT_CACHE),
         ("openai", "openrouter", "openai/gpt-5", {"cache_system_prompt": False}, None, None),
-        ("openai", "deepseek", "deepseek-chat", {}, None, 240.0),
-        ("openai", "openai", "gpt-5", {}, "responses", 240.0),
+        ("openai", "deepseek", "deepseek-chat", {}, None, ELASTIC_PROMPT_CACHE),
+        ("openai", "openai", "gpt-5", {}, "responses", ELASTIC_PROMPT_CACHE),
+        ("openai", "openai", "gpt-5", {"cache_system_prompt": False}, "chat_completions", None),
+        ("openai", "openai", "gpt-5", {"prompt_cache_retention": "24h"}, "responses", PromptCachePolicy.fixed(86400)),
+        (
+            "openai",
+            "openai",
+            "gpt-5",
+            {"prompt_cache_retention": "24h"},
+            "chat_completions",
+            PromptCachePolicy.fixed(86400),
+        ),
         ("openai", "openai", "gpt-5", {"cache_system_prompt": False}, "responses", None),
         ("claude_code", "claude_code", "claude-sonnet-5", {}, None, None),
     ],
 )
-def test_provider_capabilities_prompt_cache_ttl_seconds(
+def test_provider_capabilities_prompt_cache_policy(
     tmp_path: Path,
     family: str,
     provider: str,
     model_id: str,
     extra: dict[str, Any],
     api: str | None,
-    expected: float | None,
+    expected: PromptCachePolicy | None,
 ) -> None:
     from mindroom.config.models import ModelConfig  # noqa: PLC0415
     from mindroom.providers.claude_code.builder import build_provider as build_claude_code  # noqa: PLC0415
@@ -495,7 +518,7 @@ def test_provider_capabilities_prompt_cache_ttl_seconds(
                 execution_identity=None,
                 auto_install=False,
             )
-    assert built.capabilities.prompt_cache_ttl_seconds == expected
+    assert built.capabilities.prompt_cache == expected
 
 
 def test_prepare_fork_request_happy_path_preserves_prefix_and_pins_hold(tmp_path: Path) -> None:
@@ -524,8 +547,9 @@ def test_prepare_fork_request_gates() -> None:
     _, fork = _warm_fork()
     assert _gate(fork, identity=ModelIdentity(id="other", provider="Synthetic")) == (None, "different_model")
 
-    older_msgs = (*fork.request.messages, _msg("user", "More"), _msg("assistant", "Unanchored"))
-    uncached = ScriptedModel([], capabilities=Capabilities(prompt_cache_ttl_seconds=None))
+    unanchored = Message(role="assistant", content="Unanchored", created_at=_TS + 10)
+    older_msgs = (*fork.request.messages, _msg("user", "More"), unanchored)
+    uncached = ScriptedModel([], capabilities=Capabilities(prompt_cache=None))
     alice_routed = ScriptedModel([], model_params={"prompt_cache_key": "cache-alice", "session_id": "sess-alice"})
     bob_routed = ScriptedModel([], model_params={"prompt_cache_key": "cache-bob", "session_id": "sess-bob"})
     _, alice_fork = _warm_fork(alice_routed)
@@ -542,6 +566,7 @@ def test_prepare_fork_request_gates() -> None:
     )
     for bad_fork, expected in [
         (_warm_fork(uncached)[1], "prompt_cache_disabled"),
+        (_warm_fork(overrides=RequestOverrides(prompt_cache=False))[1], "prompt_cache_disabled"),
         (
             _warm_fork(native_compaction=NativeCompactionReplay(route="r", threshold=50_000))[1],
             "native_compaction_active",
@@ -563,11 +588,22 @@ def test_prepare_fork_request_gates() -> None:
     ext_model = ScriptedModel(
         [],
         identity=ModelIdentity(id="claude-sonnet-5", provider="Anthropic"),
-        capabilities=Capabilities(prompt_cache_ttl_seconds=3300.0),
+        capabilities=Capabilities(prompt_cache=EXTENDED_PROMPT_CACHE),
     )
     _, ext_fork = _warm_fork(ext_model)
     assert _gate(ext_fork, now=_TS + 3299.0)[1] is None
     assert _gate(ext_fork, now=_TS + 3300.0) == (None, "cache_cold")
+
+
+def test_summary_fork_can_reuse_warm_cache_even_with_aggregate_usage() -> None:
+    model, fork = _warm_fork()
+    newest = fork.request.messages[-1]
+    newest.meta = replace(newest.meta, aggregate_usage=True)
+    assert not fork.sizer.size(fork.request, now=_TS + 50).reported
+    assert _gate(fork)[1] is None
+    # It was a long request: the cache could have been touched more than four minutes ago.
+    newest.metrics.duration = 220.0
+    assert _gate(fork, identity=model.identity) == (None, "cache_cold")
 
 
 def test_holds_fold_basis_checks_summary_runs_content_and_digests() -> None:

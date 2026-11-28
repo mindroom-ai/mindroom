@@ -23,7 +23,7 @@ The stage records on each answer the identity of its request as it was sent, so 
 it sizes only a later request sent the same prompt and updates: the file may hold another by then.
 
 The file lies in the agent's state root, so a restart keeps it and one requester's private prompt stays out of
-another's; its modification time is the last request of one of the conversation's own turns.
+another's; its modification time records the last completed request of one of the conversation's own turns.
 """
 
 from __future__ import annotations
@@ -37,14 +37,14 @@ import time
 from contextlib import suppress
 from dataclasses import asdict, replace
 from difflib import SequenceMatcher
-from functools import lru_cache, partial
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.constants import PROMPT_CACHE_IDLE_SECONDS
 from mindroom.file_locks import advisory_file_lock
 from mindroom.llm.messages import Message, MessageMeta, stable_serialize
+from mindroom.llm.prompt_cache import FIXED_24H_PROMPT_CACHE, assess_idle_prompt_cache
 from mindroom.llm.provider import TurnCompleted
-from mindroom.llm.request_identity import message_digest, request_prefixes
+from mindroom.llm.request_identity import cache_routing_digest, message_digest, request_prefixes
 from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.yaml_io import write_text_atomic
@@ -61,8 +61,8 @@ __all__ = ["held_request", "prompt_hold_path", "prompt_hold_stream"]
 type _State = dict[str, Any]
 type _Plan = tuple[Sequence[Message], _State]
 
-# A hold no request continues any more is deleted once it has been idle this long.
-_PRUNE_IDLE_SECONDS = 24 * 3600
+# Sibling routes share this directory; even a shorter route must honor the longest built-in cold bound.
+_PRUNE_IDLE_SECONDS = FIXED_24H_PROMPT_CACHE.cold_ttl_seconds
 # An update longer than this reads better as a new prompt.
 _MAX_UPDATE_CHARS = 8000
 # The unchanged lines an update quotes around each change.
@@ -154,10 +154,16 @@ def _may_stand(messages: Sequence[Message], position: int) -> bool:
     )
 
 
-def _read(path: Path, now: float) -> _State | None:
-    """Return the state ``path`` holds, or None for a missing or unreadable file or one idle past the cache lifetime."""
+def _read(inner: ModelProvider, request: ModelRequest, path: Path, now: float) -> _State | None:
+    """Return the held state while the route could still reuse its prefix."""
     with suppress(OSError, ValueError):
-        if now - path.stat().st_mtime < PROMPT_CACHE_IDLE_SECONDS:
+        cache = assess_idle_prompt_cache(
+            inner.capabilities.prompt_cache,
+            last_touched_at=path.stat().st_mtime,
+            now=now,
+            prompt_cache_override=request.overrides.prompt_cache,
+        )
+        if cache.should_preserve_prefix:
             state = json.loads(path.read_text(encoding="utf-8"))
             return state if isinstance(state, dict) else None
     return None
@@ -221,6 +227,7 @@ def _holds(inner: ModelProvider, request: ModelRequest) -> bool:
     takes = inner.capabilities.system_updates
     return (
         takes is not None
+        and inner.capabilities.prompt_cache is not None
         and request.overrides.prompt_cache
         and bool(system and rest)
         and all(isinstance(message.content, str) for message in system)
@@ -238,7 +245,14 @@ def _plan(inner: ModelProvider, request: ModelRequest, state: _State | None) -> 
     texts = [message.content for message in system]
     # What the wire sends of the tools: a deferred one is left out, or loaded by a search.
     tools = [*map(asdict, request.tools), sorted(request.deferred_tools.names), request.deferred_tools.portable]
-    route = [inner.identity.id, inner.identity.endpoint, hashlib.sha256(stable_serialize(tools).encode()).hexdigest()]
+    identity = inner.identity
+    route = [
+        identity.id,
+        identity.provider,
+        identity.endpoint,
+        cache_routing_digest(inner.model_params),
+        hashlib.sha256(stable_serialize(tools).encode()).hexdigest(),
+    ]
     if state is not None:
         with suppress(KeyError, TypeError, ValueError, IndexError):
             continued = _continued(state, route, system, rest)
@@ -262,7 +276,7 @@ def held_request(inner: ModelProvider, request: ModelRequest, *, pins: bool = Fa
     pin = request.prompt_hold_pin
     if request.prompt_hold is None:
         return request
-    state = pin[0] if pin else _read(request.prompt_hold, time.time())
+    state = pin[0] if pin else _read(inner, request, request.prompt_hold, time.time())
     plan = _plan(inner, request, state) if _holds(inner, request) else None
     sent = replace(request, messages=request.messages if plan is None else plan[0], prompt_hold=None)
     if pin is not None and not pin:
@@ -276,46 +290,67 @@ def held_request(inner: ModelProvider, request: ModelRequest, *, pins: bool = Fa
     return sent
 
 
-def _commit(inner: ModelProvider, request: ModelRequest) -> ModelRequest:
-    """Return ``request`` as it is sent, storing the hold it continues or starts; requests of one agent take turns."""
+def _commit(inner: ModelProvider, request: ModelRequest) -> tuple[ModelRequest, os.stat_result | None]:
+    """Project ``request`` and record its hold, saving updates even if sending the request fails."""
     now = time.time()
     path = request.prompt_hold
     assert path is not None
     sent = replace(request, prompt_hold=None)
     if not _holds(inner, request):
-        return sent
+        return sent, None
+    policy = inner.capabilities.prompt_cache
+    prune_idle_seconds = (
+        max(_PRUNE_IDLE_SECONDS, policy.cold_ttl_seconds) if policy is not None else _PRUNE_IDLE_SECONDS
+    )
     try:
         with advisory_file_lock(path.parent / ".lock"):
             for other in path.parent.glob("*.json"):
                 # A hold a compaction check dropped outside the lock may be gone already.
                 with suppress(FileNotFoundError):
-                    if now - other.stat().st_mtime >= _PRUNE_IDLE_SECONDS:
+                    if now - other.stat().st_mtime >= prune_idle_seconds:
                         other.unlink()
-            state = _read(path, now)
+            state = _read(inner, request, path, now)
             plan = _plan(inner, request, state)
             if plan is None:
-                return sent
+                return sent, None
             if plan[1] != state:
+                old_mtime = path.stat().st_mtime if state is not None else None
                 write_text_atomic(path, json.dumps(plan[1]))
-            else:
-                os.utime(path, (now, now))
+                if old_mtime is not None:
+                    os.utime(path, (old_mtime, old_mtime))
+            version = path.stat()
     except OSError:
-        return sent
-    return replace(sent, messages=plan[0])
+        return sent, None
+    return replace(sent, messages=plan[0]), version
+
+
+def _touch_completed_hold(path: Path, version: os.stat_result) -> None:
+    """Refresh only the hold this request actually sent, not a replacement or an invalidated file."""
+    with suppress(OSError), advisory_file_lock(path.parent / ".lock"):
+        current = path.stat()
+        now = time.time()
+        if current.st_ino == version.st_ino and version.st_mtime_ns <= current.st_mtime_ns and current.st_mtime <= now:
+            os.utime(path, (now, now))
 
 
 async def prompt_hold_stream(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
     """Stream ``request`` with its conversation's held system prompt, which only a request that may write it records."""
     sent = request
-    if request.prompt_hold is not None:
-        send = _commit if request.prompt_hold_pin is None else partial(held_request, pins=True)
-        sent = await asyncio.to_thread(send, inner, request)
+    path = request.prompt_hold
+    version = None
+    if path is not None:
+        if request.prompt_hold_pin is None:
+            sent, version = await asyncio.to_thread(_commit, inner, request)
+        else:
+            sent = await asyncio.to_thread(held_request, inner, request, pins=True)
     events = inner.stream(sent)
     async with closing_async_stream(events):
         async for event in events:
-            if sent is not request and isinstance(event, TurnCompleted):
+            if sent is not request and isinstance(event, TurnCompleted) and not event.message.meta.attempt_rewritten:
+                if path is not None and version is not None:
+                    await asyncio.to_thread(_touch_completed_hold, path, version)
                 # The identity of the request as it was sent, which reading the hold again would not surely give.
                 identity = (await asyncio.to_thread(_identities, inner, request, sent))[-1]
-                if identity is not None and not event.message.meta.attempt_rewritten:
+                if identity is not None:
                     event.message.meta = replace(event.message.meta, request_identity=identity)
             yield event

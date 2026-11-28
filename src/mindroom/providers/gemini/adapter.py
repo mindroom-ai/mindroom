@@ -46,6 +46,7 @@ from mindroom.providers.gemini.wire import (
 )
 from mindroom.providers.google_adc import with_runtime_application_credentials
 from mindroom.providers.identity import model_identity
+from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.providers.tool_policy import disables_tools
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import route_context_key, route_request_tokens
@@ -381,6 +382,7 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Ge
     return GeminiProvider(
         identity=model_identity(model_config),
         capabilities=Capabilities(
+            prompt_cache=configured_prompt_cache_policy(model_config),
             structured_output="native",
             # Gemini fetches Cloud Storage and HTTPS files and video links itself.
             url_media=frozenset({"file", "video"}),

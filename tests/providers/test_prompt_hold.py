@@ -12,7 +12,11 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from mindroom.history.request_size import RequestSize, RequestSizer
+from mindroom.history.runtime import _sized_without_held_updates
+from mindroom.history.types import CompactionDecision
 from mindroom.llm.messages import EMPTY_META, Message, MessageMeta
+from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE, FIXED_24H_PROMPT_CACHE
 from mindroom.llm.provider import (
     Capabilities,
     DeferredTools,
@@ -731,6 +735,28 @@ async def test_a_request_is_sized_and_identified_as_it_is_sent(conversation: _Co
     assert provider.context_key(conversation.request(third)) == model.context_key(sent_third) != held_key
 
 
+@pytest.mark.asyncio
+async def test_dropping_a_hold_preserves_reported_sizing_but_not_its_anchor(conversation: _Conversation) -> None:
+    """Subtract the added update tokens from the reported baseline, not from a fresh estimate."""
+    first = [*_system(_A), _user("one")]
+    await conversation.send(first)
+    request = conversation.request([*_system(_B), *first[2:], _answer(), _user("two")])
+    sizer = RequestSizer(_held(conversation.model), None)
+    local = sizer.model.request_tokens(replace(request, prompt_hold=None))
+    held = sizer.model.request_tokens(request)
+    assert held > local
+    size = RequestSize(held + 1000, reported=True, anchor_index=3)
+
+    def decide(*, request_tokens: int) -> CompactionDecision:
+        return CompactionDecision(mode="none", reason="auto_disabled", request_tokens=request_tokens)
+
+    fresh, decision = await _sized_without_held_updates(sizer, request, size, decide, local + 1000)
+    assert fresh == RequestSize(local + 1000, reported=True)
+    assert (fresh.anchor_index, fresh.cache.reason) == (None, "prefix_mismatch")
+    assert decision.request_tokens == fresh.tokens
+    assert not conversation.path.exists()
+
+
 def _recorded(conversation: _Conversation) -> object:
     """Return the request identity the last answer records."""
     return conversation.answer().meta.request_identity
@@ -753,7 +779,7 @@ async def test_an_answer_records_the_identity_of_its_request_as_it_was_sent(
     assert held == request_prefixes(provider, conversation.request(second))[-1] != as_built
 
     # A request whose hold cannot be stored is sent as it was built, though the file still tells its update.
-    monkeypatch.setattr(prompt_hold.os, "utime", _refuse)
+    monkeypatch.setattr(prompt_hold, "advisory_file_lock", _refuse)
     assert await conversation.send(second) == second
     assert _recorded(conversation) == as_built
     monkeypatch.undo()
@@ -844,7 +870,7 @@ async def test_holds_are_kept_per_conversation_pruned_when_idle_and_survive_conc
     conversation: _Conversation,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Requests of one agent take turns at its hold files, and a hold idle for a day is deleted."""
+    """Requests of one agent take turns at its hold files and sweep holds past the cold floor."""
     assert conversation.path != prompt_hold_path(conversation.path.parent.parent / "sessions" / "a.db", "session-2")
     stale = conversation.path.with_name("stale.json")
     stale.parent.mkdir(parents=True)
@@ -853,7 +879,8 @@ async def test_holds_are_kept_per_conversation_pruned_when_idle_and_survive_conc
     requests = [conversation.request([*_system(text), _user("one")]) for text in (_A, _B, _C) * 5]
 
     def commit(request: ModelRequest) -> list[str]:
-        return _shape(prompt_hold._commit(conversation.model, request).messages)
+        sent, _ = prompt_hold._commit(conversation.model, request)
+        return _shape(sent.messages)
 
     with ThreadPoolExecutor(8) as pool:
         shapes = list(pool.map(commit, requests))
@@ -864,7 +891,35 @@ async def test_holds_are_kept_per_conversation_pruned_when_idle_and_survive_conc
     # A state root that cannot be written sends the request as built.
     monkeypatch.setattr(prompt_hold, "write_text_atomic", _refuse)
     request = conversation.request([*_system(_C), _user("another conversation")])
-    assert prompt_hold._commit(conversation.model, request).messages == request.messages
+    sent, version = prompt_hold._commit(conversation.model, request)
+    assert sent.messages == request.messages
+    assert version is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("seconds_past_day", "retained"), [(60, True), (360, False)])
+async def test_a_long_hold_is_not_swept_until_its_cold_bound(
+    conversation: _Conversation,
+    seconds_past_day: int,
+    retained: bool,
+) -> None:
+    """Even a sibling route with a shorter policy sweeps only after the 24-hour hold's grace period."""
+    day = 24 * 3600
+    conversation.model.capabilities = replace(
+        conversation.model.capabilities,
+        prompt_cache=FIXED_24H_PROMPT_CACHE,
+    )
+    second, sent = await conversation.told()
+    os.utime(conversation.path, (time.time() - day - seconds_past_day,) * 2)
+    sibling = _Conversation(
+        conversation.path.with_name("sibling.json"),
+        _Model(capabilities=replace(_UPDATES, prompt_cache=ELASTIC_PROMPT_CACHE)),
+    )
+    await sibling.send([*_system(_A), _user("sibling")])
+    assert conversation.path.exists() is retained
+    later = [*second, _answer(), _user("three")]
+    replayed = await conversation.send(later)
+    assert _updates(replayed) == (_updates(sent) if retained else [])
 
 
 @pytest.mark.asyncio

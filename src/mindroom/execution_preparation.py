@@ -660,7 +660,8 @@ def _prepared_history_with_scheduled_limit(
     prepared_history: PreparedHistoryState,
     max_persisted_messages: int,
 ) -> PreparedHistoryState:
-    """Intersect persisted replay with the scheduled turn's remaining message budget."""
+    """Limit persisted replay for this scheduled turn without permitting sticky pruning."""
+    prepared_history = replace(prepared_history, allow_tool_output_pruning=False)
     if max_persisted_messages <= 0:
         return replace(
             prepared_history,
@@ -905,7 +906,8 @@ async def _prepare_execution_context_common(
         scope_context=scope_context,
         compaction_lifecycle=compaction_lifecycle,
         pipeline_timing=pipeline_timing,
-        allow_native_compaction=ctx.scheduled_history_budget is None,
+        allow_native_compaction=scheduled_history_budget is None,
+        allow_tool_output_pruning=scheduled_history_budget is None,
     )
     raw_final_messages, unseen_event_ids = turn_messages(
         await run_blocking_until_complete(_scope_seen_event_ids, scope_context)

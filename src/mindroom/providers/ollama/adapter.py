@@ -28,6 +28,7 @@ from mindroom.providers.identity import model_identity
 from mindroom.providers.media_files import read_media_bytes
 from mindroom.providers.ollama.errors import provider_error
 from mindroom.providers.ollama.settings import OllamaSettings, ollama_client_options
+from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.providers.tool_policy import disables_tools
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import route_context_key, route_request_tokens
@@ -328,7 +329,11 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Ol
     )
     return OllamaProvider(
         identity=model_identity(model_config, endpoint=host.rstrip("/")),
-        capabilities=Capabilities(structured_output="native", omitted_media=frozenset({"audio", "file", "video"})),
+        capabilities=Capabilities(
+            structured_output="native",
+            omitted_media=frozenset({"audio", "file", "video"}),
+            prompt_cache=configured_prompt_cache_policy(model_config),
+        ),
         settings=settings,
     )
 
