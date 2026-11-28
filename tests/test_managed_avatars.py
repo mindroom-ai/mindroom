@@ -176,6 +176,33 @@ async def test_owner_account_wears_the_root_space_picture(
 
 
 @pytest.mark.asyncio
+async def test_owner_account_uses_bundled_root_space_picture_unless_overridden(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The bundled root Space picture is the default, but an explicit owner avatar wins."""
+    workspace_avatars = tmp_path / "avatars"
+    monkeypatch.setattr(constants_mod, "_avatars_dir", lambda _runtime_paths: workspace_avatars)
+    runtime_paths = constants_mod.resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "data",
+    )
+    bundled_root_space = Path(__file__).resolve().parents[1] / "avatars" / "spaces" / "root_space.png"
+
+    path = await managed_avatars._entity_avatar_path("agents", constants_mod.ROUTER_AGENT_NAME, runtime_paths)
+
+    assert path == bundled_root_space
+
+    override = workspace_avatars / "agents" / "router.png"
+    override.parent.mkdir(parents=True)
+    override.write_bytes(_image_bytes())
+
+    assert (
+        await managed_avatars._entity_avatar_path("agents", constants_mod.ROUTER_AGENT_NAME, runtime_paths) == override
+    )
+
+
+@pytest.mark.asyncio
 async def test_unknown_entities_get_stable_non_identity_picks(
     runtime_paths: constants_mod.RuntimePaths,
     downloads: _FakeDownloads,

@@ -530,9 +530,6 @@ async def test_run_avatar_generation_raises_when_missing_avatars_still_fail_gene
         },
         "matrix_space": {"enabled": False},
     }
-    router_avatar = workspace_avatar_dir / "agents" / "router.png"
-    router_avatar.parent.mkdir(parents=True, exist_ok=True)
-    router_avatar.write_bytes(b"avatar")
     image_client = SimpleNamespace(close=AsyncMock())
 
     monkeypatch.setattr(
