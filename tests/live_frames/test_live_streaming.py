@@ -10,8 +10,10 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+import mindroom.live_frames.frames as frames_module
 import mindroom.live_frames.publisher as publisher_module
 import mindroom.streaming as streaming_module
+import mindroom.tool_system.events as events_module
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig, RouterConfig, StreamingConfig
@@ -815,6 +817,7 @@ async def test_live_frames_use_saved_previews_and_keep_job_handles(
     tmp_path: Path,
     frames: _Frames,
     result_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Live frames keep the configured caps except for recovering an otherwise lost job handle."""
     config = _config(tmp_path)
@@ -838,6 +841,22 @@ async def test_live_frames_use_saved_previews_and_keep_job_handles(
         if result_kind == "ordinary"
         else json.dumps({**unredacted_handle, "summary": "API_KEY=test-result-credential", "summary_truncated": False})
     )
+    if result_kind == "untrusted_job":
+        redact_preview = events_module._redact_preview
+        parse_handle = frames_module._parse_job_handle
+
+        def check_preview(text: str) -> str:
+            # Even the safe recovered handle must bypass the preview cache.
+            assert handle["job_id"] not in text
+            return redact_preview(text)
+
+        def check_handle(text: str) -> str | None:
+            assert not any(secret in text for secret in ("demo-password", "preview-demo-key", "test-result-credential"))
+            return parse_handle(text)
+
+        monkeypatch.setattr(events_module, "_redact_preview", check_preview)
+        monkeypatch.setattr(frames_module, "_parse_job_handle", check_handle)
+
     completed = ReportedCall(started.tool_call_id, started.tool_name, started.tool_args, result=result)
     stream = _stream("Working", 0.05, ToolStarted(started), 0.05, ToolCompleted(completed), 0.05)
     await _run(config, stream, records, _Edits())

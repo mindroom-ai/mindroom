@@ -337,11 +337,9 @@ def _tool_traces_match(
     )
 
 
-def _tool_entry_live_identity(entry: ToolTraceEntry) -> tuple[str | None, float | None]:
-    """Return the recovered handle or running timestamp, the fields live frames add to the stored preview."""
-    if entry.type == "tool_call_started":
-        return None, entry.started_at
-    return recover_job_handle(entry.result_preview, entry.call.result if entry.call is not None else None), None
+def _tool_entry_live_started_at(entry: ToolTraceEntry) -> float | None:
+    """Return a running entry's live-only start timestamp, or None once completed."""
+    return entry.started_at if entry.type == "tool_call_started" else None
 
 
 def _copy_changed_tool_trace(
@@ -352,9 +350,8 @@ def _copy_changed_tool_trace(
     return [
         existing[index]
         if index < len(existing)
-        and existing[index].call is entry.call
         and _tool_trace_identity(existing[index]) == _tool_trace_identity(entry)
-        and _tool_entry_live_identity(existing[index]) == _tool_entry_live_identity(entry)
+        and _tool_entry_live_started_at(existing[index]) == _tool_entry_live_started_at(entry)
         else replace(entry)
         for index, entry in enumerate(incoming)
     ]
@@ -824,21 +821,16 @@ class StreamingResponse:
         """Replace entries after ``prefix_len`` with owned copies; return whether durable identity changed."""
         existing = self.tool_trace if prefix_len == 0 else self.tool_trace[prefix_len:]
         durable_changed = not _tool_traces_match(existing, incoming)
-        live_changed = not durable_changed and any(
-            _tool_entry_live_identity(a) != _tool_entry_live_identity(b)
+        if not durable_changed and all(
+            _tool_entry_live_started_at(a) == _tool_entry_live_started_at(b)
             for a, b in zip(existing, incoming, strict=True)
-        )
-        # Keep raw calls for continuation even when they do not change what a frame projects.
-        if (
-            durable_changed
-            or live_changed
-            or any(a.call is not b.call for a, b in zip(existing, incoming, strict=True))
         ):
-            merged = _copy_changed_tool_trace(existing, incoming)
-            self.tool_trace = merged if prefix_len == 0 else [*self.tool_trace[:prefix_len], *merged]
+            return False
+        merged = _copy_changed_tool_trace(existing, incoming)
+        self.tool_trace = merged if prefix_len == 0 else [*self.tool_trace[:prefix_len], *merged]
         if durable_changed:
             self._tool_trace_version += 1
-        elif live_changed:
+        else:
             self._tool_progress_version += 1
         return durable_changed
 
@@ -873,8 +865,8 @@ class StreamingResponse:
         for index, entry in enumerate(trace):
             running = entry.type == "tool_call_started"
             progress = progress_map.get(entry.tool_call_id) if running and entry.tool_call_id is not None else None
-            live_identity = _tool_entry_live_identity(entry)
-            render_key = (_tool_trace_identity(entry), live_identity)
+            started_at = _tool_entry_live_started_at(entry)
+            render_key = (_tool_trace_identity(entry), started_at)
             key = (render_key, progress)
             cached = cache[index] if index < len(cache) else None
             if cached is not None and cached[0][0] == render_key:
@@ -885,12 +877,14 @@ class StreamingResponse:
                 event.pop("progress", None)
                 event.pop("started_at", None)
             else:
-                handle, _ = live_identity
-                live_entry = replace(entry, result_preview=handle) if handle is not None else entry
-                event = serialize_tool_trace_entry(live_entry)
+                event = serialize_tool_trace_entry(entry)
+                if not running and entry.truncated and entry.call is not None:
+                    handle = recover_job_handle(entry.result_preview, entry.call.result)
+                    if handle is not None:
+                        event["result_preview"] = handle
             if progress is not None:
                 event["progress"] = progress
-            if (started_at := live_identity[1]) is not None:
+            if started_at is not None:
                 event["started_at"] = started_at
             if index < len(cache):
                 cache[index] = (key, event)

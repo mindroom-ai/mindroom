@@ -243,6 +243,18 @@ def test_trace_redacts_url_keys_before_clipping(field: str) -> None:
     assert event["truncated"] is True
 
 
+def test_signed_url_preview_keeps_the_host_path_and_signature_mask() -> None:
+    """Redact a URL's full signature before cutting either preview to size."""
+    url = "https://host.test/path?X-Amz-Signature="
+    raw = url + "a" * 3_100
+    _, trace = format_tool_combined("fetch", {"url": raw}, raw)
+    (event,) = serialize_tool_trace([trace])
+
+    assert event["args_preview"] == f"url={url}***redacted***"
+    assert event["result_preview"] == f"{url}***redacted***"
+    assert not trace.truncated
+
+
 def test_format_tool_combined_redacts_key_value_secret_result() -> None:
     """Tool result previews should redact key/value style secret containers."""
     _text, trace = format_tool_combined(
@@ -266,14 +278,24 @@ def test_format_tool_combined_truncates_long_result() -> None:
     assert trace.truncated is True
 
 
-def test_minified_file_write_keeps_the_start_of_the_content_at_default_limits() -> None:
-    """A long unbroken argument still shows its label and the start of its value."""
+def test_minified_file_write_keeps_the_start_of_the_content_at_default_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A large minified argument keeps its preview prefix without a second full redaction."""
+    redacted: list[tuple[str, int | None]] = []
+    redact = redaction._redact_sensitive_text_fail_closed
+
+    def counting_redact(value: str, *, max_length: int | None) -> str:
+        redacted.append((value, max_length))
+        return redact(value, max_length=max_length)
+
+    monkeypatch.setattr(redaction, "_redact_sensitive_text_fail_closed", counting_redact)
     contents = "[" + "0," * 850_000 + "0]"
     _, trace = format_tool_combined("write_file", {"path": "data.json", "content": contents}, "ok")
     (event,) = serialize_tool_trace([trace])
 
     assert event["args_preview"] == f"path=data.json, content={contents[:1999]}…"
     assert event["truncated"] is True
+    cap = ToolTracePreviewLimits().max_args_chars
+    assert [call for call in redacted if len(call[0]) > cap] == [(contents, None)]
 
 
 @pytest.mark.parametrize(
@@ -295,7 +317,7 @@ def test_large_preview_cut_does_not_reveal_partial_credentials(credential: str) 
     for field in ("args_preview", "result_preview"):
         assert "secretdemo" not in event[field]
         assert "alice" not in event[field]
-    assert event["truncated"] is True  # even though the redacted text would fit
+    assert not trace.truncated  # The fully redacted text fits.
 
 
 def test_large_preview_redacts_a_secret_assignment_formed_by_newline_collapse() -> None:
@@ -343,15 +365,13 @@ def test_oversized_multiline_tool_result_keeps_a_useful_redacted_prefix(limit: i
     [r'"label":"caf\u00e9"', '"label":"threads"', '"threads":[{"thread_id":"$incomplete"}]'],
     ids=["unicode-escape", "threads-value", "invalid-thread-shape"],
 )
-def test_ordinary_json_uses_bounded_result_preview_even_if_redaction_would_make_it_fit(metadata: str) -> None:
-    """Only an actual room-thread result is redacted in full before fitting."""
+def test_ordinary_json_keeps_its_plain_text_shape_after_redaction(metadata: str) -> None:
+    """An ordinary JSON string is not reshaped as a room-thread preview."""
     result = f'{{{metadata},"api_key":"{"demo-value" * 170_000}"}}'
     _, trace = format_tool_combined("fetch", {}, result)
 
-    assert trace.result_preview is not None
-    assert trace.result_preview.startswith(f"{{{metadata},")
-    assert "demo-value" not in trace.result_preview
-    assert trace.truncated is True
+    assert trace.result_preview == f'{{{metadata},"api_key":"***redacted***"}}'
+    assert not trace.truncated
 
 
 @pytest.mark.parametrize(

@@ -29,10 +29,8 @@ __all__ = [
     "REDACTION_FAILED",
     "URL_PATTERN",
     "nests_beyond_redaction_depth",
-    "preview_redaction_input",
     "redact_config_text",
     "redact_log_event",
-    "redact_preview_args",
     "redact_private_keys",
     "redact_sensitive_data",
     "redact_sensitive_text",
@@ -674,63 +672,6 @@ def _bounded_redaction_input(value: str, *, max_length: int | None) -> str:
     return value[: cast("re.Match[str]", _LAST_WORD_PATTERN.search(value, 0, scan_length)).start()]
 
 
-# A broker payload is unbounded here, and the complete token pattern needs its signature.
-_BROKER_TAIL_RUN = re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]++\Z")
-
-
-def _preview_curl_end(text: str) -> int:
-    """Keep an incomplete curl word out, even if earlier shell text has unrelated quotes."""
-    # Mirror the redactor's command boundaries: a match on the whole prefix could consume an option
-    # inside the quotes of an earlier command. A trailing backslash can also continue the last word.
-    word_end = len(text.rstrip("\\"))
-    for match in _COMMAND_PATTERN.finditer(text):
-        if match.end() < word_end:
-            continue
-        command = match.group()
-        program = _PASSWORD_PROGRAM_PATTERN.search(command)
-        start = program.end() if program is not None else 0
-        for option in _CURL_USER_OPTION_PATTERN.finditer(command, start):
-            if match.start() + option.end() >= word_end:
-                return match.start() + option.start("word")
-    return len(text)
-
-
-def _preview_safe_end(head: str) -> int:
-    """Back up before a credential the regular redactor might misread without the rest of its input."""
-    end = len(head)
-    if "://" in head:
-        end = min((m.start("url") for m in URL_PATTERN.finditer(head) if m.end() == len(head)), default=end)
-    if (
-        "mrb1." in head
-        and (tail := _BROKER_TAIL_RUN.search(head)) is not None
-        and (broker_start := head.find("mrb1.", tail.start())) >= 0
-    ):
-        end = min(end, broker_start)
-    lower = head.lower()
-    for label, pattern in (("bearer", _BEARER_TOKEN_PATTERN), ("api key", _API_KEY_MESSAGE_PATTERN)):
-        if label in lower:
-            tail_start = min((m.start("token") for m in pattern.finditer(head) if m.end() == len(head)), default=end)
-            end = min(end, tail_start)
-    if "-u" in head or "--user" in head:
-        end = min(end, _preview_curl_end(head), _preview_curl_end(head.replace("\n", " ")))
-    return end
-
-
-def preview_redaction_input(value: str, *, limit: int, cut: bool = False) -> tuple[str, bool]:
-    """Bound a preview's scan, leaving extra context without showing incomplete credentials."""
-    end = limit + _REDACTION_LOOKAHEAD_CHARS
-    if len(value) <= end and not cut:
-        return value, False
-    head = value[:end]
-    safe_end = _preview_safe_end(head)
-    if safe_end != len(head):
-        head = head[:safe_end]
-        # A backed-up cut can itself cross another, overlapping credential. Don't guess again.
-        if _preview_safe_end(head) != len(head):
-            return REDACTED, True
-    return head, True
-
-
 def _redact_url_match(match: re.Match[str]) -> str:
     r"""Redact one matched URL, leaving trailing backslashes untouched.
 
@@ -997,7 +938,6 @@ def _redact_mapping(
     force_redact: bool,
     token_placeholders: dict[str, str] | None,
     ancestor_ids: frozenset[int],
-    preview_arg: Callable[[str, str], str] | None,
 ) -> dict[str, _RedactedValue]:
     redacted: dict[str, _RedactedValue] = {}
     mapping_is_truncated = max_collection_items is not None and len(value) > max_collection_items
@@ -1043,11 +983,8 @@ def _redact_mapping(
             )
         else:
             redacted_key = key_text
-        prepared = item
-        if preview_arg is not None and isinstance(item, str) and not (force_redact or redact_key):
-            prepared = preview_arg(redacted_key, item)
         redacted[redacted_key] = _redact_sensitive_data(
-            prepared,
+            item,
             max_string_length=max_string_length,
             max_collection_items=max_collection_items,
             max_depth=max_depth,
@@ -1151,7 +1088,6 @@ def _redact_sensitive_data(
     _depth: int = 0,
     _force_redact: bool = False,
     _ancestor_ids: frozenset[int] = frozenset(),
-    _preview_arg: Callable[[str, str], str] | None = None,
 ) -> _RedactedValue:
     if max_depth is not None and _depth >= max_depth:
         return _TRUNCATED
@@ -1188,7 +1124,6 @@ def _redact_sensitive_data(
             force_redact=_force_redact,
             ancestor_ids=_ancestor_ids | {value_id},
             token_placeholders=token_placeholders,
-            preview_arg=_preview_arg,
         )
     elif isinstance(value, list | tuple | set | frozenset):
         redacted = _redact_sequence(
@@ -1242,24 +1177,6 @@ def redact_sensitive_data(
         if isinstance(value, Mapping):
             return {"__redaction_failed__": REDACTION_FAILED}
         return REDACTION_FAILED
-
-
-def redact_preview_args(value: dict[str, object], *, limit: int) -> tuple[dict[str, _RedactedValue], set[str]]:
-    """Redact argument fields in their original mapping context, bounding direct string values only."""
-    clipped: set[str] = set()
-
-    def preview_arg(key: str, item: str) -> str:
-        head, cut = preview_redaction_input(item, limit=limit)
-        if cut:
-            clipped.add(key)
-        return head
-
-    try:
-        safe = _redact_sensitive_data(value, max_depth=_MAX_DEPTH, _preview_arg=preview_arg)
-    except Exception:
-        safe = {"__redaction_failed__": REDACTION_FAILED}
-    assert isinstance(safe, dict)
-    return safe, clipped
 
 
 def redact_log_event(_logger: object, _method_name: str, event_dict: dict[str, Any]) -> dict[str, Any]:

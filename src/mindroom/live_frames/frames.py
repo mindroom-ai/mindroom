@@ -8,6 +8,8 @@ import time
 from dataclasses import dataclass
 from functools import lru_cache
 
+from mindroom.redaction import REDACTION_FAILED, redact_sensitive_data
+
 LIVE_EVENT_TYPE = "io.mindroom.live"
 LIVE_CHECKPOINT_KEY = "io.mindroom.live_checkpoint"
 FRAME_VERSION = 1
@@ -156,7 +158,7 @@ def _parse_job_handle(text: str) -> str | None:
 
 
 def recover_job_handle(saved: str | None, result: str | None) -> str | None:
-    """Recover a missing live handle without caching recovery inputs."""
+    """Recover a redacted live handle without caching recovery inputs."""
     if result is None or len(result) > _MAX_JOB_RESULT_CHARACTERS:
         return None
     if saved is not None and (len(saved) > _MAX_JOB_RESULT_CHARACTERS or _extract_job_handle(saved) is not None):
@@ -164,8 +166,14 @@ def recover_job_handle(saved: str | None, result: str | None) -> str | None:
     handle = _extract_job_handle(result)
     if handle is None:
         return None
-    # Recovery goes through the preview redactor, so don't hide characters from it with ASCII escapes.
-    minimal = json.dumps(handle, ensure_ascii=False)
+    safe = redact_sensitive_data(handle)
+    if (
+        not isinstance(safe, dict)
+        or safe.keys() != handle.keys()
+        or any(not isinstance(value, str) or value == REDACTION_FAILED for value in safe.values())
+    ):
+        return None
+    minimal = json.dumps(safe, ensure_ascii=False)
     return minimal if len(minimal) <= _FRAME_PREVIEW_CHARACTERS else None
 
 
