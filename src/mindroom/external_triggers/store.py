@@ -420,7 +420,7 @@ class ExternalTriggerStore:
             updated = _validate_record_update(
                 record,
                 heartbeat_interval_seconds=heartbeat_interval_seconds,
-                heartbeat_alerted_at=None,
+                heartbeat_alerted_at=None if heartbeat_interval_seconds is None else record.heartbeat_alerted_at,
                 version=record.version + 1,
                 updated_at=int(time.time()),
             )
@@ -443,7 +443,7 @@ class ExternalTriggerStore:
             updated = _validate_record_update(
                 record,
                 enabled=enabled,
-                heartbeat_alerted_at=None,
+                heartbeat_alerted_at=record.heartbeat_alerted_at if enabled else None,
                 version=record.version + 1,
                 updated_at=int(time.time()),
             )
@@ -482,7 +482,6 @@ class ExternalTriggerStore:
                 key_id=non_empty_stripped(key_id, field_name="key_id"),
                 public_key=normalized_public_key,
                 public_key_fingerprint=_public_key_fingerprint_from_bytes(public_key_bytes),
-                heartbeat_alerted_at=None,
                 version=record.version + 1,
                 updated_at=int(time.time()),
             )
@@ -500,29 +499,24 @@ class ExternalTriggerStore:
 
     def record_fired(self, trigger_id: str, *, expected_uid: str, fired_at: int) -> bool:
         """Record successful delivery if the trigger still exists, returning whether it was quiet."""
+        return self._record_activity(trigger_id, expected_uid=expected_uid, timestamp=fired_at, heartbeat=False)
+
+    def record_heartbeat(self, trigger_id: str, *, expected_uid: str, heartbeat_at: int) -> bool:
+        """Record an authenticated heartbeat, returning whether the trigger was quiet."""
+        return self._record_activity(trigger_id, expected_uid=expected_uid, timestamp=heartbeat_at, heartbeat=True)
+
+    def _record_activity(self, trigger_id: str, *, expected_uid: str, timestamp: int, heartbeat: bool) -> bool:
         with advisory_file_lock(self._lock_path):
             records = self._read_records()
             record = records.triggers.get(trigger_id)
             if record is None or record.uid != expected_uid:
                 return False
-            records.triggers[trigger_id] = _validate_record_update(
-                record,
-                last_fired_at=fired_at,
-                heartbeat_alerted_at=None,
-            )
-            self._write_records(records)
-            return record.heartbeat_alerted_at is not None
-
-    def record_heartbeat(self, trigger_id: str, *, expected_uid: str, heartbeat_at: int) -> bool:
-        """Record an authenticated heartbeat, returning whether the trigger was quiet."""
-        with advisory_file_lock(self._lock_path):
-            records = self._read_records()
-            record = records.triggers.get(trigger_id)
-            if record is None or record.uid != expected_uid or not record.enabled or record.delivery_mode != "reusable":
+            if heartbeat and (not record.enabled or record.delivery_mode != "reusable"):
                 return False
             records.triggers[trigger_id] = _validate_record_update(
                 record,
-                last_heartbeat_at=heartbeat_at,
+                last_fired_at=record.last_fired_at if heartbeat else timestamp,
+                last_heartbeat_at=timestamp if heartbeat else record.last_heartbeat_at,
                 heartbeat_alerted_at=None,
             )
             self._write_records(records)

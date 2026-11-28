@@ -414,6 +414,7 @@ class _MultiAgentOrchestrator:
         )
         self._external_trigger_heartbeat = ExternalTriggerHeartbeatMonitor(
             runtime_paths=self.runtime_paths,
+            api_enabled=self.api_enabled,
             config_provider=lambda: self.config,
             bots=lambda: self.agent_bots,
             memberships=self.agent_reply_memberships,

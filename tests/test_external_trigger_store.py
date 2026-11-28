@@ -941,34 +941,45 @@ def test_heartbeat_activity_clears_alert_and_invalidates_stale_anchors(tmp_path:
 
 
 def test_heartbeat_management_resets_alert(tmp_path: Path) -> None:
-    """Rotate, update through an owner alias, and disable all reset the alert state."""
+    """Only disabling the trigger or removing its heartbeat interval resets the alert."""
     store = ExternalTriggerStore(_runtime_paths(tmp_path))
     alias = "@bridge-owner:example.org"
     config = _config(authorization_aliases={_OWNER: [alias]}, administrators=[])
     record = _create(store, config, heartbeat_interval_seconds=60)
     trigger_id, uid = record.trigger_id, record.uid
 
-    def mark(current: ExternalTriggerRecord) -> None:
+    def mark(current: ExternalTriggerRecord) -> int:
         anchor = heartbeat_activity_anchor(current)
-        assert store.mark_heartbeat_alerted(
-            trigger_id,
-            expected_uid=uid,
-            expected_anchor=anchor,
-            alerted_at=anchor + 90,
-        )
+        alerted_at = anchor + 150
+        assert store.mark_heartbeat_alerted(trigger_id, expected_uid=uid, expected_anchor=anchor, alerted_at=alerted_at)
+        return alerted_at
 
-    mark(record)
+    alerted_at = mark(record)
     rotated = store.rotate_key(trigger_id, public_key=_PUBLIC_KEY, key_id="next", actor_user_id=_OWNER, config=config)
-    assert rotated.heartbeat_alerted_at is None
-    mark(rotated)
+    assert rotated.heartbeat_alerted_at == alerted_at
+    still_enabled = store.set_enabled(trigger_id, enabled=True, actor_user_id=_OWNER, config=config)
+    assert still_enabled.heartbeat_alerted_at == alerted_at
+    assert still_enabled.version == rotated.version + 1
+    reapplied = store.update_heartbeat(trigger_id, heartbeat_interval_seconds=60, actor_user_id=alias, config=config)
+    assert reapplied.heartbeat_alerted_at == alerted_at
+    assert reapplied.version == still_enabled.version + 1
     updated = store.update_heartbeat(trigger_id, heartbeat_interval_seconds=120, actor_user_id=alias, config=config)
-    assert updated.heartbeat_alerted_at is None
-    assert updated.version == rotated.version + 1
-    mark(updated)
+    assert updated.heartbeat_alerted_at == alerted_at
+    assert updated.heartbeat_interval_seconds == 120
+    assert updated.version == reapplied.version + 1
+
     disabled = store.set_enabled(trigger_id, enabled=False, actor_user_id=_OWNER, config=config)
     assert disabled.heartbeat_alerted_at is None
     assert not store.record_heartbeat(trigger_id, expected_uid=uid, heartbeat_at=disabled.updated_at + 1)
     assert store.get_record(trigger_id) == disabled
+
+    enabled = store.set_enabled(trigger_id, enabled=True, actor_user_id=_OWNER, config=config)
+    assert enabled.heartbeat_alerted_at is None
+    mark(enabled)
+    disarmed = store.update_heartbeat(trigger_id, heartbeat_interval_seconds=None, actor_user_id=alias, config=config)
+    assert disarmed.heartbeat_interval_seconds is None
+    assert disarmed.heartbeat_alerted_at is None
+    assert store.get_record(trigger_id) == disarmed
 
 
 @pytest.mark.parametrize("interval", [False, 60.0, 29, 604801])

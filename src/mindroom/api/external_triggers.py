@@ -228,6 +228,18 @@ async def _claim_and_execute_trigger(
     ):
         raise HTTPException(status_code=409, detail="External trigger nonce has already been used")
 
+    if payload.kind == HEARTBEAT_TRIGGER_KIND:
+        assert signature_headers is not None  # Only signed, reusable triggers accept heartbeats.
+        await _require_current_replay_scope(replay_store, snapshot, runtime_paths)
+        return await _record_heartbeat(
+            snapshot,
+            runtime_paths,
+            target_bot,
+            event_id,
+            nonce=signature_headers.nonce,
+            now=now,
+        )
+
     event_claim = await _run_replay_store_call(
         replay_store.claim_event_id,
         snapshot.replay_scope,
@@ -245,10 +257,7 @@ async def _claim_and_execute_trigger(
         )
     if event_claim is DeliveryEventClaim.IN_PROGRESS:
         raise HTTPException(status_code=409, detail="External trigger event is already in progress")
-    await _require_current_replay_scope(replay_store, snapshot, event_id, runtime_paths)
-
-    if payload.kind == HEARTBEAT_TRIGGER_KIND:
-        return await _record_heartbeat(snapshot, runtime_paths, replay_store, target_bot, event_id, now=now)
+    await _require_current_replay_scope(replay_store, snapshot, runtime_paths, claimed_event_id=event_id)
 
     payload = payload.model_copy(update={"event_id": event_id})
     # Only per-fire targets group by thread key; a fixed target thread already
@@ -305,7 +314,13 @@ async def _claim_and_execute_trigger(
             )
 
     delivered_at = int(time.time())
-    await _mark_event_delivered(replay_store, snapshot.replay_scope, event_id, now=delivered_at)
+    await _run_replay_store_call(
+        replay_store.mark_event_delivered,
+        snapshot.replay_scope,
+        event_id,
+        now=delivered_at,
+        ttl_seconds=_DELIVERED_EVENT_ID_TTL_SECONDS,
+    )
     await _finalize_delivered_trigger(snapshot, runtime_paths, target_bot, event_id, delivered_at=delivered_at)
     return ExternalTriggerAcceptedResponse(
         accepted=True,
@@ -319,10 +334,10 @@ async def _claim_and_execute_trigger(
 async def _record_heartbeat(
     snapshot: TriggerDeliverySnapshot,
     runtime_paths: RuntimePaths,
-    replay_store: DeliveryReplayStore,
     target_bot: AgentBot,
     event_id: str,
     *,
+    nonce: str,
     now: int,
 ) -> ExternalTriggerAcceptedResponse:
     try:
@@ -333,22 +348,10 @@ async def _record_heartbeat(
             heartbeat_at=now,
         )
     except (ExternalTriggerStoreError, OSError) as exc:
-        await _release_event_id_best_effort(replay_store, snapshot.replay_scope, event_id)
         raise HTTPException(status_code=503, detail="External trigger store is not available") from exc
-    await _mark_event_delivered(replay_store, snapshot.replay_scope, event_id, now=now)
     if was_quiet:
-        await _post_recovery_notice(target_bot, snapshot, event_id, activity="heartbeat")
+        await _post_recovery_notice(target_bot, snapshot, f"{snapshot.auth_epoch}:{now}:{nonce}", activity="heartbeat")
     return ExternalTriggerAcceptedResponse(accepted=True, trigger_id=snapshot.trigger_id, event_id=event_id)
-
-
-async def _mark_event_delivered(store: DeliveryReplayStore, replay_scope: str, event_id: str, *, now: int) -> None:
-    await _run_replay_store_call(
-        store.mark_event_delivered,
-        replay_scope,
-        event_id,
-        now=now,
-        ttl_seconds=_DELIVERED_EVENT_ID_TTL_SECONDS,
-    )
 
 
 async def _claim_thread_key(
@@ -382,13 +385,14 @@ async def _claim_thread_key(
 async def _require_current_replay_scope(
     replay_store: DeliveryReplayStore,
     snapshot: TriggerDeliverySnapshot,
-    event_id: str,
     runtime_paths: RuntimePaths,
+    *,
+    claimed_event_id: str | None = None,
 ) -> None:
     """Refuse a fresh claim made in a scope that was retired after this request's snapshot.
 
     Consuming, deleting, or re-keying a trigger retires its scope, and trigger writes delete a retired
-    scope's replay records and lock, so a claim there can be fresh for an event already delivered.
+    scope's replay records and lock, so a claim there can be fresh for a nonce or event already used.
     A retired scope never becomes current again, so one still current after the claim was intact during it.
     """
     try:
@@ -398,7 +402,8 @@ async def _require_current_replay_scope(
             snapshot.replay_scope,
         )
     except ExternalTriggerStoreError as exc:
-        await _release_event_id_best_effort(replay_store, snapshot.replay_scope, event_id)
+        if claimed_event_id is not None:
+            await _release_event_id_best_effort(replay_store, snapshot.replay_scope, claimed_event_id)
         raise HTTPException(status_code=503, detail="External trigger store is not available") from exc
     if not is_current:
         raise HTTPException(status_code=404, detail="External trigger not found")
@@ -534,17 +539,18 @@ async def _finalize_delivered_trigger(
 async def _post_recovery_notice(
     target_bot: AgentBot,
     snapshot: TriggerDeliverySnapshot,
-    event_id: str,
+    recovery_key: str,
     *,
     activity: str,
 ) -> None:
+    notice_kind = "ping-recovered" if activity == "heartbeat" else "recovered"
     try:
         delivered = await post_external_trigger_notice(
             client=cast("nio.AsyncClient", target_bot.client),
             snapshot=snapshot,
             text=f"✅ Trigger `{snapshot.trigger_id}` recovered: {activity} received.",
             conversation_reader=target_bot.conversation_reader,
-            transaction_id=f"mindroom-heartbeat-recovered:{snapshot.uid}:{event_id}",
+            transaction_id=f"mindroom-heartbeat-{notice_kind}:{snapshot.uid}:{recovery_key}",
         )
     except Exception:
         logger.warning("Failed to post external trigger recovery notice", trigger_id=snapshot.trigger_id, exc_info=True)
