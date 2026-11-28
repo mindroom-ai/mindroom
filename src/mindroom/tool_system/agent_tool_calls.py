@@ -376,7 +376,6 @@ class PreparedAgentToolCatalog:
         self._closed = True
         await self._idle.wait()
         async with self._lock:
-            await self._idle.wait()
             # Each binding refers back to the catalog, so a closed catalog lets go of them, before a toolkit's close can
             # fail: refcounting then frees the turn's functions once the catalog is dropped.
             self._bindings.clear()
@@ -536,10 +535,10 @@ async def _execute_agent_tool_call(
         if shell_leaf is not None:
 
             @wraps(function.entrypoint)
-            async def pinned_leaf(**kwargs: object) -> object:
+            async def shell_entrypoint(**kwargs: object) -> object:
                 return await shell_leaf(kwargs)
 
-            function = replace(function, entrypoint=pinned_leaf)
+            function = replace(function, entrypoint=shell_entrypoint)
         # A job's call has no time limit, so what it offloads must not hold a shared pool's thread. The synchronous
         # bodies the call started keep the catalog until they finish, so their threads never outlive the catalog.
         with tool_runtime_context(catalog.runtime_context):

@@ -934,7 +934,7 @@ async def test_minimal_delegation_through_cli_records_parents_and_stops_at_depth
                 call_id=call_id,
             ),
         )
-        receipts[name] = await owner.get_call(str(call_id), wait=10)
+        receipts[name] = await settled_receipt(owner, str(call_id))
         return str(receipts[name]["outcome"])
 
     models = {
