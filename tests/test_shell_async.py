@@ -981,7 +981,7 @@ def test_run_shell_command_description_has_no_workspace_note_without_base_dir(tm
 
 @pytest.mark.asyncio
 async def test_local_shell_does_not_inherit_dotenv(tmp_path: Path) -> None:
-    """Config-adjacent .env entries are not part of the default local command environment."""
+    """Local commands keep CLI paths available without inheriting config-adjacent .env values."""
     (tmp_path / ".env").write_text("FIXTURE_DOTENV_ONLY=from-dotenv\n", encoding="utf-8")
     runtime_paths = resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",
@@ -996,8 +996,10 @@ async def test_local_shell_does_not_inherit_dotenv(tmp_path: Path) -> None:
         tools=builtin_tool_registry(),
     )
 
-    result = await tool.functions["run_shell_command"]('printf "%s" "${FIXTURE_DOTENV_ONLY-unset}"')
-    assert result == "unset"
+    result = await tool.functions["run_shell_command"](
+        'printf "%s" "${FIXTURE_DOTENV_ONLY-unset}|$MINDROOM_CONFIG_PATH|$MINDROOM_STORAGE_PATH"',
+    )
+    assert result == f"unset|{runtime_paths.config_path}|{runtime_paths.storage_root}"
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["defaults", "overridden"])

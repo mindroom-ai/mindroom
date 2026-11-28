@@ -3657,14 +3657,19 @@ async def test_local_shell_receives_call_values_but_not_runtime_dotenv(tmp_path:
 
 
 @pytest.mark.asyncio
-async def test_local_shell_exposes_configured_extra_parent_env_without_leaking_control_secrets(tmp_path: Path) -> None:
-    """Passthrough exposes matching process exports but not dotenv entries or control variables."""
-    (tmp_path / ".env").write_text("FIXTURE_EXPORTED=from-dotenv\nFIXTURE_DOTENV_ONLY=hidden\n", encoding="utf-8")
+@pytest.mark.parametrize("patterns", ["FIXTURE_OPT_IN_*, EXACT_EXPORT, MINDROOM_SANDBOX_*", "*"])
+async def test_local_shell_passthrough_filters_exports_and_dotenv(tmp_path: Path, patterns: str) -> None:
+    """Only matched values pass through, process values win, and neither layer can expose control names."""
+    (tmp_path / ".env").write_text(
+        "FIXTURE_OPT_IN_EXPORTED=from-dotenv\nFIXTURE_OPT_IN_FILE=from-file\nFIXTURE_UNLISTED=unlisted\n"
+        "MINDROOM_SANDBOX_FIXTURE_CONTROL=from-file\n",
+        encoding="utf-8",
+    )
     runtime_paths = resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path / "storage",
         process_env={
-            "FIXTURE_EXPORTED": "from-process",
+            "FIXTURE_OPT_IN_EXPORTED": "from-process",
             "EXACT_EXPORT": "explicit",
             "MINDROOM_SANDBOX_PROXY_TOKEN": "runner-secret",
         },
@@ -3672,7 +3677,7 @@ async def test_local_shell_exposes_configured_extra_parent_env_without_leaking_c
     credentials_manager = get_runtime_credentials_manager(runtime_paths)
     save_scoped_credentials(
         "shell",
-        {"extra_env_passthrough": "FIXTURE_*, MINDROOM_*, EXACT_EXPORT"},
+        {"extra_env_passthrough": patterns},
         credentials_manager=credentials_manager,
         worker_target=None,
     )
@@ -3686,11 +3691,12 @@ async def test_local_shell_exposes_configured_extra_parent_env_without_leaking_c
     )
     entrypoint = _offered_entrypoint(tool, "run_shell_command")
     result = await entrypoint(
-        'printf "%s" "${FIXTURE_EXPORTED-unset}|${MINDROOM_SANDBOX_PROXY_TOKEN-unset}'
-        '|${EXACT_EXPORT-unset}|${FIXTURE_DOTENV_ONLY-unset}"',
+        'printf "%s" "${FIXTURE_OPT_IN_EXPORTED-unset}|${FIXTURE_OPT_IN_FILE-unset}|${EXACT_EXPORT-unset}'
+        '|${FIXTURE_UNLISTED-unset}|${MINDROOM_SANDBOX_PROXY_TOKEN-unset}|${MINDROOM_SANDBOX_FIXTURE_CONTROL-unset}"',
     )
 
-    assert result == "from-process|unset|explicit|unset"
+    unlisted = "unlisted" if patterns == "*" else "unset"
+    assert result == f"from-process|from-file|explicit|{unlisted}|unset|unset"
 
 
 @pytest.mark.asyncio
@@ -3862,14 +3868,17 @@ async def test_proxy_shell_extra_env_passthrough_survives_sandbox_runner_rebuild
     credentials_manager = get_runtime_credentials_manager(runtime_paths)
     save_scoped_credentials(
         "shell",
-        {"extra_env_passthrough": "GITEA_*"},
+        {"extra_env_passthrough": "GITEA_*, TEST_EXECUTION_ENV"},
         credentials_manager=credentials_manager,
         worker_target=None,
     )
 
-    # The runner has its own storage, so saved settings can reach it only through the primary's lease.
+    # The runner has its own config and storage; settings travel through the lease, not primary paths or .env.
+    runner_config = tmp_path / "runner" / "config.yaml"
+    runner_config.parent.mkdir()
+    runner_config.write_text(config_path.read_text(encoding="utf-8"), encoding="utf-8")
     runner_runtime_paths = resolve_runtime_paths(
-        config_path=config_path,
+        config_path=runner_config,
         storage_path=tmp_path / "runner-storage",
         process_env=dict(os.environ),
     )
@@ -3881,14 +3890,10 @@ async def test_proxy_shell_extra_env_passthrough_survives_sandbox_runner_rebuild
     shell_tool = get_tool_by_name("shell", runtime_paths, worker_target=None, tools=builtin_tool_registry())
     shell_entrypoint = _offered_entrypoint(shell_tool, "run_shell_command")
     result = await shell_entrypoint(
-        [
-            "bash",
-            "-lc",
-            "printf '%s' \"$GITEA_TOKEN|$TEST_EXECUTION_ENV\"",
-        ],
+        ["bash", "-lc", 'printf "%s" "$GITEA_TOKEN|$TEST_EXECUTION_ENV|$MINDROOM_CONFIG_PATH|$MINDROOM_STORAGE_PATH"'],
     )
 
-    assert result == "visible-gitea-token|"
+    assert result == f"visible-gitea-token||{runner_runtime_paths.config_path}|{runner_runtime_paths.storage_root}"
 
 
 @pytest.mark.asyncio

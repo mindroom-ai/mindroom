@@ -475,10 +475,14 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                     home_dir=self._process_environ.get("HOME") if self._process_environ else None,
                 )
             else:
-                self._runtime_env = shell_extra_env_values(
-                    extra_env_passthrough=extra_env_passthrough,
-                    process_env=runtime_paths.process_env,
-                )
+                self._runtime_env = {
+                    **shell_extra_env_values(
+                        extra_env_passthrough=extra_env_passthrough,
+                        process_env={**runtime_paths.env_file_values, **runtime_paths.process_env},
+                    ),
+                    "MINDROOM_CONFIG_PATH": str(runtime_paths.config_path),
+                    "MINDROOM_STORAGE_PATH": str(runtime_paths.storage_root),
+                }
             self._base_process_env = dict(runtime_paths.process_env)
             self._shell_path_prepend = shell_path_prepend
 
