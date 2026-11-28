@@ -55,18 +55,21 @@ def _files(operation: str, paths: Iterable[Path], *, kind: str = "subpath") -> s
 def profile(
     *,
     mounts: Iterable[tuple[Path, bool]],
+    hidden: tuple[Path, ...],
     deny: tuple[Path, ...],
     temp: Path,
     network: str,
     certs: Iterable[Path],
     broker_port: int | None,
 ) -> str:
-    """Allow the requested mounts and network, then deny sensitive paths even inside allowed roots."""
+    """Hide host trees from system reads, reopen only granted leaves, and keep nested secrets denied."""
+    mounts = tuple(mounts)
     rules = [
         _BASE,
         _files("allow file-read*", map(Path, _SYSTEM)),
         _files("allow file-read* file-write*", map(Path, _DEVICES)),
         _files("allow file-read*", map(Path, ("/dev/random", "/dev/urandom")), kind="literal"),
+        _files("deny file-read* file-write*", (*hidden, *deny)),
         _files("allow file-read* file-write*", [temp]),
         _files("allow file-read*", certs, kind="literal"),
     ]
@@ -74,13 +77,15 @@ def profile(
         rules.append(_files("allow file-read* file-write*" if writable else "allow file-read*", [path]))
         if not writable:
             rules.append(_files("deny file-write*", [path]))
-    rules.append(_files("deny file-read* file-write*", deny))
+    nested = (secret for secret in deny if any(secret.resolve().is_relative_to(path.resolve()) for path, _ in mounts))
+    rules.append(_files("deny file-read* file-write*", nested))
     if network == "broker_only":
         rules.append(f'(allow network-outbound (remote tcp "localhost:{broker_port}"))')
     elif network == "full":
         rules.extend(
             [
-                "(allow network-outbound)",
+                "(allow network-outbound (remote ip))",
+                '(allow network-outbound (literal "/private/var/run/mDNSResponder"))',
                 '(allow network-bind network-inbound (local ip "localhost:*"))',
                 '(allow mach-lookup (global-name "com.apple.mDNSResponder" '
                 '"com.apple.SystemConfiguration.DNSConfiguration" "com.apple.trustd" "com.apple.trustd.agent"))',

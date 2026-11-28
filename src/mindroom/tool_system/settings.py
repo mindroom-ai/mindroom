@@ -47,7 +47,7 @@ _MEDIA_MODEL_DEFAULT_FIELDS = {
 }
 
 _SAFE_TOOL_INIT_OVERRIDE_FIELDS = frozenset({"base_dir", "shell_path_prepend"})
-_TEXT_CONFIG_FIELD_TYPES = frozenset({"string[]", "text", "url"})
+_TEXT_CONFIG_FIELD_TYPES = frozenset({"select", "string[]", "text", "url"})
 _TOOLKIT_FILTER_CONFIG_FIELDS = (
     ConfigField(
         name="include_tools",
@@ -199,7 +199,7 @@ def _validate_authored_override_value(
     if value is None or value == AUTHORED_OVERRIDE_INHERIT:
         return value
 
-    if field.type == "select":
+    if field.type == "select" and field.options:
         _validate_select(field, value, full_path)
         return value
 
@@ -467,7 +467,7 @@ def _apply_tool_config_init_values(
             value = _coerce_number_tool_config_value(tool_name, field.name, value)
             if value is None:
                 continue
-        elif field.type == "select":
+        elif field.type == "select" and field.options:
             if value is None:
                 continue
             _validate_select(field, value, f"{tool_name}.{field.name}")

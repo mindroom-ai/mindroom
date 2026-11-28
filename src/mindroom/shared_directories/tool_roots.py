@@ -31,6 +31,8 @@ class SharedDirectoryRoot:
     writable: bool
     # What a refused write calls the directory, such as the saved tool outputs that headless tools read beside a workdir.
     label: str = "a shared directory"
+    # Saved outputs are a view of the tool workspace, not a grant of a separate root.
+    workspace_child: bool = False
 
 
 def no_shared_directory_roots() -> tuple[SharedDirectoryRoot, ...]:

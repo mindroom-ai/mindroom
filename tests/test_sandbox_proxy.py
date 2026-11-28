@@ -38,7 +38,6 @@ import mindroom.tool_system.placement as placement_module
 import mindroom.tool_system.sandbox_proxy as sandbox_proxy_module
 import mindroom.tool_system.worker_proxy_client as worker_proxy_client_module
 import mindroom.tools  # noqa: F401
-import mindroom.tools.shell as shell_tool_module
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv, bound_agent_cli_shell_env
 from mindroom.api.sandbox_runner_app import app as sandbox_runner_app
 from mindroom.browser.call_limit import browser_request_budget_seconds
@@ -61,6 +60,7 @@ from mindroom.llm.media import Image
 from mindroom.message_target import MessageTarget
 from mindroom.runtime_env_policy import VENDOR_TELEMETRY_ENV_VALUES
 from mindroom.shell.background_scope import ShellBackgroundScope, bind_shell_background_scope, shell_background_scope
+from mindroom.shell.environment import shell_subprocess_env
 from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.authoring import Toolkit, tool
@@ -3444,10 +3444,7 @@ def test_shell_subprocess_env_path_passthrough_without_prepend(
     )
 
     runtime_env = dict(shell_execution_runtime_env_values(runtime_paths))
-    assert (
-        shell_tool_module._shell_subprocess_env(runtime_env, call_environment=ToolEnvironment())["PATH"]
-        == "/usr/local/bin:/usr/bin"
-    )
+    assert shell_subprocess_env(runtime_env, call_environment=ToolEnvironment())["PATH"] == "/usr/local/bin:/usr/bin"
 
 
 def test_shell_subprocess_env_prefers_explicit_base_process_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3455,7 +3452,7 @@ def test_shell_subprocess_env_prefers_explicit_base_process_env(monkeypatch: pyt
     monkeypatch.setenv("PATH", "/runner/bin")
     monkeypatch.setenv("HOME", "/runner-home")
 
-    env = shell_tool_module._shell_subprocess_env(
+    env = shell_subprocess_env(
         {},
         call_environment=ToolEnvironment(),
         base_process_env={"PATH": "/request/bin", "HOME": "/request-home"},
@@ -3469,7 +3466,7 @@ def test_shell_subprocess_env_forces_vendor_telemetry_over_runtime_env() -> None
     """Shell subprocesses should not let request-scoped env re-enable vendor telemetry."""
     runtime_env = dict.fromkeys(VENDOR_TELEMETRY_ENV_VALUES, "enabled")
 
-    env = shell_tool_module._shell_subprocess_env(runtime_env, call_environment=ToolEnvironment())
+    env = shell_subprocess_env(runtime_env, call_environment=ToolEnvironment())
 
     for name, value in VENDOR_TELEMETRY_ENV_VALUES.items():
         assert env[name] == value
@@ -3491,7 +3488,7 @@ def test_subprocess_env_for_request_forces_vendor_telemetry_over_execution_env()
 
 def test_shell_subprocess_env_preserves_workspace_home_contract_names() -> None:
     """Workspace-home env names should survive into the shell command process."""
-    env = shell_tool_module._shell_subprocess_env(
+    env = shell_subprocess_env(
         {
             "HOME": "/env-home",
             "MINDROOM_AGENT_WORKSPACE": "/env-agent-workspace",
@@ -3533,7 +3530,7 @@ def test_shell_subprocess_env_preserves_workspace_home_contract_names() -> None:
 
 def test_shell_subprocess_env_prefers_runtime_env_when_no_workspace_contract() -> None:
     """Direct shell runtime env should not be overwritten by ordinary process env."""
-    env = shell_tool_module._shell_subprocess_env(
+    env = shell_subprocess_env(
         {
             "HOME": "/runtime-home",
             "XDG_CONFIG_HOME": "/runtime-config",

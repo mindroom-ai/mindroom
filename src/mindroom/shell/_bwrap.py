@@ -10,6 +10,7 @@ import socketserver
 import stat
 import subprocess
 import threading
+from contextlib import suppress
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -75,7 +76,6 @@ def _system_mounts() -> list[str]:
         path = Path(name)
         if path.is_symlink():
             args.extend(["--symlink", str(path.readlink()), name])
-
         elif path.exists():
             args.extend(_bind(path))
     return args
@@ -131,12 +131,40 @@ def probe() -> tuple[str, bool]:
     return found, _probe(found, Path(found).stat().st_mtime_ns)
 
 
+def _mask_targets(paths: Iterable[Path], visible: Iterable[Path]) -> list[Path]:
+    """Find the outermost denies intersecting the directories currently visible in the sandbox."""
+    targets = {
+        path if path.is_relative_to(root) else root
+        for path in paths
+        for root in visible
+        if path.is_relative_to(root) or root.is_relative_to(path)
+    }
+    return [path for path in sorted(targets) if path.exists() and not targets.intersection(path.parents)]
+
+
+def _system_masks(masks: tuple[Path, ...], mounts: tuple[tuple[Path, bool], ...], stage: Path) -> list[str]:
+    args: list[str] = []
+    system_roots = [Path(name).resolve() for name in (*_SYSTEM, *_SYSTEM_LINKS) if Path(name).exists()]
+    for index, path in enumerate(_mask_targets(masks, system_roots)):
+        mask = Path("/dev/null")
+        if path.is_dir():
+            mask = stage / f"mask-{index}"
+            mask.mkdir()
+            # Bubblewrap needs real mountpoints inside the read-only mask, not the host parent's contents.
+            for leaf, _ in mounts:
+                if leaf.is_relative_to(path):
+                    (mask / leaf.relative_to(path)).mkdir(parents=True, exist_ok=True)
+        args.extend(_bind(mask, target=path))
+    return args
+
+
 def command(
     launcher: tuple[str, bool],
     argv: list[str],
     *,
     cwd: Path,
     mounts: Iterable[tuple[Path, bool]],
+    hidden: tuple[Path, ...],
     deny: tuple[Path, ...],
     stage: Path,
     temp: Path,
@@ -146,24 +174,25 @@ def command(
     interpreter: str,
     loader_env: dict[str, str] | None = None,
 ) -> list[str]:
-    """Build from an empty root, applying masks after all directory mounts."""
+    """Mask host trees before mounting only the authorized leaves, then mask nested secrets."""
     args = _base(launcher[0], unshare_user=launcher[1], network=network == "full")
     args.extend(["--perms", "0700", "--dir", str(temp)])
-    mount_roots = [Path(name).resolve() for name in (*_SYSTEM, *_SYSTEM_LINKS) if Path(name).exists()]
+    mounts = tuple(mounts)
+    masks = (*hidden, *deny)
+    args.extend(_system_masks(masks, mounts, stage))
     for path, writable in mounts:
         args.extend(_bind(path, writable=writable))
-        mount_roots.append(path)
     if network == "full":
         resolver = Path("/etc/resolv.conf").resolve()
-        if resolver.is_relative_to("/run") and resolver.is_file():
+        if (
+            resolver.is_relative_to("/run")
+            and resolver.is_file()
+            and not any(resolver.is_relative_to(path) for path in masks)
+        ):
             args.extend(_bind(resolver))
     empty = stage / "empty"
     empty.mkdir()
-    for path in sorted(deny):
-        if not any(path.is_relative_to(root) for root in mount_roots) or not path.exists():
-            continue
-        if path.is_symlink():
-            continue  # Canonical targets are checked separately; never mount by following a lexical alias.
+    for path in _mask_targets(deny, tuple(path for path, _ in mounts)):
         args.extend(_bind(empty if path.is_dir() else Path("/dev/null"), target=path))
     for cert in certs:
         args.extend(_bind(cert))
@@ -175,36 +204,64 @@ def command(
     return [*args, "--chdir", str(cwd), "--", *argv]
 
 
-def broker_relay(path: Path, endpoint: tuple[str, int]) -> Callable[[], None]:
-    """Forward this private socket only to the broker, and close active connections on cleanup."""
+def broker_relay(path: Path, endpoint: tuple[str, int]) -> Callable[[], None]:  # noqa: C901 - one listener owns its sockets.
+    """Forward only to the broker; shutdown wakes either side without waiting for I/O or joining workers."""
     stopping = threading.Event()
     slots = threading.BoundedSemaphore(32)
+    lock = threading.Lock()
+    active: set[socket.socket] = set()
+
+    def track(sock: socket.socket) -> bool:
+        with lock:
+            if stopping.is_set():
+                return False
+            active.add(sock)
+            return True
 
     class Handler(socketserver.BaseRequestHandler):
         def handle(self) -> None:
             if not slots.acquire(blocking=False):
                 return
             try:
+                if not track(self.request):
+                    return
                 with socket.create_connection(endpoint, timeout=2) as target:
-                    self.request.settimeout(2)
-                    _relay(self.request, target, stopping.is_set)
+                    if not track(target):
+                        return
+                    try:
+                        target.settimeout(None)  # Bound only the connection setup, not an ongoing HTTP request.
+                        _relay(self.request, target, stopping.is_set)
+                    finally:
+                        with lock:
+                            active.discard(target)
             except OSError:
                 pass  # A disconnected client is normal, including on command cancellation.
             finally:
+                with lock:
+                    active.discard(self.request)
                 slots.release()
 
     server = socketserver.ThreadingUnixStreamServer(str(path), Handler)
-    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    server.daemon_threads = True
+    server.timeout = 0.05
+
+    def serve() -> None:
+        with server:
+            while not stopping.is_set():
+                server.handle_request()
+
     try:
-        thread.start()
+        threading.Thread(target=serve, daemon=True).start()
     except RuntimeError:
         server.server_close()
         raise
 
     def cleanup() -> None:
-        stopping.set()
-        server.shutdown()
-        server.server_close()
-        thread.join()
+        with lock:
+            stopping.set()
+            sockets = tuple(active)
+        for sock in sockets:
+            with suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
 
     return cleanup

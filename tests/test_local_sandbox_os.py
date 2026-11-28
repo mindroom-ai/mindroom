@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import socket
 import sys
 import threading
 from dataclasses import replace
@@ -15,7 +16,7 @@ import pytest
 
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
-from mindroom.shell import local_sandbox
+from mindroom.shell import _bwrap, _seatbelt, local_sandbox
 from mindroom.shell.local_sandbox import (
     LocalSandboxError,
     LocalSandboxMode,
@@ -27,6 +28,7 @@ from mindroom.shell.local_sandbox import (
 from mindroom.shell.registry import ProcessRegistry
 from mindroom.shell.runner import run_foreground
 from mindroom.tool_system.metadata import get_tool_by_name
+from mindroom.tool_system.output_files import tool_workdir
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.toolkits import toolkit_function
@@ -351,3 +353,208 @@ async def test_read_only_does_not_write_from_parent(policy: LocalSandboxPolicy) 
     assert isinstance(output, str)
     assert "outputoutput" in output
     assert not list(policy.workspace.iterdir())
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_backend")
+@pytest.mark.parametrize("layout", ["desktop", "chat", "private", "xdg"])
+async def test_system_parent_hides_runtime_state_except_workspace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    layout: str,
+) -> None:
+    """Use a disposable system RO parent instead of writing fixtures into the real /opt or /usr/local."""
+    system = tmp_path / "system"
+    backend = _bwrap if sys.platform == "linux" else _seatbelt
+    monkeypatch.setattr(backend, "_SYSTEM", (*backend._SYSTEM, str(system)))
+    home = system / "home"
+    config = {
+        "desktop": home / ".mindroom",
+        "chat": home / ".mindroom-chat" / "config",
+        "private": system / "install" / "config",
+        "xdg": home / ".config" / "mindroom",
+    }[layout]
+    # Chat and private layouts keep storage outside the config dir; the desktop layout nests it.
+    storage = (config if layout == "desktop" else config.parent) / "mindroom_data"
+    workspace = storage / ("private_instances/scope/my_data" if layout == "private" else "agents/a/workspace")
+    workspace.mkdir(parents=True)
+    config.mkdir(parents=True, exist_ok=True)
+    home.mkdir(exist_ok=True)
+    (workspace / "visible").write_text("workspace")
+    sentinel = system / "sentinel"
+    sentinel.write_text("system")
+    denied = [storage / "matrix_state.yaml", config / "mindroom.db", storage / "encryption_keys" / "key"]
+    if layout == "chat":
+        denied.append(home / ".mindroom-chat" / "settings")
+    if layout == "private":
+        denied.append(storage / "private_instances" / "sibling" / "my_data" / "file")
+    for item in denied:
+        item.parent.mkdir(parents=True, exist_ok=True)
+        item.write_text("synthetic secret")
+    policy = LocalSandboxPolicy(
+        mode="workspace_write",
+        network="off",
+        workspace=workspace,
+        host_home=home,
+        storage_root=storage,
+        config_dir=config,
+    )
+    result = await _run(
+        policy,
+        """
+import pathlib, sys
+assert pathlib.Path(sys.argv[1]).read_text() == 'system'
+assert pathlib.Path('visible').read_text() == 'workspace'
+pathlib.Path('created').touch()
+for item in map(pathlib.Path, sys.argv[2:]):
+    try:
+        item.read_bytes()
+    except (FileNotFoundError, PermissionError):
+        pass
+    else:
+        raise AssertionError(f'host state was readable: {item.name}')
+""",
+        str(sentinel),
+        *map(str, denied),
+    )
+    assert not result.failed, result.message
+    assert (workspace / "created").is_file()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_backend")
+@pytest.mark.parametrize("saved_output", ["missing", "external_symlink", "directory"])
+async def test_thread_shell_does_not_mount_saved_outputs_outside_workspace(
+    policy: LocalSandboxPolicy,
+    tmp_path: Path,
+    saved_output: str,
+) -> None:
+    """The real metadata builder supplies these roots; only an existing workspace child is mounted RO."""
+    workdir = tmp_path / "thread-workdir"
+    workdir.mkdir()
+    outputs = policy.workspace / "mindroom_tool_outputs"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret").touch()
+    if saved_output == "external_symlink":
+        outputs.symlink_to(outside, target_is_directory=True)
+    elif saved_output == "directory":
+        outputs.mkdir()
+        (outputs / "saved").touch()
+    paths = resolve_runtime_paths(
+        config_path=policy.config_dir / "config.yaml",
+        storage_path=policy.storage_root,
+        process_env={"HOME": str(policy.host_home), "PATH": os.environ["PATH"]},
+    )
+    with tool_workdir(workdir):
+        toolkit = get_tool_by_name(
+            "shell",
+            paths,
+            tools=builtin_tool_registry(),
+            worker_target=None,
+            runs_in_worker=False,
+            runtime_config=Config.model_validate({"defaults": {"allow_shell_without_worker": True}}),
+            tool_config_overrides={"local_sandbox": "workspace_write"},
+            tool_init_overrides={"base_dir": workdir},
+            tool_output_workspace_root=policy.workspace,
+        )
+    function = toolkit_function(toolkit, "run_shell_command")
+    assert function is not None
+    payload = """
+import pathlib, sys
+outputs, outside = map(pathlib.Path, sys.argv[1:3])
+for root in (outside, outputs):
+    try:
+        (root / 'secret').read_bytes()
+    except (FileNotFoundError, PermissionError):
+        pass
+    else:
+        raise AssertionError('a saved output symlink exposed an external file')
+if sys.argv[3] == 'directory':
+    assert (outputs / 'saved').is_file()
+    try:
+        (outputs / 'written').touch()
+    except OSError:
+        pass
+    else:
+        raise AssertionError('saved outputs should be read-only')
+pathlib.Path('started').touch()
+"""
+    result = await function.entrypoint(
+        args=[str(Path(sys.executable).resolve()), "-I", "-c", payload, str(outputs), str(outside), saved_output],
+    )
+    assert isinstance(result, str), result
+    assert (workdir / "started").is_file()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_backend")
+@pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt-specific network policy")
+async def test_seatbelt_full_permits_dns_but_not_host_unix_sockets(policy: LocalSandboxPolicy) -> None:
+    """Keep system DNS, but deny connections to arbitrary reachable filesystem sockets."""
+    location = policy.workspace / "host.sock"
+    # Bind using a short relative address: Darwin sockaddr_un has a 104-byte pathname limit.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        saved = Path.cwd()
+        os.chdir(policy.workspace)
+        try:
+            listener.bind("host.sock")
+        finally:
+            os.chdir(saved)
+        listener.listen(1)
+        assert location.is_socket()
+        result = await _run(
+            replace(policy, network="full"),
+            """
+import socket
+assert socket.getaddrinfo('example.com', 443, type=socket.SOCK_STREAM)
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+    try:
+        sock.connect('host.sock')
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError('full network exposed a host Unix socket')
+""",
+        )
+    assert not result.failed, result.message
+
+
+class _LargeProxyResponse(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        self.send_response(200)
+        self.end_headers()
+        for _ in range(128):
+            self.wfile.write(b"a" * 65536)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_backend")
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux relays broker connections")
+async def test_broker_relay_allows_a_slow_reader(policy: LocalSandboxPolicy) -> None:
+    """Pause consumption while a large response fills the relay's buffers."""
+    with ThreadingHTTPServer(("127.0.0.1", 0), _LargeProxyResponse) as proxy:
+        thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        thread.start()
+        try:
+            policy = replace(
+                policy,
+                network="broker_only",
+                broker_env={"HTTPS_PROXY": f"http://127.0.0.1:{proxy.server_port}"},
+            )
+            result = await _run(
+                policy,
+                """
+import http.client, os, time
+from urllib.parse import urlsplit
+url = urlsplit(os.environ['HTTPS_PROXY'])
+client = http.client.HTTPConnection(url.hostname, url.port, timeout=6)
+client.request('GET', 'http://sandbox-test.invalid/')
+time.sleep(2.4)
+assert len(client.getresponse().read()) == 8 * 1024 * 1024
+""",
+            )
+        finally:
+            proxy.shutdown()
+            thread.join(timeout=2)
+    assert not result.failed, result.message

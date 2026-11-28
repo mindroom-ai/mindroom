@@ -9,12 +9,16 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.agent_cli.lifetime import response_cli_lifetime
+from mindroom.agent_cli.minimal_mode_preflight import minimal_mode_problems
 from mindroom.agent_cli.shell_access import minimal_shell_problems
-from mindroom.agents import apply_tool_approval_capability
+from mindroom.agents import _is_schedulable_gated_function, apply_tool_approval_capability
 from mindroom.approval.auto_approve_windows import start_auto_approve
 from mindroom.approval.response import plan_approval_calls, publish_generation, timed_grant_operation
+from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
+from mindroom.credentials.manager import get_runtime_credentials_manager, save_scoped_credentials
 from mindroom.event_journal import (
     ApprovalDecision,
     EventClass,
@@ -33,7 +37,11 @@ from mindroom.tool_system.toolkits import adapt_toolkit, toolkit_function, toolk
 from mindroom.tools.shell import shell_tools
 from tests.approval_card_helpers import pending_card
 from tests.approval_continuation_helpers import approval_continuation
+from tests.minimal_agent_fixtures import agent_cli_api  # noqa: F401 - pytest fixture.
 from tests.reply_span_helpers import paused_for_approval
+from tests.runtime_fakes import ready_runtime
+from tests.test_agent_cli_authority import _bound_owner, _runtime_context
+from tests.test_agent_cli_authority import _catalog as _response_catalog
 from tests.test_agent_tool_calls import _catalog
 from tests.test_tool_approval_grants import _approve, _manager
 
@@ -131,6 +139,7 @@ async def test_each_escalation_asks_even_with_an_auto_approve_window(  # noqa: P
     assert binding.function.require_explicit_approval
     assert not binding.function.offer_background_after
     assert not approval_can_run_as_job(binding.function, toolkit)
+    assert not _is_schedulable_gated_function(binding.function)
     journal = EventJournalStore.open_sqlite(tmp_path / "approvals.sqlite3")
     manager = _manager(journal, tmp_path)
     monkeypatch.setattr("mindroom.approval.manager._MANAGER", manager)
@@ -250,3 +259,36 @@ def test_minimal_mode_explains_local_sandbox_incompatibility(tmp_path: Path) -> 
     assert minimal_shell_problems(config, paths, "code") == [
         "Use standard mode: a local OS-sandboxed shell cannot run minimal Bash.",
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+async def test_scoped_off_passes_preflight_and_gets_a_minimal_turn_grant(tmp_path: Path) -> None:
+    """The launch must not re-read the dashboard's global sandbox setting after scoped preflight."""
+    runtime = _runtime_context(tmp_path)
+    config, paths = runtime.config, runtime.runtime_paths
+    config.agents["helper"] = AgentConfig(
+        display_name="Helper",
+        tools=["shell"],
+        worker_scope="user",
+        worker_tools=[],
+    )
+    config.defaults.allow_shell_without_worker = True
+    config.defaults.worker_grantable_credentials = ["shell"]
+    manager = get_runtime_credentials_manager(paths)
+    manager.save_credentials("shell", {"local_sandbox": "workspace_write"})
+    save_scoped_credentials(
+        "shell",
+        {"local_sandbox": "off"},
+        credentials_manager=manager,
+        worker_target=runtime.resolve_worker_target(),
+        primary_built_tool=True,
+    )
+    assert minimal_shell_problems(config, paths, "helper") == [
+        "Use standard mode: a local OS-sandboxed shell cannot run minimal Bash.",
+    ]
+    assert minimal_mode_problems(config, paths, "helper", runtime.execution_identity) == []
+    catalog = _response_catalog(replace(runtime, orchestrator=ready_runtime(config, paths)))
+    async with response_cli_lifetime() as lifetime:
+        owner = _bound_owner(catalog, lifetime, tmp_path)
+        assert owner.shell_env is not None

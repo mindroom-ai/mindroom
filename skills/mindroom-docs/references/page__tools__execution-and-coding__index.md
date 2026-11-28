@@ -173,6 +173,17 @@ Worker-routed `shell` sees only a small default environment; which variables pas
 | `all` | `boolean` | `no` | `false` | Enable all shell functions. |
 | `extra_env_passthrough` | `text` or `string[]` | `no` | `null` | Additional environment variable names or glob patterns passed to shell commands; comma- or newline-separated in text form. Matches process exports and, for local commands only, the config's `.env`. MindRoom control variables are excluded even with wildcard patterns. |
 | `shell_path_prepend` | `text` or `string[]` | `no` | `null` | Directories prepended to `PATH` for shell commands only, with duplicates removed; comma- or newline-separated in text form. |
+| `local_sandbox` | `select` | `no` | `"off"` | On a local shell, `read_only` makes the workspace and thread workdir read-only; `workspace_write` permits writes there. Shared directories keep their configured access. |
+| `local_sandbox_network` | `select` | `no` | `"off"` | `"off"` blocks IP networking, `broker_only` permits only the local egress broker, and `full` enables IP networking. A non-off value requires `local_sandbox` to be enabled. |
+
+Local sandboxing requires standard mode, `defaults.allow_shell_without_worker: true`, and working `bwrap` on Linux or `/usr/bin/sandbox-exec` on macOS.
+It does not change worker-routed shells, and a missing or denied backend refuses execution rather than falling back to the host.
+For `broker_only`, enable the egress broker and give the agent `egress_credentials`.
+Sandboxed commands do not inherit the agent CLI grant, plugin environment changes, or temporary secrets; explicitly allowed `extra_env_passthrough` variables come from the exported process environment, not `.env`.
+On Linux, `full` shares the host network namespace.
+On macOS, detached process groups can outlive the command because there is no kernel PID namespace, but those processes stay inside Seatbelt.
+When an exact command genuinely needs host access, `run_unsandboxed_shell_command` asks for separate approval with a justification, even during an auto-approve window.
+Review any executable inputs from a writable workspace, such as `.git/hooks`, before approving host execution.
 
 ### Example
 

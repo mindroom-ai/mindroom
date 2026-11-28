@@ -5,8 +5,6 @@ from __future__ import annotations
 import functools
 import inspect
 import os
-import re
-import shlex
 import subprocess
 import tempfile
 from dataclasses import replace
@@ -14,28 +12,22 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from mindroom.constants import (
-    WORKSPACE_HOME_CONTRACT_ENV_NAMES,
     RuntimePaths,
     shell_execution_runtime_env_values,
     shell_extra_env_values,
-    subprocess_path_with_prepends,
-    workspace_home_identity_env,
 )
 from mindroom.path_confinement import MAX_READ_BYTES, resolve_path_within_root
-from mindroom.runtime_env_policy import (
-    SANDBOX_RUNTIME_ENV_BY_KEY,
-    SHELL_NON_INTERACTIVE_ENV_DEFAULTS,
-    strip_authenticated_proxy_env,
-)
+from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.shared_directories.tool_roots import no_shared_directory_roots
 from mindroom.shell.background_log import BackgroundLogPolicy
 from mindroom.shell.background_scope import current_shell_background_scope
+from mindroom.shell.environment import shell_subprocess_args, shell_subprocess_env
 from mindroom.shell.local_sandbox import (
     LocalSandboxError,
     LocalSandboxMode,
     LocalSandboxNetwork,
     LocalSandboxPolicy,
-    local_sandbox_environment,
+    local_sandbox_launch_settings,
 )
 from mindroom.shell.output_capture import ShellOutputDestination, ShellSpillPolicy
 from mindroom.shell.policy import (
@@ -71,13 +63,11 @@ from mindroom.tool_system.output_files import (
 from mindroom.tool_system.progress import report_tool_metadata, report_tool_progress, structured_result_requested
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.tool_environment import (
-    ToolEnvironment,
     current_primary_shell_broker_environment,
     current_tool_environment,
 )
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
 from mindroom.tool_system.tool_schema import closed_parameters
-from mindroom.vendor_telemetry import vendor_telemetry_env_values
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 
 if TYPE_CHECKING:
@@ -88,39 +78,6 @@ if TYPE_CHECKING:
     from mindroom.shell.runner import ShellRunResult
     from mindroom.tool_system.tool_function import ToolFunction
 
-_LOCAL_SHELL_PASSTHROUGH_ENV_KEYS = frozenset(
-    {
-        "CURL_CA_BUNDLE",
-        "GIT_SSL_CAINFO",
-        "HOME",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "LANG",
-        "LC_ALL",
-        "LC_CTYPE",
-        "NODE_EXTRA_CA_CERTS",
-        "NO_PROXY",
-        "PATH",
-        "PIP_CACHE_DIR",
-        "PYTHONPATH",
-        "PYTHONPYCACHEPREFIX",
-        "REQUESTS_CA_BUNDLE",
-        "SSL_CERT_DIR",
-        "SSL_CERT_FILE",
-        "SHELL",
-        "TMPDIR",
-        "UV_CACHE_DIR",
-        "USER",
-        "VIRTUAL_ENV",
-        "XDG_CACHE_HOME",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_STATE_HOME",
-        "http_proxy",
-        "https_proxy",
-        "no_proxy",
-    },
-)
 _WORKSPACE_CWD_NOTE = (
     "CWD is your agent workspace. Always use relative paths or `$MINDROOM_AGENT_WORKSPACE` instead of `~` "
     "(worker-routed execution maps `~` to the workspace; local execution maps it to the host home)."
@@ -223,81 +180,6 @@ def _validate_shell_timeout(timeout: object) -> None:
         raise ValueError(msg)
 
 
-def _shell_path_prepend_entries(shell_path_prepend: str | None) -> tuple[str, ...]:
-    """Parse configured shell PATH prefixes."""
-    if shell_path_prepend is None:
-        return ()
-    return tuple(part.strip() for part in re.split(r"[\n,]+", shell_path_prepend) if part.strip())
-
-
-def _workspace_home_contract_env_from_process_env(base_process_env: dict[str, str]) -> dict[str, str]:
-    """Return MindRoom-owned workspace env only when the full workspace contract is present."""
-    workspace = base_process_env.get("MINDROOM_AGENT_WORKSPACE")
-    if not workspace or base_process_env.get("HOME") != workspace:
-        return {}
-
-    expected_identity = workspace_home_identity_env(workspace)
-    if any(base_process_env.get(name) != value for name, value in expected_identity.items()):
-        return {}
-
-    return {key: value for key, value in base_process_env.items() if key in WORKSPACE_HOME_CONTRACT_ENV_NAMES}
-
-
-def _shell_subprocess_env(
-    runtime_env: Mapping[str, str],
-    *,
-    call_environment: ToolEnvironment,
-    base_process_env: dict[str, str] | None = None,
-    shell_path_prepend: str | None = None,
-    workspace_dir: Path | None = None,
-    resolved_workspace_dir: Path | None = None,
-    process_environ: Mapping[str, str] | None = None,
-    interactive: bool = False,
-    in_sandbox_request: bool = False,
-) -> dict[str, str]:
-    """Build the env passed to shell subprocesses.
-
-    ``call_environment`` is the call's own environment, applied over ``runtime_env``; the variables it removes stay
-    away from the command even where the base environment would give them, while the workspace variables, ``PATH``
-    entries, and telemetry settings MindRoom adds here still apply. ``process_environ`` is the environment of the
-    process the command runs from, by default this one's.
-    """
-    environ = os.environ if process_environ is None else process_environ
-    env = {key: value for key, value in environ.items() if key in _LOCAL_SHELL_PASSTHROUGH_ENV_KEYS}
-    if base_process_env is not None:
-        env.update({key: value for key, value in base_process_env.items() if key in _LOCAL_SHELL_PASSTHROUGH_ENV_KEYS})
-    if not in_sandbox_request:
-        # Scrub ambient proxies only: explicitly passed or injected proxies are part of the call's configuration.
-        env = strip_authenticated_proxy_env(env)
-    if not interactive:
-        env.update(SHELL_NON_INTERACTIVE_ENV_DEFAULTS)
-    env.update(call_environment.applied(runtime_env, base_process_env or {}))
-    for name in call_environment.removed:
-        env.pop(name, None)
-    workspace_home_contract = (
-        _workspace_home_contract_env_from_process_env(base_process_env) if base_process_env is not None else {}
-    )
-    env.update(workspace_home_contract)
-    if not workspace_home_contract:
-        if resolved_workspace_dir is not None:
-            env["MINDROOM_AGENT_WORKSPACE"] = str(resolved_workspace_dir)
-        elif workspace_dir is not None:
-            # Local (non-worker) execution keeps the host HOME, but the workspace
-            # env var is still promised to agents, so export it from workspace_dir.
-            env["MINDROOM_AGENT_WORKSPACE"] = str(workspace_dir.expanduser().resolve())
-
-    path_value = subprocess_path_with_prepends(
-        env.get("PATH"),
-        prepend_entries=(*call_environment.path_prepend, *_shell_path_prepend_entries(shell_path_prepend)),
-    )
-    if path_value is None:
-        env.pop("PATH", None)
-    else:
-        env["PATH"] = path_value
-    env.update(vendor_telemetry_env_values())
-    return env
-
-
 def _terminal_cwd(base_dir: Path | None, cwd: str | None) -> str | None:
     """Return the folder a terminal starts in: ``cwd`` inside the workspace, else the workspace itself."""
     if base_dir is None:
@@ -311,59 +193,6 @@ def _terminal_cwd(base_dir: Path | None, cwd: str | None) -> str | None:
     if folder is None or not folder.is_dir():
         raise TerminalError(400, "A terminal starts only in a folder inside the workspace.")
     return str(folder)
-
-
-def _login_bash_command_index(args: list[str]) -> int | None:
-    """Return the command index for `bash -lc ...` style invocations."""
-    if not args or Path(args[0]).name != "bash":
-        return None
-
-    login_shell = False
-    command_index: int | None = None
-    for index, arg in enumerate(args[1:], start=1):
-        if arg == "--":
-            break
-        if not arg.startswith("-"):
-            break
-        if arg in {"-l", "--login"}:
-            login_shell = True
-            continue
-        if arg.startswith("--"):
-            continue
-        if "l" in arg:
-            login_shell = True
-        if "c" in arg:
-            command_index = index + 1
-            break
-
-    if not login_shell or command_index is None or command_index >= len(args):
-        return None
-    return command_index
-
-
-def _restore_env_exports_for_login_shell(env: dict[str, str]) -> str:
-    """Return shell exports that restore env values commonly reset by login startup."""
-    path_value = env.get("PATH")
-    if path_value is None:
-        return ""
-    return f"export PATH={shlex.quote(path_value)}; "
-
-
-def _shell_subprocess_args(args: list[str], env: dict[str, str]) -> list[str]:
-    """Return argv adjusted for shell startup files that rewrite env overlays."""
-    command_index = _login_bash_command_index(args)
-    if command_index is None:
-        return args
-
-    env_restore = _restore_env_exports_for_login_shell(env)
-    if not env_restore:
-        return args
-
-    adjusted_args = list(args)
-    # Login bash can reset PATH in /etc/profile after subprocess env is applied.
-    # Restore MindRoom's captured execution PATH without re-sourcing workspace hooks.
-    adjusted_args[command_index] = env_restore + adjusted_args[command_index]
-    return adjusted_args
 
 
 def _shell_directory_writable(directory: Path) -> bool:
@@ -614,32 +443,6 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 parameters=closed_parameters(self.run_shell_command, {**function.parameters, "properties": properties}),
             )
 
-        def _sandbox_policy(self) -> LocalSandboxPolicy:
-            paths = self._runtime_paths
-            if self._resolved_workspace_dir is None:
-                msg = "The local shell sandbox needs an agent workspace."
-                raise LocalSandboxError(msg)
-            deny = (paths.config_path, paths.env_path)
-            if paths.control_state_root is not None:
-                deny = (*deny, paths.control_state_root)
-            broker = (
-                current_primary_shell_broker_environment().applied({}, {})
-                if self._local_sandbox_network != "off"
-                else None
-            )
-            return LocalSandboxPolicy(
-                mode=self._local_sandbox,
-                network=self._local_sandbox_network,
-                workspace=self._resolved_workspace_dir,
-                host_home=Path(paths.process_env.get("HOME") or Path.home()),
-                storage_root=paths.storage_root,
-                config_dir=paths.config_dir,
-                workdir_root=self._resolved_base_dir if self._beside_workdir else None,
-                deny_paths=deny,
-                broker_env=broker,
-                shared_roots=tuple((root.path, root.writable) for root in self._shared_directory_roots()),
-            )
-
         def _command_env(
             self,
             process_environ: Mapping[str, str] | None = None,
@@ -647,7 +450,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             interactive: bool = False,
         ) -> dict[str, str]:
             """Return the environment a command runs with, from ``process_environ`` (by default this process's)."""
-            return _shell_subprocess_env(
+            return shell_subprocess_env(
                 self._runtime_env,
                 # The call's own environment: plugin hooks' changes and the response's CLI grant.
                 call_environment=current_tool_environment(),
@@ -735,7 +538,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 msg = "workdir must be a string path."
                 raise ValueError(msg)
             env = self._command_env(process_environ)
-            argv = _shell_subprocess_args(normalize_shell_args(call["args"]), env)
+            argv = shell_subprocess_args(normalize_shell_args(call["args"]), env)
             launch = TerminalLaunch(argv=tuple(argv), env=env, cwd=self._resolve_workdir(workdir, env))
             return launch, shell_call_timeout(timeout)
 
@@ -855,16 +658,21 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                     _not_started("Error: mindroom_output_path is not available in read_only mode."),
                 )
             try:
-                policy = self._sandbox_policy() if self._local_sandbox_active else None
-                if policy is None:
-                    subprocess_env = self._command_env(self._process_environ)
-                else:
-                    subprocess_env = local_sandbox_environment(
-                        self._base_process_env,
-                        policy=policy,
+                policy = None
+                if self._local_sandbox_active:
+                    policy, subprocess_env = local_sandbox_launch_settings(
+                        self._runtime_paths,
+                        mode=self._local_sandbox,
+                        network=self._local_sandbox_network,
+                        workspace=self._resolved_workspace_dir,
+                        workdir_root=self._resolved_base_dir if self._beside_workdir else None,
+                        shared_roots=self._shared_directory_roots(),
+                        broker_env=current_primary_shell_broker_environment().applied({}, {}),
                         extra_env_passthrough=self._extra_env_passthrough,
-                        path_prepend=_shell_path_prepend_entries(self._shell_path_prepend),
+                        shell_path_prepend=self._shell_path_prepend,
                     )
+                else:
+                    subprocess_env = self._command_env(self._process_environ)
             except (OSError, LocalSandboxError) as exc:
                 refusal = _not_started(f"Error: {exc}")
                 return ToolOutputFileHandled(refusal) if read_only and request is not None else refusal
@@ -952,7 +760,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 if named_worker and not structured_result_requested():
                     raise
                 return refused
-            argv = _shell_subprocess_args(command_args, subprocess_env)
+            argv = shell_subprocess_args(command_args, subprocess_env)
             log_root = self._resolved_workspace_dir or self._resolved_base_dir
             read_only = (
                 no_workspace_writes

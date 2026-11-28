@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
 
+from mindroom.background_tasks import run_blocking_or_compensate
 from mindroom.shell.local_sandbox import LocalSandboxError, prepare_local_sandbox
 from mindroom.shell.output import (
     ShellOutputBuffer,
@@ -130,7 +131,10 @@ class ActiveCommand:
         prepared: PreparedLocalSandbox | None = None
         if sandbox is not None:
             try:
-                prepared = prepare_local_sandbox(sandbox, argv, env, cwd)
+                prepared = await run_blocking_or_compensate(
+                    partial(prepare_local_sandbox, sandbox, argv, env, cwd),
+                    lambda plan: plan.cleanup(),
+                )
             except LocalSandboxError as exc:
                 return ShellRunResult(
                     f"Error: {exc}",

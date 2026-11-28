@@ -16,10 +16,14 @@ from urllib.parse import urlsplit
 from mindroom.constants import shell_extra_env_values, subprocess_path_with_prepends, workspace_home_identity_env
 from mindroom.runtime_env_policy import SHELL_NON_INTERACTIVE_ENV_DEFAULTS
 from mindroom.shell import _bwrap, _seatbelt
+from mindroom.shell.environment import shell_path_prepend_entries
 from mindroom.vendor_telemetry import vendor_telemetry_env_values
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
+
+    from mindroom.constants import RuntimePaths
+    from mindroom.shared_directories.tool_roots import SharedDirectoryRoot
 
 LocalSandboxMode = Literal["off", "read_only", "workspace_write"]
 LocalSandboxNetwork = Literal["off", "broker_only", "full"]
@@ -84,7 +88,7 @@ class LocalSandboxPolicy:
     config_dir: Path
     workdir_root: Path | None = None
     shared_roots: tuple[tuple[Path, bool], ...] = ()
-    extra_ro_paths: tuple[Path, ...] = ()
+    saved_output_dir: Path | None = None
     deny_paths: tuple[Path, ...] = ()
     broker_env: Mapping[str, str] | None = None
 
@@ -99,45 +103,115 @@ class PreparedLocalSandbox:
     cleanup: Callable[[], None]
 
 
-def default_deny_paths(policy: LocalSandboxPolicy) -> tuple[Path, ...]:
-    """Keep host secrets and other agents' data out of broader allowed mounts."""
-    agents = policy.storage_root / "agents"
+def _reopenable_roots(policy: LocalSandboxPolicy) -> tuple[Path, ...]:
+    """Hide these whole trees except for authorized leaves strictly below them."""
     return (
-        *(
-            policy.host_home / name
-            for name in (
-                ".ssh",
-                ".aws",
-                ".gnupg",
-                ".config",
-                ".kube",
-                ".docker",
-                ".netrc",
-                ".pypirc",
-                ".npmrc",
-                ".git-credentials",
-                ".mindroom-chat",
-                ".mindroom",
-                "Library/Keychains",
-            )
+        policy.storage_root,
+        policy.config_dir,
+        policy.storage_root / "private_instances",
+        policy.host_home / ".mindroom",
+        policy.host_home / ".mindroom-chat",
+        policy.host_home / ".config",
+    )
+
+
+def _host_secret_paths(home: Path) -> tuple[Path, ...]:
+    return tuple(
+        home / name
+        for name in (
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".kube",
+            ".docker",
+            ".netrc",
+            ".pypirc",
+            ".npmrc",
+            ".git-credentials",
+            "Library/Keychains",
+        )
+    )
+
+
+def _canonical_paths(paths: Iterable[Path]) -> tuple[Path, ...]:
+    return tuple(dict.fromkeys(path.resolve() for path in paths))
+
+
+def _sensitive_paths(policy: LocalSandboxPolicy) -> tuple[Path, ...]:
+    workspace = policy.workspace.resolve()
+    return _canonical_paths(
+        (
+            *_host_secret_paths(policy.host_home),
+            policy.config_dir / ".env",
+            policy.config_dir / "config.yaml",
+            *(
+                policy.storage_root / name
+                for name in (
+                    "credentials",
+                    "egress_broker",
+                    "control_state",
+                    "sessions",
+                    "encryption_keys",
+                    "oauth_state",
+                    "private_oauth",
+                    "browser-profiles",
+                )
+            ),
+            *(
+                path
+                for directory in (policy.storage_root / "agents", policy.storage_root / "private_instances")
+                if directory.is_dir()
+                for path in directory.iterdir()
+                if not workspace.is_relative_to(path.resolve())
+            ),
+            *policy.deny_paths,
         ),
-        policy.config_dir / ".env",
-        policy.config_dir / "config.yaml",
-        *(
-            policy.storage_root / name
-            for name in (
-                "credentials",
-                "egress_broker",
-                "control_state",
-                "sessions",
-                "private_instances",
-            )
-        ),
-        *(
-            (path for path in agents.iterdir() if not policy.workspace.resolve().is_relative_to(path.resolve()))
-            if agents.is_dir()
-            else ()
-        ),
+    )
+
+
+def local_sandbox_launch_settings(
+    paths: RuntimePaths,
+    *,
+    mode: LocalSandboxMode,
+    network: LocalSandboxNetwork,
+    workspace: Path | None,
+    workdir_root: Path | None,
+    shared_roots: Iterable[SharedDirectoryRoot],
+    broker_env: Mapping[str, str] | None,
+    extra_env_passthrough: str | None,
+    shell_path_prepend: str | None,
+) -> tuple[LocalSandboxPolicy, dict[str, str]]:
+    """Build sandbox settings from runtime paths and the tool call's trusted grants."""
+    if workspace is None:
+        msg = "The local shell sandbox needs an agent workspace."
+        raise LocalSandboxError(msg)
+    shares, saved_output_dir = [], None
+    for root in shared_roots:
+        if root.workspace_child:
+            saved_output_dir = root.path
+        else:
+            shares.append((root.path, root.writable))
+    deny = (paths.config_path, paths.env_path)
+    if paths.control_state_root is not None:
+        deny = (*deny, paths.control_state_root)
+    policy = LocalSandboxPolicy(
+        mode=mode,
+        network=network,
+        workspace=workspace,
+        workdir_root=workdir_root,
+        host_home=Path(paths.process_env.get("HOME") or Path.home()),
+        storage_root=paths.storage_root,
+        config_dir=paths.config_dir,
+        shared_roots=tuple(shares),
+        saved_output_dir=saved_output_dir,
+        deny_paths=deny,
+        broker_env=broker_env if network != "off" else None,
+    )
+    return policy, local_sandbox_environment(
+        paths.process_env,
+        policy=policy,
+        extra_env_passthrough=extra_env_passthrough,
+        path_prepend=shell_path_prepend_entries(shell_path_prepend),
     )
 
 
@@ -212,32 +286,43 @@ def probe_local_sandbox() -> None:
         raise LocalSandboxError(msg) from exc
 
 
+def _saved_output_mount(location: Path | None, workspace: Path, sensitive: tuple[Path, ...]) -> Path | None:
+    if location is None:
+        return None
+    try:
+        path = location.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if (
+        path != workspace
+        and path.is_relative_to(workspace)
+        and path.is_dir()
+        and not any(path.is_relative_to(blocked) for blocked in sensitive)
+    ):
+        return path
+    return None
+
+
 def _mounts(
     policy: LocalSandboxPolicy,
     cwd: str | None,
     env: Mapping[str, str],
-    deny: tuple[Path, ...],
+    hidden: tuple[Path, ...],
+    sensitive: tuple[Path, ...],
 ) -> tuple[Path, list[tuple[Path, bool]]]:
     writable = policy.mode == "workspace_write"
-    workspace = policy.workspace.resolve()
+    workspace = policy.workspace.resolve(strict=True)
     roots = [(workspace, writable), *policy.shared_roots]
     if policy.workdir_root is not None:
         roots.append((policy.workdir_root, writable))
+    protected = (*hidden, *_canonical_paths((Path("/"), policy.host_home, *_host_secret_paths(policy.host_home))))
     mounts: dict[Path, bool] = {}
     for root, write in roots:
         path = root.resolve(strict=True)
         if (
             not path.is_dir()
-            or any(
-                p.resolve().is_relative_to(path)
-                for p in (
-                    Path("/"),
-                    policy.host_home,
-                    policy.storage_root,
-                    policy.config_dir,
-                )
-            )
-            or any(path.is_relative_to(blocked) for blocked in deny)
+            or any(p.is_relative_to(path) for p in protected)
+            or any(path.is_relative_to(blocked) for blocked in sensitive)
         ):
             msg = f"Unsafe local shell sandbox root: {root}"
             raise LocalSandboxError(msg)
@@ -246,12 +331,13 @@ def _mounts(
     if (
         not workdir.is_dir()
         or not any(workdir.is_relative_to(root) for root in mounts)
-        or any(workdir.is_relative_to(path) for path in deny)
+        or any(workdir.is_relative_to(path) for path in sensitive)
     ):
         msg = "Local sandbox workdir must be inside the workspace, thread workdir, or a shared directory"
         raise LocalSandboxError(msg)
+    if (saved := _saved_output_mount(policy.saved_output_dir, workspace, sensitive)) is not None:
+        mounts[saved] = False
     for root in (
-        *policy.extra_ro_paths,
         Path(sys.prefix),
         Path(sys.base_prefix),
         *((Path(env["VIRTUAL_ENV"]),) if env.get("VIRTUAL_ENV") else ()),
@@ -260,11 +346,8 @@ def _mounts(
         if (
             root.is_absolute()
             and path.is_dir()
-            and not any(path.is_relative_to(blocked) or blocked.is_relative_to(path) for blocked in deny)
-            and not any(
-                p.resolve().is_relative_to(path)
-                for p in (Path("/"), policy.host_home, policy.storage_root, policy.config_dir)
-            )
+            and not any(path.is_relative_to(p) or p.is_relative_to(path) for p in (*hidden, *sensitive))
+            and not any(p.is_relative_to(path) for p in protected)
         ):
             mounts[path] = False
     # An overlapping declaration must not upgrade a read-only mount.
@@ -320,9 +403,9 @@ def prepare_local_sandbox(
     with ExitStack() as resources:
         try:
             launcher = _probe_backend()
-            paths = (*default_deny_paths(policy), *policy.deny_paths)
-            deny = tuple(dict.fromkeys((*paths, *(path.resolve() for path in paths))))
-            cwd_path, mounts = _mounts(policy, cwd, env, deny)
+            hidden = _canonical_paths(_reopenable_roots(policy))
+            sensitive = _sensitive_paths(policy)
+            cwd_path, mounts = _mounts(policy, cwd, env, hidden, sensitive)
             linux = sys.platform == "linux"
             stage = Path(
                 resources.enter_context(
@@ -366,7 +449,8 @@ def prepare_local_sandbox(
                     argv,
                     cwd=cwd_path,
                     mounts=mounts,
-                    deny=deny,
+                    hidden=hidden,
+                    deny=sensitive,
                     stage=stage,
                     temp=temp,
                     network=policy.network,
@@ -379,7 +463,8 @@ def prepare_local_sandbox(
                 temp.mkdir(mode=0o700)
                 profile = _seatbelt.profile(
                     mounts=mounts,
-                    deny=deny,
+                    hidden=hidden,
+                    deny=sensitive,
                     temp=temp,
                     network=policy.network,
                     certs=certs,

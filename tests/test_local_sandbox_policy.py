@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -14,6 +15,7 @@ import yaml
 from mindroom.constants import resolve_runtime_paths
 from mindroom.shell import _bwrap, _seatbelt, local_sandbox, process, runner
 from mindroom.shell.local_sandbox import LocalSandboxError, LocalSandboxPolicy, local_sandbox_environment
+from mindroom.tool_system.declarations import ConfigField, ToolValidationInfo
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.settings import (
     ToolConfigOverrideError,
@@ -188,14 +190,14 @@ async def test_local_sandbox_does_not_override_worker_requirement(tmp_path: Path
 
 def test_bwrap_order_and_masks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep RO system trees, merged-usr symlinks, tmpfs, and sensitive masks in the right order."""
-    policy = _policy(tmp_path)
+    usr = tmp_path / "usr"
+    policy = _policy(usr)
     stage = tmp_path / "stage"
     stage.mkdir()
     nested = policy.workspace / "private"
     nested.mkdir()
     nix_store = tmp_path / "nix" / "store"
     nix_store.mkdir(parents=True)
-    usr = tmp_path / "usr"
     (usr / "bin").mkdir(parents=True)
     linked_bin = tmp_path / "bin"
     linked_bin.symlink_to("usr/bin", target_is_directory=True)
@@ -206,6 +208,7 @@ def test_bwrap_order_and_masks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         ["echo", "ok"],
         cwd=policy.workspace,
         mounts=[(policy.workspace, True)],
+        hidden=(policy.storage_root,),
         deny=(nested,),
         stage=stage,
         temp=stage / "tmp",
@@ -216,7 +219,9 @@ def test_bwrap_order_and_masks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     )
     assert command[command.index("--symlink") + 1 :][:2] == ["usr/bin", str(linked_bin)]
     assert command[command.index(str(nix_store)) - 1 :][:3] == ["--ro-bind", str(nix_store), str(nix_store)]
-    assert command.index("--tmpfs") < command.index(str(policy.workspace)) < command.index(str(nested))
+    assert command.index("--tmpfs") < command.index(str(policy.storage_root)) < command.index(str(policy.workspace))
+    assert command.index(str(policy.workspace)) < command.index(str(nested))
+    assert (stage / "mask-0" / "workspace").is_dir()
     assert command[command.index(str(nested)) - 2 :][:3] == ["--ro-bind", str(stage / "empty"), str(nested)]
     assert command[-5:] == ["--chdir", str(policy.workspace), "--", "echo", "ok"]
     assert {"--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-net"} <= set(command)
@@ -234,6 +239,7 @@ def test_seatbelt_canonical_rules(tmp_path: Path, network: str) -> None:
     denied = alias / "missing" / "private"
     profile = _seatbelt.profile(
         mounts=[(root, True)],
+        hidden=(root.parent,),
         deny=(denied,),
         certs=(),
         temp=tmp_path / "temp",
@@ -243,12 +249,22 @@ def test_seatbelt_canonical_rules(tmp_path: Path, network: str) -> None:
     assert "(deny default)" in profile
     assert "com.apple.securityd" not in profile
     assert ("localhost:12345" in profile) == (network == "broker_only")
-    assert ("(allow network-outbound)" in profile) == (network == "full")
+    assert ("(allow network-outbound (remote ip))" in profile) == (network == "full")
+    assert "(allow network-outbound)" not in profile
     assert ("mDNSResponder" in profile) == (network == "full")
     assert r"dir\"with\\escapes/missing/private" in profile
-    assert profile.index("(deny file-read* file-write*") > profile.rindex("(allow file-read* file-write*")
+    assert profile.index("(deny file-read* file-write*") < profile.rindex("(allow file-read* file-write*")
+    assert profile.rindex("(deny file-read* file-write*") > profile.rindex("(allow file-read* file-write*")
     with pytest.raises(ValueError, match="control characters"):
-        _seatbelt.profile(mounts=[], deny=(root / "bad\n",), certs=(), temp=root, network="off", broker_port=None)
+        _seatbelt.profile(
+            mounts=[],
+            hidden=(),
+            deny=(root / "bad\n",),
+            certs=(),
+            temp=root,
+            network="off",
+            broker_port=None,
+        )
 
 
 @pytest.mark.parametrize("unsafe_root", ["root", "host_home", "storage_root", "config_dir", "outside"])
@@ -336,3 +352,55 @@ def test_broker_only_cannot_use_ambient_proxy(tmp_path: Path, monkeypatch: pytes
         with pytest.raises(LocalSandboxError, match="egress_credentials") as exc:
             local_sandbox.prepare_local_sandbox(replace(policy, broker_env=env), ["true"], child, None)
         assert "fabricated-secret" not in str(exc.value)
+
+
+@pytest.mark.parametrize("options", [None, []])
+def test_plugin_select_without_options_is_free_text(options: list[dict[str, str]] | None) -> None:
+    """Plugins can declare a choice whose values aren't statically enumerated."""
+    field = ConfigField(name="choice", label="Choice", type="select", options=options)
+    info = ToolValidationInfo(name="plugin", config_fields=(field,))
+    assert validate_authored_tool_entry_overrides(
+        "plugin",
+        {"choice": "plugin-owned"},
+        tool_metadata={"plugin": info},
+    ) == {"choice": "plugin-owned"}
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_sandbox_preparation_releases_resources(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Preparation yields the loop, and cancelling its waiter cannot orphan the prepared sandbox."""
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    cleanup = threading.Event()
+    spawn = AsyncMock()
+
+    def prepare(*_args: object) -> local_sandbox.PreparedLocalSandbox:
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return local_sandbox.PreparedLocalSandbox(["/not-launched"], {}, None, cleanup.set)
+
+    monkeypatch.setattr(runner, "prepare_local_sandbox", prepare)
+    monkeypatch.setattr(runner.ManagedProcess, "spawn", spawn)
+    async with asyncio.TaskGroup() as group:
+        task = group.create_task(
+            runner.run_foreground(
+                argv=["true"],
+                env={},
+                cwd=None,
+                tail=100,
+                timeout=1,
+                sandbox=_policy(tmp_path),
+            ),
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            task.cancel()
+        finally:
+            release.set()
+    assert task.cancelled()
+    assert cleanup.is_set()
+    spawn.assert_not_awaited()

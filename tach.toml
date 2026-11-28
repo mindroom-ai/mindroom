@@ -15177,6 +15177,11 @@ depends_on = ["mindroom.shell.process"]
 visibility = ["mindroom.api.sandbox_runner"]
 
 [[modules]]
+path = "mindroom.shell.environment"
+depends_on = ["mindroom.constants", "mindroom.runtime_env_policy", "mindroom.vendor_telemetry"]
+visibility = ["mindroom.shell.local_sandbox", "mindroom.tools.shell"]
+
+[[modules]]
 path = "mindroom.shell._bwrap"
 depends_on = []
 visibility = ["mindroom.shell.local_sandbox"]
@@ -15193,13 +15198,15 @@ depends_on = [
     "mindroom.runtime_env_policy",
     "mindroom.shell._bwrap",
     "mindroom.shell._seatbelt",
+    "mindroom.shell.environment",
     "mindroom.vendor_telemetry",
 ]
-visibility = ["mindroom.shell.runner", "mindroom.shell.registry", "mindroom.tools.shell"]
+visibility = ["mindroom.shell.runner", "mindroom.tools.shell"]
 
 [[modules]]
 path = "mindroom.shell.runner"
 depends_on = [
+    "mindroom.background_tasks",
     "mindroom.shell.local_sandbox",
     "mindroom.shell.output",
     "mindroom.shell.output_capture",
@@ -15285,7 +15292,7 @@ depends_on = [
     "mindroom.workers.models",
     "mindroom.runtime_env_policy",
     "mindroom.terminal.lines",
-    "mindroom.vendor_telemetry",
+    "mindroom.shell.environment",
 ]
 
 # Built-in tools. Keep tools/__init__.py undeclared: its registration imports would merge unrelated cycles.

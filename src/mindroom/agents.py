@@ -1022,6 +1022,7 @@ def _is_schedulable_gated_function(function: ToolFunction) -> bool:
         and function.registered_toolkit != "scheduler"
         and not is_delegation_function(function)
         and not function.controls_run
+        and not function.require_explicit_approval
         and function.gate is not None
     )
 
@@ -2333,7 +2334,13 @@ def create_agent(
         and agent_mode == "standard"
         and delegation_depth == 0
         and not disable_runtime_capabilities
-        and standard_cli_eligible(config, runtime_paths, agent_name, execution_identity)
+        and standard_cli_eligible(
+            config,
+            runtime_paths,
+            agent_name,
+            execution_identity,
+            worker_target=agent_runtime.execution.worker_target,
+        )
         else None
     )
     cli_shell = windowed_toolkits is not None
