@@ -12,6 +12,7 @@ import pytest
 from mindroom import workflow
 from mindroom.agent_cli.shell_access import agent_cli_shell_env, minimal_shell_problems
 from mindroom.agent_cli.shell_contract import AGENT_CLI_TOKEN_ENV, AgentCliShellEnv, bound_agent_cli_shell_env
+from mindroom.api import sandbox_runner
 from mindroom.config.models import BackgroundToolJobsConfig
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.runtime_state import get_api_server_address
@@ -27,6 +28,7 @@ from mindroom.workers.protocol import CallEnvironment
 from mindroom.workers.named import NamedWorkerError
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, agent_workspace_root_path
 from mindroom.workers.runtime import idle_worker_cleanup_owner
+from tests.api.sandbox_runner_support import execute_call
 from tests.conftest import test_runtime_paths
 from tests.minimal_agent_fixtures import ScriptedProvider
 from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
@@ -41,6 +43,7 @@ if TYPE_CHECKING:
 
 @pytest.mark.asyncio
 async def test_run_code_prints_expression_and_loads_workspace_modules(tmp_path: Path) -> None:
+    """Use the installed SDK before the workspace, but still allow ordinary workspace imports."""
     (tmp_path / "local_helper.py").write_text("value = 6\n")
     (tmp_path / "mindroom").mkdir()
     (tmp_path / "mindroom" / "__init__.py").write_text("raise AssertionError('shadowed')\n")
@@ -66,6 +69,7 @@ async def test_run_code_prints_expression_and_loads_workspace_modules(tmp_path: 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("real_shell_refusal")
 async def test_run_code_validates_limits_and_refuses_local_execution_by_default(tmp_path: Path) -> None:
+    """Refuse commands without authorization, malformed snippets, and out-of-budget arguments."""
     build = code_execution_tools()
     paths = test_runtime_paths(tmp_path)
     refused = await build(tmp_path, runtime_paths=paths).run_code("raise AssertionError")
@@ -88,7 +92,12 @@ async def test_run_code_validates_limits_and_refuses_local_execution_by_default(
 
 
 @pytest.mark.asyncio
-async def test_foreground_code_spills_and_can_save_to_an_explicit_path(tmp_path, monkeypatch, running_api):
+async def test_foreground_code_spills_and_can_save_to_an_explicit_path(
+    tmp_path: Path,,
+    monkeypatch: pytest.MonkeyPatch,,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """Keep code out of background jobs and preserve the shell output-file contract."""
     runtime = _helper_runtime(tmp_path, running_api)
     runtime.config.agents["helper"].tools = ["code_execution"]
     runtime.config.background_tool_jobs = BackgroundToolJobsConfig(enabled=True, exclude_toolkits=[])
@@ -111,6 +120,7 @@ async def test_foreground_code_spills_and_can_save_to_an_explicit_path(tmp_path,
 
 
 def test_fanout_runs_concurrently_orders_results_and_keeps_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the input order even when a later lane finishes first, and retain partial results."""
     monkeypatch.delenv("MINDROOM_SCRIPT_RUN_ID", raising=False)
     monkeypatch.delenv(AGENT_CLI_TOKEN_ENV, raising=False)
     barrier = threading.Barrier(2, timeout=3)
@@ -144,6 +154,7 @@ def test_fanout_runs_concurrently_orders_results_and_keeps_errors(monkeypatch: p
 
 
 def test_inline_and_durable_sdk_capabilities(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reject durable operations inline and reject tool access without a grant."""
     monkeypatch.delenv("MINDROOM_SCRIPT_RUN_ID", raising=False)
     monkeypatch.delenv(AGENT_CLI_TOKEN_ENV, raising=False)
     calls = [
@@ -175,8 +186,32 @@ def test_inline_and_durable_sdk_capabilities(monkeypatch: pytest.MonkeyPatch) ->
             call()
 
 
+def test_runner_executes_python_in_the_worker_interpreter(tmp_path: Path) -> None:
+    """A subprocess-mode runner can import the installed SDK and pass through the call environment."""
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "models:\n  default:\n    provider: openai\n    id: test\n"
+        "agents:\n  probe:\n    display_name: Probe\n    tools: [code_execution]\nrouter:\n  model: default\n",
+    )
+    paths = _paths(tmp_path, {"MINDROOM_SANDBOX_RUNNER_EXECUTION_MODE": "subprocess"})
+    workspace = paths.storage_root / "agents/probe/workspace"
+    response = sandbox_runner._execute_request_subprocess_sync(execute_call(
+        paths,
+        tool_name="code_execution", function_name="run_code", routing_agent_name="probe", base_dir=str(workspace),
+        kwargs={"code": 'import os\n[os.environ.get("PROBE"), parallel([lambda: 7])]', "timeout": 5},
+        execution_env={"PROBE": "call-value"}, environment=CallEnvironment(set_names=["PROBE"]),
+    ))
+    assert response.ok, response.error
+    assert response.result == '["call-value", [7]]'
+
+
 @pytest.mark.parametrize("worker_tool", ["shell", "code_execution"])
-def test_mixed_placement_uses_the_url_reachable_from_each_tool(tmp_path, running_api, worker_tool):
+def test_mixed_placement_uses_the_url_reachable_from_each_tool(
+    tmp_path: Path,,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture,
+    worker_tool: str,
+) -> None:
+    """Resolve separate loopback and worker URLs when only one execution tool is routed."""
     runtime = _helper_runtime(tmp_path, running_api)
     config = runtime.config
     config.agents["helper"].tools = ["code_execution", "shell"]
@@ -196,6 +231,7 @@ def test_mixed_placement_uses_the_url_reachable_from_each_tool(tmp_path, running
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("mount", "read_only"), [(None, False), ("repo", False), ("repo", True)])
 async def test_named_sandbox_code_request_isolated(tmp_path: Path, mount: str | None, read_only: bool) -> None:
+    """Named sandboxes drop all call secrets and cannot save an explicit output path."""
     paths = _paths(tmp_path, _K8S_ENV)
     config = _config(paths)
     if mount is not None:
@@ -209,7 +245,7 @@ async def test_named_sandbox_code_request_isolated(tmp_path: Path, mount: str | 
         worker_target=target, runtime_config=config, tools=builtin_tool_registry(),
         extra_env_passthrough="EXTRA_SECRET",
     )
-    stand_ins.execution_env = {"EXECUTION_SECRET": "hidden"}
+    stand_ins = replace(stand_ins, execution_env={"EXECUTION_SECRET": "hidden"})
     toolkit = code_execution_tools()(runtime_paths=paths, named_workers=True)
     argv = {"code": "1 + 1", "worker": "box", "sandbox": True, "mount_dir": mount, "mount_read_only": read_only}
     async with execution_resources(response=True, jobs_enabled=False):

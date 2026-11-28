@@ -205,6 +205,7 @@ class LiveTurnTools(TurnToolBridge):
         output_file_policy: ToolOutputFilePolicy | None,
         delegation_depth: int,
         refresh_scheduler: KnowledgeRefreshScheduler | None,
+        sandbox_only: bool = False,
         run_child: ChildResponseRunner | None = None,
     ) -> None:
         if owner.execution_identity != catalog.runtime_context.execution_identity:
@@ -216,6 +217,7 @@ class LiveTurnTools(TurnToolBridge):
         # Set once the response's grant exists, before any Bash call (remains None when sandbox_only=True).
         self.shell_env: AgentCliShellEnv | None = None
         self.code_execution_env: AgentCliShellEnv | None = None
+        self._sandbox_only = sandbox_only
         # Called with this owner, so it holds no reference back to it: that would be a reference cycle, which keeps
         # the turn's whole tool catalog until the cyclic garbage collector runs.
         self._authorize = authorize
@@ -799,6 +801,9 @@ class LiveTurnTools(TurnToolBridge):
     ) -> object:
         """Run the agent's own shell function, wherever it runs, with the CLI environment of ``window``."""
         self._check_live()
+        if self.shell_env is None and self.code_execution_env is None and not self._sandbox_only:
+            msg = "Minimal Bash has no CLI environment"
+            raise RuntimeError(msg)
         entrypoint = binding.function.entrypoint
         env_ctx = nullcontext() if self.shell_env is None else bound_agent_cli_shell_env(self.shell_env, window=window)
         with env_ctx:

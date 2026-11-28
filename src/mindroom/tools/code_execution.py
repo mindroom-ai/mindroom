@@ -111,6 +111,7 @@ class _CodeExecutionTools(ShellExecutionToolkit):
     default_execution_target=ToolExecutionTarget.WORKER,
     consumes_workspace_paths=True,
     function_names=(CODE_EXECUTION_FUNCTION,),
+    docs_url="https://docs.mindroom.chat/tools/execution-and-coding/#code_execution",
     managed_init_args=(
         ToolManagedInitArg.RUNTIME_PATHS,
         ToolManagedInitArg.TOOL_OUTPUT_WORKSPACE_ROOT,

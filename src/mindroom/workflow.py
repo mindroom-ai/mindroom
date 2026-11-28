@@ -785,7 +785,7 @@ def list_tools(*, limit: int = 100) -> list[dict[str, object]]:
     items: list[dict[str, object]] = []
     cursor: object = None
     while True:
-        page = backend.operation({"operation": "tools.list", "limit": limit - len(items), "cursor": cursor})
+        page = backend.operation({"operation": "tools.list", "limit": min(1000, limit - len(items)), "cursor": cursor})
         items.extend(cast("list[dict[str, object]]", page["items"]))
         cursor = page.get("next_cursor")
         if cursor is None or len(items) >= limit:

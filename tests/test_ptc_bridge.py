@@ -24,7 +24,7 @@ from mindroom.custom_tools.job import JobTools
 from mindroom.run_storage import RunStorage
 from mindroom.runtime_state import get_api_server_address
 from mindroom.tool_system.agent_tool_calls import DeferredAgentToolkit
-from mindroom.tool_system.output_files import ToolOutputFilePolicy
+from mindroom.tool_system.output_files import ToolOutputFilePolicy, with_output_files
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
@@ -62,7 +62,13 @@ def _build(runtime: ToolRuntimeContext, *, enable_cli: bool = True) -> agents.Ag
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("defer_code", [False, True])
-async def test_standard_python_only_calls_deferred_calculator(tmp_path, monkeypatch, running_api, defer_code):
+async def test_standard_python_only_calls_deferred_calculator(
+    tmp_path: Path,,
+    monkeypatch: pytest.MonkeyPatch,,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture,
+    defer_code: bool,
+) -> None:
+    """Call real worker-independent tools and discovery from an eager or deferred Python snippet."""
     runtime = _helper_runtime(tmp_path, running_api)
     runtime.config.agents["helper"].tools = [
         ToolConfigEntry(name="code_execution", defer=defer_code),
@@ -96,7 +102,11 @@ rows = foreach(range(5), lambda v: [v, json.loads(tool("calculator", "calculate"
     assert not running_api._owners
 
 
-def test_standard_prompt_unchanged_when_no_execution_tool(tmp_path: Path, running_api: TurnToolRegistry) -> None:
+def test_standard_prompt_unchanged_when_no_execution_tool(
+    tmp_path: Path,,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """Do not advertise the CLI when no function can open its window."""
     runtime = _helper_runtime(tmp_path, running_api)
     runtime.config.agents["helper"].tools = ["calculator"]
     build = _build(runtime)
@@ -105,7 +115,10 @@ def test_standard_prompt_unchanged_when_no_execution_tool(tmp_path: Path, runnin
 
 
 @pytest.mark.asyncio
-async def test_standard_deferred_bind_filters_before_dispatch(tmp_path, running_api):
+async def test_standard_deferred_bind_filters_before_dispatch(
+    tmp_path: Path,,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
     """A truly lazy toolkit is filtered too, not just functions already prepared in the provider's surface."""
     runtime = _helper_runtime(tmp_path, running_api)
     runtime.config.agents["helper"].tools = ["code_execution", "calculator"]
@@ -166,7 +179,8 @@ for name in ("confirm", "control", "run_subagent", "run_code", "job"):
 """),
             cancel_on_exit=True, shell_env=owner.code_execution_env,
         )
-        assert '["calculate"]' in result, result
+        assert isinstance(result, str), result
+        assert '["calculate"]' in result
         assert materialized == [True]
 
 
@@ -196,29 +210,43 @@ async def _owner(tmp_path: Path, registry: TurnToolRegistry, toolkits: Sequence[
 
 
 @pytest.mark.asyncio
-async def test_python_filters_large_result_and_gets_nonzero_shell_exit(tmp_path, running_api):
+async def test_python_filters_large_result_and_gets_nonzero_shell_exit(
+    tmp_path: Path,,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """Fetch structured data without spilling it, and keep shell nonzero exits as values."""
     async def read_rows() -> list[dict[str, object]]:
         return [{"id": i, "data": "✓" * 200} for i in range(1000)]
 
     shell = shell_tools()(base_dir=tmp_path, runtime_paths=test_runtime_paths(tmp_path), allow_without_worker=True)
-    owner = await _owner(tmp_path, running_api, [_toolkit("rows", read_rows), replace(adapt_toolkit(shell, key="shell"), name="shell")])
+    adapted = adapt_toolkit(shell, key="shell")
+    saved_shell = replace(adapted, name="shell", functions=(with_output_files(adapted.functions[0], ToolOutputFilePolicy(tmp_path)),))
+    owner = await _owner(tmp_path, running_api, [_toolkit("rows", read_rows), saved_shell])
     try:
         result = await owner.run_native_shell(lambda: _python(tmp_path, """\
 rows = tool("rows", "read_rows")
 result = shell("printf warning; exit 7")
 print(result.ok, result.exit_code, "warning" in result.output)
+receipt = tool("shell", "run_shell_command", args="printf saved", mindroom_output_path="explicit.txt")
+assert receipt["mindroom_tool_output"]["path"] == "explicit.txt"
 [next(row["id"] for row in rows if row["id"] == 999), len(rows)]
 """), cancel_on_exit=True)
         assert isinstance(result, str), result
         assert "False 7 True\n[999, 1000]" in result
         assert not owner._raw_results
+        assert (tmp_path / "explicit.txt").read_text() == "saved"
         assert not (tmp_path / "mindroom_tool_outputs").exists()
     finally:
         await owner.close()
 
 
 @pytest.mark.asyncio
-async def test_raw_result_limits_and_authority(tmp_path, monkeypatch, running_api):
+async def test_raw_result_limits_and_authority(
+    tmp_path: Path,,
+    monkeypatch: pytest.MonkeyPatch,,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """Fence raw HTTP results by window and grant, with a hard byte budget."""
     monkeypatch.setattr(cli_turn, "_MAX_RAW_RESULT_BYTES", 280_000)
     monkeypatch.setattr(cli_turn, "_MAX_TURN_RAW_RESULT_BYTES", 300_000)
 
@@ -274,7 +302,11 @@ async def test_raw_result_limits_and_authority(tmp_path, monkeypatch, running_ap
 
 
 @pytest.mark.asyncio
-async def test_timeout_kills_snippet_and_cancels_in_flight_rpc(tmp_path, running_api):
+async def test_timeout_kills_snippet_and_cancels_in_flight_rpc(
+    tmp_path: Path,,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """A child timing out cancels its admitted tool call and drains the window."""
     entered = asyncio.Event()
     stopped = asyncio.Event()
 
@@ -294,7 +326,7 @@ async def test_timeout_kills_snippet_and_cancels_in_flight_rpc(tmp_path, running
             )
         assert entered.is_set() and stopped.is_set()
         assert isinstance(result, ToolOutcome) and result.is_error and not result.counts_as_tool_failure
-        assert "timed out" in result.content.lower()
+        assert "Stopped after 2s" in result.content
         assert not owner._active and not owner._windows
         assert {call.receipt.status for call in owner._calls.values()} == {"cancelled"}
     finally:

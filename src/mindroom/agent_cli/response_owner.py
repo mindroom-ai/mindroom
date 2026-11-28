@@ -147,6 +147,7 @@ def bind_response_owner(
         output_file_policy=output_file_policy,
         delegation_depth=delegation_depth,
         refresh_scheduler=refresh_scheduler,
+        sandbox_only=sandbox_only,
         run_child=run_child,
     )
     if sandbox_only:
