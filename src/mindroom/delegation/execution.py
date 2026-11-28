@@ -36,12 +36,7 @@ from mindroom.delegation.lifecycle import (
     settle_child_response,
     start_child_turn,
 )
-from mindroom.delegation.parent_updates import (
-    ParentChannelState,
-    parent_channel_result,
-    parse_parent_channel,
-    serialize_parent_channel,
-)
+from mindroom.delegation.parent_updates import ParentChannelState, parent_channel_result
 from mindroom.delegation.recovery import interrupt_child, interrupt_stopped_child, read_child_run
 from mindroom.delegation.sessions import subagent_liveness
 from mindroom.delegation.state import (
@@ -80,6 +75,7 @@ from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.tool_jobs.background_after import BACKGROUND_AFTER, application_arguments, read_background_after
 from mindroom.tool_jobs.control import job_owns_execution
+from mindroom.tool_jobs.runtime import parent_channel
 from mindroom.tool_jobs.settings import toolkit_is_background_excluded
 from mindroom.tool_system.context_bound_streams import callback_event_stream, closing_async_stream
 from mindroom.tool_system.output_files import (
@@ -120,7 +116,7 @@ if TYPE_CHECKING:
     from mindroom.llm.usage import RunMetrics
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
-    from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec, ToolJobRuntime
+    from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, JobSpec, ToolJobRuntime
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 
@@ -271,7 +267,6 @@ async def _run_child(
     fresh: bool,
     prompt: str | None = None,
     receipts: Mapping[str, float] | None = None,
-    parent_channel: ParentChannelState | None = None,
 ) -> _ChildOutcome:
     """Reserve the child and run it in its execution scope; the caller holds its liveness through settlement.
 
@@ -286,7 +281,7 @@ async def _run_child(
         config=config,
         runtime_paths=runtime_paths,
         receipts=receipts,
-        parent_channel=parent_channel,
+        resume=not fresh,
     ) as observation:
         with approval_receipt_call_ids(partial(child_call_id, child.delegation_id)):
             response = await _execute_child(
@@ -324,7 +319,6 @@ async def _execute_child(
     if context is None or context.requester_id != identity.requester_id or context.room_id != identity.room_id:
         msg = "Delegation requester context does not match its retained wait"
         raise RuntimeError(msg)
-    child_context = child_tool_runtime_context(context, child, config=config)
     if fresh:
         return await _start_child_envelope(
             child,
@@ -434,7 +428,7 @@ async def _execute_child(
         # the resume checkpoints as the child's fresh run does: a crash then keeps its work for its continuation.
         checkpoints=job_owns_execution(),
     )
-    with tool_runtime_context(child_context):
+    with tool_runtime_context(child_tool_runtime_context(context, child, config=config)):
         response = await _continue_child(
             runner,
             run_child,
@@ -567,8 +561,6 @@ def _pending_child(state: DelegationState, child: DelegationChild, outcome: _Chi
         msg = "Delegated child paused without supported exact approval requirements"
         raise RuntimeError(msg)
     state.pending_child_id = child.delegation_id
-    if outcome.parent_channel.next_seq > 1:
-        state.pending_parent_channel = serialize_parent_channel(outcome.parent_channel)
     state.pending_agent_name = paused.approval_agent_name or child.child_agent_name
     child_state = DelegationState.from_metadata(response.metadata)
     for tool in paused.tools:
@@ -641,6 +633,21 @@ def _finalize_delegation_output(result: str, request: ToolOutputFileRequest | No
     """Apply the shared file policy once and keep the child's result text-serializable."""
     formatted = finalize_tool_output_file(request, result) if request is not None else result
     return formatted if isinstance(formatted, str) else json.dumps(formatted)
+
+
+def _finalize_managed_delegation_output(
+    text: str,
+    request: ToolOutputFileRequest | None,
+    job: BackgroundJob | None,
+) -> str:
+    """Save the handoff with any file, but grant it only when a caller reads the job."""
+    if request is None:
+        return text
+    state = parent_channel(job) if job is not None else ParentChannelState()
+    handoff = parent_channel_result(replace(state, delivered_seq=0), text, grant=False)
+    finalized = finalize_tool_output_file(request, handoff)
+    # When nothing was saved, leave the text undecorated for collection to render the unread notes.
+    return text if isinstance(finalized, str) else json.dumps(finalized)
 
 
 def _resolve_delegation_requirement(
@@ -860,7 +867,7 @@ def delegation_call_job(
             )
             raise
         if child.workflow_run_id is None:
-            result = _finalize_delegation_output(text, output_request)
+            result = _finalize_managed_delegation_output(text, output_request, runtime.retained_job(job_id))
         elif (
             status == "completed"
             and output_request is not None
@@ -1151,7 +1158,7 @@ async def advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             worker_sandbox=target.sandbox,
         )
         state.children.append(child)
-    channel = parse_parent_channel(previous_state.pending_parent_channel if waited_child is not None else None)
+    channel = ParentChannelState()
     # The liveness claim spans the child's run and its settlement, so recovery never takes the child mid-failure.
     async with subagent_liveness(child, runtime_paths):
         if child.result is None:
@@ -1178,7 +1185,6 @@ async def advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
                     refresh_scheduler=refresh_scheduler,
                     approval_calls=child_calls,
                     fresh=fresh,
-                    parent_channel=channel,
                 )
                 channel = child_outcome.parent_channel
                 if child_calls is not None and on_event is not None:
@@ -1223,7 +1229,7 @@ async def advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
     # The turn the parent call's answer reaches receives what the child cost.
     receive_subagent_cost(child.delegation_id, child.cost_usd)
     result = resolve_result(
-        parent_channel_result(channel, _finalize_delegation_output(_child_result_text(child, receipt), output_request)),
+        _finalize_delegation_output(parent_channel_result(channel, _child_result_text(child, receipt)), output_request),
         failed=child.status != "completed",
     )
     await after_delegation(

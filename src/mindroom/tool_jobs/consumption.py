@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+import json
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
@@ -10,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.delegation.background import ACKNOWLEDGED_BY, delegation_child
 from mindroom.delegation.cost import receive_subagent_cost
-from mindroom.delegation.parent_updates import parent_channel_result
+from mindroom.delegation.parent_updates import grant_parent_attachments, parent_channel_result
 from mindroom.llm.runs import RunRecord, TeamRunRecord
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.lanes import run_session_storage_operation
@@ -52,6 +53,34 @@ _JOB_FAILED_TEXT = "Background tool job failed."
 def job_failure_text(value: Any, payload: ToolResultPayload) -> str:  # noqa: ANN401 - A consumed job's value.
     """Return a consumed job's failure text: the payload's error, else the value's text."""
     return str(payload.error or (value.content if isinstance(value, ToolValue) else value) or _JOB_FAILED_TEXT)
+
+
+def _is_output_receipt(value: object) -> bool:
+    if isinstance(value, str) and value.lstrip().startswith("{"):
+        with suppress(ValueError, RecursionError):
+            value = json.loads(value)
+    if saved_output_envelope(value) is not None:
+        return True
+    # Redirect errors are structured receipts too.
+    return (
+        isinstance(value, dict)
+        and value.keys() == {"mindroom_tool_output"}
+        and isinstance(receipt := value["mindroom_tool_output"], dict)
+        and receipt.get("status") == "error"
+    )
+
+
+def _with_parent_handoff(job: BackgroundJob, payload: ToolResultPayload) -> ToolResultPayload:
+    state = parent_channel(job)
+    if not state.updates and not state.attachment_ids:
+        return payload
+    if _is_output_receipt(payload.value) or _is_output_receipt(payload.error):
+        # The delegation saved its handoff with the file. Keep the receipt parseable as-is.
+        grant_parent_attachments(state.attachment_ids)
+        return payload
+    if job.status == "completed":
+        return replace(payload, value=parent_channel_result(state, str(payload.value or "")))
+    return replace(payload, error=parent_channel_result(state, job_failure_text(payload.value, payload)))
 
 
 def job_outcome(job: BackgroundJob, value: Any, payload: ToolResultPayload) -> Any:  # noqa: ANN401 - A consumed job's value.
@@ -389,16 +418,7 @@ class StagedConsumptions:
         """Read one claimed outcome without touching session state, subagent cost, or retaining its claim yet."""
         owner = _OWNER.get()
         try:
-            payload = await read_result_payload(runtime, job)
-            state = parent_channel(job)
-            if state.updates or state.attachment_ids:
-                if job.status == "completed":
-                    payload = replace(payload, value=parent_channel_result(state, str(payload.value or "")))
-                else:
-                    payload = replace(
-                        payload,
-                        error=parent_channel_result(state, job_failure_text(payload.value, payload)),
-                    )
+            payload = _with_parent_handoff(job, await read_result_payload(runtime, job))
             if self.job_call is not None and owner is not None:
                 _require_call_identity(self.job_call)
             subagent_cost = (

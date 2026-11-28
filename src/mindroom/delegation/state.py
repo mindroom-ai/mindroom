@@ -327,15 +327,11 @@ class DelegationState:
     pending_tool_sources: dict[str, DelegationPendingTool] = field(default_factory=dict)
     pending_agent_name: str | None = None
     pending_child_id: str | None = None
-    pending_parent_channel: dict[str, Any] | None = None
     storage_bindings: dict[str, dict[str, object]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Return an independent JSON-compatible snapshot."""
-        snapshot = asdict(self)
-        if self.pending_parent_channel is None:
-            del snapshot["pending_parent_channel"]
-        return snapshot
+        return asdict(self)
 
     @classmethod
     def from_metadata(cls, metadata: dict[str, Any] | None) -> DelegationState:
@@ -362,7 +358,6 @@ class DelegationState:
             },
             pending_agent_name=snapshot.get("pending_agent_name"),
             pending_child_id=snapshot.get("pending_child_id"),
-            pending_parent_channel=snapshot.get("pending_parent_channel"),
             storage_bindings=dict(snapshot.get("storage_bindings", {})),
         )
 
@@ -372,7 +367,6 @@ class DelegationState:
         self.pending_tool_sources = {}
         self.pending_agent_name = None
         self.pending_child_id = None
-        self.pending_parent_channel = None
 
 
 def delegation_card_id(member_id: str | None, call_id: str) -> str:

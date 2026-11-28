@@ -162,17 +162,18 @@ def scoped_parent_attachment(context: ToolRuntimeContext, attachment_id: str) ->
     )
 
 
-def _grant_parent_records(attachment_ids: Sequence[str]) -> Iterator[AttachmentRecord]:
+def _parent_records(attachment_ids: Sequence[str], *, grant: bool) -> Iterator[AttachmentRecord]:
     if (context := get_tool_runtime_context()) is not None:
         for attachment_id in dict.fromkeys(attachment_ids):
             if (record := scoped_parent_attachment(context, attachment_id)) is not None:
-                append_tool_runtime_attachment_id(record.attachment_id)
+                if grant:
+                    append_tool_runtime_attachment_id(record.attachment_id)
                 yield record
 
 
 def grant_parent_attachments(attachment_ids: Sequence[str]) -> tuple[str, ...]:
     """Grant validated artifacts to the current caller, returning only the IDs now available."""
-    return tuple(record.attachment_id for record in _grant_parent_records(attachment_ids))
+    return tuple(record.attachment_id for record in _parent_records(attachment_ids, grant=True))
 
 
 def render_parent_handoff(
@@ -180,19 +181,20 @@ def render_parent_handoff(
     attachment_ids: Sequence[str],
     *,
     heading: str = "Subagent notes:",
+    grant: bool = True,
 ) -> str:
-    """Render unread notes and grant the artifacts listed by ID and filename, not local path."""
+    """Render notes and validated artifacts, granting them only when presenting a result to the caller."""
     lines = [heading, *(f"- {note.kind}: {note.message}" for note in updates)] if updates else []
     artifacts = [
         f"- {record.attachment_id}: {record.filename or record.kind}"
-        for record in _grant_parent_records(attachment_ids)
+        for record in _parent_records(attachment_ids, grant=grant)
     ]
     if artifacts:
         lines.extend(("Subagent artifacts (use attachment to open):", *artifacts))
     return "\n".join(lines)
 
 
-def parent_channel_result(state: ParentChannelState, text: str) -> str:
+def parent_channel_result(state: ParentChannelState, text: str, *, grant: bool = True) -> str:
     """Return an outcome with unread notes and all its explicitly handed-off artifacts."""
-    handoff = render_parent_handoff(undelivered_updates(state), state.attachment_ids)
+    handoff = render_parent_handoff(undelivered_updates(state), state.attachment_ids, grant=grant)
     return "\n\n".join(filter(None, (text, handoff)))

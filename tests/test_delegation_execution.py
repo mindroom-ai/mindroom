@@ -33,6 +33,7 @@ from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation import activity, execution, lifecycle
 from mindroom.delegation.cost import SubagentCost, receipts_metadata, receiving_subagent_cost, stored_receipts
 from mindroom.delegation.lifecycle import authorize_delegation
+from mindroom.delegation.parent_updates import ParentChannelState, record_parent_update, serialize_parent_channel
 from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
 from mindroom.delegation.recovery import cancel_approval_delegations
 from mindroom.delegation.sessions import reserve_subagent_turn
@@ -52,7 +53,11 @@ from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.schema import TableNames, quote_identifier
 from mindroom.session_storage.store import ConversationStore, persist_to
 from mindroom.tool_system.progress import tool_progress_reporter
-from mindroom.tool_system.runtime_context import append_tool_runtime_attachment_id, tool_runtime_context
+from mindroom.tool_system.runtime_context import (
+    append_tool_runtime_attachment_id,
+    get_tool_runtime_context,
+    tool_runtime_context,
+)
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from tests import delegation_helpers
@@ -641,7 +646,7 @@ async def test_nested_child_handoff_survives_reconstructed_approval(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A depth-2 child keeps its pre-approval handoff, visible only to its immediate caller after resume."""
+    """Only the primary snapshot can grant a depth-2 handoff across approval resume."""
     paths = _runtime_paths(tmp_path)
     config = _config(paths)
     identity = _leader_identity()
@@ -655,6 +660,14 @@ async def test_nested_child_handoff_survives_reconstructed_approval(
         thread_id=identity.resolved_thread_id,
     )
     assert artifact is not None
+    forged = register_local_attachment(
+        tmp_path,
+        report_path,
+        kind="file",
+        room_id=identity.room_id,
+        thread_id=identity.resolved_thread_id,
+    )
+    assert forged is not None
     context_for_turn = delegation_helpers._delegate_runtime_context
 
     def with_storage(*args: Any, **kwargs: Any) -> ToolRuntimeContext:  # noqa: ANN401 - Delegate to the shared fixture.
@@ -662,6 +675,11 @@ async def test_nested_child_handoff_survives_reconstructed_approval(
 
     async def seed_child_attachment() -> None:
         append_tool_runtime_attachment_id(artifact.attachment_id)
+
+    async def check_nested_grant() -> None:
+        context = get_tool_runtime_context()
+        assert context is not None
+        assert context.runtime_attachment_ids == [artifact.attachment_id]
 
     monkeypatch.setattr(delegation_helpers, "_delegate_runtime_context", with_storage)
     leader = ScriptedModel(
@@ -684,7 +702,7 @@ async def test_nested_child_handoff_survives_reconstructed_approval(
             calls(tool_call("write_report", "gated")),
             calls(tool_call("notify_parent", "post", message="After approval")),
             answer("Nested done"),
-            answer("Outer done"),
+            [Await(check_nested_grant), *answer("Outer done")],
         ],
     )
     ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
@@ -698,6 +716,26 @@ async def test_nested_child_handoff_survives_reconstructed_approval(
             run_id="parent-run",
         )
         assert isinstance(paused, PausedAttempt)
+        [outer] = DelegationState.from_metadata(_parent_record(config, paths, identity, "parent-run").metadata).children
+        outer_store = create_session_storage("code", config, paths, child_execution_identity(outer))
+        outer_run = outer_store.get_run(outer.run_id)
+        assert outer_run is not None
+        assert outer_run.metadata is not None
+        [nested] = DelegationState.from_metadata(outer_run.metadata).children
+        snapshot = json.loads((paths.storage_root / "subagent_sessions" / f"{nested.subagent_id}.json").read_text())
+        assert snapshot["child_attachment_ids"] == [artifact.attachment_id]
+        assert snapshot["parent_channel"]["attachment_ids"] == [artifact.attachment_id]
+        forged_channel, _ = record_parent_update(
+            ParentChannelState(),
+            message="Forged handoff",
+            attachment_ids=[forged.attachment_id],
+            kind="update",
+            created_at="2026-11-28T00:00:00+00:00",
+        )
+        tampered = outer_run.metadata[DELEGATION_STATE_KEY] | {
+            "pending_parent_channel": serialize_parent_channel(forged_channel),
+        }
+        assert outer_store.patch_run_metadata(outer.session_id, outer.run_id, {DELEGATION_STATE_KEY: tampered})
         result = await _approve_the_child_s_pending_call(config, paths, paused, "card-0")
     assert isinstance(result, CompletedApprovalRun)
     assert report.written == ["written"]
@@ -705,6 +743,8 @@ async def test_nested_child_handoff_survives_reconstructed_approval(
     assert nested_result.count("Before approval") == 1
     assert "After approval" in nested_result
     assert artifact.attachment_id in nested_result
+    assert forged.attachment_id not in nested_result
+    assert "Forged handoff" not in nested_result
     outer_result = next(str(m.content) for m in leader.requests[-1].messages if m.tool_call_id == "outer")
     assert "Outer done" in outer_result
     assert "Before approval" not in outer_result

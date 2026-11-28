@@ -11697,6 +11697,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.delegation.execution"
 depends_on = [
+    "mindroom.tool_jobs.runtime",
     "mindroom.delegation.parent_updates",
     "mindroom.agent_loop.build",
     "mindroom.ai_run_metadata",
@@ -12188,6 +12189,7 @@ visibility = ["mindroom.config.agent"]
 [[modules]]
 path = "mindroom.delegation.sessions"
 depends_on = [
+    "mindroom.delegation.parent_updates",
     "mindroom.constants",
     "mindroom.delegation.state",
     "mindroom.delegation.storage",
@@ -13014,6 +13016,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.delegation.execution",
     "mindroom.tool_jobs.follow_ups",
     "mindroom.custom_tools.subagent_parent",
     "mindroom.custom_tools.workflow",

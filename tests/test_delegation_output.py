@@ -5,21 +5,28 @@ from __future__ import annotations
 import asyncio
 import json
 from ast import literal_eval
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.approval import manager as approval_manager
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
+from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig
+from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.delegation.state import DelegationState
+from mindroom.event_journal import BackgroundApprovalDecision
 from mindroom.llm.runs import RunStatus
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.tool_jobs.control import pending_human_messages_context
-from mindroom.tool_jobs.instances import pin_background_tool_jobs
+from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
 from mindroom.tool_jobs.runtime import register_background_runtime
-from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
+from mindroom.tool_system.tool_function import ToolValue
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from tests.delegation_helpers import (
     ScriptedAgents,
     _runtime_paths,
@@ -28,10 +35,21 @@ from tests.delegation_helpers import (
     respond,
     resume,
     stored_run,
+    turn_tool_context,
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
-from tests.tool_job_helpers import JOB_TEST_TIMEOUT, tool_job_runtime
+from tests.test_background_delegation import _identity
+from tests.test_browser_mcp_outputs import PNG_BYTES
+from tests.tool_job_helpers import (
+    JOB_TEST_TIMEOUT,
+    DelegatingLeader,
+    JobApprovalCards,
+    answer_of,
+    delegating_config,
+    tool_job_runtime,
+    wait_for_status,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -196,3 +214,143 @@ async def test_native_delegation_obeys_output_file_policy(  # noqa: C901, PLR091
         release.set()
         if runtime is not None:
             await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("execution", ["inline", "foreground", "detached"])
+async def test_handoff_is_saved_without_corrupting_the_output_receipt(  # noqa: PLR0915
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    execution: str,
+) -> None:
+    """A saved report includes the handoff, whose attachment grant survives a managed child's approval."""
+    managed = execution != "inline"
+    paths, identity = _runtime_paths(tmp_path), _identity()
+    config = delegating_config(
+        child_tools=["attachments", "calculator"],
+        jobs=managed,
+        rules=[ApprovalRuleConfig(match="calculate", action="require_approval")] if managed else [],
+    )
+    workspace = agent_workspace_root_path(tmp_path, "code")
+    workspace.mkdir(parents=True)
+    (workspace / "shared.png").write_bytes(PNG_BYTES)
+    (workspace / "private.txt").write_text("not handed off")
+    ids: dict[str, str] = {}
+    notify = tool_call("notify_parent", "handoff", message="See the chart")
+
+    async def remember_ids() -> None:
+        ids.update(
+            {
+                message.tool_call_id: json.loads(str(message.content))["attachment_id"]
+                for message in child.requests[-1].messages
+                if message.tool_call_id in {"public", "private"}
+            },
+        )
+        notify["function"]["arguments"] = json.dumps({"message": "See the chart", "attachment_ids": [ids["public"]]})
+
+    child = ScriptedModel(
+        [
+            calls(
+                tool_call("attachment", "public", action="register", path="shared.png"),
+                tool_call("attachment", "private", action="register", path="private.txt"),
+            ),
+            *(
+                [[Await(remember_ids), *calls(tool_call("calculate", "gated", action="add", a=1, b=2))]]
+                if managed
+                else []
+            ),
+            [*(() if managed else (Await(remember_ids),)), *calls(notify)],
+            answer("Child report"),
+        ],
+    )
+    agents = ScriptedAgents({"code": child})
+    agents.install(monkeypatch)
+    leader = DelegatingLeader(config, paths, identity, agents)
+    parent = replace(turn_tool_context(config, paths, identity), storage_path=tmp_path, attachment_ids=())
+    runtime = await tool_job_runtime(tmp_path) if managed else None
+    instance = pin_background_tool_jobs(config, paths)
+    if runtime is not None:
+        register_background_runtime(paths, runtime)
+        cards = JobApprovalCards(asyncio.get_running_loop().create_future(), runtime.journal)
+        monkeypatch.setattr(approval_manager, "get_approval_store", lambda: cards)
+    delegation = tool_call(
+        "run_subagent",
+        "report",
+        agent_name="code",
+        task="Write report",
+        mindroom_output_path="report.txt",
+        **({"background_after": 0} if execution == "detached" else {}),
+    )
+    try:
+        with tool_runtime_context(parent):
+            async with asyncio.timeout(JOB_TEST_TIMEOUT), asyncio.TaskGroup() as tasks:
+                reply = tasks.create_task(leader.reply(calls(delegation), answer("Parent done")))
+                if runtime is not None:
+                    await cards.posted.wait()
+                    [job] = runtime.retained_jobs()
+                    await wait_for_status(runtime, job.job_id, "awaiting_approval")
+                    saved = json.loads(
+                        (
+                            paths.storage_root / "subagent_sessions" / f"{job.adapter['child']['subagent_id']}.json"
+                        ).read_text(),
+                    )
+                    assert sorted(saved["child_attachment_ids"]) == sorted(ids.values())
+                    assert parent.runtime_attachment_ids == []
+                    cards.decision.set_result(BackgroundApprovalDecision("approved", None))
+            result = str(answer_of(reply.result(), "report").content)
+        reading_parent = parent
+        if execution == "detached":
+            assert runtime is not None
+            handle = json.loads(result)
+            await wait_for_status(runtime, handle["job_id"], "completed")
+            assert parent.runtime_attachment_ids == [], (
+                "Saving the report must not grant the background job's caller access"
+            )
+            reading_parent = replace(parent, runtime_attachment_ids=[])
+            with tool_runtime_context(reading_parent):
+                read = await leader.reply(
+                    calls(tool_call("job", "read", action="collect")),
+                    answer("Read"),
+                    run_id="read-run",
+                )
+            # Collection wraps the original receipt in a section headed by job ID and status.
+            result = str(answer_of(read, "read").content).partition(":\n")[2]
+        receipt = json.loads(result)["mindroom_tool_output"]
+        assert receipt["status"] == "saved_to_file"
+        report = (agent_workspace_root_path(tmp_path, "leader") / receipt["path"]).read_text()
+        assert "Child report" in report
+        assert "See the chart" in report
+        assert ids["public"] in report
+        assert ids["private"] not in report
+        assert reading_parent.runtime_attachment_ids == [ids["public"]]
+        with tool_runtime_context(reading_parent):
+            opened = await AttachmentTools().attachment(action="get", attachment_id=ids["public"], view=True)
+        assert isinstance(opened, ToolValue)
+        assert opened.images[0].content == PNG_BYTES
+        if execution == "detached":
+            subagent_id = handle["subagent_id"]
+            session_file = paths.storage_root / "subagent_sessions" / f"{subagent_id}.json"
+            previous = json.loads(session_file.read_text())["child"]["delegation_id"]
+            next_parent = replace(parent, runtime_attachment_ids=[])
+
+            async def check_new_turn() -> None:
+                context = get_tool_runtime_context()
+                assert context is not None
+                assert context.runtime_attachment_ids == []
+
+            child.turns = [[Await(check_new_turn), *answer("New turn")]]
+            with tool_runtime_context(next_parent):
+                continued = await leader.reply(
+                    calls(tool_call("continue_subagent", "next", subagent_id=subagent_id, message="Continue")),
+                    answer("Done"),
+                    run_id="next-run",
+                )
+            assert "New turn" in str(answer_of(continued, "next").content)
+            new_snapshot = json.loads(session_file.read_text())
+            assert new_snapshot["child"]["delegation_id"] != previous
+            assert "child_attachment_ids" not in new_snapshot
+            assert "parent_channel" not in new_snapshot
+    finally:
+        if runtime is not None:
+            await runtime.shutdown()
+        release_background_tool_jobs(paths, instance)
