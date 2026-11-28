@@ -344,6 +344,11 @@ async def execute_tool_call(
     minimal mode's Bash does after a control tool it ran.
     """
     result = await run_tool_call(function, arguments, context, middleware=middleware)
+    return model_tool_outcome(function, result)
+
+
+def model_tool_outcome(function: ToolFunction, result: CallResult) -> ToolOutcome:
+    """Project the executed call for a model or tool trace, separately from its structured return value."""
     if result.error is not None:
         return ToolOutcome(content=result.failure_text, stop_after_call=function.stop_after_call, is_error=True)
     if isinstance(result.value, ToolOutcome):
@@ -456,6 +461,7 @@ __all__ = [
     "client_tool_result",
     "current_tool_call",
     "execute_tool_call",
+    "model_tool_outcome",
     "parse_tool_arguments",
     "run_tool_call",
     "tool_outcome",

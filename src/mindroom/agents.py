@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 import mindroom.tools  # noqa: F401
 from mindroom import constants
 from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE, standard_cli_eligible, wrap_native_shell_window
+from mindroom.agent_cli.shell_access import reachable_shell_toolkits
 from mindroom.agent_descriptions import describe_agent
 from mindroom.agent_loop.build import AgentBuild, AgentSurface
 from mindroom.agent_loop.prompt import (
@@ -2327,17 +2328,18 @@ def create_agent(
     # A standard agent's own shell commands can call its other tools when the shell reaches MindRoom.
     # A subagent runs inside its caller's response, whose CLI belongs to the caller, so its shell gets none.
     # The window only swaps the shell command's entrypoint, so the run offers the same functions.
-    windowed_toolkits = (
-        wrap_native_shell_window(toolkits)
-        if agent_cli_in_shell
+    windowed: frozenset[str] = frozenset()
+    if (
+        agent_cli_in_shell
         and agent_mode == "standard"
         and delegation_depth == 0
         and not disable_runtime_capabilities
         and standard_cli_eligible(config, runtime_paths, agent_name, execution_identity)
-        else None
-    )
-    cli_shell = windowed_toolkits is not None
-    if cli_shell:
+    ):
+        toolkits, windowed = wrap_native_shell_window(
+            toolkits, reachable=reachable_shell_toolkits(config, runtime_paths, agent_name),
+        )
+    if "shell" in windowed:
         instructions = [*instructions, STANDARD_CLI_NOTE]
 
     spec = AgentSpec(
@@ -2345,7 +2347,7 @@ def create_agent(
         name=agent_config.display_name,
         model=provider,
         system_messages=(),
-        toolkits=toolkits if windowed_toolkits is None else windowed_toolkits,
+        toolkits=toolkits,
         max_tool_calls_per_turn=agent.max_tool_calls_per_turn,
     )
     prompt = PromptSpec(
@@ -2366,7 +2368,7 @@ def create_agent(
 
     surface = AgentSurface(
         mode=agent_mode,
-        cli_shell=cli_shell,
+        cli_shell=bool(windowed),
         deferred=tool_assembly.cli_deferred,
         context_documents=tuple(document.body for document in role_context.context_documents),
         context_files=tuple(role_context.workspace_context_files(workspace.root)),

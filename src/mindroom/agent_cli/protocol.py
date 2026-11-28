@@ -71,6 +71,14 @@ class ToolCallOperation(_Operation):
     # Set by `mindroom-agent workers run` alone: the command of this shell call streams its raw output and takes
     # stdin through the call's stream and stdin routes. No argument, so approval and hooks see the same call.
     stream: bool = False
+    raw_result: bool = False
+
+    @model_validator(mode="after")
+    def _validate_result_mode(self) -> ToolCallOperation:
+        if self.raw_result and self.stream:
+            msg = "Raw results cannot be used with streaming"
+            raise ValueError(msg)
+        return self
 
     @property
     def canonical_arguments_json(self) -> str:
@@ -108,6 +116,7 @@ class ToolCallReceipt(_Operation):
     error_kind: Literal["named_worker_refusal"] | None = None
     cancel_outcome: Literal["never_ran", "stopped"] | None = None
     outcome: JsonValue = None
+    result_ref: bool = False
     attachments: list[dict[str, JsonValue]] = Field(default_factory=list)
 
 

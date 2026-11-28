@@ -200,11 +200,16 @@ class CliOperationOwner(Protocol):
         *,
         wait: float = 0.0,
         after_progress: int | None = None,
+        window: str | None = None,
     ) -> dict[str, object]:
         """Read one exact-owner receipt, optionally long-polling for settlement or progress."""
         ...
 
-    async def cancel_call(self, call_id: str) -> dict[str, object]:
+    def get_call_result(self, call_id: str, *, window: str | None) -> bytes:
+        """Read a referenced result while its owning command window is open."""
+        ...
+
+    async def cancel_call(self, call_id: str, *, window: str | None = None) -> dict[str, object]:
         """Idempotently cancel one exact-owner call without requiring a free capacity slot."""
         ...
 

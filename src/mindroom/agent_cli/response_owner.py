@@ -7,7 +7,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindroom.agent_cli.session import MAX_CLI_GRANT_LIFETIME_NS, CliCatalogReloadedError, cli_turn_owner
-from mindroom.agent_cli.shell_access import agent_cli_shell_env, minimal_shell_problems
+from mindroom.agent_cli.shell_access import agent_cli_shell_env, minimal_shell_problems, reachable_shell_toolkits
 from mindroom.agent_cli.turn import LiveTurnTools
 from mindroom.approval.tool_owners import authorize_prepared_tool_call, check_prepared_catalog_authority
 from mindroom.tool_jobs.execution import agent_tool_middleware
@@ -124,11 +124,18 @@ def bind_response_owner(
     if (existing := lifetime.owner) is not None:
         existing.bind_catalog(catalog, context=context_documents)
         return existing
-    if not sandbox_only and (
-        problems := minimal_shell_problems(runtime.config, runtime.runtime_paths, runtime.agent_name)
-    ):
-        # Check that Bash can reach MindRoom before any grant exists.
-        raise RuntimeError(" ".join(problems))
+    shell_args = runtime.config, runtime.runtime_paths, runtime.agent_name
+    reachable = frozenset()
+    if not sandbox_only:
+        if reload_ends_run:
+            if problems := minimal_shell_problems(*shell_args, toolkit="shell"):
+                raise RuntimeError(" ".join(problems))
+            reachable = frozenset({"shell"})
+        else:
+            reachable = reachable_shell_toolkits(*shell_args)
+            if not reachable:
+                msg = "No configured execution tool can reach the MindRoom CLI API"
+                raise RuntimeError(msg)
     expected_target = runtime.resolve_worker_target()
     if sandbox_only and (expected_target.placement is None or expected_target.placement.sandbox is None):
         msg = "Sandboxed minimal subagent requires an active sandbox placement"
@@ -146,7 +153,6 @@ def bind_response_owner(
         output_file_policy=output_file_policy,
         delegation_depth=delegation_depth,
         refresh_scheduler=refresh_scheduler,
-        sandbox_only=sandbox_only,
         run_child=run_child,
     )
     if sandbox_only:
@@ -157,10 +163,8 @@ def bind_response_owner(
     now = time.time_ns()
     lifetime.grant_expires_at_ns = now + MAX_CLI_GRANT_LIFETIME_NS
     grant = new_owner.issue(now_ns=now, expires_at_ns=lifetime.grant_expires_at_ns)
-    new_owner.shell_env = agent_cli_shell_env(
-        runtime.config,
-        runtime.runtime_paths,
-        runtime.agent_name,
-        grant.raw_token,
-    )
+    if "shell" in reachable:
+        new_owner.shell_env = agent_cli_shell_env(*shell_args, grant.raw_token, toolkit="shell")
+    if "code_execution" in reachable:
+        new_owner.code_execution_env = agent_cli_shell_env(*shell_args, grant.raw_token, toolkit="code_execution")
     return new_owner

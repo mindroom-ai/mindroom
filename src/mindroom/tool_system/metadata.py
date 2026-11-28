@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.config.tool_aliases import canonical_tool_name
-from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
+from mindroom.constants import SHELL_EXECUTION_TOOL_NAMES, DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
 from mindroom.file_access import agent_file_access
 from mindroom.logging_config import get_logger
 from mindroom.shared_directories.paths import shared_directory_roots
@@ -241,7 +241,7 @@ def get_tool_by_name(
         init_kwargs = dict(settings.values)
         extra_env_passthrough = init_kwargs.get("extra_env_passthrough")
         proxy_tool_init_overrides = dict(settings.tool_init_overrides or {})
-        if tool_name == "shell":
+        if tool_name in SHELL_EXECUTION_TOOL_NAMES:
             shell_path_prepend = init_kwargs.get("shell_path_prepend")
             if isinstance(shell_path_prepend, str):
                 proxy_tool_init_overrides["shell_path_prepend"] = shell_path_prepend

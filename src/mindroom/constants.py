@@ -843,7 +843,8 @@ def _sandbox_shell_execution_runtime_env_values(
 
 
 # Keep the retired "python" name for compatibility with sandbox execution requests.
-EXECUTION_ENV_TOOL_NAMES = frozenset({"python", "shell"})
+SHELL_EXECUTION_TOOL_NAMES = frozenset({"shell", "code_execution"})
+EXECUTION_ENV_TOOL_NAMES = SHELL_EXECUTION_TOOL_NAMES | {"python"}
 
 
 def build_execution_tool_env(
@@ -860,7 +861,7 @@ def build_execution_tool_env(
     the runtime paths) and the worker runner (which may merge ``os.environ``),
     so it is supplied by the caller.
     """
-    if tool_name == "shell":
+    if tool_name in SHELL_EXECUTION_TOOL_NAMES:
         return dict(
             _sandbox_shell_execution_runtime_env_values(
                 extra_env_passthrough=extra_env_passthrough,

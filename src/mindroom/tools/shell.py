@@ -365,6 +365,189 @@ def _shell_output_policies(*, allow_spill: bool) -> tuple[ShellOutputDestination
     return None, None
 
 
+class ShellExecutionToolkit(Toolkit):
+    """Shared workspace, execution environment and runner for shell-like tools."""
+
+    def __init__(
+        self,
+        base_dir: Path | str | None = None,
+        extra_env_passthrough: str | None = None,
+        shell_path_prepend: str | None = None,
+        *,
+        name: str,
+        tools: list[Callable[..., object]],
+        runtime_paths: RuntimePaths,
+        tool_output_workspace_root: Path | None = None,
+        allow_without_worker: bool = False,
+        named_workers: bool = False,
+        in_sandbox_request: bool = False,
+    ) -> None:
+        self.base_dir: Path | None = Path(base_dir) if isinstance(base_dir, str) else base_dir
+        # Beside a workdir, ``base_dir`` is the workdir; ``$MINDROOM_AGENT_WORKSPACE`` stays the workspace.
+        self._beside_workdir = current_tool_workdir() is not None
+        workspace_dir = tool_output_workspace_root if self._beside_workdir else self.base_dir
+        self._resolved_base_dir = self.base_dir.expanduser().resolve() if self.base_dir is not None else None
+        self._resolved_workspace_dir = (
+            self._resolved_base_dir
+            if workspace_dir is self.base_dir
+            else (workspace_dir.expanduser().resolve() if workspace_dir is not None else None)
+        )
+        self._refuse_commands = shell_refuses_commands(runtime_paths, allow_without_worker=allow_without_worker)
+        # Whether calls may name a worker of their own, which the primary then routes them to.
+        self._named_workers = named_workers
+        self._in_worker = runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
+        self._in_sandbox_request = in_sandbox_request
+
+        super().__init__(name=name, tools=tools)
+
+        # Sandbox tool subprocesses (and direct runner-supervised shell calls) delegate execution
+        # to the runner's long-lived shell supervisor, which stops the command on client disconnect.
+        dispatch = current_shell_dispatch_context()
+        self._supervisor_socket = (
+            dispatch.socket_path if dispatch is not None else os.environ.get(SHELL_SUPERVISOR_SOCKET_ENV)
+        ) or None
+        self._process_environ = dispatch.process_environ if dispatch is not None else None
+        if in_sandbox_request:
+            # The runner's request paths include its authorized execution env and worker overlays.
+            self._runtime_env = shell_execution_runtime_env_values(
+                runtime_paths,
+                extra_env_passthrough=extra_env_passthrough,
+                process_env=runtime_paths.process_env,
+                home_dir=self._process_environ.get("HOME") if self._process_environ else None,
+            )
+        else:
+            self._runtime_env = {
+                **shell_extra_env_values(
+                    extra_env_passthrough=extra_env_passthrough,
+                    process_env={**runtime_paths.env_file_values, **runtime_paths.process_env},
+                ),
+                "MINDROOM_CONFIG_PATH": str(runtime_paths.config_path),
+                "MINDROOM_STORAGE_PATH": str(runtime_paths.storage_root),
+            }
+        self._base_process_env = dict(runtime_paths.process_env)
+        self._shell_path_prepend = shell_path_prepend
+
+    def _command_env(
+        self,
+        process_environ: Mapping[str, str] | None = None,
+        *,
+        interactive: bool = False,
+    ) -> dict[str, str]:
+        """Return the environment a command runs with, from ``process_environ`` (by default this process's)."""
+        return _shell_subprocess_env(
+            self._runtime_env,
+            # The call's own environment: plugin hooks' changes and the response's CLI grant.
+            call_environment=current_tool_environment(),
+            base_process_env=self._base_process_env,
+            shell_path_prepend=self._shell_path_prepend,
+            resolved_workspace_dir=self._resolved_workspace_dir,
+            process_environ=process_environ,
+            interactive=interactive,
+            in_sandbox_request=self._in_sandbox_request,
+        )
+
+    def _resolve_workdir(self, workdir: str | None, env: Mapping[str, str]) -> str | None:
+        """Resolve a command's cwd without restricting it to the workspace."""
+        if workdir is None:
+            return str(self.base_dir) if self.base_dir else None
+        if not workdir.strip() or "\0" in workdir:
+            msg = "workdir must be a non-blank path without NUL bytes."
+            raise ValueError(msg)
+        try:
+            if workdir == "~" or workdir.startswith("~/"):
+                home = env.get("HOME") or os.path.expanduser("~")  # noqa: PTH111 - no error if the host home is unknown.
+                # Only the leading tilde expands; extra slashes after it are not a new root.
+                path = Path(home) / workdir[2:].lstrip("/")
+            else:
+                path = Path(workdir)
+            if not path.is_absolute():
+                path = (self._resolved_base_dir or Path.cwd()) / path
+            path = path.resolve(strict=True)
+            if not path.is_dir():
+                msg = f"workdir {workdir!r} is not a directory."
+                raise ValueError(msg)
+            if not os.access(path, os.X_OK):
+                msg = f"workdir {workdir!r} is not searchable."
+                raise ValueError(msg)
+        except OSError as exc:
+            # The resolved path may contain the worker's internal workspace or HOME path.
+            msg = f"cannot use workdir {workdir!r}: {exc.strerror or type(exc).__name__}"
+            raise ValueError(msg) from exc
+        return str(path)
+
+    def _refusal(self, *, named_worker: bool) -> str | None:
+        """Return why a call cannot run here, where ``named_worker`` says it names a worker of its own."""
+        if self._refuse_commands:
+            return _NO_WORKER_ERROR
+        # The primary routes a call to the worker it names, so one that reaches a shell outside a worker has none.
+        if named_worker and not self._in_worker:
+            return _NO_NAMED_WORKERS_ERROR
+        return None
+
+    def _background_log_policy(self, log_root: Path | None) -> BackgroundLogPolicy:
+        if log_root is None:
+            temp_root = (
+                self._process_environ.get("TMPDIR") if self._process_environ else None
+            ) or tempfile.gettempdir()
+            return BackgroundLogPolicy(
+                log_dir=str(Path(temp_root) / f"mindroom-shell-logs-{os.getuid()}"),
+            )
+        display_root = (
+            str(self._resolved_base_dir)
+            if self._resolved_base_dir is not None
+            and not self._beside_workdir
+            and log_root == self._resolved_base_dir
+            else None
+        )
+        return BackgroundLogPolicy(
+            log_dir=str(log_root / ".mindroom" / "shell"),
+            display_root=display_root,
+        )
+
+    def _command_runner(
+        self,
+        *,
+        bg_scope: ShellBackgroundScope | None,
+        timeout: int | None,
+        log_root: Path | None,
+    ) -> Callable[..., Awaitable[ShellRunResult]]:
+        background_log = self._background_log_policy(log_root) if bg_scope is not None else None
+        if self._supervisor_socket is not None:
+            return functools.partial(
+                run_command_via_supervisor,
+                self._supervisor_socket,
+                namespace=bg_scope.namespace if bg_scope is not None else _SHELL_NAMESPACE,
+                on_timeout="background" if bg_scope is not None else "kill",
+                max_runtime_seconds=timeout if bg_scope is not None else None,
+                background_log=background_log,
+            )
+        if bg_scope is not None:
+            return functools.partial(
+                bg_scope.registry.run_or_background,
+                namespace=bg_scope.namespace,
+                # Never the terminal MindRoom runs in, where a prompting command would wait forever.
+                stdin=subprocess.DEVNULL,
+                max_runtime_seconds=timeout,
+                background_log=background_log,
+            )
+        return functools.partial(run_foreground, stdin=subprocess.DEVNULL)
+
+    def _execution_function(self, function: ToolFunction, *notes: str) -> ToolFunction:
+        hidden = () if self._named_workers else ("worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only")
+        properties = {name: value for name, value in function.parameters["properties"].items() if name not in hidden}
+        return replace(
+            function,
+            description="\n\n".join(
+                (function.description or "", *notes, *((_NAMED_WORKERS_NOTE,) if self._named_workers else ())),
+            ).strip(),
+            parameters=closed_parameters(function.entrypoint, {**function.parameters, "properties": properties}),
+        )
+
+    def _output_policies(self, mount_read_only: bool | None) -> tuple[ShellOutputDestination | None, ShellSpillPolicy | None]:
+        root = self._resolved_workspace_dir or self._resolved_base_dir
+        return _shell_output_policies(allow_spill=not (mount_read_only or (root is not None and not _shell_directory_writable(root))))
+
+
 @register_tool_with_metadata(
     name="shell",
     display_name="Shell Commands",
@@ -443,7 +626,7 @@ def _shell_output_policies(*, allow_spill: bool) -> tuple[ShellOutputDestination
 def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its functions and its terminal
     """Return shell tools for command execution."""
 
-    class MindRoomShellTools(Toolkit):
+    class MindRoomShellTools(ShellExecutionToolkit):
         """MindRoom shell toolkit with async execution that stops a command at its timeout."""
 
         def __init__(
@@ -460,120 +643,19 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             named_workers: bool = False,
             in_sandbox_request: bool = False,
         ) -> None:
-            self.base_dir: Path | None = Path(base_dir) if isinstance(base_dir, str) else base_dir
-            # Beside a workdir, ``base_dir`` is the workdir; ``$MINDROOM_AGENT_WORKSPACE`` stays the workspace.
-            self._beside_workdir = current_tool_workdir() is not None
-            workspace_dir = tool_output_workspace_root if self._beside_workdir else self.base_dir
-            self._resolved_base_dir = self.base_dir.expanduser().resolve() if self.base_dir is not None else None
-            self._resolved_workspace_dir = (
-                self._resolved_base_dir
-                if workspace_dir is self.base_dir
-                else (workspace_dir.expanduser().resolve() if workspace_dir is not None else None)
+            super().__init__(
+                base_dir, extra_env_passthrough, shell_path_prepend,
+                name="shell_tools", tools=[self.run_shell_command] if all or enable_run_shell_command else [],
+                runtime_paths=runtime_paths, tool_output_workspace_root=tool_output_workspace_root,
+                allow_without_worker=allow_without_worker, named_workers=named_workers,
+                in_sandbox_request=in_sandbox_request,
             )
-            self._refuse_commands = shell_refuses_commands(runtime_paths, allow_without_worker=allow_without_worker)
-            # Whether calls may name a worker of their own, which the primary then routes them to.
-            self._named_workers = named_workers
-            self._in_worker = runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
-            self._in_sandbox_request = in_sandbox_request
-
-            tools: list[Callable[..., object]] = []
-            if all or enable_run_shell_command:
-                tools.append(self.run_shell_command)
-
-            super().__init__(name="shell_tools", tools=tools)
-
-            # Sandbox tool subprocesses (and direct runner-supervised shell calls) delegate execution
-            # to the runner's long-lived shell supervisor, which stops the command on client disconnect.
-            dispatch = current_shell_dispatch_context()
-            self._supervisor_socket = (
-                dispatch.socket_path if dispatch is not None else os.environ.get(SHELL_SUPERVISOR_SOCKET_ENV)
-            ) or None
-            self._process_environ = dispatch.process_environ if dispatch is not None else None
-            if in_sandbox_request:
-                # The runner's request paths include its authorized execution env and worker overlays.
-                self._runtime_env = shell_execution_runtime_env_values(
-                    runtime_paths,
-                    extra_env_passthrough=extra_env_passthrough,
-                    process_env=runtime_paths.process_env,
-                    home_dir=self._process_environ.get("HOME") if self._process_environ else None,
-                )
-            else:
-                self._runtime_env = {
-                    **shell_extra_env_values(
-                        extra_env_passthrough=extra_env_passthrough,
-                        process_env={**runtime_paths.env_file_values, **runtime_paths.process_env},
-                    ),
-                    "MINDROOM_CONFIG_PATH": str(runtime_paths.config_path),
-                    "MINDROOM_STORAGE_PATH": str(runtime_paths.storage_root),
-                }
-            self._base_process_env = dict(runtime_paths.process_env)
-            self._shell_path_prepend = shell_path_prepend
 
         def offered_function(self, function: ToolFunction) -> ToolFunction:
             """Describe ``run_shell_command`` with where and how it runs, offering named workers only where it may."""
             cwd_note = _WORKDIR_CWD_NOTE if self._beside_workdir else _WORKSPACE_CWD_NOTE
             notes = (cwd_note, _WORKING_METHOD_NOTE) if self.base_dir is not None else (_WORKING_METHOD_NOTE,)
-            hidden = (
-                () if self._named_workers else ("worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only")
-            )
-            properties = {
-                name: value for name, value in function.parameters["properties"].items() if name not in hidden
-            }
-            return replace(
-                function,
-                description="\n\n".join(
-                    (function.description or "", *notes, *((_NAMED_WORKERS_NOTE,) if self._named_workers else ())),
-                ).strip(),
-                parameters=closed_parameters(self.run_shell_command, {**function.parameters, "properties": properties}),
-            )
-
-        def _command_env(
-            self,
-            process_environ: Mapping[str, str] | None = None,
-            *,
-            interactive: bool = False,
-        ) -> dict[str, str]:
-            """Return the environment a command runs with, from ``process_environ`` (by default this process's)."""
-            return _shell_subprocess_env(
-                self._runtime_env,
-                # The call's own environment: plugin hooks' changes and the response's CLI grant.
-                call_environment=current_tool_environment(),
-                base_process_env=self._base_process_env,
-                shell_path_prepend=self._shell_path_prepend,
-                resolved_workspace_dir=self._resolved_workspace_dir,
-                process_environ=process_environ,
-                interactive=interactive,
-                in_sandbox_request=self._in_sandbox_request,
-            )
-
-        def _resolve_workdir(self, workdir: str | None, env: Mapping[str, str]) -> str | None:
-            """Resolve a command's cwd without restricting it to the workspace."""
-            if workdir is None:
-                return str(self.base_dir) if self.base_dir else None
-            if not workdir.strip() or "\0" in workdir:
-                msg = "workdir must be a non-blank path without NUL bytes."
-                raise ValueError(msg)
-            try:
-                if workdir == "~" or workdir.startswith("~/"):
-                    home = env.get("HOME") or os.path.expanduser("~")  # noqa: PTH111 - no error if the host home is unknown.
-                    # Only the leading tilde expands; extra slashes after it are not a new root.
-                    path = Path(home) / workdir[2:].lstrip("/")
-                else:
-                    path = Path(workdir)
-                if not path.is_absolute():
-                    path = (self._resolved_base_dir or Path.cwd()) / path
-                path = path.resolve(strict=True)
-                if not path.is_dir():
-                    msg = f"workdir {workdir!r} is not a directory."
-                    raise ValueError(msg)
-                if not os.access(path, os.X_OK):
-                    msg = f"workdir {workdir!r} is not searchable."
-                    raise ValueError(msg)
-            except OSError as exc:
-                # The resolved path may contain the worker's internal workspace or HOME path.
-                msg = f"cannot use workdir {workdir!r}: {exc.strerror or type(exc).__name__}"
-                raise ValueError(msg) from exc
-            return str(path)
+            return self._execution_function(function, *notes)
 
         def terminal_launch(
             self,
@@ -620,63 +702,6 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             argv = _shell_subprocess_args(normalize_shell_args(call["args"]), env)
             launch = TerminalLaunch(argv=tuple(argv), env=env, cwd=self._resolve_workdir(workdir, env))
             return launch, shell_call_timeout(timeout)
-
-        def _refusal(self, *, named_worker: bool) -> str | None:
-            """Return why a call cannot run here, where ``named_worker`` says it names a worker of its own."""
-            if self._refuse_commands:
-                return _NO_WORKER_ERROR
-            # The primary routes a call to the worker it names, so one that reaches a shell outside a worker has none.
-            if named_worker and not self._in_worker:
-                return _NO_NAMED_WORKERS_ERROR
-            return None
-
-        def _background_log_policy(self, log_root: Path | None) -> BackgroundLogPolicy:
-            if log_root is None:
-                temp_root = (
-                    self._process_environ.get("TMPDIR") if self._process_environ else None
-                ) or tempfile.gettempdir()
-                return BackgroundLogPolicy(
-                    log_dir=str(Path(temp_root) / f"mindroom-shell-logs-{os.getuid()}"),
-                )
-            display_root = (
-                str(self._resolved_base_dir)
-                if self._resolved_base_dir is not None
-                and not self._beside_workdir
-                and log_root == self._resolved_base_dir
-                else None
-            )
-            return BackgroundLogPolicy(
-                log_dir=str(log_root / ".mindroom" / "shell"),
-                display_root=display_root,
-            )
-
-        def _command_runner(
-            self,
-            *,
-            bg_scope: ShellBackgroundScope | None,
-            timeout: int | None,
-            log_root: Path | None,
-        ) -> Callable[..., Awaitable[ShellRunResult]]:
-            background_log = self._background_log_policy(log_root) if bg_scope is not None else None
-            if self._supervisor_socket is not None:
-                return functools.partial(
-                    run_command_via_supervisor,
-                    self._supervisor_socket,
-                    namespace=bg_scope.namespace if bg_scope is not None else _SHELL_NAMESPACE,
-                    on_timeout="background" if bg_scope is not None else "kill",
-                    max_runtime_seconds=timeout if bg_scope is not None else None,
-                    background_log=background_log,
-                )
-            if bg_scope is not None:
-                return functools.partial(
-                    bg_scope.registry.run_or_background,
-                    namespace=bg_scope.namespace,
-                    # Never the terminal MindRoom runs in, where a prompting command would wait forever.
-                    stdin=subprocess.DEVNULL,
-                    max_runtime_seconds=timeout,
-                    background_log=background_log,
-                )
-            return functools.partial(run_foreground, stdin=subprocess.DEVNULL)
 
         async def run_shell_command(
             self,
@@ -741,7 +766,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             argv = _shell_subprocess_args(command_args, subprocess_env)
             log_root = self._resolved_workspace_dir or self._resolved_base_dir
             read_only = mount_read_only or (log_root is not None and not _shell_directory_writable(log_root))
-            output_destination, spill_policy = _shell_output_policies(allow_spill=not read_only)
+            output_destination, spill_policy = self._output_policies(mount_read_only)
             scope = current_shell_background_scope()
             wait_limit = default_run_timeout_seconds()
             bg_scope = scope if scope is not None and (timeout is None or timeout > wait_limit) else None

@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv
+from mindroom.constants import SHELL_EXECUTION_TOOL_NAMES
 from mindroom.runtime_state import get_api_server_address
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.placement import tool_placement
@@ -28,7 +29,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
-__all__ = ["agent_cli_shell_env", "minimal_shell_problems"]
+__all__ = ["agent_cli_shell_env", "minimal_shell_problems", "reachable_shell_toolkits"]
 
 _PRIMARY_URL_ENV = "MINDROOM_AGENT_CLI_PRIMARY_URL"
 _GATEWAY_URL_ENV = "MINDROOM_SCRIPT_GATEWAY_URL"
@@ -40,10 +41,10 @@ _LAUNCHER = (
 )
 
 
-def _shell_runs_in_primary(config: Config, runtime_paths: RuntimePaths, agent_name: str) -> bool:
+def _shell_runs_in_primary(config: Config, runtime_paths: RuntimePaths, agent_name: str, toolkit: str) -> bool:
     tools = config_plugins(config, runtime_paths).tools
     return not resolve_agent_tools(config, agent_name, tools).runs_in_worker(
-        "shell",
+        toolkit,
         tool_placement(runtime_paths, tools),
     )
 
@@ -146,24 +147,46 @@ def _worker_problems(runtime_paths: RuntimePaths) -> list[str]:
     return problems
 
 
-def minimal_shell_problems(config: Config, runtime_paths: RuntimePaths, agent_name: str) -> list[str]:
+def _default_shell_toolkit(config: Config, runtime_paths: RuntimePaths, agent_name: str) -> str:
+    tools = config_plugins(config, runtime_paths).tools
+    names = resolve_agent_tools(config, agent_name, tools).tool_names
+    return "code_execution" if "shell" not in names and "code_execution" in names else "shell"
+
+
+def reachable_shell_toolkits(config: Config, runtime_paths: RuntimePaths, agent_name: str) -> frozenset[str]:
+    """Find the configured execution toolkits whose placement can reach the CLI API."""
+    tools = config_plugins(config, runtime_paths).tools
+    names = resolve_agent_tools(config, agent_name, tools).tool_names
+    return frozenset(
+        name for name in SHELL_EXECUTION_TOOL_NAMES.intersection(names)
+        if not minimal_shell_problems(config, runtime_paths, agent_name, toolkit=name)
+    )
+
+
+def minimal_shell_problems(
+    config: Config, runtime_paths: RuntimePaths, agent_name: str, *, toolkit: str | None = None,
+) -> list[str]:
     """Return what keeps minimal Bash from reaching MindRoom where this agent's shell runs, each phrased as its fix."""
     # Only this process's API serves the response grants, wherever the shell runs.
     if get_api_server_address() is None:
         return ["Run MindRoom with its API server (without `--no-api`), because the CLI calls back through it."]
-    if not _shell_runs_in_primary(config, runtime_paths, agent_name):
+    toolkit = toolkit or _default_shell_toolkit(config, runtime_paths, agent_name)
+    if not _shell_runs_in_primary(config, runtime_paths, agent_name, toolkit):
         return _worker_problems(runtime_paths)
     if shell_refuses_commands(runtime_paths, allow_without_worker=config.defaults.allow_shell_without_worker):
         return [
-            "Route `shell` to a worker or set `defaults.allow_shell_without_worker: true`, "
+            f"Route `{toolkit}` to a worker or set `defaults.allow_shell_without_worker: true`, "
             "because the shell refuses commands in MindRoom's own process.",
         ]
     return []
 
 
-def agent_cli_shell_env(config: Config, runtime_paths: RuntimePaths, agent_name: str, token: str) -> AgentCliShellEnv:
+def agent_cli_shell_env(
+    config: Config, runtime_paths: RuntimePaths, agent_name: str, token: str, *, toolkit: str | None = None,
+) -> AgentCliShellEnv:
     """Return the CLI environment for one response's commands, once `minimal_shell_problems` found none."""
-    if _shell_runs_in_primary(config, runtime_paths, agent_name):
+    toolkit = toolkit or _default_shell_toolkit(config, runtime_paths, agent_name)
+    if _shell_runs_in_primary(config, runtime_paths, agent_name, toolkit):
         api_address = get_api_server_address()
         assert api_address is not None
         return AgentCliShellEnv(api_address.base_url, token, _local_bin_dir(runtime_paths))

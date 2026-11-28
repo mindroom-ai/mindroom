@@ -19,7 +19,7 @@ def background_tool_jobs_enabled(config: Config, runtime_paths: RuntimePaths) ->
 
 def toolkit_is_background_excluded(name: str, config: Config, runtime_paths: RuntimePaths) -> bool:
     """Apply the same startup-pinned toolkit policy at every execution boundary."""
-    return name in _effective_settings(config, runtime_paths).exclude_toolkits
+    return name == "code_execution" or name in _effective_settings(config, runtime_paths).exclude_toolkits
 
 
 def _effective_settings(config: Config, runtime_paths: RuntimePaths) -> BackgroundToolJobsConfig:

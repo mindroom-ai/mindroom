@@ -20,6 +20,7 @@ import httpx
 
 from mindroom.browser.call_limit import browser_request_budget_seconds
 from mindroom.constants import (
+    SHELL_EXECUTION_TOOL_NAMES,
     DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES,
     EXECUTION_ENV_TOOL_NAMES,
     RETAINED_MEDIA_MAX_BYTES,
@@ -901,7 +902,8 @@ def _build_execute_request(
         # A shell call's own environment, plugin hooks' changes and a response's CLI grant, travels with each command;
         # the runner passes a variable on only when told to, so the call's pass-through patterns join the configured ones.
         call_environment = (
-            current_tool_environment() if tool_name == "shell" and include_execution_env else ToolEnvironment()
+            current_tool_environment()
+            if tool_name in SHELL_EXECUTION_TOOL_NAMES and include_execution_env else ToolEnvironment()
         )
         execution_env = (
             call_environment.applied(stand_ins.execution_env or {}, runtime_paths.process_env)
@@ -1005,7 +1007,7 @@ def _call_proxy_sync(
             required_placement=required_placement,
         )
         # A CLI call that asked for its command's raw output (`workers run`) gets it as frames while it runs.
-        stream = get_call_output_stream() if tool_name == "shell" else None
+        stream = get_call_output_stream() if (tool_name, function_name) == ("shell", "run_shell_command") else None
         shell_scope = (
             current_shell_background_scope()
             if (tool_name, function_name) == ("shell", "run_shell_command") and stream is None
@@ -1096,7 +1098,7 @@ def _named_worker_call(
     kwargs: dict[str, object],
 ) -> NamedWorkerCall | None:
     """Return the named worker a shell call asks to run in, or None for the worker its agent's calls normally reach."""
-    if stand_ins.tool_name != "shell":
+    if stand_ins.tool_name not in SHELL_EXECUTION_TOOL_NAMES:
         return None
     try:
         arguments = inspect.signature(local).bind(*args, **_authored_arguments(kwargs)).arguments
