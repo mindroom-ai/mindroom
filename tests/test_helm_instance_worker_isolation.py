@@ -466,7 +466,6 @@ def test_instance_chart_configures_owner_room_access_for_oidc_tenants() -> None:
         "description": "Shared room for everyone on this MindRoom instance",
         "join_policy": "public",
         "listed": False,
-        "invite_users": [],
     }
     assert Config.model_validate(mindroom_config).managed_room_keys() == {"lobby"}
     assert mindroom_config["personal_rooms"] == {
@@ -618,7 +617,7 @@ def test_instance_chart_migrates_hosted_personal_room_once(tmp_path: Path) -> No
     assert config["rooms"]["personal"] == {"description": "Custom personal topic"}
     assert config["rooms"]["custom"] == {"join_policy": "public", "listed": True}
     seed = yaml.safe_load(_resource(docs, "ConfigMap", "mindroom-config-demo")["data"]["config.yaml"])
-    assert config["rooms"]["lobby"] == seed["rooms"]["lobby"]
+    assert config["rooms"]["lobby"] == {**seed["rooms"]["lobby"], "invite_users": []}
     assert (tmp_path / ".hosted-personal-room-private-v1").is_file()
 
     # Even an operator override that would have changed on the first run is left alone after the marker.

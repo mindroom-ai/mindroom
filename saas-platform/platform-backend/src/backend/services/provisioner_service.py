@@ -140,17 +140,6 @@ def _env_flag_enabled(value: str) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
-async def check_instance_ready(instance_url: str) -> bool:
-    """Check runtime readiness without verifying hosted room policies."""
-    try:
-        async with httpx.AsyncClient(timeout=2.0) as client:
-            response = await client.get(f"{instance_url.rstrip('/')}/api/ready")
-        payload = response.json()
-    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
-        return False
-    return response.status_code == 200 and isinstance(payload, dict) and payload.get("status") == "ready"
-
-
 async def check_instance_multi_user_rooms_ready(instance_id: str, instance_url: str) -> bool:
     """Check the current Matrix policies before allowing additional hosted logins."""
     try:

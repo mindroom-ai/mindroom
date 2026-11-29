@@ -90,8 +90,9 @@ There is no OS or container isolation between members' agents, so code run by on
 Invite only members you trust with those files.
 
 If a downgrade leaves more active seats than the new plan allows, non-owners can't sign in again until the owner removes enough members or upgrades. The owner can still sign in while the subscription is entitled.
-Removing a member blocks future sign-ins right away, but it does not sign them out of an existing Matrix session.
-Ban them from shared rooms in MindRoom Chat to remove their access; kicking alone still lets them rejoin public rooms such as `#lobby`.
+Removing a member immediately blocks future MindRoom OIDC sign-ins, but does not terminate existing Matrix sessions or disable any local Matrix password they set.
+To revoke room access, ban them from rooms (including `#lobby`) in MindRoom Chat.
+Kicking alone still lets them rejoin public rooms.
 
 ## Account Deletion
 

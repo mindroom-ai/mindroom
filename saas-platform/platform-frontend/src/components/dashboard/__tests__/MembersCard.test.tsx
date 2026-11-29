@@ -47,6 +47,7 @@ it('reserves a seat with an email invite and refreshes the roster', async () => 
   showCard()
 
   const email = await screen.findByRole('textbox', { name: 'Email address' })
+  expect(screen.getByText('Personal agents share one sandbox runner per workspace—only invite people you trust with workspace files.')).toBeVisible()
   fireEvent.change(email, { target: { value: 'sam@example.com' } })
   fireEvent.click(screen.getByRole('button', { name: 'Invite' }))
 
@@ -109,6 +110,7 @@ it('shows unlimited seats and copies the workspace Chat login link', async () =>
 it.each([
   ['active', true], ['invited', true], ['invited', false],
 ] as const)('gives accurate confirmation and feedback when removing a %s member (joined: %s)', async (status, joined) => {
+  const removalWarning = /Future MindRoom OIDC sign-ins are blocked immediately.*does not terminate existing Matrix sessions or disable any local Matrix password.*Ban them from rooms \(including #lobby\) in MindRoom Chat to revoke room access/
   const joined_at = joined ? '2026-11-28T13:00:00Z' : null
   list.mockResolvedValueOnce({ ...roster, seats_used: 2, members: [owner, { ...sam, status, joined_at }] })
   remove.mockResolvedValue({
@@ -125,12 +127,12 @@ it.each([
 
   expect(remove).toHaveBeenCalledWith(42, sam.id, 'account-1')
   if (joined) {
-    expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/Future sign-ins are blocked immediately.*Ban the member/))
-    expect(await screen.findByText(/Existing Matrix sessions stay active/)).toHaveTextContent(/Ban the member.*MindRoom Chat.*rejoin public rooms like #lobby/)
+    expect(confirm).toHaveBeenCalledWith(expect.stringMatching(removalWarning))
+    expect(await screen.findByRole('status')).toHaveTextContent(removalWarning)
   } else {
     expect(confirm).toHaveBeenCalledWith('Remove the invitation for sam@example.com?')
     expect(await screen.findByText('Invite removed')).toBeInTheDocument()
-    expect(screen.queryByText(/Existing Matrix sessions stay active/)).not.toBeInTheDocument()
+    expect(screen.getByRole('status')).not.toHaveTextContent(/existing Matrix sessions/i)
   }
   expect(await screen.findByText('1 of 5 seats used')).toBeInTheDocument()
   expect(screen.queryByText('sam@example.com')).not.toBeInTheDocument()

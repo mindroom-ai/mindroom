@@ -9,7 +9,9 @@ import {
   type Instance, type InstanceMember, type InstanceMembersResponse,
 } from '@/lib/api'
 
-const activeSessionWarning = 'Future sign-ins are blocked immediately. Existing Matrix sessions stay active. Ban the member from rooms in MindRoom Chat; kicking alone lets them rejoin public rooms like #lobby.'
+const activeSessionWarning = 'Future MindRoom OIDC sign-ins are blocked immediately. ' +
+  'This does not terminate existing Matrix sessions or disable any local Matrix password they set. ' +
+  'Ban them from rooms (including #lobby) in MindRoom Chat to revoke room access; kicking alone lets them rejoin public rooms.'
 const mutedText = 'text-sm text-gray-600 dark:text-gray-400'
 
 function errorDetail(error: unknown, fallback: string): string {
@@ -134,6 +136,7 @@ export function MembersCard({ instanceId, userId }: { instanceId: Instance['inst
           <CardSection className="space-y-3">
             <h3 className="font-semibold">Invite by email</h3>
             <p className={mutedText}>Pending invites reserve a seat. Share the Chat login link so invitees can sign in with the email you invited.</p>
+            <p className={mutedText}>Personal agents share one sandbox runner per workspace—only invite people you trust with workspace files.</p>
             {roster.max_members === 1 ? (
               <Link href="/dashboard/billing/upgrade" className="inline-block text-sm font-medium text-brand-700 underline dark:text-brand-300">
                 Upgrade to Hobby ($20/mo) for up to 5 seats (including you).

@@ -1414,23 +1414,6 @@ async def test_provisioning_recovers_an_unusable_stored_key(missing: str) -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("status_code", "status", "ready"), [(200, "ready", True), (201, "ready", False), (200, "starting", False)]
-)
-async def test_check_instance_ready_checks_only_runtime_status(status_code, status, ready):
-    probe = Mock(return_value=httpx.Response(status_code, json={"status": status}))
-    client_factory = partial(httpx.AsyncClient, transport=httpx.MockTransport(probe))
-
-    with patch.object(provisioner_service.httpx, "AsyncClient", client_factory):
-        assert await provisioner_service.check_instance_ready("https://456.api.example.test/") is ready
-
-    request = probe.call_args.args[0]
-    assert request.method == "GET"
-    assert str(request.url) == "https://456.api.example.test/api/ready"
-    assert "Authorization" not in request.headers
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
     "response",
     [
         pytest.param(

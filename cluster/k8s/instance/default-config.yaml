@@ -77,7 +77,6 @@ rooms:
     description: Shared room for everyone on this MindRoom instance
     join_policy: public
     listed: false
-    invite_users: []
 matrix_space:
   enabled: true
   name: MindRoom

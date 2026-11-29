@@ -97,7 +97,6 @@ def saas_config() -> dict:
         "description": "Shared room for everyone on this MindRoom instance",
         "join_policy": "public",
         "listed": False,
-        "invite_users": [],
     }
     config["personal_rooms"] = {
         "agent": "mind",

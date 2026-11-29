@@ -179,8 +179,9 @@ The Mind's default Matrix username is `mindroom_{username}_mind`, for example `m
 Update or re-provision older instances before inviting members; the migration adds `#lobby` and makes any existing `#personal` room invite-only by default.
 
 After a downgrade, an active seat count above the new limit blocks future non-owner sign-ins until the owner removes enough members or upgrades. Pending invites cannot be claimed once active seats reach the cap.
-Removing a member blocks future OIDC sign-ins immediately but does not terminate an existing Matrix session.
-Ban them from shared rooms in MindRoom Chat to remove their access; kicking alone still lets them rejoin public rooms such as `#lobby`.
+Removing a member immediately blocks future MindRoom OIDC sign-ins, but does not terminate existing Matrix sessions or disable any local Matrix password they set.
+To revoke room access, ban them from rooms (including `#lobby`) in MindRoom Chat.
+Kicking alone still lets them rejoin public rooms.
 
 ## Local Development with Kind
 
