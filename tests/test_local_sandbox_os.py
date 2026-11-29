@@ -306,12 +306,13 @@ async def test_backend_unavailable_never_runs_unsandboxed(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("real_backend")
-async def test_read_only_does_not_write_from_parent(policy: LocalSandboxPolicy) -> None:
-    """Both explicit redirects and automatic result saving must honor the command's read-only workspace."""
+@pytest.mark.parametrize("session_root", ["storage", ".", " \t "], ids=["storage-root", "hidden-parent", "blank"])
+async def test_read_only_does_not_write_from_parent(policy: LocalSandboxPolicy, session_root: str) -> None:
+    """Normal workspaces remain usable without letting the primary save output in read-only mode."""
     paths = resolve_runtime_paths(
-        config_path=policy.config_dir / "config.yaml",
+        config_path=policy.storage_root.parent / "config.yaml",
         storage_path=policy.storage_root,
-        process_env={"HOME": str(policy.host_home), "PATH": os.environ["PATH"]},
+        process_env={"HOME": str(policy.host_home), "PATH": os.environ["PATH"], SESSION_STORAGE_PATH_ENV: session_root},
     )
     toolkit = get_tool_by_name(
         "shell",

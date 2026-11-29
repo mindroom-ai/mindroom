@@ -58,7 +58,7 @@ from mindroom.credentials.manager import CredentialsManager, get_runtime_credent
 from mindroom.hooks import HookRegistry
 from mindroom.llm.media import Image
 from mindroom.message_target import MessageTarget
-from mindroom.runtime_env_policy import VENDOR_TELEMETRY_ENV_VALUES
+from mindroom.runtime_env_policy import SHARED_CREDENTIALS_PATH_ENV, VENDOR_TELEMETRY_ENV_VALUES
 from mindroom.shell.background_scope import ShellBackgroundScope, bind_shell_background_scope, shell_background_scope
 from mindroom.shell.environment import shell_subprocess_env
 from mindroom.tool_jobs.control import JobControl, job_control_context
@@ -3879,21 +3879,29 @@ async def test_proxy_shell_extra_env_passthrough_survives_sandbox_runner_rebuild
         worker_target=None,
     )
 
-    # The runner has its own config and storage; settings travel through the lease, not primary paths or .env.
+    # Passthrough comes from the lease; the runner mirror may still carry a primary-only sandbox field.
     runner_config = tmp_path / "runner" / "config.yaml"
     runner_config.parent.mkdir()
     runner_config.write_text(config_path.read_text(encoding="utf-8"), encoding="utf-8")
     runner_runtime_paths = resolve_runtime_paths(
         config_path=runner_config,
         storage_path=tmp_path / "runner-storage",
-        process_env=dict(os.environ),
+        process_env={**os.environ, SHARED_CREDENTIALS_PATH_ENV: str(tmp_path / "runner-shared-credentials")},
     )
+    mirror = get_runtime_credentials_manager(runner_runtime_paths).shared_manager()
+    mirror.save_credentials("shell", {"local_sandbox_network": "full"})
     monkeypatch.setattr(
         "mindroom.tool_system.sandbox_proxy.httpx.Client",
         _recording_client_class(responder=_runner_routes_responder(runner_runtime_paths)),
     )
 
-    shell_tool = get_tool_by_name("shell", runtime_paths, worker_target=None, tools=builtin_tool_registry())
+    shell_tool = get_tool_by_name(
+        "shell",
+        runtime_paths,
+        worker_target=None,
+        tools=builtin_tool_registry(),
+        tool_config_overrides={"local_sandbox": "read_only"},
+    )
     shell_entrypoint = _offered_entrypoint(shell_tool, "run_shell_command")
     result = await shell_entrypoint(
         ["bash", "-lc", 'printf "%s" "$GITEA_TOKEN|$TEST_EXECUTION_ENV|$MINDROOM_CONFIG_PATH|$MINDROOM_STORAGE_PATH"'],

@@ -225,9 +225,8 @@ def local_sandbox_launch_settings(
         else:
             shares.append((root.path, root.writable))
     deny = (paths.config_path, paths.env_path, *_runtime_secret_files(paths))
-    for root in (paths.control_state_root, runtime_env_path(paths, SESSION_STORAGE_PATH_ENV)):
-        if root is not None:
-            deny = (*deny, root)
+    if paths.control_state_root is not None:
+        deny = (*deny, paths.control_state_root)
     policy = LocalSandboxPolicy(
         mode=mode,
         network=network,
@@ -241,7 +240,17 @@ def local_sandbox_launch_settings(
         deny_paths=deny,
         broker_env=broker_env if network != "off" else None,
     )
-    _granted_mounts(policy, _canonical_paths(_reopenable_roots(policy)), _sensitive_paths(policy))
+    hidden = _canonical_paths(_reopenable_roots(policy))
+    session_root = runtime_env_path(paths, SESSION_STORAGE_PATH_ENV)
+    # Existing hidden storage ancestors must still allow the authorized workspace below them.
+    if session_root is not None and not any(
+        _path_is_within(paths.storage_root, root)
+        and _path_is_within(root, session_root)
+        and _path_is_within(session_root, root)
+        for root in hidden
+    ):
+        policy = replace(policy, deny_paths=(*deny, session_root))
+    _granted_mounts(policy, hidden, _sensitive_paths(policy))
     return policy, local_sandbox_environment(
         paths.process_env,
         policy=policy,

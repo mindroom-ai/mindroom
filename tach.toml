@@ -8294,6 +8294,7 @@ depends_on = [
     "mindroom.config.tool_aliases",
     "mindroom.credentials.manager",
     "mindroom.mcp.config",
+    "mindroom.runtime_env_policy",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.dependencies",
     "mindroom.tool_system.filters",

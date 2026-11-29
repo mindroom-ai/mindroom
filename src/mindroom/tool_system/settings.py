@@ -14,6 +14,7 @@ from mindroom.config.legacy_fields import retired_stored_tool_setting, retired_t
 from mindroom.config.tool_aliases import TOOL_ALIASES
 from mindroom.credentials.manager import get_runtime_credentials_manager, load_scoped_credentials
 from mindroom.mcp.config import validate_mcp_agent_overrides
+from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.tool_system.declarations import (
     ConfigField,
     ToolAuthoredOverrideValidator,
@@ -510,6 +511,10 @@ def _build_tool_config_init_kwargs(
 ) -> dict[str, object]:
     """Collect safe config-field kwargs for one tool constructor."""
     fields = _tool_config_fields(metadata)
+    authored_fields = _authored_tool_config_fields(metadata)
+    if tool_name == "shell" and runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"]):
+        fields = tuple(field for field in fields if field.name not in _SHELL_SANDBOX_FIELDS)
+        authored_fields = tuple(field for field in authored_fields if field.name not in _SHELL_SANDBOX_FIELDS)
     model_default_fields = _MEDIA_MODEL_DEFAULT_FIELDS.get(tool_name, ())
     init_kwargs: dict[str, object] = {
         field.name: field.default for field in fields if field.name in model_default_fields
@@ -518,7 +523,7 @@ def _build_tool_config_init_kwargs(
     _apply_tool_config_init_values(
         init_kwargs,
         tool_name=tool_name,
-        fields=_authored_tool_config_fields(metadata),
+        fields=authored_fields,
         values=tool_config_overrides,
         skip_inherited=True,
     )
