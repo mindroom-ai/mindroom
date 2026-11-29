@@ -27,6 +27,7 @@ from mindroom.tool_system.progress import structured_result_requested
 from mindroom.tool_system.runtime_context import note_call_refusal, tool_runtime_context
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, validate_tool_arguments
 from mindroom.tool_system.tool_function import (
+    EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
     POLICY_CONFIRMATION_APPROVAL_TYPE,
     ToolGate,
     close_toolkits,
@@ -427,6 +428,10 @@ def _check_resolves(
         or json.dumps(execution.tool_args, sort_keys=True, allow_nan=False)
         != json.dumps(arguments, sort_keys=True, allow_nan=False)
         or execution.requires_confirmation is not True
+        or (
+            binding.function.require_explicit_approval
+            and execution.approval_type != EXPLICIT_CONFIRMATION_APPROVAL_TYPE
+        )
         or not requirement.is_resolved()
         or requirement.confirmation is None
         or binding.function.gate not in (None, ToolGate.JOB, paused_for)

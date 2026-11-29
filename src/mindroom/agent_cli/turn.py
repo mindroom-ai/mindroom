@@ -1105,7 +1105,9 @@ class LiveTurnTools(TurnToolBridge):
                     call_id,
                     arguments,
                     parent=window,
-                    shell_leaf=partial(self._invoke_shell, binding, window=window) if key.toolkit == "shell" else None,
+                    shell_leaf=partial(self._invoke_shell, binding, window=window)
+                    if key == ToolKey("shell", SHELL_FUNCTION)
+                    else None,
                     authorize=authorize,
                 )
                 async with closing_async_stream(events):

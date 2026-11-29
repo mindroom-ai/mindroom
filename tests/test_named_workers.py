@@ -22,6 +22,7 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_primary_runtime_paths
+from mindroom.credentials.manager import get_runtime_credentials_manager, save_scoped_credentials
 from mindroom.llm.messages import system_text
 from mindroom.message_target import MessageTarget
 from mindroom.response_turn import AttemptResolved, CompletedAttempt
@@ -57,7 +58,12 @@ from tests.conftest import SETTLE_TIMEOUT_SECONDS, make_conversation_reader_mock
 from tests.identity_helpers import persist_entity_accounts
 from tests.test_kubernetes_worker_backend import _FakeAppsApi, _named_backend
 from tests.test_response_turn import _collect_turn, _ctx
-from tests.test_sandbox_proxy import _offered_entrypoint, _recording_client_class, _static_worker_manager_lease
+from tests.test_sandbox_proxy import (
+    _offered_entrypoint,
+    _recording_client_class,
+    _runner_routes_responder,
+    _static_worker_manager_lease,
+)
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
@@ -1765,6 +1771,50 @@ async def test_unsandboxed_named_worker_keeps_agent_keys(
     assert request["sandbox"] is False
     assert request["execution_env"]["HTTPS_PROXY"] == "http://broker"
     assert request["execution_env"]["BROKER_KEY"] == "placeholder"
+
+
+@pytest.mark.asyncio
+async def test_sandboxed_named_worker_rebuild_ignores_primary_shell_settings(
+    runtime_paths: RuntimePaths,
+    backend: _FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The worker receives neither the stored sandbox mode nor the authored network override."""
+    target = resolve_worker_target("user_agent", "code", _identity(), private_agent_names=frozenset())
+    save_scoped_credentials(
+        "shell",
+        {"local_sandbox": "read_only"},
+        credentials_manager=get_runtime_credentials_manager(runtime_paths),
+        worker_target=target,
+        primary_built_tool=True,
+    )
+    runner_paths = resolve_primary_runtime_paths(
+        config_path=runtime_paths.config_path,
+        storage_path=tmp_path / "runner-storage",
+        process_env={},
+    )
+    posts = _route_through(monkeypatch, backend, _runner_routes_responder(runner_paths))
+    shell = get_tool_by_name(
+        "shell",
+        runtime_paths,
+        tools=builtin_tool_registry(),
+        runs_in_worker=True,
+        runtime_config=_CONFIG,
+        tool_config_overrides={"local_sandbox_network": "full"},
+        worker_target=target,
+    )
+    entrypoint = _offered_entrypoint(shell, "run_shell_command")
+    with tool_runtime_context(_tool_context(runtime_paths)):
+        async with execution_resources(response=True):
+            result = await entrypoint("printf rebuilt", worker="scratch", sandbox=True)
+
+    ((_, request),) = posts
+    assert request["sandbox"] is True
+    assert request.get("lease_id") is None
+    assert request["tool_config_overrides"] == {}
+    assert isinstance(result, str)
+    assert result.endswith("\nrebuilt")
 
 
 @pytest.mark.asyncio

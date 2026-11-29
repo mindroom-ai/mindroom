@@ -21,7 +21,10 @@ from mindroom.event_journal import tool_job_run_id
 from mindroom.llm.runs import ToolExecution
 from mindroom.tool_jobs.control import job_checkpoint, job_stopped_by_shutdown
 from mindroom.tool_jobs.runtime import BackgroundOutcome
-from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
+from mindroom.tool_system.tool_function import (
+    EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
+    POLICY_CONFIRMATION_APPROVAL_TYPE,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -99,6 +102,8 @@ async def ask_tool_call_approval(
     """
     call_id = call.context.call_id
     assert call_id is not None, "a managed call has its exact call identity"
+    if call.tool.function.require_explicit_approval:
+        return False, "This tool requires explicit in-turn approval and cannot run as a job."
     name = call.tool.function.name
     # Only the approval policy gates a call that asks as its job; a tool's own confirmation keeps pausing the reply.
     tool = ToolExecution(
@@ -169,6 +174,7 @@ async def _decide(
         entity_name=owner.recipient,
         grant_operation=timed_grant_operation(config, tool, call, runtime_paths=runtime_paths),
         response_event_id=response_event_id,
+        explicit_confirmation=tool.approval_type == EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
     )
     return decision.status == "approved", decision.reason
 

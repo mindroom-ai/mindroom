@@ -124,12 +124,17 @@ def bind_response_owner(
     if (existing := lifetime.owner) is not None:
         existing.bind_catalog(catalog, context=context_documents)
         return existing
+    expected_target = runtime.resolve_worker_target()
     if not sandbox_only and (
-        problems := minimal_shell_problems(runtime.config, runtime.runtime_paths, runtime.agent_name)
+        problems := minimal_shell_problems(
+            runtime.config,
+            runtime.runtime_paths,
+            runtime.agent_name,
+            worker_target=expected_target,
+        )
     ):
         # Check that Bash can reach MindRoom before any grant exists.
         raise RuntimeError(" ".join(problems))
-    expected_target = runtime.resolve_worker_target()
     if sandbox_only and (expected_target.placement is None or expected_target.placement.sandbox is None):
         msg = "Sandboxed minimal subagent requires an active sandbox placement"
         raise RuntimeError(msg)

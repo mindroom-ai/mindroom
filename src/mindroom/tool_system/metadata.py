@@ -72,7 +72,14 @@ def _build_managed_tool_init_kwargs(
     execution_identity = worker_target.execution_identity if worker_target is not None else None
     agent_name = worker_target.routing_agent_name if worker_target is not None else None
     saved_outputs = (
-        (SharedDirectoryRoot(path=saved_output_dir, writable=False, label="the saved tool outputs directory"),)
+        (
+            SharedDirectoryRoot(
+                path=saved_output_dir,
+                writable=False,
+                label="the saved tool outputs directory",
+                workspace_child=True,
+            ),
+        )
         if saved_output_dir
         else ()
     )
@@ -181,6 +188,7 @@ def get_tool_by_name(
     ``workspace_in_worker`` says whether the agent's workspace-path tools run in a worker, where attachments are saved;
     None follows the sandbox settings for those tools.
     ``in_sandbox_request`` is set only by the sandbox runner building a toolkit for the request it executes.
+    ``sandbox`` describes that request's isolation, independently of the tool method's arguments.
     """
     tool_name = canonical_tool_name(tool_name)
     factory = tools.factory(tool_name)
@@ -242,6 +250,8 @@ def get_tool_by_name(
         extra_env_passthrough = init_kwargs.get("extra_env_passthrough")
         proxy_tool_init_overrides = dict(settings.tool_init_overrides or {})
         if tool_name == "shell":
+            init_kwargs["runs_in_worker"] = routed
+            init_kwargs["sandbox"] = sandbox
             shell_path_prepend = init_kwargs.get("shell_path_prepend")
             if isinstance(shell_path_prepend, str):
                 proxy_tool_init_overrides["shell_path_prepend"] = shell_path_prepend

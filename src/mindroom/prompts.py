@@ -677,7 +677,8 @@ SUBAGENT_RESTART_CONTINUATION_PROMPT = (
 )
 DELEGATE_BACKGROUND_JOB_INSTRUCTIONS = (
     "Background subagent jobs: child tool approval pauses only the child's job (waiting neither restarts it nor "
-    "approves tools); cancel an active job before `continue_subagent` to redirect it. "
+    "approves tools). Use `steer_subagent(subagent_id, message)` to redirect or add context to a running child "
+    'without cancelling it. Use `job(action="cancel")` only to abort. '
     "Job ID = one turn; Subagent ID = reusable session."
 )
 

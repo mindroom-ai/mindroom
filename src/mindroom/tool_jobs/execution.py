@@ -22,6 +22,7 @@ from mindroom.background_tasks import run_coroutine_until_complete, wait_for_fut
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
+from mindroom.delegation.state import STEER_SUBAGENT
 from mindroom.failure_text import failure_text
 from mindroom.llm.runs import denial_note_for
 from mindroom.logging_config import get_logger
@@ -137,6 +138,7 @@ def approval_can_run_as_job(function: ToolFunction, toolkit: Toolkit) -> bool:
         # A toolkit that prepares its calls' jobs is asked only once the call has its approval, as any call is.
         isinstance(toolkit, JobTools | SubagentParentTools | WorkflowPeerTools | ManagedJobToolkit)
         or function.controls_run
+        or function.require_explicit_approval
         # Mid-turn compaction acts on the enclosing model loop, never from a detached job.
         or function.registered_toolkit == "compact_context"
         # A connection opened for one run must finish its calls inside that run.
@@ -169,13 +171,21 @@ def wait_mode(
     if (
         isinstance(tool.toolkit, JobTools | SubagentParentTools | WorkflowPeerTools)
         or tool.function.registered_toolkit == "compact_context"
+        or (tool.function.registered_toolkit == "delegate" and tool.function.name == STEER_SUBAGENT)
         or _is_background_job_excluded(tool, context)
         # A connection opened for one run must finish its calls inside that run.
         or requires_connect(tool.toolkit)
     ):
         return "native"
     # A call a CLI command makes returns to that command, whose own result is what the reply saves.
-    if inline_only or job_owns_execution() or depth > 0 or tool.function.controls_run or cli_dispatch_active():
+    if (
+        inline_only
+        or job_owns_execution()
+        or depth > 0
+        or tool.function.controls_run
+        or tool.function.require_explicit_approval
+        or cli_dispatch_active()
+    ):
         return "inline"
     return "managed"
 
@@ -345,6 +355,9 @@ def _wait_budget(call: ToolCall, *, mode: ToolWaitMode, depth: int, inline_only:
             call.arguments,
             owned_execution=inline_only or job_owns_execution() or depth > 0,
         )
+    if call.function.require_explicit_approval and background_after is not None:
+        msg = f"{BACKGROUND_AFTER} is not supported for tools that require explicit approval"
+        raise ValueError(msg)
     if call.function.controls_run and background_after is not None:
         msg = f"{BACKGROUND_AFTER} is not supported for tools that can stop the current model step"
         raise ValueError(msg)

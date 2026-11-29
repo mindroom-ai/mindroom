@@ -55,7 +55,7 @@ from mindroom.history.tool_pruning import (
 )
 from mindroom.history.types import owner_scope
 from mindroom.hooks import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
-from mindroom.llm.messages import is_queued_notice_message
+from mindroom.llm.messages import is_parent_steering_message, is_queued_notice_message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.lanes import run_session_storage_operation
@@ -708,14 +708,22 @@ def _layout(messages: list[Message], prompt_id: str | None, *, scoped: bool) -> 
         (index for index, message in enumerate(messages) if message.role != "system"),
         len(messages),
     )
-    prompt = _current_prompt(messages[leading:], prompt_id)
+    body = messages[leading:]
+    prompt = _current_prompt(body, prompt_id)
+    exchanges = _exchanges(body)
+    # Assistant messages always head exchanges; tool results can look back without moving a steering update.
+    last_answer = next((i for i in range(len(exchanges) - 1, -1, -1) if exchanges[i][0].role == "assistant"), -1)
     kept: list[Message] = []
     history: list[Message] = []
     folded: list[Message] = []
     previous: str | None = None
-    for exchange in _exchanges(messages[leading:]):
+    for index, exchange in enumerate(exchanges):
         head = exchange[0]
-        if head is prompt or (not head.from_history and (head.is_turn_context or is_queued_notice_message(head))):
+        if (
+            head is prompt
+            or (not head.from_history and (head.is_turn_context or is_queued_notice_message(head)))
+            or (index > last_answer and is_parent_steering_message(head))
+        ):
             kept.extend(exchange)
         elif is_compaction_summary(head) and not head.from_history and not scoped:
             previous = compaction_summary_text(head)
@@ -766,6 +774,7 @@ def _current_prompt(messages: Sequence[Message], prompt_id: str | None) -> Messa
             and not message.is_turn_context
             and not is_compaction_summary(message)
             and not is_queued_notice_message(message)
+            and not is_parent_steering_message(message)
             and not is_own_thread_message(message)
         ),
         None,

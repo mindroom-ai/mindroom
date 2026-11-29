@@ -48,6 +48,7 @@ from mindroom.workflow_runs.models import (
     WorkflowNodeState,
     WorkflowRun,
     WorkflowRunState,
+    display_run_status,
     new_workflow_run_id,
 )
 from mindroom.workflow_runs.nodes import resolve_source
@@ -296,6 +297,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         engine, context = _runtime()
         run = _owned(engine, context, run_id)
         listed = await asyncio.to_thread(engine.store.nodes, run.run_id, light=True)
+        calls = [node for node in listed if node.kind != "group"]
         shown = _NODE_FILTERS[nodes]
         # What each call used, over every time it ran; a call that asked no model has none.
         summary = await asyncio.to_thread(engine.store.usage_summary, run.run_id, attempt=run.attempt)
@@ -303,24 +305,24 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         status: dict[str, Any] = {
             "run_id": run.run_id,
             "title": run.title,
-            "status": run.state.value,
+            "status": display_run_status(run, calls),
             "attempt": run.attempt,
-            "counts": dict(Counter(node.state.value for node in listed)),
+            "counts": dict(Counter(node.state.value for node in calls)),
             "usage": await asyncio.to_thread(run_usage, engine.store, run.run_id, root_summary=summary),
             "waiting": [
                 {"id": f"n{node.seq}", "label": node.label, "waiting_on": node.waiting_on}
-                for node in listed
+                for node in calls
                 if node.state is WorkflowNodeState.WAITING
             ],
             "failed": [
                 {"id": f"n{node.seq}", "label": node.label, "error": node.error}
-                for node in listed
+                for node in calls
                 if node.state in _FAILED
             ],
             "nodes": [
                 _public_node(node) | ({"usage": used[node.key]} if node.key in used else {})
                 for node in listed
-                if node.state in shown
+                if (node.kind != "group" or "child_run_id" in node.links) and node.state in shown
             ],
         }
         if messages:
@@ -370,12 +372,17 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             saved = await asyncio.to_thread(list_saved, workspace)
         except (OSError, ValueError) as exc:
             raise WorkflowRunStoreError(str(exc)) from exc
+        starting_statuses = {
+            run.run_id: display_run_status(run, await asyncio.to_thread(engine.store.nodes, run.run_id, light=True))
+            for run in runs
+            if run.state is WorkflowRunState.STARTING
+        }
         payload = {
             "runs": [
                 {
                     "run_id": run.run_id,
                     "title": run.title,
-                    "status": run.state.value,
+                    "status": starting_statuses.get(run.run_id, run.state.value),
                     "attempt": run.attempt,
                     "created_at": run.created_at,
                     "finished_at": run.finished_at,

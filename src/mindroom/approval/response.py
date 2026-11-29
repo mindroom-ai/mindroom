@@ -25,7 +25,10 @@ from mindroom.message_target import MessageTarget
 from mindroom.tool_approval_grants import grant_operation
 from mindroom.tool_system.events import tool_markers_match_trace
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
+from mindroom.tool_system.tool_function import (
+    EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
+    POLICY_CONFIRMATION_APPROVAL_TYPE,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -151,7 +154,13 @@ async def plan_approval_calls(
         decision, reason = ApprovalDecision.APPROVED, None
         if requires_approval:
             # Read after the awaited policy, so a window that ended meanwhile approves nothing.
-            gate = human_gate(runtime_paths, approver_id=approver_id, room_id=room_id, thread_id=thread_id)
+            gate = human_gate(
+                runtime_paths,
+                approver_id=approver_id,
+                room_id=room_id,
+                thread_id=thread_id,
+                allow_auto_approve_window=tool.approval_type != EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
+            )
             decision, reason = (
                 (None, None)
                 if gate is None
@@ -247,6 +256,7 @@ async def _publish_cards(
             agent_name=call.invoking_agent,
             thread_id=target.resolved_thread_id,
             grant_operation=timed_grant_operation(config, tool, call, tools=tools),
+            explicit_confirmation=tool.approval_type == EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
         )
         if card is None:
             raise RuntimeError(failure_reason)

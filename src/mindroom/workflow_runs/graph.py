@@ -13,7 +13,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from mindroom.redaction import redact_sensitive_text
-from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowNodeState
+from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowNodeState, display_run_status
 from mindroom.workflow_runs.replay import parent_group
 
 if TYPE_CHECKING:
@@ -108,7 +108,7 @@ def graph_meta(
         "agent": run.agent_name,
         "thread_id": run.thread_root_event_id,
         "title": redacted_title(run.title),
-        "status": run.state.value,
+        "status": display_run_status(run, calls),
         "attempt": run.attempt,
         "started_at": _epoch(run.created_at),
         "ended_at": _epoch(run.finished_at) if run.state in TERMINAL_RUN_STATES else None,

@@ -38,7 +38,6 @@ import mindroom.tool_system.placement as placement_module
 import mindroom.tool_system.sandbox_proxy as sandbox_proxy_module
 import mindroom.tool_system.worker_proxy_client as worker_proxy_client_module
 import mindroom.tools  # noqa: F401
-import mindroom.tools.shell as shell_tool_module
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv, bound_agent_cli_shell_env
 from mindroom.api.sandbox_runner_app import app as sandbox_runner_app
 from mindroom.browser.call_limit import browser_request_budget_seconds
@@ -59,8 +58,9 @@ from mindroom.credentials.manager import CredentialsManager, get_runtime_credent
 from mindroom.hooks import HookRegistry
 from mindroom.llm.media import Image
 from mindroom.message_target import MessageTarget
-from mindroom.runtime_env_policy import VENDOR_TELEMETRY_ENV_VALUES
+from mindroom.runtime_env_policy import SHARED_CREDENTIALS_PATH_ENV, VENDOR_TELEMETRY_ENV_VALUES
 from mindroom.shell.background_scope import ShellBackgroundScope, bind_shell_background_scope, shell_background_scope
+from mindroom.shell.environment import shell_subprocess_env
 from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.authoring import Toolkit, tool
@@ -3444,10 +3444,7 @@ def test_shell_subprocess_env_path_passthrough_without_prepend(
     )
 
     runtime_env = dict(shell_execution_runtime_env_values(runtime_paths))
-    assert (
-        shell_tool_module._shell_subprocess_env(runtime_env, call_environment=ToolEnvironment())["PATH"]
-        == "/usr/local/bin:/usr/bin"
-    )
+    assert shell_subprocess_env(runtime_env, call_environment=ToolEnvironment())["PATH"] == "/usr/local/bin:/usr/bin"
 
 
 def test_shell_subprocess_env_prefers_explicit_base_process_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3455,7 +3452,7 @@ def test_shell_subprocess_env_prefers_explicit_base_process_env(monkeypatch: pyt
     monkeypatch.setenv("PATH", "/runner/bin")
     monkeypatch.setenv("HOME", "/runner-home")
 
-    env = shell_tool_module._shell_subprocess_env(
+    env = shell_subprocess_env(
         {},
         call_environment=ToolEnvironment(),
         base_process_env={"PATH": "/request/bin", "HOME": "/request-home"},
@@ -3469,7 +3466,7 @@ def test_shell_subprocess_env_forces_vendor_telemetry_over_runtime_env() -> None
     """Shell subprocesses should not let request-scoped env re-enable vendor telemetry."""
     runtime_env = dict.fromkeys(VENDOR_TELEMETRY_ENV_VALUES, "enabled")
 
-    env = shell_tool_module._shell_subprocess_env(runtime_env, call_environment=ToolEnvironment())
+    env = shell_subprocess_env(runtime_env, call_environment=ToolEnvironment())
 
     for name, value in VENDOR_TELEMETRY_ENV_VALUES.items():
         assert env[name] == value
@@ -3491,7 +3488,7 @@ def test_subprocess_env_for_request_forces_vendor_telemetry_over_execution_env()
 
 def test_shell_subprocess_env_preserves_workspace_home_contract_names() -> None:
     """Workspace-home env names should survive into the shell command process."""
-    env = shell_tool_module._shell_subprocess_env(
+    env = shell_subprocess_env(
         {
             "HOME": "/env-home",
             "MINDROOM_AGENT_WORKSPACE": "/env-agent-workspace",
@@ -3533,7 +3530,7 @@ def test_shell_subprocess_env_preserves_workspace_home_contract_names() -> None:
 
 def test_shell_subprocess_env_prefers_runtime_env_when_no_workspace_contract() -> None:
     """Direct shell runtime env should not be overwritten by ordinary process env."""
-    env = shell_tool_module._shell_subprocess_env(
+    env = shell_subprocess_env(
         {
             "HOME": "/runtime-home",
             "XDG_CONFIG_HOME": "/runtime-config",
@@ -3812,12 +3809,19 @@ async def test_proxy_forwards_configured_shell_execution_env_only_for_execution_
         {
             "extra_env_passthrough": "GITEA_*",
             "shell_path_prepend": "/opt/custom/bin",
+            "local_sandbox_network": "full",
         },
         credentials_manager=credentials_manager,
         worker_target=None,
     )
 
-    shell_tool = get_tool_by_name("shell", runtime_paths, worker_target=None, tools=builtin_tool_registry())
+    shell_tool = get_tool_by_name(
+        "shell",
+        runtime_paths,
+        worker_target=None,
+        tools=builtin_tool_registry(),
+        tool_config_overrides={"local_sandbox": "read_only"},
+    )
     shell_entrypoint = _offered_entrypoint(shell_tool, "run_shell_command")
     result = await shell_entrypoint(["bash", "-lc", "printf '%s' \"$TEST_EXECUTION_ENV\""])
 
@@ -3827,6 +3831,7 @@ async def test_proxy_forwards_configured_shell_execution_env_only_for_execution_
         "shell_path_prepend": "/opt/custom/bin",
     }
     assert captured["json"]["lease_id"] == "lease-123"
+    assert captured["json"]["tool_config_overrides"] == {}
     assert captured["json"]["extra_env_passthrough"] == "GITEA_*"
     assert captured["json"]["tool_init_overrides"]["shell_path_prepend"] == "/opt/custom/bin"
     assert "TEST_EXECUTION_ENV" not in captured["json"]["execution_env"]
@@ -3874,21 +3879,29 @@ async def test_proxy_shell_extra_env_passthrough_survives_sandbox_runner_rebuild
         worker_target=None,
     )
 
-    # The runner has its own config and storage; settings travel through the lease, not primary paths or .env.
+    # Passthrough comes from the lease; the runner mirror may still carry a primary-only sandbox field.
     runner_config = tmp_path / "runner" / "config.yaml"
     runner_config.parent.mkdir()
     runner_config.write_text(config_path.read_text(encoding="utf-8"), encoding="utf-8")
     runner_runtime_paths = resolve_runtime_paths(
         config_path=runner_config,
         storage_path=tmp_path / "runner-storage",
-        process_env=dict(os.environ),
+        process_env={**os.environ, SHARED_CREDENTIALS_PATH_ENV: str(tmp_path / "runner-shared-credentials")},
     )
+    mirror = get_runtime_credentials_manager(runner_runtime_paths).shared_manager()
+    mirror.save_credentials("shell", {"local_sandbox_network": "full"})
     monkeypatch.setattr(
         "mindroom.tool_system.sandbox_proxy.httpx.Client",
         _recording_client_class(responder=_runner_routes_responder(runner_runtime_paths)),
     )
 
-    shell_tool = get_tool_by_name("shell", runtime_paths, worker_target=None, tools=builtin_tool_registry())
+    shell_tool = get_tool_by_name(
+        "shell",
+        runtime_paths,
+        worker_target=None,
+        tools=builtin_tool_registry(),
+        tool_config_overrides={"local_sandbox": "read_only"},
+    )
     shell_entrypoint = _offered_entrypoint(shell_tool, "run_shell_command")
     result = await shell_entrypoint(
         ["bash", "-lc", 'printf "%s" "$GITEA_TOKEN|$TEST_EXECUTION_ENV|$MINDROOM_CONFIG_PATH|$MINDROOM_STORAGE_PATH"'],

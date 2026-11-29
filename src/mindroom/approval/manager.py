@@ -260,6 +260,7 @@ class ApprovalManager:
         agent_name: str,
         thread_id: str | None,
         grant_operation: ApprovalOperation | None,
+        explicit_confirmation: bool = False,
     ) -> ApprovalCardReservation | None:
         """Prepare the frozen card payload of one paused-reply call without creating delivery debt."""
         return await self._prepare_approval_card(
@@ -274,8 +275,9 @@ class ApprovalManager:
             requester_id=requester_id,
             approver_user_id=approver_user_id,
             expires_at_ns=expires_at_ns,
-            grant_operation=grant_operation,
+            grant_operation=None if explicit_confirmation else grant_operation,
             target_fields={
+                **({"explicit_confirmation": True} if explicit_confirmation else {}),
                 "continuation_id": continuation_id,
                 "continuation_generation": continuation_generation,
                 "tool_call_id": tool_call_id,
@@ -304,11 +306,13 @@ class ApprovalManager:
         entity_name: str | None = None,
         grant_operation: ApprovalOperation | None = None,
         response_event_id: str | None = None,
+        explicit_confirmation: bool = False,
     ) -> BackgroundApprovalDecision:
         """Publish and await one durable exact-call background approval.
 
         With a grant operation, the card offers timed approvals scoped like a paused reply's to the conversation
         of ``entity_name``, and an active grant of that scope approves the call without a card.
+        ``explicit_confirmation`` excludes the card from both timed grants and auto-approve window sweeps.
         ``response_event_id`` names the reply event whose tool call the card gates, as a paused reply's card does.
         """
         cards = self.cards
@@ -318,7 +322,7 @@ class ApprovalManager:
         expires_at_ns = time.time_ns() + max(0, round(timeout_seconds * 1_000_000_000))
         grant_scope = (
             None
-            if grant_operation is None or entity_name is None
+            if explicit_confirmation or grant_operation is None or entity_name is None
             else self._grant_scope(
                 room_id=room_id,
                 thread_id=thread_id,
@@ -344,6 +348,7 @@ class ApprovalManager:
             grant_operation=grant_operation,
             target_fields={
                 "approval_target": "background_script",
+                **({"explicit_confirmation": True} if explicit_confirmation else {}),
                 "background_run_id": origin.run_id,
                 "background_call_id": origin.call_id,
                 **({} if response_event_id is None else {"response_event_id": response_event_id}),
@@ -1029,12 +1034,13 @@ class ApprovalManager:
         thread_id: str | None,
         approver_user_id: str,
     ) -> tuple[str, ...]:
-        """Return the unexpired, unanswered, approvable cards one approver has in one conversation, scheduled calls aside."""
+        """Return the unanswered cards eligible for an auto-approve window sweep in this conversation."""
         return tuple(
             [
                 cast("str", card.card_event_id)
                 async for card in self._waiting_cards(room_id)
                 if card.owner_kind != "scheduled"
+                and not card.explicit_confirmation
                 and card.thread_id == thread_id
                 and card.approver_user_id == approver_user_id
                 and card.approvable

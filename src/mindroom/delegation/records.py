@@ -51,6 +51,7 @@ type _DelegationEventKind = Literal[
     "tool_result",
     "approval_requested",
     "approval_decision",
+    "parent_steering",
     "error",
     "status",
     "usage",

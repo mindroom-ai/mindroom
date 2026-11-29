@@ -15,12 +15,13 @@ from mindroom.live_frames import workflow as workflow_frames_module
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.matrix.large_messages import fits_one_event
 from mindroom.script_runs.models import ScriptRunState
+from mindroom.script_runs.reasons import PLUGIN_TOOLS_CHANGED
 from mindroom.workflow_runs import view as view_module
 from mindroom.workflow_runs.graph import graph_meta
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.subagent_activity_helpers import make_snapshot
-from tests.workflow_helpers import StackRoom, WorkflowStack, set_run, tool_args, workflow_stack
+from tests.workflow_helpers import NodeFailed, StackRoom, WorkflowStack, set_run, tool_args, workflow_stack
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -33,7 +34,7 @@ _NOW = {"op": "now"}
 @pytest_asyncio.fixture
 async def stack(tmp_path: Path) -> AsyncIterator[WorkflowStack]:
     """The harness with a room, and one started run that has a job and a title."""
-    with workflow_stack(tmp_path, require_approval=()) as stack:
+    with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack:
         stack.show()
         await stack.start(title=_TITLE, job_id="job-1")
         yield stack
@@ -251,12 +252,64 @@ async def test_revoked_access_stops_an_open_frame_stream_without_stopping_other_
 
 
 @pytest.mark.asyncio
-async def test_run_whose_start_was_refused_gets_no_card(stack: WorkflowStack) -> None:
-    """A run that never got an attempt is shown nowhere: its call's failure says why."""
-    refused = stack.reserve(title="Never started")
-    await stack.views.show(refused.run_id)
+async def test_fresh_run_reads_as_starting_but_gets_no_card(stack: WorkflowStack) -> None:
+    """A run with no attempt reads as starting and has no card yet."""
+    fresh = stack.reserve(title="Not started yet")
+    status = json.loads(await stack.call("workflow_read", action="get", run_id=fresh.run_id))
+    listed = json.loads(await stack.call("workflow_read", action="list"))["runs"]
+    meta = graph_meta(fresh, (), {**status["usage"], "projected_cost_usd": 0}, large=False)
+    await stack.views.show(fresh.run_id)
 
+    assert (fresh.state, fresh.attempt, status["counts"]) == (WorkflowRunState.STARTING, 0, {})
+    assert next(row["status"] for row in listed if row["run_id"] == fresh.run_id) == "starting"
+    assert status["status"] == meta["status"] == "starting"
     assert _cards(stack) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_agent", [False, True], ids=["waiting-ask", "running-job-wins"])
+async def test_live_calls_determine_display_status_between_attempts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    with_agent: bool,
+) -> None:
+    """A replay leaves the run starting, but live calls still determine what readers see."""
+    with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack:
+        stack.show()
+        frames = _frames(stack, monkeypatch)
+        await stack.open_jobs()
+        gate = asyncio.Event()
+        try:
+            await stack.start(title=_TITLE)
+            ask = await stack.submit("@0", "ask", {"question": "Continue?"})
+            assert ask.state == "waiting"
+            if with_agent:
+                stack.script_agents(monkeypatch)
+                stack.child_script([Await(gate.wait), *answer("survived replay")])
+                await stack.submit("@1", "agent", {"prompt": "Check the draft."})
+
+            # A plugin reload interrupts the script process, not the work it already handed off.
+            await stack.scripts.end(stack.attempt.run_id, ScriptRunState.INTERRUPTED, reason=PLUGIN_TOOLS_CHANGED)
+            await stack.engine.settle(stack.store.get_run(stack.run_id), replay=True)
+            run, nodes = stack.status(stack.run_id)
+            assert (run.state, run.attempt, nodes[0].state) == (WorkflowRunState.STARTING, 1, WorkflowNodeState.WAITING)
+            if with_agent:
+                assert nodes[1].state is WorkflowNodeState.RUNNING
+                handle = nodes[1].handle
+                assert handle is not None
+                assert handle.kind == "job"
+                assert stack.node_job("@1").status == "running"
+
+            status = json.loads(await stack.call("workflow_read", action="get", run_id=stack.run_id))
+            [listed] = json.loads(await stack.call("workflow_read", action="list"))["runs"]
+            card = await _shown(stack)
+            expected = "running" if with_agent else "waiting"
+            assert status["status"] == listed["status"] == frames[-1][3]["status"] == card["status"] == expected
+            assert stack.store.get_run(stack.run_id).state is WorkflowRunState.STARTING
+            assert (await stack.engine.launch(stack.run_id, stack.context)).attempt == 2
+        finally:
+            gate.set()
+            await stack.close()
 
 
 @pytest.mark.asyncio
@@ -285,7 +338,7 @@ async def test_card_is_edited_on_status_phase_and_waiting_changes_and_else_every
     last = await _shown(stack)
     assert (last["status"], len(_cards(stack))) == ("completed", 4)
     assert last["ended_at"] >= last["started_at"]
-    assert "Stop it" not in _room(stack).events[-1][2]["m.new_content"]["body"]
+    assert _room(stack).events[-1][2]["m.new_content"]["body"] == f'Workflow "{_TITLE}" completed: 2 done.'
     # Nothing changed since: no further edit.
     stack.now += 601
     await _shown(stack)
@@ -312,16 +365,46 @@ async def test_card_of_a_run_that_works_for_72_hours_is_edited_fewer_than_450_ti
 
 
 @pytest.mark.asyncio
-async def test_call_that_a_resume_reused_is_counted_as_cached(stack: WorkflowStack) -> None:
-    """A call whose saved result a later attempt read back is counted as completed and as cached."""
-    await stack.result("@0", "value", _NOW)
+async def test_resumed_fanout_counts_calls_and_reports_handled_failures(stack: WorkflowStack) -> None:
+    """A resumed fan-out counts calls, not groups, and completes with a report even when calls fail."""
+    foreach = {"members": ["/0:a"]}
+    parallel = {"members": ["/0:a/0:p0", "/0:a/0:p1", "/0:a/0:p2"]}
+    await stack.submit("@0", "group", {"op": "foreach"}, foreach)
+    await stack.submit("/0:a@0", "group", {"op": "parallel"}, parallel)
+    await stack.result("/0:a/0:p0@0", "value", _NOW)
     await stack.end_attempt(ScriptRunState.FAILED)
-    await stack.resume(stack.run_id)
-    assert (await stack.submit("@0", "value", _NOW)).cached
+    await stack.resume(stack.run_id, job_id="job-2")
+    await stack.submit("@0", "group", {"op": "foreach"}, foreach)
+    await stack.submit("/0:a@0", "group", {"op": "parallel"}, parallel)
+    assert (await stack.submit("/0:a/0:p0@0", "value", _NOW)).cached
+    with pytest.raises(NodeFailed, match="The counter failed") as tool_error:
+        await stack.result("/0:a/0:p1@0", "tool", tool_args("counter", "fail"))
+    assert tool_error.value.kind == "indeterminate"
+    script_error = await stack.submit("/0:a/0:p2@0", "error", {"type": "ValueError", "message": "missing input"})
+    assert script_error.state == "failed"
     await stack.result("@1", "value", _NOW)
-    counts = (await _shown(stack))["counts"]
+    await _shown(stack)
+    assert _room(stack).events[-1][2]["body"] == (
+        f'Workflow "{_TITLE}" running: 2 done, 0 running, 0 waiting, 2 failed. Stop it with !cancel_job job-2.'
+    )
 
-    assert (counts["completed"], counts["cached"]) == (2, 1)
+    await stack.finish_attempt("the report")
+    card = await _shown(stack)
+    status = json.loads(await stack.call("workflow_read", action="get", run_id=stack.run_id, nodes="all"))
+    assert (status["status"], status["attempt"]) == (card["status"], card["attempt"]) == ("completed", 2)
+    assert {group["kind"] for group in card["graph"]["groups"]} == {"foreach", "parallel"}
+    assert [node["kind"] for node in status["nodes"]] == ["value", "tool", "error", "value"]
+    assert [node["id"] for node in status["failed"]] == ["n4", "n5"]
+    counts = card["counts"]
+    for state in ("queued", "running", "waiting", "completed", "failed", "indeterminate"):
+        assert status["counts"].get(state, 0) == counts[state]
+    assert (counts["completed"], counts["failed"], counts["indeterminate"], counts["cached"]) == (2, 1, 1, 1)
+    assert _room(stack).events[-1][2]["m.new_content"]["body"] == f'Workflow "{_TITLE}" completed: 2 done, 2 failed.'
+    delivery = await stack.engine.delivery(stack.store.get_run(stack.run_id))
+    assert delivery == (
+        '2 calls failed, handled by script (n4, n5); workflow_read(action="get", run_id=..., nodes="failed") shows them.'
+        "\n\nthe report"
+    )
 
 
 @pytest.mark.asyncio

@@ -6,7 +6,7 @@ agent context and is built in ``build_agent_toolkit()``, so it
 has no generic factory.
 """
 
-from mindroom.delegation.state import DELEGATION_FUNCTIONS
+from mindroom.delegation.state import DELEGATE_TOOLKIT_FUNCTIONS
 from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess, ToolMetadata
 from mindroom.tool_system.registration import register_builtin_tool_metadata
 
@@ -15,13 +15,13 @@ register_builtin_tool_metadata(
         name="delegate",
         file_access=ToolFileAccess.NONE,
         display_name="Subagents",
-        description="Start allowed subagents, continue their conversations, and return their results",
+        description="Start, steer, and continue allowed subagents",
         docs_url="https://docs.mindroom.chat/tools/agent-orchestration/#delegate",
         category=ToolCategory.PRODUCTIVITY,
         icon="Users",
         icon_color="text-blue-500",
         config_fields=[],
         dependencies=[],
-        function_names=DELEGATION_FUNCTIONS,
+        function_names=DELEGATE_TOOLKIT_FUNCTIONS,
     ),
 )

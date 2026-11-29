@@ -49,11 +49,18 @@ _LEGACY_RESTART_INTERRUPTION_REASON = (
     "Subagent turn was interrupted by a restart. Send a follow-up to continue its history."
 )
 DELEGATION_FUNCTIONS = (RUN_SUBAGENT, CONTINUE_SUBAGENT)
+STEER_SUBAGENT = "steer_subagent"
+DELEGATE_TOOLKIT_FUNCTIONS = (*DELEGATION_FUNCTIONS, STEER_SUBAGENT)
 
 
 def is_delegation_function(function: ToolFunction) -> bool:
     """Return whether ``function`` is one of the ``delegate`` toolkit's subagent functions."""
     return function.registered_toolkit == "delegate" and function.name in DELEGATION_FUNCTIONS
+
+
+def is_delegate_toolkit_function(function: ToolFunction) -> bool:
+    """Return whether this function belongs to the contextual delegate toolkit."""
+    return function.registered_toolkit == "delegate" and function.name in DELEGATE_TOOLKIT_FUNCTIONS
 
 
 # A child, or its record, in one of these statuses is settled for good; a running or paused one can still advance.
