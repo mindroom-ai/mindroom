@@ -23,7 +23,7 @@ from mindroom.credentials.manager import (
 )
 from mindroom.custom_tools.desktop import DesktopTools, _AppArguments, _LocalArguments, desktop_configuration_for_scope
 from mindroom.delegation.state import SubagentPersona
-from mindroom.desktop.client import DesktopRequestError
+from mindroom.desktop.client import DesktopRequestError, DeviceCapabilitiesCache
 from mindroom.desktop.configuration import DesktopConfigurationStatus, desktop_configuration_state
 from mindroom.desktop.credentials import (
     delete_desktop_credentials,
@@ -213,7 +213,7 @@ async def test_live_requester_and_tool_owner_select_desktop_identity(monkeypatch
     monkeypatch.setattr("mindroom.custom_tools.desktop.get_tool_runtime_context", lambda: context)
     monkeypatch.setattr(
         "mindroom.custom_tools.desktop.desktop_response_router",
-        lambda _client: SimpleNamespace(request=request),
+        lambda _client: _fake_router(request),
     )
     tool = DesktopTools(
         credentials_manager=MagicMock(spec=CredentialsManager),
@@ -311,7 +311,7 @@ async def test_commands_use_one_process_channel_with_monotonic_sequences(monkeyp
     monkeypatch.setattr("mindroom.custom_tools.desktop.get_tool_runtime_context", lambda: context)
     monkeypatch.setattr(
         "mindroom.custom_tools.desktop.desktop_response_router",
-        lambda _client: SimpleNamespace(request=request),
+        lambda _client: _fake_router(request),
     )
     tool = _configured_tool(monkeypatch)
 
@@ -347,7 +347,7 @@ async def test_screenshot_response_becomes_model_visible_image(monkeypatch: pyte
     monkeypatch.setattr("mindroom.custom_tools.desktop.get_tool_runtime_context", lambda: context)
     monkeypatch.setattr(
         "mindroom.custom_tools.desktop.desktop_response_router",
-        lambda _client: SimpleNamespace(request=request),
+        lambda _client: _fake_router(request),
     )
     monkeypatch.setattr(
         "mindroom.custom_tools.desktop.download_encrypted_screenshot",
@@ -388,7 +388,7 @@ async def test_screenshot_can_return_turn_scoped_sendable_attachment(monkeypatch
     monkeypatch.setattr("mindroom.custom_tools.desktop.get_tool_runtime_context", lambda: context)
     monkeypatch.setattr(
         "mindroom.custom_tools.desktop.desktop_response_router",
-        lambda _client: SimpleNamespace(request=AsyncMock(return_value=response)),
+        lambda _client: _fake_router(AsyncMock(return_value=response)),
     )
     monkeypatch.setattr(
         "mindroom.custom_tools.desktop.download_encrypted_screenshot",
@@ -426,7 +426,7 @@ async def test_return_attachment_is_rejected_for_non_screenshot_actions(monkeypa
     )
     monkeypatch.setattr(
         "mindroom.custom_tools.desktop.desktop_response_router",
-        lambda _client: SimpleNamespace(request=request),
+        lambda _client: _fake_router(request),
     )
 
     result = await _configured_tool(monkeypatch).desktop_read(
@@ -454,7 +454,7 @@ async def test_invalid_control_parameters_fail_before_matrix_delivery(monkeypatc
     )
     monkeypatch.setattr(
         "mindroom.custom_tools.desktop.desktop_response_router",
-        lambda _client: SimpleNamespace(request=request),
+        lambda _client: _fake_router(request),
     )
     tool = _configured_tool(monkeypatch)
 
@@ -505,7 +505,7 @@ async def test_launch_app_uses_allowlisted_app_without_a_state_id(monkeypatch: p
     monkeypatch.setattr("mindroom.custom_tools.desktop.get_tool_runtime_context", lambda: context)
     monkeypatch.setattr(
         "mindroom.custom_tools.desktop.desktop_response_router",
-        lambda _client: SimpleNamespace(request=request),
+        lambda _client: _fake_router(request),
     )
     tool = _configured_tool(monkeypatch)
 
@@ -534,7 +534,7 @@ async def test_set_value_can_clear_semantic_field(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr("mindroom.custom_tools.desktop.get_tool_runtime_context", lambda: context)
     monkeypatch.setattr(
         "mindroom.custom_tools.desktop.desktop_response_router",
-        lambda _client: SimpleNamespace(request=request),
+        lambda _client: _fake_router(request),
     )
     tool = _configured_tool(monkeypatch)
 
@@ -574,7 +574,7 @@ async def test_completed_control_without_screenshot_is_partial(monkeypatch: pyte
     monkeypatch.setattr("mindroom.custom_tools.desktop.get_tool_runtime_context", lambda: context)
     monkeypatch.setattr(
         "mindroom.custom_tools.desktop.desktop_response_router",
-        lambda _client: SimpleNamespace(request=request),
+        lambda _client: _fake_router(request),
     )
     tool = _configured_tool(monkeypatch)
 
@@ -613,7 +613,7 @@ async def test_completed_control_with_undecryptable_screenshot_is_partial(monkey
     monkeypatch.setattr("mindroom.custom_tools.desktop.get_tool_runtime_context", lambda: context)
     monkeypatch.setattr(
         "mindroom.custom_tools.desktop.desktop_response_router",
-        lambda _client: SimpleNamespace(request=request),
+        lambda _client: _fake_router(request),
     )
     monkeypatch.setattr(
         "mindroom.custom_tools.desktop.download_encrypted_screenshot",
@@ -662,7 +662,7 @@ async def test_state_with_undecryptable_screenshot_remains_partial(monkeypatch: 
     monkeypatch.setattr("mindroom.custom_tools.desktop.get_tool_runtime_context", lambda: context)
     monkeypatch.setattr(
         "mindroom.custom_tools.desktop.desktop_response_router",
-        lambda _client: SimpleNamespace(request=request),
+        lambda _client: _fake_router(request),
     )
     monkeypatch.setattr(
         "mindroom.custom_tools.desktop.download_encrypted_screenshot",
@@ -698,7 +698,7 @@ async def test_semantic_action_carries_state_scoped_element_index(monkeypatch: p
     monkeypatch.setattr("mindroom.custom_tools.desktop.get_tool_runtime_context", lambda: context)
     monkeypatch.setattr(
         "mindroom.custom_tools.desktop.desktop_response_router",
-        lambda _client: SimpleNamespace(request=request),
+        lambda _client: _fake_router(request),
     )
     monkeypatch.setattr(
         "mindroom.custom_tools.desktop.download_encrypted_screenshot",
@@ -742,7 +742,7 @@ async def test_list_apps_needs_no_screenshot(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr("mindroom.custom_tools.desktop.get_tool_runtime_context", lambda: context)
     monkeypatch.setattr(
         "mindroom.custom_tools.desktop.desktop_response_router",
-        lambda _client: SimpleNamespace(request=request),
+        lambda _client: _fake_router(request),
     )
     tool = _configured_tool(monkeypatch)
 
@@ -772,7 +772,7 @@ async def test_explicit_tree_result_is_success_without_image(monkeypatch: pytest
     monkeypatch.setattr("mindroom.custom_tools.desktop.get_tool_runtime_context", lambda: context)
     monkeypatch.setattr(
         "mindroom.custom_tools.desktop.desktop_response_router",
-        lambda _client: SimpleNamespace(request=request),
+        lambda _client: _fake_router(request),
     )
     tool = _configured_tool(monkeypatch)
     result = await tool.desktop_read("get_app_state", app="com.example.Editor", observation="tree")
@@ -789,7 +789,7 @@ async def test_timeout_returns_identity_for_request_status_recovery(monkeypatch:
     monkeypatch.setattr("mindroom.custom_tools.desktop.get_tool_runtime_context", lambda: context)
     monkeypatch.setattr(
         "mindroom.custom_tools.desktop.desktop_response_router",
-        lambda _client: SimpleNamespace(request=request),
+        lambda _client: _fake_router(request),
     )
     tool = _configured_tool(monkeypatch)
     result = await tool.desktop_read("get_app_state", app="com.example.Editor")
@@ -804,10 +804,23 @@ async def test_timeout_returns_identity_for_request_status_recovery(monkeypatch:
     assert request.await_args.args[1].parameters == {"request_id": "original-request"}
 
 
+def _fake_router(request: AsyncMock) -> SimpleNamespace:
+    """Wrap a mocked request callable with a DeviceCapabilitiesCache matching DesktopResponseRouter."""
+    capabilities = DeviceCapabilitiesCache()
+
+    async def _request(target: object, command: object, *, timeout_seconds: float) -> DesktopResponse:
+        response: DesktopResponse = await request(target, command, timeout_seconds=timeout_seconds)
+        if getattr(command, "action", None) == "status" and response.ok:
+            capabilities.update_from_status(target, response.result)  # type: ignore[arg-type]
+        return response
+
+    return SimpleNamespace(request=_request, capabilities=capabilities)
+
+
 def _route_desktop_requests(monkeypatch: pytest.MonkeyPatch, *responses: DesktopResponse) -> AsyncMock:
     """Send every command to a recorded router returning the given responses in order."""
     request = AsyncMock(side_effect=list(responses))
-    router = SimpleNamespace(request=request)
+    router = _fake_router(request)
     monkeypatch.setattr(
         "mindroom.custom_tools.desktop.get_tool_runtime_context",
         lambda: SimpleNamespace(requester_id="@alice:example.org", agent_name="computer", client=object()),
@@ -1482,8 +1495,8 @@ async def test_request_status_screenshot_failure_is_partial_and_redacts_keys(
     )
     monkeypatch.setattr(
         "mindroom.custom_tools.desktop.desktop_response_router",
-        lambda _client: SimpleNamespace(
-            request=AsyncMock(
+        lambda _client: _fake_router(
+            AsyncMock(
                 return_value=DesktopResponse(
                     "query",
                     "s",
@@ -1585,7 +1598,7 @@ async def test_unreadable_scoped_desktop_credentials_fail_closed(
     )
     monkeypatch.setattr(
         "mindroom.custom_tools.desktop.desktop_response_router",
-        lambda _client: SimpleNamespace(request=request),
+        lambda _client: _fake_router(request),
     )
     tool = DesktopTools(credentials_manager=credentials_manager, worker_target=worker_target)
 
@@ -2080,8 +2093,6 @@ async def test_lazy_skew_fallback_retries_once_and_caches_across_turns(
     assert request.await_count == 6
 
     # Shared router.capabilities persists across separate DesktopTools instances (turns).
-    from mindroom.desktop.client import DeviceCapabilitiesCache  # noqa: PLC0415
-
     shared_req = AsyncMock(
         side_effect=[
             DesktopResponse("sh1", "s", False, error="Desktop observation must be tree, screenshot, or both."),
@@ -2089,7 +2100,7 @@ async def test_lazy_skew_fallback_retries_once_and_caches_across_turns(
             DesktopResponse("sh3", "s", True, result=ok_both, screenshot=MEDIA),
         ],
     )
-    shared_router = SimpleNamespace(request=shared_req, capabilities=DeviceCapabilitiesCache())
+    shared_router = _fake_router(shared_req)
     monkeypatch.setattr("mindroom.custom_tools.desktop.desktop_response_router", lambda _client: shared_router)
     turn1, turn2 = _configured_tool(monkeypatch), _configured_tool(monkeypatch)
     assert (

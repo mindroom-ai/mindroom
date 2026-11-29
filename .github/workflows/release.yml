@@ -102,7 +102,6 @@ jobs:
     outputs:
       superseded: ${{ steps.appcast-metadata.outputs.superseded }}
       desktop_helper_sha256: ${{ steps.package-helper.outputs.sha256 }}
-      desktop_helper_changed: ${{ steps.desktop-helper-changes.outputs.changed }}
     steps:
       # Short-lived token from the mindroom-release-bot GitHub App; minted first
       # so a misconfigured app fails the job before the expensive notarized build.
@@ -194,22 +193,6 @@ jobs:
             dist/macos/MindRoom-Desktop-Helper-arm64.tar.gz \
             dist/macos/MindRoom-Desktop-Helper-arm64.tar.gz.sha256 \
             --clobber
-      - name: Check desktop helper changes
-        id: desktop-helper-changes
-        env:
-          TAG_NAME: ${{ inputs.release_ref }}
-        run: |
-          PREV_TAG=$(git describe --tags --abbrev=0 --match 'v*' --exclude "$TAG_NAME" HEAD^ 2>/dev/null || true)
-          if [[ -z "$PREV_TAG" ]]; then
-            echo "No previous release tag found before ${TAG_NAME}; desktop helper pin sync needed."
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          elif ! git diff --quiet "$PREV_TAG" HEAD -- src/mindroom/desktop/ macos/ ':!macos/appcast.xml'; then
-            echo "Desktop helper files changed between ${PREV_TAG} and ${TAG_NAME}; desktop helper pin sync needed."
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "No desktop helper file changes between ${PREV_TAG} and ${TAG_NAME}; skipping desktop helper pin sync."
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          fi
       - name: Update Sparkle appcast
         env:
           GH_TOKEN: ${{ github.token }}
@@ -400,9 +383,7 @@ jobs:
   sync_mindroom_chat_desktop_helper:
     name: Trigger mindroom-chat desktop helper pin sync
     needs: build_macos_app
-    if: >-
-      needs.build_macos_app.outputs.superseded != 'true' &&
-      needs.build_macos_app.outputs.desktop_helper_changed == 'true'
+    if: needs.build_macos_app.outputs.superseded != 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read

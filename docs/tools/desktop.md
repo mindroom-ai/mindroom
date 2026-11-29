@@ -417,7 +417,7 @@ tool_approval:
       action: require_approval
 ```
 
-To keep low-risk navigation immediate while still gating clicks, typing, and value edits (fail-closed allowlist), place an `auto_approve` rule before the fallback `desktop_control` rule:
+To keep low-risk navigation immediate while still gating clicks, typing, and value edits (fail-closed allowlist; `launch_app` is still restricted to locally allowlisted apps unless [full control](#full-control) is active), place an `auto_approve` rule before the fallback `desktop_control` rule:
 
 ```yaml
 tool_approval:

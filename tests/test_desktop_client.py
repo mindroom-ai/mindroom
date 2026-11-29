@@ -532,7 +532,6 @@ def test_capabilities_cache_ttl_lru_status_parsing_and_unsupported_merging() -> 
         observation_modes=frozenset({"tree", "screenshot", "both"}),
         max_settle_ms=0,
         version=None,
-        durable_commands=True,
         recorded_at=100.0,
     )
 
@@ -542,7 +541,6 @@ def test_capabilities_cache_ttl_lru_status_parsing_and_unsupported_merging() -> 
         observation_modes=frozenset({"both"}),
         max_settle_ms=0,
         version="2026.9.1",
-        durable_commands=None,
         recorded_at=100.0,
     )
 
@@ -628,9 +626,8 @@ async def test_router_refreshes_device_capabilities_on_status_response(monkeypat
     await t2
     upgraded = router.capabilities.get(TARGET)
     assert upgraded is not None
-    assert (upgraded.observation_modes, upgraded.max_settle_ms, upgraded.version, upgraded.durable_commands) == (
+    assert (upgraded.observation_modes, upgraded.max_settle_ms, upgraded.version) == (
         frozenset({"tree", "screenshot", "both", "none"}),
         2000,
         "2026.11.751",
-        True,
     )

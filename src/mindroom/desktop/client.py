@@ -102,7 +102,6 @@ class DeviceCapabilities:
     observation_modes: frozenset[str] | None = None
     max_settle_ms: int | None = None
     version: str | None = None
-    durable_commands: bool | None = None
     recorded_at: float = 0.0
 
 
@@ -157,7 +156,6 @@ class DeviceCapabilitiesCache:
         raw_modes = bridge.get("observation_modes")
         raw_settle = bridge.get("max_settle_ms")
         raw_version = bridge.get("version")
-        raw_durable = bridge.get("durable_commands")
         return self.set(
             target,
             DeviceCapabilities(
@@ -172,7 +170,6 @@ class DeviceCapabilitiesCache:
                     else 0
                 ),
                 version=raw_version if isinstance(raw_version, str) and raw_version else None,
-                durable_commands=raw_durable if isinstance(raw_durable, bool) else None,
             ),
         )
 
@@ -201,7 +198,6 @@ class DeviceCapabilitiesCache:
                     else (max_settle_ms if prev_settle is None else min(prev_settle, max_settle_ms))
                 ),
                 version=existing.version if existing is not None else None,
-                durable_commands=existing.durable_commands if existing is not None else None,
             ),
         )
 

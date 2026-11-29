@@ -16,12 +16,7 @@ from mindroom.custom_tools.desktop_attachment import (
 )
 from mindroom.custom_tools.desktop_shell import desktop_setup_error, run_desktop_shell_command
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
-from mindroom.desktop.client import (
-    DesktopRequestError,
-    DeviceCapabilities,
-    DeviceCapabilitiesCache,
-    desktop_response_router,
-)
+from mindroom.desktop.client import DesktopRequestError, desktop_response_router
 from mindroom.desktop.configuration import (
     DesktopConfigurationState,
     DesktopConfigurationStatus,
@@ -57,6 +52,7 @@ from mindroom.tool_system.worker_routing import ResolvedWorkerTarget  # noqa: TC
 if TYPE_CHECKING:
     import nio
 
+    from mindroom.desktop.client import DeviceCapabilities
     from mindroom.matrix.olm_to_device import PinnedMatrixDevice
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
@@ -249,7 +245,6 @@ class DesktopTools(Toolkit):
         self._worker_target = worker_target
         self._command_session_id = uuid4().hex
         self._command_sequences = count()
-        self._fallback_capabilities = DeviceCapabilitiesCache()
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
         """Close run_desktop_shell's parameters schema."""
@@ -490,7 +485,7 @@ class DesktopTools(Toolkit):
         timeout_seconds: float,
     ) -> tuple[DesktopResponse, DesktopObservationMode, int, str | None]:
         router = desktop_response_router(client)
-        capabilities_cache = self._capabilities_cache(router)
+        capabilities_cache = router.capabilities
         cached_caps = capabilities_cache.get(target)
         effective_mode, effective_settle_ms, downgraded_flags = _apply_capability_downgrade(
             action,
@@ -533,8 +528,6 @@ class DesktopTools(Toolkit):
                 effective_mode, effective_settle_ms = retry_mode, retry_settle_ms
                 downgraded_flags = (*downgraded_flags, *retry_flags)
                 response = await _send(effective_mode, effective_settle_ms)
-        if action == "status" and response.ok:
-            capabilities_cache.update_from_status(target, response.result)
         active_caps = cached_caps or capabilities_cache.get(target)
         notice = (
             _downgrade_notice(downgraded_flags, helper_version=active_caps.version if active_caps else None)
@@ -542,10 +535,6 @@ class DesktopTools(Toolkit):
             else None
         )
         return response, effective_mode, effective_settle_ms, notice
-
-    def _capabilities_cache(self, router: object) -> DeviceCapabilitiesCache:
-        cache = getattr(router, "capabilities", None)
-        return cache if isinstance(cache, DeviceCapabilitiesCache) else self._fallback_capabilities
 
     def _credential_scope(self, context: ToolRuntimeContext | None) -> tuple[str, str] | None:
         return desktop_credential_scope(context, self._worker_target)
