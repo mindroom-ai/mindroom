@@ -32,7 +32,7 @@ _PAIRING_V1_VERSION = 1
 _MIN_PAIRING_NONCE_CHARS = 16
 MAX_COMMAND_TTL_MS = 120_000
 MAX_SETTLE_MS = 2_000
-_MAX_WINDOW_ID = 0xFFFFFFFF
+MAX_WINDOW_ID = 0xFFFFFFFF
 MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024
 MAX_SHELL_OUTPUT_BYTES = 10 * 1024 * 1024
 SHELL_OUTPUT_MIME_TYPE = "text/plain"
@@ -174,7 +174,7 @@ def desktop_window_id(
             msg = "Desktop window_id must be a positive integer."
             raise DesktopProtocolError(msg)
         return None
-    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= _MAX_WINDOW_ID:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_WINDOW_ID:
         msg = "Desktop window_id must be a positive integer."
         raise DesktopProtocolError(msg)
     if action not in {"get_app_state", "screenshot"}:
@@ -829,6 +829,7 @@ __all__ = [
     "MAX_SCREENSHOT_BYTES",
     "MAX_SETTLE_MS",
     "MAX_SHELL_OUTPUT_BYTES",
+    "MAX_WINDOW_ID",
     "MEDIA_MAX_BYTES",
     "SHELL_OUTPUT_MIME_TYPE",
     "DesktopAction",

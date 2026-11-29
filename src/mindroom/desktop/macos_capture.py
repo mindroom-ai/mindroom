@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 _CAPTURE_TIMEOUT_SECONDS = 5.0
-_XPC_PANEL_SERVICE_BUNDLE_ID = "com.apple.appkit.xpc.openAndSavePanelService"
+XPC_PANEL_SERVICE_BUNDLE_ID = "com.apple.appkit.xpc.openAndSavePanelService"
 
 
 class MacOSCaptureError(RuntimeError):
@@ -82,10 +82,16 @@ def _rect(frame: Any) -> DesktopRect:
 
 def _is_xpc_panel_application(owning_app: Any) -> bool:
     bundle_id_getter = getattr(owning_app, "bundleIdentifier", None)
-    if callable(bundle_id_getter) and bundle_id_getter() == _XPC_PANEL_SERVICE_BUNDLE_ID:
-        return True
-    app_name_getter = getattr(owning_app, "applicationName", None)
-    return callable(app_name_getter) and app_name_getter() == _XPC_PANEL_SERVICE_BUNDLE_ID
+    return callable(bundle_id_getter) and bundle_id_getter() == XPC_PANEL_SERVICE_BUNDLE_ID
+
+
+def _rect_contained(inner: DesktopRect, outer: DesktopRect) -> bool:
+    return (
+        inner.x >= outer.x
+        and inner.y >= outer.y
+        and inner.x + inner.width <= outer.x + outer.width
+        and inner.y + inner.height <= outer.y + outer.height
+    )
 
 
 def _image(
@@ -172,7 +178,7 @@ def capture_window(
     process_id: int,
     region: DesktopRect,
     *,
-    include_child_windows: bool = False,
+    attached_sheet_rects: tuple[DesktopRect, ...] = (),
     allow_xpc_panel: bool = False,
 ) -> object:
     """Capture only the SCWindow matching the already validated CG window, including occluded or off-Space windows."""
@@ -202,6 +208,9 @@ def capture_window(
         ):
             msg = "ScreenCaptureKit window bounds changed; request fresh app state."
             raise MacOSCaptureError(msg)
+        include_child_windows = bool(attached_sheet_rects) and all(
+            _rect_contained(sheet_rect, region) for sheet_rect in attached_sheet_rects
+        )
         return _image(
             framework,
             content_filter,

@@ -1428,11 +1428,10 @@ def test_mac_window_title_exposure_and_fallback_drift_guard(monkeypatch: pytest.
         backend.prepare_fallback(state.app_id, state.state_id, allow_window_fallback=True)
     assert state.state_id not in backend._states
 
-    # prepare_capture and prepare_keyboard also catch title drift.
+    # Plain screenshot capture allows dynamic titles (timers, unread counts, Terminal) without failing.
     state_cap = backend.get_app_state("com.example.Editor", include_elements=False)
-    services.attributes["window-1"]["title"] = "Billing - Brave"
-    with pytest.raises(AccessibilityWindowChangedError, match=r"window title changed.*before capture"):
-        backend.prepare_capture(state_cap.app_id, state_cap.state_id)
+    services.attributes["window-1"]["title"] = "Billing (2) - Brave"
+    assert backend.prepare_capture(state_cap.app_id, state_cap.state_id).state == state_cap
 
     state_kb = backend.get_app_state("com.example.Editor", include_elements=False)
     kb = backend.prepare_keyboard(state_kb.app_id, state_kb.state_id, allow_window_fallback=True)
@@ -1514,12 +1513,12 @@ def test_mac_attached_sheets_discovered_prioritized_actionable_and_tracked(
     confirm_el = next(el for el in state.elements if el.name == "Confirm Save")
     filename_el = next(el for el in state.elements if el.name == "Save As:")
 
-    # Capture reports attached sheet + XPC panel eligibility; element_for_action accepts sheet-bounded controls.
+    # Capture reports attached sheet rects + XPC panel eligibility; element_for_action accepts sheet-bounded controls.
     capture = backend.prepare_capture(state.app_id, state.state_id)
-    assert (capture.window_id, capture.has_attached_sheet, capture.allow_xpc_panel) == (101, True, True)
-    action_target = backend.element_for_action(state.app_id, state.state_id, confirm_el.index)
-    assert action_target.element.name == "Confirm Save"
-    assert action_target.allow_xpc_panel is True
+    assert capture.window_id == 101
+    assert capture.attached_sheet_rects == (DesktopRect(10, 20, 900, 650),)
+    assert capture.allow_xpc_panel is True
+    assert backend.element_for_action(state.app_id, state.state_id, confirm_el.index).element.name == "Confirm Save"
 
     backend.set_value(state.app_id, state.state_id, filename_el.index, "report.pdf")
     assert services.attributes["filename-field"]["value"] == "report.pdf"
@@ -1531,11 +1530,16 @@ def test_mac_attached_sheets_discovered_prioritized_actionable_and_tracked(
     with pytest.raises(AccessibilityWindowChangedError, match="window sheet changed"):
         backend.prepare_capture(state.app_id, state.state_id)
 
-    # Focused standalone AXDialog/AXSheet also enables allow_xpc_panel when window_id resolves.
+    # Plain AXDialog owned by the app PID does NOT enable allow_xpc_panel; out-of-process AX PID does.
     services.attributes["window-1"]["subrole"] = "AXDialog"
     dialog_state = backend.get_app_state("com.example.Editor", include_elements=False)
     dialog_capture = backend.prepare_capture(dialog_state.app_id, dialog_state.state_id)
-    assert (dialog_capture.has_attached_sheet, dialog_capture.allow_xpc_panel) == (False, True)
+    assert (dialog_capture.attached_sheet_rects, dialog_capture.allow_xpc_panel) == ((), False)
+
+    services.AXUIElementGetPid = lambda _ref, _unused: (0, 777)
+    xpc_state = backend.get_app_state("com.example.Editor", include_elements=False)
+    xpc_capture = backend.prepare_capture(xpc_state.app_id, xpc_state.state_id)
+    assert (xpc_capture.attached_sheet_rects, xpc_capture.allow_xpc_panel) == ((), True)
 
 
 def test_mac_multi_window_listing_selection_and_pinning(monkeypatch: pytest.MonkeyPatch) -> None:

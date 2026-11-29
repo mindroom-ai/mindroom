@@ -3055,7 +3055,7 @@ async def test_oversized_ax_state_fits_inline_and_drops_unreturned_elements(
     )
     state_seq = iter(f"big-state-{n}" for n in range(1, 5))
     provider = FakeProvider()
-    provider.get_app_state = lambda _app_id, *, include_elements=True: AccessibilityState(  # type: ignore[method-assign]
+    provider.get_app_state = lambda _app_id, *, include_elements=True, **_kw: AccessibilityState(  # type: ignore[method-assign]
         next(state_seq),
         APP_ID,
         "Editor",
@@ -3390,8 +3390,14 @@ async def test_wire_trimmed_screenshot_backed_click_succeeds_after_unrelated_ax_
         }
 
     class _MacBackedProvider(FakeProvider):
-        def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
-            return backend.get_app_state(app_id, include_elements=include_elements)
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            window_id: int | None = None,
+        ) -> AccessibilityState:
+            return backend.get_app_state(app_id, include_elements=include_elements, window_id=window_id)
 
         def click(
             self,
@@ -3606,9 +3612,15 @@ async def test_chained_observation_none_and_settle_ms_sequence(transport: AsyncM
     timeline: list[tuple[str, object]] = []
 
     class _TimelineProvider(FakeProvider):
-        def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            window_id: int | None = None,
+        ) -> AccessibilityState:
             timeline.append(("get_app_state", app_id))
-            return super().get_app_state(app_id, include_elements=include_elements)
+            return super().get_app_state(app_id, include_elements=include_elements, window_id=window_id)
 
         def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
             timeline.append(("screenshot", state_id))
@@ -3786,9 +3798,15 @@ async def test_launch_app_with_observation_none_invalidates_prior_state_id(
     _install_fake_appkit(monkeypatch)
 
     class _BackendBackedProvider(FakeProvider):
-        def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            window_id: int | None = None,
+        ) -> AccessibilityState:
             self.calls.append(("get_app_state", app_id))
-            return backend.get_app_state(app_id, include_elements=include_elements)
+            return backend.get_app_state(app_id, include_elements=include_elements, window_id=window_id)
 
         def launch_app(self, app_id: str) -> None:
             self.calls.append(("launch_app", app_id))
@@ -4006,11 +4024,12 @@ async def test_bridge_window_id_selection_pinning_and_fallback_when_closed(trans
     s2 = reply2.result["state"]["state_id"]
     assert provider.window_id_calls == [202, 202]
 
-    # When the pinned window closes after an action, follow-up falls back cleanly to the remaining active window.
+    # When the pinned window closes after an action, follow-up falls back to the active window with a concise warning.
     provider.closed_window_ids.add(202)
     await _send(bridge, "click_element", 6, app=APP_ID, state_id=s2, element_index=0)
     reply3 = _response(transport)
     assert reply3.ok is True
     assert "window_id" not in reply3.result["state"]
+    assert "Pinned window 202 closed" in str(reply3.result.get("warning", ""))
     assert provider.window_id_calls == [202, 202, None]
     bridge.close()
