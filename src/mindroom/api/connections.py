@@ -545,7 +545,7 @@ async def _consent_group_members(
     """
     runtime_paths = context.user.runtime_paths
     members: list[OAuthProvider] = []
-    lead_client_endpoints: tuple[str, str, str] | None = None
+    lead_client_endpoints: tuple[str, str, str, bool] | None = None
     for service in agent.services:
         provider = context.providers[service.provider]
         if (
@@ -563,10 +563,16 @@ async def _consent_group_members(
         view = oauth.personal_connection_view(status, can_manage=True)
         if not view.can_connect or view.connected or view.reset_required:
             continue
-        client = await asyncio.to_thread(provider.client_config, runtime_paths)
-        if client is None:
+        endpoints = await provider.runtime_endpoints(runtime_paths)
+        resolution = await asyncio.to_thread(provider.client_config_resolution, runtime_paths)
+        if resolution is None:
             continue
-        client_endpoints = (client.client_id, provider.authorization_url, provider.token_url)
+        client_endpoints = (
+            resolution.config.client_id,
+            endpoints.authorization_url,
+            endpoints.token_url,
+            resolution.platform_relayed,
+        )
         if lead_client_endpoints is None:
             lead_client_endpoints = client_endpoints
         if client_endpoints == lead_client_endpoints:

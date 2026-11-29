@@ -264,16 +264,23 @@ def test_register_agent_flow_until_revoked(tmp_path: Path, monkeypatch: pytest.M
         assert register_calls == [agent_username]
 
 
-def test_paired_client_fetches_google_oauth_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Only an authenticated paired runtime receives the installed-app client."""
+@pytest.mark.parametrize("allowed", [None, "", "google_calendar, google_docs"])
+def test_paired_client_fetches_google_oauth_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    allowed: str | None,
+) -> None:
+    """Only a paired runtime receives the client; the allowlist is optional, not default-empty."""
     _patch_openid_auth(monkeypatch)
-    app = provisioning.create_app(
-        _service_config(
-            tmp_path / "state.sqlite3",
-            google_oauth_client_id="google-client-id",
-            google_oauth_client_secret="google-client-secret",  # noqa: S106
-        ),
-    )
+    monkeypatch.setenv("MATRIX_REGISTRATION_TOKEN", "server-secret-token")
+    monkeypatch.setenv("MINDROOM_PROVISIONING_STATE_PATH", str(tmp_path / "state.sqlite3"))
+    monkeypatch.setenv("MINDROOM_GOOGLE_OAUTH_CLIENT_ID", "google-client-id")
+    monkeypatch.setenv("MINDROOM_GOOGLE_OAUTH_CLIENT_SECRET", "google-client-secret")
+    if allowed is None:
+        monkeypatch.delenv("MINDROOM_GOOGLE_OAUTH_ALLOWED_PROVIDERS", raising=False)
+    else:
+        monkeypatch.setenv("MINDROOM_GOOGLE_OAUTH_ALLOWED_PROVIDERS", allowed)
+    app = provisioning.create_app(provisioning._load_service_config_from_env())
 
     with TestClient(app) as client:
         complete = _pair_local_client(client)
@@ -289,10 +296,13 @@ def test_paired_client_fetches_google_oauth_client(tmp_path: Path, monkeypatch: 
     assert missing_auth.status_code == 401
     assert response.status_code == 200
     assert response.headers["Cache-Control"] == "no-store"
-    assert response.json() == {
+    expected = {
         "client_id": "google-client-id",
         "client_secret": "google-client-secret",
     }
+    if allowed is not None:
+        expected["allowed_providers"] = [part.strip() for part in allowed.split(",") if part.strip()]
+    assert response.json() == expected
 
 
 def _post_heartbeat(client: TestClient, client_id: str, client_secret: str) -> httpx.Response:

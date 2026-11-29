@@ -667,6 +667,15 @@ class TestCredentialsAPI:
         assert "client_secret is required when client_id changes" in response.json()["detail"]
         assert manager.load_credentials("google_drive_oauth_client") == existing_credentials
 
+    @pytest.mark.parametrize("marker", ["_oauth_platform_relay", "_oauth_client_runtime_bootstrap", "_source"])
+    def test_caller_cannot_submit_bootstrap_markers(self, client: TestClient, marker: str) -> None:
+        """Only the runtime may mark a saved Google client as provisioned."""
+        response = client.post(
+            "/api/credentials/google_oauth_client",
+            json={"credentials": {"client_id": "custom", "client_secret": "custom-secret", marker: True}},
+        )
+        assert response.status_code == 400, response.text
+
     def test_provisioned_oauth_client_config_rejects_redacted_resave(
         self,
         client: TestClient,

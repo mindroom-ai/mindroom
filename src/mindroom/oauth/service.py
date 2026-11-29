@@ -184,9 +184,9 @@ def oauth_public_base_url(runtime_paths: RuntimePaths, provider: OAuthProvider |
         return configured
 
     if provider is not None:
-        client_config = provider.client_config(runtime_paths)
-        if client_config is not None:
-            parsed = urlparse(client_config.redirect_uri)
+        resolution = provider.client_config_resolution(runtime_paths)
+        if resolution is not None and not resolution.platform_relayed:
+            parsed = urlparse(resolution.config.redirect_uri)
             if parsed.scheme and parsed.netloc:
                 return f"{parsed.scheme}://{parsed.netloc}"
 

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, urlparse
 
+import httpx
 import jwt
 import nio
 import pytest
@@ -24,7 +25,8 @@ from mindroom.matrix.state import MatrixState
 from mindroom.oauth import credential_lifecycle
 from mindroom.oauth import registry as oauth_registry
 from mindroom.oauth import service as oauth_service
-from mindroom.oauth.providers import OAuthConsentGroup, OAuthProviderError
+from mindroom.oauth.google import google_oauth_provider
+from mindroom.oauth.providers import OAuthConsentGroup, OAuthProviderError, OAuthRuntimeEndpoints
 from mindroom.personal_agents import _append_personal_agent_roster_entry
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
 from tests.api.conftest import (
@@ -47,10 +49,8 @@ from tests.test_personal_agents_config import _entry as personal_agent_entry
 if TYPE_CHECKING:
     from pathlib import Path
 
-    import httpx
-
     from mindroom.constants import RuntimePaths
-    from mindroom.oauth.providers import OAuthProvider, OAuthRuntimeEndpoints
+    from mindroom.oauth.providers import OAuthProvider
 
 
 @pytest.fixture
@@ -1575,3 +1575,63 @@ def test_group_callback_refuses_another_users_state(google_group_portal: dict[st
     for provider in ("google_drive", "google_sheets"):
         assert _connected(google_group_portal, "bob", "personal", provider) is False
     assert _oauth_callback(google_group_portal, "alice", state).status_code == 200
+
+
+def test_group_connect_separates_different_effective_token_endpoints(
+    google_group_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two services sharing a client ID and static endpoints need not share their runtime endpoints."""
+
+    async def separate_endpoint(provider: OAuthProvider, _paths: RuntimePaths) -> OAuthRuntimeEndpoints:
+        return OAuthRuntimeEndpoints(provider.authorization_url, "https://relay.example.org/token")
+
+    _use_providers(
+        google_group_portal,
+        monkeypatch,
+        _drive(),
+        replace(_sheets(), runtime_bootstrapper=separate_endpoint),
+    )
+    assert _requested_scopes(_group_connect(google_group_portal, "alice")) == {"drive.scope"}
+
+
+def test_relay_connect_all_requests_only_allowlisted_provider_scopes(
+    google_group_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One shared relay consent connects its available services without requesting Drive access."""
+    portal = google_group_portal
+    paths = portal["paths"]
+    relay = "https://api.mindroom.chat/oauth/google"
+    origin = "https://12.mindroom.chat"
+    paths = replace(
+        paths,
+        process_env={
+            **paths.process_env,
+            "CUSTOMER_ID": "12",
+            "MINDROOM_PUBLIC_URL": origin,
+            "MINDROOM_PLATFORM_SSO_SECRET": "test-tenant-key",
+            "MINDROOM_PLATFORM_GOOGLE_OAUTH_URL": relay,
+        },
+    )
+    main.initialize_api_app(main.app, paths)
+    bind_test_embedded_runtime(main.app)
+    tools = ("google_drive", "google_sheets", "google_docs")
+    portal["payload"]["agents"]["personal"]["tools"] = list(tools)
+    drive, sheets, docs = map(google_oauth_provider, tools)
+    _use_providers(portal, monkeypatch, drive, sheets, docs)
+    client_factory = httpx.AsyncClient
+
+    def issue_metadata(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == f"{relay}/client"
+        return httpx.Response(200, json={"client_id": "relay-client", "allowed_providers": [sheets.id, docs.id]})
+
+    monkeypatch.setattr(
+        "mindroom.oauth.google.httpx.AsyncClient",
+        lambda **kwargs: client_factory(transport=httpx.MockTransport(issue_metadata), **kwargs),
+    )
+    portal["client"] = TestClient(main.app, base_url=origin)
+    portal["headers"]["alice"]["Origin"] = origin
+    response = _group_connect(portal, "alice")
+    assert _requested_scopes(response) == set(sheets.scopes) | set(docs.scopes)
+    assert _auth_query(response)["redirect_uri"] == [f"{relay}/callback"]

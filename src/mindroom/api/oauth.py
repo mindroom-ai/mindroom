@@ -225,6 +225,11 @@ def _client_returns_to_request(
     if resolution.custom or is_oauth_loopback_hostname(request.url.hostname):
         return True
     hostname = oauth_callback_hostname(request)
+    if resolution.platform_relayed:
+        return bool(runtime_paths.env_value("MINDROOM_PUBLIC_URL")) and is_valid_hosted_oauth_callback_for_request(
+            provider.default_redirect_uri(runtime_paths),
+            hostname,
+        )
     return _dynamic_client_matches_hosted_callback(resolution, provider, runtime_paths, hostname)
 
 

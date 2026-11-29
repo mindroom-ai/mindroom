@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hmac
+import re
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
@@ -23,6 +26,7 @@ from mindroom.oauth.providers import (
     RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY,
     OAuthClaimValidationError,
     OAuthClientConfig,
+    OAuthClientConfigResolution,
     OAuthConsentGroup,
     OAuthProvider,
     OAuthProviderError,
@@ -40,6 +44,10 @@ logger = get_logger(__name__)
 _GOOGLE_AUTHORIZATION_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 _GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"  # noqa: S105
 _GOOGLE_CLIENT_CONFIG_SERVICE = "google_oauth_client"
+_RELAY_URL_ENV = "MINDROOM_PLATFORM_GOOGLE_OAUTH_URL"
+_RELAY_URL_KEY = "_oauth_platform_relay_url"
+_RELAY_INSTANCE_KEY = "_oauth_platform_relay_iid"
+_RELAY_MARKER = "_oauth_platform_relay"
 _GOOGLE_PROVISIONING_PATH = "/v1/local-mindroom/oauth/google-client"
 _GOOGLE_CONSENT_GROUP = OAuthConsentGroup("google", "Google")
 _GOOGLE_PROVISIONED_CLIENT_FETCHED_AT_KEY = "_oauth_client_runtime_bootstrap_fetched_at"
@@ -128,11 +136,112 @@ _GOOGLE_PROVIDERS = {
 }
 
 
-def _google_runtime_endpoints() -> OAuthRuntimeEndpoints:
-    """Return Google's fixed OAuth endpoints."""
+@dataclass(frozen=True, slots=True)
+class _PlatformRelay:
+    url: str
+    iid: str
+    key: str = field(repr=False)
+
+    @property
+    def client_secret(self) -> str:
+        return f"mr1.{self.iid}.{self.key}"
+
+    def metadata(self) -> dict[str, object]:
+        return {_RELAY_MARKER: True, _RELAY_URL_KEY: self.url, _RELAY_INSTANCE_KEY: self.iid}
+
+    def matches(self, credentials: Mapping[str, object]) -> bool:
+        return all(credentials.get(key) == value for key, value in self.metadata().items())
+
+    def wrap_state(self, pid: str, state: str) -> str:
+        import jwt  # noqa: PLC0415 - Only needed for hosted authorization.
+
+        now = int(time.time())
+        return jwt.encode(
+            {
+                "typ": "platform_google_oauth_state",
+                "aud": "platform_google_oauth_callback",
+                "iid": self.iid,
+                "pid": pid,
+                "iat": now,
+                "exp": now + 900,
+                "st": state,
+            },
+            self.key,
+            algorithm="HS256",
+            headers={"kid": self.iid},
+        )
+
+
+def _platform_relay(runtime_paths: RuntimePaths) -> _PlatformRelay | None:
+    base = (runtime_paths.env_value(_RELAY_URL_ENV) or "").strip().rstrip("/")
+    iid = runtime_paths.env_value("CUSTOMER_ID") or ""
+    secret = runtime_paths.env_value("MINDROOM_PLATFORM_SSO_SECRET")
+    if not base or not secret or not re.fullmatch(r"[1-9][0-9]*", iid):
+        return None
+    try:
+        url = httpx.URL(base)
+    except httpx.InvalidURL:
+        return None
+    if (
+        not url.host
+        or url.userinfo
+        or "?" in base
+        or "#" in base
+        or "\\" in base
+        or not (url.scheme == "https" or (url.scheme == "http" and is_oauth_loopback_hostname(url.host)))
+    ):
+        return None
+    digest = hmac.digest(secret.encode(), b"mindroom.platform_google_oauth_relay.v1", "sha256")
+    return _PlatformRelay(base, iid, base64.urlsafe_b64encode(digest).decode("ascii").rstrip("="))
+
+
+class _GoogleOAuthProvider(OAuthProvider):
+    __slots__ = ()
+
+    def client_config_resolution(self, runtime_paths: RuntimePaths) -> OAuthClientConfigResolution | None:
+        """Bind Google client credentials to their effective token endpoint."""
+        resolution = super().client_config_resolution(runtime_paths)
+        if resolution is not None and resolution.bound_token_url is None:
+            return replace(resolution, bound_token_url=self.token_url)
+        return resolution
+
+    def _shared_client_config_resolution(
+        self,
+        runtime_paths: RuntimePaths,
+        service: str,
+        credentials: Mapping[str, Any],
+    ) -> OAuthClientConfigResolution | None:
+        relayed = credentials.get(_RELAY_MARKER) is True
+        if not relayed and credentials.get(RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY) is not True:
+            return super()._shared_client_config_resolution(runtime_paths, service, credentials)
+        if not relayed and runtime_paths.env_value(_RELAY_URL_ENV) is not None:
+            return None
+        metadata = _provisioned_google_client_metadata(credentials, relayed=relayed)
+        if metadata is None or self.id not in metadata.get("allowed_providers", _GOOGLE_PROVIDERS):
+            return None
+        if not relayed:
+            return super()._shared_client_config_resolution(runtime_paths, service, credentials)
+        relay = _platform_relay(runtime_paths)
+        if relay is None or not relay.matches(credentials):
+            return None
+        return OAuthClientConfigResolution(
+            config=OAuthClientConfig(metadata["client_id"], relay.client_secret, f"{relay.url}/callback"),
+            service=service,
+            custom=False,
+            platform_relayed=True,
+            bound_token_url=f"{relay.url}/token",
+        )
+
+
+def _google_runtime_endpoints(provider: OAuthProvider, relay: _PlatformRelay | None = None) -> OAuthRuntimeEndpoints:
+    if relay is None:
+        return OAuthRuntimeEndpoints(authorization_url=provider.authorization_url, token_url=provider.token_url)
     return OAuthRuntimeEndpoints(
-        authorization_url=_GOOGLE_AUTHORIZATION_URL,
-        token_url=_GOOGLE_TOKEN_URL,
+        authorization_url=provider.authorization_url,
+        token_url=f"{relay.url}/token",
+        token_endpoint_auth_method="client_secret_post",  # noqa: S106
+        prepare_authorization_state=partial(relay.wrap_state, provider.id),
+        extra_auth_params_overrides={"include_granted_scopes": None},
     )
 
 
@@ -157,106 +266,132 @@ def _provisioning_client_credentials(runtime_paths: RuntimePaths) -> tuple[str, 
     return provisioning_url, *credentials
 
 
-def _valid_provisioned_google_client(payload: object) -> tuple[str, str] | None:
-    """Validate one provisioning response without accepting blank client fields."""
-    if not isinstance(payload, dict):
+def _provisioned_google_client_metadata(payload: object, *, relayed: bool) -> dict[str, Any] | None:
+    """Select only the cacheable fields; a relay response can never contribute a secret or URL."""
+    if not isinstance(payload, Mapping):
         return None
-    typed_payload = cast("dict[str, object]", payload)
-    client_id = typed_payload.get("client_id")
-    client_secret = typed_payload.get("client_secret")
+    client_id = payload.get("client_id")
     if not isinstance(client_id, str) or not client_id.strip():
         return None
-    if not isinstance(client_secret, str) or not client_secret.strip():
-        return None
-    return client_id.strip(), client_secret.strip()
+    metadata = {"client_id": client_id.strip()}
+    if not relayed:
+        client_secret = payload.get("client_secret")
+        if not isinstance(client_secret, str) or not client_secret.strip():
+            return None
+        metadata["client_secret"] = client_secret.strip()
+    if relayed or "allowed_providers" in payload:
+        allowed = payload.get("allowed_providers")
+        if not isinstance(allowed, list) or not all(isinstance(pid, str) for pid in allowed):
+            return None
+        return {**metadata, "allowed_providers": allowed}
+    return metadata
 
 
-def _provisioned_google_client_is_fresh(credentials: Mapping[str, object] | None) -> bool:
-    """Return whether cached provisioned credentials are complete and recent."""
-    if not credentials or credentials.get(RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY) is not True:
-        return False
-    if _valid_provisioned_google_client(credentials) is None:
+def _provisioned_google_client_is_fresh(credentials: Mapping[str, object], *, relayed: bool) -> bool:
+    """Return whether cached provisioned metadata is complete and recent."""
+    if _provisioned_google_client_metadata(credentials, relayed=relayed) is None:
         return False
     fetched_at = credentials.get(_GOOGLE_PROVISIONED_CLIENT_FETCHED_AT_KEY)
     if isinstance(fetched_at, bool) or not isinstance(fetched_at, int | float):
         return False
-    age = time.time() - fetched_at
-    return 0 <= age < _GOOGLE_PROVISIONED_CLIENT_TTL_SECONDS
+    return 0 <= time.time() - fetched_at < _GOOGLE_PROVISIONED_CLIENT_TTL_SECONDS
 
 
 async def _google_runtime_bootstrapper(
     provider: OAuthProvider,
     runtime_paths: RuntimePaths,
 ) -> OAuthRuntimeEndpoints:
-    """Fetch the installed-app client config through an authenticated local pairing."""
+    """Provision either platform relay metadata or the paired desktop client, never both."""
+    direct = _google_runtime_endpoints(provider)
     resolution = await asyncio.to_thread(provider.client_config_resolution, runtime_paths)
     if resolution is not None and resolution.custom:
-        return _google_runtime_endpoints()
+        return direct
 
     manager = await asyncio.to_thread(get_runtime_credentials_manager, runtime_paths)
-    existing = await asyncio.to_thread(manager.load_credentials, _GOOGLE_CLIENT_CONFIG_SERVICE)
-    if existing and existing.get(RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY) is not True:
-        return _google_runtime_endpoints()
-    if _provisioned_google_client_is_fresh(existing):
-        return _google_runtime_endpoints()
+    existing = await asyncio.to_thread(manager.load_credentials, _GOOGLE_CLIENT_CONFIG_SERVICE) or {}
+    relayed = runtime_paths.env_value(_RELAY_URL_ENV) is not None
+    relay = _platform_relay(runtime_paths) if relayed else None
+    if (existing and existing.get(RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY) is not True) or (relayed and relay is None):
+        return direct  # Never overwrite a custom client, or fall back when relay configuration is incomplete.
+    endpoints = _google_runtime_endpoints(provider, relay)
+    cache_matches = relay.matches(existing) if relay else existing.get(_RELAY_MARKER) is not True
+    if cache_matches and _provisioned_google_client_is_fresh(existing, relayed=relayed):
+        return endpoints
 
+    try:
+        credentials = await _bootstrap_google_client(runtime_paths, relay)
+    except OAuthProviderError as exc:
+        if not cache_matches or not existing:
+            raise
+        logger.warning("google_oauth_client_bootstrap_unavailable", error_type=type(exc).__name__)
+        return endpoints
+
+    # Do not overwrite a client installed by the operator while the request was in flight.
+    latest = await asyncio.to_thread(manager.load_credentials, _GOOGLE_CLIENT_CONFIG_SERVICE)
+    if credentials is not None and (not latest or latest.get(RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY) is True):
+        credentials.update(
+            {
+                RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY: True,
+                _GOOGLE_PROVISIONED_CLIENT_FETCHED_AT_KEY: time.time(),
+                **(relay.metadata() if relay else {}),
+            },
+        )
+        await run_blocking_until_complete(manager.save_credentials, _GOOGLE_CLIENT_CONFIG_SERVICE, credentials)
+        return endpoints
+    return direct
+
+
+async def _bootstrap_google_client(runtime_paths: RuntimePaths, relay: _PlatformRelay | None) -> dict[str, Any] | None:
+    if relay:
+        return await _fetch_provisioned_google_client(
+            f"{relay.url}/client",
+            {"Authorization": f"Bearer {relay.client_secret}"},
+            relayed=True,
+        )
     provisioning_credentials = _provisioning_client_credentials(runtime_paths)
     if provisioning_credentials is None:
-        # Unpaired: nothing to fetch, so only a client already stored can serve.
-        return _google_runtime_endpoints()
-
+        return None
     provisioning_url, local_client_id, local_client_secret = provisioning_credentials
-    headers = local_client_headers(local_client_id, local_client_secret)
-    try:
-        client_id, client_secret = await _fetch_provisioned_google_client(provisioning_url, headers)
-    except OAuthProviderError as exc:
-        if existing:
-            logger.warning("google_oauth_client_bootstrap_unavailable", error_type=type(exc).__name__)
-            return _google_runtime_endpoints()
-        raise
-
-    credentials = {
-        "client_id": client_id,
-        "client_secret": client_secret,
-        RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY: True,
-        _GOOGLE_PROVISIONED_CLIENT_FETCHED_AT_KEY: time.time(),
-    }
-    if existing != credentials:
-        await run_blocking_until_complete(manager.save_credentials, _GOOGLE_CLIENT_CONFIG_SERVICE, credentials)
-    return _google_runtime_endpoints()
+    return await _fetch_provisioned_google_client(
+        f"{provisioning_url}{_GOOGLE_PROVISIONING_PATH}",
+        local_client_headers(local_client_id, local_client_secret),
+        relayed=False,
+    )
 
 
 async def _fetch_provisioned_google_client(
-    provisioning_url: str,
+    url: str,
     headers: Mapping[str, str],
-) -> tuple[str, str]:
-    """Fetch and validate the desktop client from the provisioning service."""
+    *,
+    relayed: bool,
+) -> dict[str, Any] | None:
+    """Fetch and validate Google client metadata from the selected provisioning service."""
+    source = "platform relay" if relayed else "MindRoom provisioning service"
     try:
         async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
-            response = await client.get(
-                f"{provisioning_url}{_GOOGLE_PROVISIONING_PATH}",
-                headers=headers,
-            )
+            response = await client.get(url, headers=headers)
     except httpx.HTTPError as exc:
-        msg = "Could not fetch the Google OAuth client configuration from the MindRoom provisioning service."
+        msg = f"Could not fetch the Google OAuth client configuration from the {source}."
         raise OAuthProviderError(msg) from exc
 
+    if relayed and response.status_code == 503:
+        return None  # The Web client is optional; keep custom client setup available when the relay is disabled.
     if not response.is_success:
-        if response.status_code in {401, 403}:
+        if not relayed and response.status_code in {401, 403}:
             msg = "MindRoom pairing credentials are invalid or revoked. Run `mindroom connect` again."
         elif response.status_code == 503:
-            msg = "The MindRoom provisioning service has not configured the Google OAuth client yet."
+            msg = f"The {source} has not configured the Google OAuth client yet."
         else:
-            msg = f"MindRoom provisioning returned HTTP {response.status_code} for Google OAuth client bootstrap."
+            msg = f"{source} returned HTTP {response.status_code} for Google OAuth client bootstrap."
         raise OAuthProviderError(msg)
 
     try:
-        provisioned_client = _valid_provisioned_google_client(response.json())
+        provisioned_client = _provisioned_google_client_metadata(response.json(), relayed=relayed)
     except ValueError as exc:
-        msg = "MindRoom provisioning returned invalid JSON for Google OAuth client bootstrap."
+        msg = f"{source} returned invalid JSON for Google OAuth client bootstrap."
         raise OAuthProviderError(msg) from exc
     if provisioned_client is None:
-        msg = "MindRoom provisioning returned an invalid Google OAuth client configuration."
+        msg = f"{source} returned an invalid Google OAuth client configuration."
         raise OAuthProviderError(msg)
     return provisioned_client
 
@@ -358,7 +493,7 @@ def google_oauth_provider(provider_id: str) -> OAuthProvider:
     }
     if spec.include_granted_scopes:
         extra_auth_params["include_granted_scopes"] = "true"
-    return OAuthProvider(
+    return _GoogleOAuthProvider(
         id=provider_id,
         display_name=spec.display_name,
         authorization_url=_GOOGLE_AUTHORIZATION_URL,

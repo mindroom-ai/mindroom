@@ -216,6 +216,7 @@ class ServiceConfig:
     listen_port: int
     google_oauth_client_id: str | None = None
     google_oauth_client_secret: str | None = None
+    google_oauth_allowed_providers: list[str] | None = None
     approve_url: str = DEFAULT_APPROVE_URL
     forwarded_allow_ips: tuple[str, ...] = DEFAULT_FORWARDED_ALLOW_IPS
     required_room: str | None = None
@@ -334,6 +335,7 @@ class GoogleOAuthClientResponse(BaseModel):
 
     client_id: str
     client_secret: str
+    allowed_providers: list[str] | None = None
 
 
 class DevicePairStartRequest(BaseModel):
@@ -567,6 +569,7 @@ def _load_service_config_from_env() -> ServiceConfig:
         msg = "MINDROOM_GOOGLE_OAUTH_CLIENT_ID and its client secret must be configured together."
         raise ValueError(msg)
 
+    raw_providers = os.getenv("MINDROOM_GOOGLE_OAUTH_ALLOWED_PROVIDERS")
     approve_url = (
         os.getenv("MINDROOM_PROVISIONING_APPROVE_URL", DEFAULT_APPROVE_URL).strip().rstrip("/") or DEFAULT_APPROVE_URL
     )
@@ -590,6 +593,9 @@ def _load_service_config_from_env() -> ServiceConfig:
         listen_port=_env_int("MINDROOM_PROVISIONING_PORT", default=DEFAULT_LISTEN_PORT, minimum=1),
         google_oauth_client_id=google_oauth_client_id,
         google_oauth_client_secret=google_oauth_client_secret,
+        google_oauth_allowed_providers=(
+            None if raw_providers is None else [part.strip() for part in raw_providers.split(",") if part.strip()]
+        ),
         approve_url=approve_url,
         forwarded_allow_ips=forwarded_allow_ips,
         required_room=required_room,
@@ -1379,7 +1385,11 @@ async def heartbeat(
     return HeartbeatResponse(status="ok")
 
 
-@router.get("/v1/local-mindroom/oauth/google-client", response_model=GoogleOAuthClientResponse)
+@router.get(
+    "/v1/local-mindroom/oauth/google-client",
+    response_model=GoogleOAuthClientResponse,
+    response_model_exclude_none=True,
+)
 async def google_oauth_client(
     response: Response,
     config: Annotated[ServiceConfig, Depends(_service_config_from_request)],
@@ -1400,6 +1410,7 @@ async def google_oauth_client(
     return GoogleOAuthClientResponse(
         client_id=config.google_oauth_client_id,
         client_secret=config.google_oauth_client_secret,
+        allowed_providers=config.google_oauth_allowed_providers,
     )
 
 

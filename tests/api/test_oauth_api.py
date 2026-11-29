@@ -7147,3 +7147,53 @@ def test_dashboard_oauth_routes_refuse_an_unauthenticated_request(tmp_path: Path
         response = client.request(method, path, headers={"Origin": str(client.base_url).rstrip("/")})
 
     assert response.status_code == 401
+
+
+@pytest.mark.parametrize(
+    ("public_url", "hostname", "expected"),
+    [
+        ("https://12.mindroom.chat", "12.mindroom.chat", 307),
+        ("https://12.mindroom.chat", "34.mindroom.chat", 503),
+        (None, "12.mindroom.chat", 503),
+    ],
+)
+def test_relay_connect_admits_only_the_configured_public_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    public_url: str | None,
+    hostname: str,
+    expected: int,
+) -> None:
+    """A platform relay is not a blanket exemption for provisioned clients on remote hosts."""
+    relay = "https://api.mindroom.chat/oauth/google"
+    paths = _runtime_paths(
+        tmp_path,
+        {
+            constants.OWNER_MATRIX_USER_ID_ENV: "@alice:example.org",
+            "CUSTOMER_ID": "12",
+            "MINDROOM_PLATFORM_GOOGLE_OAUTH_URL": relay,
+            "MINDROOM_PLATFORM_SSO_SECRET": "test-sso-secret",
+            **({"MINDROOM_PUBLIC_URL": public_url} if public_url else {}),
+        },
+    )
+    api_app = _make_test_app(paths, _config_payload())
+    transport = MockTransport(
+        lambda request: (
+            Response(
+                200,
+                json={
+                    "client_id": "relay-client",
+                    "allowed_providers": ["google_drive"],
+                },
+            )
+            if str(request.url) == f"{relay}/client"
+            else Response(404)
+        ),
+    )
+    monkeypatch.setattr("mindroom.oauth.google.httpx.AsyncClient", lambda **kw: AsyncClient(transport=transport, **kw))
+    with TestClient(api_app, base_url=f"https://{hostname}") as client:
+        login_with_api_key(client)
+        response = client.get("/api/oauth/google_drive/authorize?agent_name=general", follow_redirects=False)
+    assert response.status_code == expected, response.text
+    if expected == 307:
+        assert parse_qs(urlparse(response.headers["location"]).query)["redirect_uri"] == [f"{relay}/callback"]

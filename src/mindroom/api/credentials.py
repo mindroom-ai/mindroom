@@ -194,13 +194,14 @@ class _DashboardCredentialAccess:
     ) -> dict[str, Any]:
         """Return user-submitted credentials normalized for storage over the service's ``existing_credentials``."""
         match = self.match(service)
+        if is_oauth_client_config_service(service):
+            validate_oauth_client_config_fields(config_values)
         credentials = dashboard_credentials_for_save(
             config_values,
             strip_oauth_fields=dashboard_may_edit_oauth_match(match) and not is_oauth_client_config_service(service),
             oauth_fallback_fields=match.oauth_fallback_fields if match is not None else frozenset(),
         )
         if is_oauth_client_config_service(service):
-            validate_oauth_client_config_fields(credentials)
             preserve_oauth_client_config_from_existing(credentials, existing_credentials, match)
         return credentials
 

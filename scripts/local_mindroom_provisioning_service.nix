@@ -66,6 +66,12 @@ in
       description = "File containing the Google desktop OAuth client secret distributed to paired local runtimes.";
     };
 
+    googleOAuthAllowedProviders = lib.mkOption {
+      type = lib.types.nullOr (lib.types.listOf lib.types.str);
+      default = null;
+      description = "Google provider IDs to offer with the desktop client; null preserves all providers.";
+    };
+
     listenHost = lib.mkOption {
       type = lib.types.str;
       default = "127.0.0.1";
@@ -148,6 +154,8 @@ in
       } // lib.optionalAttrs (cfg.googleOAuthClientId != null) {
         MINDROOM_GOOGLE_OAUTH_CLIENT_ID = cfg.googleOAuthClientId;
         MINDROOM_GOOGLE_OAUTH_CLIENT_SECRET_FILE = cfg.googleOAuthClientSecretFile;
+      } // lib.optionalAttrs (cfg.googleOAuthAllowedProviders != null) {
+        MINDROOM_GOOGLE_OAUTH_ALLOWED_PROVIDERS = lib.concatStringsSep "," cfg.googleOAuthAllowedProviders;
       };
 
       serviceConfig = {
