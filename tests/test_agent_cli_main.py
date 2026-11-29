@@ -229,7 +229,8 @@ def test_help_and_imports_need_no_runtime() -> None:
     )
     assert result.returncode == 0, result.stderr
     assert "tools" in result.stdout
-    assert "run Python with tool(), foreach(), parallel(), and large raw results" in " ".join(result.stdout.split())
+    output = " ".join(result.stdout.split())
+    assert "run Python with pre-imported tool(), foreach(), parallel(), and large raw results" in output
 
 
 def test_help_says_what_workers_run_needs(capsys: pytest.CaptureFixture[str]) -> None:
@@ -1123,6 +1124,8 @@ def test_python_help_is_available_inside_a_background_script(flag, capsys, monke
     output = capsys.readouterr()
     assert output.out.splitlines()[0] == "usage: mindroom-agent python [-c CODE | - | FILE] [ARG ...]"
     assert "tool(" in output.out
-    assert "list_tools" in output.out
-    assert "describe_tool" in output.out
+    assert (
+        "Pre-imported helpers (no import needed): tool, shell, foreach, parallel, list_tools, search_tools, describe_tool."
+        in output.out
+    )
     assert output.err == ""

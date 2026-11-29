@@ -119,7 +119,7 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     _add_workers_run(groups)
     groups.add_parser(
         "python",
-        help="run Python with tool(), foreach(), parallel(), and large raw results",
+        help="run Python with pre-imported tool(), foreach(), parallel(), and large raw results",
     ).set_defaults(action=None)
     args = parser.parse_args(argv)
     if args.group == "workers":

@@ -21,7 +21,7 @@ _COMMAND_FILENAME = "<string>"
 _STDIN_FILENAME = "<stdin>"
 _HELP = """usage: mindroom-agent python [-c CODE | - | FILE] [ARG ...]
 
-Pre-bound helpers: tool, shell, foreach, parallel, list_tools, search_tools, describe_tool.
+Pre-imported helpers (no import needed): tool, shell, foreach, parallel, list_tools, search_tools, describe_tool.
 Example: mindroom-agent python -c 'tool("calculator", "calculate", action="multiply", a=6, b=7)'
 With no source argument, read stdin.
 In -c and stdin modes, print a non-None final expression as JSON or repr.
