@@ -104,7 +104,14 @@ from mindroom.tool_system.output_files import (
 )
 from mindroom.tool_system.placement import sandbox_proxy_config
 from mindroom.tool_system.plugins import preload_plugins, refresh_plugins, worker_preload_plugin_paths
-from mindroom.tool_system.progress import report_tool_progress, structured_tool_result, tool_progress_reporter
+from mindroom.tool_system.progress import (
+    OUTPUT_WRITE_STARTED,
+    OUTPUT_WRITE_TRACKING_HEADER,
+    report_tool_progress,
+    structured_tool_result,
+    tool_progress_reporter,
+    track_tool_output_writes,
+)
 from mindroom.tool_system.registry import ToolRegistry, builtin_tool_registry
 from mindroom.tool_system.sandbox_proxy import decode_attachment_save_bytes, to_json_compatible
 from mindroom.tool_system.tool_environment import ToolEnvironment, collected_tool_environment
@@ -631,6 +638,7 @@ class PreparedSandboxRunnerExecuteRequest(BaseModel):
     tool_output_workspace_root: str | None = None
     run_as_job: bool = False
     structured_result: bool = False
+    track_output_writes: bool = False
     sandbox: bool = False
     shell_scope_id: str | None = None
 
@@ -660,6 +668,7 @@ class _ExecuteCall:
     route: _PreparedRoute
     tools: ToolRegistry
     credential_overrides: dict[str, Any] = field(default_factory=dict)
+    track_output_writes: bool = False
 
 
 @dataclass(frozen=True)
@@ -1259,6 +1268,7 @@ def _prepare_execute_request(call: _ExecuteCall) -> _PreparedSandboxRequestConte
         function_name=request.function_name,
         run_as_job=request.run_as_job,
         structured_result=request.structured_result,
+        track_output_writes=call.track_output_writes,
         shell_scope_id=request.shell_scope_id,
         args=list(request.args),
         kwargs=kwargs,
@@ -1372,7 +1382,11 @@ async def _invoke_resolved_entrypoint(
                 path_prepend=tuple(prepared.call_path_prepend),
             )
             structured = structured_tool_result() if prepared.structured_result else nullcontext()
-            with collected_tool_environment(call_environment), structured as metadata:
+            with (
+                collected_tool_environment(call_environment),
+                structured as metadata,
+                track_tool_output_writes(enabled=prepared.track_output_writes) as output_writes,
+            ):
                 result = await _run_toolkit_entrypoint(toolkit, entrypoint, prepared.args, prepared.kwargs)
             is_error = False
             counts_as_tool_failure = True
@@ -1397,6 +1411,8 @@ async def _invoke_resolved_entrypoint(
                 failure_kind="tool",
             )
 
+    if prepared.track_output_writes:
+        metadata = {**(metadata or {}), OUTPUT_WRITE_STARTED: output_writes.started}
     return ExecuteResponse(
         ok=True,
         result=result,
@@ -2457,7 +2473,12 @@ async def execute_tool_call(request: Request, payload: ExecuteRequest) -> Respon
     route = await _prepare_route_beside_setup(request.app, payload)
     if isinstance(route, WorkerFailure):
         return JSONResponse(route.model_dump(mode="json"))
-    call = _prepare_tool_call(request.app, payload, route)
+    call = _prepare_tool_call(
+        request.app,
+        payload,
+        route,
+        track_output_writes=request.headers.get(OUTPUT_WRITE_TRACKING_HEADER) == "1",
+    )
     if not call.streamed:
         result: BaseModel
         with sandbox_request_cancellation.track_request(payload.request_id):
@@ -2510,7 +2531,13 @@ async def _dispatch_tool_call(call: _ExecuteCall, frames: asyncio.Queue[bytes] |
     return await _run_cancellable(_execute_request_inprocess(call))
 
 
-def _prepare_tool_call(app: FastAPI, payload: ExecuteRequest, route: _PreparedRoute) -> _PreparedToolCall:
+def _prepare_tool_call(
+    app: FastAPI,
+    payload: ExecuteRequest,
+    route: _PreparedRoute,
+    *,
+    track_output_writes: bool,
+) -> _PreparedToolCall:
     """Validate one call and return its dispatch; a job's request runs as part of its job."""
     # Plugin tools come from the request's config, not from a startup config runners never receive.
     # The loader re-runs only plugins whose tools, hooks, or OAuth module changed since their last load.
@@ -2523,7 +2550,13 @@ def _prepare_tool_call(app: FastAPI, payload: ExecuteRequest, route: _PreparedRo
             tool_name=request.tool_name,
             function_name=request.function_name,
         )
-    call = _ExecuteCall(request=request, route=route, tools=tools, credential_overrides=credential_overrides)
+    call = _ExecuteCall(
+        request=request,
+        route=route,
+        tools=tools,
+        credential_overrides=credential_overrides,
+        track_output_writes=track_output_writes,
+    )
     if (computer := _persistent_browser_runtime(app, request)) is not None:
         return _PreparedToolCall(partial(_execute_worker_browser, computer, call), streamed=False)
 

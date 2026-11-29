@@ -6,6 +6,7 @@ Level: engine harness (`WorkflowStack`): the real stores, broker and engine; the
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 import sys
 import threading
@@ -20,6 +21,7 @@ import pytest_asyncio
 from mindroom.approval.tool_approval import ToolApprovalDecision
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import DefaultsConfig
+from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
 from mindroom.hooks import EVENT_TOOL_RESULT_TRANSFORM, HookBindings, HookRegistry, ToolResultTransformContext, hook
 from mindroom.llm.errors import ProviderError
 from mindroom.orchestration.workflow_runtime import WorkflowRuntimeLifecycle
@@ -37,7 +39,7 @@ from mindroom.script_runs.reasons import RUNTIME_RESTARTED
 from mindroom.script_runs.store import mint_script_capability
 from mindroom.tool_system.invocation import CallResult
 from mindroom.tool_system.tool_function import ToolOutcome
-from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
+from mindroom.tool_system.worker_routing import agent_workspace_root_path, serialize_tool_execution_identity
 from mindroom.workers.runtime import idle_worker_cleanup_owner
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
@@ -94,16 +96,23 @@ async def agent_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncI
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["provider", "schema"])
-@pytest.mark.parametrize("read_only", [True, False])
+@pytest.mark.parametrize("call_kind", ["small_read", "large_read", "write"])
 async def test_agent_replay_requires_proof_its_tools_did_not_write(
     agent_stack: WorkflowStack,
     failure: str,
-    read_only: bool,
+    call_kind: str,
 ) -> None:
     """A saved read is replayable; a write still needs an explicit rerun."""
     stack = agent_stack
     request: dict[str, object] = {"prompt": "Report what happened."}
-    call = tool_call("read_file", "call", path="notes.txt") if read_only else tool_call("append", "call", line="a")
+    workspace = agent_workspace_root_path(stack.context.runtime_paths.storage_root, stack.context.agent_name)
+    if call_kind == "write":
+        call = tool_call("append", "call", line="a")
+    else:
+        workspace.mkdir(parents=True, exist_ok=True)
+        size = DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES if call_kind == "large_read" else 1
+        (workspace / "notes.txt").write_text("x" * size, encoding="utf-8")
+        call = tool_call("read_file", "call", path="notes.txt")
     if failure == "schema":
         request["schema"] = {"type": "boolean"}
         stack.child_script(calls(call), *(answer("not JSON") for _ in range(SCHEMA_TURNS)))
@@ -113,7 +122,7 @@ async def test_agent_replay_requires_proof_its_tools_did_not_write(
     with pytest.raises(NodeFailed) as failed:
         await stack.result("@0", "agent", request)
 
-    if read_only:
+    if call_kind == "small_read":
         assert failed.value.receipt.state is WorkflowNodeState.FAILED
         await stack.end_attempt(ScriptRunState.FAILED)
         await stack.resume(stack.run_id)
@@ -122,7 +131,8 @@ async def test_agent_replay_requires_proof_its_tools_did_not_write(
     else:
         assert failed.value.receipt.state is WorkflowNodeState.INDETERMINATE
     assert stack.store.usage_summary(stack.run_id).totals["tool_calls"] == 1
-    assert stack.counting_tool.lines == ([] if read_only else ["a"])
+    assert stack.counting_tool.lines == (["a"] if call_kind == "write" else [])
+    assert len(list(workspace.glob("mindroom_tool_outputs/read_file-*.txt"))) == (1 if call_kind == "large_read" else 0)
 
 
 def _script_runtime(stack: WorkflowStack, pass_timeout_seconds: float = 30.0) -> SimpleNamespace:
@@ -135,6 +145,28 @@ def _script_runtime(stack: WorkflowStack, pass_timeout_seconds: float = 30.0) ->
         resolver=stack.resolver,
         config_provider=lambda: stack.context.config,
     )
+
+
+@pytest.mark.asyncio
+async def test_workflow_store_stays_open_while_the_job_runtime_quiesces(agent_stack: WorkflowStack) -> None:
+    """Follow the primary's shutdown order: a live workflow job must stay resumable."""
+    stack = agent_stack
+    stack.continues = lambda job: job.kind == "workflow"
+    handle = json.loads(await stack.call("workflow_write", action="start", source="def main(args): return args"))
+    await stack.until(lambda: stack.store.get_run(handle["run_id"]).state is WorkflowRunState.RUNNING)
+    runtime = WorkflowRuntimeLifecycle(engine=stack.engine, script_runtime=_script_runtime(stack))  # type: ignore[arg-type]
+
+    await runtime.shutdown()
+    await stack.coordinator.quiesce()
+
+    job = stack.jobs.retained_job(handle["job_id"])
+    assert job is not None
+    assert job.status == "running"
+    assert stack.store.get_run(handle["run_id"]).state is WorkflowRunState.RUNNING
+
+    await runtime.close_store()
+    with pytest.raises(WorkflowRunStoreError, match="closed"):
+        stack.store.get_run(handle["run_id"])
 
 
 def _broker_call(stack: WorkflowStack, key: str = "@0") -> ScriptCallRecord:
@@ -866,8 +898,6 @@ async def test_maintenance_pass_ends_every_run_it_can_and_prunes_expired_runs(
         await script_runtime.after_reconcile()
         left = [run.run_id for run in stack.store.list_runs()]
         await lifecycle.shutdown()
-        with pytest.raises(WorkflowRunStoreError, match="closed"):
-            stack.store.list_runs()
     assert states[orphan.run_id] == (WorkflowRunState.INTERRUPTED, "The record of the run's attempt is gone.")
     assert states[reported.run_id] == (WorkflowRunState.COMPLETED, None)
     assert states[broken.run_id] == (WorkflowRunState.RUNNING, None)

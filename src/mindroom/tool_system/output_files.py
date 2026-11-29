@@ -22,7 +22,7 @@ from mindroom.atomic_file import atomic_write_bytes_at
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES, DEFAULT_TOOL_OUTPUT_MAX_BYTES
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import is_git_metadata_path, open_directory_within_root
-from mindroom.tool_system.progress import structured_result_requested
+from mindroom.tool_system.progress import note_tool_output_write, structured_result_requested
 from mindroom.tool_system.tool_function import (
     OUTPUT_PATH_ARGUMENT,
     ToolOutcome,
@@ -142,7 +142,6 @@ class ToolOutputFileRequest:
     policy: ToolOutputFilePolicy
     tool_name: str
     path: _ValidatedOutputPath | None
-    auto_save: bool = True
 
 
 @dataclass(frozen=True)
@@ -481,6 +480,7 @@ def _write_atomic(
     *,
     file_mode: int | None = None,
 ) -> str | None:
+    note_tool_output_write()
     try:
         # Open the workspace as spelled so a workspace replaced by a link is refused, not followed.
         with open_directory_within_root(
@@ -631,14 +631,13 @@ def prepare_tool_output_file(
     *,
     tool_name: str,
     output_path: object = None,
-    auto_save: bool = True,
 ) -> ToolOutputFileRequest | dict[str, object]:
     """Validate before tool execution, without creating files or directories."""
     normalized = normalize_output_path_argument(output_path)
     validated = _validate_output_path(policy, normalized) if normalized is not None else None
     if isinstance(validated, str):
         return _error_receipt(validated)
-    return ToolOutputFileRequest(policy=policy, tool_name=tool_name, path=validated, auto_save=auto_save)
+    return ToolOutputFileRequest(policy=policy, tool_name=tool_name, path=validated)
 
 
 def _wrap_finalized_outcome(result: object, finalized: object) -> object:
@@ -658,12 +657,11 @@ def finalize_tool_output_file(request: ToolOutputFileRequest, result: object) ->
     """Apply the shared explicit redirect or large-result policy after execution."""
     if isinstance(result, ToolOutputFileHandled):
         return result.result
-    if request.path is not None:
-        finalized = _redirect_result_to_file(result, policy=request.policy, validated_path=request.path)
-    elif request.auto_save:
-        finalized = _auto_save_large_result(result, policy=request.policy, tool_name=request.tool_name)
-    else:
-        return result
+    finalized = (
+        _auto_save_large_result(result, policy=request.policy, tool_name=request.tool_name)
+        if request.path is None
+        else _redirect_result_to_file(result, policy=request.policy, validated_path=request.path)
+    )
     return _wrap_finalized_outcome(result, finalized)
 
 
@@ -679,8 +677,6 @@ async def _finalize_tool_output_file_async(request: ToolOutputFileRequest, resul
             validated_path=request.path,
         )
         return _wrap_finalized_outcome(result, finalized)
-    if not request.auto_save:
-        return result
     serialized = _serialized_auto_save_payload(result, policy=request.policy)
     if serialized is None:
         return result
@@ -701,9 +697,9 @@ def with_output_files(function: ToolFunction, policy: ToolOutputFilePolicy) -> T
     """Return ``function`` handling output files, with unset ``strict`` made False and ``mindroom_output_path`` offered when ``offer_output_path`` is set.
 
     When ``offer_output_path`` is True, its schema offers the argument as its last, optional property. When
-    ``offer_output_path`` is False, the schema stays unchanged but the wrapper still accepts output paths and
-    auto-saves large results. Read-only functions never auto-save: the replay proof must hold before execution.
-    ``strict`` becomes False so OpenAI's Responses API does not default omitted ``strict`` to True on tools with
+    ``offer_output_path`` is False, the schema stays unchanged while the entrypoint still wraps calls so large-result
+    auto-save remains active and stray/replayed output-path arguments do not fail with unexpected keyword errors;
+    ``strict`` still becomes False so OpenAI's Responses API does not default omitted ``strict`` to True on tools with
     optional parameters. A strict function keeps its schema as its author made it, and a function that takes the
     argument itself, by its entrypoint or its schema, stays as it is too. So does a function that can stop the run
     (``controls_run``): its result answers the run, and a saved one would be a receipt that no longer stops it.
@@ -719,12 +715,7 @@ def with_output_files(function: ToolFunction, policy: ToolOutputFilePolicy) -> T
             argument_name=OUTPUT_PATH_ARGUMENT,
         )
         return function
-    entrypoint = _handling_output_files(
-        function.entrypoint,
-        policy,
-        tool_name=function.name,
-        auto_save=not function.read_only,
-    )
+    entrypoint = _handling_output_files(function.entrypoint, policy, tool_name=function.name)
     if not function.offer_output_path:
         return replace(function, strict=False, entrypoint=entrypoint)
     return replace(
@@ -740,7 +731,6 @@ def _handling_output_files(
     policy: ToolOutputFilePolicy,
     *,
     tool_name: str,
-    auto_save: bool,
 ) -> Callable[..., object]:
     """Return ``entrypoint`` taking ``mindroom_output_path`` out of each call and saving or redirecting its output.
 
@@ -753,7 +743,7 @@ def _handling_output_files(
         @functools.wraps(entrypoint)
         async def async_wrapper(*args: object, mindroom_output_path: object = None, **kwargs: object) -> object:
             if normalize_output_path_argument(mindroom_output_path) is None:
-                request = ToolOutputFileRequest(policy=policy, tool_name=tool_name, path=None, auto_save=auto_save)
+                request = ToolOutputFileRequest(policy=policy, tool_name=tool_name, path=None)
             else:
                 prepared = await asyncio.to_thread(
                     prepare_tool_output_file,
@@ -775,12 +765,7 @@ def _handling_output_files(
 
     @functools.wraps(entrypoint)
     def sync_wrapper(*args: object, mindroom_output_path: object = None, **kwargs: object) -> object:
-        request = prepare_tool_output_file(
-            policy,
-            tool_name=tool_name,
-            output_path=mindroom_output_path,
-            auto_save=auto_save,
-        )
+        request = prepare_tool_output_file(policy, tool_name=tool_name, output_path=mindroom_output_path)
         if isinstance(request, dict):
             return request
         token = _active_output_request.set(request)

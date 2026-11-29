@@ -81,6 +81,7 @@ class ToolExecution:
     tool_call_id: str
     tool_name: str
     tool_args: dict[str, Any] | None = None
+    # Only a finished call observed without output writes earns durable replay proof.
     read_only: bool = False
     is_error: bool | None = None
     result: str | None = None

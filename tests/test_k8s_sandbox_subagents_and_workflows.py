@@ -1061,7 +1061,7 @@ def test_sandbox_runner_confines_filesystem_tool_autosave_unprefixed_and_enforce
         "function_name": "read_file",
         "sandbox": True,
     }
-    headers = {"x-mindroom-sandbox-token": _RUNNER_TOKEN}
+    headers = {"x-mindroom-sandbox-token": _RUNNER_TOKEN, "x-mindroom-track-output-writes": "1"}
     try:
         with TestClient(sandbox_runner_app) as client:
 
@@ -1083,6 +1083,13 @@ def test_sandbox_runner_confines_filesystem_tool_autosave_unprefixed_and_enforce
             ok = execute(kwargs={"path": "inside.txt"})
             assert ok["ok"] is True
             assert "INSIDE_REPO_OK" in str(ok["result"])
+            assert ok["metadata"] == {"output_write_started": False}
+
+            (repo_dir / "large.txt").write_text("workspace content\n" * 16, encoding="utf-8")
+            large = execute(kwargs={"path": "large.txt"})
+            assert large["ok"] is True
+            assert large["metadata"] == {"output_write_started": True}
+            assert "saved_to_file" in str(large["result"])
 
             # Parent workspace and host paths outside mount_dir are REFUSED despite file_access: unrestricted.
             for escape_path in ("../parent_secret.txt", str(shared_dir / "secret.txt")):

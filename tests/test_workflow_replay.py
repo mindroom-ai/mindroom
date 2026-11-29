@@ -102,8 +102,8 @@ def test_cached_false_runs_a_completed_node() -> None:
 
 
 @pytest.mark.parametrize("state", [ScriptCallState.FAILED, ScriptCallState.INDETERMINATE])
-def test_started_broker_call_is_retryable_only_with_read_only_proof(state: ScriptCallState) -> None:
-    """A started read that lost its receipt or failed can be retried without losing the original error."""
+def test_started_broker_call_without_result_is_indeterminate(state: ScriptCallState) -> None:
+    """A broker receipt without an outcome carries no proof the call can be retried."""
     call = ScriptCallRecord(
         run_id="script-" + "a" * 32,
         call_id="call",
@@ -116,10 +116,6 @@ def test_started_broker_call_is_retryable_only_with_read_only_proof(state: Scrip
     )
     node = _running("@0", "d", attempt=1)
     assert call_outcome(node, call)[0] is WorkflowNodeState.INDETERMINATE
-    failed, _, error = call_outcome(node, call, read_only=True)
-    assert failed is WorkflowNodeState.FAILED
-    assert error is not None
-    assert error["message"] == "The call lost its connection."
 
 
 def test_keys_split_into_lane_and_index_and_lanes_name_their_group() -> None:

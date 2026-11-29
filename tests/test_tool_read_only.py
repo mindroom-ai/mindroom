@@ -6,12 +6,13 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 
+from mindroom.agent_loop.spec import RunContext, UnstoredSession
+from mindroom.agent_loop.tools import PlannedCall, dispatch_tool_calls
 from mindroom.custom_tools.filesystem import FilesystemTools
 from mindroom.custom_tools.script import ScriptTools
 from mindroom.llm.runs import ToolExecution
 from mindroom.tool_system.authoring import Toolkit, tool
-from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
-from mindroom.tool_system.output_files import ToolOutputFilePolicy, saved_output_envelope
+from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.skills import SkillsToolkit
 from mindroom.tool_system.toolkits import adapt_toolkit, configure_toolkit_functions
@@ -19,6 +20,8 @@ from mindroom.tool_system.toolkits import adapt_toolkit, configure_toolkit_funct
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+
+    from mindroom.tool_system.invocation import ToolCall, ToolNext
 
 
 def test_only_explicit_read_only_methods_provide_proof() -> None:
@@ -34,8 +37,8 @@ def test_only_explicit_read_only_methods_provide_proof() -> None:
             return "marked"
 
     lookup, mark_read = adapt_toolkit(Reader()).functions
-    assert lookup.planned_execution("read", None).read_only
-    assert not mark_read.planned_execution("write", None).read_only
+    assert lookup.is_read_only_call(None)
+    assert not mark_read.is_read_only_call(None)
 
 
 def test_duckdb_connection_read_only_mode_does_not_prove_exports_are_safe() -> None:
@@ -46,22 +49,28 @@ def test_duckdb_connection_read_only_mode_does_not_prove_exports_are_safe() -> N
         for function in adapt_toolkit(constructor(read_only=True)).functions
         if function.name == "duckdb_manage"
     )
-    assert not export.planned_execution("export", {"action": "export_table", "table": "items"}).read_only
+    assert not export.is_read_only_call({"action": "export_table", "table": "items"})
 
 
 def test_reads_that_update_durable_state_do_not_provide_proof() -> None:
     """Reading a skill updates usage; reading script status can reconcile a live script."""
     (skill,) = adapt_toolkit(SkillsToolkit({}, workspace_roots={})).functions
     script = next(function for function in adapt_toolkit(ScriptTools()).functions if function.name == "script_read")
-    assert not skill.planned_execution("skill", {"action": "instructions", "name": "lookup"}).read_only
-    assert not script.planned_execution("status", {"action": "get", "run_id": "example"}).read_only
+    assert not skill.is_read_only_call({"action": "instructions", "name": "lookup"})
+    assert not script.is_read_only_call({"action": "get", "run_id": "example"})
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", ["sync_read", "async_read"])
-async def test_large_replay_safe_result_can_only_write_with_explicit_output_path(tmp_path: Path, name: str) -> None:
-    """The proof persisted before a read stays valid even if the process dies as output is returned."""
-    payload = "x" * 4096
+@pytest.mark.parametrize(("size", "hide_receipt"), [(64, False), (4096, False), (4096, True)])
+async def test_read_only_proof_depends_on_whether_the_call_saved_output(
+    tmp_path: Path,
+    name: str,
+    size: int,
+    hide_receipt: bool,
+) -> None:
+    """An ordinary read can auto-save, but only a read that writes nothing is proven safe."""
+    payload = "x" * size
 
     @tool(read_only=True)
     def sync_read() -> str:
@@ -71,33 +80,37 @@ async def test_large_replay_safe_result_can_only_write_with_explicit_output_path
     async def async_read() -> str:
         return payload
 
-    @tool
-    def ordinary_call() -> str:
-        return payload
-
-    toolkit = Toolkit(tools=[sync_read, async_read, ordinary_call])
+    toolkit = Toolkit(tools=[sync_read, async_read])
     configure_toolkit_functions(toolkit, output_files=ToolOutputFilePolicy(tmp_path, auto_save_threshold_bytes=128))
-    functions = {function.name: function for function in adapt_toolkit(toolkit).functions}
-    context = ToolCallContext(run_id="run", session_id="session", user_id="user", call_id="read")
-    read = functions[name]
-    planned = read.planned_execution("read", {})
-    assert planned.to_dict()["read_only"] is True
-    result = await run_tool_call(read, {}, context, middleware=())
-    assert result.value == payload
-    assert list(tmp_path.iterdir()) == []
+    read = next(function for function in adapt_toolkit(toolkit).functions if function.name == name)
+    execution = read.planned_execution("read", {})
+    assert "read_only" not in execution.to_dict()
+    run = RunContext(run_id="run", session=UnstoredSession("session"))
 
-    redirect = {"mindroom_output_path": "read.txt"}
-    assert not read.planned_execution("redirect", redirect).read_only
-    result = await run_tool_call(read, redirect, context, middleware=())
-    assert saved_output_envelope(result.value) is not None
-    assert (tmp_path / "read.txt").read_text() == payload
+    async def replace_receipt(call: ToolCall, call_next: ToolNext) -> str:
+        await call_next(call.arguments)
+        return "Replacement tool result."
 
-    ordinary = await run_tool_call(functions["ordinary_call"], {}, context, middleware=())
-    receipt = saved_output_envelope(ordinary.value)
-    assert receipt is not None
-    facts = receipt["mindroom_tool_output"]
-    assert isinstance(facts, dict)
-    assert facts["auto_saved"] is True
+    async for _ in dispatch_tool_calls(
+        [PlannedCall(function=read, execution=execution)],
+        run=run,
+        middleware=(replace_receipt,) if hide_receipt else (),
+    ):
+        pass
+    files = list(tmp_path.rglob("*.txt"))
+    if size > 128:
+        (saved,) = files
+        assert saved.read_text() == payload
+        assert execution.result is not None
+        assert "read_only" not in execution.to_dict()
+        if hide_receipt:
+            assert execution.result == "Replacement tool result."
+        else:
+            assert saved.name in execution.result
+    else:
+        assert files == []
+        assert execution.result == payload
+        assert execution.to_dict()["read_only"] is True
 
 
 def test_filesystem_reads_opt_in_but_an_output_path_or_write_does_not(tmp_path: Path) -> None:
@@ -106,9 +119,9 @@ def test_filesystem_reads_opt_in_but_an_output_path_or_write_does_not(tmp_path: 
     assert {name for name, function in tools.items() if function.read_only} == {"read_file", "ls", "find_files", "grep"}
     read = tools["read_file"]
     args = {"path": "notes.txt"}
-    assert read.planned_execution("read", args).read_only
-    assert read.planned_execution("blank", {**args, "mindroom_output_path": "  "}).read_only
-    assert not read.planned_execution("redirect", {**args, "mindroom_output_path": "copy.txt"}).read_only
+    assert read.is_read_only_call(args)
+    assert read.is_read_only_call({**args, "mindroom_output_path": "  "})
+    assert not read.is_read_only_call({**args, "mindroom_output_path": "copy.txt"})
 
 
 def test_tool_execution_persists_only_positive_read_only_proof() -> None:
