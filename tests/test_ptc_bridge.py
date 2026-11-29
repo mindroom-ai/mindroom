@@ -22,7 +22,12 @@ from mindroom import ai, workflow
 from mindroom.agent_cli.client import AgentCliClient, AgentCliRefusedError
 from mindroom.agent_cli.json_io import MAX_RAW_RESULT_BYTES
 from mindroom.agent_cli.session import CliTurnOwner
-from mindroom.agent_cli.shell_contract import AGENT_CLI_TOKEN_ENV, AGENT_CLI_WINDOW_HEADER
+from mindroom.agent_cli.shell_contract import (
+    AGENT_CLI_TOKEN_ENV,
+    AGENT_CLI_URL_ENV,
+    AGENT_CLI_WINDOW_ENV,
+    AGENT_CLI_WINDOW_HEADER,
+)
 from mindroom.agent_cli.workflow_bridge import CliBackend
 from mindroom.config.models import ToolConfigEntry
 from mindroom.llm.events import TextDelta, ToolCompleted
@@ -293,6 +298,47 @@ def test_sdk_describes_a_toolkit_without_sending_a_function(monkeypatch: pytest.
 
     assert workflow.describe_tool("calculator") == descriptor
     client.operation.assert_called_once_with({"operation": "tools.describe", "toolkit": "calculator"})
+
+
+@pytest.mark.asyncio
+async def test_sdk_describes_a_dotted_name_suggested_by_the_live_api(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """Follow the server's disambiguation hint with the inline SDK."""
+
+    async def list_items() -> list[str]:
+        return ["example"]
+
+    async def read_item(name: str) -> str:
+        """Read an item by name."""
+        return name
+
+    toolkit = _toolkit("multi_fn_toolkit", list_items, read_item)
+    async with _live_bridge(tmp_path, running_api, toolkit) as (owner, client), owner._window("describe"):
+        monkeypatch.delenv(RUN_ID_ENV, raising=False)
+        monkeypatch.setenv(AGENT_CLI_WINDOW_ENV, "describe")
+        monkeypatch.setenv(AGENT_CLI_URL_ENV, str(client.base_url.copy_with(path="/")))
+        monkeypatch.setenv(AGENT_CLI_TOKEN_ENV, client.headers["Authorization"].removeprefix("Bearer "))
+
+        with pytest.raises(workflow.ToolError, match=r"specify TOOLKIT\.FUNCTION") as ambiguous:
+            await asyncio.to_thread(workflow.describe_tool, "multi_fn_toolkit")
+        assert ambiguous.value.kind == "failed"
+        assert "list_items, read_item" in str(ambiguous.value)
+
+        descriptor = await asyncio.to_thread(workflow.describe_tool, "multi_fn_toolkit.read_item")
+        assert descriptor["toolkit"] == "multi_fn_toolkit"
+        assert descriptor["function"] == "read_item"
+        assert descriptor["description"] == "Read an item by name."
+        schema = descriptor["input_schema"]
+        assert isinstance(schema, dict)
+        assert schema["properties"]["name"]["type"] == "string"
+
+        for name in (".fn", "tk."):
+            with pytest.raises(workflow.ToolError, match=r"describe_tool\(\) requires TOOLKIT") as malformed:
+                await asyncio.to_thread(workflow.describe_tool, name)
+            assert malformed.value.kind == "failed"
 
 
 def _assert_result_unavailable(receipt: dict[str, object], detail: str) -> None:

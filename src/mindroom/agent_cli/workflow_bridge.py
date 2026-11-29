@@ -87,7 +87,13 @@ class CliBackend:
         return cast("list[dict[str, object]]", page["items"])
 
     def describe_tool(self, toolkit: str, function: str | None = None) -> dict[str, object]:
-        """Read a tool's description and schema; omit function for a single-function toolkit."""
+        """Read a tool's description and schema with a toolkit-only, dotted, or two-argument selector."""
+        if function is None and "." in toolkit:
+            resolved_toolkit, _, resolved_function = toolkit.rpartition(".")
+            if not resolved_toolkit or not resolved_function:
+                msg = "describe_tool() requires TOOLKIT, TOOLKIT and FUNCTION, or TOOLKIT.FUNCTION"
+                raise self._error_type(msg, kind="failed")
+            toolkit, function = resolved_toolkit, resolved_function
         payload: dict[str, object] = {"operation": "tools.describe", "toolkit": toolkit}
         if function is not None:
             payload["function"] = function

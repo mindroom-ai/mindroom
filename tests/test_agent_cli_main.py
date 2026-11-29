@@ -973,11 +973,11 @@ def test_python_command_preserves_arguments(capsys, monkeypatch) -> None:
 
 @pytest.mark.parametrize(("args", "expected"), [([], ["-"]), (["-", "--flag", "--"], ["-", "--flag", "--"])])
 def test_python_reads_stdin(args, expected, capsys, monkeypatch) -> None:
-    code = 'import sys\n[sys.argv, "__file__" in globals(), sys._getframe().f_code.co_filename]'
+    code = "import sys\n[sys.argv, __file__, sys._getframe().f_code.co_filename]"
     monkeypatch.setattr(sys, "stdin", StringIO(code))
     assert main(["python", *args]) == 0
     output = capsys.readouterr()
-    assert json.loads(output.out) == [expected, False, "<stdin>"]
+    assert json.loads(output.out) == [expected, "<stdin>", "<stdin>"]
     assert output.err == ""
 
 

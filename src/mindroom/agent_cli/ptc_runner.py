@@ -92,7 +92,7 @@ def _execute(source: str | bytes, filename: str, file: Path | None) -> None:
     from mindroom import workflow  # noqa: PLC0415 - Keep the SDK out of CLI startup and help.
 
     entry = types.ModuleType("__main__")
-    if file is not None:
+    if filename != _COMMAND_FILENAME:
         entry.__file__ = filename
     entry.__dict__.update({name: getattr(workflow, name) for name in _HELPERS})
     sys.modules["__main__"] = entry

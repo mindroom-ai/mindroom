@@ -759,7 +759,10 @@ def search_tools(query: str, *, toolkit: str | None = None, limit: int = 20) -> 
 
 
 def describe_tool(toolkit: str, function: str | None = None) -> dict[str, object]:
-    """Read a tool's description and schema; omit function for a single-function toolkit."""
+    """Read a tool's description and schema.
+
+    Pass TOOLKIT.FUNCTION or TOOLKIT with a separate function; a single-function TOOLKIT can stand alone.
+    """
     return _inline_backend(discovery=True).describe_tool(toolkit, function)
 
 
