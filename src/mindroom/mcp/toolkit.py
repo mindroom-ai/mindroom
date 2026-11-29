@@ -5,7 +5,9 @@ from __future__ import annotations
 import functools
 import json
 import re
-from typing import TYPE_CHECKING
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, cast
 
 from mindroom.mcp.config import resolved_mcp_tool_prefix
 from mindroom.mcp.errors import MCPToolCallError, MCPToolUnavailableError
@@ -14,7 +16,7 @@ from mindroom.tool_system.authoring import Toolkit, passthrough_tool
 from mindroom.tool_system.filters import tool_name_allowed
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import Awaitable, Callable, Iterator, Mapping
 
     from mindroom.constants import RuntimePaths
     from mindroom.credentials.manager import CredentialsManager
@@ -25,6 +27,11 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
 _ACTIVE_MCP_SERVER_MANAGER: MCPServerManager | None = None
+_UNSET = object()
+_SCOPED_MCP_SERVER_MANAGER: ContextVar[MCPServerManager | object | None] = ContextVar(
+    "mindroom_scoped_mcp_server_manager",
+    default=_UNSET,
+)
 # How servers word a refusal of a call's arguments: the JSON-RPC invalid-params code, the MCP SDKs' "Input validation
 # error", and pydantic's "validation error for".
 _ARGUMENT_REJECTION = re.compile(r"-32602|validation error|invalid (?:arguments|params)", re.IGNORECASE)
@@ -41,9 +48,20 @@ def bind_mcp_server_manager(manager: MCPServerManager | None) -> None:
     _ACTIVE_MCP_SERVER_MANAGER = manager
 
 
+@contextmanager
+def mcp_server_manager_scope(manager: MCPServerManager | None) -> Iterator[None]:
+    """Use a turn's MCP manager, masking the process default even when the turn has no servers."""
+    token = _SCOPED_MCP_SERVER_MANAGER.set(manager)
+    try:
+        yield
+    finally:
+        _SCOPED_MCP_SERVER_MANAGER.reset(token)
+
+
 def require_mcp_server_manager() -> MCPServerManager | None:
     """Return the active runtime manager when one is bound."""
-    return _ACTIVE_MCP_SERVER_MANAGER
+    manager = _SCOPED_MCP_SERVER_MANAGER.get()
+    return _ACTIVE_MCP_SERVER_MANAGER if manager is _UNSET else cast("MCPServerManager | None", manager)
 
 
 def _normalize_tool_name_filter(value: list[str] | str | None) -> list[str] | None:

@@ -6339,6 +6339,7 @@ depends_on = [
 visibility = [
     "mindroom.agents",
     "mindroom.approval.tool_owners",
+    "mindroom.headless",
     "mindroom.mcp.registry",
     "mindroom.mcp_gateway.toolkits",
     "mindroom.orchestrator",
@@ -11246,6 +11247,7 @@ from = ["mindroom.tool_system.dynamic_toolkits"]
 expose = [
     "MindRoomMCPToolkit",
     "bind_mcp_server_manager",
+    "mcp_server_manager_scope",
     "require_mcp_server_manager",
 ]
 from = ["mindroom.mcp.toolkit"]
@@ -17942,6 +17944,9 @@ depends_on = [
     "mindroom.llm",
     "mindroom.logging_config",
     "mindroom.matrix.state",
+    "mindroom.mcp.errors",
+    "mindroom.mcp.manager",
+    "mindroom.mcp.toolkit",
     "mindroom.providers.model_http_client",
     "mindroom.response_turn",
     "mindroom.tool_system.agent_tools",

@@ -97,7 +97,7 @@ The checks cover the agent and every agent it can reach through `delegate_to`.
 | A team as `agent` | Headless runs answer with one agent. |
 | Tools that run in a worker, through `worker_tools` or the sandbox settings | Every tool of a headless run runs in the calling process. |
 | `shell` without `defaults.allow_shell_without_worker: true` | Without it, every command the agent runs returns an error. |
-| [MCP](mcp.md) tools | A running MindRoom connects to MCP servers. |
+| OAuth-backed [MCP](mcp.md) servers | A running MindRoom manages their OAuth connections. |
 | [`knowledge_bases`](knowledge.md), semantic file `memory_search`, and the [knowledge graph](knowledge-graph.md) | A running MindRoom indexes them. |
 | Enabled [`plugins`](plugins.md) | A running MindRoom loads them. |
 | A requester who is not in `administrators`, or no administrators | Without a room, only administrators pass every shared agent's responder access, which delegation checks. |
@@ -105,6 +105,13 @@ The checks cover the agent and every agent it can reach through `delegate_to`.
 
 Memory runs headless: [Mem0](memory.md) memories are recalled into the turn, and file memory is read as in Matrix; set `memory: none` to run without memory.
 As in the [OpenAI-compatible API](openai-api.md#limitations), tools that need a Matrix room, such as `scheduler`, and tool functions that a [tool approval](tool-approval.md) rule gates are hidden from the agent.
+
+## MCP servers
+
+Headless turns can use non-OAuth [MCP](mcp.md) servers over `stdio`, `sse`, or `streamable-http`.
+Each turn connects only to enabled servers used by the lead or its reachable subagents and disconnects on exit, including on cancellation.
+If discovery fails for one of those servers, `required: true` raises an `MCPConnectionError` before the first model request; optional servers contribute no tools while unavailable.
+`validate_config` checks the settings without connecting to any server.
 
 ## Subagents
 

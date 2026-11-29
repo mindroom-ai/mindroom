@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -19,6 +19,9 @@ from mindroom.entity_resolution import persist_offline_entity_accounts
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.logging_config import use_library_logging
 from mindroom.matrix.state import matrix_state_for_runtime
+from mindroom.mcp.errors import MCPConnectionError, MCPError
+from mindroom.mcp.manager import MCPServerManager
+from mindroom.mcp.toolkit import mcp_server_manager_scope
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.response_turn import detached_turn_context
 from mindroom.tool_system.agent_tools import resolve_agent_tools
@@ -34,7 +37,7 @@ from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
     from pathlib import Path
 
     from mindroom.config.main import Config
@@ -126,11 +129,16 @@ def _agent_problems(config: Config, runtime_paths: RuntimePaths, agent: str) -> 
         if uses_knowledge_graph(config, name):
             problems.append(f"agent {name!r}: the knowledge graph needs a running MindRoom")
         agent_tools = resolve_agent_tools(config, name, tools)
-        mcp = [tool for tool in agent_tools.tool_names if tools.mcp_server_id(tool)]
-        if mcp:
-            problems.append(f"agent {name!r}: MCP tools need a running MindRoom: {', '.join(mcp)}")
+        mcp_tools = {tool: tools.mcp_server_id(tool) for tool in agent_tools.tool_names}
+        for tool, server_id in mcp_tools.items():
+            if server_id is not None:
+                server = config.mcp_servers.get(server_id)
+                if server is not None and server.enabled and server.auth is not None:
+                    problems.append(
+                        f"agent {name!r}: OAuth-backed MCP server {server_id!r} (tool {tool!r}) needs a running MindRoom",
+                    )
         routed = [
-            tool for tool in agent_tools.tool_names if tool not in mcp and agent_tools.runs_in_worker(tool, placement)
+            tool for tool, sid in mcp_tools.items() if sid is None and agent_tools.runs_in_worker(tool, placement)
         ]
         if routed:
             problems.append(
@@ -141,6 +149,50 @@ def _agent_problems(config: Config, runtime_paths: RuntimePaths, agent: str) -> 
                 f"agent {name!r}: shell runs in this process; set defaults.allow_shell_without_worker: true",
             )
     return problems
+
+
+@asynccontextmanager
+async def _headless_mcp_scope(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    agent: str,
+) -> AsyncIterator[MCPServerManager | None]:
+    """Own only the MCP sessions the lead and its reachable subagents can use."""
+    tools = config_plugins(config, runtime_paths).tools
+    server_ids = {
+        tools.mcp_server_id(tool)
+        for name in config.get_agent_delegation_closure(agent)
+        for tool in resolve_agent_tools(config, name, tools).tool_names
+    }
+    servers = {
+        sid: server
+        for sid, server in config.mcp_servers.items()
+        if sid in server_ids and server.enabled and server.auth is None
+    }
+    if not servers:
+        with mcp_server_manager_scope(None):
+            yield None
+        return
+    subset = config.model_copy(update={"mcp_servers": servers})
+    manager = MCPServerManager(runtime_paths)
+    try:
+        await manager.sync_servers(subset)
+        if failed := sorted(manager.failed_required_server_ids()):
+            reasons = []
+            for sid in failed:
+                try:
+                    manager.get_catalog(sid)
+                except MCPError as exc:
+                    # Transport errors can contain URLs or response details; report only the recorded error kind.
+                    reasons.append(f"{sid} ({type(exc).__name__})")
+                else:
+                    reasons.append(sid)
+            msg = f"Required MCP servers failed discovery: {', '.join(reasons)}"
+            raise MCPConnectionError(failed[0], msg)
+        with mcp_server_manager_scope(manager):
+            yield manager
+    finally:
+        await manager.shutdown()
 
 
 def _problems(
@@ -267,10 +319,11 @@ async def run_turn(
     headers = (
         nullcontext() if request_headers is None else bind_request_headers(lambda: request_headers(_running_run(agent)))
     )
-    with detached_requester_context(authority), detached_tool_scope(identity), tool_workdir(workdir), headers:
-        result = await _closing_connections_after_last_turn(
-            ai_response(replace(turn, show_tool_calls=False), runtime_paths, validated),
-        )
+    async with _headless_mcp_scope(validated, runtime_paths, agent):
+        with detached_requester_context(authority), detached_tool_scope(identity), tool_workdir(workdir), headers:
+            result = await _closing_connections_after_last_turn(
+                ai_response(replace(turn, show_tool_calls=False), runtime_paths, validated),
+            )
     metadata = result.run_metadata
     return HeadlessResult(
         text=result.text,
