@@ -129,7 +129,7 @@ async def _delegation_catalog(
         target=replace(runtime.target, session_id="session"),
         cli_approval_handler=approval_handler,
     )
-    catalog.runtime_context = runtime
+    catalog.authority = runtime
     identity = runtime.execution_identity
     store = create_session_storage("helper", config, paths, identity)
     catalog.store = store

@@ -274,11 +274,19 @@ def _credentialed_storage(tmp_path: Path, config: dict[str, Any]) -> None:
         ),
         pytest.param(
             lambda c, _p: (
-                c.update(mcp_servers={"docs": {"transport": "stdio", "command": "true"}})
+                c.update(
+                    mcp_servers={
+                        "docs": {
+                            "transport": "streamable-http",
+                            "url": "https://example.com/mcp",
+                            "auth": {"type": "oauth"},
+                        },
+                    },
+                )
                 or c["agents"]["coder"]["tools"].append("mcp_docs")
             ),
-            "MCP tools need a running MindRoom: mcp_docs",
-            id="mcp",
+            "agent 'coder': OAuth-backed MCP server 'docs' (tool 'mcp_docs') needs a running MindRoom",
+            id="mcp-oauth",
         ),
         pytest.param(lambda c, _p: c.update(administrators=[]), "administrators is empty", id="no-administrators"),
         pytest.param(

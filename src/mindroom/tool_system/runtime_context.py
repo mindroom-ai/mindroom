@@ -19,16 +19,18 @@ from mindroom.hooks import (
     emit,
     validate_event_name,
 )
+from mindroom.hooks.execution import judgment_observation
+from mindroom.judgment.observation import bind_judgment_observer
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.context_bound_streams import context_bound_async_stream
 from mindroom.tool_system.context_scope import (
     current_budget_monitor,  # noqa: F401
     current_requester_id,  # noqa: F401
-    detached_requester_context,  # noqa: F401
+    detached_requester_context,
     get_detached_requester_context,  # noqa: F401
     get_tool_runtime_context,
-    tool_runtime_context,
 )
+from mindroom.tool_system.context_scope import tool_runtime_context as _bind_tool_runtime_context
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.worker_routing import (
     bind_detached_execution_identity,
@@ -39,6 +41,7 @@ from mindroom.workers.placements import placement_for_session
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
+    from contextlib import AbstractContextManager
     from pathlib import Path
 
     import nio
@@ -138,6 +141,27 @@ class ToolRuntimeContext:
     def current_config(self) -> Config:
         """Return the managed runtime's current config or this detached snapshot."""
         return self.config_provider() if self.config_provider is not None else self.config
+
+    def judgment_observation(
+        self,
+        *,
+        agent_name: str | None = None,
+        target: tuple[str, str | None] | None = None,
+    ) -> AbstractContextManager[None]:
+        """Observe judgments for this tool's agent and room, unless checking a different destination."""
+        room_id, thread_id = target if target is not None else (self.room_id, self.resolved_thread_id)
+        return judgment_observation(
+            self.hooks,
+            self.current_config,
+            self.runtime_paths,
+            owner=self.orchestrator,
+            correlation_id=self.correlation_id,
+            agent_name=agent_name or self.agent_name,
+            room_id=room_id,
+            thread_id=thread_id,
+            turn_id=self.turn_id,
+            parent_turn_id=self.parent_turn_id,
+        )
 
     @property
     def recipient(self) -> str:
@@ -724,10 +748,39 @@ async def emit_custom_event(
     await emit(context.hooks.registry, event_name, hook_context)
 
 
+def detached_judgment_observation(config: Config, runtime_paths: RuntimePaths) -> AbstractContextManager[None]:
+    """Observe a detached judgment through configured plugins, without Matrix bindings or a turn."""
+    hooks = config_plugins(config, runtime_paths).hooks
+    return judgment_observation(HookBindings(registry=hooks), config, runtime_paths)
+
+
+@contextmanager
+def tool_runtime_context(context: ToolRuntimeContext | None) -> Iterator[None]:
+    """Install the tool context; only a full runtime context supplies judgment hooks."""
+    # Check the actual type: a minimal context or a Mock with this spec carries no hook bindings.
+    observation = (
+        context.judgment_observation()
+        if context is not None and issubclass(type(context), ToolRuntimeContext)
+        else bind_judgment_observer(None)
+    )
+    with _bind_tool_runtime_context(context), observation:
+        yield
+
+
 @contextmanager
 def detached_tool_scope(identity: ToolExecutionIdentity | None) -> Iterator[None]:
     """Run as ``identity`` outside any Matrix conversation, clearing the context of one that encloses this scope."""
     with tool_runtime_context(None), bind_detached_execution_identity(identity):
+        yield
+
+
+@contextmanager
+def detached_authority_scope(
+    context: DetachedRequesterContext,
+    execution_identity: ToolExecutionIdentity,
+) -> Iterator[None]:
+    """Rebind a detached requester's authority for its prepared tools without inheriting an enclosing room."""
+    with detached_requester_context(context), detached_tool_scope(execution_identity):
         yield
 
 

@@ -176,7 +176,7 @@ def _wait_step(started: asyncio.Event) -> Await:
     return Await(_wait)
 
 
-async def _broken_usage(*_args: object) -> None:
+async def _broken_usage(*_args: object, **_attempt_details: object) -> None:
     msg = "disk full"
     raise OSError(msg)
 
@@ -401,7 +401,7 @@ async def test_request_compaction_summary_rejects_tool_calls_after_billing(stop_
     )
     recorded: list[MessageMetrics] = []
 
-    async def on_usage(_identity: ModelIdentity, u: MessageMetrics) -> None:
+    async def on_usage(_identity: ModelIdentity, u: MessageMetrics, **_attempt_details: object) -> None:
         recorded.append(u)
 
     req = ModelRequest(messages=(_msg("user", "compact"),))
@@ -1463,7 +1463,7 @@ def _fork_case(
 async def test_fork_fallback_to_primary_xml() -> None:
     recorded: list[tuple[ModelIdentity, MessageMetrics]] = []
 
-    async def capture_usage(model_id: ModelIdentity, metrics: MessageMetrics) -> None:
+    async def capture_usage(model_id: ModelIdentity, metrics: MessageMetrics, **_attempt_details: object) -> None:
         recorded.append((model_id, metrics))
 
     tc = tool_call("search", "call_1")

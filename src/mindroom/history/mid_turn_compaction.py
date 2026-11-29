@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.request_size import RequestSize, RequestSizer
+    from mindroom.history.summary_call import SummaryUsageRecorder
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import (
         CompactionLifecycle,
@@ -83,9 +84,8 @@ if TYPE_CHECKING:
         ResolvedReplayPlan,
     )
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import ModelIdentity, ModelProvider, ModelRequest
+    from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.llm.usage import MessageMetrics
     from mindroom.run_storage import RunStorage
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
@@ -832,7 +832,7 @@ def _prompt_context(prompt: Message, budget_tokens: int) -> Message:
 def _summary_usage_recorder(
     compaction: _MidTurnCompaction,
     record: AnyRunRecord,
-) -> Callable[[ModelIdentity, MessageMetrics], Awaitable[None]] | None:
+) -> SummaryUsageRecorder | None:
     """Record each summary response under the reply's usage owner, else in the run's own session storage.
 
     The usage is recorded under the current request's requester, as a compaction before the reply records its own.

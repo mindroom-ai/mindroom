@@ -486,10 +486,12 @@ async def test_evaluate_triage_llm_true_false_and_untrusted_boundary(
         *,
         owner: str,
         question_id: str,
+        summary_question_id: str,
     ) -> Callable[[JudgmentRequest], Awaitable[JudgmentResult[bool]]]:
         captured["settings"] = settings
         captured["owner"] = owner
         captured["question_id"] = question_id
+        assert summary_question_id == "reactive_trigger"
         return fake_evaluator
 
     monkeypatch.setattr("mindroom.reactive_triggers.triage.create_judgment_evaluator", fake_create)
@@ -569,6 +571,7 @@ async def test_evaluate_triage_probability_providers(
         *,
         owner: str,  # noqa: ARG001
         question_id: str,  # noqa: ARG001
+        summary_question_id: str,  # noqa: ARG001
     ) -> AsyncMock:
         captured_settings.append(settings)
         return AsyncMock(

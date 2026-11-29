@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
 
 import pytest
@@ -23,6 +24,7 @@ from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.agent_nodes import _turn_job_id
 from mindroom.workflow_runs.graph import graph_rows
 from mindroom.workflow_runs.models import WorkflowNodeState
+from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.fakes.scripted_model import Await, answer, usage
 from tests.scripted_agent_helpers import raising
 from tests.workflow_helpers import FakeWorkflowGateway, NodeFailed, WorkflowStack, completed, sdk_env, workflow_stack
@@ -273,15 +275,25 @@ async def test_two_asks_at_once_on_one_session_are_refused_and_two_sessions_run_
     stack: WorkflowStack,
 ) -> None:
     """Concurrent asks on one session fail with the plan's message; two different sessions run at once."""
+    entered_a, entered_b = asyncio.Event(), asyncio.Event()
     gate_a, gate_b = asyncio.Event(), asyncio.Event()
-    stack.child_script([Await(gate_a.wait), *answer("from_a")], [Await(gate_b.wait), *answer("from_b")])
+
+    async def hold_turn(entered: asyncio.Event, gate: asyncio.Event) -> None:
+        entered.set()
+        await gate.wait()
+
+    stack.child_script(
+        [Await(partial(hold_turn, entered_a, gate_a)), *answer("from_a")],
+        [Await(partial(hold_turn, entered_b, gate_b)), *answer("from_b")],
+    )
 
     await stack.result("@0", "session", {"name": "alpha"}, meta={"name": "alpha"})
     await stack.result("@1", "session", {"name": "beta"}, meta={"name": "beta"})
 
-    # Start alpha turn 1 and wait until it is running.
+    # Start alpha turn 1 and wait until it takes the first scripted turn.
     receipt_a = await stack.submit("@2", "turn", _turn_args("@0", 1, "work a"), meta={"name": "alpha"})
     assert receipt_a.state == WorkflowNodeState.RUNNING.value
+    await asyncio.wait_for(entered_a.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
 
     # A second ask on alpha while turn 1 is live fails with the plan's message.
     with pytest.raises(NodeFailed) as overlap:
@@ -291,6 +303,7 @@ async def test_two_asks_at_once_on_one_session_are_refused_and_two_sessions_run_
     # A concurrent ask on beta runs at the same time as alpha.
     receipt_b = await stack.submit("@4", "turn", _turn_args("@1", 1, "work b"), meta={"name": "beta"})
     assert receipt_b.state == WorkflowNodeState.RUNNING.value
+    await asyncio.wait_for(entered_b.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
     assert stack.store.get_node(stack.run_id, "@2").state is WorkflowNodeState.RUNNING  # type: ignore[union-attr]
     assert stack.store.get_node(stack.run_id, "@4").state is WorkflowNodeState.RUNNING  # type: ignore[union-attr]
 

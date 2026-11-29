@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from mindroom.agent_cli.session import headless_agent_cli_endpoint
 from mindroom.agent_cli.shell_access import minimal_shell_problems
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.approval.tool_approval import tool_may_require_approval
@@ -74,18 +75,40 @@ def minimal_mode_problems(
     runtime_paths: RuntimePaths,
     agent_name: str,
     execution_identity: ToolExecutionIdentity,
+    *,
+    require_api_server: bool = True,
 ) -> list[str]:
     """Return every unmet agent and deployment requirement for one agent scope."""
-    worker_target = resolve_agent_execution(
-        agent_name,
-        config,
-        runtime_paths,
-        execution_identity=execution_identity,
-    ).worker_target
-    return [
+    try:
+        worker_target = resolve_agent_execution(
+            agent_name,
+            config,
+            runtime_paths,
+            execution_identity=execution_identity,
+        ).worker_target
+    except ValueError as exc:
+        if execution_identity.channel != "headless":
+            raise
+        return [str(exc)]
+    endpoint = headless_agent_cli_endpoint(execution_identity)
+    problems = [
         *_shell_problems(config, runtime_paths, agent_name, worker_target),
-        *minimal_shell_problems(config, runtime_paths, agent_name, worker_target=worker_target),
+        *minimal_shell_problems(
+            config,
+            runtime_paths,
+            agent_name,
+            worker_target=worker_target,
+            require_api_server=require_api_server,
+            headless_base_url=endpoint.base_url if endpoint is not None else None,
+        ),
     ]
+    if execution_identity.channel == "headless" and tool_may_require_approval(
+        config,
+        SHELL_FUNCTION,
+        agent_name=agent_name,
+    ):
+        problems.append(f"Use standard mode: headless minimal mode cannot run an approval-gated `{SHELL_FUNCTION}`.")
+    return problems
 
 
 def minimal_subagent_candidates(
@@ -95,7 +118,8 @@ def minimal_subagent_candidates(
     caller_identity: ToolExecutionIdentity | None,
 ) -> list[str]:
     """List agents to advertise as minimal subagents; a child that still cannot run fails with a recovery hint."""
-    if caller_identity is not None and caller_identity.channel != "matrix":
+    endpoint = headless_agent_cli_endpoint(caller_identity)
+    if caller_identity is not None and caller_identity.channel != "matrix" and endpoint is None:
         return []
     tools = config_plugins(config, runtime_paths).tools
     candidates = []
@@ -112,7 +136,13 @@ def minimal_subagent_candidates(
             target = resolve_agent_execution(name, config, runtime_paths, execution_identity=identity).worker_target
         except ValueError:
             continue  # A private child may not have a valid requester scope to advertise.
-        if not minimal_shell_problems(config, runtime_paths, name, worker_target=target):
+        if not minimal_shell_problems(
+            config,
+            runtime_paths,
+            name,
+            worker_target=target,
+            headless_base_url=endpoint.base_url if endpoint is not None else None,
+        ):
             candidates.append(name)
     return candidates
 

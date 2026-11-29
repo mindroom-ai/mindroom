@@ -27,7 +27,9 @@ from mindroom.desktop.accessibility import (
     AccessibilityState,
     AccessibilityWindowChangedError,
     DesktopApp,
+    DesktopRect,
     MacAccessibilityBackend,
+    filter_accessibility_state,
 )
 from mindroom.desktop.bridge import (
     DesktopBridge,
@@ -188,7 +190,12 @@ async def _handle(bridge: DesktopBridge, event: AuthenticatedToDeviceEvent) -> N
     if isinstance(state_id, str):
         controller_key = bridge._match_controller(event)
         if controller_key is not None:
-            bridge._observations.remember(replace(STATE, state_id=state_id), command, controller_key=controller_key)
+            bridge._observations.remember(
+                replace(STATE, state_id=state_id),
+                command,
+                controller_key=controller_key,
+            )
+            bridge._observations.invalidate_diff_bases(STATE.app_id)
     await bridge.on_to_device_event(event)
     await _execute(bridge)
     await bridge.deliver_pending()
@@ -3396,6 +3403,7 @@ async def test_wire_trimmed_screenshot_backed_click_succeeds_after_unrelated_ax_
             *,
             include_elements: bool = True,
             window_id: int | None = None,
+            **_kw: object,
         ) -> AccessibilityState:
             return backend.get_app_state(app_id, include_elements=include_elements, window_id=window_id)
 
@@ -3618,6 +3626,7 @@ async def test_chained_observation_none_and_settle_ms_sequence(transport: AsyncM
             *,
             include_elements: bool = True,
             window_id: int | None = None,
+            **_kw: object,
         ) -> AccessibilityState:
             timeline.append(("get_app_state", app_id))
             return super().get_app_state(app_id, include_elements=include_elements, window_id=window_id)
@@ -3804,6 +3813,7 @@ async def test_launch_app_with_observation_none_invalidates_prior_state_id(
             *,
             include_elements: bool = True,
             window_id: int | None = None,
+            **_kw: object,
         ) -> AccessibilityState:
             self.calls.append(("get_app_state", app_id))
             return backend.get_app_state(app_id, include_elements=include_elements, window_id=window_id)
@@ -3991,6 +4001,7 @@ async def test_bridge_window_id_selection_pinning_and_fallback_when_closed(trans
             *,
             include_elements: bool = True,
             window_id: int | None = None,
+            **_kw: object,
         ) -> AccessibilityState:
             if window_id is not None and window_id in self.closed_window_ids:
                 msg = f"Allowed application has no accessible window with window_id {window_id}."
@@ -4017,19 +4028,878 @@ async def test_bridge_window_id_selection_pinning_and_fallback_when_closed(trans
     assert reply1.result["state"]["window_id"] == 202
     s1 = reply1.result["state"]["state_id"]
 
+    save_ref = reply1.result["state"]["elements"][0]["ref"]
     await _send(bridge, "click_element", 5, app=APP_ID, state_id=s1, element_index=0)
     reply2 = _response(transport)
     assert reply2.ok is True
     assert reply2.result["state"]["window_id"] == 202
+    assert reply2.result["state"]["diff"]["base_state_id"] == s1
     s2 = reply2.result["state"]["state_id"]
+    assert bridge._observations.pinned_window_id(s2) == 202
     assert provider.window_id_calls == [202, 202]
 
     # When the pinned window closes after an action, follow-up falls back to the active window with a concise warning.
     provider.closed_window_ids.add(202)
-    await _send(bridge, "click_element", 6, app=APP_ID, state_id=s2, element_index=0)
+    await _send(bridge, "click_element", 6, app=APP_ID, state_id=s1, element_ref=save_ref)
     reply3 = _response(transport)
     assert reply3.ok is True
     assert "window_id" not in reply3.result["state"]
     assert "Pinned window 202 closed" in str(reply3.result.get("warning", ""))
     assert provider.window_id_calls == [202, 202, None]
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_bridge_scoped_and_filtered_get_app_state_end_to_end(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bridge threads interactive_only, query, root_ref, and include_bounds while blocking fallback on filtered states."""
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    backend, services, _ = _fake_mac_backend()
+    services.attributes["window-1"]["children"] = UserList(["status", "sidebar"])
+    services.attributes["status"] = {
+        "role": "AXStaticText",
+        "title": "Idle",
+        "position": SimpleNamespace(x=20, y=30),
+        "size": SimpleNamespace(width=100, height=20),
+    }
+    services.attributes["sidebar"] = {
+        "role": "AXGroup",
+        "title": "Sidebar",
+        "position": SimpleNamespace(x=10, y=20),
+        "size": SimpleNamespace(width=200, height=600),
+        "children": UserList(["nav-text", "button"]),
+    }
+    services.attributes["nav-text"] = {
+        "role": "AXStaticText",
+        "title": "Workspace",
+        "position": SimpleNamespace(x=20, y=60),
+        "size": SimpleNamespace(width=120, height=20),
+    }
+
+    class _MacFilteredProvider(FakeProvider):
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            window_id: int | None = None,
+            interactive_only: bool = False,
+            query: str | None = None,
+            root_state_id: str | None = None,
+            root_element_index: int | None = None,
+        ) -> AccessibilityState:
+            return backend.get_app_state(
+                app_id,
+                include_elements=include_elements,
+                window_id=window_id,
+                interactive_only=interactive_only,
+                query=query,
+                root_state_id=root_state_id,
+                root_element_index=root_element_index,
+            )
+
+        def click_element(self, *, app_id: str, state_id: str, element_index: int) -> None:
+            backend.click_element(app_id, state_id, element_index)
+
+    bridge = DesktopBridge(
+        client=object(),
+        provider=_MacFilteredProvider(),
+        policy=_policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+    )
+
+    # 1. Initial full state omits passive bounds by default.
+    await _handle(bridge, _event(_command("get_app_state", request_id="f1", sequence=1, parameters={"app": APP_ID})))
+    full_resp = _response(transport)
+    assert full_resp.ok
+    full_elements = full_resp.result["state"]["elements"]
+    status_el = next(el for el in full_elements if el.get("name") == "Idle")
+    sidebar_el = next(el for el in full_elements if el.get("name") == "Sidebar")
+    assert "bounds" not in status_el
+    assert "filtered" not in full_resp.result["state"]
+
+    # 2. include_bounds=True emits compact bounds on passive nodes too.
+    await _handle(
+        bridge,
+        _event(
+            _command(
+                "get_app_state",
+                request_id="f2",
+                sequence=2,
+                parameters={"app": APP_ID, "include_bounds": True, "observation": "tree"},
+            ),
+        ),
+    )
+    bounds_resp = _response(transport)
+    assert bounds_resp.ok
+    status_with_bounds = next(el for el in bounds_resp.result["state"]["elements"] if el.get("name") == "Idle")
+    assert isinstance(status_with_bounds["bounds"], list)
+    assert len(status_with_bounds["bounds"]) == 4
+
+    # 3. root_ref + query scopes to sidebar subtree, emits filtered=True, and fresh element_ref clicks cleanly.
+    await _handle(
+        bridge,
+        _event(
+            _command(
+                "get_app_state",
+                request_id="f3",
+                sequence=3,
+                parameters={"app": APP_ID, "root_ref": sidebar_el["ref"], "interactive_only": True, "query": "save"},
+            ),
+        ),
+    )
+    filtered_resp = _response(transport)
+    assert filtered_resp.ok
+    filtered_state = filtered_resp.result["state"]
+    assert filtered_state["filtered"] is True
+    assert [el["name"] for el in filtered_state["elements"]] == ["Save"]
+    save_ref = filtered_state["elements"][0]["ref"]
+    filtered_state_id = filtered_state["state_id"]
+
+    async def dispatch(cmd: DesktopCommand) -> DesktopResponse:
+        await bridge.on_to_device_event(_event(cmd))
+        await _execute(bridge)
+        await bridge.deliver_pending()
+        return _response(transport)
+
+    # Untargeted coordinate fallback is blocked on the filtered state even though a screenshot was captured.
+    fallback_resp = await dispatch(
+        _command(
+            "click",
+            request_id="f4",
+            sequence=4,
+            parameters={"app": APP_ID, "state_id": filtered_state_id, "x": 500, "y": 500, "button": "left"},
+        ),
+    )
+    assert not fallback_resp.ok
+    assert "unfiltered observation" in (fallback_resp.error or "")
+
+    # Semantic click_element using the filtered observation's fresh element_ref succeeds.
+    click_resp = await dispatch(
+        _command(
+            "click_element",
+            request_id="f5",
+            sequence=5,
+            parameters={
+                "app": APP_ID,
+                "state_id": filtered_state_id,
+                "element_ref": save_ref,
+                "observation": "none",
+            },
+        ),
+    )
+    assert click_resp.ok
+    assert services.performed_actions == [("button", "AXPress")]
+
+    # Cross-session root_ref is rejected before execution.
+    cross_session_resp = await dispatch(
+        replace(
+            _command(
+                "get_app_state",
+                request_id="f6",
+                sequence=6,
+                parameters={"app": APP_ID, "root_ref": sidebar_el["ref"]},
+            ),
+            session_id="other-session",
+        ),
+    )
+    assert not cross_session_resp.ok
+    assert "scope" in (cross_session_resp.error or "")
+
+    # Tree filters with observation="screenshot" fail protocol validation.
+    bad_mode_resp = await dispatch(
+        _command(
+            "get_app_state",
+            request_id="f7",
+            sequence=7,
+            parameters={"app": APP_ID, "observation": "screenshot", "interactive_only": True},
+        ),
+    )
+    assert not bad_mode_resp.ok
+    assert "tree observation" in (bad_mode_resp.error or "")
+
+
+@pytest.mark.asyncio
+async def test_bridge_diffs_repeated_reads_and_after_action_tree_while_retaining_full_state(
+    transport: AsyncMock,
+) -> None:
+    """Repeated reads and follow-up tree observations return deltas while full_state=True returns full trees."""
+    win = AccessibilityElement(0, 0, None, "AXWindow", None, "Editor", None, True, False, WINDOW, ())
+    save = AccessibilityElement(
+        1,
+        1,
+        0,
+        "AXButton",
+        None,
+        "Save",
+        None,
+        True,
+        False,
+        DesktopRect(10, 10, 60, 24),
+        ("AXPress",),
+    )
+    field_v1 = AccessibilityElement(
+        2,
+        1,
+        0,
+        "AXTextField",
+        None,
+        "Title",
+        "draft",
+        True,
+        True,
+        DesktopRect(10, 50, 200, 24),
+        (),
+    )
+    old_btn = AccessibilityElement(
+        3,
+        1,
+        0,
+        "AXButton",
+        None,
+        "Discard",
+        None,
+        True,
+        False,
+        DesktopRect(80, 10, 60, 24),
+        ("AXPress",),
+    )
+
+    field_v2 = replace(field_v1, value="final")
+    new_btn = AccessibilityElement(
+        3,
+        1,
+        0,
+        "AXButton",
+        None,
+        "Publish",
+        None,
+        True,
+        False,
+        DesktopRect(80, 10, 60, 24),
+        ("AXPress",),
+    )
+    field_v3 = replace(field_v1, value="published")
+
+    states = iter(
+        [
+            AccessibilityState("s1", APP_ID, "Editor", WINDOW, (win, save, field_v1, old_btn), False),
+            AccessibilityState("s2", APP_ID, "Editor", WINDOW, (win, save, field_v2, new_btn), False),
+            AccessibilityState("s3", APP_ID, "Editor", WINDOW, (win, save, field_v3, new_btn), False),
+            AccessibilityState("s4", APP_ID, "Editor", WINDOW, (win, save, field_v3, new_btn), False),
+        ],
+    )
+
+    class _SequenceProvider(FakeProvider):
+        def get_app_state(self, app_id: str, *, include_elements: bool = True, **_kw: object) -> AccessibilityState:
+            self.calls.append(("get_app_state", app_id))
+            self.include_elements_calls.append(include_elements)
+            return next(states)
+
+    provider = _SequenceProvider()
+    bridge = DesktopBridge(
+        client=object(),
+        provider=provider,
+        policy=_policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+    )
+
+    # 1. First read returns the full tree.
+    await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
+    first = _response(transport)
+    assert first.ok
+    assert "diff" not in first.result["state"]
+    assert len(first.result["state"]["elements"]) == 4
+    save_ref_s1 = first.result["state"]["elements"][1]["ref"]
+
+    # 2. Second read returns only the delta (Title changed, Publish added, Discard removed).
+    await _send(bridge, "get_app_state", 2, app=APP_ID, observation="tree")
+    second = _response(transport)
+    assert second.ok
+    second_state = second.result["state"]
+    assert second_state["state_id"] == "s2"
+    assert second_state["diff"] == {
+        "base_state_id": "s1",
+        "added": 1,
+        "changed": 1,
+        "removed": 1,
+        "unchanged": 2,
+    }
+    assert second_state["removed"] == [
+        {
+            "role": "AXButton",
+            "name": "Discard",
+            "path": [["AXWindow", "Editor"], ["AXButton", "Discard"]],
+        },
+    ]
+    assert [el["name"] for el in second_state["elements"]] == ["Title", "Publish"]
+    assert all(
+        "index" not in el and "parent_index" not in el and el["path"] == [["AXWindow", "Editor"]]
+        for el in second_state["elements"]
+    )
+    # Remembered state s2 must retain the full element list, not the diff-trimmed list.
+    assert len(bridge._observations._states["s2"].state.elements) == 4
+
+    # 3a. Bare element_index against delta observation s2 is rejected; base s1 + base index still resolves.
+    await _send(bridge, "click_element", 3, app=APP_ID, state_id="s2", element_index=1, observation="tree")
+    err = _response(transport).error or ""
+    assert (not _response(transport).ok, "element_ref" in err, "full_state=True" in err) == (True, True, True)
+
+    await _send(bridge, "click_element", 4, app=APP_ID, state_id="s1", element_index=1, observation="none")
+    assert (_response(transport).ok, ("click_element", (APP_ID, "s1", 1)) in provider.calls) == (True, True)
+
+    # 3b. Unchanged ref from full-rendered base s1 resolves; follow-up s3 diffs against s1.
+    await _send(bridge, "click_element", 5, app=APP_ID, state_id="s1", element_ref=save_ref_s1, observation="tree")
+    acted_state = _response(transport).result["state"]
+    assert (_response(transport).ok, acted_state["state_id"]) == (True, "s3")
+    assert acted_state["diff"] == {"base_state_id": "s1", "added": 1, "changed": 1, "removed": 1, "unchanged": 2}
+    assert [el["name"] for el in acted_state["elements"]] == ["Title", "Publish"]
+
+    # 4. full_state=True returns the full tree; invalid full_state fails closed before provider access.
+    await _send(bridge, "get_app_state", 6, app=APP_ID, observation="tree", full_state=True)
+    full_state = _response(transport).result["state"]
+    assert (_response(transport).ok, full_state["state_id"], "diff" not in full_state, len(full_state["elements"])) == (
+        True,
+        "s4",
+        True,
+        4,
+    )
+    calls_before = len(provider.calls)
+    await _send(bridge, "get_app_state", 7, app=APP_ID, observation="tree", full_state="yes")
+    assert not _response(transport).ok
+    await _send(bridge, "screenshot", 8, app=APP_ID, observation="screenshot", full_state=True)
+    assert (not _response(transport).ok, len(provider.calls) == calls_before) == (True, True)
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_bridge_diff_isolates_callers_and_falls_back_when_over_budget(transport: AsyncMock) -> None:
+    """Different callers never diff against each other, and an over-budget diff falls back to full/drop fitting."""
+    policy = replace(
+        _policy(allow_control=False),
+        allowed_requester_ids=frozenset({ALICE, BOB}),
+    )
+    provider = FakeProvider()
+    bridge = DesktopBridge(client=object(), provider=provider, policy=policy, clock=lambda: NOW_SECONDS)
+
+    await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
+    assert "diff" not in _response(transport).result["state"]
+
+    bob_cmd = _command(
+        "get_app_state",
+        request_id="bob-1",
+        sequence=2,
+        requester_id=BOB,
+        parameters={"app": APP_ID, "observation": "tree"},
+    )
+    await bridge.on_to_device_event(_event(bob_cmd))
+    await _execute(bridge)
+    await bridge.deliver_pending()
+    bob_resp = _response(transport)
+    assert bob_resp.ok
+    assert "diff" not in bob_resp.result["state"]
+    assert len(bob_resp.result["state"]["elements"]) == 1
+
+    # When a diff itself exceeds the inline wire budget, _fit_observed_state falls back to dropping trailing elements.
+    prev_huge = AccessibilityState(
+        "prev-small",
+        APP_ID,
+        "Editor",
+        WINDOW,
+        (AccessibilityElement(0, 0, None, "AXWindow", None, "Editor", None, True, False, WINDOW, ()),),
+        False,
+    )
+    huge_elements = tuple(
+        AccessibilityElement(
+            index=i,
+            depth=1 if i > 0 else 0,
+            parent_index=0 if i > 0 else None,
+            role="AXWindow" if i == 0 else "AXButton",
+            subrole=None,
+            name="Editor" if i == 0 else f"Button-{i}-" + ("x" * 180),
+            value=None,
+            enabled=True,
+            settable=False,
+            bounds=DesktopRect(0, i, 100, 20),
+            actions=("AXPress",) if i > 0 else (),
+        )
+        for i in range(400)
+    )
+    curr_huge = AccessibilityState("curr-huge", APP_ID, "Editor", WINDOW, huge_elements, False)
+    fitted = DesktopBridge._fit_observed_state(
+        _command("get_app_state", parameters={"app": APP_ID, "observation": "tree"}),
+        {"action": "get_app_state", "observation": {"mode": "tree"}},
+        observed_state=curr_huge,
+        mode="tree",
+        screenshot=None,
+        previous=prev_huge,
+    )
+    assert fitted is not None
+    fitted_state, candidate, rendered_full = fitted
+    assert rendered_full is True
+    assert fitted_state.truncated is True
+    assert "diff" not in candidate["state"]
+    assert len(fitted_state.elements) < len(huge_elements)
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_bridge_diff_base_invalidates_on_launch_expiry_and_stale_error(transport: AsyncMock) -> None:
+    """launch_app, base expiry, and provider stale errors all force a fresh full render on the next read."""
+    from mindroom.desktop.accessibility import STATE_TTL_SECONDS  # noqa: PLC0415
+
+    now = NOW_SECONDS
+    provider = FakeProvider()
+    bridge = DesktopBridge(
+        client=object(),
+        provider=provider,
+        policy=replace(_policy(allow_control=True), control_lease_expires_at_ms=round((NOW_SECONDS + 300) * 1000)),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=lambda: now,
+    )
+
+    # 1. First read is full; second read diffs against state-1.
+    await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
+    assert "diff" not in _response(transport).result["state"]
+    await _send(bridge, "get_app_state", 2, app=APP_ID, observation="tree")
+    assert _response(transport).result["state"]["diff"]["base_state_id"] == "state-1"
+
+    # 2. launch_app invalidates prior diff bases -> next read is a fresh full render.
+    await _send(bridge, "launch_app", 3, app=APP_ID, observation="none")
+    assert _response(transport).ok
+    await _send(bridge, "get_app_state", 4, app=APP_ID, observation="tree")
+    after_launch = _response(transport).result["state"]
+    assert "diff" not in after_launch
+    full_after_launch_id = after_launch["state_id"]
+
+    # 3. A diff is emitted before TTL expiry, then after base expiry re-reading recovers a full render.
+    now += STATE_TTL_SECONDS - 10.0
+    await _send(bridge, "get_app_state", 5, app=APP_ID, observation="tree")
+    assert _response(transport).result["state"]["diff"]["base_state_id"] == full_after_launch_id
+
+    now += 15.0
+    await _send(bridge, "get_app_state", 6, app=APP_ID, observation="tree")
+    recovered = _response(transport).result["state"]
+    assert "diff" not in recovered
+    recovered_id = recovered["state_id"]
+
+    # 4. Provider stale-state error mentions full_state=True and invalidates diff bases for the app.
+    provider.stale_state = True
+    await _send(
+        bridge,
+        "click",
+        7,
+        app=APP_ID,
+        state_id=recovered_id,
+        x=10,
+        y=10,
+        observation="tree",
+    )
+    stale_resp = _response(transport)
+    assert not stale_resp.ok
+    assert "full_state=True" in (stale_resp.error or "")
+
+    provider.stale_state = False
+    await _send(bridge, "get_app_state", 8, app=APP_ID, observation="tree")
+    assert "diff" not in _response(transport).result["state"]
+    bridge.close()
+
+
+def test_bridge_fit_prefers_full_render_when_delta_covers_every_element() -> None:
+    """When inserting a top unnamed row marks every element changed/added, fall back to a full render."""
+    prev_rows = tuple(
+        AccessibilityElement(
+            i,
+            0,
+            None,
+            "AXRow",
+            None,
+            None,
+            f"row-{i}",
+            True,
+            False,
+            DesktopRect(0, i * 20, 100, 20),
+            (),
+        )
+        for i in range(4)
+    )
+    curr_rows = (
+        AccessibilityElement(0, 0, None, "AXRow", None, None, "new-top", True, False, DesktopRect(0, 0, 100, 20), ()),
+        *(
+            AccessibilityElement(
+                i + 1,
+                0,
+                None,
+                "AXRow",
+                None,
+                None,
+                f"row-{i}",
+                True,
+                False,
+                DesktopRect(0, (i + 1) * 20, 100, 20),
+                (),
+            )
+            for i in range(4)
+        ),
+    )
+    prev_state = AccessibilityState("s-prev", APP_ID, "Editor", WINDOW, prev_rows, False)
+    curr_state = AccessibilityState("s-curr", APP_ID, "Editor", WINDOW, curr_rows, False)
+
+    fitted = DesktopBridge._fit_observed_state(
+        _command("get_app_state", parameters={"app": APP_ID, "observation": "tree"}),
+        {"action": "get_app_state", "observation": {"mode": "tree"}},
+        observed_state=curr_state,
+        mode="tree",
+        screenshot=None,
+        previous=prev_state,
+    )
+    assert fitted is not None
+    fitted_state, candidate, rendered_full = fitted
+    assert fitted_state == curr_state
+    assert rendered_full is True
+    assert "diff" not in candidate["state"]
+    assert len(candidate["state"]["elements"]) == 5
+
+
+@pytest.mark.asyncio
+async def test_bridge_window_geometry_change_forces_full_render_with_actionable_refs(
+    transport: AsyncMock,
+) -> None:
+    """Moving or resizing a window forces a full render so fresh refs stay actionable."""
+    moved_window = DesktopRect(200, 120, 900, 700)
+    win_a = AccessibilityElement(0, 0, None, "AXWindow", None, "Editor", None, True, False, WINDOW, ())
+    save_a = AccessibilityElement(
+        1,
+        1,
+        0,
+        "AXButton",
+        None,
+        "Save",
+        None,
+        True,
+        False,
+        DesktopRect(120, 80, 80, 30),
+        ("AXPress",),
+    )
+    win_b = AccessibilityElement(0, 0, None, "AXWindow", None, "Editor", None, True, False, moved_window, ())
+    save_b = AccessibilityElement(
+        1,
+        1,
+        0,
+        "AXButton",
+        None,
+        "Save",
+        None,
+        True,
+        False,
+        DesktopRect(220, 150, 80, 30),
+        ("AXPress",),
+    )
+
+    states = iter(
+        [
+            AccessibilityState("w1", APP_ID, "Editor", WINDOW, (win_a, save_a), False),
+            AccessibilityState("w2", APP_ID, "Editor", moved_window, (win_b, save_b), False),
+            AccessibilityState("w3", APP_ID, "Editor", moved_window, (win_b, save_b), False),
+        ],
+    )
+
+    class _WindowMoveProvider(FakeProvider):
+        def get_app_state(self, app_id: str, *, include_elements: bool = True, **_kw: object) -> AccessibilityState:
+            self.calls.append(("get_app_state", app_id))
+            self.include_elements_calls.append(include_elements)
+            return next(states)
+
+    provider = _WindowMoveProvider()
+    bridge = DesktopBridge(
+        client=object(),
+        provider=provider,
+        policy=_policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+    )
+
+    await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
+    assert "diff" not in _response(transport).result["state"]
+
+    # Window moved/resized -> full render with fresh refs, becoming the new diff base.
+    await _send(bridge, "get_app_state", 2, app=APP_ID, observation="tree")
+    moved = _response(transport).result["state"]
+    assert moved["state_id"] == "w2"
+    assert "diff" not in moved
+    assert len(moved["elements"]) == 2
+    fresh_save_ref = moved["elements"][1]["ref"]
+
+    # Fresh ref from w2 works, and the follow-up on the same moved window diffs against w2.
+    await _send(
+        bridge,
+        "click_element",
+        3,
+        app=APP_ID,
+        state_id="w2",
+        element_ref=fresh_save_ref,
+        observation="tree",
+    )
+    clicked = _response(transport)
+    assert clicked.ok
+    assert ("click_element", (APP_ID, "w2", 1)) in provider.calls
+    assert clicked.result["state"]["diff"]["base_state_id"] == "w2"
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_bridge_diff_interaction_with_filtered_reads_delta_root_ref_and_include_bounds(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Filtered reads skip/preserve diff bases, delta refs work as root_ref, and include_bounds stays consistent."""
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    backend, services, _ = _fake_mac_backend()
+    services.attributes["window-1"]["children"] = UserList(["status", "sidebar"])
+    services.attributes["status"] = {
+        "role": "AXStaticText",
+        "title": "Status",
+        "value": "Idle",
+        "position": SimpleNamespace(x=20, y=30),
+        "size": SimpleNamespace(width=100, height=20),
+    }
+    services.attributes["sidebar"] = {
+        "role": "AXGroup",
+        "title": "Sidebar",
+        "position": SimpleNamespace(x=10, y=20),
+        "size": SimpleNamespace(width=200, height=600),
+        "children": UserList(["button"]),
+    }
+
+    class _MacInteractionProvider(FakeProvider):
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            window_id: int | None = None,
+            interactive_only: bool = False,
+            query: str | None = None,
+            root_state_id: str | None = None,
+            root_element_index: int | None = None,
+        ) -> AccessibilityState:
+            return backend.get_app_state(
+                app_id,
+                include_elements=include_elements,
+                window_id=window_id,
+                interactive_only=interactive_only,
+                query=query,
+                root_state_id=root_state_id,
+                root_element_index=root_element_index,
+            )
+
+    bridge = DesktopBridge(
+        client=object(),
+        provider=_MacInteractionProvider(),
+        policy=_policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+    )
+
+    async def read_state(seq: int, **kwargs: object) -> dict[str, object]:
+        await _send(bridge, "get_app_state", seq, app=APP_ID, observation="tree", **kwargs)
+        resp = _response(transport)
+        assert resp.ok
+        return resp.result["state"]
+
+    # 1. Initial unfiltered read becomes the include_bounds=False diff base.
+    base_state = await read_state(1)
+    assert "diff" not in base_state
+    base_state_id = base_state["state_id"]
+
+    # 2. Filtered read on the unchanged tree returns matching elements (no diff) and preserves base_state_id.
+    filtered_state = await read_state(2, interactive_only=True, query="save")
+    assert ("diff" not in filtered_state, filtered_state["filtered"]) == (True, True)
+    assert [el["name"] for el in filtered_state["elements"]] == ["Save"]
+
+    # 3. A new container + button appears -> unfiltered read returns condensed delta relative to base_state_id.
+    services.attributes["window-1"]["children"] = UserList(["status", "sidebar", "banner"])
+    services.attributes["banner"] = {
+        "role": "AXGroup",
+        "title": "Banner",
+        "position": SimpleNamespace(x=20, y=100),
+        "size": SimpleNamespace(width=300, height=40),
+        "children": UserList(["dismiss"]),
+    }
+    services.attributes["dismiss"] = {
+        "role": "AXButton",
+        "title": "Dismiss",
+        "actions": ["AXPress"],
+        "position": SimpleNamespace(x=240, y=105),
+        "size": SimpleNamespace(width=60, height=24),
+    }
+    delta_state = await read_state(3)
+    assert delta_state["diff"]["base_state_id"] == base_state_id
+    by_name = {el.get("name"): el for el in delta_state["elements"]}
+    assert "bounds" not in by_name["Banner"]
+    assert (isinstance(by_name["Dismiss"]["bounds"], list), len(by_name["Dismiss"]["bounds"])) == (True, 4)
+
+    # 4. A ref returned in a delta observation works as root_ref and returns an undiffed filtered subtree.
+    subtree_state = await read_state(4, root_ref=by_name["Banner"]["ref"])
+    assert ("diff" not in subtree_state, subtree_state["filtered"]) == (True, True)
+    assert [el["name"] for el in subtree_state["elements"]] == ["Banner", "Dismiss"]
+
+    # 5. include_bounds=True after an include_bounds=False base forces a full render with passive bounds,
+    #    and a follow-up include_bounds=True read diffs against it with passive bounds included.
+    bounds_base = await read_state(5, include_bounds=True)
+    assert "diff" not in bounds_base
+    assert isinstance(next(el for el in bounds_base["elements"] if el.get("name") == "Status")["bounds"], list)
+
+    services.attributes["status"]["value"] = "Updated"
+    bounds_delta = await read_state(6, include_bounds=True)
+    assert bounds_delta["diff"]["base_state_id"] == bounds_base["state_id"]
+    assert len(bounds_delta["elements"]) == 1
+    assert bounds_delta["elements"][0]["name"] == "Status"
+    assert isinstance(bounds_delta["elements"][0]["bounds"], list)
+
+    # 6. full_state=True without include_bounds resets the newest base; a subsequent include_bounds=True
+    #    must emit a full tree rather than diffing against the older bounds_base.
+    assert "diff" not in await read_state(7, full_state=True)
+    reset_bounds_full = await read_state(8, include_bounds=True)
+    assert "diff" not in reset_bounds_full
+    assert any(
+        el.get("name") == "Status" and isinstance(el.get("bounds"), list) for el in reset_bounds_full["elements"]
+    )
+
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_bridge_diff_cache_isolates_window_pinning_active_switches_title_drift_and_filters(
+    transport: AsyncMock,
+) -> None:
+    """Multi-window pinning, active-window switches, title drift, and filtered reads never falsely diff or clobber bases."""
+    win_el = AccessibilityElement(0, 0, None, "AXWindow", None, "Doc", None, True, False, WINDOW, ())
+    save_el = AccessibilityElement(
+        1,
+        1,
+        0,
+        "AXButton",
+        None,
+        "Save",
+        None,
+        True,
+        False,
+        DesktopRect(10, 10, 80, 30),
+        ("AXPress",),
+    )
+    status_v1 = AccessibilityElement(
+        2,
+        1,
+        0,
+        "AXStaticText",
+        None,
+        "Status",
+        "draft",
+        True,
+        False,
+        DesktopRect(10, 50, 200, 24),
+        (),
+    )
+
+    class _MultiWindowProvider(FakeProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.active_window_id = 101
+            self.window_titles: dict[int, str] = {101: "Doc A", 202: "Doc B"}
+            self.window_status: dict[int, str] = {101: "draft", 202: "draft"}
+
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            window_id: int | None = None,
+            interactive_only: bool = False,
+            query: str | None = None,
+            root_state_id: str | None = None,
+            root_element_index: int | None = None,
+        ) -> AccessibilityState:
+            del root_state_id
+            self.state_count += 1
+            resolved_wid = self.active_window_id if window_id is None else window_id
+            status_el = replace(status_v1, value=self.window_status[resolved_wid])
+            base = AccessibilityState(
+                state_id=f"mw-{self.state_count}",
+                app_id=app_id,
+                app_name="Editor",
+                window=WINDOW,
+                elements=(win_el, save_el, status_el) if include_elements else (),
+                truncated=False,
+                window_id=resolved_wid,
+                window_title=self.window_titles[resolved_wid],
+            )
+            return filter_accessibility_state(
+                base,
+                interactive_only=interactive_only,
+                query=query,
+                root_index=root_element_index,
+            )
+
+    provider = _MultiWindowProvider()
+    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+
+    async def read(seq: int, **kwargs: object) -> dict[str, object]:
+        await _send(bridge, "get_app_state", seq, app=APP_ID, observation="tree", **kwargs)
+        resp = _response(transport)
+        assert resp.ok is True
+        return resp.result["state"]
+
+    # 1. Pinned Window 101 -> full; pinned Window 202 (identical rect & elements!) -> full, never diffed against 101.
+    s_a1 = await read(1, window_id=101)
+    assert "diff" not in s_a1
+    assert s_a1["window_id"] == 101
+
+    s_b1 = await read(2, window_id=202)
+    assert "diff" not in s_b1
+    assert s_b1["window_id"] == 202
+
+    # 2. Filtered read of Window 101 bypasses diff and does not clobber Window 101's diff base.
+    s_a_filtered = await read(3, window_id=101, interactive_only=True)
+    assert s_a_filtered["filtered"] is True
+    assert "diff" not in s_a_filtered
+    assert [el["name"] for el in s_a_filtered["elements"]] == ["Save"]
+
+    # 3. Unfiltered reads of Window 101 and Window 202 each diff against their own pinned base.
+    provider.window_status[101] = "edited"
+    s_a2 = await read(4, window_id=101)
+    assert s_a2["diff"] == {"base_state_id": s_a1["state_id"], "added": 0, "changed": 1, "removed": 0, "unchanged": 2}
+    assert s_a2["elements"][0]["value"] == "edited"
+
+    provider.window_status[202] = "saved"
+    s_b2 = await read(5, window_id=202)
+    assert s_b2["diff"] == {"base_state_id": s_b1["state_id"], "added": 0, "changed": 1, "removed": 0, "unchanged": 2}
+    assert s_b2["elements"][0]["value"] == "saved"
+
+    # 4. Unpinned reads isolate active-window switches and title drift.
+    provider.active_window_id = 101
+    provider.window_status[101] = "same"
+    provider.window_status[202] = "same"
+    s_u1 = await read(6)
+    assert "diff" not in s_u1
+    assert s_u1["window_id"] == 101
+
+    provider.active_window_id = 202
+    s_u2 = await read(7)
+    assert "diff" not in s_u2
+    assert s_u2["window_id"] == 202
+
+    s_u2_again = await read(8)
+    assert s_u2_again["diff"] == {
+        "base_state_id": s_u2["state_id"],
+        "added": 0,
+        "changed": 0,
+        "removed": 0,
+        "unchanged": 3,
+    }
+
+    provider.window_titles[202] = "Doc B - Tab 2"
+    s_u3 = await read(9)
+    assert "diff" not in s_u3
+    assert s_u3["window_title"] == "Doc B - Tab 2"
     bridge.close()

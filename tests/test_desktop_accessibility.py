@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 from mindroom.desktop.accessibility import (
+    MAX_ACCESSIBILITY_ELEMENTS,
     PRIMARY_SCREEN_APP_ID,
     AccessibilityActionOutcomeUnknownError,
     AccessibilityCapture,
@@ -29,6 +30,9 @@ from mindroom.desktop.accessibility import (
     KeyboardTarget,
     MacAccessibilityBackend,
     ScreenshotOnlyAccessibilityBackend,
+    _element_signature,
+    _state_fingerprint,
+    diff_accessibility_states,
 )
 
 
@@ -328,7 +332,8 @@ def test_accessibility_state_serializes_bounded_semantic_fields() -> None:
     result = state.to_result()
     element_ref = result["elements"][0].pop("ref")
     assert isinstance(element_ref, str)
-    assert element_ref
+    assert len(element_ref) == 8
+    assert all(ch in "0123456789abcdef" for ch in element_ref)
     assert element_ref == state.to_result()["elements"][0]["ref"]
     assert element_ref != replace(state, state_id="state-2").to_result()["elements"][0]["ref"]
     assert result == {
@@ -342,15 +347,126 @@ def test_accessibility_state_serializes_bounded_semantic_fields() -> None:
                 "parent_index": 1,
                 "role": "AXButton",
                 "name": "Save",
-                "enabled": True,
-                "settable": False,
-                "bounds": {"x": 10, "y": 20, "width": 30, "height": 40},
+                "bounds": [12, 33, 38, 67],
                 "actions": ["AXPress"],
             },
         ],
         "truncated": False,
         "stability": "stable",
     }
+
+
+def test_accessibility_state_condenses_defaults_bounds_and_disambiguates_refs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default fields and passive bounds are omitted unless requested, bounds normalize 0-1000, and refs never collide."""
+    window = DesktopRect(100, 50, 800, 600)
+    elements = (
+        AccessibilityElement(0, 0, None, "AXWindow", None, "Editor", None, True, False, window, ()),
+        AccessibilityElement(
+            1,
+            1,
+            0,
+            "AXStaticText",
+            None,
+            "Ready",
+            None,
+            True,
+            False,
+            DesktopRect(180, 110, 80, 60),
+            (),
+        ),
+        AccessibilityElement(
+            2,
+            1,
+            0,
+            "AXGroup",
+            None,
+            "Sidebar",
+            None,
+            True,
+            False,
+            DesktopRect(100, 50, 200, 600),
+            (),
+        ),
+        AccessibilityElement(
+            3,
+            1,
+            0,
+            "AXButton",
+            None,
+            "Disabled",
+            None,
+            False,
+            False,
+            DesktopRect(60, 50, 120, 60),
+            (),
+        ),
+        AccessibilityElement(
+            4,
+            1,
+            0,
+            "AXTextField",
+            None,
+            "Title",
+            "hello",
+            True,
+            True,
+            DesktopRect(500, 350, 100, 30),
+            (),
+        ),
+        AccessibilityElement(
+            5,
+            1,
+            0,
+            "AXGroup",
+            None,
+            "Clickable Card",
+            None,
+            True,
+            False,
+            DesktopRect(180, 110, 80, 60),
+            ("AXPress",),
+        ),
+    )
+    state = AccessibilityState("state-1", "com.example.Editor", "Editor", window, elements, False)
+
+    condensed = state.to_result()
+    by_index = {item["index"]: item for item in condensed["elements"]}
+    assert condensed["window"] == {"x": 100, "y": 50, "width": 800, "height": 600}
+    assert "bounds" not in by_index[0]
+    assert "bounds" not in by_index[1]
+    assert "bounds" not in by_index[2]
+    assert "enabled" not in by_index[1]
+    assert "settable" not in by_index[1]
+    assert "actions" not in by_index[1]
+    assert by_index[3]["enabled"] is False
+    assert by_index[3]["bounds"] == [0, 0, 100, 100]
+    assert by_index[4]["settable"] is True
+    assert by_index[4]["bounds"] == [500, 500, 125, 50]
+    assert by_index[5]["bounds"] == [100, 100, 100, 100]
+    assert by_index[5]["actions"] == ["AXPress"]
+
+    with_bounds = state.to_result(include_bounds=True)
+    with_bounds_by_index = {item["index"]: item for item in with_bounds["elements"]}
+    assert with_bounds_by_index[0]["bounds"] == [0, 0, 1000, 1000]
+    assert with_bounds_by_index[1]["bounds"] == [100, 100, 100, 100]
+    assert with_bounds_by_index[2]["bounds"] == [0, 0, 250, 1000]
+
+    def colliding_ref(_state_id: str, index: int, *, salt: int = 0) -> str:
+        if salt == 0 and index in {0, 1}:
+            return "deadbeef"
+        return f"{salt:04x}{index:04x}"
+
+    assert state.element_refs() is state.element_refs()
+    monkeypatch.setattr("mindroom.desktop.accessibility._raw_element_ref", colliding_ref)
+    colliding_state = replace(state)
+    refs = colliding_state.element_refs()
+    assert len(set(refs.values())) == len(elements)
+    assert all(len(ref) == 8 for ref in refs.values())
+    assert refs[0] == "deadbeef"
+    assert refs[1] != "deadbeef"
+    assert colliding_state.element_ref(1) == refs[1]
 
 
 def test_mac_tree_accepts_native_sequences_and_hides_secure_values() -> None:
@@ -406,7 +522,7 @@ def test_mac_tree_uses_visible_rows_for_outline() -> None:
 def test_mac_truncated_state_skips_costly_stabilization() -> None:
     """A bounded partial tree remains usable without repeatedly walking a very large app."""
     backend, services, _ = _fake_mac_backend()
-    children = UserList([f"button-{index}" for index in range(128)])
+    children = UserList([f"button-{index}" for index in range(MAX_ACCESSIBILITY_ELEMENTS)])
     services.attributes["window-1"]["children"] = children
     for child in children:
         services.attributes[child] = {"role": "AXButton", "title": child}
@@ -415,7 +531,7 @@ def test_mac_truncated_state_skips_costly_stabilization() -> None:
 
     assert state.truncated
     assert state.to_result()["stability"] == "truncated"
-    assert len(state.elements) == 128
+    assert len(state.elements) == MAX_ACCESSIBILITY_ELEMENTS
     assert services.collection_count == 1
     target = next(element for element in state.elements if element.name == "button-0")
     services.attributes["button-0"]["title"] = "changed"
@@ -1192,11 +1308,11 @@ def test_mac_flatten_avoids_duplicate_label_and_action_ipcs() -> None:
 
 
 def test_mac_flatten_caps_queued_children_bounds_app_name_and_formats_refs() -> None:
-    """Excess children are capped to the remaining visit budget, app_name is bounded, and refs are 24 hex chars."""
+    """Excess children are capped to the remaining visit budget, app_name is bounded, and refs are 8 hex chars."""
     backend, services, workspace = _fake_mac_backend()
     workspace.applications[0].localizedName = lambda: "X" * 300  # type: ignore[method-assign]
-    services.attributes["window-1"]["children"] = UserList([f"child-{i}" for i in range(600)])
-    for i in range(600):
+    services.attributes["window-1"]["children"] = UserList([f"child-{i}" for i in range(2_100)])
+    for i in range(2_100):
         services.attributes[f"child-{i}"] = {"role": "AXGroup", "value": ""}
 
     stored = backend._collect_app_state("com.example.Editor", state_id="s1")
@@ -1204,7 +1320,7 @@ def test_mac_flatten_caps_queued_children_bounds_app_name_and_formats_refs() -> 
     assert stored.public.truncated is True
     assert len(stored.public.app_name) == 160
     ref = stored.public.element_ref(0)
-    assert len(ref) == 24
+    assert len(ref) == 8
     assert all(ch in "0123456789abcdef" for ch in ref)
     without_elements = stored.public.to_result(include_elements=False)
     assert "elements" not in without_elements
@@ -1310,7 +1426,7 @@ def test_mac_window_fallback_revalidates_window_without_activating(
     if kind == "screenshot_only":
         state = backend.get_app_state("com.example.Editor", include_elements=False)
     elif kind == "truncated":
-        children = UserList([f"button-{index}" for index in range(128)])
+        children = UserList([f"button-{index}" for index in range(MAX_ACCESSIBILITY_ELEMENTS)])
         services.attributes["window-1"]["children"] = children
         for child in children:
             services.attributes[child] = {"role": "AXButton", "title": child}
@@ -1477,8 +1593,8 @@ def test_mac_attached_sheets_discovered_prioritized_actionable_and_tracked(
         lambda ref: window_ids.get(ref),
     )
 
-    # Large parent window (>128 background buttons) plus attached Save sheet (also listed in children to test dedup).
-    bg_buttons = [f"bg-{i}" for i in range(130)]
+    # Large parent window (>MAX_ACCESSIBILITY_ELEMENTS background buttons) plus attached Save sheet (also listed in children to test dedup).
+    bg_buttons = [f"bg-{i}" for i in range(MAX_ACCESSIBILITY_ELEMENTS + 10)]
     for name in bg_buttons:
         services.attributes[name] = {"role": "AXButton", "title": name}
     services.attributes["window-1"]["children"] = UserList(["save-sheet", *bg_buttons])
@@ -1626,3 +1742,843 @@ def test_mac_multi_window_listing_selection_and_pinning(monkeypatch: pytest.Monk
     ):
         with pytest.raises(AccessibilityError, match="does not support window_id"):
             target_backend.get_app_state(PRIMARY_SCREEN_APP_ID, window_id=101)
+
+
+def test_mac_get_app_state_interactive_only_and_query_filtering(monkeypatch: pytest.MonkeyPatch) -> None:
+    """interactive_only keeps clickable no-action rows/cells and preserves full local indices while blocking secrets."""
+    backend, services, _ = _fake_mac_backend()
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    services.attributes["window-1"]["children"] = UserList(
+        ["status", "card", "list-row", "grid-cell", "button", "password"],
+    )
+    services.attributes["status"] = {"role": "AXStaticText", "title": "Ready", "description": "Current status"}
+    services.attributes["card"] = {
+        "role": "AXGroup",
+        "title": "Project Card",
+        "description": "Open deployment logs",
+    }
+    services.actions["card"] = UserList(["AXPress"])
+    services.attributes["list-row"] = {
+        "role": "AXRow",
+        "title": "Inbox Thread",
+        "enabled": True,
+        "position": SimpleNamespace(x=20, y=100),
+        "size": SimpleNamespace(width=200, height=32),
+    }
+    services.attributes["grid-cell"] = {
+        "role": "AXCell",
+        "title": "Status Cell",
+        "enabled": True,
+        "position": SimpleNamespace(x=240, y=100),
+        "size": SimpleNamespace(width=120, height=32),
+    }
+
+    interactive = backend.get_app_state("com.example.Editor", interactive_only=True)
+    assert interactive.filtered is True
+    assert interactive.to_result()["filtered"] is True
+    assert [element.name for element in interactive.elements] == [
+        "Project Card",
+        "Inbox Thread",
+        "Status Cell",
+        "Save",
+        "Password",
+    ]
+    # Retained original indices from full window tree (window=0, status=1, card=2, list-row=3, grid-cell=4, button=5, password=6).
+    assert [element.index for element in interactive.elements] == [2, 3, 4, 5, 6]
+    # Both no-action AXRow and AXCell returned by interactive_only can be center-clicked via click_element.
+    assert backend.click_element(interactive.app_id, interactive.state_id, 3) is not None
+    assert backend.click_element(interactive.app_id, interactive.state_id, 4) is not None
+    backend.click_element(interactive.app_id, interactive.state_id, 5)
+    assert services.performed_actions == [("button", "AXPress")]
+
+    # Filtered reads reject untargeted fallback while still allowing screenshot capture.
+    assert backend.prepare_capture(interactive.app_id, interactive.state_id).state.state_id == interactive.state_id
+    with pytest.raises(AccessibilityError, match="stable complete observation"):
+        backend.prepare_fallback(interactive.app_id, interactive.state_id)
+
+    # Case-insensitive query matches description, role, subrole, value, and name, never secure field values.
+    by_desc = backend.get_app_state("com.example.Editor", query="DEPLOYMENT")
+    assert [element.name for element in by_desc.elements] == ["Project Card"]
+    by_value = backend.get_app_state("com.example.Editor", query="DRAFT")
+    assert [element.name for element in by_value.elements] == ["Save"]
+    by_subrole = backend.get_app_state("com.example.Editor", query="securetextfield")
+    assert [element.name for element in by_subrole.elements] == ["Password"]
+    secret_query = backend.get_app_state("com.example.Editor", query="must-not-leave-machine")
+    assert secret_query.elements == ()
+
+
+def test_mac_get_app_state_root_ref_scopes_subtree_and_preserves_fresh_indices(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """root_ref tracks the native AX node across sibling shifts and keeps fresh indices actionable."""
+    backend, services, _ = _fake_mac_backend()
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    services.attributes["window-1"]["children"] = UserList(["toolbar", "sidebar"])
+    services.attributes["toolbar"] = {"role": "AXGroup", "title": "Toolbar", "children": UserList(["button"])}
+    services.attributes["sidebar"] = {
+        "role": "AXGroup",
+        "title": "Sidebar",
+        "children": UserList(["nav-label", "nav-btn"]),
+    }
+    services.attributes["nav-label"] = {"role": "AXStaticText", "title": "Channels"}
+    services.attributes["nav-btn"] = {"role": "AXButton", "title": "General", "enabled": True}
+    services.actions["nav-btn"] = UserList(["AXPress"])
+
+    first = backend.get_app_state("com.example.Editor")
+    sidebar = next(el for el in first.elements if el.name == "Sidebar")
+
+    # Insert an unrelated banner before toolbar/sidebar to shift indices in the fresh snapshot.
+    services.attributes["banner"] = {"role": "AXStaticText", "title": "Notice"}
+    services.attributes["window-1"]["children"] = UserList(["banner", "toolbar", "sidebar"])
+
+    scoped = backend.get_app_state(
+        "com.example.Editor",
+        root_state_id=first.state_id,
+        root_element_index=sidebar.index,
+    )
+    assert scoped.state_id != first.state_id
+    assert scoped.filtered is True
+    assert [element.name for element in scoped.elements] == ["Sidebar", "Channels", "General"]
+    nav_btn = next(el for el in scoped.elements if el.name == "General")
+    assert nav_btn.index > sidebar.index
+    backend.click_element(scoped.app_id, scoped.state_id, nav_btn.index)
+    assert services.performed_actions == [("nav-btn", "AXPress")]
+
+    # Composition with interactive_only works too.
+    scoped_interactive = backend.get_app_state(
+        "com.example.Editor",
+        root_state_id=first.state_id,
+        root_element_index=sidebar.index,
+        interactive_only=True,
+    )
+    assert [element.name for element in scoped_interactive.elements] == ["General"]
+
+    # Removing the referenced subtree fails closed cleanly.
+    services.attributes["window-1"]["children"] = UserList(["banner", "toolbar"])
+    with pytest.raises(AccessibilityError, match="root_ref is stale"):
+        backend.get_app_state(
+            "com.example.Editor",
+            root_state_id=first.state_id,
+            root_element_index=sidebar.index,
+        )
+
+
+@pytest.mark.parametrize(
+    ("role", "actions"),
+    [
+        ("AXButton", ()),
+        ("AXLink", ()),
+        ("AXMenuItem", ()),
+        ("AXTab", ()),
+        ("AXCell", ()),
+        ("AXRow", ()),
+        ("AXGroup", ("AXConfirm",)),
+    ],
+)
+def test_mac_click_element_returns_center_click_fallback_when_axpress_absent(
+    monkeypatch: pytest.MonkeyPatch,
+    role: str,
+    actions: tuple[str, ...],
+) -> None:
+    """Enabled clickable elements inside the window return a validated fallback target when AXPress is absent."""
+    backend, services, _ = _fake_mac_backend()
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    monkeypatch.setattr("mindroom.desktop.macos_skylight.ax_window_id", lambda _ref: 321)
+    services.attributes["window-1"]["children"] = UserList(["web-target"])
+    services.attributes["web-target"] = {
+        "role": role,
+        "title": "Submit",
+        "enabled": True,
+        "position": SimpleNamespace(x=100, y=120),
+        "size": SimpleNamespace(width=80, height=40),
+    }
+    services.actions["web-target"] = UserList(actions)
+    state = backend.get_app_state("com.example.Editor")
+    target_el = next(el for el in state.elements if el.name == "Submit")
+
+    fallback = backend.click_element(state.app_id, state.state_id, target_el.index)
+
+    assert fallback == ElementActionTarget(target_el, 42, window=state.window, window_id=321)
+    assert services.performed_actions == []
+
+
+def test_mac_click_element_handles_pre_action_unsupported_vs_indeterminate_axpress_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only pre-action unsupported AXPress errors fall back; indeterminate errors still raise unknown outcome."""
+    backend, services, _ = _fake_mac_backend()
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    monkeypatch.setattr("mindroom.desktop.macos_skylight.ax_window_id", lambda _ref: 321)
+    services.attributes["button"].update(
+        position=SimpleNamespace(x=100, y=120),
+        size=SimpleNamespace(width=80, height=40),
+    )
+    state = backend.get_app_state("com.example.Editor")
+    button = next(el for el in state.elements if el.name == "Save")
+
+    # Successful AXPress returns None without fallback.
+    assert backend.click_element(state.app_id, state.state_id, button.index) is None
+
+    # Pre-action kAXErrorActionUnsupported (-25206) and kAXErrorNotImplemented (-25208) return fallback target.
+    for code in (-25206, -25208):
+        monkeypatch.setattr(services, "AXUIElementPerformAction", lambda _ref, _action, c=code: c)
+        fallback = backend.click_element(state.app_id, state.state_id, button.index)
+        assert fallback == ElementActionTarget(button, 42, window=state.window, window_id=321)
+
+    # Indeterminate AX error (e.g. kAXErrorCannotComplete = -25204) must NOT fall back.
+    monkeypatch.setattr(services, "AXUIElementPerformAction", lambda _ref, _action: -25204)
+    with pytest.raises(AccessibilityActionOutcomeUnknownError, match="outcome is unknown"):
+        backend.click_element(state.app_id, state.state_id, button.index)
+
+
+def test_mac_click_element_fallback_rejects_disabled_secure_slider_passive_out_of_bounds_and_stale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fallback blocks secure fields, sliders, passive nodes, out-of-bounds, and stale targets while keeping AXPress."""
+    backend, services, _ = _fake_mac_backend()
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    services.attributes["window-1"]["children"] = UserList(
+        [
+            "disabled-btn",
+            "password",
+            "password-no-press",
+            "volume-slider",
+            "passive-text",
+            "no-bounds-btn",
+            "clipped-btn",
+            "stale-btn",
+        ],
+    )
+    services.attributes["disabled-btn"] = {
+        "role": "AXButton",
+        "title": "Disabled",
+        "enabled": False,
+        "position": SimpleNamespace(x=100, y=100),
+        "size": SimpleNamespace(width=60, height=30),
+    }
+    services.attributes["password"].update(
+        position=SimpleNamespace(x=100, y=150),
+        size=SimpleNamespace(width=120, height=30),
+    )
+    services.actions["password"] = UserList(["AXPress"])
+    services.attributes["password-no-press"] = {
+        "role": "AXTextField",
+        "subrole": "AXSecureTextField",
+        "title": "Pin",
+        "enabled": True,
+        "position": SimpleNamespace(x=100, y=185),
+        "size": SimpleNamespace(width=120, height=30),
+    }
+    services.attributes["volume-slider"] = {
+        "role": "AXSlider",
+        "title": "Volume",
+        "enabled": True,
+        "position": SimpleNamespace(x=100, y=220),
+        "size": SimpleNamespace(width=200, height=20),
+    }
+    services.actions["volume-slider"] = UserList(["AXIncrement", "AXDecrement"])
+    services.attributes["passive-text"] = {
+        "role": "AXStaticText",
+        "title": "Heading",
+        "enabled": True,
+        "position": SimpleNamespace(x=100, y=200),
+        "size": SimpleNamespace(width=120, height=20),
+    }
+    services.actions["passive-text"] = UserList(["AXShowAlternateUI"])
+    services.attributes["no-bounds-btn"] = {"role": "AXButton", "title": "NoBounds", "enabled": True}
+    services.attributes["clipped-btn"] = {
+        "role": "AXButton",
+        "title": "Clipped",
+        "enabled": True,
+        "position": SimpleNamespace(x=780, y=100),
+        "size": SimpleNamespace(width=80, height=30),
+    }
+    services.attributes["stale-btn"] = {
+        "role": "AXButton",
+        "title": "Stale",
+        "enabled": True,
+        "position": SimpleNamespace(x=100, y=260),
+        "size": SimpleNamespace(width=80, height=30),
+    }
+    state = backend.get_app_state("com.example.Editor")
+    by_name = {el.name: el for el in state.elements}
+
+    # AXSecureTextField advertising AXPress still focuses via AXPress (never coordinates).
+    assert backend.click_element(state.app_id, state.state_id, by_name["Password"].index) is None
+    assert services.performed_actions == [("password", "AXPress")]
+
+    # AXSecureTextField without AXPress (or with unsupported AXPress) is blocked from center-click fallback.
+    with pytest.raises(AccessibilityError, match="Secure text fields"):
+        backend.click_element(state.app_id, state.state_id, by_name["Pin"].index)
+    with pytest.raises(AccessibilityError, match="disabled"):
+        backend.click_element(state.app_id, state.state_id, by_name["Disabled"].index)
+    with pytest.raises(AccessibilityError, match="does not advertise action"):
+        backend.click_element(state.app_id, state.state_id, by_name["Volume"].index)
+    with pytest.raises(AccessibilityError, match="does not advertise action"):
+        backend.click_element(state.app_id, state.state_id, by_name["Heading"].index)
+    with pytest.raises(AccessibilityError, match="no clickable bounds"):
+        backend.click_element(state.app_id, state.state_id, by_name["NoBounds"].index)
+    with pytest.raises(AccessibilityError, match="no clickable bounds"):
+        backend.click_element(state.app_id, state.state_id, by_name["Clipped"].index)
+
+    services.attributes["stale-btn"]["title"] = "Changed"
+    with pytest.raises(AccessibilityError, match="target element changed"):
+        backend.click_element(state.app_id, state.state_id, by_name["Stale"].index)
+
+
+_DEFAULT_ELEMENT_BOUNDS = DesktopRect(0, 0, 100, 30)
+_DEFAULT_WINDOW_BOUNDS = DesktopRect(0, 0, 800, 600)
+
+
+def _el(
+    index: int,
+    *,
+    depth: int,
+    parent_index: int | None,
+    role: str,
+    name: str | None = None,
+    value: str | float | bool | None = None,
+    enabled: bool | None = True,
+    settable: bool = False,
+    bounds: DesktopRect | None = _DEFAULT_ELEMENT_BOUNDS,
+    actions: tuple[str, ...] = (),
+) -> AccessibilityElement:
+    return AccessibilityElement(
+        index=index,
+        depth=depth,
+        parent_index=parent_index,
+        role=role,
+        subrole=None,
+        name=name,
+        value=value,
+        enabled=enabled,
+        settable=settable,
+        bounds=bounds,
+        actions=actions,
+    )
+
+
+def _state(
+    state_id: str,
+    elements: tuple[AccessibilityElement, ...],
+    *,
+    app_id: str = "com.example.Editor",
+    window: DesktopRect = _DEFAULT_WINDOW_BOUNDS,
+    truncated: bool = False,
+    stability: str = "stable",
+) -> AccessibilityState:
+    return AccessibilityState(
+        state_id=state_id,
+        app_id=app_id,
+        app_name="Editor",
+        window=window,
+        elements=elements,
+        truncated=truncated,
+        stability=stability,  # type: ignore[arg-type]
+    )
+
+
+def test_accessibility_diff_classification_duplicates_moves_and_identical() -> None:
+    """Pure diff classifies added/changed/removed/unchanged, duplicate paths in order, moves, and identical states."""
+    prev = _state(
+        "s1",
+        (
+            _el(0, depth=0, parent_index=None, role="AXWindow", name="Editor"),
+            _el(1, depth=1, parent_index=0, role="AXGroup", name="Toolbar"),
+            _el(2, depth=2, parent_index=1, role="AXButton", name="Save", actions=("AXPress",)),
+            _el(3, depth=2, parent_index=1, role="AXTextField", name="Search", value="old", settable=True),
+            _el(4, depth=1, parent_index=0, role="AXGroup", name="Footer"),
+            _el(5, depth=1, parent_index=0, role="AXRow", name=None, value="row-0"),
+            _el(6, depth=1, parent_index=0, role="AXRow", name=None, value="row-1"),
+            _el(7, depth=1, parent_index=0, role="AXRow", name=None, value="row-2"),
+            _el(8, depth=2, parent_index=1, role="AXButton", name="Obsolete", actions=("AXPress",)),
+        ),
+    )
+    curr = _state(
+        "s2",
+        (
+            _el(0, depth=0, parent_index=None, role="AXWindow", name="Editor"),
+            _el(1, depth=1, parent_index=0, role="AXGroup", name="Toolbar"),
+            _el(2, depth=2, parent_index=1, role="AXTextField", name="Search", value="new", settable=True),
+            _el(3, depth=1, parent_index=0, role="AXGroup", name="Footer"),
+            # Save moved from Toolbar -> Footer (path changed => removed + added).
+            _el(4, depth=2, parent_index=3, role="AXButton", name="Save", actions=("AXPress",)),
+            # Duplicate path keys matched pairwise in order: row-0 unchanged, row-1 changed, row-2 removed.
+            _el(5, depth=1, parent_index=0, role="AXRow", name=None, value="row-0"),
+            _el(6, depth=1, parent_index=0, role="AXRow", name=None, value="row-1-edited"),
+            # Brand new element.
+            _el(7, depth=2, parent_index=1, role="AXButton", name="Share", actions=("AXPress",)),
+        ),
+    )
+
+    diff = diff_accessibility_states(prev, curr)
+    assert diff.base_state_id == "s1"
+    assert [(el.role, el.name) for el in diff.added] == [("AXButton", "Save"), ("AXButton", "Share")]
+    assert [(el.role, el.name, el.value) for el in diff.changed] == [
+        ("AXTextField", "Search", "new"),
+        ("AXRow", None, "row-1-edited"),
+    ]
+    assert [(el.role, el.name) for el in diff.removed] == [
+        ("AXButton", "Save"),
+        ("AXRow", None),
+        ("AXButton", "Obsolete"),
+    ]
+    assert diff.unchanged_count == 4
+
+    serialized = curr.to_result(previous=prev)
+    assert serialized["state_id"] == "s2"
+    assert serialized["diff"] == {
+        "base_state_id": "s1",
+        "added": 2,
+        "changed": 2,
+        "removed": 3,
+        "unchanged": 4,
+    }
+    assert serialized["removed"] == [
+        {
+            "role": "AXButton",
+            "name": "Save",
+            "path": [["AXWindow", "Editor"], ["AXGroup", "Toolbar"], ["AXButton", "Save"]],
+        },
+        {
+            "role": "AXRow",
+            "path": [["AXWindow", "Editor"], ["AXRow", None]],
+        },
+        {
+            "role": "AXButton",
+            "name": "Obsolete",
+            "path": [["AXWindow", "Editor"], ["AXGroup", "Toolbar"], ["AXButton", "Obsolete"]],
+        },
+    ]
+    assert all("ref" not in item and "index" not in item for item in serialized["removed"])  # type: ignore[union-attr]
+    elements = serialized["elements"]
+    assert isinstance(elements, list)
+    assert [el["ref"] for el in elements] == [curr.element_ref(i) for i in (2, 4, 6, 7)]
+    for el in elements:
+        assert "index" not in el
+        assert "parent_index" not in el
+    assert elements[0]["path"] == [["AXWindow", "Editor"], ["AXGroup", "Toolbar"]]
+    assert elements[1]["path"] == [["AXWindow", "Editor"], ["AXGroup", "Footer"]]
+
+    # Identical trees yield empty elements/removed and full unchanged count.
+    same = replace(prev, state_id="s-same")
+    identical = same.to_result(previous=prev)
+    assert identical["elements"] == []
+    assert identical["removed"] == []
+    assert identical["diff"] == {
+        "base_state_id": "s1",
+        "added": 0,
+        "changed": 0,
+        "removed": 0,
+        "unchanged": len(prev.elements),
+    }
+
+    # Factored _element_signature matches fingerprint inputs (passive-volatile text normalized).
+    passive_a = _el(1, depth=1, parent_index=0, role="AXStaticText", name="12:00", value="12:00")
+    passive_b = _el(1, depth=1, parent_index=0, role="AXStaticText", name="12:01", value="12:01")
+    assert _element_signature(passive_a) == _element_signature(passive_b)
+    assert _state_fingerprint(_state("f1", (passive_a,))) == _state_fingerprint(_state("f2", (passive_b,)))
+
+
+def test_accessibility_to_result_diff_guards_and_window_change() -> None:
+    """to_result falls back to full serialization when guards fail, including on window geometry change."""
+    prev = _state(
+        "s1",
+        (
+            _el(0, depth=0, parent_index=None, role="AXWindow", name="Editor"),
+            _el(1, depth=1, parent_index=0, role="AXButton", name="Save", actions=("AXPress",)),
+        ),
+    )
+    curr = _state(
+        "s2",
+        (
+            _el(0, depth=0, parent_index=None, role="AXWindow", name="Editor"),
+            _el(1, depth=1, parent_index=0, role="AXButton", name="Save", actions=("AXPress",)),
+        ),
+    )
+
+    full = curr.to_result(previous=None)
+    assert "diff" not in full
+    assert "removed" not in full
+    assert len(full["elements"]) == 2  # type: ignore[arg-type]
+
+    no_elements = curr.to_result(include_elements=False, previous=prev)
+    assert "elements" not in no_elements
+    assert "diff" not in no_elements
+
+    for bad_prev, bad_curr in (
+        (prev, replace(curr, truncated=True, stability="truncated")),
+        (replace(prev, truncated=True, stability="truncated"), curr),
+        (replace(prev, stability="unstable"), curr),
+        (replace(prev, app_id="com.example.Other"), curr),
+    ):
+        rendered = bad_curr.to_result(previous=bad_prev)
+        assert "diff" not in rendered
+        assert "removed" not in rendered
+        assert len(rendered["elements"]) == 2  # type: ignore[arg-type]
+
+    # Window resize/move invalidates base refs in the backend, so to_result must emit a full render.
+    moved_window = _state(
+        "s3",
+        (
+            _el(0, depth=0, parent_index=None, role="AXWindow", name="Editor", bounds=DesktopRect(50, 50, 900, 600)),
+            _el(1, depth=1, parent_index=0, role="AXButton", name="Save", actions=("AXPress",)),
+        ),
+        window=DesktopRect(50, 50, 900, 600),
+    )
+    full_after_move = moved_window.to_result(previous=prev)
+    assert "diff" not in full_after_move
+    assert "removed" not in full_after_move
+    assert len(full_after_move["elements"]) == 2  # type: ignore[arg-type]
+    assert [el["ref"] for el in full_after_move["elements"]] == [  # type: ignore[union-attr]
+        moved_window.element_ref(0),
+        moved_window.element_ref(1),
+    ]
+
+
+def test_accessibility_diff_locatability_survives_parent_index_shift() -> None:
+    """Inserting a sibling before an unchanged subtree shifts indexes without corrupting paths or marking siblings changed."""
+    prev = _state(
+        "s1",
+        (
+            _el(0, depth=0, parent_index=None, role="AXWindow", name="Main"),
+            _el(1, depth=1, parent_index=0, role="AXGroup", name="Sidebar"),
+            _el(2, depth=2, parent_index=1, role="AXButton", name="Home", actions=("AXPress",)),
+            _el(3, depth=2, parent_index=1, role="AXTextField", name="Filter", value="alpha", settable=True),
+        ),
+    )
+    curr = _state(
+        "s2",
+        (
+            _el(0, depth=0, parent_index=None, role="AXWindow", name="Main"),
+            _el(1, depth=1, parent_index=0, role="AXButton", name="Dismiss Banner", actions=("AXPress",)),
+            _el(2, depth=1, parent_index=0, role="AXGroup", name="Sidebar"),
+            # parent_index shifted 1 -> 2, but Home is unchanged and must stay unchanged.
+            _el(3, depth=2, parent_index=2, role="AXButton", name="Home", actions=("AXPress",)),
+            # parent_index shifted 1 -> 2 and value changed; path must still match Sidebar under Main.
+            _el(4, depth=2, parent_index=2, role="AXTextField", name="Filter", value="beta", settable=True),
+        ),
+    )
+
+    rendered = curr.to_result(previous=prev)
+    assert rendered["diff"] == {"base_state_id": "s1", "added": 1, "changed": 1, "removed": 0, "unchanged": 3}
+    elements = rendered["elements"]
+    assert isinstance(elements, list)
+    assert [(el["name"], el["ref"], el["path"]) for el in elements] == [
+        ("Dismiss Banner", curr.element_ref(1), [["AXWindow", "Main"]]),
+        ("Filter", curr.element_ref(4), [["AXWindow", "Main"], ["AXGroup", "Sidebar"]]),
+    ]
+    assert all("index" not in el and "parent_index" not in el for el in elements)
+
+
+def test_accessibility_diff_reports_visible_passive_and_image_changes_and_disambiguates_removed() -> None:
+    """Diff reports static-text/progress/image updates (unlike stability fingerprint) and removed element paths."""
+    prev = _state(
+        "s1",
+        (
+            _el(0, depth=0, parent_index=None, role="AXWindow", name="Calc"),
+            _el(1, depth=1, parent_index=0, role="AXStaticText", name="Display", value="12"),
+            _el(2, depth=1, parent_index=0, role="AXProgressIndicator", name="Sync", value=0),
+            _el(3, depth=1, parent_index=0, role="AXImage", name="Icon", bounds=DesktopRect(0, 0, 16, 16)),
+            _el(4, depth=1, parent_index=0, role="AXGroup", name="Pane 1"),
+            _el(5, depth=2, parent_index=4, role="AXButton", name="Delete", actions=("AXPress",)),
+            _el(6, depth=1, parent_index=0, role="AXGroup", name="Pane 2"),
+            _el(7, depth=2, parent_index=6, role="AXButton", name="Delete", actions=("AXPress",)),
+        ),
+    )
+    curr = _state(
+        "s2",
+        (
+            _el(0, depth=0, parent_index=None, role="AXWindow", name="Calc"),
+            _el(1, depth=1, parent_index=0, role="AXStaticText", name="Display", value="42"),
+            _el(2, depth=1, parent_index=0, role="AXProgressIndicator", name="Sync", value=100),
+            _el(3, depth=1, parent_index=0, role="AXImage", name="Icon", bounds=DesktopRect(10, 0, 24, 24)),
+            _el(4, depth=1, parent_index=0, role="AXGroup", name="Pane 1"),
+            _el(5, depth=1, parent_index=0, role="AXGroup", name="Pane 2"),
+            _el(6, depth=2, parent_index=5, role="AXButton", name="Delete", actions=("AXPress",)),
+        ),
+    )
+
+    rendered = curr.to_result(previous=prev)
+    assert rendered["diff"] == {"base_state_id": "s1", "added": 0, "changed": 3, "removed": 1, "unchanged": 4}
+    elements = rendered["elements"]
+    assert isinstance(elements, list)
+    assert [(el["role"], el["name"], el.get("value")) for el in elements] == [
+        ("AXStaticText", "Display", "42"),
+        ("AXProgressIndicator", "Sync", 100),
+        ("AXImage", "Icon", None),
+    ]
+    assert rendered["removed"] == [
+        {
+            "role": "AXButton",
+            "name": "Delete",
+            "path": [["AXWindow", "Calc"], ["AXGroup", "Pane 1"], ["AXButton", "Delete"]],
+        },
+    ]
+
+
+def test_accessibility_diff_uses_condensed_fields_include_bounds_and_rejects_filtered_states() -> None:
+    """Delta replies use condensed 0-1000 bounds/8-char refs, honor include_bounds, and skip filtered states."""
+    prev = _state(
+        "s1",
+        (
+            _el(0, depth=0, parent_index=None, role="AXWindow", name="Editor", bounds=_DEFAULT_WINDOW_BOUNDS),
+            _el(
+                1,
+                depth=1,
+                parent_index=0,
+                role="AXStaticText",
+                name="Status",
+                value="Idle",
+                bounds=DesktopRect(80, 60, 160, 30),
+            ),
+            _el(
+                2,
+                depth=1,
+                parent_index=0,
+                role="AXButton",
+                name="Save",
+                bounds=DesktopRect(400, 300, 80, 60),
+                actions=("AXPress",),
+            ),
+        ),
+    )
+    curr = _state(
+        "s2",
+        (
+            _el(0, depth=0, parent_index=None, role="AXWindow", name="Editor", bounds=_DEFAULT_WINDOW_BOUNDS),
+            _el(
+                1,
+                depth=1,
+                parent_index=0,
+                role="AXStaticText",
+                name="Status",
+                value="Ready",
+                bounds=DesktopRect(80, 60, 160, 30),
+            ),
+            _el(
+                2,
+                depth=1,
+                parent_index=0,
+                role="AXButton",
+                name="Save",
+                enabled=False,
+                bounds=DesktopRect(400, 300, 80, 60),
+                actions=("AXPress",),
+            ),
+        ),
+    )
+
+    condensed_delta = curr.to_result(previous=prev)
+    assert condensed_delta["diff"] == {"base_state_id": "s1", "added": 0, "changed": 2, "removed": 0, "unchanged": 1}
+    delta_elements = condensed_delta["elements"]
+    assert isinstance(delta_elements, list)
+    status_delta, button_delta = delta_elements
+    assert len(status_delta["ref"]) == 8
+    assert "bounds" not in status_delta
+    assert "enabled" not in status_delta
+    assert "settable" not in status_delta
+    assert "actions" not in status_delta
+    assert button_delta["enabled"] is False
+    assert button_delta["bounds"] == [500, 500, 100, 100]
+
+    bounded_delta = curr.to_result(previous=prev, include_bounds=True)
+    bounded_elements = bounded_delta["elements"]
+    assert isinstance(bounded_elements, list)
+    assert bounded_elements[0]["bounds"] == [100, 100, 200, 50]
+
+    for filtered_prev, filtered_curr in (
+        (replace(prev, filtered=True), curr),
+        (prev, replace(curr, filtered=True)),
+    ):
+        rendered = filtered_curr.to_result(previous=filtered_prev)
+        assert "diff" not in rendered
+        assert "removed" not in rendered
+        assert len(rendered["elements"]) == 3  # type: ignore[arg-type]
+        if filtered_curr.filtered:
+            assert rendered["filtered"] is True
+
+
+def test_state_to_result_refuses_diff_on_window_id_title_or_sheet_change() -> None:
+    """Identical window geometry and elements still refuse diffing across window_id, title, or sheet transitions."""
+    window = DesktopRect(0, 0, 800, 600)
+    elements = (
+        AccessibilityElement(0, 0, None, "AXWindow", None, "Doc", None, True, False, window, ()),
+        AccessibilityElement(
+            1,
+            1,
+            0,
+            "AXButton",
+            None,
+            "Save",
+            None,
+            True,
+            False,
+            DesktopRect(20, 20, 80, 30),
+            ("AXPress",),
+        ),
+    )
+    windows = (DesktopWindowInfo(101, "Doc A", True), DesktopWindowInfo(202, "Doc B", False))
+    base = AccessibilityState(
+        state_id="s-base",
+        app_id="com.example.Editor",
+        app_name="Editor",
+        window=window,
+        elements=elements,
+        truncated=False,
+        window_id=101,
+        window_title="Doc A",
+        windows=windows,
+        has_attached_sheet=False,
+    )
+
+    for variant in (
+        replace(base, state_id="s-other-wid", window_id=202),
+        replace(base, state_id="s-none-wid", window_id=None),
+        replace(base, state_id="s-other-title", window_title="Doc B"),
+        replace(base, state_id="s-sheet", has_attached_sheet=True),
+    ):
+        rendered = variant.to_result(previous=base)
+        assert "diff" not in rendered
+        assert len(rendered["elements"]) == 2  # type: ignore[arg-type]
+
+    same_window = replace(base, state_id="s-same")
+    delta = same_window.to_result(previous=base)
+    assert delta["diff"] == {"base_state_id": "s-base", "added": 0, "changed": 0, "removed": 0, "unchanged": 2}
+    assert delta["window_id"] == 101
+    assert delta["window_title"] == "Doc A"
+    assert len(delta["windows"]) == 2  # type: ignore[arg-type]
+
+
+def test_mac_click_element_coordinate_fallback_guards_window_title_and_sheet_drift(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """click_element coordinate fallback fails closed on window title or sheet drift while screenshots still skip title checks."""
+    backend, services, _ = _fake_mac_backend()
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    services.attributes["window-1"]["title"] = "Dashboard - Browser"
+    services.attributes["window-1"]["children"] = UserList(["row-item"])
+    services.attributes["row-item"] = {
+        "role": "AXRow",
+        "title": "Project Alpha",
+        "enabled": True,
+        "position": SimpleNamespace(x=40, y=80),
+        "size": SimpleNamespace(width=200, height=32),
+    }
+
+    # Unchanged title + sheet returns a valid center-click fallback target.
+    state = backend.get_app_state("com.example.Editor")
+    row = next(el for el in state.elements if el.name == "Project Alpha")
+    target = backend.click_element(state.app_id, state.state_id, row.index)
+    assert target is not None
+    assert target.element.name == "Project Alpha"
+
+    # Title drift blocks click_element coordinate fallback and evicts the stale state.
+    services.attributes["window-1"]["title"] = "Inbox - Browser"
+    with pytest.raises(AccessibilityWindowChangedError, match="window title changed"):
+        backend.click_element(state.app_id, state.state_id, row.index)
+    assert state.state_id not in backend._states
+
+    # Opening an attached sheet also blocks click_element coordinate fallback (even if AXPress returned unsupported).
+    services.attributes["window-1"]["title"] = "Dashboard - Browser"
+    services.actions["row-item"] = UserList(["AXPress"])
+    monkeypatch.setattr(services, "AXUIElementPerformAction", lambda _ref, _action: -25206)
+    state_press_unsupported = backend.get_app_state("com.example.Editor")
+    row_el = next(el for el in state_press_unsupported.elements if el.name == "Project Alpha")
+    services.attributes["window-1"]["sheets"] = UserList(["modal-sheet"])
+    services.attributes["modal-sheet"] = {
+        "role": "AXSheet",
+        "title": "Confirm",
+        "position": SimpleNamespace(x=50, y=50),
+        "size": SimpleNamespace(width=300, height=200),
+    }
+    with pytest.raises(AccessibilityWindowChangedError, match="window sheet changed"):
+        backend.click_element(state_press_unsupported.app_id, state_press_unsupported.state_id, row_el.index)
+    assert state_press_unsupported.state_id not in backend._states
+
+    # Untitled windows keep fallback clickable, and plain screenshots still ignore title drift.
+    services.attributes["window-1"]["sheets"] = UserList([])
+    services.attributes["window-1"].pop("title", None)
+    untitled = backend.get_app_state("com.example.Editor")
+    untitled_row = next(el for el in untitled.elements if el.name == "Project Alpha")
+    services.attributes["window-1"]["title"] = "Loaded"
+    assert backend.click_element(untitled.app_id, untitled.state_id, untitled_row.index) is not None
+    assert backend.prepare_capture(untitled.app_id, untitled.state_id).state == untitled
+
+
+def test_mac_attached_sheet_filters_and_multi_window_root_ref_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Filtered reads preserve sheet-priority controls above the 350 cap and isolate root_ref across windows."""
+    backend, services, _ = _fake_mac_backend()
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    window_ids = {"window-1": 101, "window-2": 202, "save-sheet": 303}
+    monkeypatch.setattr(
+        "mindroom.desktop.accessibility.macos_skylight.ax_window_id",
+        lambda ref: window_ids.get(ref),
+    )
+
+    bg_buttons = [f"bg-{i}" for i in range(MAX_ACCESSIBILITY_ELEMENTS + 10)]
+    for name in bg_buttons:
+        services.attributes[name] = {"role": "AXButton", "title": name}
+    services.attributes["window-1"]["title"] = "Main Window"
+    services.attributes["window-1"]["children"] = UserList(bg_buttons)
+    services.attributes["window-1"]["sheets"] = UserList(["save-sheet"])
+    services.attributes["save-sheet"] = {
+        "role": "AXSheet",
+        "title": "Save",
+        "position": SimpleNamespace(x=20, y=40),
+        "size": SimpleNamespace(width=500, height=300),
+        "children": UserList(["sheet-label", "confirm-save"]),
+    }
+    services.attributes["sheet-label"] = {"role": "AXStaticText", "title": "Export PDF"}
+    services.attributes["confirm-save"] = {
+        "role": "AXButton",
+        "title": "Confirm Save",
+        "enabled": True,
+        "position": SimpleNamespace(x=420, y=280),
+        "size": SimpleNamespace(width=80, height=30),
+    }
+    services.actions["confirm-save"] = UserList(["AXPress"])
+
+    services.attributes["window-2"] = {
+        "role": "AXWindow",
+        "title": "Preferences",
+        "position": SimpleNamespace(x=100, y=100),
+        "size": SimpleNamespace(width=500, height=400),
+        "children": UserList(["pref-panel"]),
+    }
+    services.attributes["pref-panel"] = {
+        "role": "AXGroup",
+        "title": "Network",
+        "children": UserList(["apply-btn"]),
+    }
+    services.attributes["apply-btn"] = {"role": "AXButton", "title": "Apply", "enabled": True}
+    services.actions["apply-btn"] = UserList(["AXPress"])
+    services.windows = ["window-1", "window-2"]
+
+    filtered_sheet = backend.get_app_state("com.example.Editor", interactive_only=True, query="Confirm Save")
+    assert filtered_sheet.has_attached_sheet is True
+    assert filtered_sheet.filtered is True
+    assert [el.name for el in filtered_sheet.elements] == ["Confirm Save"]
+    rendered = filtered_sheet.to_result()
+    assert rendered["filtered"] is True
+    assert rendered["window_id"] == 101
+    assert "enabled" not in rendered["elements"][0]  # type: ignore[index]
+
+    win2 = backend.get_app_state("com.example.Editor", window_id=202)
+    panel = next(el for el in win2.elements if el.name == "Network")
+    scoped = backend.get_app_state(
+        "com.example.Editor",
+        window_id=202,
+        root_state_id=win2.state_id,
+        root_element_index=panel.index,
+    )
+    assert [el.name for el in scoped.elements] == ["Network", "Apply"]
+    with pytest.raises(AccessibilityError, match="root_ref is stale"):
+        backend.get_app_state(
+            "com.example.Editor",
+            window_id=101,
+            root_state_id=win2.state_id,
+            root_element_index=panel.index,
+        )

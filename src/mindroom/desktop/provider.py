@@ -20,6 +20,7 @@ from mindroom.desktop.accessibility import (
     DesktopRect,
     KeyboardTarget,
     create_accessibility_backend,
+    rect_inside,
 )
 from mindroom.desktop.displays import DisplayGeometry, DisplayMappingError, display_for_region, macos_displays
 from mindroom.desktop.input import DESKTOP_SCROLL_DIRECTIONS, normalize_key_chord
@@ -127,8 +128,12 @@ class DesktopProvider(Protocol):
         *,
         include_elements: bool = True,
         window_id: int | None = None,
+        interactive_only: bool = False,
+        query: str | None = None,
+        root_state_id: str | None = None,
+        root_element_index: int | None = None,
     ) -> AccessibilityState:
-        """Return one fresh app-scoped accessibility state."""
+        """Return one fresh app-scoped accessibility state, optionally filtered."""
         ...
 
     def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
@@ -320,9 +325,21 @@ class PyAutoGuiDesktopProvider:
         *,
         include_elements: bool = True,
         window_id: int | None = None,
+        interactive_only: bool = False,
+        query: str | None = None,
+        root_state_id: str | None = None,
+        root_element_index: int | None = None,
     ) -> AccessibilityState:
         """Capture a fresh semantic state for one allowed application."""
-        return self._accessibility.get_app_state(app_id, include_elements=include_elements, window_id=window_id)
+        return self._accessibility.get_app_state(
+            app_id,
+            include_elements=include_elements,
+            window_id=window_id,
+            interactive_only=interactive_only,
+            query=query,
+            root_state_id=root_state_id,
+            root_element_index=root_element_index,
+        )
 
     def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
         """Revalidate, capture, and downscale one allowed app as JPEG."""
@@ -387,8 +404,28 @@ class PyAutoGuiDesktopProvider:
         )
 
     def click_element(self, *, app_id: str, state_id: str, element_index: int) -> None:
-        """Invoke the element's semantic press action."""
-        self._accessibility.click_element(app_id, state_id, element_index)
+        """Invoke the element's semantic press action, falling back to a validated background center click."""
+        fallback_target = self._accessibility.click_element(app_id, state_id, element_index)
+        if fallback_target is None:
+            return
+        if fallback_target.process_id is None:
+            msg = f"Accessibility element {element_index} cannot use center-click fallback without an application process."
+            raise DesktopProviderError(msg)
+        bounds = fallback_target.element.bounds
+        if bounds is None or not rect_inside(bounds, fallback_target.window):
+            msg = f"Accessibility element {element_index} has no clickable bounds inside the allowed app window."
+            raise DesktopProviderError(msg)
+        x, y = _rect_center(bounds)
+        self._mapped_display(DesktopRect(x, y, 1, 1))
+        self._click_point(
+            x,
+            y,
+            button="left",
+            count=1,
+            process_id=fallback_target.process_id,
+            window_rect=fallback_target.window,
+            window_id=fallback_target.window_id,
+        )
 
     def set_value(self, *, app_id: str, state_id: str, element_index: int, value: str) -> None:
         """Set one writable semantic value without keyboard emulation."""
@@ -732,25 +769,46 @@ class PyAutoGuiDesktopProvider:
         return check
 
     def _click_input(self, x: int, y: int, *, button: str, count: int, target: AccessibilityCapture) -> None:
+        self._click_point(
+            x,
+            y,
+            button=button,
+            count=count,
+            process_id=target.process_id,
+            window_rect=target.state.window,
+            window_id=target.window_id,
+        )
+
+    def _click_point(
+        self,
+        x: int,
+        y: int,
+        *,
+        button: str,
+        count: int,
+        process_id: int | None,
+        window_rect: DesktopRect,
+        window_id: int | None = None,
+    ) -> None:
         if sys.platform == "darwin":
-            if target.process_id is not None:
+            if process_id is not None:
                 resolved_window_id = _macos_window_id(
-                    target.process_id,
-                    target.state.window,
-                    expected_window_id=target.window_id,
+                    process_id,
+                    window_rect,
+                    expected_window_id=window_id,
                 )
                 macos_input.click_background(
-                    target.process_id,
+                    process_id,
                     x,
                     y,
                     button=button,
                     count=count,
                     window_id=resolved_window_id,
-                    window_rect=target.state.window,
+                    window_rect=window_rect,
                     check=self._background_pointer_check(
-                        target.process_id,
+                        process_id,
                         resolved_window_id,
-                        target.state.window,
+                        window_rect,
                     ),
                 )
             else:

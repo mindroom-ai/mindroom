@@ -70,10 +70,10 @@ def run_usage_snapshot(record: AnyRunRecord, *, kind: IndependentUsageKind | Non
 
     It keeps the run's attribution, its requester, its token counters in total and per model, and its requests: those
     mid-turn compaction carried out of its messages, then those its messages answered (``_message_request_snapshot``),
-    never conversation content. A run resumed from a row worker code wrote can hold values of any shape: an
-    attribution value that is not a scalar is left out, and a parent or a counter of another shape becomes ``False``
-    for the reporter (``project_token_counters``). ``kind`` records the run as that helper, as a turn no requester
-    asked for is, instead of as a conversation's run.
+    plus observed provider attempts, never conversation content. A run resumed from a row worker code wrote can hold
+    values of any shape: an attribution value that is not a scalar is left out, and a parent or a counter of another
+    shape becomes ``False`` for the reporter (``project_token_counters``). ``kind`` records the run as that helper,
+    as a turn no requester asked for is, instead of as a conversation's run.
     """
     team_id = record.team_id if isinstance(record, TeamRunRecord) else None
     attribution = {
@@ -99,6 +99,8 @@ def run_usage_snapshot(record: AnyRunRecord, *, kind: IndependentUsageKind | Non
         *_carried_requests(record, metadata),
         *(request for request in requests if request is not None),
     ]
+    if record.provider_calls:
+        snapshot["provider_calls"] = [call.to_dict() for call in record.provider_calls]
     if kind is not None:
         snapshot["kind"] = kind
     return snapshot
@@ -203,6 +205,8 @@ def helper_usage_snapshot(
     snapshot["metrics"] = _project_run_metrics(usage.metrics)
     if usage.voice is None:
         snapshot["requests"] = [request for request in map(_project_request, usage.requests) if request is not None]
+    if usage.provider_calls:
+        snapshot["provider_calls"] = [call.to_dict() for call in usage.provider_calls]
     snapshot["kind"] = kind
     return snapshot
 

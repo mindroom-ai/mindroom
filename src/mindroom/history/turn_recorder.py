@@ -16,6 +16,7 @@ from mindroom.llm.runs import RunStatus
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
 
+    from mindroom.run_telemetry import TurnTelemetry
     from mindroom.tool_system.events import ToolTraceEntry
 
 type _TurnOutcome = Literal["pending", "completed", "skipped", "suspended", "interrupted"]
@@ -43,6 +44,8 @@ class TurnRecorder:
     folded_tool_call_ids: set[str] = field(default_factory=set)
     # The input around the prompt that an interrupted turn's run stores, which its record keeps.
     turn_input: TurnInput = NO_TURN_INPUT
+
+    telemetry: TurnTelemetry | None = field(default=None, repr=False)
 
     def start(self, *, user_message: str, user_message_is_structured: bool, run_metadata: Mapping[str, Any]) -> None:
         """Seed the record of a turn that starts: its user message, and the Matrix metadata it runs with."""

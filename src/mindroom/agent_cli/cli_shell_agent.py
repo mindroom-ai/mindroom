@@ -53,7 +53,7 @@ async def bind_standard_cli(
     runtime = get_tool_runtime_context()
     if lifetime is None or runtime is None or runtime.orchestrator is None:
         return
-    catalog = tool_catalog(build, run=run, runtime=runtime, storage=storage)
+    catalog = tool_catalog(build, run=run, authority=runtime, storage=storage)
     try:
         await catalog.prepare(build.spec.toolkits, include=_cli_callable)
         bind_response_owner(

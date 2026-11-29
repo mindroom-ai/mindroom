@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from time import monotonic, time
+from typing import TYPE_CHECKING, Any, Literal, cast
+from uuid import uuid4
 
 import httpx
 
 from mindroom.json_utils import DuplicateJSONKeyError, object_with_unique_keys
+from mindroom.judgment._provider_calls import current_provider_call_sink
 from mindroom.judgment.answers import (
     ChoiceDecision,
     JudgmentError,
@@ -20,6 +24,7 @@ from mindroom.judgment.answers import (
 )
 from mindroom.judgment.execution import SHARED_CAPACITY, JudgmentCapacity, run_judgment
 from mindroom.judgment.state import MAX_BATCH_REQUEST_BYTES
+from mindroom.llm.usage import ProviderCall, TokenCounts
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -63,6 +68,7 @@ class WireAnswer[T]:
 class JudgmentWire:
     """One provider's endpoint and its request and answer shapes."""
 
+    provider: str
     endpoint: str
     encode: Callable[[dict[str, Any]], dict[str, object]]
     decode_probabilities: Callable[[object, tuple[str, ...]], WireAnswer[tuple[float | None, ...]]]
@@ -133,6 +139,10 @@ def _accept_probability(wire_answer: WireAnswer[tuple[float | None, ...]], thres
     )
 
 
+def _accept_batch(answer: WireAnswer[tuple[float | None, ...]]) -> JudgmentResponse[tuple[float | None, ...]]:
+    return JudgmentResponse(model=answer.model, decision=answer.answer, probability=None, usage=answer.usage)
+
+
 def _accept_choice(
     wire_answer: WireAnswer[WireChoice],
     options: set[str],
@@ -179,6 +189,17 @@ def _closed_failures() -> Iterator[None]:
         raise JudgmentError(failure="invalid_response") from error
 
 
+async def _read_response(response: httpx.Response) -> bytes:
+    chunks: list[bytes] = []
+    received = 0
+    async for chunk in response.aiter_bytes():
+        received += len(chunk)
+        if received > _MAX_RESPONSE_BYTES:
+            raise _ResponseTooLargeError
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 class JudgmentClient:
     """Call one provider's fixed endpoint under strict local budgets."""
 
@@ -208,7 +229,11 @@ class JudgmentClient:
         self._transport = transport
         self._capacity = capacity
 
-    async def _post(self, body: bytes) -> bytes:
+    async def _post[T](
+        self,
+        body: bytes,
+        decode: Callable[[object], JudgmentResponse[T]],
+    ) -> JudgmentResponse[T]:
         async with httpx.AsyncClient(
             transport=self._transport,
             timeout=httpx.Timeout(self._timeout_seconds),
@@ -220,20 +245,46 @@ class JudgmentClient:
                 headers={"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"},
                 content=body,
             )
-            response = await client.send(outbound, stream=True)
+            sink = current_provider_call_sink.get()
+            outcome: Literal["completed", "failed", "interrupted"] = "failed"
+            answer: JudgmentResponse[T] | None = None
+            attempt_id = uuid4().hex if sink is not None else None
+            started_at = time()
+            started_monotonic = monotonic()
             try:
-                if response.status_code != httpx.codes.OK:
-                    response.raise_for_status()
-                chunks: list[bytes] = []
-                received = 0
-                async for chunk in response.aiter_bytes():
-                    received += len(chunk)
-                    if received > _MAX_RESPONSE_BYTES:
-                        raise _ResponseTooLargeError
-                    chunks.append(chunk)
-                return b"".join(chunks)
+                response = await client.send(outbound, stream=True)
+                try:
+                    if response.status_code != httpx.codes.OK:
+                        response.raise_for_status()
+                    response_body = await _read_response(response)
+                finally:
+                    await response.aclose()
+                answer = decode(_parse_json(response_body))
+            except asyncio.CancelledError:
+                outcome = "interrupted"
+                raise
+            else:
+                outcome = "completed"
+                return answer
             finally:
-                await response.aclose()
+                if sink is not None and attempt_id is not None:
+                    usage = answer.usage if answer is not None else None
+                    tokens = (
+                        TokenCounts(input_tokens=usage.input_tokens, output_tokens=usage.output_tokens).with_totals()
+                        if usage is not None
+                        else None
+                    )
+                    sink.record(
+                        ProviderCall(
+                            provider_attempt_id=attempt_id,
+                            provider=self._wire.provider,
+                            model_id=answer.model if answer is not None else None,
+                            started_at=started_at,
+                            duration_ms=(monotonic() - started_monotonic) * 1000,
+                            outcome=outcome,
+                            tokens=tokens,
+                        ),
+                    )
 
     def _wire_body(
         self,
@@ -267,27 +318,38 @@ class JudgmentClient:
         payload = json.loads(request.body)
         return "questions" in payload and len(self._encoded(payload)) <= MAX_BATCH_REQUEST_BYTES
 
-    async def _probabilities(self, request: JudgmentRequest, *, batch: bool) -> WireAnswer[tuple[float | None, ...]]:
+    async def _probabilities[T](
+        self,
+        request: JudgmentRequest,
+        accept: Callable[[WireAnswer[tuple[float | None, ...]]], JudgmentResponse[T]],
+        *,
+        batch: bool,
+    ) -> JudgmentResponse[T]:
         questions, body = self._wire_body(request, choice=False, batch=batch)
+        question_ids = tuple(question["id"] for question in questions)
         with _closed_failures():
-            root = _parse_json(await self._post(body))
-            return self._wire.decode_probabilities(root, tuple(question["id"] for question in questions))
+            return await self._post(body, lambda root: accept(self._wire.decode_probabilities(root, question_ids)))
 
     async def _evaluate(self, request: JudgmentRequest) -> JudgmentResponse[bool]:
-        return _accept_probability(await self._probabilities(request, batch=False), self._threshold)
+        return await self._probabilities(
+            request,
+            lambda answer: _accept_probability(answer, self._threshold),
+            batch=False,
+        )
 
     async def _evaluate_many(self, request: JudgmentRequest) -> JudgmentResponse[tuple[float | None, ...]]:
-        answer = await self._probabilities(request, batch=True)
-        return JudgmentResponse(model=answer.model, decision=answer.answer, probability=None, usage=answer.usage)
+        return await self._probabilities(request, _accept_batch, batch=True)
 
     async def _evaluate_choice(self, request: JudgmentRequest) -> JudgmentResponse[ChoiceDecision]:
         [question], body = self._wire_body(request, choice=True)
         with _closed_failures():
-            root = _parse_json(await self._post(body))
-            return _accept_choice(
-                self._wire.decode_choice(root, question["id"]),
-                set(question["criteria"]),
-                self._threshold,
+            return await self._post(
+                body,
+                lambda root: _accept_choice(
+                    self._wire.decode_choice(root, question["id"]),
+                    set(question["criteria"]),
+                    self._threshold,
+                ),
             )
 
     async def judge(
