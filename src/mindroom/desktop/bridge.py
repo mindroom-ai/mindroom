@@ -30,7 +30,7 @@ from mindroom.desktop.file_actions import execute_file
 from mindroom.desktop.filesystem import DesktopFilesystem, DesktopFilesystemError
 from mindroom.desktop.gui_actions import execute_fallback_control, execute_semantic_control
 from mindroom.desktop.media import MEDIA_UPLOAD_TIMEOUT_SECONDS, DesktopMediaError, upload_encrypted_media
-from mindroom.desktop.observations import DesktopObservations
+from mindroom.desktop.observations import DesktopObservations, ObservedRootRef
 from mindroom.desktop.playwright_mcp import (
     BrowserImage,
     BrowserProvider,
@@ -40,6 +40,7 @@ from mindroom.desktop.playwright_mcp import (
 )
 from mindroom.desktop.protocol import (
     DESKTOP_APP_ACTIONS,
+    DESKTOP_APP_STATE_FILTER_PARAMETERS,
     DESKTOP_BROWSER_ACTIONS,
     DESKTOP_COMMAND_EVENT_TYPE,
     DESKTOP_CONTROL_ACTIONS,
@@ -47,10 +48,12 @@ from mindroom.desktop.protocol import (
     DESKTOP_RESPONSE_EVENT_TYPE,
     DESKTOP_SHELL_ACTIONS,
     MAX_SETTLE_MS,
+    DesktopAppStateOptions,
     DesktopCommand,
     DesktopObservationMode,
     DesktopProtocolError,
     DesktopResponse,
+    desktop_app_state_options,
     desktop_full_state,
     desktop_observation_mode,
     desktop_settle_ms,
@@ -92,7 +95,7 @@ _EFFECTFUL_SHELL_ACTIONS = frozenset({"run_shell", "kill_shell"})
 _STOP_DELIVERY_TIMEOUT_SECONDS = 2.0
 _MAX_ERROR_CHARS = 2_048
 _READ_STATE_PARAMETERS: dict[str, frozenset[str]] = {
-    "get_app_state": frozenset({"app", "full_state"}),
+    "get_app_state": frozenset({"app", "full_state", *DESKTOP_APP_STATE_FILTER_PARAMETERS}),
     "screenshot": frozenset({"app"}),
 }
 _OMITTED_STATE_WARNING = "Desktop state exceeded the inline reply size limit and was omitted."
@@ -213,6 +216,16 @@ class _ControlGrant:
 
 
 @dataclass(frozen=True, slots=True)
+class _PreparedCommand:
+    command: DesktopCommand
+    mode: DesktopObservationMode
+    settle_ms: int
+    allow_window_fallback: bool = False
+    app_state_options: DesktopAppStateOptions = field(default_factory=DesktopAppStateOptions)
+    observed_root: ObservedRootRef | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class _Execution:
     result: dict[str, object]
     observed_state: AccessibilityState | None = None
@@ -220,6 +233,7 @@ class _Execution:
     capture_state_id: str | None = None
     follow_up_app: str | None = None
     browser_image: BrowserImage | None = None
+    include_bounds: bool = False
 
 
 @dataclass
@@ -707,29 +721,28 @@ class DesktopBridge:
         if policy_error is not None:
             return self._error_response(command, policy_error)
         try:
-            resolved, mode, settle_ms, allow_window_fallback = self._prepare_command(command, controller_key)
+            prepared = self._prepare_command(command, controller_key)
         except DesktopProtocolError as exc:
             return self._error_response(command, str(exc))
         self._journal.remember_started(command, command_fingerprint, controller_key)
         execution_command = replace(
-            resolved,
+            prepared.command,
             parameters={
-                key: value for key, value in resolved.parameters.items() if key not in {"observation", "settle_ms"}
+                key: value
+                for key, value in prepared.command.parameters.items()
+                if key not in {"observation", "settle_ms"}
             },
         )
-        execution = await self._execute_safely(
-            execution_command,
+        execution = await self._execute_safely(replace(prepared, command=execution_command), controller_key)
+        return await self._execution_response(
+            command,
+            execution,
+            prepared.mode,
             controller_key,
-            mode=mode,
-            allow_window_fallback=allow_window_fallback,
+            settle_ms=prepared.settle_ms,
         )
-        return await self._execution_response(command, execution, mode, controller_key, settle_ms=settle_ms)
 
-    def _prepare_command(
-        self,
-        command: DesktopCommand,
-        controller_key: str,
-    ) -> tuple[DesktopCommand, DesktopObservationMode, int, bool]:
+    def _prepare_command(self, command: DesktopCommand, controller_key: str) -> _PreparedCommand:
         if command.action in DESKTOP_FILE_ACTIONS | DESKTOP_SHELL_ACTIONS:
             unexpected = sorted({"observation", "settle_ms"} & command.parameters.keys())
             if unexpected:
@@ -742,6 +755,7 @@ class DesktopBridge:
             supplied="settle_ms" in command.parameters,
             mode=mode,
         )
+        options = desktop_app_state_options(command.action, command.parameters, mode=mode)
         desktop_full_state(
             command.action,
             command.parameters.get("full_state", False),
@@ -750,11 +764,16 @@ class DesktopBridge:
         if settle_ms > 0 and command.expires_at_ms - round(self.clock() * 1000) <= settle_ms:
             msg = "Desktop settle_ms exceeds the remaining command lifetime."
             raise DesktopProtocolError(msg)
+        observed_root = (
+            self._observations.resolve_root_ref(command, controller_key=controller_key)
+            if command.action == "get_app_state" and options.root_ref is not None
+            else None
+        )
         if "state_id" in command.parameters:
             resolved = self._observations.resolve(command, controller_key=controller_key)
             allow_window_fallback = self._observations.allows_window_fallback(resolved.parameters["state_id"])
-            return resolved, mode, settle_ms, allow_window_fallback
-        return command, mode, settle_ms, False
+            return _PreparedCommand(resolved, mode, settle_ms, allow_window_fallback, options, observed_root)
+        return _PreparedCommand(command, mode, settle_ms, False, options, observed_root)
 
     async def _execution_response(
         self,
@@ -783,6 +802,7 @@ class DesktopBridge:
                     observed_state=execution.observed_state,
                     mode=mode,
                     controller_key=controller_key,
+                    include_bounds=execution.include_bounds,
                 )
         if execution.browser_image is not None:
             return await self._browser_image_response(command, execution, controller_key=controller_key)
@@ -802,6 +822,7 @@ class DesktopBridge:
             controller_key=controller_key,
             app_id=execution.capture_app,
             state_id=execution.capture_state_id,
+            include_bounds=execution.include_bounds,
         )
 
     async def _browser_image_response(
@@ -842,19 +863,12 @@ class DesktopBridge:
 
     async def _execute_safely(
         self,
-        command: DesktopCommand,
+        prepared: _PreparedCommand,
         controller_key: str,
-        *,
-        mode: DesktopObservationMode,
-        allow_window_fallback: bool = False,
     ) -> _Execution | DesktopResponse:
+        command = prepared.command
         try:
-            return await self._execute(
-                command,
-                controller_key,
-                mode=mode,
-                allow_window_fallback=allow_window_fallback,
-            )
+            return await self._execute(prepared, controller_key)
         except (AccessibilityActionOutcomeUnknownError, PlaywrightActionOutcomeUnknownError) as exc:
             if isinstance(exc, AccessibilityError):
                 self._invalidate_app_diff_bases_for_command(command)
@@ -943,6 +957,7 @@ class DesktopBridge:
         controller_key: str,
         app_id: str,
         state_id: str,
+        include_bounds: bool = False,
     ) -> DesktopResponse:
         try:
             capture = await asyncio.to_thread(
@@ -967,6 +982,7 @@ class DesktopBridge:
                 observed_state=observed_state,
                 mode=mode,
                 controller_key=controller_key,
+                include_bounds=include_bounds,
             )
             if isinstance(exc, AccessibilityError):
                 # Also mark the just-remembered capture-error state ineligible (conservative; next read sends full).
@@ -981,6 +997,7 @@ class DesktopBridge:
                 observed_state=observed_state,
                 mode=mode,
                 controller_key=controller_key,
+                include_bounds=include_bounds,
             )
         return self._finalize_app_response(
             command,
@@ -1000,6 +1017,7 @@ class DesktopBridge:
             mode=mode,
             controller_key=controller_key,
             screenshot=screenshot,
+            include_bounds=include_bounds,
         )
 
     def _policy_error(self, command: DesktopCommand, controller_key: str) -> str | None:
@@ -1058,25 +1076,14 @@ class DesktopBridge:
             return None
         return self._control_policy_error(controller_key)
 
-    async def _execute(
-        self,
-        command: DesktopCommand,
-        controller_key: str,
-        *,
-        mode: DesktopObservationMode,
-        allow_window_fallback: bool = False,
-    ) -> _Execution:
+    async def _execute(self, prepared: _PreparedCommand, controller_key: str) -> _Execution:
+        command = prepared.command
         if command.action in DESKTOP_FILE_ACTIONS:
             return _Execution(await execute_file(self.filesystem, command))
         if command.action in DESKTOP_SHELL_ACTIONS:
             return _Execution(await execute_shell(self.client, self.shell, command, controller_key=controller_key))
         self._live_scope(controller_key)
-        return await self._execute_desktop(
-            command,
-            controller_key,
-            mode=mode,
-            allow_window_fallback=allow_window_fallback,
-        )
+        return await self._execute_desktop(prepared, controller_key)
 
     def _gui_permission_error(self, command: DesktopCommand, *, mode: DesktopObservationMode) -> str | None:
         missing = missing_macos_desktop_permissions()
@@ -1117,14 +1124,9 @@ class DesktopBridge:
             return f"{error} Shell commands remain available."
         return error
 
-    async def _execute_desktop(
-        self,
-        command: DesktopCommand,
-        controller_key: str,
-        *,
-        mode: DesktopObservationMode,
-        allow_window_fallback: bool = False,
-    ) -> _Execution:
+    async def _execute_desktop(self, prepared: _PreparedCommand, controller_key: str) -> _Execution:
+        command = prepared.command
+        mode = prepared.mode
         parameters = command.parameters
         if command.action in DESKTOP_BROWSER_ACTIONS:
             browser_action, browser_parameters = _browser_command_parameters(parameters)
@@ -1153,19 +1155,7 @@ class DesktopBridge:
         if command.action == "launch_app":
             return await self._launch_app(provider, command, parameters)
         if command.action in _READ_STATE_PARAMETERS:
-            reject_unexpected_parameters(parameters, allowed=_READ_STATE_PARAMETERS[command.action])
-            optional_bool_parameter(parameters, "full_state")
-            state = await asyncio.to_thread(
-                provider.get_app_state,
-                required_str_parameter(parameters, "app"),
-                include_elements=mode != "screenshot",
-            )
-            return _Execution(
-                {"action": command.action},
-                observed_state=state,
-                capture_app=state.app_id,
-                capture_state_id=state.state_id,
-            )
+            return await self._execute_app_state_read(provider, prepared)
 
         app_id = required_str_parameter(parameters, "app")
         state_id = required_str_parameter(parameters, "state_id")
@@ -1178,11 +1168,35 @@ class DesktopBridge:
                     command,
                     app_id=app_id,
                     state_id=state_id,
-                    allow_window_fallback=allow_window_fallback,
+                    allow_window_fallback=prepared.allow_window_fallback,
                 )
         return _Execution(
             {"action": command.action, "action_completed": True},
             follow_up_app=app_id,
+        )
+
+    @staticmethod
+    async def _execute_app_state_read(provider: DesktopProvider, prepared: _PreparedCommand) -> _Execution:
+        command = prepared.command
+        options = prepared.app_state_options
+        observed_root = prepared.observed_root
+        reject_unexpected_parameters(command.parameters, allowed=_READ_STATE_PARAMETERS[command.action])
+        optional_bool_parameter(command.parameters, "full_state")
+        state = await asyncio.to_thread(
+            provider.get_app_state,
+            required_str_parameter(command.parameters, "app"),
+            include_elements=prepared.mode != "screenshot",
+            interactive_only=options.interactive_only,
+            query=options.query,
+            root_state_id=None if observed_root is None else observed_root.state_id,
+            root_element_index=None if observed_root is None else observed_root.element_index,
+        )
+        return _Execution(
+            {"action": command.action},
+            observed_state=state,
+            capture_app=state.app_id,
+            capture_state_id=state.state_id,
+            include_bounds=options.include_bounds,
         )
 
     async def _launch_app(
@@ -1391,6 +1405,7 @@ class DesktopBridge:
         mode: DesktopObservationMode,
         controller_key: str,
         screenshot: EncryptedDesktopMedia | None = None,
+        include_bounds: bool = False,
     ) -> DesktopResponse:
         """Fit an app reply within the inline to-device budget and remember only the state sent."""
         if observed_state is None:
@@ -1401,11 +1416,12 @@ class DesktopBridge:
         full_state = command.action == "get_app_state" and optional_bool_parameter(command.parameters, "full_state")
         previous = (
             None
-            if mode == "screenshot" or full_state
+            if mode == "screenshot" or full_state or observed_state.filtered
             else self._observations.previous_state(
                 observed_state.app_id,
                 command=command,
                 controller_key=controller_key,
+                include_bounds=include_bounds,
             )
         )
 
@@ -1416,6 +1432,7 @@ class DesktopBridge:
             mode=mode,
             screenshot=screenshot,
             previous=previous,
+            include_bounds=include_bounds,
         )
         if fitted is None:
             return self._bounded_fallback_response(command, result, screenshot=screenshot)
@@ -1427,6 +1444,7 @@ class DesktopBridge:
             screenshot_captured=screenshot is not None,
             tree_captured=mode != "screenshot",
             rendered_full=rendered_full,
+            include_bounds=include_bounds,
         )
         return success_response(command, result=candidate, screenshot=screenshot)
 
@@ -1439,6 +1457,7 @@ class DesktopBridge:
         mode: DesktopObservationMode,
         screenshot: EncryptedDesktopMedia | None,
         previous: AccessibilityState | None = None,
+        include_bounds: bool = False,
     ) -> tuple[AccessibilityState, dict[str, object], bool] | None:
         if mode == "screenshot":
             candidate = {**result, "state": observed_state.to_result(include_elements=False)}
@@ -1448,8 +1467,8 @@ class DesktopBridge:
                 else None
             )
 
-        if previous is not None and not observed_state.truncated:
-            diff_state = observed_state.to_result(previous=previous)
+        if previous is not None and not observed_state.truncated and not observed_state.filtered:
+            diff_state = observed_state.to_result(previous=previous, include_bounds=include_bounds)
             diff_elements = diff_state.get("elements")
             if (
                 "diff" in diff_state
@@ -1460,7 +1479,7 @@ class DesktopBridge:
                 if fits_inline(command, diff_candidate, screenshot=screenshot):
                     return observed_state, diff_candidate, False
 
-        full_candidate = {**result, "state": observed_state.to_result()}
+        full_candidate = {**result, "state": observed_state.to_result(include_bounds=include_bounds)}
         if fits_inline(command, full_candidate, screenshot=screenshot):
             return observed_state, full_candidate, True
 
@@ -1478,11 +1497,11 @@ class DesktopBridge:
             )
 
         def build(dropped: int) -> dict[str, object]:
-            return {**result, "state": state_with_dropped(dropped).to_result()}
+            return {**result, "state": state_with_dropped(dropped).to_result(include_bounds=include_bounds)}
 
         dropped = leftmost_fitting(command, 1, total, build, screenshot=screenshot)
         fitted_state = state_with_dropped(dropped)
-        candidate = {**result, "state": fitted_state.to_result()}
+        candidate = {**result, "state": fitted_state.to_result(include_bounds=include_bounds)}
         return (fitted_state, candidate, True) if fits_inline(command, candidate, screenshot=screenshot) else None
 
     @staticmethod
@@ -1529,6 +1548,7 @@ class DesktopBridge:
             observed_state=execution.observed_state,
             mode=mode,
             controller_key=controller_key,
+            include_bounds=execution.include_bounds,
         )
 
     def _capture_error_response(
@@ -1540,6 +1560,7 @@ class DesktopBridge:
         observed_state: AccessibilityState | None = None,
         mode: DesktopObservationMode = "both",
         controller_key: str = "",
+        include_bounds: bool = False,
     ) -> DesktopResponse:
         if command.action == "get_app_state":
             warning = (
@@ -1554,6 +1575,7 @@ class DesktopBridge:
                 observed_state=observed_state,
                 mode=mode,
                 controller_key=controller_key,
+                include_bounds=include_bounds,
             )
         if command.action not in DESKTOP_CONTROL_ACTIONS:
             return self._error_response(command, error)

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from mindroom.desktop.accessibility import AccessibilityElement, AccessibilityState
+    from mindroom.desktop.accessibility import AccessibilityElement, AccessibilityState, DesktopRect
 
 type _ElementPathKey = tuple[tuple[str, str | None], ...]
 
@@ -43,7 +43,7 @@ def _group_by_path(
 
 
 def _diff_element_content(element: AccessibilityElement) -> dict[str, object]:
-    payload = element.to_result()
+    payload = element.to_result(include_bounds=True)
     payload.pop("index", None)
     payload.pop("parent_index", None)
     return payload
@@ -111,13 +111,15 @@ def _diff_element_result(
     *,
     ref: str,
     parent_path: _ElementPathKey,
+    window: DesktopRect,
+    include_bounds: bool = False,
 ) -> dict[str, object]:
     """Serialize one added or changed element for a delta reply.
 
     Omits ``index`` (delta elements are addressed by ``ref``) and replaces ``parent_index``
     with ``path``, which stops at the element's parent (``[]`` for root elements).
     """
-    payload = element.to_result()
+    payload = element.to_result(window=window, include_bounds=include_bounds)
     payload.pop("index", None)
     payload.pop("parent_index", None)
     payload["path"] = [[role, name] for role, name in parent_path]
@@ -145,7 +147,12 @@ def _removed_element_descriptor(
     return descriptor
 
 
-def diff_result_fields(previous: AccessibilityState, current: AccessibilityState) -> dict[str, object]:
+def diff_result_fields(
+    previous: AccessibilityState,
+    current: AccessibilityState,
+    *,
+    include_bounds: bool = False,
+) -> dict[str, object]:
     """Build the ``elements``, ``diff``, and ``removed`` fields for a delta state reply.
 
     Delta elements omit ``index`` (address by ``ref``) and carry a root-to-parent ``path``,
@@ -153,12 +160,15 @@ def diff_result_fields(previous: AccessibilityState, current: AccessibilityState
     """
     diff, prev_paths, curr_paths = _diff_states_with_paths(previous, current)
     delta_indexes = {element.index for element in (*diff.added, *diff.changed)}
+    refs = current.element_refs()
     return {
         "elements": [
             _diff_element_result(
                 element,
-                ref=current.element_ref(element.index),
+                ref=refs[element.index],
                 parent_path=curr_paths[element.index][:-1],
+                window=current.window,
+                include_bounds=include_bounds,
             )
             for element in current.elements
             if element.index in delta_indexes

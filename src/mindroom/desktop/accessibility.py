@@ -10,8 +10,9 @@ import sys
 import threading
 import time
 from collections import OrderedDict, deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 from uuid import uuid4
 
@@ -49,12 +50,13 @@ class _Workspace(Protocol):
 
 
 PRIMARY_SCREEN_APP_ID = "primary-screen"
-MAX_ACCESSIBILITY_ELEMENTS = 128
+MAX_ACCESSIBILITY_ELEMENTS = 350
 MAX_RETAINED_STATES = 128
 STATE_TTL_SECONDS = 120.0
+_ELEMENT_REF_HEX_CHARS = 8
 _MAX_ACCESSIBILITY_DEPTH = 12
 _MAX_RAW_ACCESSIBILITY_DEPTH = 40
-_MAX_VISITED_ELEMENTS = 512
+_MAX_VISITED_ELEMENTS = 2_000
 _OPEN_APPLICATION_TIMEOUT_SECONDS = 5.0
 _MAX_TEXT_LENGTH = 160
 _STATE_STABILIZATION_ATTEMPTS = 12
@@ -97,6 +99,61 @@ _CONTAINER_ROLES = frozenset(
 )
 _PRESENTATION_ONLY_ACTIONS = frozenset({"AXShowAlternateUI", "AXShowDefaultUI"})
 _PASSIVE_VOLATILE_ROLES = frozenset({"AXStaticText", "AXProgressIndicator", "AXBusyIndicator"})
+_PASSIVE_BOUNDS_ROLES = frozenset(
+    {
+        "AXApplication",
+        "AXBusyIndicator",
+        "AXColumn",
+        "AXGroup",
+        "AXHeading",
+        "AXImage",
+        "AXLayoutArea",
+        "AXList",
+        "AXOutline",
+        "AXProgressIndicator",
+        "AXScrollArea",
+        "AXSplitGroup",
+        "AXSplitter",
+        "AXStaticText",
+        "AXTable",
+        "AXToolbar",
+        "AXUnknown",
+        "AXWebArea",
+        "AXWindow",
+    },
+)
+_CLICKABLE_ROLES = frozenset(
+    {
+        "AXButton",
+        "AXCell",
+        "AXCheckBox",
+        "AXDisclosureTriangle",
+        "AXLink",
+        "AXMenuBarItem",
+        "AXMenuButton",
+        "AXMenuItem",
+        "AXPopUpButton",
+        "AXRadioButton",
+        "AXRow",
+        "AXSwitch",
+        "AXTab",
+    },
+)
+_INTERACTIVE_ROLES = _CLICKABLE_ROLES | frozenset(
+    {
+        "AXColorWell",
+        "AXComboBox",
+        "AXDateField",
+        "AXIncrementor",
+        "AXSearchField",
+        "AXSecureTextField",
+        "AXSegmentedControl",
+        "AXSlider",
+        "AXTextArea",
+        "AXTextField",
+    },
+)
+_PRESS_LIKE_ACTIONS = frozenset({"AXPress", "AXConfirm", "AXPick", "AXOpen"})
 
 
 class _UnsetType:
@@ -143,15 +200,19 @@ class AccessibilityElement:
     settable: bool
     bounds: DesktopRect | None
     actions: tuple[str, ...]
+    description: str | None = None
 
-    def to_result(self) -> dict[str, object]:
-        """Return the bounded semantic fields sent through Matrix."""
+    def to_result(
+        self,
+        *,
+        window: DesktopRect | None = None,
+        include_bounds: bool = False,
+    ) -> dict[str, object]:
+        """Return the condensed semantic fields sent through Matrix."""
         result: dict[str, object] = {
             "index": self.index,
             "depth": self.depth,
             "role": self.role,
-            "settable": self.settable,
-            "actions": list(self.actions),
         }
         if self.parent_index is not None:
             result["parent_index"] = self.parent_index
@@ -161,10 +222,18 @@ class AccessibilityElement:
             result["name"] = self.name
         if self.value is not None:
             result["value"] = self.value
-        if self.enabled is not None:
-            result["enabled"] = self.enabled
-        if self.bounds is not None:
-            result["bounds"] = self.bounds.to_result()
+        if self.enabled is False:
+            result["enabled"] = False
+        if self.settable:
+            result["settable"] = True
+        if self.actions:
+            result["actions"] = list(self.actions)
+        if self.bounds is not None and (include_bounds or not _is_passive_bounds_node(self)):
+            result["bounds"] = (
+                _compact_bounds(self.bounds, window)
+                if window is not None
+                else [self.bounds.x, self.bounds.y, self.bounds.width, self.bounds.height]
+            )
         return result
 
 
@@ -179,34 +248,61 @@ class AccessibilityState:
     elements: tuple[AccessibilityElement, ...]
     truncated: bool
     stability: Literal["stable", "unstable", "truncated"] = "stable"
+    filtered: bool = False
+    _cached_refs: Mapping[int, str] | None = field(default=None, init=False, repr=False, compare=False)
+
+    def element_refs(self) -> Mapping[int, str]:
+        """Return unique 8-char state-bound opaque references for all elements in this snapshot."""
+        if self._cached_refs is not None:
+            return self._cached_refs
+        refs: dict[int, str] = {}
+        used: set[str] = set()
+        for element in self.elements:
+            token = _raw_element_ref(self.state_id, element.index)
+            salt = 1
+            while token in used:
+                token = _raw_element_ref(self.state_id, element.index, salt=salt)
+                salt += 1
+            refs[element.index] = token
+            used.add(token)
+        cached: Mapping[int, str] = MappingProxyType(refs)
+        object.__setattr__(self, "_cached_refs", cached)
+        return cached
 
     def element_ref(self, index: int) -> str:
         """Return the opaque reference for an element in this exact snapshot."""
-        return hashlib.sha256(f"{self.state_id}:{index}".encode()).hexdigest()[:24]
+        if self.elements:
+            refs = self.element_refs()
+            if index in refs:
+                return refs[index]
+        return _raw_element_ref(self.state_id, index)
 
     def _can_diff_from(self, previous: AccessibilityState) -> bool:
         return (
             previous.app_id == self.app_id
             and previous.window == self.window
             and not previous.truncated
+            and not previous.filtered
             and previous.stability == "stable"
             and not self.truncated
+            and not self.filtered
         )
 
     def to_result(
         self,
         *,
         include_elements: bool = True,
+        include_bounds: bool = False,
         previous: AccessibilityState | None = None,
     ) -> dict[str, object]:
         """Return the app state sent to the model.
 
-        When ``include_elements`` is true and ``previous`` is a complete, stable observation
-        of the same app and window geometry (and this state is not truncated), ``elements``
-        contains only added and changed elements addressed by ``ref`` (omitting ``index``
-        and replacing ``parent_index`` with root-to-parent ``path``; ``[]`` for root
-        elements), and ``removed`` descriptors carry each removed element's root-to-element
-        ``path``.
+        When ``include_elements`` is true and ``previous`` is a complete, unfiltered, stable
+        observation of the same app and window geometry (and this state is neither truncated
+        nor filtered), ``elements`` contains only added and changed elements addressed by
+        ``ref`` (omitting ``index`` and replacing ``parent_index`` with root-to-parent
+        ``path``; ``[]`` for root elements), and ``removed`` descriptors carry each removed
+        element's root-to-element ``path``.
         """
         result: dict[str, object] = {
             "state_id": self.state_id,
@@ -215,17 +311,20 @@ class AccessibilityState:
         }
         if include_elements:
             if previous is not None and self._can_diff_from(previous):
-                result.update(diff_result_fields(previous, self))
+                result.update(diff_result_fields(previous, self, include_bounds=include_bounds))
             else:
+                refs = self.element_refs()
                 result["elements"] = [
                     {
-                        **element.to_result(),
-                        "ref": self.element_ref(element.index),
+                        **element.to_result(window=self.window, include_bounds=include_bounds),
+                        "ref": refs[element.index],
                     }
                     for element in self.elements
                 ]
         result["truncated"] = self.truncated
         result["stability"] = "truncated" if self.truncated else self.stability
+        if self.filtered:
+            result["filtered"] = True
         return result
 
 
@@ -298,8 +397,17 @@ class AccessibilityBackend(Protocol):
         """Launch or unhide one exact allowlisted application without stealing foreground focus."""
         ...
 
-    def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
-        """Capture and cache one fresh semantic state."""
+    def get_app_state(
+        self,
+        app_id: str,
+        *,
+        include_elements: bool = True,
+        interactive_only: bool = False,
+        query: str | None = None,
+        root_state_id: str | None = None,
+        root_element_index: int | None = None,
+    ) -> AccessibilityState:
+        """Capture and cache one fresh semantic state, optionally returning a filtered public view."""
         ...
 
     def prepare_capture(self, app_id: str, state_id: str) -> AccessibilityCapture:
@@ -335,8 +443,8 @@ class AccessibilityBackend(Protocol):
         """Validate a fresh state and return one indexed element plus its process and window target."""
         ...
 
-    def click_element(self, app_id: str, state_id: str, element_index: int) -> None:
-        """Invoke the semantic press action on one element."""
+    def click_element(self, app_id: str, state_id: str, element_index: int) -> ElementActionTarget | None:
+        """Invoke AXPress on one element, or return a validated target for safe center-click fallback."""
         ...
 
     def prepare_typing(self, app_id: str, state_id: str, element_index: int) -> KeyboardTarget:
@@ -439,11 +547,31 @@ class MacAccessibilityBackend:
             if stored.public.app_id == app_id:
                 del self._states[state_id]
 
-    def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
+    def get_app_state(
+        self,
+        app_id: str,
+        *,
+        include_elements: bool = True,
+        interactive_only: bool = False,
+        query: str | None = None,
+        root_state_id: str | None = None,
+        root_element_index: int | None = None,
+    ) -> AccessibilityState:
         """Retain bounded observations for 120 monotonic seconds after collection."""
         self._require_allowed(app_id)
+        has_root = root_state_id is not None or root_element_index is not None
+        is_filtered = interactive_only or query is not None or has_root
+        root_target = (
+            self._resolve_root_target(
+                app_id,
+                root_state_id=root_state_id,
+                root_element_index=root_element_index,
+            )
+            if has_root
+            else None
+        )
         if app_id == PRIMARY_SCREEN_APP_ID:
-            state = _primary_screen_state(self._screen_size(), state_id=uuid4().hex)
+            state = replace(_primary_screen_state(self._screen_size(), state_id=uuid4().hex), filtered=is_filtered)
             self._remember_state(_StoredMacState(state, _state_fingerprint(state), (), None, None))
             return state
         state_id = uuid4().hex
@@ -457,6 +585,7 @@ class MacAccessibilityBackend:
                 elements=(),
                 truncated=False,
                 stability="stable",
+                filtered=is_filtered,
             )
             self._remember_state(
                 _StoredMacState(
@@ -470,11 +599,34 @@ class MacAccessibilityBackend:
                 ),
             )
             return state
+        stored = self._stabilize_app_state(app_id, state_id=state_id)
+        if is_filtered:
+            stored.public = replace(stored.public, filtered=True)
+        fresh_root_index: int | None = None
+        if root_target is not None:
+            source_reference, source_ancestors, source_window = root_target
+            matching_indexes = [
+                index
+                for index, candidate_ref in enumerate(stored.references)
+                if candidate_ref == source_reference and stored.identities[index].ancestors == source_ancestors
+            ]
+            if stored.window_reference != source_window or len(matching_indexes) != 1:
+                msg = "Accessibility root_ref is stale or no longer present; request get_app_state again."
+                raise AccessibilityError(msg)
+            fresh_root_index = matching_indexes[0]
+        self._remember_state(stored)
+        return filter_accessibility_state(
+            stored.public,
+            interactive_only=interactive_only,
+            query=query,
+            root_index=fresh_root_index,
+        )
+
+    def _stabilize_app_state(self, app_id: str, *, state_id: str) -> _StoredMacState:
         candidate = self._collect_app_state(app_id, state_id=state_id)
         if candidate.public.truncated:
             candidate.public = replace(candidate.public, stability="truncated")
-            self._remember_state(candidate)
-            return candidate.public
+            return candidate
         matching_observations = 0
         for _ in range(_STATE_STABILIZATION_ATTEMPTS):
             time.sleep(_STATE_STABILIZATION_DELAY_SECONDS)
@@ -493,14 +645,26 @@ class MacAccessibilityBackend:
                 matching_observations = 0
             candidate = current
             if matching_observations >= _STATE_STABILIZATION_MATCHES:
-                self._remember_state(current)
-                return current.public
+                return current
         candidate.public = replace(
             candidate.public,
             stability="truncated" if candidate.public.truncated else "unstable",
         )
-        self._remember_state(candidate)
-        return candidate.public
+        return candidate
+
+    def _resolve_root_target(
+        self,
+        app_id: str,
+        *,
+        root_state_id: str | None,
+        root_element_index: int | None,
+    ) -> tuple[object, tuple[object, ...], object | None]:
+        if root_state_id is None or root_element_index is None:
+            msg = "Accessibility root target requires both root_state_id and root_element_index."
+            raise AccessibilityError(msg)
+        observed = self._stored_state(app_id, root_state_id)
+        reference = self._validate_element_index(observed, root_element_index)
+        return reference, observed.identities[root_element_index].ancestors, observed.window_reference
 
     def _remember_state(self, stored: _StoredMacState) -> None:
         self._prune_states()
@@ -610,9 +774,45 @@ class MacAccessibilityBackend:
         process_id = None if current.application is None else int(current.application.processIdentifier())
         return ElementActionTarget(element, process_id, window_id=current.window_id, window=current.public.window)
 
-    def click_element(self, app_id: str, state_id: str, element_index: int) -> None:
-        """Perform AXPress only when the fresh element advertises it."""
-        self.perform_action(app_id, state_id, element_index, self._services.kAXPressAction)
+    def click_element(self, app_id: str, state_id: str, element_index: int) -> ElementActionTarget | None:
+        """Perform AXPress when supported, else return a validated target for safe background center-click."""
+        current, current_index = self._current_action_state(app_id, state_id, element_index)
+        reference = self._validate_element_index(current, current_index)
+        self._require_element_enabled(current, current_index)
+        element = current.public.elements[current_index]
+        press_action = self._services.kAXPressAction
+        if press_action in element.actions:
+            error = self._services.AXUIElementPerformAction(reference, press_action)
+            if error == self._services.kAXErrorSuccess:
+                return None
+            unsupported_errors = {
+                getattr(self._services, "kAXErrorActionUnsupported", -25206),
+                getattr(self._services, "kAXErrorNotImplemented", -25208),
+            }
+            if error not in unsupported_errors:
+                msg = f"macOS accessibility action returned error {error}; the outcome is unknown."
+                raise AccessibilityActionOutcomeUnknownError(msg)
+        return self._click_fallback_target(current, current_index, element_index, press_action)
+
+    def _click_fallback_target(
+        self,
+        current: _StoredMacState,
+        current_index: int,
+        element_index: int,
+        press_action: str,
+    ) -> ElementActionTarget:
+        element = current.public.elements[current_index]
+        if _is_secure_role(element.role, element.subrole):
+            msg = "Secure text fields cannot be clicked through fallback coordinates."
+            raise AccessibilityError(msg)
+        if not _is_clickable_fallback_element(element):
+            msg = f"Accessibility element {element_index} does not advertise action {press_action!r}."
+            raise AccessibilityError(msg)
+        if element.bounds is None or not rect_inside(element.bounds, current.public.window):
+            msg = f"Accessibility element {element_index} has no clickable bounds inside the allowed app window."
+            raise AccessibilityError(msg)
+        process_id = None if current.application is None else int(current.application.processIdentifier())
+        return ElementActionTarget(element, process_id, window=current.public.window, window_id=current.window_id)
 
     def prepare_typing(self, app_id: str, state_id: str, element_index: int) -> KeyboardTarget:
         """Focus one exact nonsecure text field without raising the app and return a per-chunk guard."""
@@ -726,7 +926,12 @@ class MacAccessibilityBackend:
                 msg = "Accessibility state changed; request get_app_state again before acting."
                 raise AccessibilityError(msg)
             return stored
-        if not stored.tree_captured or stored.public.stability != "stable" or stored.public.truncated:
+        if (
+            not stored.tree_captured
+            or stored.public.stability != "stable"
+            or stored.public.truncated
+            or stored.public.filtered
+        ):
             msg = "Accessibility fallback requires a stable complete observation; request get_app_state again."
             raise AccessibilityError(msg)
         application = stored.application
@@ -919,7 +1124,7 @@ class MacAccessibilityBackend:
             actions = _public_action_names(raw_actions)
             raw_labels = self._raw_labels(reference)
             name = _first_bounded_text(raw_labels)
-            secure = role == "AXSecureTextField" or subrole == "AXSecureTextField"
+            secure = _is_secure_role(role, subrole)
             raw_value = None if secure else self._copy_attribute(reference, self._services.kAXValueAttribute)
             value = _bounded_value(raw_value)
             include, settable = self._element_inclusion(
@@ -954,6 +1159,7 @@ class MacAccessibilityBackend:
                         settable=settable,
                         bounds=self._element_rect(reference),
                         actions=actions,
+                        description=_bounded_text(raw_labels[1]),
                     ),
                 )
                 references.append(reference)
@@ -1149,7 +1355,7 @@ class MacAccessibilityBackend:
         reference = self._validate_element_index(stored, element_index)
         self._require_element_enabled(stored, element_index)
         element = stored.public.elements[element_index]
-        if element.role == "AXSecureTextField" or element.subrole == "AXSecureTextField":
+        if _is_secure_role(element.role, element.subrole):
             msg = "Secure text fields cannot be read or changed through the desktop bridge."
             raise AccessibilityError(msg)
         if not element.settable:
@@ -1216,11 +1422,24 @@ class ScreenshotOnlyAccessibilityBackend:
         msg = "Application launch is currently available only on macOS."
         raise AccessibilityError(msg)
 
-    def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
+    def get_app_state(
+        self,
+        app_id: str,
+        *,
+        include_elements: bool = True,
+        interactive_only: bool = False,
+        query: str | None = None,
+        root_state_id: str | None = None,
+        root_element_index: int | None = None,
+    ) -> AccessibilityState:
         """Create an empty state bound to the current primary-screen geometry."""
         del include_elements
         self._require_primary(app_id)
-        self._state = _primary_screen_state(self._screen_size(), state_id=uuid4().hex)
+        if root_state_id is not None or root_element_index is not None:
+            msg = "Accessibility elements are unavailable; root_ref cannot be used."
+            raise AccessibilityError(msg)
+        is_filtered = interactive_only or query is not None
+        self._state = replace(_primary_screen_state(self._screen_size(), state_id=uuid4().hex), filtered=is_filtered)
         return self._state
 
     def prepare_fallback(
@@ -1269,9 +1488,10 @@ class ScreenshotOnlyAccessibilityBackend:
         msg = f"Accessibility elements are unavailable; element index {element_index} cannot be used."
         raise AccessibilityError(msg)
 
-    def click_element(self, app_id: str, state_id: str, element_index: int) -> None:
+    def click_element(self, app_id: str, state_id: str, element_index: int) -> ElementActionTarget | None:
         """Reject semantic clicking on a screenshot-only backend."""
         self.element_for_action(app_id, state_id, element_index)
+        return None
 
     def prepare_typing(self, app_id: str, state_id: str, element_index: int) -> KeyboardTarget:  # noqa: ARG002
         """Reject element typing when the platform cannot verify exact AX focus."""
@@ -1382,11 +1602,100 @@ def _fallback_identity(stored: _StoredMacState) -> tuple[tuple[object, tuple[obj
     )
 
 
+def _has_interactive_action(actions: tuple[str, ...]) -> bool:
+    return any(action not in _PRESENTATION_ONLY_ACTIONS for action in actions)
+
+
+def _is_interactive_element(element: AccessibilityElement) -> bool:
+    return element.settable or _has_interactive_action(element.actions) or element.role in _INTERACTIVE_ROLES
+
+
+def _element_matches_query(element: AccessibilityElement, query_lower: str) -> bool:
+    candidates: list[str] = [element.role]
+    if element.subrole is not None:
+        candidates.append(element.subrole)
+    if element.name is not None:
+        candidates.append(element.name)
+    if element.description is not None:
+        candidates.append(element.description)
+    if element.value is not None:
+        candidates.append(str(element.value))
+    return any(query_lower in candidate.lower() for candidate in candidates)
+
+
+def _subtree_elements(
+    elements: tuple[AccessibilityElement, ...],
+    root_index: int,
+) -> tuple[AccessibilityElement, ...]:
+    if not any(element.index == root_index for element in elements):
+        msg = "Accessibility root_ref is stale or no longer present; request get_app_state again."
+        raise AccessibilityError(msg)
+    children_by_parent: dict[int | None, list[int]] = {}
+    for element in elements:
+        children_by_parent.setdefault(element.parent_index, []).append(element.index)
+    included: set[int] = {root_index}
+    queue: deque[int] = deque([root_index])
+    while queue:
+        current = queue.popleft()
+        for child_index in children_by_parent.get(current, ()):
+            if child_index not in included:
+                included.add(child_index)
+                queue.append(child_index)
+    return tuple(element for element in elements if element.index in included)
+
+
+def filter_accessibility_state(
+    state: AccessibilityState,
+    *,
+    interactive_only: bool = False,
+    query: str | None = None,
+    root_index: int | None = None,
+) -> AccessibilityState:
+    """Return a filtered public view of ``state`` while preserving original element indices."""
+    if not interactive_only and query is None and root_index is None:
+        return state
+    elements = state.elements
+    if root_index is not None:
+        elements = _subtree_elements(elements, root_index)
+    if interactive_only:
+        elements = tuple(element for element in elements if _is_interactive_element(element))
+    if query is not None:
+        query_lower = query.lower()
+        elements = tuple(element for element in elements if _element_matches_query(element, query_lower))
+    return replace(state, elements=elements, filtered=True)
+
+
+def _is_passive_bounds_node(element: AccessibilityElement) -> bool:
+    return (
+        not element.settable and not _has_interactive_action(element.actions) and element.role in _PASSIVE_BOUNDS_ROLES
+    )
+
+
+def _clamp_normalized(value: int) -> int:
+    return max(0, min(1000, value))
+
+
+def _compact_bounds(bounds: DesktopRect, window: DesktopRect) -> list[int]:
+    """Return ``[x, y, w, h]`` normalized to ``0..1000`` relative to ``window``."""
+    if window.width <= 0 or window.height <= 0:
+        return [0, 0, 0, 0]
+    left = _clamp_normalized(round((bounds.x - window.x) * 1000 / window.width))
+    top = _clamp_normalized(round((bounds.y - window.y) * 1000 / window.height))
+    right = _clamp_normalized(round((bounds.x + bounds.width - window.x) * 1000 / window.width))
+    bottom = _clamp_normalized(round((bounds.y + bounds.height - window.y) * 1000 / window.height))
+    return [left, top, max(0, right - left), max(0, bottom - top)]
+
+
+def _raw_element_ref(state_id: str, index: int, *, salt: int = 0) -> str:
+    seed = f"{state_id}:{index}" if salt == 0 else f"{state_id}:{index}:{salt}"
+    return hashlib.sha256(seed.encode()).hexdigest()[:_ELEMENT_REF_HEX_CHARS]
+
+
 def _passive_volatile_element(element: AccessibilityElement) -> bool:
     return (
         element.role in _PASSIVE_VOLATILE_ROLES
         and not element.settable
-        and not any(action not in _PRESENTATION_ONLY_ACTIONS for action in element.actions)
+        and not _has_interactive_action(element.actions)
     )
 
 
@@ -1483,6 +1792,28 @@ def _bounded_value(value: object) -> str | int | float | bool | None:
     return None
 
 
+def _is_secure_role(role: str, subrole: str | None) -> bool:
+    return role == "AXSecureTextField" or subrole == "AXSecureTextField"
+
+
+def _is_clickable_fallback_element(element: AccessibilityElement) -> bool:
+    return not _is_secure_role(element.role, element.subrole) and (
+        element.role in _CLICKABLE_ROLES or any(action in _PRESS_LIKE_ACTIONS for action in element.actions)
+    )
+
+
+def rect_inside(rect: DesktopRect, container: DesktopRect) -> bool:
+    """Return whether non-empty ``rect`` fits completely within ``container``."""
+    return (
+        rect.width > 0
+        and rect.height > 0
+        and rect.x >= container.x
+        and rect.y >= container.y
+        and rect.x + rect.width <= container.x + container.width
+        and rect.y + rect.height <= container.y + container.height
+    )
+
+
 def _rect_center_inside(rect: DesktopRect, container: DesktopRect) -> bool:
     center_x = rect.x + rect.width // 2
     center_y = rect.y + rect.height // 2
@@ -1513,4 +1844,6 @@ __all__ = [
     "app_targetable",
     "create_accessibility_backend",
     "diff_accessibility_states",
+    "filter_accessibility_state",
+    "rect_inside",
 ]

@@ -855,9 +855,14 @@ def test_desktop_exposes_folder_actions_and_separate_run_desktop_shell_tool() ->
     assert (control_fn.offer_background_after, control_fn.offer_output_path) == (False, False)
     assert read_fn.parameters["required"] == ["action"]
     assert control_fn.parameters["required"] == ["action", "app"]
-    assert len(properties) == 9
+    assert len(properties) == 13
     assert (properties["full_state"]["type"], properties["full_state"]["default"]) == ("boolean", False)
     assert len(control_properties) == 21
+    assert {"interactive_only", "query", "root_ref", "include_bounds"} <= set(properties)
+    assert properties["interactive_only"]["type"] == "boolean"
+    assert properties["include_bounds"]["type"] == "boolean"
+    assert (properties["query"]["type"], properties["query"]["maxLength"]) == ("string", 256)
+    assert (properties["root_ref"]["type"], properties["root_ref"]["maxLength"]) == ("string", 256)
     assert properties["observation"]["enum"] == ["tree", "screenshot", "both"]
     assert control_properties["observation"]["enum"] == ["none", "tree", "screenshot", "both"]
     assert "default" not in control_properties["observation"]
@@ -878,6 +883,7 @@ def test_desktop_exposes_folder_actions_and_separate_run_desktop_shell_tool() ->
     assert "check_shell" not in read_desc
     assert "kill_shell" not in read_desc
     assert "gui_mode (observe_only/control) covers app control only" in read_desc
+    assert "[x, y, w, h]" in read_desc
     assert "base_state_id" in read_desc
     assert "full_state=true" in read_desc
     assert "base_state_id" in control_desc
@@ -1933,6 +1939,64 @@ async def test_observation_none_settle_ms_validation_wire_omission_and_legacy_co
 
     assert json.loads((await click(observation="both")).content)["status"] == "partial"
     assert json.loads((await click(observation="none")).content)["status"] == "partial"
+
+
+@pytest.mark.asyncio
+async def test_desktop_read_get_app_state_filter_and_bounds_parameters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """desktop_read forwards get_app_state filter/bounds options and rejects invalid or misplaced combinations."""
+    ok_state = {
+        "action": "get_app_state",
+        "observation": {"mode": "tree"},
+        "state": {"state_id": "s1", "elements": [], "truncated": False, "stability": "stable"},
+    }
+    request = _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse("r1", "s", True, result=ok_state),
+        DesktopResponse("r2", "s", True, result=ok_state),
+    )
+    tool = _configured_tool(monkeypatch)
+
+    # Invalid/misplaced combinations fail locally without sending a command.
+    for call in (
+        tool.desktop_read("screenshot", app="com.example.Editor", interactive_only=True),
+        tool.desktop_read("list_apps", query="Save"),
+        tool.desktop_read("list_folders", root_ref="a1b2c3d4"),
+        tool.desktop_read("get_app_state", app="com.example.Editor", observation="screenshot", interactive_only=True),
+        tool.desktop_read("get_app_state", app="com.example.Editor", observation="screenshot", include_bounds=True),
+        tool.desktop_read("get_app_state", app="com.example.Editor", query="   "),
+        tool.desktop_read("get_app_state", app="com.example.Editor", root_ref=""),
+        tool.desktop_read("get_app_state", app="com.example.Editor", interactive_only="yes"),  # type: ignore[arg-type]
+        tool.desktop_read("get_app_state", app="com.example.Editor", include_bounds=1),  # type: ignore[arg-type]
+    ):
+        assert json.loads((await call).content)["status"] == "error"
+    request.assert_not_awaited()
+
+    # Default get_app_state omits default boolean filter flags on the wire.
+    default_res = await tool.desktop_read("get_app_state", app="com.example.Editor", observation="tree")
+    assert json.loads(default_res.content)["status"] == "ok"
+    assert request.await_args_list[0].args[1].parameters == {"app": "com.example.Editor", "observation": "tree"}
+
+    # Explicit filter/bounds options are forwarded cleanly.
+    filtered_res = await tool.desktop_read(
+        "get_app_state",
+        app="com.example.Editor",
+        observation="tree",
+        interactive_only=True,
+        query="Save",
+        root_ref="a1b2c3d4",
+        include_bounds=True,
+    )
+    assert json.loads(filtered_res.content)["status"] == "ok"
+    assert request.await_args_list[1].args[1].parameters == {
+        "app": "com.example.Editor",
+        "interactive_only": True,
+        "query": "Save",
+        "root_ref": "a1b2c3d4",
+        "include_bounds": True,
+        "observation": "tree",
+    }
 
 
 @pytest.mark.asyncio
