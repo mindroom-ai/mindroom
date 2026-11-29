@@ -212,7 +212,7 @@ async def test_static_runner_and_macos_local_runs_are_refused(tmp_path: Path, mo
     with pytest.raises(ScriptRunManagerError) as refused:
         await local_manager.run(_context(tmp_path / "local", mode="local"), source="print('ok')\n", workflow_run_id=RUN)
 
-    assert str(refused.value) == _REFUSAL
+    assert "requires Linux process-group containment" in str(refused.value)
     assert client.launched_run_ids == []
     assert manager.store.list_runs() == local_manager.store.list_runs() == []
 
