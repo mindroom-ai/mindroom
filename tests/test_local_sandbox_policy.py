@@ -14,7 +14,9 @@ import yaml
 
 from mindroom.constants import resolve_runtime_paths
 from mindroom.shell import _bwrap, _seatbelt, local_sandbox, process, runner
+from mindroom.shell.background_scope import shell_background_scope
 from mindroom.shell.local_sandbox import LocalSandboxError, LocalSandboxPolicy, local_sandbox_environment
+from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_system.declarations import ConfigField, ToolValidationInfo
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.settings import (
@@ -404,3 +406,60 @@ async def test_cancel_during_sandbox_preparation_releases_resources(
     assert task.cancelled()
     assert cleanup.is_set()
     spawn.assert_not_awaited()
+
+
+@pytest.mark.parametrize("field", ["local_sandbox", "local_sandbox_network"])
+@pytest.mark.parametrize("value", ["typo", False, None])
+def test_direct_shell_construction_requires_valid_sandbox_options(tmp_path: Path, field: str, value: object) -> None:
+    """Direct construction cannot accidentally activate or disable an unrecognized mode."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
+    with pytest.raises(ValueError, match=f"{field} must be"):
+        shell.shell_tools()(runtime_paths=paths, **{field: value})
+
+
+def test_null_override_clears_stored_select(tmp_path: Path) -> None:
+    """A null still resets an unrelated tool's constructor input, just like a text field."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
+    settings = resolve_tool_settings(
+        "lumalabs",
+        paths,
+        tools=builtin_tool_registry(),
+        worker_target=None,
+        credential_overrides={"model": "ray-2"},
+        tool_config_overrides={"model": None},
+    )
+    assert settings.values["model"] is None
+
+
+@pytest.mark.asyncio
+async def test_local_sandbox_never_hands_off_to_the_turn_pid_registry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicit long timeout stays foreground; a managed top-level job can still wait without a timeout."""
+    policy = _policy(tmp_path)
+    paths = resolve_runtime_paths(
+        config_path=policy.config_dir / "config.yaml",
+        storage_path=policy.storage_root,
+        process_env={},
+    )
+    toolkit = shell.shell_tools()(
+        runtime_paths=paths,
+        base_dir=policy.workspace,
+        local_sandbox="workspace_write",
+        allow_without_worker=True,
+    )
+    function = toolkit_function(toolkit, "run_shell_command")
+    assert function is not None
+    run = AsyncMock(return_value=runner.ShellRunResult("finished"))
+    monkeypatch.setattr(shell, "run_foreground", run)
+    async with shell_background_scope() as scope:
+        handoff = AsyncMock()
+        monkeypatch.setattr(scope.registry, "run_or_background", handoff)
+        assert await function.entrypoint(args="true", timeout=180) == "finished"
+        handoff.assert_not_awaited()
+        assert not scope.had_backgrounded
+    assert run.await_args.kwargs["timeout"] == 180
+    with job_control_context(JobControl()):
+        assert await function.entrypoint(args="true") == "finished"
+    assert run.await_args.kwargs["timeout"] is None

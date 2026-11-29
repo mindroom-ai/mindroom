@@ -8,12 +8,18 @@ import subprocess
 import sys
 import tempfile
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
-from mindroom.constants import shell_extra_env_values, subprocess_path_with_prepends, workspace_home_identity_env
+from mindroom.constants import (
+    runtime_env_path,
+    secret_path_env_names,
+    shell_extra_env_values,
+    subprocess_path_with_prepends,
+    workspace_home_identity_env,
+)
 from mindroom.runtime_env_policy import SHELL_NON_INTERACTIVE_ENV_DEFAULTS
 from mindroom.shell import _bwrap, _seatbelt
 from mindroom.shell.environment import shell_path_prepend_entries
@@ -45,10 +51,10 @@ _SYSTEM_ENV = frozenset(
     ],
 )
 _LOADER_ENV = ("LD_LIBRARY_PATH", "NIX_LD", "NIX_LD_LIBRARY_PATH")
-CA_FILE_ENV = frozenset(
+_CA_FILE_ENV = frozenset(
     ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS"],
 )
-_CA_ENV = CA_FILE_ENV | {"SSL_CERT_DIR"}
+_CA_ENV = _CA_FILE_ENV | {"SSL_CERT_DIR"}
 _RESERVED_ENV = (
     _SYSTEM_ENV
     | _CA_ENV
@@ -169,6 +175,18 @@ def _sensitive_paths(policy: LocalSandboxPolicy) -> tuple[Path, ...]:
     )
 
 
+def _runtime_secret_files(paths: RuntimePaths) -> tuple[Path, ...]:
+    # Use the primary's credential-file contract, but leave public trust bundles alone. Protect both layers,
+    # even when one shadows the other. The canonical target also blocks reads through its symlink aliases.
+    names = sorted(secret_path_env_names(paths) - _CA_FILE_ENV - {"NIX_SSL_CERT_FILE"})
+    return tuple(
+        path
+        for layer in (replace(paths, env_file_values={}), replace(paths, process_env={}))
+        for name in names
+        if (path := runtime_env_path(layer, name)) is not None and path.is_file()
+    )
+
+
 def local_sandbox_launch_settings(
     paths: RuntimePaths,
     *,
@@ -191,7 +209,7 @@ def local_sandbox_launch_settings(
             saved_output_dir = root.path
         else:
             shares.append((root.path, root.writable))
-    deny = (paths.config_path, paths.env_path)
+    deny = (paths.config_path, paths.env_path, *_runtime_secret_files(paths))
     if paths.control_state_root is not None:
         deny = (*deny, paths.control_state_root)
     policy = LocalSandboxPolicy(
@@ -215,7 +233,7 @@ def local_sandbox_launch_settings(
     )
 
 
-_BROKER_ENV = CA_FILE_ENV | {
+_BROKER_ENV = _CA_FILE_ENV | {
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "http_proxy",
@@ -381,7 +399,7 @@ def _broker_endpoint(env: Mapping[str, str]) -> tuple[str, int]:
 def _stage_certs(policy: LocalSandboxPolicy, stage: Path, env: dict[str, str]) -> tuple[Path, ...]:
     primary_ca = policy.storage_root.resolve() / "egress_broker" / "primary_ca"
     copied: dict[Path, Path] = {}
-    for name in sorted(CA_FILE_ENV & (policy.broker_env or {}).keys()):
+    for name in sorted(_CA_FILE_ENV & (policy.broker_env or {}).keys()):
         path = Path(env[name]).resolve(strict=True)
         if path.parent != primary_ca or not path.is_file():
             msg = "Local shell sandbox broker CA must be a public file in egress_broker/primary_ca"

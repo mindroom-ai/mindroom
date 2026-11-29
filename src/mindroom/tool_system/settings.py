@@ -467,10 +467,10 @@ def _apply_tool_config_init_values(
             value = _coerce_number_tool_config_value(tool_name, field.name, value)
             if value is None:
                 continue
-        elif field.type == "select" and field.options:
-            if value is None:
-                continue
+        elif field.type == "select" and field.options and value is not None:
             _validate_select(field, value, f"{tool_name}.{field.name}")
+        elif value is None and tool_name == "shell" and field.name in {"local_sandbox", "local_sandbox_network"}:
+            value = field.default
         elif field.type == "boolean":
             value = _coerce_boolean_tool_config_value(tool_name, field.name, value)
         init_kwargs[field.name] = value
@@ -609,6 +609,7 @@ def offered_functions(
     settings: Mapping[str, object],
     *,
     validate_filters: bool = False,
+    runs_in_worker: bool = False,
 ) -> tuple[frozenset[str] | None, bool]:
     """Return the toolkit's functions its settings leave on, and whether one it names as writing is among them.
 
@@ -639,10 +640,16 @@ def offered_functions(
     if (
         metadata.name == "shell"
         and available is not None
-        and (values.get("local_sandbox") == "off" or not (values.get("all") or values.get("enable_run_shell_command")))
+        and (
+            runs_in_worker
+            or values.get("local_sandbox") == "off"
+            or not (values.get("all") or values.get("enable_run_shell_command"))
+        )
     ):
         available = tuple(name for name in available if name != "run_unsandboxed_shell_command")
     functions = None if available is None else offered(available, validate=validate_filters)
+    if metadata.name == "shell" and not runs_in_worker and values.get("local_sandbox") == "read_only":
+        return functions, False
     if not metadata.workspace_writers:
         return functions, metadata.executes_code
     return functions, bool(offered(metadata.workspace_writers))

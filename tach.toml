@@ -8921,6 +8921,8 @@ depends_on = []
 [[modules]]
 path = "mindroom.tool_system.agent_tools"
 depends_on = [
+    "mindroom.runtime_env_policy",
+    "mindroom.tool_system.placement",
     "mindroom.config.models",
     "mindroom.config.resolution",
     "mindroom.constants",

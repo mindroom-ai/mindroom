@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.agent_cli.lifetime import response_cli_lifetime
-from mindroom.agent_cli.minimal_mode_preflight import minimal_mode_problems
+from mindroom.agent_cli.minimal_mode_preflight import minimal_mode_problems, minimal_subagent_candidates
 from mindroom.agent_cli.shell_access import minimal_shell_problems
 from mindroom.agents import _is_schedulable_gated_function, apply_tool_approval_capability
 from mindroom.approval.auto_approve_windows import start_auto_approve
@@ -28,6 +28,7 @@ from mindroom.event_journal import (
 )
 from mindroom.message_target import MessageTarget
 from mindroom.response_sources import ResponseSources
+from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_jobs.execution import approval_can_run_as_job
 from mindroom.tool_system.agent_tool_calls import AgentToolCallStep, AgentToolCallWaiting, execute_agent_tool_call
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -263,7 +264,11 @@ def test_minimal_mode_explains_local_sandbox_incompatibility(tmp_path: Path) -> 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-async def test_scoped_off_passes_preflight_and_gets_a_minimal_turn_grant(tmp_path: Path) -> None:
+@pytest.mark.parametrize("scoped_mode", ["off", "workspace_write"])
+async def test_minimal_uses_scoped_settings_for_discovery_preflight_and_turn_grant(
+    tmp_path: Path,
+    scoped_mode: LocalSandboxMode,
+) -> None:
     """The launch must not re-read the dashboard's global sandbox setting after scoped preflight."""
     runtime = _runtime_context(tmp_path)
     config, paths = runtime.config, runtime.runtime_paths
@@ -276,19 +281,47 @@ async def test_scoped_off_passes_preflight_and_gets_a_minimal_turn_grant(tmp_pat
     config.defaults.allow_shell_without_worker = True
     config.defaults.worker_grantable_credentials = ["shell"]
     manager = get_runtime_credentials_manager(paths)
-    manager.save_credentials("shell", {"local_sandbox": "workspace_write"})
+    global_mode = "workspace_write" if scoped_mode == "off" else "off"
+    manager.save_credentials("shell", {"local_sandbox": global_mode})
     save_scoped_credentials(
         "shell",
-        {"local_sandbox": "off"},
+        {"local_sandbox": scoped_mode},
         credentials_manager=manager,
         worker_target=runtime.resolve_worker_target(),
         primary_built_tool=True,
     )
-    assert minimal_shell_problems(config, paths, "helper") == [
-        "Use standard mode: a local OS-sandboxed shell cannot run minimal Bash.",
-    ]
-    assert minimal_mode_problems(config, paths, "helper", runtime.execution_identity) == []
+    problem = "Use standard mode: a local OS-sandboxed shell cannot run minimal Bash."
+    identity = runtime.execution_identity
+    caller = replace(identity, agent_name="caller")
+    assert minimal_shell_problems(config, paths, "helper") == ([problem] if global_mode != "off" else [])
+    assert minimal_mode_problems(config, paths, "helper", identity) == ([problem] if scoped_mode != "off" else [])
+    assert minimal_subagent_candidates(config, paths, ["helper"], caller) == (
+        ["helper"] if scoped_mode == "off" else []
+    )
     catalog = _response_catalog(replace(runtime, orchestrator=ready_runtime(config, paths)))
     async with response_cli_lifetime() as lifetime:
-        owner = _bound_owner(catalog, lifetime, tmp_path)
-        assert owner.shell_env is not None
+        if scoped_mode == "off":
+            owner = _bound_owner(catalog, lifetime, tmp_path)
+            assert owner.shell_env is not None
+        else:
+            with pytest.raises(RuntimeError, match="Use standard mode"):
+                _bound_owner(catalog, lifetime, tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_managed_job_neither_offers_nor_can_call_host_escalation(tmp_path: Path) -> None:
+    """Do not offer a call the job cannot run, even if it retained an earlier tool binding."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
+    cls = shell_tools()
+    options = {"runtime_paths": paths, "base_dir": tmp_path, "local_sandbox": "read_only", "allow_without_worker": True}
+    inline = toolkit_function(cls(**options), _ESCALATE)
+    assert inline is not None
+    with job_control_context(JobControl()):
+        job_toolkit = cls(**options)
+        assert toolkit_function_names(job_toolkit) == (_SHELL,)
+        shell_function = toolkit_function(job_toolkit, _SHELL)
+        assert shell_function is not None
+        assert _ESCALATE not in (shell_function.description or "")
+        outcome = await inline.entrypoint(args=["true"], justification="A retained binding must still refuse.")
+    assert isinstance(outcome, ToolOutcome)
+    assert "only inline" in outcome.content

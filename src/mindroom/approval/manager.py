@@ -306,11 +306,13 @@ class ApprovalManager:
         entity_name: str | None = None,
         grant_operation: ApprovalOperation | None = None,
         response_event_id: str | None = None,
+        explicit_confirmation: bool = False,
     ) -> BackgroundApprovalDecision:
         """Publish and await one durable exact-call background approval.
 
         With a grant operation, the card offers timed approvals scoped like a paused reply's to the conversation
         of ``entity_name``, and an active grant of that scope approves the call without a card.
+        ``explicit_confirmation`` excludes the card from both timed grants and auto-approve window sweeps.
         ``response_event_id`` names the reply event whose tool call the card gates, as a paused reply's card does.
         """
         cards = self.cards
@@ -320,7 +322,7 @@ class ApprovalManager:
         expires_at_ns = time.time_ns() + max(0, round(timeout_seconds * 1_000_000_000))
         grant_scope = (
             None
-            if grant_operation is None or entity_name is None
+            if explicit_confirmation or grant_operation is None or entity_name is None
             else self._grant_scope(
                 room_id=room_id,
                 thread_id=thread_id,
@@ -346,6 +348,7 @@ class ApprovalManager:
             grant_operation=grant_operation,
             target_fields={
                 "approval_target": "background_script",
+                **({"explicit_confirmation": True} if explicit_confirmation else {}),
                 "background_run_id": origin.run_id,
                 "background_call_id": origin.call_id,
                 **({} if response_event_id is None else {"response_event_id": response_event_id}),

@@ -25,7 +25,6 @@ from mindroom.shell.local_sandbox import (
     local_sandbox_environment,
     probe_local_sandbox,
 )
-from mindroom.shell.registry import ProcessRegistry
 from mindroom.shell.runner import run_foreground
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.output_files import tool_workdir
@@ -241,7 +240,7 @@ assert not pathlib.Path('/proc', sys.argv[1], 'environ').exists()
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("real_backend")
-@pytest.mark.parametrize("stop", ["timeout", "cancel", "registry", "natural"])
+@pytest.mark.parametrize("stop", ["timeout", "cancel", "natural"])
 async def test_process_lifecycle_removes_private_stage(policy: LocalSandboxPolicy, stop: str) -> None:
     """Wait for command startup, then exercise each process owner's cleanup path."""
     # This exercises both the private temp directory and, on Linux, the relay's socket and listener.
@@ -263,41 +262,24 @@ if sys.argv[1] != 'natural':
 
     argv = [str(Path(sys.executable).resolve()), "-I", "-c", code, stop]
     child = local_sandbox_environment(os.environ, policy=policy, extra_env_passthrough=None, path_prepend=())
-    if stop == "registry":
-        registry = ProcessRegistry()
-        try:
-            result = await registry.run_or_background(
-                namespace="test",
-                timeout=0,
+    async with asyncio.TaskGroup() as group:
+        task = group.create_task(
+            run_foreground(
+                timeout=1 if stop == "timeout" else 8,
                 argv=argv,
                 env=child,
                 sandbox=policy,
                 cwd=None,
                 tail=100,
-            )
-            assert result.handle is not None, result.message
+            ),
+        )
+        if stop == "cancel":
             await until_started()
-        finally:
-            await registry.close()
-    else:
-        async with asyncio.TaskGroup() as group:
-            task = group.create_task(
-                run_foreground(
-                    timeout=1 if stop == "timeout" else 8,
-                    argv=argv,
-                    env=child,
-                    sandbox=policy,
-                    cwd=None,
-                    tail=100,
-                ),
-            )
-            if stop == "cancel":
-                await until_started()
-                task.cancel()
-        if stop == "timeout":
-            assert task.result().timed_out, task.result().message
-        if stop == "natural":
-            assert not task.result().failed, task.result().message
+            task.cancel()
+    if stop == "timeout":
+        assert task.result().timed_out, task.result().message
+    if stop == "natural":
+        assert not task.result().failed, task.result().message
     stage = Path(ready.read_text()).parent
     assert not stage.exists()
 
@@ -490,11 +472,13 @@ pathlib.Path('started').touch()
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("real_backend")
 @pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt-specific network policy")
-async def test_seatbelt_full_permits_dns_but_not_host_unix_sockets(policy: LocalSandboxPolicy) -> None:
-    """Keep system DNS, but deny connections to arbitrary reachable filesystem sockets."""
+async def test_seatbelt_full_permits_loopback_tcp_but_not_host_unix_sockets(policy: LocalSandboxPolicy) -> None:
+    """Exercise IP and filesystem sockets without depending on a public DNS or network."""
     location = policy.workspace / "host.sock"
     # Bind using a short relative address: Darwin sockaddr_un has a 104-byte pathname limit.
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener, socket.socket() as tcp:
+        tcp.bind(("127.0.0.1", 0))
+        tcp.listen(1)
         saved = Path.cwd()
         os.chdir(policy.workspace)
         try:
@@ -506,8 +490,9 @@ async def test_seatbelt_full_permits_dns_but_not_host_unix_sockets(policy: Local
         result = await _run(
             replace(policy, network="full"),
             """
-import socket
-assert socket.getaddrinfo('example.com', 443, type=socket.SOCK_STREAM)
+import socket, sys
+with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=2):
+    pass
 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
     try:
         sock.connect('host.sock')
@@ -516,6 +501,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
     else:
         raise AssertionError('full network exposed a host Unix socket')
 """,
+            str(tcp.getsockname()[1]),
         )
     assert not result.failed, result.message
 
@@ -558,3 +544,66 @@ assert len(client.getresponse().read()) == 8 * 1024 * 1024
             proxy.shutdown()
             thread.join(timeout=2)
     assert not result.failed, result.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_backend")
+async def test_file_backed_credentials_are_hidden_on_a_readable_system_mount(
+    policy: LocalSandboxPolicy,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hide exact credential targets and their symlink aliases, without masking a public CA or the mount."""
+    system = tmp_path / "system"
+    system.mkdir()
+    backend = _bwrap if sys.platform == "linux" else _seatbelt
+    monkeypatch.setattr(backend, "_SYSTEM", (*backend._SYSTEM, str(system)))
+    token = system / "token"
+    alias = system / "token-link"
+    dotenv_token = system / "token-from-dotenv"
+    public = system / "public-ca.pem"
+    for path in (token, dotenv_token):
+        path.write_text("test-only credential")
+    alias.symlink_to(token.name)
+    public.write_text("public")
+    (policy.config_dir / ".env").write_text("MATRIX_APPSERVICE_TOKEN_FILE=../system/token-from-dotenv\n")
+    paths = resolve_runtime_paths(
+        config_path=policy.config_dir / "config.yaml",
+        storage_path=policy.storage_root,
+        process_env={"MATRIX_APPSERVICE_TOKEN_FILE": str(alias), "SSL_CERT_FILE": str(public)},
+    )
+    toolkit = get_tool_by_name(
+        "shell",
+        paths,
+        tools=builtin_tool_registry(),
+        worker_target=None,
+        runs_in_worker=False,
+        runtime_config=Config.model_validate({"defaults": {"allow_shell_without_worker": True}}),
+        tool_config_overrides={"local_sandbox": "read_only"},
+        tool_init_overrides={"base_dir": policy.workspace},
+    )
+    function = toolkit_function(toolkit, "run_shell_command")
+    assert function is not None
+    payload = """
+import pathlib, sys
+public, *denied = map(pathlib.Path, sys.argv[1:])
+assert public.read_text() == 'public'
+for path in denied:
+    try:
+        assert path.read_bytes() == b'', f'credential was readable: {path.name}'
+    except (FileNotFoundError, PermissionError):
+        pass
+print('protected')
+"""
+    result = await function.entrypoint(
+        args=[
+            str(Path(sys.executable).resolve()),
+            "-I",
+            "-c",
+            payload,
+            *map(str, (public, token, alias, dotenv_token)),
+        ],
+    )
+    assert isinstance(result, str), result
+    assert "protected" in result
+    assert token.read_text() == dotenv_token.read_text() == "test-only credential"

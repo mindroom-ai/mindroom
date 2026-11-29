@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, get_args
 
 from mindroom.constants import (
     RuntimePaths,
@@ -344,6 +344,12 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             runs_in_worker: bool = False,
             shared_directory_roots: Callable[[], tuple[SharedDirectoryRoot, ...]] = no_shared_directory_roots,
         ) -> None:
+            if local_sandbox not in get_args(LocalSandboxMode):
+                msg = 'local_sandbox must be "off", "read_only", or "workspace_write".'
+                raise ValueError(msg)
+            if local_sandbox_network not in get_args(LocalSandboxNetwork):
+                msg = 'local_sandbox_network must be "off", "broker_only", or "full".'
+                raise ValueError(msg)
             if local_sandbox == "off" and local_sandbox_network != "off":
                 msg = 'local_sandbox_network must be "off" when local_sandbox is "off".'
                 raise ValueError(msg)
@@ -364,6 +370,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             self._in_sandbox_request = in_sandbox_request
             self._runs_in_worker = runs_in_worker
             self._local_sandbox_active = (local_sandbox != "off") and not self._in_worker and not self._runs_in_worker
+            self._offer_host_escalation = self._local_sandbox_active and not job_owns_execution()
             self._local_sandbox = local_sandbox
             self._local_sandbox_network = local_sandbox_network
             self._runtime_paths = runtime_paths
@@ -373,7 +380,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             tools: list[Callable[..., object]] = []
             if all or enable_run_shell_command:
                 tools.append(self.run_shell_command)
-                if self._local_sandbox_active:
+                if self._offer_host_escalation:
                     tools.append(self.run_unsandboxed_shell_command)
 
             super().__init__(name="shell_tools", tools=tools)
@@ -421,13 +428,18 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             if self._local_sandbox_active and not self._beside_workdir:
                 cwd_note = "CWD is your agent workspace (`$MINDROOM_AGENT_WORKSPACE`)."
             notes = (cwd_note, _WORKING_METHOD_NOTE) if self.base_dir is not None else (_WORKING_METHOD_NOTE,)
+            description = function.description or ""
             if self._local_sandbox_active:
-                notes = (
-                    *notes,
-                    f"Local sandbox: {self._local_sandbox}; network: {self._local_sandbox_network}. "
-                    "Keep servers in the command; sandbox resources end when it does. "
-                    "Request run_unsandboxed_shell_command with a clear justification only when wider host access is needed.",
+                description = (
+                    f"Run a command using the local sandbox ({self._local_sandbox}; network: {self._local_sandbox_network}). "
+                    "Returns the last `tail` lines. Commands stay in the foreground of the tool call, "
+                    "even in a managed job. Set `timeout` for long commands; don't detach them."
                 )
+                if self._offer_host_escalation:
+                    notes = (
+                        *notes,
+                        "For unsandboxed host access, request run_unsandboxed_shell_command with a justification.",
+                    )
             hidden = (
                 () if self._named_workers else ("worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only")
             )
@@ -437,7 +449,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             return replace(
                 function,
                 description="\n\n".join(
-                    (function.description or "", *notes, *((_NAMED_WORKERS_NOTE,) if self._named_workers else ())),
+                    (description, *notes, *((_NAMED_WORKERS_NOTE,) if self._named_workers else ())),
                 ).strip(),
                 offer_output_path=not read_only,
                 parameters=closed_parameters(self.run_shell_command, {**function.parameters, "properties": properties}),
@@ -580,7 +592,9 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             local_policy: LocalSandboxPolicy | None,
         ) -> Callable[..., Awaitable[ShellRunResult]]:
             background_log = self._background_log_policy(log_root) if bg_scope is not None else None
-            if self._supervisor_socket is not None and local_policy is None:
+            if local_policy is not None:
+                return functools.partial(run_foreground, stdin=subprocess.DEVNULL, sandbox=local_policy)
+            if self._supervisor_socket is not None:
                 return functools.partial(
                     run_command_via_supervisor,
                     self._supervisor_socket,
@@ -597,9 +611,8 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                     stdin=subprocess.DEVNULL,
                     max_runtime_seconds=timeout,
                     background_log=background_log,
-                    sandbox=local_policy,
                 )
-            return functools.partial(run_foreground, stdin=subprocess.DEVNULL, sandbox=local_policy)
+            return functools.partial(run_foreground, stdin=subprocess.DEVNULL)
 
         async def run_shell_command(
             self,
@@ -768,7 +781,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 or (log_root is not None and not _shell_directory_writable(log_root))
             )
             output_destination, spill_policy = _shell_output_policies(allow_spill=not read_only)
-            scope = None if inline_only else current_shell_background_scope()
+            scope = None if inline_only or local_policy is not None else current_shell_background_scope()
             wait_limit = default_run_timeout_seconds()
             bg_scope = scope if scope is not None and (timeout is None or timeout > wait_limit) else None
             if read_only or (bg_scope is not None and log_root is not None and not _shell_log_dirs_writable(log_root)):
