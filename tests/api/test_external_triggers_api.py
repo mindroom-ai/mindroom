@@ -1311,7 +1311,7 @@ def test_heartbeat_monitor_and_signed_deliveries_share_activity(
     )
 
     def check(timestamp: int) -> int:
-        return asyncio.run(monitor.check_once(now=timestamp))
+        return asyncio.run(monitor._check_once(now=timestamp))
 
     first_deadline = armed.updated_at + 90  # 60s interval and the minimum 30s grace.
     assert check(first_deadline - 1) == 0
@@ -1423,7 +1423,7 @@ async def test_heartbeat_monitor_preserves_deadline_and_alert_across_restarts(
         await monitor.sync(config)
         try:
             assert monitor._loop.running is api_enabled
-            assert await monitor.check_once() == expected_posts
+            assert await monitor._check_once() == expected_posts
         finally:
             await monitor.stop()
         assert not monitor._loop.running

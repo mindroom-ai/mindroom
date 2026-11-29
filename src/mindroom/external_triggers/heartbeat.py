@@ -71,10 +71,10 @@ class ExternalTriggerHeartbeatMonitor:
 
     async def _run(self) -> None:
         while True:
-            await self.check_once()
+            await self._check_once()
             await asyncio.sleep(self._check_interval_seconds)
 
-    async def check_once(self, *, now: int | None = None) -> int:
+    async def _check_once(self, *, now: int | None = None) -> int:
         """Post notices for triggers past their heartbeat deadline and return the number posted."""
         store = self._store
         if store is None or not self._config_provider().external_trigger_policy.enabled:
