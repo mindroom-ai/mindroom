@@ -1448,7 +1448,7 @@ class DesktopBridge:
                 else None
             )
 
-        if previous is not None and not observed_state.truncated and previous.window == observed_state.window:
+        if previous is not None and not observed_state.truncated:
             diff_state = observed_state.to_result(previous=previous)
             diff_elements = diff_state.get("elements")
             if (
