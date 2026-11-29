@@ -50,6 +50,8 @@ class WorkflowNodeState(StrEnum):
 
 UNSETTLED_NODE_STATES = frozenset({WorkflowNodeState.QUEUED, WorkflowNodeState.RUNNING})
 LIVE_NODE_STATES = UNSETTLED_NODE_STATES | {WorkflowNodeState.WAITING}
+# Waiting calls without dispatch handles that survive an attempt, but not the run.
+ATTEMPT_DURABLE_WAITS = frozenset({"ask", "sleep"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,7 +176,7 @@ class WorkflowNode:
     """Set when the result was too large for the row: the file's path relative to the store's directory."""
     error: dict[str, object] | None = None
     links: dict[str, str] = field(default_factory=dict)
-    """IDs of what the node made: `delegation_id`, `subagent_id`, `job_id`, `event_id`, `child_run_id`."""
+    """IDs of what the node made (`job_id`, `event_id`, etc.) or a sleep node's UTC `wake_at`."""
 
 
 def display_run_status(run: WorkflowRun, nodes: Iterable[WorkflowNode]) -> str:
