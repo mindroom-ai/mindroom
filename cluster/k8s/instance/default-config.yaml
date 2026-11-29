@@ -57,88 +57,7 @@ models:
     provider: openrouter
     id: nvidia/nemotron-3.5-super-vl
     context_window: 1048576
-agents:
-  mind:
-    display_name: Mind
-    role: Personal assistant with persistent file-based identity and memory
-    model: default
-    include_default_tools: false
-    memory_backend: file
-    rooms:
-    - personal
-    accept_invites: true
-    access:
-      current_room_members: false
-      members_of_rooms:
-      - personal
-      users: []
-    context_files:
-    - SOUL.md
-    - AGENTS.md
-    - USER.md
-    - IDENTITY.md
-    - TOOLS.md
-    - HEARTBEAT.md
-    tools:
-    - shell
-    - coding
-    - memory
-    - scheduler
-    - matrix_message
-    - name: todo
-      defer: true
-    - name: temporary_secrets
-      defer: true
-    - name: egress_credentials
-      defer: true
-    - name: config_manager
-      defer: true
-    - name: duckduckgo
-      defer: true
-    - name: website
-      defer: true
-    - name: browser
-      defer: true
-    - name: matrix_room
-      defer: true
-    - name: thread_model
-      defer: true
-    - name: thread_tags
-      defer: true
-    - name: thread_summary
-      defer: true
-    - name: thread_resolution
-      defer: true
-    - name: compact_context
-      defer: true
-    - name: callback_manager
-      defer: true
-    - name: chat_ui
-      defer: true
-      overrides:
-        enable_show_canvas: true
-    - name: usage_stats
-      defer: true
-    delegate_to:
-    - mind
-    skill_learning:
-      enabled: true
-    automations:
-    - prompt_curation
-    - dreaming
-    skills:
-    - mindroom-docs
-    instructions:
-    - You wake up fresh each session with no memory of previous conversations. Your context files are already loaded into
-      your system prompt.
-    - Important long-term context is persisted by the configured MindRoom memory backend. If something must be preserved exactly,
-      write or update the relevant file directly.
-    - MEMORY.md is curated long-term memory; daily files are short-lived notes and logs.
-    - Ask before external or destructive actions.
-    - Before answering prior-history questions, use memory(action='search', ...) first.
-    - When helping with MindRoom setup, follow AGENTS.md and check the live state — don't guess.
-    - Meet the user at their technical level. If they ask you to configure something, do it; skip YAML or shell details unless
-      they ask.
+agents: {}
 router:
   model: luna
 mindroom_user:
@@ -154,8 +73,6 @@ room_defaults:
   admins:
   - __MINDROOM_OWNER_USER_ID_FROM_PAIRING__
 rooms:
-  personal:
-    description: Your private room with Mind, who remembers across sessions 🧠
   lobby:
     description: Shared room for everyone on this MindRoom instance
     join_policy: public
@@ -209,3 +126,93 @@ voice:
     model: openai/gpt-transcribe
     host: https://openrouter.ai/api/v1
     credentials_service: openrouter
+personal_agents:
+  mind:
+    name: '{username}_mind'
+    matrix_username: '{username}.mind'
+    workspace_template: mind
+    agent:
+      display_name: '{user_first_name}''s Mind'
+      role: Personal assistant for {user} with persistent file-based identity and memory
+      model: default
+      include_default_tools: false
+      memory_backend: file
+      rooms: []
+      accept_invites: true
+      context_files:
+      - SOUL.md
+      - AGENTS.md
+      - USER.md
+      - IDENTITY.md
+      - TOOLS.md
+      - HEARTBEAT.md
+      tools:
+      - shell
+      - coding
+      - memory
+      - scheduler
+      - matrix_message
+      - name: todo
+        defer: true
+      - name: temporary_secrets
+        defer: true
+      - name: egress_credentials
+        defer: true
+      - name: config_manager
+        defer: true
+      - name: duckduckgo
+        defer: true
+      - name: website
+        defer: true
+      - name: browser
+        defer: true
+      - name: matrix_room
+        defer: true
+      - name: thread_model
+        defer: true
+      - name: thread_tags
+        defer: true
+      - name: thread_summary
+        defer: true
+      - name: thread_resolution
+        defer: true
+      - name: compact_context
+        defer: true
+      - name: callback_manager
+        defer: true
+      - name: chat_ui
+        defer: true
+        overrides:
+          enable_show_canvas: true
+      - name: usage_stats
+        defer: true
+      delegate_to:
+      - mind
+      skill_learning:
+        enabled: true
+      automations:
+      - prompt_curation
+      - dreaming
+      skills:
+      - mindroom-docs
+      instructions:
+      - You wake up fresh each session with no memory of previous conversations. Your context files are already loaded into
+        your system prompt.
+      - Important long-term context is persisted by the configured MindRoom memory backend. If something must be preserved
+        exactly, write or update the relevant file directly.
+      - MEMORY.md is curated long-term memory; daily files are short-lived notes and logs.
+      - Ask before external or destructive actions.
+      - Before answering prior-history questions, use memory(action='search', ...) first.
+      - When helping with MindRoom setup, follow AGENTS.md and check the live state — don't guess.
+      - Meet the user at their technical level. If they ask you to configure something, do it; skip YAML or shell details
+        unless they ask.
+      worker_scope: user
+personal_rooms:
+  agent: mind
+  onboarding_rooms:
+  - lobby
+  commands:
+  - '!personal'
+  welcome_dispatch: true
+  requester_admin: true
+  backfill: true

@@ -191,8 +191,9 @@ export function MembersCard({ instanceId, userId }: { instanceId: Instance['inst
               ))}
             </ul>
             <p className={`mt-3 ${mutedText}`}>
-              Invited members land in <strong>#lobby</strong>; <strong>#personal</strong> stays private.
-              Create a family room in MindRoom Chat or ask <strong>@Mind</strong> to set up a shared assistant.
+              Invited members join <strong>#lobby</strong> and automatically get their own private Mind agent and personal room on personal-agent workspaces.
+              Any existing <strong>#personal</strong> room stays invite-only by default.
+              Create a shared room in MindRoom Chat to collaborate together.
             </p>
           </CardSection>
         </>

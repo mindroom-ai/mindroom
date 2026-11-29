@@ -79,7 +79,17 @@ Your own keys (BYOK) has one seat, Hobby has five, Pro has 20, and Enterprise ha
 
 To share your workspace, open **Dashboard → Instance → Members**, invite someone by email, and send them the copied Chat login link. If invites aren't enabled yet, update or re-provision the instance first.
 Invitees open that link or choose **Open Chat** under **Shared Workspaces** on their platform dashboard. They sign in via Platform OIDC with a platform account whose confirmed email matches the invite. They do not need a paid plan of their own.
-Members start in `#lobby`. The owner's `#personal` room stays private by default, and members do not get access to the workspace's billing or admin dashboard.
+Members start in `#lobby`.
+On workspaces with personal agents, the owner and each invited member automatically get their own private Mind agent and personal room when they join `#lobby`.
+Any existing `#personal` room stays invite-only by default.
+Create a shared room in MindRoom Chat to collaborate.
+Workspace billing and the admin dashboard remain owner-only.
+
+MindRoom Chat currently ignores [agent-sent UI actions](tools/chat-ui.md#what-the-user-sees) such as navigation from default `*.mind` accounts because they lack the required `mindroom_` username prefix.
+
+Personal agents have separate rooms, memories, workspaces, and connections, but the instance's shared static sandbox runner can access every agent's files.
+There is no OS or container isolation between members' agents, so code run by one member's agent can read another's files despite that logical separation.
+Invite only members you trust with those files.
 
 If a downgrade leaves more active seats than the new plan allows, non-owners can't sign in again until the owner removes enough members or upgrades. The owner can still sign in while the subscription is entitled.
 Removing a member blocks future sign-ins right away, but it does not sign them out of an existing Matrix session.

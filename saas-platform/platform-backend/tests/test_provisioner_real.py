@@ -267,15 +267,28 @@ class TestProvisionerCommandValidation:
         checks = []
 
         def readiness(request: httpx.Request) -> httpx.Response:
-            checks.append(request.url)
-            # The pod can be ready one poll before the runtime confirms the hosted rooms.
+            checks.append(request)
+            # The pod can be ready before the runtime can verify the hosted rooms.
+            if len(checks) == 1:
+                return httpx.Response(503)
             return httpx.Response(
-                200, json={"status": "ready", "multi_user_rooms_ready": rooms_ready and len(checks) > 1}
+                200,
+                json={
+                    "rooms": {
+                        "lobby": {
+                            "configured": True,
+                            "exists": True,
+                            "join_rule": "public" if rooms_ready else "invite",
+                        },
+                        "personal": {"configured": False, "exists": False},
+                    }
+                },
             )
 
         client_factory = partial(httpx.AsyncClient, transport=httpx.MockTransport(readiness))
 
         async def capture_helm_command(args):
+            assert captured_secret_manifests[0]["stringData"]["mindroom_api_key"]
             captured_helm_args.append(args)
             return (0, "Success", "")
 
@@ -291,6 +304,7 @@ class TestProvisionerCommandValidation:
                 PROVISIONER_API_KEY="test-key",
                 PLATFORM_DOMAIN="platform.example.test",
                 INSTANCE_BASE_DOMAIN="local",
+                INSTANCE_CREDENTIALS_ENCRYPTION_SECRET="test-root",
                 INSTANCE_STORAGE_CLASS_NAME="standard",
                 INSTANCE_MINDROOM_IMAGE="ghcr.io/mindroom-ai/mindroom:latest",
                 INSTANCE_MINDROOM_IMAGE_PULL_POLICY="IfNotPresent",
@@ -370,7 +384,12 @@ class TestProvisionerCommandValidation:
         assert set_string_args["roomDefaults.inviteUsers[0]"] == "@frozen:123.local"
         assert instance["status"] == "running"
         assert len(checks) == (2 if rooms_ready else 5)
-        assert all(url == httpx.URL("https://123.api.local/api/ready") for url in checks)
+        secret_data = captured_secret_manifests[0]["stringData"]
+        operator_key = secret_data["mindroom_api_key"]
+        for request in checks:
+            assert request.method == "GET"
+            assert str(request.url) == "https://123.api.local/api/matrix/room-policies?key=lobby&key=personal"
+            assert request.headers["Authorization"] == f"Bearer {operator_key}"
         if rooms_ready:
             assert datetime.fromisoformat(instance["multi_user_ready_at"]).tzinfo is not None
         else:
@@ -379,7 +398,10 @@ class TestProvisionerCommandValidation:
         assert set_args["matrixOidc.clientId"] == "mindroom-matrix"
         assert set_args["instanceSecrets.create"] == "false"
         assert set_args["instanceSecrets.name"] == "mindroom-api-keys-123"
-        assert "instanceSecrets.hash" in set_string_args
+        assert set_string_args["instanceSecrets.hash"] == provisioner_service._instance_secret_hash(secret_data)
+        assert set_args["operatorApiKeyEnabled"] == "true"
+        assert operator_key not in " ".join(helm_args)
+        assert "mindroom_api_key" not in " ".join(helm_args)
         assert "matrix-client-secret" not in " ".join(helm_args)
         assert set_file_args == {}
         assert captured_secret_manifests[0]["stringData"]["matrix_oidc_client_secret"] == "matrix-client-secret"

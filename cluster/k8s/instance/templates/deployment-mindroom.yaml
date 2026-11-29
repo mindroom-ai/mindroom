@@ -120,7 +120,15 @@ spec:
           capabilities:
             drop:
               - ALL
-      # Make existing tenants' personal room private before the runtime reconciles Matrix room policy.
+      # LEGACY_COMPAT: hosted tenants with a static #personal room
+      # Legacy format: pre-multi-user config.yaml on the tenant PVC defined #personal, often with public joins
+      # inherited from room_defaults. The PVC config survives changes to the chart seed.
+      # Last legacy release: v2026.11.724 seeded a static #personal; the unreleased multi-user seed uses
+      # personal_agents and personal_rooms to create per-user rooms, with no static #personal.
+      # Handling: on an unmarked PVC with a config, switch public defaults to invite, remove a public override
+      # on #personal, and add #lobby if missing. With no config, mark the PVC and leave seeding to the primary.
+      # Coverage: tests/test_helm_instance_worker_isolation.py::test_instance_chart_migrates_hosted_personal_room_once,
+      # tests/test_helm_instance_worker_isolation.py::test_hosted_personal_migration_leaves_missing_or_unchanged_configs_alone.
       - name: migrate-hosted-personal-room
         image: {{ .Values.mindroom_image | default "ghcr.io/mindroom-ai/mindroom:latest" }}
         imagePullPolicy: {{ .Values.mindroom_image_pull_policy | default "Always" }}
@@ -154,7 +162,7 @@ spec:
 
           path = storage / "config" / "config.yaml"
           if not path.exists():
-              # First boot will copy the already-private chart template instead.
+              # The primary will seed the config with per-user rooms instead of a static #personal.
               marker.touch()
               raise SystemExit(0)
           try:
@@ -311,7 +319,13 @@ spec:
             secretKeyRef:
               name: {{ $instanceSecretName }}
               key: credentials_encryption_key
-        {{- if and (not .Values.allowUnauthenticatedPrimary) (not (and .Values.supabaseUrl .Values.supabaseAnonKey)) }}
+        {{- if eq (include "mindroom.operatorApiKeyEnabled" .Values) "true" }}
+        - name: MINDROOM_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ $instanceSecretName }}
+              key: mindroom_api_key
+        {{- else if and (not .Values.allowUnauthenticatedPrimary) (not (and .Values.supabaseUrl .Values.supabaseAnonKey)) }}
         # The sandbox-runner sidecar shares this pod's network, so the otherwise unauthenticated API requires a key.
         - name: MINDROOM_API_KEY
           valueFrom:

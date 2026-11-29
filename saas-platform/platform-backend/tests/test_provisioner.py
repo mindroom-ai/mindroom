@@ -39,6 +39,25 @@ def _assert_helm_uses_external_instance_secret(helm_args: list[str]) -> None:
 
 
 _OWNER_ACCOUNT_ID = "11111111-1111-4111-8111-111111111111"
+_PUBLIC_LOBBY = {"configured": True, "exists": True, "join_rule": "public"}
+_ABSENT_PERSONAL = {"configured": False, "exists": False}
+
+
+def _room_policy_response(rooms_ready: bool, _request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "rooms": {
+                "lobby": _PUBLIC_LOBBY,
+                "personal": {
+                    "configured": False,
+                    "exists": True,
+                    "join_rule": "invite" if rooms_ready else "public",
+                    "history_visibility": None,
+                },
+            }
+        },
+    )
 
 
 def _mock_owner_account_tables(mock_supabase: MagicMock) -> MagicMock:
@@ -400,6 +419,7 @@ class TestProvisionerEndpoints:
             "matrix_oidc_client_secret",
             "matrix_registration_shared_secret",
             "platform_sso_secret",
+            "mindroom_api_key",
         }
         assert len(bytes.fromhex(secret_data["sandbox_proxy_token"])) == 32
 
@@ -638,6 +658,7 @@ class TestProvisionerEndpoints:
     ):
         """Provisioning should authorize the platform owner inside the hosted Matrix tenant."""
         _mock_owner_account_tables(mock_supabase)
+        mock_wait_for_deployment.return_value = False
 
         with patch.multiple(
             "backend.services.provisioner_service",
@@ -746,9 +767,7 @@ class TestProvisionerEndpoints:
             }
         )
         mock_kubectl.side_effect = _kubectl_without_credentials_encryption_secret
-        ready_request = Mock(
-            return_value=httpx.Response(200, json={"status": "ready", "multi_user_rooms_ready": rooms_ready})
-        )
+        ready_request = Mock(side_effect=partial(_room_policy_response, rooms_ready))
         client_factory = partial(httpx.AsyncClient, transport=httpx.MockTransport(ready_request))
         with (
             patch("backend.routes.provisioner.ensure_supabase", return_value=db),
@@ -790,7 +809,10 @@ class TestProvisionerEndpoints:
             assert started.status_code == 200, started.text
             mock_wait_for_deployment.assert_awaited_once()
             if oidc_enabled == "true":
-                assert str(ready_request.call_args.args[0].url) == f"{row['api_url']}/api/ready"
+                assert ready_request.call_count == (1 if rooms_ready else 5)
+                assert str(ready_request.call_args.args[0].url) == (
+                    f"{row['api_url']}/api/matrix/room-policies?key=lobby&key=personal"
+                )
             else:
                 ready_request.assert_not_called()
             assert row["status"] == "running"
@@ -1392,24 +1414,77 @@ async def test_provisioning_recovers_an_unusable_stored_key(missing: str) -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("status_code", "body"),
+    ("status_code", "status", "ready"), [(200, "ready", True), (201, "ready", False), (200, "starting", False)]
+)
+async def test_check_instance_ready_checks_only_runtime_status(status_code, status, ready):
+    probe = Mock(return_value=httpx.Response(status_code, json={"status": status}))
+    client_factory = partial(httpx.AsyncClient, transport=httpx.MockTransport(probe))
+
+    with patch.object(provisioner_service.httpx, "AsyncClient", client_factory):
+        assert await provisioner_service.check_instance_ready("https://456.api.example.test/") is ready
+
+    request = probe.call_args.args[0]
+    assert request.method == "GET"
+    assert str(request.url) == "https://456.api.example.test/api/ready"
+    assert "Authorization" not in request.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
     [
-        (503, '{"status":"ready","multi_user_rooms_ready":true}'),
-        (200, '{"status":"ready","multi_user_rooms_ready":"true"}'),
-        (200, '{"status":"ready"}'),
-        (200, '{"status":"starting","multi_user_rooms_ready":true}'),
-        (200, "[]"),
-        (200, "not JSON"),
+        pytest.param(
+            httpx.Response(503, json={"rooms": {"lobby": _PUBLIC_LOBBY, "personal": _ABSENT_PERSONAL}}),
+            id="unavailable",
+        ),
+        pytest.param(httpx.Response(200, json={"status": "ready", "multi_user_rooms_ready": True}), id="legacy-ready"),
+        pytest.param(httpx.Response(200, json={"rooms": []}), id="malformed-rooms"),
+        pytest.param(httpx.Response(200, text="not JSON"), id="invalid-json"),
+        pytest.param(
+            httpx.Response(
+                200, json={"rooms": {"lobby": {**_PUBLIC_LOBBY, "exists": 1}, "personal": _ABSENT_PERSONAL}}
+            ),
+            id="lobby-exists-must-be-boolean",
+        ),
+        pytest.param(
+            httpx.Response(
+                200, json={"rooms": {"lobby": _PUBLIC_LOBBY, "personal": {"configured": True, "exists": False}}}
+            ),
+            id="configured-personal-not-created",
+        ),
+        pytest.param(
+            httpx.Response(
+                200,
+                json={
+                    "rooms": {
+                        "lobby": _PUBLIC_LOBBY,
+                        "personal": {
+                            "exists": True,
+                            "join_rule": "invite",
+                            "history_visibility": "world_readable",
+                        },
+                    }
+                },
+            ),
+            id="invite-only-room-with-public-history",
+        ),
+        pytest.param(
+            httpx.Response(
+                200, json={"rooms": {"lobby": _PUBLIC_LOBBY, "personal": {"exists": True, "join_rule": "invite"}}}
+            ),
+            id="missing-history-visibility",
+        ),
     ],
 )
-async def test_confirm_multi_user_rooms_ready_fails_closed(status_code, body):
-    transport = httpx.MockTransport(lambda request: httpx.Response(status_code, text=body))
-    client_factory = partial(httpx.AsyncClient, transport=transport)
+async def test_check_instance_multi_user_rooms_ready_fails_closed(response):
+    client_factory = partial(httpx.AsyncClient, transport=httpx.MockTransport(lambda request: response))
     with (
-        patch.object(provisioner_service, "INSTANCE_MATRIX_OIDC_ENABLED", "true"),
+        patch.object(provisioner_service, "INSTANCE_CREDENTIALS_ENCRYPTION_SECRET", "test-root"),
         patch.object(provisioner_service.httpx, "AsyncClient", client_factory),
     ):
-        assert await provisioner_service._confirm_multi_user_rooms_ready("https://456.api.example.test") is False
+        assert not await provisioner_service.check_instance_multi_user_rooms_ready(
+            "456", "https://456.api.example.test"
+        )
 
 
 @pytest.mark.asyncio
@@ -1418,18 +1493,21 @@ async def test_sync_only_stamps_running_instance_with_oidc_and_live_rooms_ready(
     row = {"instance_id": 456, "api_url": "https://456.api.example.test", "status": "running"}
     sb = FakeSupabase({"instances": [row]})
     deployment = {"spec": {"replicas": 1}, "status": {"readyReplicas": 1, "availableReplicas": 1, "updatedReplicas": 1}}
-    ready_request = Mock(
-        return_value=httpx.Response(200, json={"status": "ready", "multi_user_rooms_ready": rooms_ready})
-    )
+    ready_request = Mock(side_effect=partial(_room_policy_response, rooms_ready))
     client_factory = partial(httpx.AsyncClient, transport=httpx.MockTransport(ready_request))
     with (
         patch.object(provisioner_service, "get_deployment", return_value=deployment),
+        patch.object(provisioner_service, "INSTANCE_CREDENTIALS_ENCRYPTION_SECRET", "test-root"),
         patch.object(provisioner_service, "INSTANCE_MATRIX_OIDC_ENABLED", oidc_enabled),
         patch.object(provisioner_service.httpx, "AsyncClient", client_factory),
     ):
         assert await provisioner_service.sync_instance_status(sb, 456, "running") is None
+        operator_key = provisioner_service._stable_instance_secret("operator-api-key", "456")
     if oidc_enabled == "true":
-        assert str(ready_request.call_args.args[0].url) == f"{row['api_url']}/api/ready"
+        ready_request.assert_called_once()
+        request = ready_request.call_args.args[0]
+        assert str(request.url) == f"{row['api_url']}/api/matrix/room-policies?key=lobby&key=personal"
+        assert request.headers["Authorization"] == f"Bearer {operator_key}"
     else:
         ready_request.assert_not_called()
     assert (row.get("multi_user_ready_at") is not None) is (rooms_ready and oidc_enabled == "true")

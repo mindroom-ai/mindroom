@@ -58,14 +58,6 @@ def saas_config() -> dict:
         },
     }
 
-    # The homeserver auto-joins humans here, not to the owner's private room.
-    config["rooms"]["lobby"] = {
-        "description": "Shared room for everyone on this MindRoom instance",
-        "join_policy": "public",
-        "listed": False,
-        "invite_users": [],
-    }
-
     # Tenants have no shell to log in to matrix-mcp, and `script` cannot run in a sandbox
     # worker, so it would run tenant Python in the primary pod beside tenant credentials.
     config.pop("mcp_servers")
@@ -79,6 +71,43 @@ def saas_config() -> dict:
             for tool in agent["tools"]
             if (tool["name"] if isinstance(tool, dict) else tool) not in hosted_excluded_tools
         ]
+
+    mind = config["agents"]["mind"]
+    del mind["access"]
+    mind.update(
+        display_name="{user_first_name}'s Mind",
+        role="Personal assistant for {user} with persistent file-based identity and memory",
+        worker_scope="user",
+        rooms=[],
+        accept_invites=True,
+        delegate_to=["mind"],
+    )
+    config["agents"] = {}
+    config["personal_agents"] = {
+        "mind": {
+            "name": "{username}_mind",
+            "matrix_username": "{username}.mind",
+            "workspace_template": "mind",
+            "agent": mind,
+        },
+    }
+
+    # The homeserver auto-joins humans to the lobby, where MindRoom onboards each user's own assistant.
+    del config["rooms"]["personal"]
+    config["rooms"]["lobby"] = {
+        "description": "Shared room for everyone on this MindRoom instance",
+        "join_policy": "public",
+        "listed": False,
+        "invite_users": [],
+    }
+    config["personal_rooms"] = {
+        "agent": "mind",
+        "onboarding_rooms": ["lobby"],
+        "commands": ["!personal"],
+        "welcome_dispatch": True,
+        "requester_admin": True,
+        "backfill": True,
+    }
     return config
 
 

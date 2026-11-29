@@ -11,6 +11,7 @@ import yaml
 
 from mindroom import model_defaults
 from mindroom.config.main import Config
+from mindroom.config.personal_agents import PersonalAgentRosterEntry, expand_personal_agents
 from mindroom.providers.anthropic.wire import checks_thinking_prefix
 
 if TYPE_CHECKING:
@@ -66,8 +67,7 @@ def test_saas_default_config_works_with_only_an_openrouter_key() -> None:
     config = Config.model_validate(yaml.safe_load(config_path.read_text(encoding="utf-8")))
 
     assert config.models[config.router.model].provider == "openrouter"
-    assert {agent.model for agent in config.agents.values()} <= config.models.keys()
-    assert {config.models[agent.model].provider for agent in config.agents.values()} == {"openrouter"}
+    assert config.models[config.personal_agents["mind"].agent.model].provider == "openrouter"
     # File memory extracts with the agent's own model, so no separate memory LLM is needed.
     assert config.memory.backend == "file"
     assert config.voice.enabled is True
@@ -98,7 +98,8 @@ def test_saas_default_config_is_generated_from_config_init() -> None:
     generated = sync_config.saas_config()
 
     assert yaml.safe_load(config_path.read_text(encoding="utf-8")) == generated
-    assert list(generated["agents"]) == ["mind"]
+    assert generated["agents"] == {}
+    agent = generated["personal_agents"]["mind"]["agent"]
     # An explicit worker_tools list would override the chart's sandbox routing for execution tools.
     assert "worker_tools" not in generated["defaults"]
     assert "allow_shell_without_worker" not in generated["defaults"]
@@ -108,10 +109,40 @@ def test_saas_default_config_is_generated_from_config_init() -> None:
     assert "mcp_servers" not in generated
     # Hosted tenants get thread_snooze only when someone adds it.
     assert not {"script", "mcp_matrix_mcp", "thread_snooze"} & {
-        tool["name"] if isinstance(tool, dict) else tool for tool in generated["agents"]["mind"]["tools"]
+        tool["name"] if isinstance(tool, dict) else tool for tool in agent["tools"]
     }
-    # Hosted agents learn workspace skills by default.
-    assert all(agent["skill_learning"] == {"enabled": True} for agent in generated["agents"].values())
+    assert agent["skill_learning"] == {"enabled": True}
+
+
+def test_saas_default_config_expands_a_personal_mind() -> None:
+    """The hosted seed gives each onboarded human a named, owner-scoped Mind."""
+    repo_root = Path(__file__).resolve().parents[1]
+    seed = yaml.safe_load((repo_root / "cluster/k8s/instance/default-config.yaml").read_text(encoding="utf-8"))
+    template = Config.model_validate(seed).personal_agents["mind"]
+    entry = PersonalAgentRosterEntry(
+        template="mind",
+        user_id="@alice:example.test",
+        username="alice",
+        agent_name=template.agent_name("mind", "alice"),
+        matrix_username=template.rendered_matrix_username("alice"),
+        user_display_name="Alice Example",
+        source_room_id="!lobby:example.test",
+    )
+
+    expanded = expand_personal_agents(seed, [entry])
+    config = Config.model_validate(expanded.data)
+    mind = config.agents["alice_mind"]
+
+    assert expanded.instances["alice_mind"].matrix_username == "alice.mind"
+    assert template.workspace_template == "mind"
+    assert mind.display_name == "Alice's Mind"
+    assert mind.role == "Personal assistant for @alice:example.test with persistent file-based identity and memory"
+    assert mind.access.users == ["@alice:example.test"]
+    assert mind.access.members_of_rooms == []
+    assert mind.worker_scope == "user"
+    assert mind.rooms == []
+    assert mind.accept_invites is True
+    assert mind.delegate_to == ["alice_mind"]
 
 
 def test_saas_default_uses_current_gemini_hydrogen() -> None:

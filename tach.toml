@@ -3067,6 +3067,7 @@ depends_on = [
     "mindroom.api.homeassistant_integration",
     "mindroom.api.knowledge",
     "mindroom.api.matrix_operations",
+    "mindroom.api.matrix_room_policies",
     "mindroom.api.openai_compat",
     "mindroom.api.oauth",
     "mindroom.api.plugin_routes",
@@ -5243,7 +5244,6 @@ depends_on = [
     "mindroom.entity_rooms",
     "mindroom.logging_config",
     "mindroom.requester_identity",
-    "mindroom.runtime_state",
 ]
 
 [[modules]]
@@ -6479,6 +6479,7 @@ visibility = [
 path = "mindroom.matrix.room_reconciliation"
 depends_on = ["mindroom.matrix.room_power", "mindroom.logging_config"]
 visibility = [
+    "mindroom.api.matrix_room_policies",
     "mindroom.custom_tools.triggers",
     "mindroom.email_invites.policy",
     "mindroom.external_triggers.executor",
@@ -6545,6 +6546,7 @@ visibility = [
     "mindroom.room_tree.note",
     "mindroom.email_invites.policy",
     "mindroom.custom_tools.email_invite",
+    "mindroom.automations.runner",
 ]
 
 [[modules]]
@@ -11680,6 +11682,19 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.api.matrix_room_policies"
+depends_on = [
+    "mindroom.api.auth",
+    "mindroom.api.config_lifecycle",
+    "mindroom.logging_config",
+    "mindroom.matrix.room_reconciliation",
+    "mindroom.matrix.state",
+    "mindroom.matrix_identifiers",
+    "mindroom.runtime_state",
+]
+visibility = ["mindroom.api.main"]
+
+[[modules]]
 path = "mindroom.cli.api"
 depends_on = ["mindroom.constants"]
 
@@ -14238,6 +14253,7 @@ depends_on = [
     "mindroom.config.automations",
     "mindroom.constants",
     "mindroom.entity_resolution",
+    "mindroom.matrix.client_room_admin",
     "mindroom.matrix.state",
     "mindroom.runtime_resolution",
     "mindroom.thread_summary.notices",

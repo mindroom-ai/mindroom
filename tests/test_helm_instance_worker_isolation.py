@@ -436,7 +436,7 @@ def test_instance_chart_sets_public_url_for_oauth_redirects() -> None:
 
 
 def test_instance_chart_configures_owner_room_access_for_oidc_tenants() -> None:
-    """OIDC accounts auto-join the unlisted lobby, not the owner's private room."""
+    """OIDC accounts auto-join the unlisted lobby; personal rooms are created per user."""
     docs = _render_chart(
         Path("cluster/k8s/instance"),
         "customer=42",
@@ -462,17 +462,21 @@ def test_instance_chart_configures_owner_room_access_for_oidc_tenants() -> None:
         "invite_users": ["@owner:42.example.test"],
         "admins": ["@owner:42.example.test"],
     }
-    assert "join_policy" not in mindroom_config["rooms"]["personal"]
-    assert "invite_users" not in mindroom_config["rooms"]["personal"]
     assert mindroom_config["rooms"]["lobby"] == {
         "description": "Shared room for everyone on this MindRoom instance",
         "join_policy": "public",
         "listed": False,
         "invite_users": [],
     }
-    assert mindroom_config["agents"]["mind"]["rooms"] == ["personal"]
-    assert mindroom_config["agents"]["mind"]["access"]["members_of_rooms"] == ["personal"]
-    Config.model_validate(mindroom_config)
+    assert Config.model_validate(mindroom_config).managed_room_keys() == {"lobby"}
+    assert mindroom_config["personal_rooms"] == {
+        "agent": "mind",
+        "onboarding_rooms": ["lobby"],
+        "commands": ["!personal"],
+        "welcome_dispatch": True,
+        "requester_admin": True,
+        "backfill": True,
+    }
     assert _tuwunel_config(docs, "42")["auto_join_rooms"] == ["#lobby:42.example.test"]
 
 
@@ -1454,6 +1458,7 @@ def test_instance_chart_static_runner_generates_primary_api_key_without_other_au
 
     assert api_key_secret["metadata"]["namespace"] == "mindroom-instances"
     assert len(base64.b64decode(api_key_secret["data"]["MINDROOM_API_KEY"])) == 48
+    assert "mindroom_api_key" not in _resource(deployment_docs, "Secret", "mindroom-api-keys-demo")["stringData"]
     assert _env_by_name(_container(deployment, "mindroom"))["MINDROOM_API_KEY"] == {
         "name": "MINDROOM_API_KEY",
         "valueFrom": {"secretKeyRef": {"name": "mindroom-primary-api-key-demo", "key": "MINDROOM_API_KEY"}},
@@ -1479,7 +1484,46 @@ def test_instance_chart_skips_generated_api_key_when_not_needed(settings: tuple[
     assert "MINDROOM_API_KEY" not in _env_by_name(mindroom_container)
 
 
-@pytest.mark.parametrize("secret_value", ["credentials_encryption_key", "platformSsoSecret"])
+@pytest.mark.parametrize("key_args", [(), ("operatorApiKey=   ",)])
+def test_instance_chart_rejects_blank_chart_managed_operator_api_key(key_args: tuple[str, ...]) -> None:
+    """An empty key must not silently replace the generated primary API credential."""
+    result = _run_helm_template(
+        Path("cluster/k8s/instance"),
+        "operatorApiKeyEnabled=true",
+        set_string_args=key_args,
+    )
+    assert result.returncode != 0
+    assert (
+        "operatorApiKey must be nonblank when operatorApiKeyEnabled=true and instanceSecrets.create=true"
+        in result.stderr
+    )
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        ("operatorApiKeyEnabled=true",),
+        ("supabaseUrl=https://supabase.example.test", "supabaseAnonKey=anon-key"),
+    ],
+)
+def test_instance_chart_uses_operator_api_key_from_chart_managed_instance_secret(settings: tuple[str, ...]) -> None:
+    """A nonempty key selects the instance Secret, even alongside Supabase auth or without the flag."""
+    docs = _render_chart(Path("cluster/k8s/instance"), "operatorApiKey=placeholder-key", *settings)
+    deployment = _resource(docs, "Deployment", "mindroom-demo")
+    secret = _resource(docs, "Secret", "mindroom-api-keys-demo")
+
+    assert secret["stringData"]["mindroom_api_key"] == "placeholder-key"
+    assert not any(
+        doc["kind"] == "Secret" and doc["metadata"]["name"] == "mindroom-primary-api-key-demo" for doc in docs
+    )
+    assert _env_by_name(_container(deployment, "mindroom"))["MINDROOM_API_KEY"]["valueFrom"]["secretKeyRef"] == {
+        "name": "mindroom-api-keys-demo",
+        "key": "mindroom_api_key",
+    }
+    assert "MINDROOM_API_KEY" not in _env_by_name(_container(deployment, "sandbox-runner"))
+
+
+@pytest.mark.parametrize("secret_value", ["credentials_encryption_key", "platformSsoSecret", "operatorApiKey"])
 def test_instance_chart_secret_key_rotation_changes_pod_template(secret_value: str) -> None:
     """Changing a Secret-backed key the runtime reads at startup should render a new pod template hash."""
     first_docs = _render_chart(
@@ -1506,6 +1550,7 @@ def test_instance_chart_can_use_existing_secret_for_sensitive_values() -> None:
         "instanceSecrets.create=false",
         "instanceSecrets.name=tenant-runtime-secrets",
         "instanceSecrets.hash=abc123",
+        "operatorApiKeyEnabled=true",
         "credentials_encryption_key=must-not-render",
         "matrixOidc.enabled=true",
         "matrixOidc.issuer=https://api.mindroom.chat/matrix-oidc",
@@ -1522,6 +1567,9 @@ def test_instance_chart_can_use_existing_secret_for_sensitive_values() -> None:
     mindroom_env = {env["name"]: env.get("value") for env in mindroom_container["env"]}
 
     assert not any(doc["kind"] == "Secret" and doc["metadata"]["name"] == "tenant-runtime-secrets" for doc in docs)
+    assert not any(
+        doc["kind"] == "Secret" and doc["metadata"]["name"] == "mindroom-primary-api-key-demo" for doc in docs
+    )
     assert "must-not-render" not in rendered
     assert "must-not-render-oidc" not in rendered
     assert "must-not-render-registration" not in rendered
@@ -1534,6 +1582,11 @@ def test_instance_chart_can_use_existing_secret_for_sensitive_values() -> None:
         "key": "platform_sso_secret",
         "optional": True,
     }
+    assert _env_by_name(mindroom_container)["MINDROOM_API_KEY"]["valueFrom"]["secretKeyRef"] == {
+        "name": "tenant-runtime-secrets",
+        "key": "mindroom_api_key",
+    }
+    assert "MINDROOM_API_KEY" not in _env_by_name(_container(mindroom, "sandbox-runner"))
     assert mindroom_env["MINDROOM_PLATFORM_SSO_URL"] == "https://api.mindroom.chat/instance-sso/authorize"
     assert mindroom["spec"]["template"]["spec"]["volumes"][2]["secret"]["secretName"] == "tenant-runtime-secrets"
     assert _volumes_by_name(tuwunel)["mindroom-secrets"]["secret"]["secretName"] == "tenant-runtime-secrets"

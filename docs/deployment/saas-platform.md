@@ -169,9 +169,14 @@ The owner counts toward the limit, and pending invites reserve seats.
 Keep paid plans in ascending order in the config so the frontend lists them in upgrade order.
 
 Owners invite by email in **Dashboard → Instance → Members** and share the workspace's Chat login link.
-Invitees sign in or create a platform account with the invited email, confirm it, and use Platform OIDC to join Matrix. Public Matrix registration and federation stay disabled.
-Invitees land in `#lobby`; `#personal` is invite-only and stays private to the owner by default. Billing, instance lifecycle, and the instance admin dashboard remain owner-only.
-Update or re-provision older instances before inviting members so the hosted room migration can make `#personal` private and create `#lobby`.
+Invitees sign in or create a platform account with the invited email, confirm it, and use Platform OIDC to join Matrix.
+Public Matrix registration and federation stay disabled.
+Billing, instance lifecycle, and the instance admin dashboard remain owner-only.
+
+Fresh hosted instances use `personal_agents` and `personal_rooms`, with `worker_scope: user` and `matrix_username: "{username}.mind"` on the Mind template.
+The owner and each invited member automatically get their own private Mind agent and personal room when they join `#lobby`.
+The generated account IDs do not get the `mindroom_` username prefix that MindRoom Chat currently requires to honor [agent-sent UI actions](../tools/chat-ui.md#what-the-user-sees) such as navigation.
+Update or re-provision older instances before inviting members; the migration adds `#lobby` and makes any existing `#personal` room invite-only by default.
 
 After a downgrade, an active seat count above the new limit blocks future non-owner sign-ins until the owner removes enough members or upgrades. Pending invites cannot be claimed once active seats reach the cap.
 Removing a member blocks future OIDC sign-ins immediately but does not terminate an existing Matrix session.
@@ -398,6 +403,11 @@ Tenants share the namespace, so their isolation comes from these controls:
   kube-hetzner's nginx addon installs into `nginx` unless its `ingress_target_namespace` is set, so confirm the live namespace with `kubectl get pods -A -l app.kubernetes.io/name=ingress-nginx` and set `provisioner.instanceIngressControllerNamespace` in the platform chart to match; the provisioner passes it to every instance it deploys.
 - Every instance container has an ephemeral-storage limit, and the sandbox runner's workspace `emptyDir` has a 1 GiB size limit (`sandboxRunnerWorkspaceSizeLimit`), so tool code that fills the disk gets only its own pod evicted.
   The matching ephemeral-storage requests stay at 64 MiB, because every tenant's requests count against the node's allocatable ephemeral storage and large ones would leave new tenant pods unschedulable.
+
+Personal agents have separate rooms, memories, workspaces, and connections.
+All agents on an instance share the tenant's single static `sandbox-runner` container, with no OS or container isolation between them.
+The runner mounts every agent's files, so separate workspaces and access controls do not prevent code run by one member's agent from reading another member's agent files.
+Invite only members you trust with those files.
 
 Platform services run in `mindroom-{environment}` namespace.
 The hosted SaaS chart runs a Tuwunel server per tenant, with server names such as `{customer}.mindroom.chat`.

@@ -50,6 +50,7 @@ from mindroom.api.github_requests import router as github_requests_router
 from mindroom.api.homeassistant_integration import router as homeassistant_router
 from mindroom.api.knowledge import router as knowledge_router
 from mindroom.api.matrix_operations import router as matrix_router
+from mindroom.api.matrix_room_policies import router as matrix_room_policies_router
 from mindroom.api.mcp_gateway import gateway_cors_origins, gateway_lifespan, install_gateway_routes
 from mindroom.api.oauth import router as oauth_router
 from mindroom.api.openai_compat import router as openai_compat_router
@@ -522,6 +523,7 @@ app.include_router(egress_broker_router, dependencies=[Depends(verify_user)])
 app.include_router(provider_setup_router, dependencies=[Depends(verify_user)])
 app.include_router(homeassistant_router, dependencies=[Depends(verify_user)])
 app.include_router(matrix_router, dependencies=[Depends(verify_user)])
+app.include_router(matrix_room_policies_router)  # Requires its own operator bearer key.
 app.include_router(thread_exports_router, dependencies=[Depends(verify_user)])
 app.include_router(response_activity_router)  # Aggregate operational probe, like health/readiness.
 app.include_router(config_reload_router)  # Requires its own operator bearer key.
@@ -594,7 +596,7 @@ async def readiness_check() -> JSONResponse:
     """Readiness endpoint tied to successful orchestrator startup."""
     state = get_runtime_state()
     if state.phase == "ready":
-        return JSONResponse({"status": "ready", "multi_user_rooms_ready": state.multi_user_rooms_ready})
+        return JSONResponse({"status": "ready"})
     return JSONResponse(
         status_code=503,
         content={"status": state.phase, "detail": state.detail or "MindRoom is not ready"},

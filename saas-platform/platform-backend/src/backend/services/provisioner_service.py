@@ -140,25 +140,61 @@ def _env_flag_enabled(value: str) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
-async def _confirm_multi_user_rooms_ready(instance_url: str | None, *, attempts: int = 1) -> bool:
-    """Confirm live room policy only when hosted Matrix login uses platform OIDC."""
+async def check_instance_ready(instance_url: str) -> bool:
+    """Check runtime readiness without verifying hosted room policies."""
+    try:
+        async with httpx.AsyncClient(timeout=2.0) as client:
+            response = await client.get(f"{instance_url.rstrip('/')}/api/ready")
+        payload = response.json()
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+        return False
+    return response.status_code == 200 and isinstance(payload, dict) and payload.get("status") == "ready"
+
+
+async def check_instance_multi_user_rooms_ready(instance_id: str, instance_url: str) -> bool:
+    """Check the current Matrix policies before allowing additional hosted logins."""
+    try:
+        operator_key = _instance_operator_api_key(instance_id)
+        async with httpx.AsyncClient(timeout=2.0) as client:
+            response = await client.get(
+                f"{instance_url.rstrip('/')}/api/matrix/room-policies?key=lobby&key=personal",
+                headers={"Authorization": f"Bearer {operator_key}"},
+            )
+        if response.status_code != 200:
+            return False
+        payload = response.json()
+    except (HTTPException, httpx.HTTPError, httpx.InvalidURL, ValueError):
+        return False
+    rooms = payload.get("rooms") if isinstance(payload, dict) else None
+    if not isinstance(rooms, dict):
+        return False
+    lobby, personal = rooms.get("lobby"), rooms.get("personal")
+    if (
+        not isinstance(lobby, dict)
+        or lobby.get("configured") is not True
+        or lobby.get("exists") is not True
+        or lobby.get("join_rule") != "public"
+        or not isinstance(personal, dict)
+    ):
+        return False
+    if personal.get("exists") is False:
+        return personal.get("configured") is False
+    return (
+        personal.get("exists") is True
+        and personal.get("join_rule") == "invite"
+        and "history_visibility" in personal
+        and personal["history_visibility"] in (None, "invited", "joined", "shared")
+    )
+
+
+async def _confirm_multi_user_rooms_ready(instance_id: str, instance_url: str | None, *, attempts: int = 1) -> bool:
+    """Retry the runtime-gated room-policy probe only for hosted Matrix OIDC."""
     if not instance_url or not _env_flag_enabled(INSTANCE_MATRIX_OIDC_ENABLED):
         return False
     for attempt in range(attempts):
         if attempt:
             await anyio.sleep(2)
-        try:
-            async with httpx.AsyncClient(timeout=2.0) as client:
-                response = await client.get(f"{instance_url.rstrip('/')}/api/ready")
-                response.raise_for_status()
-                payload = response.json()
-        except (httpx.HTTPError, httpx.InvalidURL, ValueError):
-            continue
-        if (
-            isinstance(payload, dict)
-            and payload.get("status") == "ready"
-            and payload.get("multi_user_rooms_ready") is True
-        ):
+        if await check_instance_multi_user_rooms_ready(instance_id, instance_url):
             return True
     return False
 
@@ -169,7 +205,7 @@ async def _record_running(
     """Record a ready instance as running without overwriting a concurrent stop."""
     fields = {} if expected_status == "running" else {"status": "running"}
     # Pods can become ready while startup room reconciliation is still finishing.
-    if await _confirm_multi_user_rooms_ready(instance_url, attempts=5):
+    if await _confirm_multi_user_rooms_ready(instance_id, instance_url, attempts=5):
         fields["multi_user_ready_at"] = datetime.now(UTC).isoformat()
     if fields:
         update_instance(sb, instance_id, fields, expected_status=expected_status)
@@ -238,13 +274,18 @@ def instance_platform_sso_secret(instance_id: str) -> str:
     return _stable_instance_secret("platform-sso", instance_id)
 
 
+def _instance_operator_api_key(instance_id: str) -> str:
+    """Derive the per-instance key for operator API requests."""
+    return _stable_instance_secret("operator-api-key", instance_id)
+
+
 def _stable_instance_secret(purpose: str, instance_id: str) -> str:
     """Derive one stable per-instance secret from the platform root secret.
 
     WARNING: when INSTANCE_CREDENTIALS_ENCRYPTION_SECRET is unset, PROVISIONER_API_KEY doubles
     as the HMAC root secret. Rotating PROVISIONER_API_KEY without first setting
     INSTANCE_CREDENTIALS_ENCRYPTION_SECRET silently invalidates every derived per-instance
-    secret (credential encryption keys, Matrix registration shared secrets, dashboard SSO keys) for existing tenants.
+    secret for existing tenants, including credential encryption, Matrix registration, dashboard SSO, and operator keys.
     """
     root_secret = (INSTANCE_CREDENTIALS_ENCRYPTION_SECRET or PROVISIONER_API_KEY).strip()
     if not root_secret:
@@ -940,6 +981,7 @@ async def provision_instance(  # noqa: C901, PLR0912, PLR0915
             "matrix_oidc_client_secret": INSTANCE_MATRIX_OIDC_CLIENT_SECRET or "",
             "matrix_registration_shared_secret": _instance_matrix_registration_shared_secret(customer_id),
             "platform_sso_secret": instance_platform_sso_secret(customer_id),
+            "mindroom_api_key": _instance_operator_api_key(customer_id),
         }
         instance_secret_hash = _instance_secret_hash(instance_secret_data)
         # Use upgrade --install to handle both new and re-provisioning cases
@@ -967,6 +1009,8 @@ async def provision_instance(  # noqa: C901, PLR0912, PLR0915
             f"supabaseAnonKey={SUPABASE_ANON_KEY or ''}",
             "--set",
             "instanceSecrets.create=false",
+            "--set",
+            "operatorApiKeyEnabled=true",
             "--set",
             f"instanceSecrets.name={_instance_secret_name(customer_id)}",
             "--set-string",
@@ -1290,7 +1334,9 @@ async def sync_instance_status(sb: Any, instance_id: int | str, stored_status: s
     fields = {"status": status, "kubernetes_synced_at": datetime.now(UTC).isoformat()}
     if status == "running":
         row = get_instance(sb, instance_id, columns="api_url,multi_user_ready_at") or {}
-        if row.get("multi_user_ready_at") is None and await _confirm_multi_user_rooms_ready(row.get("api_url")):
+        if row.get("multi_user_ready_at") is None and await _confirm_multi_user_rooms_ready(
+            str(instance_id), row.get("api_url")
+        ):
             fields["multi_user_ready_at"] = datetime.now(UTC).isoformat()
     recorded = update_instance(sb, instance_id, fields, expected_status=stored_status)
     if not recorded or status == stored_status:

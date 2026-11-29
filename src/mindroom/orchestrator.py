@@ -1542,6 +1542,7 @@ class _MultiAgentOrchestrator:
             call_transcripts=self._call_transcripts_runtime.service,
             agent_call_room=self._call_transcripts_runtime.agent_call_room,
             reactive_triggers=self.reactive_triggers,
+            owner_client=lambda: self.running_entity_client(ROUTER_AGENT_NAME),
         )
 
     def event_journal_store(self) -> EventJournalStore:

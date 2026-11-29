@@ -19,7 +19,6 @@ from uuid import uuid4
 
 import httpx
 import jwt
-import nio
 import pytest
 import yaml
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -52,7 +51,6 @@ from mindroom.oauth.credential_lifecycle import resolve_oauth_credential_context
 from mindroom.oauth.credential_store import oauth_credential_transaction
 from mindroom.oauth.github import github_oauth_provider
 from mindroom.oauth.google import google_oauth_provider
-from mindroom.orchestration import rooms as room_setup
 from mindroom.personal_agents import _append_personal_agent_roster_entry
 from mindroom.runtime_state import reset_runtime_state, set_runtime_ready, set_runtime_starting
 from mindroom.tool_system import dependencies as tool_dependencies
@@ -1102,108 +1100,8 @@ def test_readiness_check_reports_ready(test_client: TestClient) -> None:
     response = test_client.get("/api/ready")
 
     assert response.status_code == 200
-    assert response.json() == {"status": "ready", "multi_user_rooms_ready": False}
+    assert response.json() == {"status": "ready"}
     reset_runtime_state()
-
-
-@pytest.mark.parametrize(
-    ("personal_source", "personal_join", "personal_history", "lobby_join", "ready"),
-    [
-        ("managed", "public", "shared", "public", False),
-        ("managed", "invite", "world_readable", "public", False),
-        ("managed", "invite", "shared", "invite", False),
-        ("managed", "invite", "shared", None, False),
-        ("managed", "invite", "shared", "public", True),
-        ("missing", None, None, "public", True),
-        ("alias", "public", "shared", "public", False),
-        ("alias", "invite", "shared", "public", True),
-        ("recorded", "invite", "world_readable", "public", False),
-        ("lookup-error", None, None, "public", False),
-    ],
-)
-def test_readiness_check_reports_live_room_policies(
-    test_client: TestClient,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    personal_source: str,
-    personal_join: str | None,
-    personal_history: str | None,
-    lobby_join: str | None,
-    ready: bool,
-) -> None:
-    """Room setup must confirm actual Matrix state before allowing hosted multi-user logins."""
-    set_runtime_ready()
-    try:
-        room_ids = {"lobby": "!lobby:example.test"} if lobby_join else {}
-        managed = {"lobby": {"join_policy": "public"}}
-        personal_id = "!personal:example.test"
-        if personal_source == "managed":
-            room_ids["personal"], managed["personal"] = personal_id, {"join_policy": "invite"}
-        config = Config.model_validate({"rooms": managed})
-        runtime_paths = main._app_runtime_paths(main.app)
-        owner = MagicMock(spec=nio.AsyncClient)
-        reconcile = AsyncMock(return_value={})
-        domain = config.get_domain(runtime_paths)
-        alias = f"#personal:{domain}"
-        if personal_source == "recorded":
-            state = MatrixState()
-            state.add_room("personal", personal_id, alias, "Personal")
-            save_matrix_state(state, runtime_paths)
-        elif personal_source == "alias":
-            owner.room_resolve_alias.return_value = nio.RoomResolveAliasResponse(
-                room_alias=alias,
-                room_id=personal_id,
-                servers=[domain],
-            )
-        elif personal_source == "missing":
-            owner.room_resolve_alias.return_value = nio.RoomResolveAliasError("Alias not found", "M_NOT_FOUND")
-        elif personal_source == "lookup-error":
-            owner.room_resolve_alias.return_value = nio.RoomResolveAliasError(
-                "Unavailable",
-                "M_UNKNOWN",
-                http_status=503,
-            )
-
-        async def live_state(room_id: str) -> nio.RoomGetStateResponse:
-            reconcile.assert_awaited_once()
-            key = "personal" if room_id == personal_id else "lobby"
-            join_rule = personal_join if key == "personal" else lobby_join
-            events = [{"type": "m.room.join_rules", "state_key": "", "content": {"join_rule": join_rule}}]
-            if key == "personal":
-                events.append(
-                    {
-                        "type": "m.room.history_visibility",
-                        "state_key": "",
-                        "content": {"history_visibility": personal_history},
-                    },
-                )
-            return nio.RoomGetStateResponse(events=events, room_id=room_id)
-
-        owner.room_get_state.side_effect = live_state
-        setup = room_setup.RoomSetup(
-            runtime_paths,
-            lambda: config,
-            lambda: owner,
-            AsyncMock(),
-            AsyncMock(),
-        )
-        monkeypatch.setattr(setup, "ensure_rooms_exist", AsyncMock(return_value=room_ids))
-        monkeypatch.setattr(setup, "link_root_space", AsyncMock())
-        monkeypatch.setattr(setup, "ensure_server_emoji_room", AsyncMock())
-        monkeypatch.setattr(setup, "_ensure_room_invitations", AsyncMock())
-        monkeypatch.setattr(room_setup, "reconcile_managed_rooms", reconcile)
-
-        asyncio.run(setup.setup([]))
-
-        if personal_source in {"managed", "recorded"}:
-            owner.room_resolve_alias.assert_not_awaited()
-        else:
-            owner.room_resolve_alias.assert_awaited_once_with(alias)
-        response = test_client.get("/api/ready")
-        assert response.status_code == 200
-        assert response.json() == {"status": "ready", "multi_user_rooms_ready": ready}
-    finally:
-        reset_runtime_state()
 
 
 def test_readiness_check_reports_startup_detail(test_client: TestClient) -> None:
@@ -4090,7 +3988,7 @@ def test_api_key_readiness_stays_open(api_key_client: TestClient) -> None:
     response = api_key_client.get("/api/ready")
 
     assert response.status_code == 200
-    assert response.json() == {"status": "ready", "multi_user_rooms_ready": False}
+    assert response.json() == {"status": "ready"}
     reset_runtime_state()
 
 
@@ -4911,18 +4809,49 @@ def test_platform_frontend_redirects_to_login_when_cookie_missing(test_client: T
 
 
 @pytest.mark.usefixtures("frontend_dist")
-def test_platform_frontend_skips_sso_redirect_without_instance_secret(test_client: TestClient) -> None:
-    """Without the instance key, a platform redirect would only end in an unusable ticket."""
-    set_platform_auth(
-        valid_tokens=set(),
-        platform_sso_url="https://api.example.com/instance-sso/authorize",
-        platform_sso_secret=None,
+@pytest.mark.parametrize("platform_sso_secret", [None, PLATFORM_SSO_SECRET])
+def test_platform_operator_key_does_not_enable_browser_login(
+    test_client: TestClient,
+    temp_config_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    platform_sso_secret: str | None,
+) -> None:
+    """A hosted operator key is a probe credential, never a dashboard login."""
+    runtime_paths = constants.resolve_primary_runtime_paths(
+        config_path=temp_config_file,
+        process_env={
+            "MINDROOM_API_KEY": "test-key",
+            "SUPABASE_URL": "https://supabase.example.test",
+            "SUPABASE_ANON_KEY": "anon-key",
+            "MINDROOM_PLATFORM_SSO_URL": "https://api.example.com/instance-sso/authorize",
+            **({"MINDROOM_PLATFORM_SSO_SECRET": platform_sso_secret} if platform_sso_secret else {}),
+        },
     )
+    main.initialize_api_app(test_client.app, runtime_paths)
+    monkeypatch.setattr(auth, "_init_supabase_auth", MagicMock(return_value=MagicMock()))
 
-    response = test_client.get("/agents", follow_redirects=False)
-
-    assert response.status_code == 401
-    assert "location" not in response.headers
+    dashboard = test_client.get("/agents", follow_redirects=False)
+    if platform_sso_secret is None:
+        assert dashboard.status_code == 401
+        assert "location" not in dashboard.headers
+    else:
+        assert dashboard.status_code == 307
+        assert dashboard.headers["location"].startswith("https://api.example.com/instance-sso/authorize?redirect_to=")
+    assert test_client.get("/login", follow_redirects=False).status_code == 404
+    session = test_client.post(
+        "/api/auth/session",
+        json={"api_key": "test-key"},
+        headers={"Origin": "http://localhost"},
+    )
+    assert session.status_code == 404
+    assert "set-cookie" not in session.headers
+    operator = {"Authorization": "Bearer test-key"}
+    set_runtime_ready()
+    try:
+        assert test_client.get("/api/responses/activity/details", headers=operator).status_code == 200
+    finally:
+        reset_runtime_state()
+    assert test_client.post("/api/config/load", headers=operator).status_code == 401
 
 
 @pytest.mark.usefixtures("frontend_dist")
