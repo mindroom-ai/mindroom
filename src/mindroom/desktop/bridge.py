@@ -1302,15 +1302,10 @@ class DesktopBridge:
             previous_fingerprint=previous_fingerprint,
         )
 
-    async def _execute_wait_for(
-        self,
-        provider: DesktopProvider,
-        command: DesktopCommand,
-        controller_key: str,
-        *,
-        mode: DesktopObservationMode,
-    ) -> _Execution:
-        parameters = command.parameters
+    @staticmethod
+    def _parse_wait_for_parameters(
+        parameters: dict[str, object],
+    ) -> tuple[str, str | None, str | None, bool, int]:
         reject_unexpected_parameters(
             parameters,
             allowed=frozenset({"app", "text", "role", "state", "timeout_ms"}),
@@ -1329,6 +1324,17 @@ class DesktopBridge:
             parameters.get("timeout_ms"),
             supplied="timeout_ms" in parameters,
         )
+        return app_id, text, role, absent, timeout_ms
+
+    async def _execute_wait_for(
+        self,
+        provider: DesktopProvider,
+        command: DesktopCommand,
+        controller_key: str,
+        *,
+        mode: DesktopObservationMode,
+    ) -> _Execution:
+        app_id, text, role, absent, timeout_ms = self._parse_wait_for_parameters(command.parameters)
         started_at = self.monotonic_clock()
         timeout_seconds = timeout_ms / 1000.0
         command_deadline = self._poll_deadline_monotonic(command, mode=mode)
@@ -1339,9 +1345,16 @@ class DesktopBridge:
             deadline=wait_deadline,
         )
         matched = False
+        blocked_warning: str | None = None
         last_state: AccessibilityState | None = None
         while True:
+            blocked_warning = self._wait_for_blocked_warning(app_id, command, controller_key)
+            if blocked_warning is not None:
+                last_state = None
+                break
             poll_deadline = min(wait_deadline, self._poll_deadline_monotonic(command, mode=mode))
+            if last_state is not None and self.monotonic_clock() >= poll_deadline:
+                break
             polled = await asyncio.to_thread(
                 provider.get_app_state,
                 app_id,
@@ -1349,10 +1362,13 @@ class DesktopBridge:
                 deadline_monotonic=poll_deadline,
                 replace_state_id=None if last_state is None else last_state.state_id,
             )
-            if not app_targetable(app_id, self.policy.allowed_app_ids, all_apps=self._live_scope(controller_key)):
+            blocked_warning = self._wait_for_blocked_warning(app_id, command, controller_key)
+            if blocked_warning is not None:
                 last_state = None
                 break
             last_state = polled
+            if self.monotonic_clock() >= wait_deadline:
+                break
             if matches_wait_condition(last_state, text=text, role=role, absent=absent):
                 matched = True
                 break
@@ -1363,12 +1379,12 @@ class DesktopBridge:
             if delay is None:
                 break
             await self.sleep(delay)
-            if not app_targetable(app_id, self.policy.allowed_app_ids, all_apps=self._live_scope(controller_key)):
-                break
         elapsed_ms = max(0, round((self.monotonic_clock() - started_at) * 1000))
         result: dict[str, object] = {"action": command.action, "matched": matched, "elapsed_ms": elapsed_ms}
-        if last_state is None:
-            result["warning"] = "Access to this application ended before a new observation; none was taken."
+        if blocked_warning is not None or last_state is None:
+            result["warning"] = (
+                blocked_warning or "Access to this application ended before a new observation; none was taken."
+            )
             return _Execution(result)
         if not matched and absent and last_state.truncated:
             result["warning"] = "Accessibility tree was truncated; absence could not be confirmed."
@@ -1378,6 +1394,18 @@ class DesktopBridge:
             capture_app=last_state.app_id,
             capture_state_id=last_state.state_id,
         )
+
+    def _wait_for_blocked_warning(
+        self,
+        app_id: str,
+        command: DesktopCommand,
+        controller_key: str,
+    ) -> str | None:
+        if not app_targetable(app_id, self.policy.allowed_app_ids, all_apps=self._live_scope(controller_key)):
+            return "Access to this application ended before a new observation; none was taken."
+        if round(self.clock() * 1000) >= command.expires_at_ms:
+            return "The desktop command expired before wait_for could finish; no observation was retained."
+        return None
 
     def _agent_input(self) -> AbstractContextManager[None]:
         """Keep app input and a shell approval card or prompt from ever being live at the same time."""

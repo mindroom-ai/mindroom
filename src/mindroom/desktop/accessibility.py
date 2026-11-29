@@ -553,6 +553,7 @@ class MacAccessibilityBackend:
         consecutive_matches = 1
         while (delay := backoff.next_delay(time.monotonic(), hard_deadline=deadline_monotonic)) is not None:
             time.sleep(delay)
+            # Stabilization re-walks deliberately follow window/process transitions within the allowlisted app_id.
             current = self._collect_app_state(app_id, state_id=state_id)
             if current.public.truncated:
                 return current, 1
@@ -580,6 +581,7 @@ class MacAccessibilityBackend:
             return candidate.public
         while (delay := backoff.next_delay(time.monotonic(), hard_deadline=deadline_monotonic)) is not None:
             time.sleep(delay)
+            # Stabilization re-walks deliberately follow window/process transitions within the allowlisted app_id.
             current = self._collect_app_state(app_id, state_id=state_id)
             if current.public.truncated:
                 return self._remember_truncated(current, replace_state_id=replace_state_id)

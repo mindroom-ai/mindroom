@@ -4630,3 +4630,144 @@ async def test_wait_for_multi_poll_adds_at_most_one_retained_backend_state(
     assert all(state_id in backend._states for state_id in preserved)
     assert resp.result["state"]["state_id"] in backend._states
     bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_does_not_poll_or_match_after_timeout_elapses(transport: AsyncMock) -> None:
+    """wait_for skips post-timeout polls and refuses matches once timeout_ms has elapsed."""
+    monotonic = [500.0]
+    on_sleep, on_poll = [], []
+    confirm = AccessibilityElement(1, 1, 0, "AXButton", None, "Confirm", None, True, False, WINDOW, ("AXPress",))
+    states = [
+        AccessibilityState("w-init", APP_ID, "Editor", WINDOW, (STATE.elements[0],), False),
+        AccessibilityState("w-late", APP_ID, "Editor", WINDOW, (STATE.elements[0], confirm), False),
+    ]
+
+    async def fake_sleep(seconds: float) -> None:
+        if on_sleep:
+            on_sleep.pop(0)(seconds)
+        else:
+            monotonic[0] += seconds
+
+    class _TimedProvider(FakeProvider):
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            previous_fingerprint: str | None = None,
+            wait_budget_ms: int = 0,
+            deadline_monotonic: float | None = None,
+            replace_state_id: str | None = None,
+        ) -> AccessibilityState:
+            del include_elements, previous_fingerprint, wait_budget_ms, deadline_monotonic, replace_state_id
+            self.calls.append(("get_app_state", app_id))
+            if on_poll:
+                on_poll.pop(0)()
+            return states.pop(0) if len(states) > 1 else states[0]
+
+    provider = _TimedProvider()
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=False),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=lambda: monotonic[0],
+        sleep=fake_sleep,
+    )
+    expires = round((NOW_SECONDS + 10.0) * 1000)
+
+    # 1) Backoff sleep overshoots timeout_ms=50 (60ms elapsed): must NOT start poll 2 or match w-late.
+    on_sleep.append(lambda _seconds: monotonic.__setitem__(0, monotonic[0] + 0.06))
+    await _send(
+        bridge,
+        "wait_for",
+        1,
+        expires_at_ms=expires,
+        app=APP_ID,
+        text="Confirm",
+        timeout_ms=50,
+        observation="tree",
+    )
+    resp1 = _response(transport)
+    assert (resp1.ok, resp1.result["matched"], resp1.result["elapsed_ms"]) == (True, False, 60)
+    assert resp1.result["state"]["state_id"] == "w-init"
+    assert len(provider.calls) == 1
+
+    # 2) Slow poll itself exceeds timeout_ms=50: even though w-late matches text, return matched=False with last state.
+    on_poll.append(lambda: monotonic.__setitem__(0, monotonic[0] + 0.06))
+    await _send(
+        bridge,
+        "wait_for",
+        2,
+        expires_at_ms=expires,
+        app=APP_ID,
+        text="Confirm",
+        timeout_ms=50,
+        observation="tree",
+    )
+    resp2 = _response(transport)
+    assert (resp2.ok, resp2.result["matched"], resp2.result["state"]["state_id"]) == (True, False, "w-late")
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_tree_discards_state_on_backoff_revocation_and_ttl_expiry(transport: AsyncMock) -> None:
+    """Revocation or command TTL expiry during wait_for backoff sleep discards last_state and warns in tree mode."""
+    wall = [NOW_SECONDS]
+    monotonic = [600.0]
+    on_sleep = []
+
+    async def fake_sleep(seconds: float) -> None:
+        monotonic[0] += seconds
+        if on_sleep:
+            on_sleep.pop(0)()
+
+    provider = FakeProvider(running_apps=[DesktopApp(OTHER_APP_ID, "Terminal", True)])
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=True),
+        clock=lambda: wall[0],
+        monotonic_clock=lambda: monotonic[0],
+        sleep=fake_sleep,
+    )
+    expires = round((NOW_SECONDS + 10.0) * 1000)
+
+    # 1) Access revoked during backoff sleep in tree mode: clears last_state and returns access-ended warning.
+    bridge.grant_local_control(computer=True)
+    retained_before = set(bridge._observations._states)
+    on_sleep.append(bridge.revoke_local_control)
+    await _send(
+        bridge,
+        "wait_for",
+        1,
+        expires_at_ms=expires,
+        app=OTHER_APP_ID,
+        text="Never",
+        timeout_ms=500,
+        observation="tree",
+    )
+    rev_resp = _response(transport)
+    assert (rev_resp.ok, rev_resp.result["matched"], "state" in rev_resp.result) == (True, False, False)
+    assert "Access to this application ended" in str(rev_resp.result.get("warning", ""))
+    assert set(bridge._observations._states) == retained_before
+
+    # 2) Command TTL expires during backoff sleep: discards last_state cleanly with expiry warning.
+    retained_before = set(bridge._observations._states)
+    on_sleep.append(lambda: wall.__setitem__(0, NOW_SECONDS + 20.0))
+    await _send(
+        bridge,
+        "wait_for",
+        2,
+        expires_at_ms=expires,
+        app=APP_ID,
+        text="Never",
+        timeout_ms=500,
+        observation="tree",
+    )
+    exp_resp = _response(transport)
+    assert (exp_resp.ok, exp_resp.result["matched"], "state" in exp_resp.result) == (True, False, False)
+    assert "expired" in str(exp_resp.result.get("warning", "")).lower()
+    assert set(bridge._observations._states) == retained_before
+    bridge.close()
