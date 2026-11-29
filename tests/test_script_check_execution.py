@@ -384,10 +384,14 @@ async def test_policy_gateway_routes_and_manager_isolation(tmp_path: Path) -> No
         policy={"script_check_allowed_tools": ["calculator", "triggers"]},
     )
     assert (
-        resolve_current_script_tool(ctx_pol, ScriptToolGrant("calculator", "calculate"), script_check=True) is not None
+        resolve_current_script_tool(ctx_pol, ScriptToolGrant("calculator", "calculate"), run_kind="script_check")
+        is not None
     )
-    assert resolve_current_script_tool(ctx_pol, ScriptToolGrant("website", "read_url"), script_check=True) is None
-    assert resolve_current_script_tool(ctx_pol, ScriptToolGrant("triggers", "triggers_read"), script_check=True) is None
+    assert resolve_current_script_tool(ctx_pol, ScriptToolGrant("website", "read_url"), run_kind="script_check") is None
+    assert (
+        resolve_current_script_tool(ctx_pol, ScriptToolGrant("triggers", "triggers_read"), run_kind="script_check")
+        is None
+    )
 
     store = ScriptRunStore(ctx_pol.runtime_paths)
     broker = ScriptToolBroker(store=store, runtime_resolver=_SimpleResolver(ctx_pol))

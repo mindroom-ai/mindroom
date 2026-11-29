@@ -609,17 +609,19 @@ def test_script_runs_store_migrates_script_check_rule_uid(tmp_path: Path) -> Non
         "local_unsafe": True,
     }
     plain = store.create_run(ScriptRunRecord(run_id=f"script-{'1' * 32}", **base))  # type: ignore[arg-type]
-    assert (plain.is_plain_script, plain.is_script_check) == (True, False)
+    assert plain.run_kind == "script"
 
     with closing(sqlite3.connect(store.database_path)) as conn:
         assert "script_check_rule_uid" in {row[1] for row in conn.execute("PRAGMA table_info(script_runs)").fetchall()}
         conn.execute("ALTER TABLE script_runs DROP COLUMN script_check_rule_uid")
         conn.commit()
     reopened = ScriptRunStore(paths)
-    assert reopened.get_run(plain.run_id).script_check_rule_uid is None
+    assert reopened.get_run(plain.run_id).run_kind == "script"
 
     sc = reopened.create_run(ScriptRunRecord(run_id=f"script-{'2' * 32}", script_check_rule_uid="uid-2", **base))  # type: ignore[arg-type]
-    assert (sc.is_script_check, sc.is_plain_script) == (True, False)
+    assert reopened.get_run(sc.run_id).run_kind == "script_check"
+    wf = reopened.create_run(ScriptRunRecord(run_id=f"script-{'4' * 32}", workflow_run_id="wf-1", **base))  # type: ignore[arg-type]
+    assert reopened.get_run(wf.run_id).run_kind == "workflow"
     with pytest.raises(ValueError, match="workflow_run_id and script_check_rule_uid"):
         ScriptRunRecord(run_id=f"script-{'3' * 32}", workflow_run_id="wf-1", script_check_rule_uid="uid-3", **base)  # type: ignore[arg-type]
 

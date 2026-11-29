@@ -10,6 +10,7 @@ Every `agent()`, `tool()` and `shell()` call of the script is saved with its res
 
 A run that stopped or failed can be resumed: its saved calls are reused, and only what changed or failed runs again.
 A run that a MindRoom restart interrupts is resumed the same way on its own.
+Use the [Python automation chooser](background-scripts.md#choose-the-right-tool) if you need a live process, scheduled check, or quick inline tool batch instead.
 
 Treat `workflow` as trusted arbitrary code with authority comparable to `shell`.
 The script is ordinary Python, so nothing restricts its imports, file access, subprocesses, or network clients.

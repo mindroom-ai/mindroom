@@ -3539,6 +3539,7 @@ depends_on = [
 path = "mindroom.workflow"
 depends_on = [
     "mindroom.agent_cli.workflow_bridge",
+    "mindroom.script_sdk",
     "mindroom.script_runs.launch_contract",
     "mindroom.script_runs.transport",
 ]

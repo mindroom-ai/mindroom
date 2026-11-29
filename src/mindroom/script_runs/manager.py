@@ -34,6 +34,7 @@ from mindroom.script_runs.models import (
     ScriptRunRecord,
     ScriptRunState,
     ScriptToolGrant,
+    script_run_kind,
     script_worker_key_belongs_to_run,
     script_worker_key_for_run,
     validated_script_run_id,
@@ -87,6 +88,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.script_runs.models import RunKind
     from mindroom.script_runs.worker_client import ScriptWorkerClient
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.workers.backend import WorkerBackend
@@ -384,14 +386,17 @@ class ScriptRunManager:
         With *workflow_run_id* or *script_check_rule_uid*, placement follows workflow_placement, launch grants stay
         empty (live tools are checked per call), and the run is hidden from plain-script listings and limits.
         """
+        try:
+            run_kind = script_run_kind(workflow_run_id, script_check_rule_uid)
+        except ValueError as exc:
+            raise ScriptRunManagerError(str(exc)) from exc
         resolved_run_id, resolved_max_runtime = _validate_run_options(
-            workflow_run_id=workflow_run_id,
-            script_check_rule_uid=script_check_rule_uid,
+            run_kind=run_kind,
             run_id=run_id,
             max_runtime_seconds=max_runtime_seconds,
             effective_limits=(effective_limits := limits or ScriptRunLimits()),
         )
-        managed_run = workflow_run_id is not None or script_check_rule_uid is not None
+        managed_run = run_kind != "script"
         source_bytes = await self.resolve_source(context, source=source, path=path)
         source_digest = hashlib.sha256(source_bytes).hexdigest()
         execution_identity = context.execution_identity
@@ -498,7 +503,7 @@ class ScriptRunManager:
                 worker_backend_locator=backend.cleanup_locator,
                 # A workflow attempt stores none: a new primary retires its process and the engine starts the next.
                 recovery_signature=None
-                if not run.is_plain_script
+                if run.run_kind != "script"
                 else script_recovery_signature(
                     backend=self.worker_backend,
                     # The config the worker launches with, so recovery binds to the authority it actually got.
@@ -536,8 +541,8 @@ class ScriptRunManager:
                     )
                     # The limit is the plain scripts': the workflow store limits its owner's top-level runs, and
                     # the attempt of a run inside another takes no slot.
-                    plain = sum(active_run.is_plain_script for active_run in active)
-                    if run.is_plain_script and plain >= max_concurrent_runs:
+                    plain = sum(active_run.run_kind == "script" for active_run in active)
+                    if run.run_kind == "script" and plain >= max_concurrent_runs:
                         _raise_concurrent_run_limit()
                     await run_blocking_until_complete(self.store.create_run, run)
                 created = await asyncio.to_thread(self.store.get_run, run.run_id)
@@ -707,7 +712,7 @@ class ScriptRunManager:
             owner_user_id=context.requester_id,
             include_finished=include_finished,
         )
-        return [run for run in runs if run.is_plain_script]
+        return [run for run in runs if run.run_kind == "script"]
 
     async def reconcile_durable(
         self,
@@ -916,7 +921,7 @@ class ScriptRunManager:
             raise ScriptRunManagerError(not_found) from None
         mine = run.agent_name == context.agent_name and run.owner_user_id == context.requester_id
         # A workflow's attempt is no script of its owner's: only its run starts and stops it.
-        if not mine or not run.is_plain_script:
+        if not mine or run.run_kind != "script":
             raise ScriptRunManagerError(not_found)
         return run
 
@@ -1331,15 +1336,11 @@ def _runtime_expired(run: ScriptRunRecord, *, now: datetime) -> bool:
 
 def _validate_run_options(
     *,
-    workflow_run_id: str | None,
-    script_check_rule_uid: str | None,
+    run_kind: RunKind,
     run_id: str | None,
     max_runtime_seconds: int | None,
     effective_limits: ScriptRunLimits,
 ) -> tuple[str, int]:
-    if workflow_run_id is not None and script_check_rule_uid is not None:
-        msg = "Cannot specify both workflow_run_id and script_check_rule_uid."
-        raise ScriptRunManagerError(msg)
     if max_runtime_seconds is not None and max_runtime_seconds <= 0:
         msg = "max_runtime_seconds must be positive."
         raise ScriptRunManagerError(msg)
@@ -1355,7 +1356,7 @@ def _validate_run_options(
         if max_runtime_seconds is not None
         else (
             _WORKFLOW_ATTEMPT_SECONDS
-            if workflow_run_id is not None
+            if run_kind == "workflow"
             else max(1, round(effective_limits.max_runtime_hours * 60 * 60))
         )
     )

@@ -18,11 +18,13 @@ import pytest
 import pytest_asyncio
 
 from mindroom.api.listener import serve_listener
+from mindroom.api.script_gateway import bind_script_tool_broker
+from mindroom.api.script_gateway import router as script_router
 from mindroom.api.workflow_gateway import bind_workflow_engine
 from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.manager import ScriptRunManager, ScriptRunManagerError
-from mindroom.script_runs.models import ScriptRunState
+from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunState
 from mindroom.script_runs.reasons import MAX_RUNTIME_EXCEEDED, RUNTIME_RESTARTED
 from mindroom.script_runs.worker_client import ScriptWorkerClient
 from mindroom.workflow_runs.engine import WorkflowEngine
@@ -105,12 +107,19 @@ async def local_stack(tmp_path: Path) -> AsyncIterator[LocalWorkflowStack]:
         probe.bind(("127.0.0.1", 0))
         port = int(probe.getsockname()[1])
     with (
-        workflow_stack(tmp_path, stack_type=LocalWorkflowStack, extra_tools=("workflow",)) as stack,
+        workflow_stack(
+            tmp_path,
+            stack_type=LocalWorkflowStack,
+            extra_tools=("workflow",),
+            process_env={"MINDROOM_SANDBOX_EXECUTION_MODE": "local"},
+        ) as stack,
         bound_worker_launch_config(stack.context.config),
     ):
         assert isinstance(stack, LocalWorkflowStack)
         stack.gateway_url = stack.scripts.gateway_url = f"http://127.0.0.1:{port}/api/script-gateway"
         stack.served = stack.app()
+        stack.served.include_router(script_router)
+        bind_script_tool_broker(stack.served, stack.broker)
         stack.continues = coordinator_module._continues
         await stack.open_jobs()
         async with serve_listener(
@@ -144,6 +153,45 @@ async def test_real_local_script_returns_its_report(local_stack: LocalWorkflowSt
         ("counter.append", WorkflowNodeState.COMPLETED),
         ("shell.run_shell_command", WorkflowNodeState.COMPLETED),
     ]
+
+
+@pytest.mark.asyncio
+async def test_plain_script_uses_the_shared_sdk_without_workflow_nodes(local_stack: LocalWorkflowStack) -> None:
+    """The shim runs a script with structured shell results, while its legacy client still returns text."""
+    source = """\
+from mindroom.script_sdk import MindRoomTools
+from mindroom.workflow import PartialFailure, foreach, parallel, shell, tool
+
+def fail():
+    raise ValueError("one branch failed")
+
+assert isinstance(MindRoomTools().call("shell", "run_shell_command", args="echo legacy"), str)
+status = shell("echo shared; exit 3")
+assert not status.ok and status.exit_code == 3 and "shared" in status.output, status
+assert foreach(["left", "right"], str.upper, max_concurrent=1) == ["LEFT", "RIGHT"]
+try:
+    parallel([lambda: tool("shell", "run_shell_command", args="exit 0"), fail], max_concurrent=1)
+except PartialFailure as exc:
+    assert exc.results[0]["exit_code"] == 0 and isinstance(exc.errors[1], ValueError), exc
+else:
+    raise AssertionError("Failed branches should raise PartialFailure")
+"""
+    context = local_stack.context
+    manager = local_stack.scripts
+    assert isinstance(manager, ScriptRunManager)
+    run = await manager.run(context, source=source)
+    try:
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            while True:
+                status = await manager.status(context, run_id=run.run_id)
+                if status.run.state in TERMINAL_SCRIPT_RUN_STATES:
+                    break
+                await asyncio.sleep(0.01)
+        assert status.run.state == ScriptRunState.EXITED, status.output
+        assert local_stack.store.list_runs() == []
+    finally:
+        if local_stack.script_store.get_run(run.run_id).accepts_calls:
+            await manager.cancel(context, run_id=run.run_id)
 
 
 @pytest.mark.asyncio

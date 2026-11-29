@@ -633,7 +633,7 @@ class ScriptRuntimeLifecycle:
             if current_config.agents[agent_name].private != new_config.agents[agent_name].private
         }
         configs = (current_config, new_config)
-        # A run's entry is also the name of the tool that launches it, so each tool's removal revokes its own runs.
+        # Removing script or workflow revokes runs of that kind.
         script_tool_removals = {
             (agent_name, entry)
             for agent_name in continuing_agents
@@ -737,8 +737,8 @@ class ScriptRuntimeLifecycle:
                 or run.agent_name in affected_agents
                 or (
                     (script_check_disabled or run.agent_name in script_check_agent_removals)
-                    if run.is_script_check
-                    else (run.agent_name, run.entry) in script_tool_removals
+                    if run.run_kind == "script_check"
+                    else (run.agent_name, run.run_kind) in script_tool_removals
                 )
             ]
         )
@@ -931,7 +931,7 @@ class ScriptRuntimeLifecycle:
     def _runner_owns_script_check(self, run: ScriptRunRecord) -> bool:
         """Return whether an active script_check tick runner currently owns exit observation for *run*."""
         if (
-            not run.is_script_check
+            run.run_kind != "script_check"
             or run.finished_at is not None
             or run.cancel_requested_at is not None
             or not self.broker.has_active_check_tick(run.run_id)
@@ -981,7 +981,7 @@ class ScriptRuntimeLifecycle:
         runs = [
             run
             for run in await asyncio.to_thread(self.store.list_runs, include_finished=False)
-            if not run.is_script_check
+            if run.run_kind != "script_check"
         ]
         config = self.config_provider()
         return [
@@ -1111,13 +1111,13 @@ class ScriptRuntimeLifecycle:
         for run in runs:
             if run.state not in TERMINAL_SCRIPT_RUN_STATES or run.finished_at is None:
                 continue
-            if script_checks_only and not run.is_script_check:
+            if script_checks_only and run.run_kind != "script_check":
                 continue
-            if not run.is_script_check and run.finished_at > finished_before:
+            if run.run_kind != "script_check" and run.finished_at > finished_before:
                 continue
-            prune_before = run.finished_at if run.is_script_check else finished_before
+            prune_before = run.finished_at if run.run_kind == "script_check" else finished_before
             try:
-                if not run.is_script_check:
+                if run.run_kind != "script_check":
                     approvals_pruned = await self.resolver.prune_approvals(run.run_id)
                     if not approvals_pruned:
                         continue
@@ -1342,10 +1342,10 @@ def _reload_reason_for(
         return AGENT_ISOLATION_CHANGED
     if (
         (script_check_disabled or run.agent_name in script_check_agent_removals)
-        if run.is_script_check
-        else (run.agent_name, run.entry) in script_tool_removals
+        if run.run_kind == "script_check"
+        else (run.agent_name, run.run_kind) in script_tool_removals
     ):
-        return SCRIPT_TOOL_REMOVED if run.entry == "script" else WORKFLOW_TOOL_REMOVED
+        return WORKFLOW_TOOL_REMOVED if run.run_kind == "workflow" else SCRIPT_TOOL_REMOVED
     if run.agent_name in process_authority_changes:
         return WORKER_CONFIGURATION_CHANGED
     return OWNER_AUTHORIZATION_REVOKED

@@ -108,6 +108,7 @@ class ScriptToolCallRequestModel(BaseModel):
     toolkit_name: str = Field(min_length=1, max_length=128)
     function_name: str = Field(min_length=1, max_length=128)
     arguments: dict[str, JsonValue] = Field(default_factory=dict)
+    structured_shell: bool = Field(default=False, strict=True)
 
     @field_validator("arguments")
     @classmethod
@@ -126,6 +127,7 @@ class ScriptToolCallRequestModel(BaseModel):
             call_id=self.call_id,
             grant=ScriptToolGrant(self.toolkit_name, self.function_name),
             arguments=cast("dict[str, object]", self.arguments),
+            structured_shell=self.structured_shell,
         )
 
 

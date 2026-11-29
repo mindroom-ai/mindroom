@@ -33,7 +33,7 @@ from mindroom.config.models import ToolConfigEntry
 from mindroom.llm.events import TextDelta, ToolCompleted
 from mindroom.llm.media import File
 from mindroom.runtime_state import get_api_server_address
-from mindroom.script_runs.launch_contract import RUN_ID_ENV
+from mindroom.script_runs.launch_contract import ENTRY_ENV, RUN_ID_ENV
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
@@ -582,6 +582,7 @@ def test_inline_and_durable_sdk_capabilities(monkeypatch: pytest.MonkeyPatch) ->
         with pytest.raises(workflow.WorkflowError, match="only available inside durable workflows"):
             durable_call()
     monkeypatch.setenv(RUN_ID_ENV, "durable-wins")
+    monkeypatch.setenv(ENTRY_ENV, "workflow")
     with pytest.raises(workflow.WorkflowError, match="inside main"):
         workflow.tool("calculator", "calculate")
     for discover in discovery:

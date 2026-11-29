@@ -311,7 +311,7 @@ class ScriptRunStore:
             msg = "A script call result must use a terminal state."
             raise ScriptRunStoreError(msg)
         # A workflow node's result is recovered from this receipt after a crash, so the receipt keeps all of it.
-        bounded = self.get_run(run_id).workflow_run_id is None
+        bounded = self.get_run(run_id).run_kind != "workflow"
         receipt_json = _serialize_receipt(result=result, error=error, bounded=bounded)
         metadata_json = None if metadata is None else json.dumps(metadata, allow_nan=False)
         with self._write_transaction() as connection:

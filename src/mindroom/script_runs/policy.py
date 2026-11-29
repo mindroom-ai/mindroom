@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.config.models import EffectiveToolConfig
+    from mindroom.script_runs.models import RunKind
     from mindroom.tool_system.agent_tools import AgentTools
     from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -97,15 +98,14 @@ def resolve_current_script_tool(
     context: ToolRuntimeContext,
     grant: ScriptToolGrant,
     *,
-    workflow: bool = False,
-    script_check: bool = False,
+    run_kind: RunKind = "script",
     rejected_toolkit_cleanup: Callable[[Toolkit], None] | None = None,
 ) -> CurrentScriptTool | None:
     """Build one requested live toolkit only when its granted function remains visible, adapting that function alone."""
     config = context.current_config
     if context.agent_name not in config.agents:
         return None
-    agent_tools, entries = _resolve_script_tools(context, config, workflow=workflow, script_check=script_check)
+    agent_tools, entries = _resolve_script_tools(context, config, run_kind=run_kind)
     tool_entry = next((entry for entry in entries if entry.name == grant.toolkit_name), None)
     if tool_entry is None:
         return None
@@ -130,24 +130,20 @@ def _resolve_script_tools(
     context: ToolRuntimeContext,
     config: Config,
     *,
-    workflow: bool = False,
-    script_check: bool = False,
+    run_kind: RunKind = "script",
 ) -> tuple[AgentTools, tuple[EffectiveToolConfig, ...]]:
-    if workflow and script_check:
-        msg = "Cannot resolve script tools as both workflow and script_check."
-        raise ValueError(msg)
     if context.agent_name not in config.agents:
         msg = f"Background scripts require a configured agent owner; {context.agent_name!r} is not an agent."
         raise ValueError(msg)
     # The registry the call's tool hooks come from, so its toolkits and hooks share one generation.
     tools = context.plugins.tools
     agent_tools = resolve_agent_tools(config, context.agent_name, tools)
-    if script_check:
+    if run_kind == "script_check":
         restricted = _SCRIPT_CHECK_RESTRICTED_TOOLKITS
         allowed = config.external_trigger_policy.script_check_allowed_tools
         allowed_set = None if allowed is None else frozenset(allowed)
     else:
-        restricted = _WORKFLOW_RESTRICTED_TOOLKITS if workflow else _SCRIPT_RESTRICTED_TOOLKITS
+        restricted = _WORKFLOW_RESTRICTED_TOOLKITS if run_kind == "workflow" else _SCRIPT_RESTRICTED_TOOLKITS
         allowed_set = None
     entries = tuple(
         entry
@@ -161,10 +157,9 @@ def _visible_script_tool_entries(
     context: ToolRuntimeContext,
     config: Config,
     *,
-    workflow: bool = False,
-    script_check: bool = False,
+    run_kind: RunKind = "script",
 ) -> tuple[EffectiveToolConfig, ...]:
-    _, entries = _resolve_script_tools(context, config, workflow=workflow, script_check=script_check)
+    _, entries = _resolve_script_tools(context, config, run_kind=run_kind)
     return entries
 
 
