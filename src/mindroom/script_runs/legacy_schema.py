@@ -26,6 +26,12 @@ _SCRIPT_RUN_COLUMN_MIGRATIONS = (
     # Handling: Add the absent column in place; old rows read it as null, so they stay plain scripts or workflow runs.
     # Coverage: tests/test_script_check_triggers.py::test_script_runs_store_migrates_script_check_rule_uid.
     ("script_check_rule_uid", "ALTER TABLE script_runs ADD COLUMN script_check_rule_uid TEXT"),
+    # LEGACY_COMPAT: Script-run rows without a runtime column.
+    # Legacy format: A script_runs table from before the Monty tick runner.
+    # Last legacy release: v2026.11.739 at this base; new rows have an explicit runtime.
+    # Handling: Add the absent column with the original process runtime as its default.
+    # Coverage: tests/test_script_check_execution.py::test_legacy_script_run_rows_default_to_process_runtime.
+    ("runtime", "ALTER TABLE script_runs ADD COLUMN runtime TEXT NOT NULL DEFAULT 'process'"),
     # LEGACY_COMPAT: Script-run rows without resource snapshot columns.
     # Legacy format: Script-run rows lacked resource_profile, resource_requests_json, and resource_limits_json.
     # Last legacy release: v2026.8.96; replacement: v2026.8.97 added all three resource snapshot columns.

@@ -194,7 +194,11 @@ def workflow_placement(config: Config, runtime_paths: RuntimePaths) -> str:
         config.defaults.allow_shell_without_worker
         or sandbox_proxy_config(runtime_paths).execution_mode in _LOCAL_EXECUTION_MODES
     )
-    return "local" if local_allowed and background_script_supervision_supported() else _WORKFLOW_PLACEMENT_REFUSAL
+    if not local_allowed:
+        return _WORKFLOW_PLACEMENT_REFUSAL
+    if not background_script_supervision_supported():
+        return "Local workflow execution requires Linux process-group containment; configure a dedicated worker."
+    return "local"
 
 
 def script_gateway_isolated(runtime_paths: RuntimePaths) -> bool:
@@ -958,6 +962,9 @@ class ScriptRunManager:
         return source_bytes
 
     async def _process_status(self, run: ScriptRunRecord) -> WorkerScriptStatus:
+        if run.runtime == "monty":
+            # The tick runner owns live checkouts; a reconciliation target has no guest process to inspect.
+            return WorkerScriptStatus(state="unknown")
         if run.local_unsafe:
             socket_path = await asyncio.to_thread(ensure_shell_supervisor)
             return await supervised_script_status(
@@ -1022,6 +1029,15 @@ class ScriptRunManager:
         """Confirm and record process exit without satisfying broker or cleanup obligations."""
         if run.finished_at is not None:
             return run
+        if run.runtime == "monty":
+            return await asyncio.to_thread(
+                self.store.record_process_exit,
+                run.run_id,
+                exit_code=None,
+                error=None,
+                output="",
+                cancellation_reason=OWNER_CANCELLATION,
+            )
         try:
             process_status = await self._terminate_and_confirm(run, force=force)
         except asyncio.CancelledError:
@@ -1183,6 +1199,8 @@ class ScriptRunManager:
         await asyncio.to_thread(self.store.record_snapshot_locator, run.run_id, locator)
 
     async def _cleanup_owned_resources(self, run: ScriptRunRecord) -> None:
+        if run.runtime == "monty":
+            return
         if run.local_unsafe:
             if run.worker_key is not None or run.worker_id is not None:
                 msg = "Unsafe-local script run cannot own a dedicated worker."

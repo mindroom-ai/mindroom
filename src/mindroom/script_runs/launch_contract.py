@@ -18,6 +18,7 @@ WORKSPACE_ROOT_ENV = "MINDROOM_SCRIPT_WORKSPACE_ROOT"
 # What the shim does with the validated source: `script` runs it as `__main__`, `workflow` hands it to the workflow SDK.
 ENTRY_ENV = "MINDROOM_SCRIPT_ENTRY"
 MAX_SOURCE_BYTES = 128 * 1024
+MAX_SCRIPT_TOOL_REQUEST_BYTES = 64 * 1024
 MAX_TOKEN_BYTES = 4096
 SOURCE_FILE_NAME = "source.py"
 CAPABILITY_FILE_NAME = "capability"

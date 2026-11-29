@@ -1,0 +1,257 @@
+"""Run a scheduled check in one disposable Monty session with brokered host calls."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import TYPE_CHECKING
+
+from mindroom.monty_runtime import resolve_monty_binary
+from mindroom.reactive_triggers.script_check import (
+    MAX_SCRIPT_CHECK_RESULT_BYTES,
+    MAX_SCRIPT_CHECK_STATE_BYTES,
+    SCRIPT_CHECK_AGENT_ERROR,
+    SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR,
+    SCRIPT_CHECK_STATE_PRELUDE,
+    check_script_check_access,
+    validate_script_check_source,
+)
+from mindroom.script_runs.launch_contract import MAX_SCRIPT_TOOL_REQUEST_BYTES
+from mindroom.script_runs.manager import script_execution_uses_worker
+from mindroom.script_runs.models import ScriptCallState, ScriptToolGrant
+from mindroom.script_sdk import json_wire_arguments
+from mindroom.workers.backend import WorkerBackendError
+from mindroom.workers.backend_kinds import worker_backend_kind
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+    import pydantic_monty as monty
+
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
+    from mindroom.reactive_triggers.models import ScriptCheckRuntime
+    from mindroom.script_runs.broker import ScriptToolBroker
+    from mindroom.script_runs.models import ScriptRunRecord
+
+type _ToolCall = Callable[[str, ScriptToolGrant, dict[str, object]], Awaitable[object]]
+# Match the compact ASCII JSON body sent by ScriptGatewayTransport.
+_TOOL_REQUEST_ENCODER = json.JSONEncoder(allow_nan=False, separators=(",", ":"))
+_MONTY_INSTALL_HINT = "Install the MindRoom python-sandbox extra to use Monty script checks."
+_BINDINGS = """\
+state = _CheckState(_initial_state)
+
+def tool(*args, **kwargs):
+    return _host_tool(*args, **kwargs)
+"""
+# Encode in the guest so ordinary results cannot exceed the transfer budget.
+_CHECK_FEED = """\
+state._active = True
+_result = check()
+{
+    "result": _encode_json(_result, "result", _MAX_RESULT_BYTES),
+    "state": _encode_json(state.snapshot(), "state", _MAX_STATE_BYTES),
+    "state_changed": state.changed is True,
+}
+"""
+
+
+class MontyScriptCheckError(ValueError):
+    """A Monty check failed without a usable result."""
+
+
+class MontyScriptCheckUnavailableError(MontyScriptCheckError):
+    """The optional package or executable for Monty checks is unavailable."""
+
+
+async def _call_tool(snapshot: monty.AsyncFunctionSnapshot, call: _ToolCall) -> monty.ExternalResult:
+    positional = snapshot.args
+    if len(positional) != 2 or not all(isinstance(arg, str) for arg in positional):
+        return {"exception": RuntimeError("tool() requires two positional strings: toolkit and function names.")}
+    toolkit, function = positional
+    try:
+        value = await call(str(snapshot.call_id), ScriptToolGrant(toolkit, function), snapshot.kwargs)
+    except (TypeError, ValueError, RuntimeError) as exc:
+        return {"exception": RuntimeError(str(exc))}
+    return {"return_value": value}
+
+
+async def _drive_feed(snapshot: monty.AsyncSnapshot, call: _ToolCall | None = None) -> object:
+    import pydantic_monty as monty  # noqa: PLC0415 - optional extra
+
+    while not isinstance(snapshot, monty.MontyComplete):
+        if isinstance(snapshot, monty.AsyncNameLookupSnapshot):
+            snapshot = await snapshot.resume()  # No host values are exposed.
+        elif not isinstance(snapshot, monty.AsyncFunctionSnapshot):
+            msg = "Unsupported suspension in script_check."
+            raise MontyScriptCheckError(msg)
+        elif snapshot.is_os_function:
+            snapshot = await snapshot.resume_not_handled()
+        elif snapshot.function_name == "_host_tool":
+            reply = (
+                {"exception": RuntimeError(SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR)}
+                if call is None
+                else await _call_tool(snapshot, call)
+            )
+            snapshot = await snapshot.resume(reply)
+        elif snapshot.function_name == "agent":
+            snapshot = await snapshot.resume({"exception": RuntimeError(SCRIPT_CHECK_AGENT_ERROR)})
+        else:
+            snapshot = await snapshot.resume({"exception": NameError(f"Unknown name: {snapshot.function_name}")})
+    return snapshot.output
+
+
+async def _run_monty(
+    source: str,
+    state: dict[str, object],
+    *,
+    timeout_seconds: int,
+    call: _ToolCall | None = None,
+) -> object:
+    try:
+        import pydantic_monty as monty  # noqa: PLC0415 - optional extra
+
+        binary_path = resolve_monty_binary()
+    except (ImportError, FileNotFoundError) as exc:
+        raise MontyScriptCheckUnavailableError(_MONTY_INSTALL_HINT) from exc
+
+    limits: monty.ResourceLimits = {
+        "max_memory": 64 * 1024**2,  # Same guest heap limit as python_sandbox.
+        "max_feed_duration_secs": float(timeout_seconds),
+        "max_suspensions": 200,
+    }
+
+    def discard_print(_stream: str, _text: str) -> None:
+        pass
+
+    try:
+        async with (
+            asyncio.timeout(timeout_seconds),
+            monty.AsyncMonty(
+                binary_path=binary_path,
+                min_processes=0,
+                pre_warm=0,
+                max_processes=1,
+                max_checkouts_per_worker=1,
+                request_timeout=float(timeout_seconds),
+            ) as pool,
+            pool.checkout(limits=limits) as session,
+        ):
+            await _drive_feed(
+                await session.feed_start(
+                    SCRIPT_CHECK_STATE_PRELUDE + _BINDINGS,
+                    inputs={"_initial_state": state, "__name__": "__script_check__"},
+                    print_callback=discard_print,
+                ),
+            )
+            await _drive_feed(await session.feed_start(source + "\npass\n", print_callback=discard_print))
+            if call is not None:
+                return await _drive_feed(await session.feed_start(_CHECK_FEED, print_callback=discard_print), call)
+    except (monty.MontySyntaxError, monty.MontyRuntimeError) as exc:
+        if isinstance(exc.exception(), TimeoutError):
+            raise TimeoutError from exc
+        raise MontyScriptCheckError(exc.display(format="traceback")) from exc
+    except monty.MontyCrashedError as exc:
+        if exc.timed_out:
+            raise TimeoutError from exc
+        msg = "Monty script check worker exited unexpectedly."
+        raise MontyScriptCheckError(msg) from exc
+    except TimeoutError:
+        raise
+    except (OSError, RuntimeError, monty.MontyError) as exc:
+        msg = "Could not run the Monty script check worker."
+        raise MontyScriptCheckError(msg) from exc
+    return None
+
+
+async def _probe_monty_script_check_source(source: str, *, timeout_seconds: int) -> None:
+    """Check syntax and module loading without either host tool access or running check()."""
+    try:
+        await _run_monty(source, {}, timeout_seconds=timeout_seconds)
+    except TimeoutError as exc:
+        msg = "Monty script check exceeded its time limit during module load."
+        raise MontyScriptCheckError(msg) from exc
+
+
+async def resolve_script_check_source(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    agent_name: str,
+    read_source: Callable[[], Awaitable[bytes]],
+) -> tuple[str, str, ScriptCheckRuntime]:
+    """Resolve and validate authoring source, preserving a dedicated worker by default."""
+    policy = config.external_trigger_policy
+    selected = policy.script_check_runtime
+    try:
+        use_monty = selected != "worker"
+        if selected == "auto" and worker_backend_kind(runtime_paths).dedicated:
+            use_monty = not script_execution_uses_worker(runtime_paths, worker_backend_configured=True)
+    except WorkerBackendError as exc:
+        raise ValueError(str(exc)) from exc
+    if not use_monty and (failure := check_script_check_access(config, runtime_paths, agent_name)):
+        raise ValueError(failure.message)
+    source, digest = validate_script_check_source(await read_source())
+    if not use_monty:
+        return source, digest, "worker"
+    try:
+        await _probe_monty_script_check_source(source, timeout_seconds=policy.script_check_timeout_seconds)
+    except MontyScriptCheckError as exc:
+        hint = f"Monty could not load this check:\n{exc}"
+        if selected == "monty":
+            msg = f"{hint}\nUse Monty-compatible Python or choose script_check_runtime: worker if placement permits."
+            raise ValueError(msg) from exc
+        if failure := check_script_check_access(config, runtime_paths, agent_name):
+            msg = f"{hint}\n{failure.message}"
+            raise ValueError(msg) from exc
+        return source, digest, "worker"
+    return source, digest, "monty"
+
+
+def _decode_guest_json(value: object, *, label: str, limit: int) -> object:
+    if not isinstance(value, bytes) or len(value) > limit:
+        msg = f"Invalid Monty script check {label} payload."
+        raise MontyScriptCheckError(msg)
+    try:
+        return json.loads(value)
+    except ValueError as exc:
+        msg = f"Invalid JSON in Monty script check {label} payload."
+        raise MontyScriptCheckError(msg) from exc
+
+
+async def run_monty_script_check(
+    run: ScriptRunRecord,
+    source: str,
+    initial_state: dict[str, object],
+    broker: ScriptToolBroker,
+) -> dict[str, object]:
+    """Run one check and await its tools through the existing broker."""
+
+    async def call(call_id: str, grant: ScriptToolGrant, arguments: dict[str, object]) -> object:
+        request = {
+            "run_id": run.run_id,
+            "call_id": call_id,
+            "toolkit_name": grant.toolkit_name,
+            "function_name": grant.function_name,
+            "arguments": arguments,
+        }
+        size = 0
+        for chunk in _TOOL_REQUEST_ENCODER.iterencode(request):
+            size += len(chunk)
+            if size > MAX_SCRIPT_TOOL_REQUEST_BYTES:
+                msg = "Script call request is too large."
+                raise RuntimeError(msg)
+        # Normalize only after bounding the payload; the SDK does a full JSON round trip.
+        wire_arguments = json_wire_arguments(arguments, call_id=call_id)
+        receipt = await broker.execute_for_script_check(run, call_id=call_id, grant=grant, arguments=wire_arguments)
+        if receipt.state is ScriptCallState.COMPLETED:
+            return receipt.result
+        detail = receipt.error.get("message") if isinstance(receipt.error, dict) else receipt.error
+        raise RuntimeError(str(detail or "Script check tool call failed."))
+
+    output = await _run_monty(source, initial_state, timeout_seconds=run.max_runtime_seconds, call=call)
+    assert isinstance(output, dict)
+    return {
+        "result": _decode_guest_json(output["result"], label="result", limit=MAX_SCRIPT_CHECK_RESULT_BYTES),
+        "state": _decode_guest_json(output["state"], label="state", limit=MAX_SCRIPT_CHECK_STATE_BYTES),
+        "state_changed": output["state_changed"],
+    }

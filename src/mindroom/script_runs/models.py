@@ -86,6 +86,7 @@ class ScriptRunRecord:
     """The reactive trigger rule UID when this run is an ephemeral script_check tick."""
     name: str | None = None
     local_unsafe: bool = False
+    runtime: Literal["process", "monty"] = "process"
     resource_profile: str | None = None
     resource_requests: dict[str, str] = field(default_factory=dict)
     resource_limits: dict[str, str] = field(default_factory=dict)
@@ -102,8 +103,13 @@ class ScriptRunRecord:
     cancellation_reason: str | None = None
 
     def __post_init__(self) -> None:
-        """Reject runs marked as both a workflow attempt and a script_check tick."""
-        script_run_kind(self.workflow_run_id, self.script_check_rule_uid)
+        """Validate the run kind and that Monty runs do not claim process ownership."""
+        kind = script_run_kind(self.workflow_run_id, self.script_check_rule_uid)
+        if self.runtime == "monty" and (
+            kind != "script_check" or self.local_unsafe or self.worker_key or self.worker_id
+        ):
+            msg = "Only a script check without process ownership may use Monty."
+            raise ValueError(msg)
 
     @property
     def run_kind(self) -> RunKind:

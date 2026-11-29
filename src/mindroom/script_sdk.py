@@ -18,7 +18,7 @@ from mindroom.script_runs.transport import (
     ScriptGatewayTransport,
 )
 
-__all__ = ["MindRoomToolCallError", "MindRoomTools"]
+__all__ = ["MindRoomToolCallError", "MindRoomTools", "json_wire_arguments"]
 
 _DEFAULT_HTTP_TIMEOUT_SECONDS = 15.0
 _DEFAULT_POLL_INTERVAL_SECONDS = 0.5
@@ -98,7 +98,7 @@ class MindRoomTools:
     def call(self, toolkit_name: str, function_name: str, /, **arguments: object) -> object:
         """Execute one logical governed call and poll only its stable call ID."""
         call_id = uuid.uuid4().hex
-        wire_arguments = _json_wire_arguments(arguments, call_id=call_id)
+        wire_arguments = json_wire_arguments(arguments, call_id=call_id)
         structured_shell = self._structured_shell and (toolkit_name, function_name) == ("shell", "run_shell_command")
         arguments_digest = digest_arguments(wire_arguments, structured_shell=structured_shell)
         receipt: _Receipt | None = None
@@ -221,7 +221,8 @@ class MindRoomTools:
         )
 
 
-def _json_wire_arguments(arguments: dict[str, object], *, call_id: str) -> dict[str, object]:
+def json_wire_arguments(arguments: dict[str, object], *, call_id: str) -> dict[str, object]:
+    """Normalize tool arguments to the finite JSON representation received by the broker."""
     try:
         _reject_mixed_mapping_key_types(arguments)
         encoded = json.dumps(

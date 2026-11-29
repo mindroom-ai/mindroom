@@ -28,8 +28,8 @@ if TYPE_CHECKING:
     from mindroom.matrix.room_reconciliation import RoomStateSnapshot
 
 _MAX_SCRIPT_CHECK_SOURCE_BYTES = 64 * 1024
-_MAX_SCRIPT_CHECK_STATE_BYTES = 32 * 1024
-_MAX_SCRIPT_CHECK_RESULT_BYTES = 64 * 1024
+MAX_SCRIPT_CHECK_STATE_BYTES = 32 * 1024
+MAX_SCRIPT_CHECK_RESULT_BYTES = 64 * 1024
 _SCRIPT_CHECK_EVENT_KIND = "script_check.match"
 
 _ENVELOPE_STR_LIMITS = {"title": 500, "summary": 2000, "text": 8000, "actor": 256, "dedupe_key": 256}
@@ -104,8 +104,8 @@ def _validate_json_object(value: object, *, label: str, max_bytes: int) -> dict[
 
 
 def validate_script_check_state(state: object) -> dict[str, Any]:
-    """Validate strict finite JSON state object within _MAX_SCRIPT_CHECK_STATE_BYTES."""
-    return _validate_json_object(state, label="state", max_bytes=_MAX_SCRIPT_CHECK_STATE_BYTES)
+    """Validate strict finite JSON state object within MAX_SCRIPT_CHECK_STATE_BYTES."""
+    return _validate_json_object(state, label="state", max_bytes=MAX_SCRIPT_CHECK_STATE_BYTES)
 
 
 def _extract_envelope_strings(payload: dict[str, Any]) -> dict[str, str | None]:
@@ -148,7 +148,7 @@ def normalize_script_check_event(
     """Normalize a check() return value into a TriggerEvent or None."""
     if raw_result is None:
         return None
-    payload = _validate_json_object(raw_result, label="result", max_bytes=_MAX_SCRIPT_CHECK_RESULT_BYTES)
+    payload = _validate_json_object(raw_result, label="result", max_bytes=MAX_SCRIPT_CHECK_RESULT_BYTES)
     env = _extract_envelope_strings(payload)
     event_data = _extract_event_data(payload)
     dedupe_key = env["dedupe_key"]
@@ -325,12 +325,20 @@ def is_owner_joined_in_state(
     )
 
 
-SCRIPT_CHECK_BOOTSTRAP_SOURCE = """\
-import hashlib, hmac, json, sys, traceback
-from mindroom.script_runs.transport import ScriptGatewayTransport
-from mindroom.script_sdk import MindRoomTools
+SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR = "tool() is not allowed during module load; call tool() inside check()."
+SCRIPT_CHECK_AGENT_ERROR = (
+    "agent() is not allowed inside script_check triggers; return a dict payload from check() to wake the target agent."
+)
+SCRIPT_CHECK_STATE_PRELUDE = (
+    f"""\
+_MAX_STATE_BYTES = {MAX_SCRIPT_CHECK_STATE_BYTES}
+_MAX_RESULT_BYTES = {MAX_SCRIPT_CHECK_RESULT_BYTES}
+"""
+    """\
+import json as _check_json
 
-_MAX_STATE_BYTES, _MAX_RESULT_BYTES, _MAX_ERROR_CHARS, _MISSING = 32 * 1024, 64 * 1024, 8000, object()
+class _Missing: pass
+_MISSING = _Missing()
 
 def _check_str_keys(value, label):
     if isinstance(value, dict):
@@ -342,20 +350,20 @@ def _check_str_keys(value, label):
 
 def _encode_json(value, label, max_bytes):
     _check_str_keys(value, label)
-    raw = json.dumps(value, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    raw = _check_json.dumps(value, allow_nan=False, separators=(",", ":")).encode("utf-8")
     if len(raw) > max_bytes: raise ValueError(f"script_check {label} exceeds maximum size of {max_bytes} bytes")
     return raw
 
 class _CheckState:
-    def __init__(self, initial, is_active):
-        self._data = json.loads(_encode_json(dict(initial), "state", _MAX_STATE_BYTES))
-        self._is_active, self.changed = is_active, False
+    def __init__(self, initial):
+        self._data = _check_json.loads(_encode_json(dict(initial), "state", _MAX_STATE_BYTES))
+        self._active, self.changed = False, False
 
     def _require_active(self):
-        if not self._is_active():
+        if not self._active:
             raise RuntimeError("state mutations are not allowed during module load; mutate state inside check().")
 
-    def _copy(self, value): return json.loads(json.dumps(value, allow_nan=False))
+    def _copy(self, value): return _check_json.loads(_check_json.dumps(value, allow_nan=False))
     def __contains__(self, key): return key in self._data
     def __getitem__(self, key): return self._copy(self._data[key])
     def get(self, key, default=None): return default if key not in self._data else self._copy(self._data[key])
@@ -366,20 +374,20 @@ class _CheckState:
     def set(self, key, value):
         self._require_active()
         if not isinstance(key, str): raise ValueError("state keys must be strings")
-        self._data = json.loads(_encode_json({**self._data, key: value}, "state", _MAX_STATE_BYTES))
+        self._data = _check_json.loads(_encode_json({**self._data, key: value}, "state", _MAX_STATE_BYTES))
         self.changed = True
 
     def delete(self, key):
         self._require_active()
         if key in self._data:
-            del self._data[key]
+            self._data.pop(key)
             self.changed = True
 
     def pop(self, key, default=_MISSING):
         self._require_active()
         if key in self._data:
             value = self.get(key)
-            del self._data[key]
+            self._data.pop(key)
             self.changed = True
             return value
         if default is _MISSING: raise KeyError(key)
@@ -390,6 +398,21 @@ class _CheckState:
         if self._data:
             self._data.clear()
             self.changed = True
+"""
+)
+
+SCRIPT_CHECK_BOOTSTRAP_SOURCE = (
+    SCRIPT_CHECK_STATE_PRELUDE
+    + f"""\
+import hashlib, hmac, sys, traceback
+from mindroom.script_runs.transport import ScriptGatewayTransport
+from mindroom.script_sdk import MindRoomTools
+
+_MODULE_LOAD_TOOL_ERROR = {SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR!r}
+_AGENT_ERROR = {SCRIPT_CHECK_AGENT_ERROR!r}
+"""
+    + """\
+_MAX_ERROR_CHARS = 8000
 
 def _main():
     transport = ScriptGatewayTransport(timeout_seconds=10.0)
@@ -402,28 +425,25 @@ def _main():
     if not hmac.compare_digest(hashlib.sha256(source.encode("utf-8")).hexdigest(), digest):
         raise RuntimeError("script_check source digest mismatch.")
     in_check, tools = False, MindRoomTools(http_timeout_seconds=10.0, poll_interval_seconds=0.1)
-    state = _CheckState(initial_state, lambda: in_check)
+    state = _CheckState(initial_state)
 
     def tool(toolkit_name, function_name, /, **arguments):
-        if not in_check: raise RuntimeError("tool() is not allowed during module load; call tool() inside check().")
+        if not in_check: raise RuntimeError(_MODULE_LOAD_TOOL_ERROR)
         return tools.call(toolkit_name, function_name, **arguments)
 
     def agent(*_args, **_kwargs):
-        raise RuntimeError(
-            "agent() is not allowed inside script_check triggers; "
-            "return a dict payload from check() to wake the target agent."
-        )
+        raise RuntimeError(_AGENT_ERROR)
 
     try:
         ns = {"__name__": "__script_check__", "tool": tool, "state": state, "agent": agent}
         exec(compile(source, "<script_check>", "exec"), ns)
         check_fn = ns.get("check")
         if not callable(check_fn): raise RuntimeError("script_check source must define a callable check() function.")
-        in_check = True
+        in_check = state._active = True
         try:
             result = check_fn()
         finally:
-            in_check = False
+            in_check = state._active = False
         if result is not None: _encode_json(result, "result", _MAX_RESULT_BYTES)
         body = {"result": result, "state": state.snapshot(), "state_changed": state.changed, "error": None}
         transport.request_json("POST", f"runs/{run_id}/check-result", body)
@@ -440,3 +460,4 @@ def _main():
 if __name__ == "__main__":
     _main()
 """
+)

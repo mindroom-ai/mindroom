@@ -122,8 +122,8 @@ class ScriptRunStore:
                         resource_profile, resource_requests_json, resource_limits_json,
                         max_tool_calls_per_minute, max_runtime_seconds, state, created_at,
                         started_at, finished_at, exit_code, error, output,
-                        cancel_requested_at, cancellation_reason, workflow_run_id, script_check_rule_uid
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        cancel_requested_at, cancellation_reason, workflow_run_id, script_check_rule_uid, runtime
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     _run_values(run),
                 )
@@ -595,7 +595,8 @@ _SCHEMA_STATEMENTS = (
                     cancel_requested_at TEXT,
                     cancellation_reason TEXT,
                     workflow_run_id TEXT,
-                    script_check_rule_uid TEXT
+                    script_check_rule_uid TEXT,
+                    runtime TEXT NOT NULL DEFAULT 'process'
                 )
                 """,
     """
@@ -694,11 +695,16 @@ def _run_values(run: ScriptRunRecord) -> tuple[object, ...]:
         run.cancellation_reason,
         run.workflow_run_id,
         run.script_check_rule_uid,
+        run.runtime,
     )
 
 
 def _run_from_row(row: sqlite3.Row) -> ScriptRunRecord:
     execution_identity = json.loads(str(row["execution_identity_json"]))
+    runtime = row["runtime"]
+    if runtime not in ("process", "monty"):
+        msg = f"Unknown script run runtime: {runtime!r}"
+        raise ScriptRunStoreError(msg)
     return ScriptRunRecord(
         run_id=str(row["run_id"]),
         agent_name=str(row["agent_name"]),
@@ -719,6 +725,7 @@ def _run_from_row(row: sqlite3.Row) -> ScriptRunRecord:
         script_check_rule_uid=_nullable_string(row["script_check_rule_uid"]),
         name=_nullable_string(row["name"]),
         local_unsafe=bool(row["local_unsafe"]),
+        runtime=runtime,
         resource_profile=_nullable_string(row["resource_profile"]),
         resource_requests=cast("dict[str, str]", json.loads(str(row["resource_requests_json"]))),
         resource_limits=cast("dict[str, str]", json.loads(str(row["resource_limits_json"]))),

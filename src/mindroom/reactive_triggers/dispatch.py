@@ -192,7 +192,7 @@ async def _check_script_check_source_access(
         runtime_paths,
         source.agent,
         owner_user_id=rule.owner_user_id,
-        require_placement=True,
+        require_placement=source.requires_placement,
     ):
         return DispatchResult(status="skipped", reason=failure.code)
     room_state = await _resolve_source_room_state(

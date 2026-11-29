@@ -3032,6 +3032,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.script_gateway"
 depends_on = [
+    "mindroom.script_runs.launch_contract",
     "mindroom.api.listener",
     "mindroom.api.agent_cli",
     "mindroom.api.workflow_gateway",
@@ -5247,6 +5248,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.orchestration.script_checks"
 depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.reactive_triggers.monty_check",
     "mindroom.matrix.room_reconciliation",
     "mindroom.reactive_triggers.models",
     "mindroom.reactive_triggers.script_check",
@@ -15138,6 +15141,20 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.reactive_triggers.monty_check"
+depends_on = [
+    "mindroom.monty_runtime",
+    "mindroom.script_runs.launch_contract",
+    "mindroom.script_sdk",
+    "mindroom.reactive_triggers.script_check",
+    "mindroom.script_runs.manager",
+    "mindroom.script_runs.models",
+    "mindroom.workers.backend",
+    "mindroom.workers.backend_kinds",
+]
+visibility = ["mindroom.custom_tools.triggers", "mindroom.orchestration.script_checks"]
+
+[[modules]]
 path = "mindroom.reactive_triggers.script_check_poller"
 depends_on = [
     "mindroom.reactive_triggers.models",
@@ -15185,6 +15202,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.triggers"
 depends_on = [
+    "mindroom.reactive_triggers.monty_check",
     "mindroom.custom_tools.attachment_helpers",
     "mindroom.entity_resolution",
     "mindroom.matrix.room_reconciliation",
@@ -17150,7 +17168,12 @@ depends_on = ["mindroom.tool_system.authoring", "mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.custom_tools.python_sandbox"
-depends_on = ["mindroom.tool_system.authoring", "mindroom.tool_system.tool_function"]
+depends_on = ["mindroom.monty_runtime", "mindroom.tool_system.authoring", "mindroom.tool_system.tool_function"]
+
+[[modules]]
+path = "mindroom.monty_runtime"
+depends_on = []
+visibility = ["mindroom.custom_tools.python_sandbox", "mindroom.reactive_triggers.monty_check"]
 
 [[modules]]
 path = "mindroom.custom_tools.react"

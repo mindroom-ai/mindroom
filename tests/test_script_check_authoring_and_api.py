@@ -51,6 +51,7 @@ from mindroom.reactive_triggers.models import (
     TriggerEvent,
     TriggerTargetSpec,
 )
+from mindroom.reactive_triggers.monty_check import MontyScriptCheckError, _probe_monty_script_check_source
 from mindroom.reactive_triggers.script_check import check_script_check_access
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.router.relay import _router_handoff_extra_content
@@ -115,6 +116,7 @@ def _make_ctx(
     worker_placement_mode: bool = False,
     extra_agents: dict[str, dict[str, Any]] | None = None,
     extra_env: dict[str, str] | None = None,
+    script_check_runtime: str = "worker",
     **ctx_kwargs: object,
 ) -> tuple[ToolRuntimeContext, MagicMock]:
     storage = tmp_path / "data"
@@ -166,7 +168,11 @@ def _make_ctx(
                     },
                 },
                 "administrators": [_OTHER],
-                "external_trigger_policy": {"enabled": True, "admin_users": [_OTHER]},
+                "external_trigger_policy": {
+                    "enabled": True,
+                    "admin_users": [_OTHER],
+                    "script_check_runtime": script_check_runtime,
+                },
             },
         ),
         paths,
@@ -1112,3 +1118,79 @@ async def test_unsupported_worker_backend_rejected_at_create_and_reenable(tmp_pa
         tid = created["trigger"]["trigger_id"]
         assert (await _call(tool, ctx_ok, action="set_enabled", trigger_id=tid, enabled=False))["status"] == "ok"
         assert (await _call(tool, ctx_ok, action="set_enabled", trigger_id=tid, enabled=True))["status"] == "ok"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("setting", "dedicated", "allow_local", "source", "expected"),
+    [
+        ("auto", False, False, "poll_tool = tool\n" + _SRC, "monty"),
+        ("auto", True, False, _SRC, "worker"),
+        ("monty", True, False, _SRC, "monty"),
+        ("worker", False, False, _SRC, "Route this agent to a worker"),
+        ("worker", True, False, _SRC, "worker"),
+        ("auto", False, True, "import socket\n" + _SRC, "worker"),
+        ("auto", False, False, "import socket\n" + _SRC, "No module named 'socket'"),
+        ("monty", False, True, "def check():\n    seen = {}\n    del seen['a']\n", "'del' statement"),
+        ("monty", False, True, "tool('feed', 'read')\n" + _SRC, "tool() is not allowed during module load"),
+        ("monty", False, True, "state.set('x', True)\n" + _SRC, "state mutations are not allowed during module load"),
+    ],
+)
+async def test_watch_script_runtime_selection(
+    tmp_path: Path,
+    setting: str,
+    dedicated: bool,
+    allow_local: bool,
+    source: str,
+    expected: str,
+) -> None:
+    """Authoring alone selects the runtime, and the stored rule retains it on enable."""
+    pytest.importorskip("pydantic_monty")
+    ctx, _ = _make_ctx(
+        tmp_path,
+        allow_local=allow_local,
+        worker_placement_mode=dedicated,
+        script_check_runtime=setting,
+    )
+    tool = TriggersTools()
+    result = await _call(tool, ctx, action="watch_script", trigger_id="check", prompt="Notify", source=source)
+    store = ReactiveTriggerStore(ctx.runtime_paths)
+    if expected not in {"monty", "worker"}:
+        assert result["status"] == "error"
+        assert expected in result["message"]
+        assert store.list_triggers(include_disabled=True) == []
+        return
+    assert result["status"] == "ok", result
+    assert result["trigger"]["source"]["runtime"] == expected
+    assert store.get_trigger("check").source.runtime == expected
+    if expected == "monty" and not dedicated:
+        assert (await _call(tool, ctx, action="set_enabled", trigger_id="check", enabled=False))["status"] == "ok"
+        assert _patch_room_trigger(ctx, "check", enabled=True).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_watch_script_auto_honors_local_execution_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Docker configuration does not prevent Monty when local mode overrides placement."""
+    pytest.importorskip("pydantic_monty")
+    monkeypatch.setattr(script_manager_module, "background_script_supervision_supported", lambda: False)
+    ctx, _ = _make_ctx(
+        tmp_path,
+        worker_placement_mode=True,
+        allow_local=False,
+        extra_env={"MINDROOM_SANDBOX_EXECUTION_MODE": "local"},
+        script_check_runtime="auto",
+    )
+    result = await _call(TriggersTools(), ctx, action="watch_script", prompt="Notify", source=_SRC)
+    assert result["status"] == "ok", result
+    assert result["trigger"]["source"]["runtime"] == "monty"
+
+
+@pytest.mark.asyncio
+async def test_monty_authoring_probe_reports_module_load_timeout() -> None:
+    """A module-load deadline is explained without launching an actual tick."""
+    pytest.importorskip("pydantic_monty")
+    with pytest.raises(MontyScriptCheckError, match="exceeded its time limit during module load"):
+        await _probe_monty_script_check_source("while True: pass\n" + _SRC, timeout_seconds=1)

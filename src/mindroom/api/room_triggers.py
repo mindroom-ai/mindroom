@@ -220,7 +220,12 @@ async def update_room_trigger(
                 "Watched thread tags could not be read; try again.",
             )
         elif isinstance(source, ScriptCheckSourceSpec) and (
-            failure := check_script_check_access(config, runtime_paths, source.agent)
+            failure := check_script_check_access(
+                config,
+                runtime_paths,
+                source.agent,
+                require_placement=source.requires_placement,
+            )
         ):
             raise HTTPException(409 if failure.category == "placement" else 403, failure.message)
 

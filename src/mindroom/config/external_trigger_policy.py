@@ -468,6 +468,10 @@ class ExternalTriggerPolicyConfig(BaseModel):
     min_github_pr_poll_interval_seconds: int = Field(default=60, ge=30, le=3600, description="Min PR poll interval (s)")
     max_github_pr_watches_per_owner: int = Field(default=20, ge=1, le=200, description="Max github_pr watches/owner")
     script_check_enabled: bool = Field(default=True, description="Enable scheduled script_check triggers")
+    script_check_runtime: Literal["auto", "monty", "worker"] = Field(
+        default="auto",
+        description="Runtime for new scheduled script checks",
+    )
     min_script_check_poll_interval_seconds: int = Field(
         default=60,
         ge=30,
