@@ -79,7 +79,8 @@ def minimal_system_message(
             "Bash starts in your workspace.",
             *guidance,
             "Other tools and full agent context: mindroom-agent --help; "
-            "call a tool with `mindroom-agent tools call TOOLKIT[.FUNCTION] '<json>'`.",
+            "call a tool with `mindroom-agent tools call TOOLKIT.FUNCTION '<json>'` "
+            "or batch in Python with `mindroom-agent python`.",
             roster,
             runtime_context,
             *instructions,

@@ -117,7 +117,10 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     read.add_argument("--offset", type=int, default=0)
     read.add_argument("--limit", type=int, default=8000)
     _add_workers_run(groups)
-    groups.add_parser("python", help="Run Python with inline MindRoom tool helpers").set_defaults(action=None)
+    groups.add_parser(
+        "python",
+        help="run Python with tool(), foreach(), parallel(), and large raw results",
+    ).set_defaults(action=None)
     args = parser.parse_args(argv)
     if args.group == "workers":
         _select_worker_command(parser, args, worker_command)
