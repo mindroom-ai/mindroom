@@ -86,12 +86,12 @@ from mindroom.reactive_triggers.models import (
     TriggerTargetSpec,
     generate_trigger_id,
 )
+from mindroom.reactive_triggers.monty_check import resolve_script_check_source
 from mindroom.reactive_triggers.script_check import (
     build_script_check_dry_run_event,
     check_script_check_access,
     clamp_script_check_poll_interval,
     script_check_health_summary,
-    validate_script_check_source,
 )
 from mindroom.reactive_triggers.store import (
     ReactiveTriggerDuplicateError,
@@ -1168,8 +1168,12 @@ class TriggersTools(Toolkit):
             args["poll_interval_seconds"],
             min_seconds=policy.min_script_check_poll_interval_seconds,
         )
-        source_bytes = await script_manager.resolve_source(context, source=args["source"], path=args["path"])
-        source_text, digest = validate_script_check_source(source_bytes)
+        source_text, digest, runtime = await resolve_script_check_source(
+            context.config,
+            context.runtime_paths,
+            context.agent_name,
+            partial(script_manager.resolve_source, context, source=args["source"], path=args["path"]),
+        )
         current_room_id = resolve_room_id(context.room_id, context.runtime_paths)
         current_thread_id = context.resolved_thread_id or context.thread_id
         target = await self._resolve_reactive_target(
@@ -1183,6 +1187,7 @@ class TriggersTools(Toolkit):
             agent=context.agent_name,
             room_id=current_room_id,
             source_digest=digest,
+            runtime=runtime,
             poll_interval_seconds=poll_s,
         )
         identity_json = {**serialize_tool_execution_identity(context.execution_identity), "room_id": current_room_id}
@@ -2858,7 +2863,12 @@ async def _read_initial_room_cursor(
 
 
 def _require_script_check_authoring(context: ToolRuntimeContext) -> ScriptRunManager:
-    if failure := check_script_check_access(context.config, context.runtime_paths, context.agent_name):
+    if failure := check_script_check_access(
+        context.config,
+        context.runtime_paths,
+        context.agent_name,
+        require_placement=False,
+    ):
         raise ReactiveTriggerStoreError(failure.message)
     if (
         is_automation_source_kind(context.source_kind)
@@ -2900,5 +2910,10 @@ def _require_script_check_authoring(context: ToolRuntimeContext) -> ScriptRunMan
 
 
 def _require_script_check_reenable(context: ToolRuntimeContext, source: ScriptCheckSourceSpec) -> None:
-    if failure := check_script_check_access(context.config, context.runtime_paths, source.agent):
+    if failure := check_script_check_access(
+        context.config,
+        context.runtime_paths,
+        source.agent,
+        require_placement=source.runtime == "worker",
+    ):
         raise ReactiveTriggerStoreError(failure.message)

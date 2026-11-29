@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import json
 import socket
+import sqlite3
 import sys
 import time
 from contextlib import asynccontextmanager, closing
@@ -71,6 +72,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
+    from mindroom.reactive_triggers.models import ScriptCheckRuntime
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 _OWNER = "@alice:example.org"
@@ -140,13 +142,13 @@ class _SimpleResolver:
 
     def resolve_worker_authority(
         self,
-        _run: ScriptRunRecord,
+        run: ScriptRunRecord,
         *,
         context: ToolRuntimeContext,
     ) -> ScriptRuntimeWorkerAuthority:
         return ScriptRuntimeWorkerAuthority(
             worker_id=None,
-            local_unsafe=True,
+            local_unsafe=run.local_unsafe,
             worker_target=context.resolve_worker_target(),
         )
 
@@ -197,12 +199,14 @@ def _create_run(
 class _FeedToolkit(Toolkit):
     def __init__(self, items: list[str]) -> None:
         self.items = items
+        self.reads = 0
         super().__init__(name="feed", tools=[self.fetch_items, self.confirm_op, self.flaky_op])
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
         return replace(function, gate=ToolGate.CONFIRM) if function.name == "confirm_op" else function
 
     def fetch_items(self) -> str:
+        self.reads += 1
         return json.dumps({"items": list(self.items)})
 
     def confirm_op(self) -> str:
@@ -259,34 +263,34 @@ async def _live_harness(
     policy: dict[str, Any] | None = None,
     tool_approval: dict[str, Any] | None = None,
     hook_registry: HookRegistry | None = None,
+    runtime: ScriptCheckRuntime = "worker",
 ) -> AsyncIterator[SimpleNamespace]:
+    if runtime == "monty":
+        pytest.importorskip("pydantic_monty")
     ctx = _script_ctx(
         tmp_path,
         tools=tools,
         policy=policy,
         tool_approval=tool_approval,
         hook_registry=hook_registry,
-        allow_local=True,
+        allow_local=runtime == "worker",
     )
     send_log: list[dict[str, Any]] = []
     bot, memberships = _FakeBot(ctx, send_log=send_log), AgentReplyMembershipIndex()
     script_store, resolver = ScriptRunStore(ctx.runtime_paths), _SimpleResolver(ctx)
     broker = ScriptToolBroker(store=script_store, runtime_resolver=resolver)
     broker.open_call_admission()
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = int(probe.getsockname()[1])
-    listener_paths = resolve_primary_runtime_paths(
-        config_path=ctx.runtime_paths.config_path,
-        storage_path=ctx.runtime_paths.storage_root,
-        process_env={**ctx.runtime_paths.process_env, "MINDROOM_SCRIPT_GATEWAY_PORT": str(port)},
-    )
+    port = None
+    if runtime == "worker":
+        with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = int(probe.getsockname()[1])
     manager = ScriptRunManager(
         store=script_store,
         broker=broker,
         worker_client=ScriptWorkerClient(),
         worker_backend=None,
-        gateway_url=f"http://127.0.0.1:{port}/api/script-gateway",
+        gateway_url=None if port is None else f"http://127.0.0.1:{port}/api/script-gateway",
     )
     trig_store = ReactiveTriggerStore(ctx.runtime_paths)
     runner = build_script_check_tick_runner(
@@ -304,6 +308,29 @@ async def _live_harness(
         store=trig_store,
         script_check_runner=runner,
     )
+    harness = SimpleNamespace(
+        ctx=ctx,
+        bot=bot,
+        send_log=send_log,
+        script_store=script_store,
+        trig_store=trig_store,
+        resolver=resolver,
+        broker=broker,
+        manager=manager,
+        runner=runner,
+        service=service,
+    )
+    if port is None:
+        try:
+            yield harness
+        finally:
+            await service.stop()
+        return
+    listener_paths = resolve_primary_runtime_paths(
+        config_path=ctx.runtime_paths.config_path,
+        storage_path=ctx.runtime_paths.storage_root,
+        process_env={**ctx.runtime_paths.process_env, "MINDROOM_SCRIPT_GATEWAY_PORT": str(port)},
+    )
     supervisor = _ShellSupervisorManager()
     socket_path = supervisor.ensure()
     try:
@@ -319,18 +346,7 @@ async def _live_harness(
                 agent_cli_registry=None,
                 workflow_engine=None,
             ):
-                yield SimpleNamespace(
-                    ctx=ctx,
-                    bot=bot,
-                    send_log=send_log,
-                    script_store=script_store,
-                    trig_store=trig_store,
-                    resolver=resolver,
-                    broker=broker,
-                    manager=manager,
-                    runner=runner,
-                    service=service,
-                )
+                yield harness
     finally:
         await service.stop()
         supervisor.shutdown()
@@ -343,6 +359,7 @@ def _create_live_rule(
     *,
     triage: TriageSpec | None = None,
     reopen_on_fire: bool = False,
+    runtime: ScriptCheckRuntime = "worker",
 ) -> ReactiveTriggerRecord:
     rule = ReactiveTriggerRecord(
         trigger_id=tid,
@@ -352,6 +369,7 @@ def _create_live_rule(
             room_id=_ROOM,
             source_digest=hashlib.sha256(src.encode()).hexdigest(),
             poll_interval_seconds=60,
+            runtime=runtime,
         ),
         triage=triage,
         target=TriggerTargetSpec(
@@ -373,6 +391,16 @@ def _create_live_rule(
         updated_at=1000.0,
     )
     return h.trig_store.create_trigger(rule, initial_script_check_checkpoint=cp)
+
+
+def test_legacy_script_run_rows_default_to_process_runtime(tmp_path: Path) -> None:
+    """Loading an existing database adds runtime without changing a process-backed tick."""
+    ctx = _script_ctx(tmp_path, tools=["triggers", "script"])
+    store = ScriptRunStore(ctx.runtime_paths)
+    run, _ = _create_run(store, ctx, f"script-{'1' * 32}", sc_uid="old-watch")
+    with closing(sqlite3.connect(store.database_path)) as conn:
+        conn.execute("ALTER TABLE script_runs DROP COLUMN runtime")
+    assert ScriptRunStore(ctx.runtime_paths).get_run(run.run_id) == run
 
 
 @pytest.mark.asyncio
@@ -953,15 +981,135 @@ async def test_reconcile_pass_skips_active_runner_owned_script_check_runs(tmp_pa
     assert reconciled_ids == {r_orphan.run_id, r_finished.run_id, r_expired.run_id}
 
 
-@_LINUX_ONLY
 @pytest.mark.asyncio
-async def test_script_check_denied_tool_call_cannot_commit_state_or_fire(tmp_path: Path) -> None:
+async def test_monty_check_delivers_on_change_without_a_worker(tmp_path: Path) -> None:
+    """Exercise actual Monty and broker calls, state persistence, and source-room delivery."""
+    items = ["a"]
+    feed = _FeedToolkit(items)
+    source = """\
+import json
+
+def check():
+    items = json.loads(tool("feed", "fetch_items"))["items"]
+    previous = state.get("seen")
+    state.set("seen", items)
+    if previous is None or items == previous:
+        return None
+    return {"title": "Items changed", "data": {"items": items}}
+"""
+    with registered_toolkit("feed", lambda: feed):
+        async with _live_harness(tmp_path, tools=["triggers", "script", "feed"], runtime="monty") as h:
+            rule = _create_live_rule(h, "sc_change", source, runtime="monty")
+            assert await h.service.poll_script_checks_once() == 0
+            first = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+            assert first.state == {"seen": ["a"]}
+            assert feed.reads == 1
+
+            items.append("b")
+            h.trig_store.upsert_script_check_checkpoint(rule.trigger_id, first.model_copy(update={"next_poll_at": 0.0}))
+            assert await h.service.poll_script_checks_once() == 1
+            await h.service.drain_due_firings_once()
+            assert len(h.send_log) == 1
+            assert h.trig_store.get_script_check_checkpoint(rule.trigger_id).state == {"seen": ["a", "b"]}
+            assert feed.reads == 2
+
+            h.trig_store.delete_trigger(rule.trigger_id)
+            _create_live_rule(
+                h,
+                "sc_broken",
+                source.replace('    previous = state.get("seen")', '    raise RuntimeError("oops")'),
+                runtime="monty",
+            )
+            with patch.object(ScriptRunManager, "run", new_callable=AsyncMock) as worker_launch:
+                assert await h.service.poll_script_checks_once() == 0
+            worker_launch.assert_not_called()
+            assert feed.reads == 3  # The successful host call still happened once despite the guest error.
+            broken = h.trig_store.get_script_check_checkpoint("sc_broken")
+            assert (broken.state, broken.last_error_code) == ({}, "script_error")
+
+
+@pytest.mark.asyncio
+async def test_monty_disallows_agent_and_os_calls_and_non_json_arguments(tmp_path: Path) -> None:
+    """Disallowed guest calls cannot bypass the broker or read host files."""
+    source = """\
+from pathlib import Path
+
+def check():
+    try:
+        agent("coder", "not allowed")
+    except RuntimeError as exc:
+        state.set("agent", str(exc))
+    try:
+        Path("/not-mounted.txt").read_text()
+    except PermissionError:
+        state.set("os_denied", True)
+    try:
+        tool("feed", "fetch_items", extra={"limit": float("nan")})
+    except RuntimeError:
+        state.set("bad_arguments", True)
+    try:
+        unknown_host_function()
+    except NameError:
+        state.set("unknown_denied", True)
+"""
+    feed = _FeedToolkit([])
+    with registered_toolkit("feed", lambda: feed):
+        async with _live_harness(tmp_path, tools=["triggers", "script", "feed"], runtime="monty") as h:
+            rule = _create_live_rule(h, "sc_sandbox", source, runtime="monty")
+            assert await h.service.poll_script_checks_once() == 0
+            cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+            assert cp.last_error_code is None
+            assert "agent() is not allowed inside script_check triggers" in cp.state["agent"]
+            assert cp.state["os_denied"] is True
+            assert cp.state["bad_arguments"] is True
+            assert cp.state["unknown_denied"] is True
+            assert feed.reads == 0
+
+
+@pytest.mark.asyncio
+async def test_monty_tick_reports_missing_optional_extra(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An environment change never silently replaces a saved Monty tick with a process launch."""
+    async with _live_harness(tmp_path, tools=["triggers", "script"], runtime="monty") as h:
+        monkeypatch.setitem(sys.modules, "pydantic_monty", None)
+        rule = _create_live_rule(h, "sc_missing", _SRC, runtime="monty")
+        assert await h.service.poll_script_checks_once() == 0
+        assert h.trig_store.get_script_check_checkpoint(rule.trigger_id).last_error_code == "monty_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_monty_caught_confirmation_refusal_still_blocks_the_tick(tmp_path: Path) -> None:
+    """A caught confirmation refusal cannot commit guest state or wake the target."""
+    source = """\
+def check():
+    try:
+        tool("feed", "confirm_op")
+    except RuntimeError:
+        state.set("caught", True)
+        return {"would_fire": True}
+"""
+    with registered_toolkit("feed", lambda: _FeedToolkit([])):
+        async with _live_harness(tmp_path, tools=["triggers", "script", "feed"], runtime="monty") as h:
+            rule = _create_live_rule(h, "sc_confirm", source, runtime="monty")
+            assert await h.service.poll_script_checks_once() == 0
+            cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+            assert (cp.state, cp.last_error_code) == ({}, "approval_required")
+            assert h.resolver.approval_requests == 0
+            assert h.trig_store.list_firings(trigger_id=rule.trigger_id) == []
+
+
+@pytest.mark.parametrize("runtime", [pytest.param("worker", marks=_LINUX_ONLY), "monty"])
+@pytest.mark.asyncio
+async def test_script_check_denied_tool_call_cannot_commit_state_or_fire(
+    tmp_path: Path,
+    runtime: ScriptCheckRuntime,
+) -> None:
     """Astra fresh #1: catching a policy-denied tool() error cannot persist state mutations or fire an event."""
     with registered_toolkit("feed", lambda: _FeedToolkit(["a", "b"])):
         async with _live_harness(
             tmp_path,
             tools=["triggers", "script", "feed", "calculator"],
             policy={"script_check_allowed_tools": ["calculator"]},
+            runtime=runtime,
         ) as h:
             for tid, denied_call in (
                 ("sc_excluded", "tool('feed', 'fetch_items')"),
@@ -976,7 +1124,7 @@ async def test_script_check_denied_tool_call_cannot_commit_state_or_fire(tmp_pat
                     "    state.set('dirty', 1)\n"
                     "    return {'title': 'Bypass attempt', 'data': {'dirty': True}}\n"
                 )
-                _create_live_rule(h, tid, src)
+                _create_live_rule(h, tid, src, runtime=runtime)
                 assert await h.service.poll_script_checks_once() == 0
                 cp = h.trig_store.get_script_check_checkpoint(tid)
                 assert cp is not None

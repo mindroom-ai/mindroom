@@ -2857,6 +2857,17 @@
           "title": "Script Check Enabled",
           "type": "boolean"
         },
+        "script_check_runtime": {
+          "default": "auto",
+          "description": "Runtime for new scheduled script checks",
+          "enum": [
+            "auto",
+            "monty",
+            "worker"
+          ],
+          "title": "Script Check Runtime",
+          "type": "string"
+        },
         "min_script_check_poll_interval_seconds": {
           "default": 60,
           "description": "Min script_check poll (s)",
@@ -6950,6 +6961,7 @@
         "min_github_pr_poll_interval_seconds": 60,
         "max_github_pr_watches_per_owner": 20,
         "script_check_enabled": true,
+        "script_check_runtime": "auto",
         "min_script_check_poll_interval_seconds": 60,
         "max_script_checks_per_owner": 10,
         "script_check_timeout_seconds": 30,

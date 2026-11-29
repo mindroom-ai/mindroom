@@ -122,8 +122,8 @@ class ScriptRunStore:
                         resource_profile, resource_requests_json, resource_limits_json,
                         max_tool_calls_per_minute, max_runtime_seconds, state, created_at,
                         started_at, finished_at, exit_code, error, output,
-                        cancel_requested_at, cancellation_reason, workflow_run_id, script_check_rule_uid
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        cancel_requested_at, cancellation_reason, workflow_run_id, script_check_rule_uid, runtime
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     _run_values(run),
                 )
@@ -538,6 +538,13 @@ class ScriptRunStore:
             for statement in _SCHEMA_STATEMENTS:
                 connection.execute(statement)
             migrate_legacy_script_run_columns(connection)
+            # LEGACY_COMPAT: Existing run rows have no runtime column.
+            # Legacy format: A script_runs table from before the Monty tick runner.
+            # Last legacy release: v2026.11.739 at this base; new rows have an explicit runtime.
+            # Handling: Add the column with the original process runtime as its default.
+            # Coverage: tests/test_script_check_execution.py::test_legacy_script_run_rows_default_to_process_runtime.
+            if not any(row["name"] == "runtime" for row in connection.execute("PRAGMA table_info(script_runs)")):
+                connection.execute("ALTER TABLE script_runs ADD COLUMN runtime TEXT NOT NULL DEFAULT 'process'")
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -595,7 +602,8 @@ _SCHEMA_STATEMENTS = (
                     cancel_requested_at TEXT,
                     cancellation_reason TEXT,
                     workflow_run_id TEXT,
-                    script_check_rule_uid TEXT
+                    script_check_rule_uid TEXT,
+                    runtime TEXT NOT NULL DEFAULT 'process'
                 )
                 """,
     """
@@ -694,6 +702,7 @@ def _run_values(run: ScriptRunRecord) -> tuple[object, ...]:
         run.cancellation_reason,
         run.workflow_run_id,
         run.script_check_rule_uid,
+        run.runtime,
     )
 
 
@@ -719,6 +728,7 @@ def _run_from_row(row: sqlite3.Row) -> ScriptRunRecord:
         script_check_rule_uid=_nullable_string(row["script_check_rule_uid"]),
         name=_nullable_string(row["name"]),
         local_unsafe=bool(row["local_unsafe"]),
+        runtime="monty" if row["runtime"] == "monty" else "process",
         resource_profile=_nullable_string(row["resource_profile"]),
         resource_requests=cast("dict[str, str]", json.loads(str(row["resource_requests_json"]))),
         resource_limits=cast("dict[str, str]", json.loads(str(row["resource_limits_json"]))),

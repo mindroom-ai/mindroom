@@ -436,7 +436,13 @@ class ScriptToolBroker:
         matches = hmac.compare_digest(expected_hash, token_hash)
         if run is not None and matches and not run.accepts_calls and run.run_kind == "workflow":
             raise WorkflowAttemptRevokedError(_CALL_UNAVAILABLE)
-        if run is None or not matches or not run.accepts_calls or not self._live_authorization(run):
+        if (
+            run is None
+            or run.runtime == "monty"
+            or not matches
+            or not run.accepts_calls
+            or not self._live_authorization(run)
+        ):
             raise ScriptBrokerAuthenticationError(_CALL_UNAVAILABLE)
         return run
 
@@ -510,14 +516,34 @@ class ScriptToolBroker:
         # The call's task is created in here and keeps the context it is created in.
         token = _WORKFLOW_CALL.set(_WorkflowCall(waits=waits, gate_only=gate_only))
         try:
-            await run_coroutine_until_complete(
-                self._accept_prepared_call(request, authorization=None, authenticated=True),
-            )
+            return await self._execute_trusted_call(request)
         finally:
             _WORKFLOW_CALL.reset(token)
-        task = self._tasks.get((run.run_id, call_id))
+
+    async def execute_for_script_check(
+        self,
+        run: ScriptRunRecord,
+        *,
+        call_id: str,
+        grant: ScriptToolGrant,
+        arguments: dict[str, object],
+    ) -> ScriptCallRecord:
+        """Broker an in-process Monty request with the same live grants and sticky denials as worker ticks."""
+        if run.runtime != "monty" or not self.has_active_check_tick(run.run_id):
+            raise ScriptBrokerAuthenticationError(_CALL_UNAVAILABLE)
+        try:
+            return await self._execute_trusted_call(ScriptToolCallRequest(run.run_id, call_id, grant, arguments))
+        except (ScriptCapabilityError, ScriptBrokerAuthenticationError):
+            self._mark_script_check_tool_denied(run.run_id)
+            raise
+
+    async def _execute_trusted_call(self, request: ScriptToolCallRequest) -> ScriptCallRecord:
+        await run_coroutine_until_complete(
+            self._accept_prepared_call(request, authorization=None, authenticated=True),
+        )
+        task = self._tasks.get((request.run_id, request.call_id))
         if task is None:
-            return await asyncio.to_thread(self.get_call, run.run_id, call_id)
+            return await asyncio.to_thread(self.get_call, request.run_id, request.call_id)
         # The call stays the broker's: a caller that is cancelled must not stop a tool mid-effect.
         return await asyncio.shield(task)
 
@@ -999,7 +1025,7 @@ def _validate_resolved_authority(
     ).worker_target
     expected_durable_worker_key = (
         None
-        if run.local_unsafe or expected_process_worker_target.worker_key is None
+        if run.runtime == "monty" or run.local_unsafe or expected_process_worker_target.worker_key is None
         else script_worker_key_for_run(expected_process_worker_target.worker_key, run.run_id)
     )
     if run.worker_key != expected_durable_worker_key:

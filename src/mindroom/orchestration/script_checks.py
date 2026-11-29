@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import time
 import uuid
 from collections.abc import Callable, Mapping
@@ -11,10 +12,16 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_agent_reply_in_room
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.logging_config import get_logger
 from mindroom.matrix.room_reconciliation import read_room_state
 from mindroom.message_target import MessageTarget
 from mindroom.reactive_triggers.models import ReactiveTriggerRecord, ScriptCheckCheckpoint, ScriptCheckSourceSpec
+from mindroom.reactive_triggers.monty_check import (
+    MontyScriptCheckError,
+    MontyScriptCheckUnavailableError,
+    run_monty_script_check,
+)
 from mindroom.reactive_triggers.script_check import (
     SCRIPT_CHECK_BOOTSTRAP_SOURCE,
     check_script_check_access,
@@ -29,8 +36,12 @@ from mindroom.script_runs.reasons import (
     PROCESS_EXIT_OBSERVED,
     RUNTIME_SHUTDOWN,
 )
-from mindroom.script_runs.store import ScriptRunNotFoundError, ScriptRunStoreError
-from mindroom.tool_system.worker_routing import ToolExecutionIdentity, parse_tool_execution_identity_payload
+from mindroom.script_runs.store import ScriptRunNotFoundError, ScriptRunStoreError, mint_script_capability
+from mindroom.tool_system.worker_routing import (
+    ToolExecutionIdentity,
+    parse_tool_execution_identity_payload,
+    serialize_tool_execution_identity,
+)
 
 if TYPE_CHECKING:
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
@@ -323,7 +334,7 @@ class _ScriptCheckRunner:
             self.runtime_paths,
             source_spec.agent,
             owner_user_id=rule.owner_user_id,
-            require_placement=True,
+            require_placement=source_spec.runtime == "worker",
         ):
             return ScriptCheckTickOutcome(status="unauthorized", error_code=failure.code)
         manager, agent_bot = self.manager_provider(), self.bots().get(source_spec.agent)
@@ -333,6 +344,44 @@ class _ScriptCheckRunner:
             return room_err
         rebuilt = self._rebuild_context(rule, parsed, agent_bot, run_id)
         return rebuilt if isinstance(rebuilt, ScriptCheckTickOutcome) else (manager, rebuilt, source_spec)
+
+    async def _run_monty_tick(
+        self,
+        manager: ScriptRunManager,
+        run: ScriptRunRecord,
+        slot: ScriptCheckTickSlot,
+    ) -> ScriptCheckTickOutcome:
+        run_id = run.run_id
+        if hashlib.sha256(slot.source.encode("utf-8")).hexdigest() != run.source_digest:
+            return ScriptCheckTickOutcome(status="error", run_id=run_id, error_code="script_error")
+        try:
+            await run_coroutine_until_complete(asyncio.to_thread(manager.store.create_run, run))
+            try:
+                output = await run_monty_script_check(run, slot.source, slot.initial_state, self.broker)
+            except MontyScriptCheckUnavailableError:
+                return ScriptCheckTickOutcome(status="error", run_id=run_id, error_code="monty_unavailable")
+            except MontyScriptCheckError as exc:
+                slot.error = str(exc)
+            else:
+                slot.result = output["result"]
+                slot.state = cast("dict[str, object]", output["state"])
+                slot.state_changed = output["state_changed"] is True
+            slot.submitted = True
+            final = await asyncio.to_thread(
+                manager.store.record_process_exit,
+                run_id,
+                exit_code=0 if slot.error is None else 1,
+                error=None,
+                output="",
+                cancellation_reason=PROCESS_EXIT_OBSERVED,
+            )
+            return _evaluate_outcome(run_id, slot, final, timed_out=False)
+        except TimeoutError:
+            return _evaluate_outcome(run_id, slot, None, timed_out=True)
+        finally:
+            # Revocation also cancels any broker call still running after the guest timeout or cancellation.
+            # For a recorded exit, reconciliation preserves the observed result instead.
+            self._schedule_cleanup(manager, run_id, reason=OWNER_CANCELLATION)
 
     async def _launch_tick(
         self,
@@ -420,6 +469,25 @@ class _ScriptCheckRunner:
             source_digest=source_spec.source_digest,
             initial_state=dict(checkpoint.state),
         ) as slot:
+            if source_spec.runtime == "monty":
+                return await self._run_monty_tick(
+                    manager,
+                    ScriptRunRecord(
+                        run_id=run_id,
+                        agent_name=context.agent_name,
+                        owner_user_id=context.requester_id,
+                        room_id=context.room_id,
+                        thread_root_event_id=context.resolved_thread_id,
+                        execution_identity=serialize_tool_execution_identity(context.execution_identity),
+                        source_digest=source_spec.source_digest,
+                        grants=(),
+                        token_hash=mint_script_capability()[1],
+                        script_check_rule_uid=rule.rule_uid,
+                        max_runtime_seconds=timeout_seconds,
+                        runtime="monty",
+                    ),
+                    slot,
+                )
             if launch_err := await self._launch_tick(manager, context, rule, run_id, timeout_seconds=timeout_seconds):
                 return launch_err
             try:

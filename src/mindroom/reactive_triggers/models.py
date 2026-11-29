@@ -13,6 +13,7 @@ TRIGGER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _GITHUB_REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SHA256_HEX_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
+ScriptCheckRuntime = Literal["monty", "worker"]
 SourceType = Literal["room_message", "thread_tag", "external_event", "github_pr", "script_check"]
 FiringStatus = Literal["pending", "triaged_no", "claimed", "delivered", "failed", "skipped"]
 DisabledReason = Literal["manual", "once_consumed", "pr_closed"]
@@ -190,6 +191,12 @@ class ScriptCheckSourceSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     source_type: Literal["script_check"] = "script_check"
+    # LEGACY_COMPAT: Older watch_script rules did not record a runtime.
+    # Legacy format: A script_check source without runtime.
+    # Last legacy release: v2026.11.739 at this base; new authors record a resolved runtime.
+    # Handling: Keep running existing checks on the process backend.
+    # Coverage: tests/test_script_check_execution.py (worker runner tests).
+    runtime: ScriptCheckRuntime = "worker"
     agent: str
     room_id: str
     source_digest: str
