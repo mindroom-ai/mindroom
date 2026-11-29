@@ -31,6 +31,23 @@ MODEL = {
 }
 
 
+def auto_metadata(*, enabled: bool) -> dict[str, object]:
+    """Return the runtime's typed wire shape for an account's Auto tiers."""
+    return {
+        "defaultTier": "balance",
+        "tiers": [
+            {
+                "id": tier,
+                "type": "auto",
+                "displayName": tier.capitalize(),
+                "description": f"Synthetic {tier} tier",
+                "status": {"enabled": tier == "balance" and enabled},
+            }
+            for tier in ("fast", "balance")
+        ],
+    }
+
+
 def _read() -> dict[str, Any] | None:
     header = sys.stdin.buffer.readline()
     if not header:
@@ -227,7 +244,10 @@ class Runtime:
                 if error := self.scenario.get("models_error"):
                     self.answer(request_id, error=error, code=403)
                 else:
-                    self.answer(request_id, result={"models": self.scenario.get("models", [MODEL])})
+                    catalog = {"models": self.scenario.get("models", [MODEL])}
+                    if "auto" in self.scenario:
+                        catalog["auto"] = self.scenario["auto"]
+                    self.answer(request_id, result=catalog)
             case "session.create":
                 self.session_id = params.get("sessionId", str(uuid4()))
                 self.last_event_id = None

@@ -2672,6 +2672,8 @@ models:
     id: gpt-5-mini
 ```
 
+Use `id: auto` for automatic model selection across Copilot plans, including GitHub Copilot Free, where individual named models may not be listed.
+
 Run `copilot login` as the user that runs MindRoom. Install the official SDK with `pip install 'mindroom[github_copilot]'`, or let MindRoom install it on first use if auto-install is enabled.
 MindRoom uses the SDK's cached or downloaded runtime unless `extra_kwargs.cli_path` or `COPILOT_CLI_PATH` points to a compatible executable (in that order).
 

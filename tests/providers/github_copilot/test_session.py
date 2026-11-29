@@ -8,14 +8,16 @@ from typing import TYPE_CHECKING, Unpack
 from unittest.mock import AsyncMock, Mock, create_autospec
 
 import pytest
-from copilot import CopilotClient, CopilotSession, GetAuthStatusResponse, JsonRpcError, Model, ModelCapabilities
+from copilot import CopilotClient, CopilotSession, GetAuthStatusResponse, JsonRpcError
 from copilot._jsonrpc import JsonRpcClient
+from copilot.rpc import ServerRpc
 
-from mindroom.llm.errors import AuthenticationFailed, ProviderError, ProviderUnavailable
+from mindroom.llm.errors import AuthenticationFailed, InvalidRequest, ProviderError, ProviderUnavailable
 from mindroom.llm.provider import ToolSpec
 from mindroom.providers import live_sessions
 from mindroom.providers.github_copilot import session
 from mindroom.providers.github_copilot.session import SESSIONS
+from tests.providers.github_copilot.fake_copilot import MODEL, auto_metadata
 
 if TYPE_CHECKING:
     from copilot import ClientGitHubOptions, CopilotClientMode, CreateSessionOptions, SpawnedStdioRuntimeConnection
@@ -37,6 +39,7 @@ class _Clients:
         self.modes: list[CopilotClientMode] = []
         self.use_login: list[bool | None] = []
         self.auth: GetAuthStatusResponse | Exception = GetAuthStatusResponse(True)
+        self.catalog: dict[str, object] = {"models": [{**MODEL, "id": _MODEL}]}
         self.metadata: list[dict[str, object]] | None = []
         self.rpcs: list[JsonRpcClient] = []
         self.created: list[CreateSessionOptions] = []
@@ -67,7 +70,7 @@ class _Clients:
             client.get_auth_status.side_effect = self.auth
         else:
             client.get_auth_status.return_value = self.auth
-        client.list_models.return_value = [Model(id=_MODEL, name="Fake Model", capabilities=ModelCapabilities())]
+        client.rpc = ServerRpc(rpc)
 
         def create(**options: Unpack[CreateSessionOptions]) -> CopilotSession:
             self.created.append(options)
@@ -79,7 +82,9 @@ class _Clients:
         return client
 
     def request(self, method: str, _params: dict[str, object]) -> dict[str, object]:
-        """Respond to real SDK option, inventory, and dead-session detach RPCs."""
+        """Respond to real SDK catalog, option, inventory, and dead-session detach RPCs."""
+        if method == "models.list":
+            return self.catalog
         if method == "session.tools.getCurrentMetadata":
             return {"tools": self.metadata}
         if method == "session.tools.initializeAndValidate":
@@ -254,15 +259,43 @@ async def test_preflight_isolates_auth_environment_without_creating_session(
         assert "XDG_CONFIG_HOME" not in runtime.env
 
 
-async def _preflight(root: Path, api_key: str | None = None) -> None:
+async def _preflight(root: Path, api_key: str | None = None, *, model: str = _MODEL) -> None:
     await SESSIONS.preflight(
         provider="github_copilot",
         storage_root=root,
-        model=_MODEL,
+        model=model,
         api_key=api_key,
         cli_path="fake-copilot",
         reasoning_effort=None,
     )
+
+
+@pytest.mark.parametrize(
+    ("model", "has_named_models", "auto_enabled", "error", "message"),
+    [
+        pytest.param("gpt-5.4", False, True, InvalidRequest, "Try model id 'auto'", id="auto-only"),
+        pytest.param("auto", False, None, AuthenticationFailed, "no available models", id="no-models-or-auto"),
+        pytest.param("auto", False, False, AuthenticationFailed, "no available models", id="only-disabled-auto"),
+        pytest.param("auto", True, None, InvalidRequest, "Model 'auto' is not available", id="named-without-auto"),
+        pytest.param("auto", True, False, InvalidRequest, "Model 'auto' is not available", id="named-auto-disabled"),
+    ],
+)
+async def test_preflight_rejects_models_unavailable_to_the_account(
+    tmp_path: Path,
+    clients: _Clients,
+    model: str,
+    has_named_models: bool,
+    auto_enabled: bool | None,
+    error: type[ProviderError],
+    message: str,
+) -> None:
+    """Distinguish an empty account catalog from an unavailable model choice."""
+    clients.catalog["models"] = [{**MODEL, "id": "gpt-5.4"}] if has_named_models else []
+    if auto_enabled is not None:
+        clients.catalog["auto"] = auto_metadata(enabled=auto_enabled)
+
+    with pytest.raises(error, match=message):
+        await _preflight(tmp_path, model=model)
 
 
 async def test_gh_cli_token_failure_is_classified_as_authentication_failure(tmp_path: Path, clients: _Clients) -> None:

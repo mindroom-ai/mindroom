@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from copilot import CopilotClient, JsonRpcError, ModelPolicyState, RuntimeConnection
+from copilot.rpc import ModelsListRequest
 
 from mindroom.llm.errors import AuthenticationFailed, InvalidRequest, ProviderError, ProviderUnavailable
 from mindroom.logging_config import get_logger
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
 
     from copilot import CopilotSession, SessionEvent
     from copilot._jsonrpc import JsonRpcClient
+    from copilot.rpc import ModelList
 
     from mindroom.llm.provider import ToolSpec
     from mindroom.providers.github_copilot.settings import GitHubCopilotEffort
@@ -193,7 +195,7 @@ async def _authenticate(client: CopilotClient, options: _LaunchOptions) -> None:
         raise AuthenticationFailed(msg, provider=options.provider, status_code=401)
     hint = _AUTH_HINT + (_GH_HINT if auth.auth_type == "gh-cli" else "")
     try:
-        models = await client.list_models()
+        catalog = await client.rpc.models.list(ModelsListRequest())
     except JsonRpcError as error:
         match = re.search(r"\b(401|403|unauthorized|not authorized)\b", error.message, re.IGNORECASE)
         if error.code not in {401, 403} and match is None:
@@ -201,12 +203,25 @@ async def _authenticate(client: CopilotClient, options: _LaunchOptions) -> None:
         status = 403 if error.code == 403 or (match and match[0] == "403") else 401
         msg = f"GitHub Copilot did not authorize model access. {hint}"
         raise AuthenticationFailed(msg, provider=options.provider, status_code=status) from None
-    if not models:
+    _validate_model_access(catalog, options, hint)
+
+
+def _validate_model_access(catalog: ModelList, options: _LaunchOptions, hint: str) -> None:
+    auto = catalog.auto
+    auto_enabled = auto is not None and any(tier.status.enabled for tier in auto.tiers)
+    if not catalog.models and not auto_enabled:
         msg = f"GitHub Copilot returned no available models. {hint}"
         raise AuthenticationFailed(msg, provider=options.provider, status_code=401)
-    model = next((model for model in models if model.id == options.model), None)
+    if options.model == "auto":
+        if auto_enabled:
+            return
+        msg = "Model 'auto' is not available for this GitHub Copilot account."
+        raise InvalidRequest(msg, provider=options.provider)
+    model = next((model for model in catalog.models if model.id == options.model), None)
     if model is None or (model.policy is not None and model.policy.state == ModelPolicyState.DISABLED):
         msg = f"Model {options.model!r} is not available for this GitHub Copilot account."
+        if not catalog.models:
+            msg += " Try model id 'auto'."
         raise InvalidRequest(msg, provider=options.provider)
     efforts = model.supported_reasoning_efforts
     supports = model.capabilities.supports

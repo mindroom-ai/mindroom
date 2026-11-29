@@ -43,7 +43,7 @@ from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.fakes.scripted_model import ScriptedModel, answer, tool_call
 from tests.providers.bare_adapter import completed, drain, drain_into
-from tests.providers.github_copilot.fake_copilot import MODEL_ID
+from tests.providers.github_copilot.fake_copilot import MODEL_ID, auto_metadata
 from tests.providers.github_copilot.support import fake_cli
 
 if TYPE_CHECKING:
@@ -122,6 +122,21 @@ async def test_a_reply_streams_reasoning_and_text_once_and_preserves_inclusive_i
     ]
     [sent] = cli.rpc("session.send")
     assert sent["prompt"] == "Hi!"
+
+
+async def test_auto_only_account_passes_preflight_and_streams_a_turn(tmp_path: Path) -> None:
+    cli = fake_cli(tmp_path, {"text": ["Hello", " there."]}, models=[], auto=auto_metadata(enabled=True))
+    provider = cli.provider(model="auto")
+
+    async with asyncio.timeout(10):
+        await provider.preflight()
+        assert not cli.rpc("session.create")
+        events = await drain(provider, ModelRequest(messages=[_SYSTEM, _user("Hi!")]))
+
+    assert [event.text for event in events if isinstance(event, TextDelta)] == ["Hello", " there."]
+    assert completed(events).message.content == "Hello there."
+    [created] = cli.rpc("session.create")
+    assert created["model"] == "auto"
 
 
 @pytest.mark.parametrize("scope", [_CONVERSATION, None], ids=["scoped", "unscoped"])
