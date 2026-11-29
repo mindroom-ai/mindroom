@@ -44,6 +44,7 @@ from mindroom.history.runtime import (
     prepare_scope_history,
 )
 from mindroom.history.storage import read_scope_seen_event_ids
+from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
 from mindroom.history.types import ResolvedReplayPlan
 from mindroom.llm.messages import EMPTY_META, Message, MessageMeta
 from mindroom.llm.provider import ModelRequest
@@ -828,6 +829,7 @@ async def _prepare_execution_context_common(
     thread_history_render_limits: ThreadHistoryRenderLimits | None = None,
     attachment_context: _ThreadAttachmentContext | None = None,
     pipeline_timing: DispatchPipelineTiming | None = None,
+    pruned_tool_output_version: int,
 ) -> _PreparedExecutionContext:
     """Prepare one request-scoped prompt/replay plan after unseen-thread handling.
 
@@ -908,6 +910,7 @@ async def _prepare_execution_context_common(
         pipeline_timing=pipeline_timing,
         allow_native_compaction=scheduled_history_budget is None,
         allow_tool_output_pruning=scheduled_history_budget is None,
+        pruned_tool_output_version=pruned_tool_output_version,
     )
     raw_final_messages, unseen_event_ids = turn_messages(
         await run_blocking_until_complete(_scope_seen_event_ids, scope_context)
@@ -1005,6 +1008,7 @@ async def prepare_agent_execution_context(
     current_prompt_is_structured: bool,
     outside_matrix: bool,
     pipeline_timing: DispatchPipelineTiming | None,
+    pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION,
 ) -> _PreparedExecutionContext:
     """Prepare one agent's final prompt and replay plan for the current call.
 
@@ -1049,6 +1053,7 @@ async def prepare_agent_execution_context(
             room_id=ctx.room_id,
         ),
         pipeline_timing=pipeline_timing,
+        pruned_tool_output_version=pruned_tool_output_version,
     )
 
 
@@ -1077,6 +1082,7 @@ async def prepare_bound_team_run_context(
     compaction_lifecycle: CompactionLifecycle | None = None,
     thread_history_render_limits: ThreadHistoryRenderLimits | None = None,
     pipeline_timing: DispatchPipelineTiming | None = None,
+    pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION,
 ) -> _PreparedExecutionContext:
     """Prepare one bound team scope for the current call.
 
@@ -1116,4 +1122,5 @@ async def prepare_bound_team_run_context(
             room_id=ctx.room_id,
         ),
         pipeline_timing=pipeline_timing,
+        pruned_tool_output_version=pruned_tool_output_version,
     )

@@ -790,7 +790,12 @@ class ToolBeforeCallContext(HookContext):
 
     def chat_preview(self) -> str | None:
         """Return the call's arguments as its reply's tool trace previews them, or None when the reply hides the call."""
-        return tool_args_chat_preview(self.arguments) if self.shown else None
+        if not self.shown:
+            return None
+        return tool_args_chat_preview(
+            self.arguments,
+            preview_limits=self.config.defaults.tool_trace_preview.to_limits(),
+        )
 
     def decline(self, reason: str) -> None:
         """Mark the tool call as declined with one model-facing reason."""
@@ -820,7 +825,12 @@ class ToolAfterCallContext(HookContext):
 
     def chat_preview(self) -> str | None:
         """Return the call's arguments as its reply's tool trace previews them, or None when the reply hides the call."""
-        return tool_args_chat_preview(self.arguments) if self.shown else None
+        if not self.shown:
+            return None
+        return tool_args_chat_preview(
+            self.arguments,
+            preview_limits=self.config.defaults.tool_trace_preview.to_limits(),
+        )
 
 
 @dataclass(slots=True, kw_only=True)

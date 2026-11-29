@@ -23,6 +23,7 @@ from mindroom.history.interrupted_replay import (
     split_interrupted_tool_trace,
     stored_turn_input,
 )
+from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.hooks import EnrichmentItem
 from mindroom.llm.events import ToolCallOrigin, ToolCompleted, ToolStarted
 from mindroom.media_inputs import MediaInputs
@@ -130,6 +131,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         metadata=deepcopy(persisted.metadata),
         model_name=continuation.runtime_model_name,
         compaction_requests=None,
+        tool_output_reader=bind_tool_output_reader(storage),
     )
     turn = ResponseTurnContext(
         entity_label=continuation.entity_name,
@@ -151,6 +153,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         response_text=paused_answer.text,
         tool_trace=list(paused_answer.tool_trace),
         track_hidden_tools=True,
+        preview_limits=runtime_context.config.defaults.tool_trace_preview.to_limits(),
     )
     messages = persisted.messages
     current_start = next((index for index in range(len(messages) - 1, -1, -1) if messages[index].role == "user"), 0)
@@ -304,7 +307,10 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
                 await catalog.close()
         finally:
             await resources.aclose()
-    completed_trace, interrupted_trace = split_interrupted_tool_trace(persisted.tools)
+    completed_trace, interrupted_trace = split_interrupted_tool_trace(
+        persisted.tools,
+        preview_limits=presentation.preview_limits,
+    )
     known_ids = {entry.tool_call_id for entry in (*completed_trace, *interrupted_trace)}
     for entry in presentation.tool_trace:
         if entry.tool_call_id not in known_ids:

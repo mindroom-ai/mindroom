@@ -317,19 +317,20 @@ def _continuation_prompt(
     clip = len(sent) > _MAX_TASK_CHARACTERS and child.workflow_run_id is None
     task = f"{sent[:_MAX_TASK_CHARACTERS]}…" if clip else sent
     note = config.get_prompt("SUBAGENT_RESTART_CONTINUATION_PROMPT")
-    account = _calls_account(run) if run.tools else ""
+    account = _calls_account(run, config) if run.tools else ""
     parts = (note, f"<interrupted_task>\n{task}\n</interrupted_task>", account)
     return "\n\n".join(part for part in parts if part)
 
 
-def _calls_account(run: RunRecord) -> str:
+def _calls_account(run: RunRecord, config: Config) -> str:
     """Render the cut-short run's calls as the bounded account a replayed reply's prompt gets of its stopped attempt.
 
     The child's history replays the recovered run like any other turn, so its limits may leave the run's calls out;
     the account names each call from its preview either way, and which ones were cut short.
     """
+    preview_limits = config.defaults.tool_trace_preview.to_limits()
     finished, cut_short = [], []
     for tool in run.tools or ():
-        entry = replace(format_tool_completed_event(tool.call), call=None)
+        entry = replace(format_tool_completed_event(tool.call, preview_limits=preview_limits), call=None)
         (cut_short if tool.result == INTERRUPTED_CALL_RESULT else finished).append(entry)
     return render_stopped_attempt(partial_text="", completed_tools=finished, interrupted_tools=cut_short)

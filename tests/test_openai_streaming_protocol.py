@@ -21,7 +21,7 @@ from mindroom.api.openai_streaming_protocol import (
 )
 from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolStarted
 from mindroom.llm.runs import RunRecord, ToolExecution
-from mindroom.tool_system.events import FailedReply
+from mindroom.tool_system.events import FailedReply, ToolTracePreviewLimits
 
 
 def _parse_sse_line(line: str) -> dict:
@@ -99,6 +99,21 @@ class TestToolCallDeltas:
         assert start_text == '<tool id="1" state="start">search(query=X)</tool>'
         assert done_text == '<tool id="1" state="done">search(query=X)\n3 results</tool>'
         assert tool_state.tool_ids_by_call_id == {}
+
+    def test_tool_trace_uses_the_stream_s_preview_limits(self) -> None:
+        """Both inline tags reflect the limits captured at the start of the completion."""
+        state = CompletionStreamState.begin(
+            "general",
+            preview_limits=ToolTracePreviewLimits(max_args_chars=6, max_result_chars=1),
+        )
+        tool = ToolExecution(tool_name="search", tool_args={"q": "abcdefgh"}, tool_call_id="tc-1", result="ok")
+
+        assert format_stream_tool_event(ToolStarted(tool.call), state.tool_state) == (
+            '<tool id="1" state="start">search(q=abc…)</tool>'
+        )
+        assert format_stream_tool_event(ToolCompleted(tool.call), state.tool_state) == (
+            '<tool id="1" state="done">search(q=abc…)\n…</tool>'
+        )
 
     def test_parallel_tools_get_distinct_ids(self) -> None:
         """Distinct call IDs allocate increasing tool IDs."""

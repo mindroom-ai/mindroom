@@ -18,6 +18,8 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from pydantic import BaseModel
 
+from mindroom.constants import REDACTION_LOOKAHEAD_CHARS, REDACTION_MAX_TEXT_INPUT_CHARS
+
 if TYPE_CHECKING:
     from urllib.parse import ParseResult
 
@@ -38,7 +40,6 @@ __all__ = [
     "truncate_review_text",
 ]
 _TRUNCATED = "... [truncated]"
-_MAX_TEXT_INPUT_LENGTH = 64 * 1024
 _MAX_LOG_COLLECTION_ITEMS = 100
 _MAX_DEPTH = 32
 # Any scheme, not just the web ones. Userinfo credentials are a property of the
@@ -260,7 +261,6 @@ _CONTEXT_SECRET_VALUE_KEYS: frozenset[str] = frozenset(
         "value",
     },
 )
-_REDACTION_LOOKAHEAD_CHARS = 512
 _WHITESPACE_PATTERN = re.compile(r"\s")
 _LAST_WORD_PATTERN = re.compile(r"(?<!\S)\S*+\Z")
 
@@ -661,13 +661,13 @@ def _bounded_redaction_input(value: str, *, max_length: int | None) -> str:
     """
     if max_length is None:
         return value
-    scan_length = min(max_length + _REDACTION_LOOKAHEAD_CHARS, _MAX_TEXT_INPUT_LENGTH + 1)
+    scan_length = min(max_length + REDACTION_LOOKAHEAD_CHARS, REDACTION_MAX_TEXT_INPUT_CHARS + 1)
     if len(value) <= scan_length:
         return value
-    word_end = _WHITESPACE_PATTERN.search(value, scan_length - 1, _MAX_TEXT_INPUT_LENGTH)
+    word_end = _WHITESPACE_PATTERN.search(value, scan_length - 1, REDACTION_MAX_TEXT_INPUT_CHARS)
     if word_end is not None:
         return value[: word_end.start()]
-    if len(value) <= _MAX_TEXT_INPUT_LENGTH:
+    if len(value) <= REDACTION_MAX_TEXT_INPUT_CHARS:
         return value
     return value[: cast("re.Match[str]", _LAST_WORD_PATTERN.search(value, 0, scan_length)).start()]
 
@@ -812,8 +812,8 @@ def _redact_sensitive_text_fail_closed(value: str, *, max_length: int | None, pr
 
 def redact_sensitive_text(value: str, *, max_length: int | None = None) -> str:
     """Redact common credential patterns without letting redaction break its caller."""
-    read_length = len(value) if max_length is None else min(len(value), max_length + _REDACTION_LOOKAHEAD_CHARS)
-    if read_length > _MAX_TEXT_INPUT_LENGTH:
+    read_length = len(value) if max_length is None else min(len(value), max_length + REDACTION_LOOKAHEAD_CHARS)
+    if read_length > REDACTION_MAX_TEXT_INPUT_CHARS:
         return _truncate_text(REDACTION_FAILED, max_length)
     return _redact_sensitive_text_fail_closed(value, max_length=max_length)
 
@@ -824,7 +824,7 @@ def redact_config_text(value: str) -> str:
     An ordinary word after "API key" or "bearer" and a kebab-case name such as ``sk-learn`` stay
     visible; URL credentials, secret assignments, and generated tokens are masked as in logs.
     """
-    if len(value) > _MAX_TEXT_INPUT_LENGTH:
+    if len(value) > REDACTION_MAX_TEXT_INPUT_CHARS:
         return REDACTION_FAILED
     return _redact_sensitive_text_fail_closed(value, max_length=None, prose=True)
 
@@ -1184,7 +1184,7 @@ def redact_log_event(_logger: object, _method_name: str, event_dict: dict[str, A
     try:
         redacted = _redact_sensitive_data(
             event_dict,
-            max_string_length=_MAX_TEXT_INPUT_LENGTH,
+            max_string_length=REDACTION_MAX_TEXT_INPUT_CHARS,
             max_collection_items=_MAX_LOG_COLLECTION_ITEMS,
             max_depth=_MAX_DEPTH,
         )

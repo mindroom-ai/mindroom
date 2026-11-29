@@ -25,6 +25,7 @@ from dataclasses import astuple, dataclass, fields, replace
 from datetime import UTC, datetime
 from time import time
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
+from urllib.parse import quote
 from uuid import uuid4
 
 from mindroom.constants import (
@@ -36,7 +37,7 @@ from mindroom.constants import (
     MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
 )
 from mindroom.delegation.cost import receipts_metadata, stored_receipts, subagent_cost_metadata
-from mindroom.history.types import HistoryScope, ScopeSummary, owner_scope
+from mindroom.history.types import HistoryScope, ScopeSummary, history_scope_state_from_metadata, owner_scope
 from mindroom.llm.messages import Message, ModelProvenance
 from mindroom.llm.runs import RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import HelperUsage, RequestUsage, RunMetrics
@@ -100,11 +101,34 @@ def connect_by_name(path: Path, *, timeout: float = BUSY_TIMEOUT_SECONDS) -> sql
     before SQLite resolves the path is refused before anything is written, though SQLite's open can have created an
     empty file at the link's target. Links above the sessions directory are followed, as the store follows them.
     """
+    expected = _expected_database_path(path)
+    connection = connect_conversation_database(path, timeout=timeout)
+    return _verify_database_path(connection, path, expected)
+
+
+def _connect_read_only_by_name(path: Path) -> sqlite3.Connection | None:
+    """Open an existing database without following links at the database or its sessions directory."""
+    expected = _expected_database_path(path)
+    if not path.is_file():
+        return None
+    uri = f"file:{quote(str(path), safe='/')}?mode=ro"
+    try:
+        connection = sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_SECONDS, isolation_level=None)
+    except sqlite3.OperationalError:
+        if not path.is_file():
+            return None
+        raise
+    return _verify_database_path(connection, path, expected)
+
+
+def _expected_database_path(path: Path) -> str:
     if path.parent.is_symlink() or path.is_symlink():
         msg = f"Refusing to open {path}: the conversation database or its directory is a link"
         raise ValueError(msg)
-    expected = str(path.parent.parent.resolve() / path.parent.name / path.name)
-    connection = connect_conversation_database(path, timeout=timeout)
+    return str(path.parent.parent.resolve() / path.parent.name / path.name)
+
+
+def _verify_database_path(connection: sqlite3.Connection, path: Path, expected: str) -> sqlite3.Connection:
     (opened,) = connection.execute("SELECT file FROM pragma_database_list WHERE name = 'main'").fetchone()
     if opened != expected:
         connection.close()
@@ -140,11 +164,49 @@ class ConversationStore:
     def read_session_metadata(self, session_id: str) -> dict[str, Any] | None:
         """Read one session row's metadata without its state or runs, or None when the row is missing or holds none."""
         with self.transaction(write=False) as connection:
-            row = connection.execute(
-                f"SELECT metadata FROM {quote_identifier(self.names.sessions)} WHERE session_id = ?",  # noqa: S608
-                (session_id,),
-            ).fetchone()
-        return None if row is None else decoded_mapping(row[0])
+            return _read_session_metadata(connection, self.names, session_id)
+
+    def find_pruned_tool_output(
+        self,
+        session_id: str,
+        scope: HistoryScope,
+        tool_call_id: str,
+        *,
+        message_id: str | None = None,
+        supported_versions: Collection[int],
+    ) -> tuple[Literal["ok", "not_found", "ambiguous"], Message | None]:
+        """Look up a marked tool result that still replays in this session and scope, without loading its runs."""
+        connection = _connect_read_only_by_name(self.path)
+        if connection is None:
+            return "not_found", None
+        names = self.names
+        with closing(connection), begun(connection, write=False):
+            if database_owner(connection, names) != scope:
+                return "not_found", None
+            metadata = _read_session_metadata(connection, names, session_id)
+            pruned = history_scope_state_from_metadata(metadata).pruned_tool_output_map()
+            marked = [id_ for id_, version in pruned.items() if version in supported_versions]
+            if not marked:
+                return "not_found", None
+            rows = connection.execute(
+                f"SELECT msg.data FROM {quote_identifier(names.log_messages)} AS msg "  # noqa: S608
+                f"JOIN {quote_identifier(names.log_runs)} AS run ON run.run_id = msg.run_id "
+                "WHERE run.session_id = ? AND run.scope_key = ? AND run.kind = ? "
+                f"AND run.parent_run_id IS NULL AND run.status NOT IN ({NON_VISIBLE_RUN_STATUS_SQL}) "
+                "AND run.folded_by IS NULL AND msg.folded_by IS NULL "
+                f"AND {_after_latest_summary_sql('run', quote_identifier(names.log_summaries))} "
+                "AND msg.message_id IN (SELECT value FROM json_each(?)) "
+                "AND (? IS NULL OR msg.message_id = ?) "
+                "AND json_extract(msg.data, '$.role') = 'tool' "
+                "AND json_extract(msg.data, '$.tool_call_id') = ? "
+                "AND json_type(msg.data, '$.content') = 'text' LIMIT 2",
+                (session_id, scope.key, scope.kind, json.dumps(marked), message_id, message_id, tool_call_id),
+            ).fetchall()
+        if not rows:
+            return "not_found", None
+        if len(rows) > 1:
+            return "ambiguous", None
+        return "ok", Message.from_dict(cast("dict[str, Any]", decode_json(rows[0][0])))
 
     def has_session(self, session_id: str) -> bool:
         """Return whether session ``session_id`` has a stored row, without reading its state or runs."""
@@ -741,6 +803,14 @@ def decoded_mapping(raw_value: object) -> dict[str, Any] | None:
     return cast("dict[str, Any]", value) if isinstance(value, dict) else None
 
 
+def _read_session_metadata(connection: sqlite3.Connection, names: TableNames, session_id: str) -> dict[str, Any] | None:
+    row = connection.execute(
+        f"SELECT metadata FROM {quote_identifier(names.sessions)} WHERE session_id = ?",  # noqa: S608
+        (session_id,),
+    ).fetchone()
+    return None if row is None else decoded_mapping(row[0])
+
+
 def _session_state(raw_session_state: object) -> dict[str, Any]:
     """Return a row's ``session_state`` object, or an empty one when it holds none or no object."""
     return decoded_mapping(raw_session_state) or {}
@@ -1171,9 +1241,17 @@ def _loads_sql(alias: str, summaries: str) -> str:
     row, a barrier included, covers it. Every run of a scope without summary rows loads.
     """
     return (
-        f"({alias}.parent_run_id IS NULL AND ({alias}.status IN ({NON_VISIBLE_RUN_STATUS_SQL}) OR {alias}.seq > COALESCE("  # noqa: S608
+        f"({alias}.parent_run_id IS NULL AND ({alias}.status IN ({NON_VISIBLE_RUN_STATUS_SQL}) OR "
+        f"{_after_latest_summary_sql(alias, summaries)}))"
+    )
+
+
+def _after_latest_summary_sql(alias: str, summaries: str) -> str:
+    """Match runs past the latest summary row, even when the row is a barrier with no summary text."""
+    return (
+        f"{alias}.seq > COALESCE("  # noqa: S608
         f"(SELECT row.through FROM {summaries} AS row WHERE row.session_id = {alias}.session_id "
-        f"AND row.scope_key = {alias}.scope_key ORDER BY row.id DESC LIMIT 1), 0)))"
+        f"AND row.scope_key = {alias}.scope_key ORDER BY row.id DESC LIMIT 1), 0)"
     )
 
 

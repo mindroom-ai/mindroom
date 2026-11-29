@@ -2174,6 +2174,17 @@ These defaults apply to each agent that leaves the same field unset:
 | `allow_self_config` | `false` |
 | `automations` | `[]`; private agents inherit them only as `personal_rooms.agent`, and agents without file memory skip the built-ins. See [Automations](https://docs.mindroom.chat/scheduling/#automations) |
 
+`defaults.tool_trace_preview` sets global character limits for redacted tool details in streamed and non-streamed replies and cannot be overridden per agent.
+Each field accepts an integer from `1` to `65024` inclusive and can be set independently:
+
+- `max_arg_value_chars` (default `2000`): Maximum characters per argument value before the whole argument preview is capped.
+- `max_args_chars` (default `2500`): Maximum characters in the whole argument preview, including names and separators.
+- `max_result_chars` (default `2000`): Maximum characters in the result preview.
+
+Changes apply to new replies without restarting bots and do not rewrite previews already stored.
+These are display limits, not limits on the arguments a tool receives or the results a model reads.
+See [Tool Calls During Streaming](https://docs.mindroom.chat/streaming/#tool-calls-during-streaming).
+
 `defaults.tools` (default `[scheduler]`) is added to every agent with `include_default_tools: true`; set it to `[]` to add nothing.
 It accepts the same per-tool overrides as `agents.<name>.tools`.
 
@@ -3605,7 +3616,7 @@ With TypeSafe or OpenAI Decisions, the task continues only when the probability 
 The judge sees the active request, recent earlier messages in the thread, up to eight queued messages, whether each was sent by the person the agent is answering or by another person, the reply text the agent had published when each message arrived, and your `instructions`.
 Long earlier messages are shortened and the oldest drop out first, so the request fits the judge's 16 KB limit.
 Earlier files and images appear only as their file name and any caption, such as `[file: report.pdf]`.
-Tool calls appear as `<tool name="..." input="..." output="..."/>` tags built from the previews the chat shows in its tool details: up to 1,200 characters of input and 500 of output per call, with recognized secrets already removed.
+Tool calls appear as `<tool name="..." input="..." output="..."/>` tags built from the previews the chat shows in its tool details: up to 2,500 characters of input and 2,000 of output per call by default (see [`defaults.tool_trace_preview`](https://docs.mindroom.chat/configuration/agents/#defaults)), with recognized secrets already removed.
 Attachment contents, full tool output, system prompts, and memory are never sent, but message text and tool previews can still contain private information.
 
 Except for the queued messages described after this list, the agent gets the wrap-up notice without a judgment when:
@@ -3821,6 +3832,7 @@ Subagents and replies resuming after a tool approval compact the conversation li
 Text compaction keeps every run in the conversation database and replays a merged summary in place of the older ones.
 On a cold turn or to avoid compaction, MindRoom may replay large earlier tool results as short notices instead of their full text.
 The original results remain in stored history, and a notice for saved output still names the file.
+Agents can retrieve shortened inline tool outputs on demand with `read_tool_output`.
 
 Compaction deletes no stored history; only Matrix redaction, regenerating an edited message, and conversation deletion remove runs.
 Redacting a message, including one the agent never answered, removes the first stored run that read, answered, or wrote it, and every later run, from an agent's or team's history before that agent or team next replies in the conversation (for a private agent, its next reply to that requester).
@@ -5848,7 +5860,8 @@ When an agent calls tools, MindRoom builds each reply with a marker line per cal
 🔧 `web_search` [1]          ← tool call completed
 ```
 
-The number in brackets counts tool calls within the message, and `io.mindroom.tool_trace.events[N-1]` in the event content holds the tool name, argument preview, result preview, and `tool_call_id` for call `[N]`.
+The number in brackets counts tool calls within the message, and `io.mindroom.tool_trace.events[N-1]` holds the tool name, argument preview, result preview, and `tool_call_id` for call `[N]`.
+In Matrix edits, the trace and inline media metadata are stored only inside `m.new_content`, not repeated on the edit fallback.
 Live frames carry the marker lines, but messages and edits go to Matrix without them (`io.mindroom.tool_trace` version 3), so clients without tool support show only the text.
 Each call's trace entry says where its line was instead: `body_line` counts the lines of the sent `body` before it, and `at` counts the top-level HTML blocks of the sent `formatted_body` before it.
 The conversion is the last step of every send, on the whole event: an edit's fallback text is converted as its replacement is, after `* `.
@@ -5865,6 +5878,11 @@ A secret request card (`io.mindroom.secret_request`) that a reply's tool call po
 Tools that start in quick succession appear together in one edit.
 Markers and tool-trace metadata are shown by default; to hide them, set `show_tool_calls: false` on one agent or under `defaults` for every agent that leaves it unset (see [Agent Configuration](https://docs.mindroom.chat/configuration/agents/#defaults)).
 With tool calls hidden, the agent still shows typing activity, and a tool that needs an isolated worker may show generic progress such as `Preparing isolated worker... 17s elapsed.` without naming the tool.
+
+[`defaults.tool_trace_preview`](https://docs.mindroom.chat/configuration/agents/#defaults) caps each redacted argument value at 2,000 characters, the whole argument preview at 2,500, and the result preview at 2,000 by default.
+Each limit can be set from 1 to 65,024 characters, inclusive.
+The limits apply per tool call in both streamed and non-streamed replies and to the inline tool previews in OpenAI-compatible streams, not to tool execution or the model's tool output.
+Matrix event size limits still apply, and live frames and approval prompts have their own size budgets.
 
 ## Reasoning
 
@@ -22453,7 +22471,7 @@ Tool hooks receive copies of `arguments`, and `tool:after_call` receives copies 
 `shown` is true when the call runs in a reply that shows its tool calls, as [`show_tool_calls`](https://docs.mindroom.chat/streaming/#tool-calls-during-streaming) sets.
 Calls report false in [voice calls](https://docs.mindroom.chat/voice-calls/), [listening](https://docs.mindroom.chat/configuration/agents/#listening) turns, [background scripts](https://docs.mindroom.chat/tools/background-scripts/), [contact](https://docs.mindroom.chat/agent-contacts/) turns, [silent](https://docs.mindroom.chat/scheduling/#silent-delivery) scheduled tasks, a delegated agent's turn, and outside a Matrix conversation, such as through the OpenAI-compatible API or the MCP gateway.
 The call a [pre-approved scheduled call](https://docs.mindroom.chat/scheduling/#pre-approved-tool-calls) stores also reports false, since its reply shows only `run_scheduled_call`.
-`chat_preview()` returns the call's arguments as that reply's tool trace previews them, with secrets redacted, each value cut to 250 characters, and the whole preview cut to 1200, or `None` when `shown` is false, so a plugin that mirrors tool activity elsewhere shows no more than the chat does.
+`chat_preview()` returns the call's arguments as that reply's tool trace previews them, with secrets redacted, each value and the whole preview capped by [`defaults.tool_trace_preview`](https://docs.mindroom.chat/configuration/agents/#defaults) (2,000 and 2,500 characters by default), or `None` when `shown` is false, so a plugin that mirrors tool activity elsewhere shows no more than the chat does.
 
 ### Message objects
 

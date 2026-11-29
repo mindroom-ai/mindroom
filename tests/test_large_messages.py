@@ -35,11 +35,13 @@ from mindroom.constants import (
     VOICE_SOURCE_EVENT_ID_KEY,
 )
 from mindroom.interactive import parse_and_format_interactive
+from mindroom.matrix.client_delivery import edit_message_result
 from mindroom.matrix.client_session import MindRoomAsyncClient, _MatrixTransportShutdownError
 from mindroom.matrix.large_messages import (
     _MATRIX_EVENT_HARD_LIMIT,
     _NORMAL_MESSAGE_LIMIT,
     _SIDECAR_UPLOAD_FALLBACK_INDICATOR,
+    EDIT_MESSAGE_SIZE_LIMIT,
     MatrixEventTooLargeError,
     _calculate_delivery_event_size,
     _create_preview,
@@ -54,7 +56,7 @@ from mindroom.matrix.media import parse_matrix_media_event_source
 from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.matrix.message_content import extract_and_resolve_message
 from mindroom.tool_system.events import _TOOL_TRACE_KEY
-from tests.conftest import TEST_ACCESS_TOKEN, FakeMediaResponse, serve_media_download
+from tests.conftest import TEST_ACCESS_TOKEN, FakeMediaResponse, make_matrix_client_mock, serve_media_download
 
 _SIDECAR_UPLOAD_FALLBACK_TEXT = _SIDECAR_UPLOAD_FALLBACK_INDICATOR.strip()
 
@@ -1183,6 +1185,36 @@ async def test_prepare_terminal_edit_keeps_the_largest_outer_preview_that_fits()
     one_more_byte = dict(result)
     one_more_byte["body"] = f"* {text[: visible_prefix_length + 1]}\n\n[Message continues in attached file]"
     assert calculate_event_size(one_more_byte) > _MATRIX_EVENT_HARD_LIMIT
+
+
+@pytest.mark.asyncio
+async def test_tool_trace_stays_inline_when_only_a_duplicate_would_exceed_edit_limit() -> None:
+    """Typical longer previews fit in a single Matrix edit when only the replacement carries them."""
+    client = make_matrix_client_mock()
+    client.room_send.return_value = nio.RoomSendResponse("$edit", "!room:server")
+    text = "Done."
+    trace = {
+        "version": 2,
+        "events": [
+            {"type": "tool_call_completed", "tool_name": "read", "result_preview": "r" * 2000} for _ in range(8)
+        ],
+    }
+    delivered = await edit_message_result(
+        client,
+        "!room:server",
+        "$target",
+        {"msgtype": "m.text", "body": text},
+        text,
+        extra_content={_TOOL_TRACE_KEY: trace},
+    )
+
+    assert delivered is not None
+    client.room_send.assert_awaited_once()
+    client.upload.assert_not_awaited()
+    content = client.room_send.await_args.kwargs["content"]
+    assert content["m.new_content"][_TOOL_TRACE_KEY] == trace
+    duplicated = {**content, _TOOL_TRACE_KEY: trace}
+    assert calculate_event_size(content) <= EDIT_MESSAGE_SIZE_LIMIT < calculate_event_size(duplicated)
 
 
 @pytest.mark.asyncio

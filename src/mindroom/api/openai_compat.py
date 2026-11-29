@@ -882,7 +882,7 @@ async def _stream_completion(
         await stream.aclose()
         return error_response(500, "Agent execution failed", error_type="server_error")
 
-    state = CompletionStreamState.begin(agent_name)
+    state = CompletionStreamState.begin(agent_name, preview_limits=config.defaults.tool_trace_preview.to_limits())
     stream_completed = False
 
     async def event_generator() -> AsyncIterator[str]:
@@ -1245,7 +1245,7 @@ async def _stream_team_completion(  # noqa: C901, PLR0915
         await _cleanup()
         return error_response(500, "Team returned empty response", error_type="server_error")
 
-    state = CompletionStreamState.begin(model_id)
+    state = CompletionStreamState.begin(model_id, preview_limits=config.defaults.tool_trace_preview.to_limits())
     stream_completed = False
 
     async def _event_generator() -> AsyncGenerator[str]:

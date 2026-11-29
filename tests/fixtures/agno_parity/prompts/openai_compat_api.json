@@ -113,6 +113,38 @@
               "a"
             ]
           }
+        },
+        {
+          "name": "read_tool_output",
+          "description": "Read pruned tool output from this conversation. Page by character offset or search for literal text.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "tool_call_id": {
+                "type": "string",
+                "description": "Tool call ID from the pruned output placeholder."
+              },
+              "offset": {
+                "type": "integer",
+                "description": "Start at this zero-based character offset."
+              },
+              "limit": {
+                "type": "integer",
+                "description": "Maximum output text characters, excluding labels (default 8000, max 16000)."
+              },
+              "query": {
+                "type": "string",
+                "description": "Optional case-insensitive literal text to find and show with context."
+              },
+              "message_id": {
+                "type": "string",
+                "description": "Message ID from the placeholder, required if the call ID is ambiguous."
+              }
+            },
+            "required": [
+              "tool_call_id"
+            ]
+          }
         }
       ],
       "tool_choice": null,

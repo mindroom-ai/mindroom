@@ -820,7 +820,7 @@ def test_agent_role_keeps_direct_toolkit_local_when_worker_routing_is_requested(
 
     agent = _create_agent_for_test("general", config=_bind_runtime_paths(config, runtime_paths))
 
-    assert [tool.name for tool in agent.spec.toolkits] == [tool_name]
+    assert [tool.name for tool in agent.spec.toolkits] == [tool_name, "read_tool_output"]
     assert "## Tool Execution Environment" not in _role(agent)
     assert "Worker-routed tools:" not in _role(agent)
     assert "Worker backend:" not in _role(agent)
@@ -1243,7 +1243,7 @@ def test_create_agent_continues_when_tool_lookup_reports_unknown_tool(
 
     agent = _create_agent_for_test("general", config=config)
 
-    assert [tool.name for tool in agent.spec.toolkits] == ["shell"]
+    assert [tool.name for tool in agent.spec.toolkits] == ["shell", "read_tool_output"]
 
 
 def test_create_agent_skips_a_toolkit_whose_construction_raises_unexpectedly(
@@ -1265,7 +1265,7 @@ def test_create_agent_skips_a_toolkit_whose_construction_raises_unexpectedly(
     with patch.object(toolkit_builder, "build_agent_toolkit", side_effect=build):
         agent = _create_agent_for_test("general", config=config)
 
-    assert [tool.name for tool in agent.spec.toolkits] == ["calculator"]
+    assert [tool.name for tool in agent.spec.toolkits] == ["calculator", "read_tool_output"]
 
 
 def test_create_agent_skips_a_toolkit_whose_function_fails_adaptation(tmp_path: Path) -> None:
@@ -1288,7 +1288,7 @@ def test_create_agent_skips_a_toolkit_whose_function_fails_adaptation(tmp_path: 
     with patch.object(toolkit_builder, "build_agent_toolkit", side_effect=build), capture_logs() as logs:
         agent = _create_agent_for_test("general", config=config)
 
-    assert [tool.name for tool in agent.spec.toolkits] == ["calculator"]
+    assert [tool.name for tool in agent.spec.toolkits] == ["calculator", "read_tool_output"]
     [warning] = [log for log in logs if log["event"] == "Could not load tool for agent construction"]
     assert warning["tool"] == "filesystem"
     assert "'ping' takes agent" in warning["error"]
@@ -2847,7 +2847,7 @@ def test_create_agent_loads_shared_worker_scoped_tool_credentials_with_explicit_
 
     agent = _create_agent_for_test("general", config=config, execution_identity=shared_identity)
 
-    assert [tool.name for tool in agent.spec.toolkits] == ["credentialed_toolkit"]
+    assert [tool.name for tool in agent.spec.toolkits] == ["credentialed_toolkit", "read_tool_output"]
 
 
 def test_resolve_worker_key_rejects_unknown_scope() -> None:
@@ -5692,14 +5692,15 @@ def test_team_member_matches_solo_agent_construction() -> None:
     assert member.prompt.role == solo.prompt.role
     assert (member.spec.id, member.spec.name) == (solo.spec.id, solo.spec.name)
     assert member.spec.model.identity == solo.spec.model.identity
-    assert [toolkit.name for toolkit in member.spec.toolkits] == [toolkit.name for toolkit in solo.spec.toolkits]
-    assert set(_offered(member)) == set(_offered(solo))
+    # Only the solo run owns its conversation replay and offers lookup.
+    member_toolkits = [toolkit.name for toolkit in member.spec.toolkits]
+    assert [toolkit.name for toolkit in solo.spec.toolkits] == [*member_toolkits, "read_tool_output"]
+    assert list(_offered(solo)) == [*_offered(member), "read_tool_output"]
     assert member.prompt.markdown == solo.prompt.markdown
     assert member.history_settings == solo.history_settings
     assert member.prompt.knowledge_block == solo.prompt.knowledge_block
 
-    # The only authored construction delta: members never get the Matrix
-    # reaction-based interactive question prompt.
+    # Members also omit the Matrix reaction-based interactive question prompt.
     interactive_prompt = config.get_prompt("INTERACTIVE_QUESTION_PROMPT")
     assert interactive_prompt in solo.prompt.instructions
     assert list(member.prompt.instructions) == [

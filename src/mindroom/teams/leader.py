@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.agent_loop.spec import RunContext
 from mindroom.ai_run_metadata import prior_usage_by_run
 from mindroom.approval.resume import resume_inputs
+from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.llm.usage import team_run_usage
 from mindroom.run_storage import persist_into
 from mindroom.teams.runtime import continue_team, run_team
@@ -71,6 +72,7 @@ class LeaderRun:
                 history_scope=self.storage.scope,
                 model_name=self.model_name,
                 compaction_requests=self.compaction_requests,
+                tool_output_reader=bind_tool_output_reader(self.storage),
             ),
             hooks=self.hooks,
             persist=persist_into(records, self.storage, on_saved=acknowledge_saved_run),

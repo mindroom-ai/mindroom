@@ -10,8 +10,10 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+import mindroom.live_frames.frames as frames_module
 import mindroom.live_frames.publisher as publisher_module
 import mindroom.streaming as streaming_module
+import mindroom.tool_system.events as events_module
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig, RouterConfig, StreamingConfig
@@ -807,6 +809,83 @@ async def test_tool_calls_ride_in_frames_until_the_checkpoint(tmp_path: Path, fr
     tools = [frame["delta"]["tools"] for frame in frames.sent if "tools" in frame.get("delta", {})]
     assert [change["set"][0][1]["type"] for change in tools] == ["tool_call_started", "tool_call_completed"]
     assert _terminal(records)["io.mindroom.tool_trace"]["events"][0]["type"] == "tool_call_completed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result_kind", ["ordinary", "clipped_job", "saved_job", "untrusted_job"])
+async def test_live_frames_use_saved_previews_and_keep_job_handles(
+    tmp_path: Path,
+    frames: _Frames,
+    result_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live frames keep the configured caps except for recovering an otherwise lost job handle."""
+    config = _config(tmp_path)
+    config.defaults.tool_trace_preview.max_args_chars = 12
+    result_cap = 200 if result_kind == "saved_job" else 12
+    config.defaults.tool_trace_preview.max_result_chars = result_cap
+    records = _records()
+    started = ReportedCall(
+        tool_call_id="call-1",
+        tool_name="shell",
+        tool_args={"command": "python report.py", "api_key": "test-arg-credential"},
+    )
+    handle = {"job_id": "a" * 32, "tool": "shell", "status": "running"}
+    unredacted_handle = (
+        {**handle, "tool": "https://alice:demo-password@host.test/path", "status": "api_key=preview-demo-key"}
+        if result_kind == "untrusted_job"
+        else handle
+    )
+    result = (
+        "ordinary output " * 110_000
+        if result_kind == "ordinary"
+        else json.dumps({**unredacted_handle, "summary": "API_KEY=test-result-credential", "summary_truncated": False})
+    )
+    if result_kind == "untrusted_job":
+        redact_preview = events_module._redact_preview
+        parse_handle = frames_module._parse_job_handle
+
+        def check_preview(text: str) -> str:
+            # Even the safe recovered handle must bypass the preview cache.
+            assert handle["job_id"] not in text
+            return redact_preview(text)
+
+        def check_handle(text: str) -> str | None:
+            assert not any(secret in text for secret in ("demo-password", "preview-demo-key", "test-result-credential"))
+            return parse_handle(text)
+
+        monkeypatch.setattr(events_module, "_redact_preview", check_preview)
+        monkeypatch.setattr(frames_module, "_parse_job_handle", check_handle)
+
+    completed = ReportedCall(started.tool_call_id, started.tool_name, started.tool_args, result=result)
+    stream = _stream("Working", 0.05, ToolStarted(started), 0.05, ToolCompleted(completed), 0.05)
+    await _run(config, stream, records, _Edits())
+
+    entries = [state[0] for state in _tool_states(frames.sent) if state]
+    assert entries[0]["type"] == "tool_call_started"
+    assert entries[-1]["type"] == "tool_call_completed"
+    assert all(entry["args_preview"] == "command=pyt…" and entry["truncated"] is True for entry in entries)
+    (stored,) = _terminal(records)["io.mindroom.tool_trace"]["events"]
+    assert stored["tool_call_id"] == entries[-1]["tool_call_id"] == started.tool_call_id
+    assert stored["args_preview"] == "command=pyt…"
+    expected_result = (
+        result.replace("test-result-credential", "***redacted***")
+        if result_kind == "saved_job"
+        else f"{result[: result_cap - 1]}…"
+    )
+    assert stored["result_preview"] == expected_result
+    assert stored["truncated"] is True
+    live_result = entries[-1]["result_preview"]
+    if result_kind == "untrusted_job":
+        handle = {**handle, "tool": "https://***@host.test/path", "status": "api_key=***redacted***"}
+    if result_kind in {"clipped_job", "untrusted_job"}:
+        assert json.loads(live_result) == handle
+    else:
+        assert live_result == expected_result
+    if result_kind != "ordinary":
+        (bare,) = fitted_tools((entries[-1],), bare=1)
+        assert json.loads(bare["result_preview"]) == handle
+        assert bare["clipped"] is True
 
 
 @pytest.mark.asyncio

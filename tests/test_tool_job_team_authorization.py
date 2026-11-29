@@ -597,10 +597,12 @@ async def test_a_detached_team_turn_s_leader_job_hooks_come_from_the_plugins_its
             configured_team_name="pair",
             timezone="UTC",
         )
-        [job] = [function for toolkit in built.spec.leader.toolkits for function in toolkit.functions]
+        assert built.spec.leader.functions.keys() == {"job", "read_tool_output"}
+        assert built.leader_jobs is not None
+        assert built.leader_jobs.tools.keys() == {"job"}
         with detached_tool_scope(identity):
             await execute_tool_call(
-                job,
+                built.spec.leader.functions["job"],
                 {"action": "list"},
                 ToolCallContext(run_id="team-run", session_id=identity.session_id, user_id=None),
                 middleware=built.leader_middleware,

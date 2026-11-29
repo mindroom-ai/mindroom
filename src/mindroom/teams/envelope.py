@@ -38,7 +38,7 @@ from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
 from mindroom.llm.runs import RunStatus, run_tool_executions
 from mindroom.logging_config import get_logger
-from mindroom.loop_hooks import HookTurn, leader_loop_hooks
+from mindroom.loop_hooks import HookTurn, leader_loop_hooks, offered_tool_output_version
 from mindroom.media_inputs import MediaInputs
 from mindroom.metadata_merge import deep_merge_metadata
 from mindroom.response_turn import (
@@ -204,6 +204,7 @@ async def prepare_materialized_team_execution(
         compaction_lifecycle=compaction_lifecycle,
         thread_history_render_limits=thread_history_render_limits,
         pipeline_timing=pipeline_timing,
+        pruned_tool_output_version=offered_tool_output_version(leader),
     )
     prepared_history = prepared_execution.prepared_history
     if pipeline_timing is not None:
@@ -272,6 +273,7 @@ def _leader_run(
                 turn_recorder=turn_recorder,
                 history_inputs=history.resolved_inputs,
                 allow_tool_output_pruning=history.allow_tool_output_pruning,
+                pruned_tool_output_version=history.pruned_tool_output_version,
             ),
         ),
         request_template=with_native_history(
@@ -496,6 +498,7 @@ class _TeamTurn:
             members.requested_agent_names,
             members.display_names,
             show_tool_calls=self.ctx.show_tool_calls,
+            preview_limits=config.defaults.tool_trace_preview.to_limits(),
         )
         attempt = TeamAttempt(
             run_id=continuation_state.active_run_id or str(uuid4()),

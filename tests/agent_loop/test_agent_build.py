@@ -131,7 +131,7 @@ def _offered(build: AgentBuild) -> dict[str, ToolFunction]:
 
 
 def test_create_agent_builds_the_spec_prompt_and_owners(tmp_path: Path) -> None:
-    """The build offers the configured toolkits, then the knowledge search, then skills, and renders their prompt."""
+    """The build offers configured tools, knowledge search, skills, and output lookup, and renders their prompt."""
     config, runtime_paths = _config(tmp_path)
     knowledge = _knowledge()
 
@@ -143,10 +143,15 @@ def test_create_agent_builds_the_spec_prompt_and_owners(tmp_path: Path) -> None:
         "claude-sonnet-5-5",
     )
     assert build.spec.system_messages == ()
-    assert [toolkit.name for toolkit in build.spec.toolkits] == ["calculator", "search_knowledge_base", "skills"]
-    assert set(_offered(build)) == _CALCULATOR_FUNCTIONS | {"search_knowledge_base"} | SKILL_FUNCTION_NAMES
+    assert [toolkit.name for toolkit in build.spec.toolkits] == [
+        "calculator",
+        "search_knowledge_base",
+        "skills",
+        "read_tool_output",
+    ]
+    assert _offered(build).keys() == {"calculate", "search_knowledge_base", "read_tool_output", *SKILL_FUNCTION_NAMES}
     assert build.spec.max_tool_calls_per_turn == config.resolve_scope("assistant").max_tool_calls_per_turn
-    assert _owners(build) == dict.fromkeys(_CALCULATOR_FUNCTIONS, "calculator")
+    assert _owners(build) == {"calculate": "calculator", "read_tool_output": "read_tool_output"}
     workspace = agent_workspace_root_path(runtime_paths.storage_root, "assistant")
     assert f"### {workspace / 'SOUL.md'}\nYou are calm and precise." in build.prompt.role
     assert build.prompt.role.endswith("Answer questions about the team handbook.")
@@ -189,7 +194,7 @@ def test_a_build_without_runtime_capabilities_has_no_tools_or_context(tmp_path: 
 
 
 def test_approval_rules_gate_configured_functions_and_hide_generated_ones(tmp_path: Path) -> None:
-    """A rule that requires approval pauses configured functions but hides the knowledge and skill functions."""
+    """Approval pauses configured tools and hides knowledge and skills, but lookup runs inline."""
     config, runtime_paths = _config(tmp_path)
     config.tool_approval = ToolApprovalConfig(default="require_approval")
 
@@ -201,8 +206,10 @@ def test_approval_rules_gate_configured_functions_and_hide_generated_ones(tmp_pa
     )
 
     offered = _offered(build)
-    assert set(offered) == _CALCULATOR_FUNCTIONS
-    assert all(function.gate is ToolGate.POLICY for function in offered.values())
+    assert {name: function.gate for name, function in offered.items()} == {
+        "calculate": ToolGate.POLICY,
+        "read_tool_output": None,
+    }
     assert (build.prompt.knowledge_block, build.prompt.skills_block) == (None, None)
     assert build.surface.knowledge_sources == ()
     assert config.get_prompt("SKILLS_TOOL_USAGE_PROMPT") not in build.prompt.instructions
@@ -234,7 +241,7 @@ def test_a_rule_hiding_skill_omits_skill_tool_and_catalog(tmp_path: Path) -> Non
 
     build = _build(config, runtime_paths, supports_native_tool_approval=True)
 
-    assert set(_offered(build)) == _CALCULATOR_FUNCTIONS
+    assert set(_offered(build)) == _CALCULATOR_FUNCTIONS | {"read_tool_output"}
     assert build.prompt.skills_block is None
     assert not any("skill(" in line for line in build.prompt.instructions)
 
@@ -313,7 +320,7 @@ def test_deferred_toolkits_fill_the_request_template_and_the_surface(tmp_path: P
 
     if agent_mode == "standard":
         assert "wikipedia_search" in _offered(build)
-        assert build.request_template.deferred_tools.names == frozenset({"wikipedia_search"})
+        assert build.request_template.deferred_tools.names == frozenset({"wikipedia_search", "read_tool_output"})
         assert build.surface.deferred == ()
         assert any("Deferred Tool Discovery" in instruction for instruction in build.prompt.instructions)
     else:
@@ -360,8 +367,9 @@ def test_the_toolkit_whose_function_a_run_offers_owns_its_name_for_approvals_and
     assert (calculator.name, wikipedia.name) == ("calculator", "wikipedia")
     [offered] = calculator.functions
     assert _offered(build)["ping"] is offered
-    assert _owners(build) == {"ping": "calculator"}
+    assert _owners(build) == {"ping": "calculator", "read_tool_output": "read_tool_output"}
     assert build.tool_jobs is not None
+    assert "read_tool_output" not in build.tool_jobs.tools
     job_tool = build.tool_jobs.tools["ping"]
     assert (job_tool.function, job_tool.toolkit_name, job_tool.toolkit) == (offered, "calculator", built["calculator"])
 
@@ -420,7 +428,7 @@ def test_a_deferred_function_an_earlier_one_shadows_is_offered_nowhere_and_repor
     assert offered["ping"] is calculator.functions[0]
     assert [function.name for function in wikipedia.functions] == ["search_knowledge_base"]
     assert arxiv.functions == ()
-    assert build.request_template.deferred_tools.names == frozenset({"search_knowledge_base"})
+    assert build.request_template.deferred_tools.names == frozenset({"search_knowledge_base", "read_tool_output"})
     assert [(log["toolkit"], log["tool_name"]) for log in logs if log["event"] == "duplicate_tool_name"] == [
         ("wikipedia", "ping"),
         ("arxiv", "ping"),
@@ -446,7 +454,7 @@ def test_a_function_hidden_across_toolkits_leaves_the_run_and_its_owners(tmp_pat
     server, calculator = build.spec.toolkits[:2]
     assert (server.name, server.functions) == ("demo", ())
     assert _offered(build)["ping"] is calculator.functions[0]
-    assert _owners(build) == {"ping": "calculator"}
+    assert _owners(build) == {"ping": "calculator", "read_tool_output": "read_tool_output"}
 
 
 def test_an_mcp_function_yields_to_a_local_toolkit_that_shares_its_toolkit_name(tmp_path: Path) -> None:
@@ -467,7 +475,7 @@ def test_an_mcp_function_yields_to_a_local_toolkit_that_shares_its_toolkit_name(
     assert (server.name, server.functions) == ("demo", ())
     assert (local.name, [function.name for function in local.functions]) == ("demo", ["ping"])
     assert _offered(build)["ping"] is local.functions[0]
-    assert _owners(build) == {"ping": "calculator"}
+    assert _owners(build) == {"ping": "calculator", "read_tool_output": "read_tool_output"}
 
 
 def test_an_mcp_function_yields_to_a_generated_one_and_mcp_copies_of_one_name_all_leave(tmp_path: Path) -> None:
@@ -518,7 +526,7 @@ def test_a_configured_function_named_like_a_generated_one_is_what_the_run_offers
     assert (configured.name, generated.name) == ("calculator", "search_knowledge_base")
     [offered] = configured.functions
     assert _offered(build)["search_knowledge_base"] is offered
-    assert _owners(build) == {"search_knowledge_base": "calculator"}
+    assert _owners(build) == {"search_knowledge_base": "calculator", "read_tool_output": "read_tool_output"}
     assert build.tool_jobs is not None
     job_tool = build.tool_jobs.tools["search_knowledge_base"]
     assert (job_tool.function, job_tool.toolkit_name, job_tool.toolkit) == (offered, "calculator", built["calculator"])
@@ -665,7 +673,7 @@ def test_a_toolkit_that_cannot_be_adapted_drops_only_itself_and_its_deferral(tmp
     with patch.object(toolkit_builder, "build_agent_toolkit", side_effect=build_toolkit), capture_logs() as logs:
         build = _build(config, runtime_paths)
 
-    assert [toolkit.name for toolkit in build.spec.toolkits] == ["calculator", "skills"]
+    assert [toolkit.name for toolkit in build.spec.toolkits] == ["calculator", "skills", "read_tool_output"]
     assert build.request_template.deferred_tools.names == frozenset()
     assert not any("Deferred Tool Discovery" in instruction for instruction in build.prompt.instructions)
     [warning] = [log for log in logs if log["event"] == "Could not load tool for agent construction"]
@@ -674,7 +682,7 @@ def test_a_toolkit_that_cannot_be_adapted_drops_only_itself_and_its_deferral(tmp
 
 
 def test_a_persona_build_offers_only_its_tools_and_speaks_with_its_prompt(tmp_path: Path) -> None:
-    """An authored subagent persona narrows the child to its tool list and replaces the agent's prompt with its own."""
+    """An authored persona narrows configured tools and replaces the agent's prompt while keeping scoped lookup."""
     config, runtime_paths = _config(tmp_path)
     persona = SubagentPersona(
         source_kind="inline",
@@ -685,8 +693,8 @@ def test_a_persona_build_offers_only_its_tools_and_speaks_with_its_prompt(tmp_pa
 
     build = _build(config, runtime_paths, knowledge=_knowledge(), persona=persona)
 
-    assert set(_offered(build)) == _CALCULATOR_FUNCTIONS
-    assert _owners(build) == dict.fromkeys(_CALCULATOR_FUNCTIONS, "calculator")
+    assert set(_offered(build)) == _CALCULATOR_FUNCTIONS | {"read_tool_output"}
+    assert _owners(build) == {"calculate": "calculator", "read_tool_output": "read_tool_output"}
     assert build.prompt.persona == "You are the reviewer."
     assert "Answer questions about the team handbook." not in (build.prompt.role or "")
     assert (build.prompt.knowledge_block, build.prompt.skills_block) == (None, None)

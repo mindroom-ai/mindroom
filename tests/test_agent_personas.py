@@ -263,10 +263,10 @@ def test_persona_tool_subset_hides_other_functions(tmp_path: Path) -> None:
 
 
 def test_persona_function_entry_exposes_only_that_function(tmp_path: Path) -> None:
-    """A toolkit.function entry keeps one function of its toolkit visible."""
+    """A toolkit.function entry keeps one function of its toolkit visible alongside scoped lookup."""
     runtime = _runtime(tmp_path, tools=["filesystem"])
     build = _child(runtime, ["filesystem.read_file"])
-    assert _function_names(build) == ["read_file"]
+    assert _function_names(build) == ["read_file", "read_tool_output"]
 
 
 def test_persona_refuses_a_function_its_caller_configuration_removes(tmp_path: Path) -> None:
@@ -286,7 +286,7 @@ def test_persona_names_a_function_its_caller_offers_but_cannot_pause_for(tmp_pat
 
     build = _child(runtime, ["filesystem.read_file", "filesystem.write_file"], supports_native_tool_approval=False)
 
-    assert _function_names(build) == ["read_file"]
+    assert _function_names(build) == ["read_file", "read_tool_output"]
 
 
 @pytest.mark.parametrize(

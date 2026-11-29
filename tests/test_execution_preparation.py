@@ -118,6 +118,7 @@ async def _prepare_common(
             runtime_paths=_runtime_paths(Path("/nonexistent")),
             resolved_inputs=replace(resolved_inputs, execution_plan=plan),
             compaction_lifecycle=None,
+            pruned_tool_output_version=1,  # This request has no lookup tool.
             **kwargs,
         )
 
