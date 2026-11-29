@@ -17,11 +17,12 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.headless import HeadlessConfigError, HeadlessRun, HeadlessWorkflowResult, run_workflow, validate_config
 from mindroom.providers import model_http_client
 from mindroom.runtime_resolution import resolve_agent_storage
+from mindroom.script_runs.manager import ScriptRunManager, ScriptRunManagerError
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES
 from mindroom.script_runs.store import ScriptRunStore
 from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowRunState
-from mindroom.workflow_runs.store import WorkflowRunStore
+from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError
 from tests.providers.golden_support import Wire
 from tests.test_headless import _header_config, _Reply, _run_headers, _wire_reply
 from tests.test_headless_mcp_minimal import (  # noqa: F401
@@ -39,6 +40,8 @@ if TYPE_CHECKING:
 
     import httpx2
 
+    from mindroom.script_runs.models import ScriptRunRecord
+
 pytestmark = pytest.mark.skipif(not background_script_supervision_supported(), reason="Requires process supervision.")
 
 
@@ -50,20 +53,25 @@ def _roomless(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_inline_workflow(tmp_path: Path) -> None:
-    """The real shim passes args and returns its report through the loopback server."""
+@pytest.mark.parametrize(
+    "shell_options",
+    [{}, {"sandbox": False}, {"mount_read_only": False}],
+    ids=["default", "sandbox-off", "mount-read-only-off"],
+)
+async def test_inline_workflow(tmp_path: Path, shell_options: dict[str, bool]) -> None:
+    """The real shim runs a local shell, including when sandbox options are explicitly disabled."""
     result = await run_workflow(
         _config("workflow", "shell"),
         agent="coder",
         storage=tmp_path / "storage",
         workdir=tmp_path,
-        args={"key": "result"},
+        args={"key": "result", "shell_options": shell_options},
         max_wall_seconds=12,
         source="""
 from mindroom.workflow import shell, state
 
 def main(args):
-    state.set(args["key"], shell("pwd").output.strip())
+    state.set(args["key"], shell("pwd", **args["shell_options"]).output.strip())
     return state.get(args["key"])
 """,
     )
@@ -405,6 +413,15 @@ def main(args):
     [
         ('from mindroom.workflow import ask_user\ndef main(args): return ask_user("Proceed?")', "cannot use ask_user"),
         ('from mindroom.workflow import shell\ndef main(args): return shell("touch no", sandbox=True)', "sandboxes"),
+        ('from mindroom.workflow import shell\ndef main(args): return shell("touch no", worker="worker")', "sandboxes"),
+        (
+            'from mindroom.workflow import shell\ndef main(args): return shell("touch no", mount_dir="project")',
+            "sandboxes",
+        ),
+        (
+            'from mindroom.workflow import shell\ndef main(args): return shell("touch no", resource_profile="small")',
+            "resource_profile requires worker",
+        ),
         (
             'from mindroom.workflow import tool\ndef main(args): return tool("workflow", "workflow_read", action="list")',
             "no longer available",
@@ -524,3 +541,36 @@ def main(args):
     info = json.loads(marker.read_text())
     await _closed_socket_and_dead_process(info)
     assert _assert_stopped(storage, info["attempt"]) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [ScriptRunManagerError, WorkflowRunStoreError])
+async def test_reconciliation_error_is_reported_directly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: type[ValueError],
+) -> None:
+    """A failed poll is translated into a config error, not wrapped in an exception group."""
+    reconcile = ScriptRunManager.reconcile_durable
+
+    async def fail_once(
+        _manager: ScriptRunManager,
+        *,
+        run_id: str,
+        broker_revoked: bool = False,
+    ) -> ScriptRunRecord:
+        assert run_id
+        assert not broker_revoked
+        monkeypatch.setattr(ScriptRunManager, "reconcile_durable", reconcile)
+        msg = "could not reconcile the script"
+        raise error(msg)
+
+    monkeypatch.setattr(ScriptRunManager, "reconcile_durable", fail_once)
+    with pytest.raises(HeadlessConfigError, match="could not reconcile the script"):
+        await run_workflow(
+            _config("workflow"),
+            agent="coder",
+            storage=tmp_path,
+            source="import time\ndef main(args): time.sleep(60)",
+            max_wall_seconds=10,
+        )

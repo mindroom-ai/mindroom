@@ -458,9 +458,6 @@ def _prepare_shell_worker(
         return None
     worker, resource_profile = arguments.get("worker"), arguments.get("resource_profile")
     runtime_paths, config = context.runtime_paths, context.current_config
-    if context.execution_identity.channel == "headless":
-        msg = "Headless workflow shell calls cannot use workers or sandboxes."
-        raise WorkflowRunStoreError(msg)
     sandbox_config, sandbox_specified = parse_named_worker_sandbox(
         arguments.get("sandbox"),
         arguments.get("mount_dir"),
@@ -472,6 +469,9 @@ def _prepare_shell_worker(
             msg = "resource_profile requires worker, sandbox=True, or mount_dir."
             raise NamedWorkerError(msg)
         return _ShellExecutionPlan({k: v for k, v in arguments.items() if k not in ("sandbox", "mount_read_only")})
+    if context.execution_identity.channel == "headless":
+        msg = "Headless workflow shell calls cannot use workers or sandboxes."
+        raise WorkflowRunStoreError(msg)
 
     owner_scope, private_names = resolve_named_worker_scope(
         context.agent_name,

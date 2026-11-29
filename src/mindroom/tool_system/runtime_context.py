@@ -363,15 +363,11 @@ class DetachedToolRuntime:
 type ToolExecutionContext = ToolRuntimeContext | DetachedToolRuntime
 
 
-@contextmanager
-def tool_execution_scope(context: ToolExecutionContext) -> Iterator[None]:
+def tool_execution_scope(context: ToolExecutionContext) -> AbstractContextManager[None]:
     """Bind the correct tool authority, without inventing a Matrix context for a detached owner."""
     if isinstance(context, DetachedToolRuntime):
-        with detached_authority_scope(context.authority, context.execution_identity):
-            yield
-    else:
-        with tool_runtime_context(context):
-            yield
+        return detached_authority_scope(context.authority, context.execution_identity)
+    return tool_runtime_context(context)
 
 
 def _agent_workspace_root(context: ToolExecutionContext, *, create: bool) -> Path:

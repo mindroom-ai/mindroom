@@ -448,7 +448,7 @@ async def launch_child(
     source_kind = None
     if isinstance(context, ToolRuntimeContext):
         source_kind = _workflow_source_kind(run, store=store, jobs=job_runtime, fallback=context.source_kind)
-        if source_kind != context.source_kind:
+        if source_kind is not None and source_kind != context.source_kind:
             context = replace(context, source_kind=source_kind)
 
     job_id = _turn_job_id(run, node.key, node.generation, turn)

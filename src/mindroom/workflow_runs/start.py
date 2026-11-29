@@ -46,10 +46,7 @@ async def reserve_workflow(
     """
     title = arguments.get("title")
     raw_max_concurrent = arguments.get("max_concurrent")
-    max_concurrent = 16 if raw_max_concurrent is None else raw_max_concurrent
-    if isinstance(max_concurrent, bool) or not isinstance(max_concurrent, int) or max_concurrent < 1:
-        msg = "max_concurrent must be a whole number of at least 1."
-        raise WorkflowRunStoreError(msg)
+    max_concurrent = validate_max_concurrent(16 if raw_max_concurrent is None else raw_max_concurrent)
     max_cost = validate_max_cost_usd(arguments.get("max_cost_usd"))
     # The operator's ceiling is the most a start may ask for.
     max_concurrent = min(max_concurrent, limits.max_concurrent_agents or max_concurrent)
@@ -141,6 +138,14 @@ def preflight_source(raw: bytes) -> str:
             msg = f"Line {main.lineno}: main must accept one positional argument; use def main(args)."
             raise WorkflowRunStoreError(msg)
     return raw.decode()
+
+
+def validate_max_concurrent(value: object) -> int:
+    """Return the requested workflow concurrency, before applying the operator's ceiling."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        msg = "max_concurrent must be a whole number of at least 1."
+        raise WorkflowRunStoreError(msg)
+    return value
 
 
 def validate_max_cost_usd(value: object) -> float | None:
