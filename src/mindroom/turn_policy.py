@@ -20,6 +20,7 @@ from mindroom.constants import ROUTER_AGENT_NAME, RuntimePaths
 from mindroom.contacts.turns import contact_room, unmentioned_message_answerer
 from mindroom.dispatch_source import ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND, ScheduledHistoryBudget
 from mindroom.entity_resolution import entity_identity_registry
+from mindroom.event_journal.identity import journal_principal_id
 from mindroom.managed_room_notice import managed_room_notice, responder_display_names
 from mindroom.matrix.room_membership import cached_joined_member_ids
 from mindroom.matrix.rooms import is_dm_room
@@ -633,20 +634,33 @@ class TurnPolicy:
         if len(available_responders) == 1:
             self.deps.logger.info("Skipping routing: only one responder candidate")
             return ignore
-        return ignore if await self._is_interactive_text_answer(dispatch) else DispatchPlan(kind="route")
+        return (
+            ignore
+            if await self._is_interactive_text_answer(dispatch, available_responders)
+            else DispatchPlan(kind="route")
+        )
 
-    async def _is_interactive_text_answer(self, dispatch: PreparedDispatch) -> bool:
-        """A numeric answer is for the principal owning the prompt, not the steward."""
+    async def _is_interactive_text_answer(
+        self,
+        dispatch: PreparedDispatch,
+        available_responders: Sequence[MatrixID],
+    ) -> bool:
+        """Leave a numeric answer to an eligible prompt owner, or to whoever already claimed it."""
         envelope = dispatch.envelope
         selection_key = envelope.body.strip()
         if not envelope.origin.may_answer_interactive_prompt or len(selection_key) != 1 or not selection_key.isdigit():
             return False
+        registry = entity_identity_registry(self.deps.runtime.config, self.deps.runtime_paths)
         journal = self.deps.runtime.orchestrator.event_journal_store()
         return await journal.has_open_interactive_text_prompt(
             room_id=dispatch.target.room_id,
             thread_id=dispatch.source_thread_id,
             selection_key=selection_key,
             source_event_id=envelope.source_event_id,
+            eligible_principal_ids=tuple(
+                journal_principal_id(registry.entity_name_or_username(responder), responder.full_id)
+                for responder in available_responders
+            ),
         )
 
     @timed("dispatch_action_resolution")

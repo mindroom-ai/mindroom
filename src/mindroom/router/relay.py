@@ -133,11 +133,10 @@ async def _select_responder(
         ):
             eligible = set(responder_candidates)
             registry = entity_identity_registry(config, paths)
-            names = [
-                registry.entity_name_or_username(agent)
-                for agent in get_agents_in_thread(thread_history, config, paths, room_id=room.room_id)
-                if agent in eligible
-            ]
+            participants = get_agents_in_thread(thread_history, config, paths, room_id=room.room_id)
+            names = [registry.entity_name_or_username(agent) for agent in participants if agent in eligible]
+            if len(participants) >= 2 and len(names) == 1:
+                return ResponderSelection(names[0])
             if len(names) >= 2:
                 last_responder = get_last_thread_responder(
                     thread_history,
@@ -154,6 +153,7 @@ async def _select_responder(
                     paths,
                     thread_history,
                     room_id=room.room_id,
+                    thread_id=thread_id,
                 )
         if len(responder_candidates) > 1:
             deps.logger.info("Handling AI routing", event_id=event.event_id)

@@ -75,7 +75,8 @@ Mention a specific agent or team to get an answer, or several agents for an ad-h
 
 Set `router.judgment` to let System One (TypeSafe), the OpenAI Decisions API, or a tool-free LLM choose among eligible responders before ordinary LLM routing.
 The same setting chooses the responder in multi-agent threads and refines ad hoc team mode.
-When it is unset, multi-agent thread selection and team-mode refinement use `router.model` with a five-second deadline.
+When it is unset, multi-agent thread selection uses `router.model` with any applicable room or thread model override, and team-mode refinement uses `router.model` directly.
+Both have a five-second deadline.
 Explicit mentions still choose who can answer, and access control and the single-candidate shortcut are unchanged.
 
 Set `TYPESAFE_API_KEY` in the process environment or the `.env` next to `config.yaml`, then enable it:

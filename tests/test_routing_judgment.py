@@ -16,7 +16,7 @@ from mindroom.config.agent import AgentPrivateConfig
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import RouterConfig
-from mindroom.constants import SOURCE_KIND_KEY, TEAM_MEMBERS_CONTENT_KEY, THREAD_SUMMARY_CONTENT_KEY
+from mindroom.constants import ROUTER_AGENT_NAME, SOURCE_KIND_KEY, TEAM_MEMBERS_CONTENT_KEY, THREAD_SUMMARY_CONTENT_KEY
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
@@ -24,10 +24,12 @@ from mindroom.judgment.client import JudgmentClient
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.routing_judgment import ResponderSelection, judge_thread_responder
+from mindroom.thread_models import set_thread_model_override
 from mindroom.thread_utils import get_last_thread_responder
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
 from tests.conftest import bind_runtime_paths, install_model_providers, make_visible_message, test_runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
+from tests.room_settings_helpers import set_room_model_override
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -410,6 +412,12 @@ async def test_llm_router_context_drops_tool_markers(tmp_path: Path, monkeypatch
         (["code", "research"], "research", '{"choice":"team"}', ResponderSelection(team_members=("code", "research"))),
         (["code", "research"], "code", '{"choice":null}', ResponderSelection("code")),
         (
+            ["code", "research"],
+            ("code", "research"),
+            '{"choice":"team"}',
+            ResponderSelection(team_members=("code", "research")),
+        ),
+        (
             ["hidden", "code", "research"],
             ("code", "research"),
             "not JSON",
@@ -428,6 +436,7 @@ async def test_llm_router_context_drops_tool_markers(tmp_path: Path, monkeypatch
     ids=[
         "team",
         "abstain",
+        "same-two-member-team",
         "keep-team-on-error",
         "keep-team-on-abstention",
         "private-solo",
@@ -446,7 +455,7 @@ async def test_thread_choice_uses_variant_e_and_preserves_prior_on_failure(
     """By default the router model judges only eligible participants, with clearly labeled evidence."""
     paths = test_runtime_paths(tmp_path)
     config = _config()
-    if candidates == ["code", "hidden"]:
+    if "hidden" in candidates:
         config.agents["hidden"].private = AgentPrivateConfig(per="user")
     config.models["steering"] = config.models["default"]
     config.router = RouterConfig(model="steering")
@@ -502,3 +511,85 @@ async def test_thread_choice_uses_variant_e_and_preserves_prior_on_failure(
         {"role": "assistant", "text": "[team] We compared both sketches."},
         {"role": "user", "text": "[user] What do you both think?"},
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("choice", "members"),
+    [("last_team", ("code", "research")), ("team", ("hidden", "code", "research"))],
+)
+async def test_thread_judge_can_choose_the_last_team_separately_from_all_participants(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    choice: str,
+    members: tuple[str, ...],
+) -> None:
+    """A joint reply by two agents need not bring in the third agent who replied earlier."""
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(_config(), paths)
+    config.router.judgment = None
+    candidates = ["hidden", "code", "research"]
+    ids = entity_identity_registry(config, paths).current_ids
+    history = [
+        make_visible_message(sender=ids["hidden"].full_id, body="I have a third idea."),
+        make_visible_message(
+            sender=ids["code"].full_id,
+            body="We agree on the first idea.",
+            content={TEAM_MEMBERS_CONTENT_KEY: ["code", "research"]},
+        ),
+    ]
+    prior = get_last_thread_responder(history, config, paths, eligible_agent_names=candidates)
+    assert prior == ("code", "research")
+    model = ScriptedModel([answer(json.dumps({"choice": choice}))])
+    install_model_providers(monkeypatch, {"default": model})
+
+    selection = await judge_thread_responder("What about cost?", candidates, prior, config, paths, history)
+
+    [sent] = model.requests
+    payload = json.loads(sent.messages[-1].get_content_string())
+    assert set(payload["question"]["criteria"]) == {"candidate_0", "candidate_1", "candidate_2", "last_team", "team"}
+    assert "code, research" in payload["question"]["criteria"]["last_team"]
+    assert payload["guidance"].startswith("The most recent reply came from: team (code, research). ")
+    assert selection == ResponderSelection(team_members=members)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expected_model", ["room", "thread", "explicit"])
+async def test_implicit_thread_judge_uses_effective_router_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    expected_model: str,
+) -> None:
+    """Room and thread overrides affect the implicit judge, never an explicitly configured one."""
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(_config(), paths)
+    config.models.update(dict.fromkeys(("room", "thread", "explicit"), config.models["default"]))
+    config.router.judgment = (
+        LLMJudgmentConfig(provider="llm", model="explicit") if expected_model == "explicit" else None
+    )
+    room_id, thread_id = "!room:localhost", "$thread:localhost"
+    set_room_model_override(paths, room_id=room_id, model_name="room")
+    if expected_model != "room":
+        set_thread_model_override(
+            paths,
+            thread_id=thread_id,
+            entity_names=(ROUTER_AGENT_NAME,),
+            model_name="thread",
+            config=config,
+        )
+    model = ScriptedModel([answer('{"choice":"candidate_0"}')])
+    install_model_providers(monkeypatch, {expected_model: model, "default": ScriptedModel([answer('{"choice":null}')])})
+
+    selection = await judge_thread_responder(
+        "Can you write the code?",
+        ["code", "research"],
+        "research",
+        config,
+        paths,
+        (),
+        room_id=room_id,
+        thread_id=thread_id,
+    )
+
+    assert selection == ResponderSelection("code")
+    assert len(model.requests) == 1

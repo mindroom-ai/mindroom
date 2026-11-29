@@ -47,6 +47,7 @@ from mindroom.command_turn_executor import CommandTurnExecutor, CommandTurnExecu
 from mindroom.commands.parsing import CommandType, command_parser
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
+from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.config.participation import ParticipationConfig
@@ -172,6 +173,7 @@ from tests.authorization_helpers import (
 from tests.conftest import (
     SETTLE_TIMEOUT_SECONDS,
     bind_runtime_paths,
+    install_model_providers,
     make_conversation_reader_mock,
     make_ingress_facts,
     make_matrix_client_mock,
@@ -183,6 +185,7 @@ from tests.conftest import (
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.journal_helpers import admit_dispatch_event
 from tests.reply_span_helpers import no_reply_jobs
 from tests.runtime_fakes import ReadyRuntime, ready_runtime
@@ -9754,13 +9757,13 @@ async def test_steward_routes_only_participants_and_answers_or_relays_with_exact
     assert isinstance(harness.runtime.orchestrator, ReadyRuntime)
     harness.runtime.orchestrator.steward = steward
     harness.runner.answers = not (local_owner and team)
-    selection = ResponderSelection(team_members=names) if team else ResponderSelection(owner)
-    judge = AsyncMock(return_value=selection)
+    judge = AsyncMock(return_value=ResponderSelection(team_members=names) if team else ResponderSelection(owner))
     monkeypatch.setattr("mindroom.router.relay.judge_thread_responder", judge)
     monkeypatch.setattr("mindroom.turns.dispatch.select_ad_hoc_team_mode", AsyncMock(return_value=TeamMode.COLLABORATE))
     await harness.deliver(room, event)
     judge.assert_awaited_once()
     assert judge.await_args.args[:3] == (event.body, list(names), "fin")
+    assert judge.await_args.kwargs["thread_id"] == _THREAD_ROOT
     assert all(msg.event_id != event.event_id for msg in judge.await_args.args[5])
     if local_owner:
         assert harness.gateway.routes == []
@@ -9802,6 +9805,67 @@ async def test_steward_routes_only_participants_and_answers_or_relays_with_exact
         assert resumed.form_team is not None
         assert set(resumed.form_team.eligible_member_names) == set(names)
         judge.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_steward_relay_keeps_the_thread_with_its_only_available_participant(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If one participant drops out, the relay keeps the turn with the other, not a room bystander."""
+    config = bind_runtime_paths(
+        Config(agents={name: AgentConfig(display_name=name) for name in ("general", "research", "bystander")}),
+        test_runtime_paths(tmp_path / "runtime"),
+    )
+    harness = _build_harness(config, tmp_path, agent_name=ROUTER_AGENT_NAME)
+    assert isinstance(harness.runtime.orchestrator, ReadyRuntime)
+    harness.runtime.orchestrator.unavailable.add("research")
+    room = _room_with_members(config, ROUTER_AGENT_NAME, "general", "research", "bystander")
+    history = [
+        make_visible_message(body="Compare the sketches", event_id=_THREAD_ROOT),
+        make_visible_message(sender=_entity_user_id(config, "general"), body="Sketch one is simpler"),
+        make_visible_message(sender=_entity_user_id(config, "research"), body="Sketch two will cost less"),
+    ]
+    monkeypatch.setattr(
+        "mindroom.router.relay.suggest_responder_for_message",
+        AsyncMock(return_value=ResponderSelection("bystander")),
+    )
+
+    await execute_router_relay(
+        harness.dispatcher.deps,
+        room,
+        _text_event("Why?", thread_id=_THREAD_ROOT),
+        history,
+        _THREAD_ROOT,
+        requester_user_id=_SENDER,
+    )
+
+    [content] = harness.gateway.routes
+    assert content[constants.ROUTE_EVENT_TYPE]["entity"] == _entity_user_id(config, "general")
+
+
+@pytest.mark.asyncio
+async def test_ordinary_explicit_team_keeps_coordinate_fallback_despite_route_owner_marker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ordinary message cannot opt in to the routed team's collaboration fallback."""
+    config = _two_agent_config(tmp_path)
+    config.router.judgment = LLMJudgmentConfig(provider="llm", model="default")
+    install_model_providers(monkeypatch, {"default": ScriptedModel([answer('{"choice":null}')])})
+    harness = _build_harness(config, tmp_path)
+    room = _room_with_members(config, "general", "research")
+    general_id = _entity_user_id(config, "general")
+    event = _text_event("Review these sketches together")
+    event.source["content"]["m.mentions"] = {"user_ids": [general_id, _entity_user_id(config, "research")]}
+    event.source[constants.ROUTE_TEAM_OWNER_KEY] = general_id
+    team_response = AsyncMock(wraps=harness.runner.generate_team_response_helper)
+    monkeypatch.setattr(harness.runner, "generate_team_response_helper", team_response)
+
+    await harness.deliver(room, event)
+
+    [response] = team_response.await_args_list
+    assert response.kwargs["team_mode"] == "coordinate"
 
 
 @pytest.mark.parametrize(

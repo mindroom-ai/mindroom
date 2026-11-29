@@ -7,18 +7,17 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import STREAM_STATUS_KEY, RuntimePaths, resolve_runtime_paths
+from mindroom.constants import ROUTE_EVENT_TYPE, RuntimePaths, resolve_runtime_paths
 from mindroom.final_delivery import StreamTransportOutcome
-from mindroom.knowledge.utils import _KnowledgeResolution
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.media_inputs import MediaInputs
-from mindroom.teams.spec import TeamMode
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot, owned_matrix_login
 from tests.conftest import (
@@ -35,6 +34,7 @@ from tests.conftest import (
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import streamed_answer
+from tests.runtime_fakes import ready_runtime
 from tests.threading_helpers import seed_thread_history
 
 if TYPE_CHECKING:
@@ -270,24 +270,22 @@ async def test_agent_ignores_other_agents(
 
 
 @pytest.mark.asyncio
-@patch("mindroom.teams.members.resolve_agent_knowledge_access")
 async def test_agent_responds_in_threads_based_on_participation(  # noqa: PLR0915
-    mock_resolve_agent_knowledge_access: MagicMock,
     mock_calculator_agent: AgentMatrixUser,
+    mock_general_agent: AgentMatrixUser,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Test that agents respond in threads based on whether other agents are participating."""
-    # Create the config first to get the actual domain
-    mock_config = _make_config(tmp_path)
-    mock_config.models = {"default": ModelConfig(provider="anthropic", id="claude-haiku-4-5")}
-    mock_resolve_agent_knowledge_access.return_value = _KnowledgeResolution(knowledge=None)
-    # Every model builds as the team's leader, which answers on its own; the members are never asked.
-    team_leader = ScriptedModel([answer("Team response")])
-    install_model_providers(monkeypatch, {"default": team_leader})
+    config = _make_config(tmp_path)
+    paths = runtime_paths_for(config)
+    config.defaults.enable_streaming = False
+    orchestrator = ready_runtime(config, paths)
+    orchestrator.steward = "general"
+    judge = ScriptedModel([answer('{"choice":"candidate_0"}')])
+    install_model_providers(monkeypatch, {"default": judge})
 
-    # Use the actual domain from config (which comes from MATRIX_HOMESERVER env var)
-    domain = mock_config.get_domain(runtime_paths_for(mock_config))
+    domain = config.get_domain(paths)
     test_room_id = "!test:localhost"  # Room ID can stay as localhost
     test_user_id = f"@alice:{domain}"
     thread_root_id = f"$thread_root:{domain}"
@@ -295,10 +293,9 @@ async def test_agent_responds_in_threads_based_on_participation(  # noqa: PLR091
     # Update the mock agent to use the correct domain
     mock_calculator_agent.user_id = f"@mindroom_calculator:{domain}"
 
-    with (
-        patch("mindroom.bot.login_agent_owned_session") as mock_login,
-        patch("mindroom.turns.dispatch.select_ad_hoc_team_mode", new=AsyncMock()) as mock_select_mode,
-    ):
+    mock_general_agent.user_id = f"@mindroom_general:{domain}"
+
+    with patch("mindroom.bot.login_agent_owned_session") as mock_login:
         mock_client = make_matrix_client_mock(user_id=mock_calculator_agent.user_id)
         mock_client.user_id = mock_calculator_agent.user_id
         mock_client.room_send.side_effect = [
@@ -306,17 +303,8 @@ async def test_agent_responds_in_threads_based_on_participation(  # noqa: PLR091
             nio.RoomSendResponse.from_dict({"event_id": "$edit"}, test_room_id),
         ]
         mock_login.return_value = owned_matrix_login(mock_client)
-        mock_select_mode.return_value = TeamMode.COLLABORATE
 
-        config = _make_config(tmp_path)
-        config.defaults.enable_streaming = False
-
-        bot = make_test_agent_bot(
-            mock_calculator_agent,
-            config,
-            runtime_paths_for(config),
-            rooms=[test_room_id],
-        )
+        bot = make_test_agent_bot(mock_calculator_agent, rooms=[test_room_id], orchestrator=orchestrator)
         install_direct_response_admission(bot)
         install_runtime_journal_support(bot)
 
@@ -389,7 +377,7 @@ async def test_agent_responds_in_threads_based_on_participation(  # noqa: PLR091
         # With stop button support: placeholder + reaction + final
         assert bot.client.room_send.call_count >= 2
 
-        # Test 2: Thread with multiple agents - should form team and respond
+        # Test 2: A non-steward leaves the untagged follow-up to the steward's judgment.
         bot.client.room_send.reset_mock()
 
         # Create a new message event with a different ID for Test 2
@@ -443,34 +431,35 @@ async def test_agent_responds_in_threads_based_on_participation(  # noqa: PLR091
             thread_id=thread_root_id,
             messages=thread_history,
         )
-        # A homeserver never reuses an event ID, and each reply is bound to the one it created.
-        bot.client.room_send.side_effect = [
-            nio.RoomSendResponse.from_dict({"event_id": "$placeholder-team"}, test_room_id),
-            nio.RoomSendResponse.from_dict({"event_id": "$edit-team"}, test_room_id),
-        ]
-
-        mock_ai = AsyncMock()
-        mock_team_response = AsyncMock(return_value="Team response")
-        with patch_response_runner_module(
-            stream_agent_response=streamed_answer(mock_ai),
-            team_response_stream=streamed_answer(mock_team_response),
-            should_use_streaming=AsyncMock(return_value=False),
-        ):
+        with capture_logs() as logs:
             await bot._on_message(room, message_event_2)
             await drain_coalescing(bot)
 
-        # Should form team and send team response when multiple agents in thread
-        mock_ai.assert_not_called()
-        mock_team_response.assert_awaited_once()
-        assert bot.client.room_send.call_count == 2
-        placeholder_content = bot.client.room_send.call_args_list[0].kwargs["content"]
-        final_content = bot.client.room_send.call_args_list[1].kwargs["content"]
-        assert placeholder_content[STREAM_STATUS_KEY] == "pending"
-        assert placeholder_content["body"].startswith("🤝 Team Response: Thinking...")
-        assert final_content["m.relates_to"]["rel_type"] == "m.replace"
-        assert final_content["m.relates_to"]["event_id"] == "$placeholder-team"
-        assert final_content["m.new_content"]["body"] != placeholder_content["body"]
-        bot.client.room_send.side_effect = None
+        assert any(
+            log["event"] == "Skipping individual response: multiple agents have participated in thread" for log in logs
+        )
+        bot.client.room_send.assert_not_called()
+        assert judge.requests == []
+
+        steward_client = make_matrix_client_mock(user_id=mock_general_agent.user_id)
+        steward_client.room_send.return_value = nio.RoomSendResponse.from_dict({"event_id": "$route"}, test_room_id)
+        mock_login.return_value = owned_matrix_login(steward_client)
+        steward = make_test_agent_bot(mock_general_agent, rooms=[test_room_id], orchestrator=orchestrator)
+        install_runtime_journal_support(steward)
+        await steward.start()
+        await seed_thread_history(steward, room_id=test_room_id, thread_id=thread_root_id, messages=thread_history)
+        await steward._on_message(room, message_event_2)
+        await drain_coalescing(steward)
+
+        assert len(judge.requests) == 1
+        steward_client.room_send.assert_awaited_once()
+        [route_send] = steward_client.room_send.await_args_list
+        assert route_send.kwargs["message_type"] == ROUTE_EVENT_TYPE
+        assert route_send.kwargs["content"][ROUTE_EVENT_TYPE] == {
+            "entity": mock_calculator_agent.user_id,
+            "event_ids": [message_event_2.event_id],
+            "thread_id": thread_root_id,
+        }
 
         # Reset mocks for Test 3
         bot.client.room_send.reset_mock()

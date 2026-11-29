@@ -1170,9 +1170,7 @@ class TurnDispatcher:
                         action.form_team.eligible_member_names,
                         self.deps.runtime.config,
                         self.deps.runtime_paths,
-                        fallback_mode=(
-                            TeamMode.COLLABORATE if ROUTE_TEAM_OWNER_KEY in event.source else action.form_team.mode
-                        ),
+                        fallback_mode=TeamMode.COLLABORATE if dispatch.routed_team else action.form_team.mode,
                     )
             payload_preparation = ResponsePayloadPreparation(
                 dispatch=dispatch,

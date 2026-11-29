@@ -227,8 +227,9 @@ class EventJournalStore:
         thread_id: str | None,
         selection_key: str,
         source_event_id: str,
+        eligible_principal_ids: tuple[str, ...],
     ) -> bool:
-        """Return only whether any principal expects or already claimed this interactive text answer."""
+        """Return whether an eligible owner expects this answer or any owner has already consumed it."""
         return await self.backend.read(
             partial(
                 interactive_questions.has_open_text_prompt,
@@ -236,6 +237,7 @@ class EventJournalStore:
                 thread_id=thread_id,
                 selection_key=selection_key,
                 source_event_id=source_event_id,
+                eligible_principal_ids=eligible_principal_ids,
             ),
         )
 

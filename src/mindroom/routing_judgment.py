@@ -15,6 +15,7 @@ from mindroom.judgment.evaluator import create_choice_evaluator
 from mindroom.judgment.state import ChoiceQuestion, JudgmentMessage, fit_judgment_request
 from mindroom.thread_utils import thread_participation_messages
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.turn_model import ModelScope, resolve_turn_model
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -102,10 +103,16 @@ async def judge_thread_responder(
     thread_history: Sequence[ResolvedVisibleMessage],
     *,
     room_id: str | None = None,
+    thread_id: str | None = None,
 ) -> ResponderSelection:
     """Choose a solo or joint reply in a multi-agent thread; history precedes the current request."""
     team_members = tuple(name for name in candidates if name in config.agents and config.agents[name].private is None)
     team = ResponderSelection(team_members=team_members) if len(team_members) >= 2 else None
+    last_team = (
+        last_responder
+        if len(team_members) > 2 and isinstance(last_responder, tuple) and set(last_responder) < set(team_members)
+        else None
+    )
     fallback = (
         ResponderSelection(team_members=last_responder)
         if isinstance(last_responder, tuple)
@@ -113,14 +120,16 @@ async def judge_thread_responder(
             last_responder if last_responder in candidates else (candidates[-1] if candidates else None),
         )
     )
-    if not 2 <= len(candidates) <= 255 - (team is not None):
+    if not 2 <= len(candidates) <= 255 - (team is not None) - (last_team is not None):
         return fallback
     choices = {f"candidate_{index}": name for index, name in enumerate(candidates)}
     tools = config_plugins(config, runtime_paths).tools
     options = [
         (key, f"Only agent {name} replies. {describe_agent(name, config, tools)}") for key, name in choices.items()
     ]
+    team_choices: dict[str, ResponderSelection] = {}
     if team is not None:
+        team_choices["team"] = team
         options.append(
             (
                 "team",
@@ -129,6 +138,14 @@ async def judge_thread_responder(
                 "or asks a follow-up to a joint comparison that needs multiple domains.",
             ),
         )
+    last_label = (
+        "team" if isinstance(last_responder, tuple) else (f"agent {last_responder}" if last_responder else "none")
+    )
+    if last_team is not None:
+        last_members = ", ".join(last_team)
+        options.append(("last_team", f"Continue with agents {last_members} replying together as the same team."))
+        team_choices["last_team"] = ResponderSelection(team_members=last_team)
+        last_label = f"team ({last_members})"
     question = ChoiceQuestion(
         id="thread_responder",
         instructions=(
@@ -136,9 +153,6 @@ async def judge_thread_responder(
             "one specific participating agent, or the participating agents together as a team."
         ),
         options=tuple(options),
-    )
-    last_label = (
-        "team" if isinstance(last_responder, tuple) else (f"agent {last_responder}" if last_responder else "none")
     )
     guidance = (
         f"The most recent reply came from: {last_label}. "
@@ -171,7 +185,12 @@ async def judge_thread_responder(
         return fallback
     settings = config.router.judgment or LLMJudgmentConfig(
         provider="llm",
-        model=config.router.model,
+        model=resolve_turn_model(
+            config,
+            runtime_paths,
+            ModelScope(entity=ROUTER_AGENT_NAME, room_id=room_id, thread_id=thread_id),
+            None,
+        ).model_name,
         timeout_seconds=5.0,
     )
     evaluate = create_choice_evaluator(
@@ -186,7 +205,6 @@ async def judge_thread_responder(
     result = await evaluate(request)
     if result.failure is not None or result.decision is None:
         return fallback
-    if result.decision.option == "team" and team is not None:
-        return team
-    name = choices.get(result.decision.option)
-    return ResponderSelection(name) if name is not None else fallback
+    option = result.decision.option
+    name = choices.get(option)
+    return ResponderSelection(name) if name is not None else team_choices.get(option, fallback)

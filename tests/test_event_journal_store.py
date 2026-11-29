@@ -4207,17 +4207,40 @@ class TestInteractiveQuestionClaims:
         await admit(alice, "$turn")
         await _activate_interactive_question(alice, "$first", options={"2": "two"}, ts=1_000)
         await _activate_interactive_question(alice, "$second", ts=2_000)
-        check = journal_store.has_open_interactive_text_prompt
 
-        assert not await check(room_id=ROOM, thread_id="$thread", selection_key="1", source_event_id="$answer")
-        assert not await check(room_id=ROOM, thread_id="$other", selection_key="2", source_event_id="$answer")
-        assert await check(room_id=ROOM, thread_id="$thread", selection_key="2", source_event_id="$answer")
+        async def check(
+            selection_key: str,
+            *,
+            source_event_id: str = "$answer",
+            thread_id: str = "$thread",
+            owners: tuple[str, ...] = ("agent@alice",),
+        ) -> bool:
+            return await journal_store.has_open_interactive_text_prompt(
+                room_id=ROOM,
+                thread_id=thread_id,
+                selection_key=selection_key,
+                source_event_id=source_event_id,
+                eligible_principal_ids=owners,
+            )
+
+        assert not await check("1")
+        assert not await check("2", thread_id="$other")
+        assert await check("2")
+        assert not await check("2", owners=("agent@bob", "agent@carol"))
 
         await admit(alice, "$answer", thread_id="$thread", content=text("2"), ts=2_500)
         await _activate_interactive_question(alice, "$first", revision_event_id="$edited", options={"1": "one"})
 
-        assert not await check(room_id=ROOM, thread_id="$thread", selection_key="2", source_event_id="$other")
-        assert await check(room_id=ROOM, thread_id="$thread", selection_key="2", source_event_id="$answer")
+        assert not await check("2", source_event_id="$other")
+        assert await check("2")
+        assert not await check("2", owners=("agent@bob", "agent@carol"))
+        assert not await check("2", owners=())
+
+        assert await alice.claim_interactive_text(source_event_id="$answer") is not None
+        await alice.settle("$answer")
+        assert await check("2", owners=("agent@bob", "agent@carol"))
+        assert await check("2", owners=())
+        assert not await check("2", source_event_id="$other", owners=())
 
     async def test_room_level_text_claim_matches_a_room_level_question(
         self,

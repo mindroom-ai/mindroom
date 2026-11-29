@@ -630,6 +630,7 @@ visibility = [
     "mindroom.tool_jobs.follow_ups",
     "mindroom.thread_auto_reopen",
     "mindroom.tool_jobs.runtime",
+    "mindroom.turn_policy",
     "mindroom.turn_store",
     "mindroom.turns.ingress",
     "mindroom.voice.visible_voice_echo",
@@ -9574,6 +9575,7 @@ depends_on = [
     "mindroom.constants",
     "mindroom.contacts.turns",
     "mindroom.entity_resolution",
+    "mindroom.event_journal",
     "mindroom.managed_room_notice",
     "mindroom.matrix.room_membership",
     "mindroom.matrix.rooms",
@@ -14104,6 +14106,7 @@ depends_on = [
     "mindroom.constants",
     "mindroom.entity_resolution",
     "mindroom.thread_utils",
+    "mindroom.turn_model",
     "mindroom.agent_descriptions", "mindroom.judgment.conversation", "mindroom.judgment.evaluator", "mindroom.judgment.state", "mindroom.tool_system.plugins",
 ]
 visibility = ["mindroom.routing", "mindroom.router.relay"]

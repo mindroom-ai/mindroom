@@ -26,14 +26,17 @@ from mindroom.conversation_resolver import MessageContext
 from mindroom.custom_tools.thread_move import _plan_thread_copy
 from mindroom.dispatch_source import ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
+from mindroom.event_journal.identity import journal_principal_id
+from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content
 from mindroom.logging_config import get_logger
+from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.message_target import MessageTarget
 from mindroom.teams.formation import TeamIntent, TeamMemberStatus, TeamOutcome
 from mindroom.teams.spec import TeamMode
 from mindroom.thread_utils import get_agents_in_thread, get_last_thread_responder, history_mentioned_user_ids
 from mindroom.turn_origin import TurnIntent
-from mindroom.turn_policy import PreparedDispatch, TurnPolicy
+from mindroom.turn_policy import DispatchPlan, PreparedDispatch, TurnPolicy
 from tests.access_schema_support import refresh_memberships, with_responder_access
 from tests.authorization_helpers import (
     make_test_turn_policy_deps,
@@ -51,6 +54,7 @@ from tests.runtime_fakes import ready_runtime
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.event_journal import EventJournalStore
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.identity import MatrixID
     from mindroom.turn_policy import _ResponderAvailability
@@ -74,11 +78,17 @@ def config(tmp_path: Path) -> Config:
     )
 
 
-def _policy_for(config: Config, agent_name: str, *, steward: str | None = ROUTER_AGENT_NAME) -> TurnPolicy:
+def _policy_for(
+    config: Config,
+    agent_name: str,
+    *,
+    steward: str | None = ROUTER_AGENT_NAME,
+    journal_store: EventJournalStore | None = None,
+) -> TurnPolicy:
     """Return one bot's policy in a process whose rooms have ``steward`` as their steward."""
     runtime_paths = runtime_paths_for(config)
     registry = entity_identity_registry(config, runtime_paths)
-    orchestrator = ready_runtime(config, runtime_paths)
+    orchestrator = ready_runtime(config, runtime_paths, journal_store=journal_store)
     orchestrator.steward = steward
     return TurnPolicy(
         make_test_turn_policy_deps(
@@ -126,19 +136,26 @@ def _context(
     )
 
 
-def _dispatch(context: MessageContext, *, agent_name: str, room_id: str = _ROOM_ID) -> PreparedDispatch:
+def _dispatch(
+    context: MessageContext,
+    *,
+    agent_name: str,
+    room_id: str = _ROOM_ID,
+    requester: str = _SENDER,
+    prompt: str = "hello agents",
+) -> PreparedDispatch:
     target = MessageTarget.resolve(room_id, context.thread_id, _EVENT_ID)
     envelope = request_envelope(
         room_id=room_id,
         reply_to_event_id=_EVENT_ID,
         thread_id=context.thread_id,
-        prompt="hello agents",
-        user_id=_SENDER,
+        prompt=prompt,
+        user_id=requester,
         target=target,
         agent_name=agent_name,
     )
     return PreparedDispatch(
-        requester_user_id=_SENDER,
+        requester_user_id=requester,
         context=context,
         target=target,
         correlation_id="corr-test",
@@ -432,6 +449,50 @@ async def test_only_steward_routes_multi_agent_thread(
         plan = await _plan(_policy_for(config, name, steward=steward), room, _dispatch(context, agent_name=name))
         assert plan.kind == ("route" if name == steward and not multiple_humans else "ignore")
         assert plan.response_action is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_steward_routes_a_digit_when_the_prompt_owner_does_not_admit_the_requester(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+) -> None:
+    """Alpha's open prompt for Alice must not swallow Bob's untagged message to Beta and Gamma."""
+    alice, bob = "@alice:localhost", "@bob:localhost"
+    config = bind_runtime_paths(
+        Config(
+            agents={
+                "alpha": AgentConfig(display_name="Alpha", access=ResponderAccessConfig(users=[alice])),
+                "beta": AgentConfig(display_name="Beta", access=ResponderAccessConfig(users=[alice, bob])),
+                "gamma": AgentConfig(display_name="Gamma", access=ResponderAccessConfig(users=[alice, bob])),
+            },
+        ),
+        test_runtime_paths(tmp_path),
+    )
+    alpha_id = _entity_id(config, "alpha").full_id
+    room = _room_with_members(alice, bob, alpha_id, *(_entity_id(config, name).full_id for name in ("beta", "gamma")))
+    principal = journal_store.principal(journal_principal_id("alpha", alpha_id))
+    prompt = InteractivePrompt("alpha", "Which option?", {"1": "one"}, {"1": "One"}, "$request")
+    for event_id, sender, body, metadata in (
+        ("$request", alice, "Help me choose", {}),
+        ("$question", alpha_id, prompt.question_text, interactive_prompt_content(prompt)),
+    ):
+        source = _text_event(body).source
+        source.update(event_id=event_id, sender=sender)
+        source["content"].update(metadata)
+        views = ingestion_timeline_views(
+            room_id=room.room_id,
+            source=source,
+            self_sender=alpha_id,
+            provenance=nio.TimelineEventProvenance.LIVE,
+        )
+        assert views is not None
+        await principal.admit(*views)
+
+    policy = _policy_for(config, ROUTER_AGENT_NAME, journal_store=journal_store)
+    for requester, kind in ((alice, "ignore"), (bob, "route")):
+        dispatch = _dispatch(_context(), agent_name=ROUTER_AGENT_NAME, requester=requester, prompt="1")
+        assert await _plan(policy, room, dispatch) == DispatchPlan(kind=kind)
 
 
 @pytest.mark.asyncio

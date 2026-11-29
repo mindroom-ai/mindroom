@@ -353,10 +353,13 @@ def has_open_text_prompt(
     thread_id: str | None,
     selection_key: str,
     source_event_id: str,
+    eligible_principal_ids: tuple[str, ...],
 ) -> bool:
-    """Check each principal's oldest active prompt, or whether this source already selected one."""
+    """Check eligible owners' oldest prompts and snapshots, or any owner's completed selection."""
+    placeholders = ", ".join("?" for _ in eligible_principal_ids) or "NULL"
     rows = transaction.fetchall(
-        _OPEN_TEXT_PROMPTS  # noqa: S608 - fixed SQL fragments with bound values
+        _OPEN_TEXT_PROMPTS  # noqa: S608 - only the placeholder count varies; IDs are bound
+        + f" AND iq.principal_id IN ({placeholders}) "
         + """
         AND EXISTS (
             SELECT 1 FROM room_membership AS rm
@@ -365,7 +368,7 @@ def has_open_text_prompt(
         )
         """
         + _OLDEST_TEXT_PROMPT_FIRST,
-        (room_id, encode_thread_id(thread_id)),
+        (room_id, encode_thread_id(thread_id), *eligible_principal_ids),
     )
     seen: set[str] = set()
     for row in rows:
@@ -373,22 +376,23 @@ def has_open_text_prompt(
         if principal not in seen and _selection_from_row(row, selection_key) is not None:
             return True
         seen.add(principal)
-    # Look for a snapshot taken at admission, or the consumed-by tombstone that outlives source settlement.
-    # Check these after open prompts: another principal can consume the question while the steward plans.
+    # Check snapshots and consumption after open prompts: an owner can consume the question while the steward plans.
+    # A consumed source stays an answer even if its owner is no longer eligible or the source has settled.
     return (
         transaction.fetchone(
-            """
+            f"""
         SELECT 1 FROM interactive_selections AS s
         JOIN interactive_questions AS q
           ON q.principal_id = s.principal_id
          AND q.question_event_id = s.question_event_id
          AND q.revision_event_id = s.revision_event_id
-        WHERE s.source_event_id = ? AND q.room_id = ?
+        WHERE s.source_event_id = ? AND q.room_id = ? AND q.consumed_by_source_event_id IS NULL
+          AND s.principal_id IN ({placeholders})
         UNION ALL
         SELECT 1 FROM interactive_questions WHERE consumed_by_source_event_id = ? AND room_id = ?
         LIMIT 1
-        """,
-            (source_event_id, room_id, source_event_id, room_id),
+        """,  # noqa: S608 - only the placeholder count varies; IDs are bound
+            (source_event_id, room_id, *eligible_principal_ids, source_event_id, room_id),
         )
         is not None
     )
