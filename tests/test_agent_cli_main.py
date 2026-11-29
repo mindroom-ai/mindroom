@@ -229,7 +229,7 @@ def test_help_and_imports_need_no_runtime() -> None:
     )
     assert result.returncode == 0, result.stderr
     assert "tools" in result.stdout
-    assert "Run Python with inline MindRoom tool helpers" in result.stdout
+    assert "run Python with tool(), foreach(), parallel(), and large raw results" in " ".join(result.stdout.split())
 
 
 def test_help_says_what_workers_run_needs(capsys: pytest.CaptureFixture[str]) -> None:
