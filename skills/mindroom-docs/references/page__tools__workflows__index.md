@@ -78,7 +78,7 @@ workflow_write(action="save", run_id=..., name=..., description=None)
   For a run that has ended it also returns `result`: the report, or why the run has none.
   See [Cost](#cost) for `usage`.
 - `action="node"` inspects a single call by its display ID and returns its state, request, result or error, and links.
-  Long results are clipped and returned as text ending in `... [truncated]`.
+  Oversized requests, results, and error messages are returned as text previews ending in `... [truncated]`.
   Use the request and links to check the effects of an `indeterminate` call before naming it in `rerun`.
 - `action="cancel"` stops the run's script and ends the run `cancelled`; its finished calls stay saved.
   Cancelling the run's job, for example with `!cancel_job`, does the same.

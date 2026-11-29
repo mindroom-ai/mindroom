@@ -693,7 +693,7 @@ async def _resumption(
 
 
 def _preflight(raw: bytes) -> str:
-    """Compile without executing, and validate a plain entry point when it is the module's last statement."""
+    """Compile without executing and validate a plain entry point before trailing declarations."""
     filename = "<workflow>"
     try:
         tree = ast.parse(raw, filename=filename)
@@ -702,8 +702,18 @@ def _preflight(raw: bytes) -> str:
         location = f" on line {exc.lineno}" if exc.lineno is not None else ""
         msg = f"SyntaxError{location}: {exc.msg}"
         raise WorkflowRunStoreError(msg) from exc
-    # Later code or a decorator can supply a different callable. Leave those cases to the worker.
-    main = tree.body[-1] if tree.body else None
+    # Look past declarations such as ARGS and helpers; leave dynamic cases to the worker.
+    for main in reversed(tree.body):
+        if isinstance(main, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if main.name != "main" and not main.decorator_list:
+                continue
+        elif isinstance(main, (ast.Assign, ast.AnnAssign)):
+            targets = main.targets if isinstance(main, ast.Assign) else [main.target]
+            if all(isinstance(target, ast.Name) and target.id != "main" for target in targets):
+                continue
+        break
+    else:
+        return raw.decode()
     if isinstance(main, (ast.FunctionDef, ast.AsyncFunctionDef)) and main.name == "main" and not main.decorator_list:
         if isinstance(main, ast.AsyncFunctionDef):
             msg = f"Line {main.lineno}: main(args) must be synchronous; use def main(args)."

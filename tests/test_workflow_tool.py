@@ -875,6 +875,10 @@ async def test_start_needs_exactly_one_source(stack: WorkflowStack) -> None:
     [
         ("# broken\nreturn 1\n", "SyntaxError on line 2: 'return' outside function"),
         ("async def main(args):\n    return 1\n", "main(args) must be synchronous"),
+        (
+            "async def main(args):\n    return 1\n\ndef helper():\n    pass\nARGS: dict = {}\n",
+            "main(args) must be synchronous",
+        ),
         ("def main():\n    return 1\n", "main must accept one positional argument"),
         ("def main(a, /, b):\n    return 1\n", "main must accept one positional argument"),
     ],
@@ -896,10 +900,12 @@ async def test_start_refuses_obvious_source_errors_before_reservation(
     [
         "from builtins import str as main\n",
         "def adapt(fn):\n    return lambda args: fn()\n@adapt\ndef main():\n    return 'ok'\n",
-        "async def main(args):\n    return 1\nmain = str\n",
+        "async def main(args):\n    return 1\nmain = str\nARGS = {}\n",
+        "def bind(fn):\n    global main\n    main = str\n    return fn\n"
+        "async def main(args):\n    return 1\n@bind\ndef helper():\n    pass\n",
         "def main(*args, note='ok'):\n    return note\n",
     ],
-    ids=["import", "decorator", "assignment", "varargs"],
+    ids=["import", "decorator", "assignment", "decorated-helper", "varargs"],
 )
 async def test_start_allows_valid_entry_points_and_leaves_loading_to_the_worker(
     stack: WorkflowStack,
@@ -1490,16 +1496,36 @@ async def test_resume_runs_an_edited_script_and_the_calls_rerun_names(stack: Wor
 
 
 @pytest.mark.asyncio
-async def test_preflight_of_an_edited_resume_leaves_the_run_unchanged(stack: WorkflowStack) -> None:
-    """Validate the resolved file before admitting the resume or changing its run and saved calls."""
-    handle = await _failed(stack)
+@pytest.mark.parametrize(
+    ("source", "error"),
+    [
+        ("def main(args):\n    return )\n", "SyntaxError on line 2: unmatched ')'"),
+        (
+            'def main():\n    return "ok"\nARGS = {"topic": "Report topic"}\n',
+            "main must accept one positional argument",
+        ),
+        ("def main():\n    return 1\ndef helper():\n    pass\n", "main must accept one positional argument"),
+    ],
+    ids=["syntax", "trailing-args", "trailing-helper"],
+)
+async def test_preflight_of_an_edited_resume_leaves_the_run_unchanged(
+    stack: WorkflowStack,
+    source: str,
+    error: str,
+) -> None:
+    """Invalid edits cannot replace a completed run's source, report, or saved calls."""
+    handle = await _started(stack)
+    await stack.result("@0", "tool", tool_args("counter", "text", size=3))
+    await stack.finish_attempt(result="original report")
+    await _ended_job(stack, handle["job_id"])
     old = stack.store.get_run(stack.run_id)
     old_nodes = stack.store.nodes(stack.run_id)
+    assert old.result == "original report"
     path = stack.context.agent_workspace_root(create=True) / "invalid.py"
-    path.write_text("def main(args):\n    return )\n", encoding="utf-8")
+    path.write_text(source, encoding="utf-8")
 
     refusal = await _refused(stack, "workflow_write", action="resume", run_id=old.run_id, path=path.name, rerun=["n1"])
-    assert "SyntaxError on line 2: unmatched ')'" in refusal
+    assert error in refusal
     assert stack.store.get_run(old.run_id) == old
     assert stack.store.nodes(old.run_id) == old_nodes
     assert [job.job_id for job in stack.jobs.retained_jobs()] == [handle["job_id"]]
