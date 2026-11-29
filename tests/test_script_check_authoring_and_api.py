@@ -1169,6 +1169,26 @@ async def test_watch_script_runtime_selection(
 
 
 @pytest.mark.asyncio
+async def test_watch_script_auto_honors_local_execution_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Docker configuration does not prevent Monty when local mode overrides placement."""
+    pytest.importorskip("pydantic_monty")
+    monkeypatch.setattr(script_manager_module, "background_script_supervision_supported", lambda: False)
+    ctx, _ = _make_ctx(
+        tmp_path,
+        worker_placement_mode=True,
+        allow_local=False,
+        extra_env={"MINDROOM_SANDBOX_EXECUTION_MODE": "local"},
+        script_check_runtime="auto",
+    )
+    result = await _call(TriggersTools(), ctx, action="watch_script", prompt="Notify", source=_SRC)
+    assert result["status"] == "ok", result
+    assert result["trigger"]["source"]["runtime"] == "monty"
+
+
+@pytest.mark.asyncio
 async def test_monty_authoring_probe_reports_module_load_timeout() -> None:
     """A module-load deadline is explained without launching an actual tick."""
     pytest.importorskip("pydantic_monty")

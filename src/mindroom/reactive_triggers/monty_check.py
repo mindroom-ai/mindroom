@@ -17,6 +17,7 @@ from mindroom.reactive_triggers.script_check import (
     validate_script_check_source,
 )
 from mindroom.script_runs.launch_contract import MAX_SCRIPT_TOOL_REQUEST_BYTES
+from mindroom.script_runs.manager import script_execution_uses_worker
 from mindroom.script_runs.models import ScriptCallState, ScriptToolGrant
 from mindroom.script_sdk import json_wire_arguments
 from mindroom.workers.backend import WorkerBackendError
@@ -182,7 +183,9 @@ async def resolve_script_check_source(
     policy = config.external_trigger_policy
     selected = policy.script_check_runtime
     try:
-        use_monty = selected == "monty" or (selected == "auto" and not worker_backend_kind(runtime_paths).dedicated)
+        use_monty = selected != "worker"
+        if selected == "auto" and worker_backend_kind(runtime_paths).dedicated:
+            use_monty = not script_execution_uses_worker(runtime_paths, worker_backend_configured=True)
     except WorkerBackendError as exc:
         raise ValueError(str(exc)) from exc
     if not use_monty and (failure := check_script_check_access(config, runtime_paths, agent_name)):

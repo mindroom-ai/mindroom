@@ -15130,6 +15130,7 @@ depends_on = [
     "mindroom.script_runs.launch_contract",
     "mindroom.script_sdk",
     "mindroom.reactive_triggers.script_check",
+    "mindroom.script_runs.manager",
     "mindroom.script_runs.models",
     "mindroom.workers.backend",
     "mindroom.workers.backend_kinds",
