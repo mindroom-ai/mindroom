@@ -65,3 +65,27 @@ spec:
     - api.{{ .Values.domain }}
     - webhooks.{{ .Values.domain }}
     secretName: platform-tls-cert
+
+---
+# Google puts the raw authorization code in the query. Disable access logging only for this path.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: platform-google-oauth-callback
+  namespace: mindroom-{{ .Values.environment }}
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/enable-access-log: "false"
+spec:
+  ingressClassName: nginx
+  rules:
+  - host: api.{{ .Values.domain }}
+    http:
+      paths:
+      - path: /oauth/google/callback
+        pathType: Exact
+        backend:
+          service:
+            name: platform-backend
+            port:
+              number: 8000
