@@ -29,9 +29,9 @@ from mindroom.desktop.command_parameters import (
 )
 from mindroom.desktop.file_actions import execute_file
 from mindroom.desktop.filesystem import DesktopFilesystem, DesktopFilesystemError
-from mindroom.desktop.gui_actions import execute_fallback_control, execute_semantic_control
+from mindroom.desktop.gui_actions import execute_batch_step, execute_fallback_control, execute_semantic_control
 from mindroom.desktop.media import MEDIA_UPLOAD_TIMEOUT_SECONDS, DesktopMediaError, upload_encrypted_media
-from mindroom.desktop.observations import DesktopObservations, ObservedRootRef
+from mindroom.desktop.observations import DesktopObservations, ObservedRootRef, ResolvedBatchStep
 from mindroom.desktop.playwright_mcp import (
     BrowserImage,
     BrowserProvider,
@@ -48,18 +48,21 @@ from mindroom.desktop.protocol import (
     DESKTOP_FILE_ACTIONS,
     DESKTOP_RESPONSE_EVENT_TYPE,
     DESKTOP_SHELL_ACTIONS,
+    MAX_BATCH_STEPS,
     MAX_SETTLE_MS,
     DesktopAppStateOptions,
     DesktopCommand,
     DesktopObservationMode,
     DesktopProtocolError,
     DesktopResponse,
+    batch_duration_ms,
     desktop_app_state_options,
     desktop_full_state,
     desktop_observation_mode,
     desktop_settle_ms,
     desktop_window_id,
     event_content,
+    validate_batch_steps,
 )
 from mindroom.desktop.provider import (
     DesktopProvider,
@@ -226,6 +229,7 @@ class _PreparedCommand:
     pinned_window_id: int | None = None
     app_state_options: DesktopAppStateOptions = field(default_factory=DesktopAppStateOptions)
     observed_root: ObservedRootRef | None = None
+    batch_steps: tuple[ResolvedBatchStep, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -781,6 +785,25 @@ class DesktopBridge:
         if settle_ms > 0 and command.expires_at_ms - round(self.clock() * 1000) <= settle_ms:
             msg = "Desktop settle_ms exceeds the remaining command lifetime."
             raise DesktopProtocolError(msg)
+        if command.action == "batch":
+            reject_unexpected_parameters(
+                command.parameters,
+                allowed=frozenset({"app", "state_id", "steps", "observation", "settle_ms"}),
+            )
+            validated_steps = validate_batch_steps(command.parameters.get("steps"), settle_ms=settle_ms)
+            total_delay_ms = batch_duration_ms(validated_steps, settle_ms=settle_ms)
+            if total_delay_ms > 0 and command.expires_at_ms - round(self.clock() * 1000) <= total_delay_ms:
+                msg = "Desktop batch wait/drag and settle duration exceeds the remaining command lifetime."
+                raise DesktopProtocolError(msg)
+            batch_steps = self._observations.resolve_batch(command, validated_steps, controller_key=controller_key)
+            pinned_window_id = self._observations.pinned_window_id(command.parameters.get("state_id"))
+            return _PreparedCommand(
+                command,
+                mode,
+                settle_ms,
+                pinned_window_id=pinned_window_id,
+                batch_steps=batch_steps,
+            )
         observed_root = (
             self._observations.resolve_root_ref(command, controller_key=controller_key)
             if command.action == "get_app_state" and options.root_ref is not None
@@ -814,21 +837,23 @@ class DesktopBridge:
         """Collect the requested fresh observation after an action."""
         if isinstance(execution, DesktopResponse):
             return execution
+        is_partial = execution.result.get("action_outcome") == "partial"
+        effective_mode: DesktopObservationMode = "both" if is_partial and mode == "none" else mode
         is_follow_up = execution.follow_up_app is not None
-        if is_follow_up and mode != "none":
-            if settle_ms > 0:
+        if is_follow_up and effective_mode != "none":
+            if settle_ms > 0 and not is_partial:
                 await self.sleep(settle_ms / 1000)
-            execution = await self._attach_follow_up_state(command, execution, controller_key, mode=mode)
+            execution = await self._attach_follow_up_state(command, execution, controller_key, mode=effective_mode)
             if isinstance(execution, DesktopResponse):
                 return execution
         if command.action in DESKTOP_APP_ACTIONS:
-            execution = replace(execution, result={**execution.result, "observation": {"mode": mode}})
-            if mode == "tree":
+            execution = replace(execution, result={**execution.result, "observation": {"mode": effective_mode}})
+            if effective_mode == "tree":
                 return self._finalize_app_response(
                     command,
                     execution.result,
                     observed_state=execution.observed_state,
-                    mode=mode,
+                    mode=effective_mode,
                     controller_key=controller_key,
                     pinned_window_id=execution.pinned_window_id,
                     include_bounds=execution.include_bounds,
@@ -843,12 +868,12 @@ class DesktopBridge:
             execution,
             execution.capture_app,
             controller_key,
-            mode=mode,
+            mode=effective_mode,
         ) or await self._capture_response(
             command,
             result=execution.result,
             observed_state=execution.observed_state,
-            mode=mode,
+            mode=effective_mode,
             controller_key=controller_key,
             app_id=execution.capture_app,
             state_id=execution.capture_state_id,
@@ -942,9 +967,16 @@ class DesktopBridge:
         if refused is not None:
             return refused
         if round(self.clock() * 1000) >= command.expires_at_ms:
-            warning = (
-                "The desktop action completed, but the command expired before a follow-up observation could be "
-                "taken; do not repeat the action automatically. Request get_app_state before deciding the next step."
+            warning = _follow_up_warning(
+                execution.result,
+                partial=(
+                    "The command expired before a follow-up observation could be taken; "
+                    "request get_app_state before deciding the next step."
+                ),
+                completed=(
+                    "The desktop action completed, but the command expired before a follow-up observation could be "
+                    "taken; do not repeat the action automatically. Request get_app_state before deciding the next step."
+                ),
             )
             return self._finalize_app_response(
                 command,
@@ -952,6 +984,9 @@ class DesktopBridge:
                 observed_state=None,
                 mode=mode,
                 controller_key=controller_key,
+                pinned_window_id=execution.pinned_window_id,
+                include_bounds=execution.include_bounds,
+                allow_diff=execution.allow_diff,
             )
         try:
             obs = await self._observe_follow_up_state(
@@ -965,22 +1000,37 @@ class DesktopBridge:
                 request_id=command.request_id,
                 action=command.action,
             )
-            warning = (
-                "The desktop action completed, but fresh app state could not be read; do not repeat the action "
-                "automatically. Request get_app_state before deciding the next step."
+            warning = _follow_up_warning(
+                execution.result,
+                partial=(
+                    "Fresh app state could not be read after the failure; "
+                    "request get_app_state before deciding the next step."
+                ),
+                completed=(
+                    "The desktop action completed, but fresh app state could not be read; do not repeat the action "
+                    "automatically. Request get_app_state before deciding the next step."
+                ),
             )
             return success_response(
                 command,
                 result={**execution.result, "warning": warning, "follow_up_state": "failed"},
             )
-        follow_up_result = {**execution.result, "warning": obs.warning} if obs.warning is not None else execution.result
+        follow_up_result = (
+            {
+                **execution.result,
+                "warning": _follow_up_warning(execution.result, partial=obs.warning, completed=obs.warning),
+            }
+            if obs.warning is not None
+            else execution.result
+        )
         return _Execution(
             result=follow_up_result,
             observed_state=obs.state,
             capture_app=obs.state.app_id,
             capture_state_id=obs.state.state_id,
             pinned_window_id=obs.pinned_window_id,
-            allow_diff=obs.warning is None,
+            include_bounds=execution.include_bounds,
+            allow_diff=execution.allow_diff and obs.warning is None,
         )
 
     async def _observe_follow_up_state(
@@ -1036,9 +1086,14 @@ class DesktopBridge:
         """Re-observe and screenshot once on post-action window/geometry change within remaining command TTL."""
         if not app_targetable(app_id, self.policy.allowed_app_ids, all_apps=self._live_scope(controller_key)):
             self._observations.invalidate_diff_bases(app_id)
+            ended_warning = _follow_up_warning(
+                result,
+                partial="Access to this application ended before a new observation; none was taken.",
+                completed="Access to this application ended before a new observation; none was taken.",
+            )
             response = self._finalize_app_response(
                 command,
-                {**result, "warning": "Access to this application ended before a new observation; none was taken."},
+                {**result, "warning": ended_warning},
                 observed_state=observed_state,
                 mode=mode,
                 controller_key=controller_key,
@@ -1053,7 +1108,14 @@ class DesktopBridge:
             include_elements=mode != "screenshot",
             pinned_window_id=pinned_window_id,
         )
-        retry_result = {**result, "warning": obs.warning} if obs.warning is not None else result
+        retry_result = (
+            {
+                **result,
+                "warning": _follow_up_warning(result, partial=obs.warning, completed=obs.warning),
+            }
+            if obs.warning is not None
+            else result
+        )
         if round(self.clock() * 1000) >= command.expires_at_ms:
             self._observations.invalidate_diff_bases(app_id)
             response = self._capture_error_response(
@@ -1237,7 +1299,7 @@ class DesktopBridge:
             return None
         return self._control_policy_error(controller_key)
 
-    async def _execute(self, prepared: _PreparedCommand, controller_key: str) -> _Execution:
+    async def _execute(self, prepared: _PreparedCommand, controller_key: str) -> _Execution | DesktopResponse:
         command = prepared.command
         if command.action in DESKTOP_FILE_ACTIONS:
             return _Execution(await execute_file(self.filesystem, command))
@@ -1271,7 +1333,7 @@ class DesktopBridge:
 
     def _invalidate_app_diff_bases_for_command(self, command: DesktopCommand) -> None:
         app_id = command.parameters.get("app")
-        if isinstance(app_id, str) and "state_id" in command.parameters:
+        if isinstance(app_id, str) and ("state_id" in command.parameters or command.action == "batch"):
             self._observations.invalidate_diff_bases(app_id)
 
     def _with_shell_hint(self, error: str) -> str:
@@ -1285,7 +1347,11 @@ class DesktopBridge:
             return f"{error} Shell commands remain available."
         return error
 
-    async def _execute_desktop(self, prepared: _PreparedCommand, controller_key: str) -> _Execution:
+    async def _execute_desktop(
+        self,
+        prepared: _PreparedCommand,
+        controller_key: str,
+    ) -> _Execution | DesktopResponse:
         command = prepared.command
         mode = prepared.mode
         parameters = command.parameters
@@ -1318,7 +1384,29 @@ class DesktopBridge:
         if command.action in _READ_STATE_PARAMETERS:
             return await self._execute_app_state_read(provider, prepared)
 
+        return await self._execute_gui_control(provider, prepared, controller_key)
+
+    async def _execute_gui_control(
+        self,
+        provider: DesktopProvider,
+        prepared: _PreparedCommand,
+        controller_key: str,
+    ) -> _Execution | DesktopResponse:
+        command = prepared.command
+        parameters = command.parameters
         app_id = required_str_parameter(parameters, "app")
+        if command.action == "batch":
+            if not prepared.batch_steps:
+                msg = "Desktop batch requires at least one validated step."
+                raise DesktopProtocolError(msg)
+            return await self._execute_batch(
+                provider,
+                command,
+                controller_key,
+                app_id=app_id,
+                batch_steps=prepared.batch_steps,
+                initial_pinned_window_id=prepared.pinned_window_id,
+            )
         state_id = required_str_parameter(parameters, "state_id")
         with self._agent_input():
             if command.action in {"click_element", "set_value", "scroll_element", "perform_action"}:
@@ -1378,6 +1466,175 @@ class DesktopBridge:
         return _Execution(
             {"action": command.action, "action_completed": True},
             follow_up_app=app_id,
+        )
+
+    async def _execute_batch(
+        self,
+        provider: DesktopProvider,
+        command: DesktopCommand,
+        controller_key: str,
+        *,
+        app_id: str,
+        batch_steps: tuple[ResolvedBatchStep, ...],
+        initial_pinned_window_id: int | None = None,
+    ) -> _Execution | DesktopResponse:
+        total_steps = len(batch_steps)
+        completed_steps = 0
+        had_side_effect = False
+        mutated_window_ids: set[int | None] = set()
+        follow_up_pinned_window_id = initial_pinned_window_id
+        with self._agent_input():
+            for index, step in enumerate(batch_steps):
+                pre_error = self._batch_step_precheck_error(
+                    command,
+                    controller_key,
+                    app_id=app_id,
+                    step=step,
+                )
+                if pre_error is not None:
+                    return self._batch_safe_failure(
+                        command,
+                        app_id=app_id,
+                        completed_steps=completed_steps,
+                        had_side_effect=had_side_effect,
+                        total_steps=total_steps,
+                        failed_index=index,
+                        failed_action=step.action,
+                        error=pre_error,
+                        pinned_window_id=follow_up_pinned_window_id,
+                    )
+                try:
+                    await execute_batch_step(
+                        provider,
+                        command,
+                        app_id=app_id,
+                        step_action=step.action,
+                        step_parameters=step.parameters,
+                        state_id=step.state_id,
+                        allow_window_fallback=step.allow_window_fallback,
+                        prior_mutated=step.window_id in mutated_window_ids,
+                        sleep=self.sleep,
+                    )
+                except AccessibilityActionOutcomeUnknownError as exc:
+                    self._observations.invalidate_diff_bases(app_id)
+                    return self._unknown_control_response(
+                        command,
+                        reason=str(exc),
+                        completed_steps=completed_steps,
+                        total_steps=total_steps,
+                        failed_step={"index": index, "action": step.action},
+                    )
+                except (AccessibilityError, DesktopProviderError, DesktopProtocolError) as exc:
+                    if isinstance(exc, AccessibilityError):
+                        self._observations.invalidate_diff_bases(app_id)
+                    return self._batch_safe_failure(
+                        command,
+                        app_id=app_id,
+                        completed_steps=completed_steps,
+                        had_side_effect=had_side_effect,
+                        total_steps=total_steps,
+                        failed_index=index,
+                        failed_action=step.action,
+                        error=str(exc),
+                        pinned_window_id=follow_up_pinned_window_id,
+                    )
+                except Exception:
+                    self._observations.invalidate_diff_bases(app_id)
+                    logger.exception(
+                        "desktop_command_execution_failed",
+                        request_id=command.request_id,
+                        action=command.action,
+                        step_index=index,
+                        step_action=step.action,
+                    )
+                    return self._unknown_control_response(
+                        command,
+                        completed_steps=completed_steps,
+                        total_steps=total_steps,
+                        failed_step={"index": index, "action": step.action},
+                    )
+                completed_steps = index + 1
+                if step.action != "wait":
+                    had_side_effect = True
+                    mutated_window_ids.add(step.window_id)
+                    follow_up_pinned_window_id = step.pinned_window_id
+        return _Execution(
+            {
+                "action": command.action,
+                "action_completed": True,
+                "completed_steps": completed_steps,
+                "total_steps": total_steps,
+            },
+            follow_up_app=app_id,
+            pinned_window_id=follow_up_pinned_window_id,
+        )
+
+    def _batch_step_precheck_error(
+        self,
+        command: DesktopCommand,
+        controller_key: str,
+        *,
+        app_id: str,
+        step: ResolvedBatchStep,
+    ) -> str | None:
+        control_error = self._control_policy_error(controller_key)
+        if control_error is not None:
+            return control_error
+        if not app_targetable(app_id, self.policy.allowed_app_ids, all_apps=self._live_scope(controller_key)):
+            return "Desktop command must target an application in the local allowlist."
+        now_ms = round(self.clock() * 1000)
+        if now_ms >= command.expires_at_ms:
+            return "Desktop command expired before local execution."
+        step_delay_ms = (
+            cast("int", step.parameters["ms"])
+            if step.action == "wait"
+            else (cast("int", step.parameters["duration_ms"]) if step.action == "drag" else 0)
+        )
+        if step_delay_ms > 0 and now_ms + step_delay_ms >= command.expires_at_ms:
+            return f"Desktop command expired before batch {step.action} could complete."
+        return None
+
+    def _batch_safe_failure(
+        self,
+        command: DesktopCommand,
+        *,
+        app_id: str,
+        completed_steps: int,
+        had_side_effect: bool,
+        total_steps: int,
+        failed_index: int,
+        failed_action: str,
+        error: str,
+        pinned_window_id: int | None = None,
+    ) -> _Execution | DesktopResponse:
+        error_text = self._with_shell_hint(error)
+        if not had_side_effect:
+            return self._error_response(command, error_text)
+        self._observations.invalidate_diff_bases(app_id)
+        if len(error_text) > _MAX_ERROR_CHARS:
+            error_text = f"{error_text[: _MAX_ERROR_CHARS - 3]}..."
+        warning = (
+            f"Desktop batch completed {completed_steps} of {total_steps} steps before step {failed_index} "
+            f"({failed_action}) failed: {error_text} Do not repeat the completed steps automatically; "
+            "inspect the fresh app state before deciding the next step."
+        )
+        return _Execution(
+            {
+                "action": command.action,
+                "action_completed": False,
+                "action_outcome": "partial",
+                "completed_steps": completed_steps,
+                "total_steps": total_steps,
+                "failed_step": {
+                    "index": failed_index,
+                    "action": failed_action,
+                    "error": error_text,
+                },
+                "warning": warning,
+            },
+            follow_up_app=app_id,
+            pinned_window_id=pinned_window_id,
+            allow_diff=False,
         )
 
     def _agent_input(self) -> AbstractContextManager[None]:
@@ -1480,6 +1737,7 @@ class DesktopBridge:
             "gui_permissions_ready": resolved_gui_available and not missing_macos_desktop_permissions(),
             "observation_modes": ["tree", "screenshot", "both", "none"],
             "max_settle_ms": MAX_SETTLE_MS,
+            "batch_max_steps": MAX_BATCH_STEPS,
             "durable_commands": True,
         }
         if controller_key is not None:
@@ -1686,6 +1944,9 @@ class DesktopBridge:
                 "action",
                 "action_completed",
                 "action_outcome",
+                "completed_steps",
+                "total_steps",
+                "failed_step",
                 "observation",
                 "follow_up_screenshot",
                 "follow_up_state",
@@ -1710,7 +1971,11 @@ class DesktopBridge:
         """Return the receipt alone when the app left the live scope before a new observation of it began."""
         if app_targetable(app_id, self.policy.allowed_app_ids, all_apps=self._live_scope(controller_key)):
             return None
-        warning = "Access to this application ended before a new observation; none was taken."
+        warning = _follow_up_warning(
+            execution.result,
+            partial="Access to this application ended before a new observation; none was taken.",
+            completed="Access to this application ended before a new observation; none was taken.",
+        )
         return self._finalize_app_response(
             command,
             {**execution.result, "warning": warning},
@@ -1754,9 +2019,13 @@ class DesktopBridge:
             )
         if command.action not in DESKTOP_CONTROL_ACTIONS:
             return self._error_response(command, error)
-        warning = (
-            f"The desktop action completed and fresh app state was read, but its follow-up screenshot failed: {error} "
-            "do not repeat the action automatically. Request get_app_state before the next action."
+        warning = _follow_up_warning(
+            result,
+            partial=f"Fresh app state was read, but its follow-up screenshot failed: {error}",
+            completed=(
+                f"The desktop action completed and fresh app state was read, but its follow-up screenshot failed: "
+                f"{error} do not repeat the action automatically. Request get_app_state before the next action."
+            ),
         )
         logger.warning(
             "desktop_control_follow_up_screenshot_failed",
@@ -1777,7 +2046,15 @@ class DesktopBridge:
             allow_diff=allow_diff,
         )
 
-    def _unknown_control_response(self, command: DesktopCommand, *, reason: str | None = None) -> DesktopResponse:
+    def _unknown_control_response(
+        self,
+        command: DesktopCommand,
+        *,
+        reason: str | None = None,
+        completed_steps: int | None = None,
+        total_steps: int | None = None,
+        failed_step: dict[str, object] | None = None,
+    ) -> DesktopResponse:
         if command.action in DESKTOP_SHELL_ACTIONS:
             warning = (
                 "The shell command outcome is unknown and it may have completed; do not repeat it automatically. "
@@ -1805,6 +2082,12 @@ class DesktopBridge:
             error=reason,
         )
         result: dict[str, object] = {"action": command.action, "action_outcome": "unknown", "warning": warning}
+        if completed_steps is not None:
+            result["completed_steps"] = completed_steps
+        if total_steps is not None:
+            result["total_steps"] = total_steps
+        if failed_step is not None:
+            result["failed_step"] = failed_step
         if fits_inline(command, result):
             return success_response(command, result=result)
         return self._bounded_fallback_response(command, result)
@@ -1840,6 +2123,13 @@ class DesktopBridge:
             ok=False,
             error=error,
         )
+
+
+def _follow_up_warning(result: dict[str, object], *, partial: str, completed: str) -> str:
+    if result.get("action_outcome") == "partial":
+        existing = result.get("warning")
+        return f"{existing} {partial}" if isinstance(existing, str) and existing else partial
+    return completed
 
 
 def _command_fingerprint(command: DesktopCommand) -> str:

@@ -351,10 +351,14 @@ class FakeProvider:
         app_id: str,
         state_id: str,
         keys: list[str],
+        element_index: int | None = None,
         allow_window_fallback: bool = False,
     ) -> None:
-        """Record fallback keypress."""
-        self.calls.append(("keypress", (app_id, state_id, keys)))
+        """Record fallback or element-targeted keypress."""
+        if element_index is None:
+            self.calls.append(("keypress", (app_id, state_id, keys)))
+        else:
+            self.calls.append(("keypress", (app_id, state_id, keys, element_index)))
         self.window_fallback_calls.append(("keypress", allow_window_fallback))
 
     def double_click(self, **parameters: object) -> None:

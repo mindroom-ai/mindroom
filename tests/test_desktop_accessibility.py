@@ -2582,3 +2582,198 @@ def test_mac_attached_sheet_filters_and_multi_window_root_ref_isolation(
             root_state_id=win2.state_id,
             root_element_index=panel.index,
         )
+
+
+def test_prepare_element_keypress_tolerates_value_update_and_pins_exact_element_identity() -> None:
+    """Element-targeted keypress works after set_value updates AXValue while pinning reference, focus, and metadata."""
+    backend, services, workspace = _fake_mac_backend()
+    services.attributes["button"].update(role="AXSearchField", settable=True, value="")
+    state = backend.get_app_state("com.example.Editor")
+
+    # Earlier set_value mutates AXValue (and would break _fresh_state), yet prepare_element_keypress still binds exact target.
+    backend.set_value(state.app_id, state.state_id, 1, "mindroom query")
+    target = backend.prepare_element_keypress(state.app_id, state.state_id, 1)
+    assert services.focused_element == "button"
+    assert (target.process_id, target.window) == (42, state.window)
+    assert workspace.applications[0].activation_options == []
+    target()
+
+    # Focus drift after focusing raises AccessibilityActionOutcomeUnknownError.
+    services.focused_element = "password"
+    with pytest.raises(AccessibilityActionOutcomeUnknownError, match="focus"):
+        target()
+
+
+@pytest.mark.parametrize("change", ["identifier", "title", "reference", "ancestor", "actions", "disabled", "secure"])
+def test_prepare_element_keypress_rejects_identity_disabled_and_secure_changes(change: str) -> None:
+    """Element-targeted keypress rejects replaced, relabeled, disabled, secure, or unfocusable targets before focus."""
+    backend, services, _ = _fake_mac_backend()
+    services.attributes["button"].update(
+        role="AXTextField",
+        settable=True,
+        identifier="field-A",
+        title="x" * 160 + "old",
+        value="before",
+    )
+    services.attributes["wrapper"] = {"role": "AXGroup", "children": ["button"]}
+    services.attributes["window-1"]["children"] = ["wrapper", "password"]
+    services.actions["button"] = [*(f"AXAction{index}" for index in range(8)), "AXZOld"]
+    state = backend.get_app_state("com.example.Editor")
+    button_index = next(
+        el.index for el in state.elements if el.role == "AXTextField" and el.subrole != "AXSecureTextField"
+    )
+    secure_index = next(el.index for el in state.elements if el.subrole == "AXSecureTextField")
+
+    if change == "secure":
+        with pytest.raises(AccessibilityError, match="Secure"):
+            backend.prepare_element_keypress(state.app_id, state.state_id, secure_index)
+        assert services.focused_element is None
+        return
+
+    if change == "identifier":
+        services.attributes["button"]["identifier"] = "field-B"
+    elif change == "title":
+        services.attributes["button"]["title"] = "x" * 160 + "new"
+    elif change == "reference":
+        services.attributes["replacement"] = dict(services.attributes["button"])
+        services.actions["replacement"] = services.actions["button"]
+        services.attributes["wrapper"]["children"] = ["replacement"]
+    elif change == "ancestor":
+        services.attributes["replacement-wrapper"] = dict(services.attributes["wrapper"])
+        services.attributes["window-1"]["children"] = ["replacement-wrapper", "password"]
+    elif change == "actions":
+        services.actions["button"][-1] = "AXZNew"
+    else:
+        services.attributes["button"]["enabled"] = False
+
+    with pytest.raises(AccessibilityError):
+        backend.prepare_element_keypress(state.app_id, state.state_id, button_index)
+    assert services.focused_element is None
+
+
+def test_prepare_element_keypress_revalidates_after_focus_and_rejects_on_screenshot_only_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Post-focus target replacement is indeterminate; screenshot-only backend rejects element keypress cleanly."""
+    backend, services, _ = _fake_mac_backend()
+    services.attributes["button"].update(role="AXTextField", settable=True)
+    state = backend.get_app_state("com.example.Editor")
+    original = services.AXUIElementSetAttributeValue
+
+    def focus_replaces_target(reference: object, attribute: str, value: object) -> int:
+        result = original(reference, attribute, value)
+        services.attributes["replacement"] = dict(services.attributes["button"])
+        services.attributes["window-1"]["children"] = ["replacement", "password"]
+        return result
+
+    monkeypatch.setattr(services, "AXUIElementSetAttributeValue", focus_replaces_target)
+    with pytest.raises(AccessibilityActionOutcomeUnknownError):
+        backend.prepare_element_keypress(state.app_id, state.state_id, 1)
+
+    shot_backend = ScreenshotOnlyAccessibilityBackend(frozenset({PRIMARY_SCREEN_APP_ID}), lambda: (1920, 1080))
+    shot_state = shot_backend.get_app_state(PRIMARY_SCREEN_APP_ID)
+    with pytest.raises(AccessibilityError, match="Element-targeted keypress requires macOS accessibility"):
+        shot_backend.prepare_element_keypress(PRIMARY_SCREEN_APP_ID, shot_state.state_id, 0)
+
+
+def test_prepare_element_keypress_with_condensed_filtered_sheets_and_window_pinning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Element-targeted keypress works on condensed/filtered sheet elements and pinned windows, and fails closed on sheet/window drift."""
+    backend, services, _ = _fake_mac_backend()
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    window_ids = {"window-1": 101, "window-2": 202, "save-sheet": 303}
+    monkeypatch.setattr(
+        "mindroom.desktop.accessibility.macos_skylight.ax_window_id",
+        lambda ref: window_ids.get(ref),
+    )
+
+    bg_buttons = [f"bg-{i}" for i in range(MAX_ACCESSIBILITY_ELEMENTS + 10)]
+    for name in bg_buttons:
+        services.attributes[name] = {"role": "AXButton", "title": name}
+    services.attributes["window-1"]["title"] = "Main Window"
+    services.attributes["window-1"]["children"] = UserList(bg_buttons)
+    services.attributes["window-1"]["sheets"] = UserList(["save-sheet"])
+    services.attributes["save-sheet"] = {
+        "role": "AXSheet",
+        "title": "Save",
+        "position": SimpleNamespace(x=10, y=20),
+        "size": SimpleNamespace(width=900, height=650),
+        "children": UserList(["filename-field"]),
+    }
+    services.attributes["filename-field"] = {
+        "role": "AXTextField",
+        "title": "Save As:",
+        "value": "draft.txt",
+        "enabled": True,
+        "settable": True,
+        "position": SimpleNamespace(x=820, y=610),
+        "size": SimpleNamespace(width=70, height=28),
+    }
+    services.attributes["window-2"] = {
+        "role": "AXWindow",
+        "title": "Preferences",
+        "position": SimpleNamespace(x=100, y=100),
+        "size": SimpleNamespace(width=500, height=400),
+        "children": UserList(["pref-search"]),
+    }
+    services.attributes["pref-search"] = {
+        "role": "AXSearchField",
+        "title": "Filter Settings",
+        "value": "",
+        "enabled": True,
+        "settable": True,
+        "position": SimpleNamespace(x=120, y=130),
+        "size": SimpleNamespace(width=200, height=28),
+    }
+    services.windows = ["window-1", "window-2"]
+
+    # 1. Filtered condensed read of an overhanging attached AXSheet element supports set_value -> prepare_element_keypress.
+    filtered_sheet = backend.get_app_state("com.example.Editor", interactive_only=True, query="Save As:")
+    assert filtered_sheet.has_attached_sheet is True
+    assert filtered_sheet.filtered is True
+    assert [el.name for el in filtered_sheet.elements] == ["Save As:"]
+    rendered = filtered_sheet.to_result()
+    assert "enabled" not in rendered["elements"][0]  # type: ignore[index]
+    field_index = filtered_sheet.elements[0].index
+
+    backend.set_value("com.example.Editor", filtered_sheet.state_id, field_index, "final.pdf")
+    target = backend.prepare_element_keypress("com.example.Editor", filtered_sheet.state_id, field_index)
+    assert (target.window_id, services.focused_element) == (101, "filename-field")
+    target()
+
+    # 2. Sheet closing mid-focus fails the post-focus guard cleanly.
+    services.attributes["window-1"]["sheets"] = UserList([])
+    with pytest.raises(AccessibilityActionOutcomeUnknownError, match="keypress stopped"):
+        target()
+
+    # 3. Sheet opening before focus evicts stale state and raises AccessibilityWindowChangedError without setting focus.
+    services.focused_element = None
+    services.attributes["window-1"]["children"] = UserList(["button"])
+    services.attributes["button"].update(role="AXSearchField", settable=True, value="")
+    no_sheet_state = backend.get_app_state("com.example.Editor")
+    search_index = next(el.index for el in no_sheet_state.elements if el.role == "AXSearchField")
+    services.attributes["window-1"]["sheets"] = UserList(["save-sheet"])
+    with pytest.raises(AccessibilityWindowChangedError, match="window sheet changed"):
+        backend.prepare_element_keypress("com.example.Editor", no_sheet_state.state_id, search_index)
+    assert services.focused_element is None
+    assert no_sheet_state.state_id not in backend._states
+
+    # 4. Pinned background window (window-2) stays pinned during prepare_element_keypress even while window-1 is focused.
+    services.attributes["window-1"]["sheets"] = UserList([])
+    services.window = "window-1"
+    win2_state = backend.get_app_state("com.example.Editor", window_id=202)
+    pref_index = next(el.index for el in win2_state.elements if el.name == "Filter Settings")
+    backend.set_value("com.example.Editor", win2_state.state_id, pref_index, "proxy")
+    win2_target = backend.prepare_element_keypress("com.example.Editor", win2_state.state_id, pref_index)
+    assert (win2_target.window_id, win2_target.window, services.focused_element) == (
+        202,
+        DesktopRect(100, 100, 500, 400),
+        "pref-search",
+    )
+    win2_target()
+
+    # 5. Closing the pinned window fails closed with AccessibilityWindowChangedError.
+    services.windows = ["window-1"]
+    with pytest.raises(AccessibilityWindowChangedError, match="target window changed"):
+        backend.prepare_element_keypress("com.example.Editor", win2_state.state_id, pref_index)
