@@ -17,6 +17,7 @@ from uuid import uuid4
 
 from mindroom.desktop import macos_skylight
 from mindroom.desktop.input import MINDROOM_APP_IDS
+from mindroom.desktop.state_diff import AccessibilityStateDiff, diff_accessibility_states, diff_result_fields
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -183,21 +184,46 @@ class AccessibilityState:
         """Return the opaque reference for an element in this exact snapshot."""
         return hashlib.sha256(f"{self.state_id}:{index}".encode()).hexdigest()[:24]
 
-    def to_result(self, *, include_elements: bool = True) -> dict[str, object]:
-        """Return the app state sent to the model."""
+    def _can_diff_from(self, previous: AccessibilityState) -> bool:
+        return (
+            previous.app_id == self.app_id
+            and previous.window == self.window
+            and not previous.truncated
+            and previous.stability == "stable"
+            and not self.truncated
+        )
+
+    def to_result(
+        self,
+        *,
+        include_elements: bool = True,
+        previous: AccessibilityState | None = None,
+    ) -> dict[str, object]:
+        """Return the app state sent to the model.
+
+        When ``include_elements`` is true and ``previous`` is a complete, stable observation
+        of the same app and window geometry (and this state is not truncated), ``elements``
+        contains only added and changed elements addressed by ``ref`` (omitting ``index``
+        and replacing ``parent_index`` with root-to-parent ``path``; ``[]`` for root
+        elements), and ``removed`` descriptors carry each removed element's root-to-element
+        ``path``.
+        """
         result: dict[str, object] = {
             "state_id": self.state_id,
             "app": {"id": self.app_id, "name": self.app_name},
             "window": self.window.to_result(),
         }
         if include_elements:
-            result["elements"] = [
-                {
-                    **element.to_result(),
-                    "ref": self.element_ref(element.index),
-                }
-                for element in self.elements
-            ]
+            if previous is not None and self._can_diff_from(previous):
+                result.update(diff_result_fields(previous, self))
+            else:
+                result["elements"] = [
+                    {
+                        **element.to_result(),
+                        "ref": self.element_ref(element.index),
+                    }
+                    for element in self.elements
+                ]
         result["truncated"] = self.truncated
         result["stability"] = "truncated" if self.truncated else self.stability
         return result
@@ -1364,30 +1390,31 @@ def _passive_volatile_element(element: AccessibilityElement) -> bool:
     )
 
 
+def _element_signature(element: AccessibilityElement) -> dict[str, object]:
+    """Return the stability-fingerprint structural signature of one element."""
+    return {
+        "depth": element.depth,
+        "parent_index": element.parent_index,
+        "role": element.role,
+        "subrole": element.subrole,
+        "name": None if _passive_volatile_element(element) else element.name,
+        "value": None if _passive_volatile_element(element) else element.value,
+        "enabled": element.enabled,
+        "settable": element.settable,
+        "bounds": (
+            element.bounds.to_result()
+            if element.bounds is not None and (element.role != "AXImage" or element.settable or bool(element.actions))
+            else None
+        ),
+        "actions": element.actions,
+    }
+
+
 def _state_fingerprint(state: AccessibilityState) -> str:
     structural = {
         "app_id": state.app_id,
         "window": state.window.to_result(),
-        "elements": [
-            {
-                "depth": element.depth,
-                "parent_index": element.parent_index,
-                "role": element.role,
-                "subrole": element.subrole,
-                "name": None if _passive_volatile_element(element) else element.name,
-                "value": None if _passive_volatile_element(element) else element.value,
-                "enabled": element.enabled,
-                "settable": element.settable,
-                "bounds": (
-                    element.bounds.to_result()
-                    if element.bounds is not None
-                    and (element.role != "AXImage" or element.settable or bool(element.actions))
-                    else None
-                ),
-                "actions": element.actions,
-            }
-            for element in state.elements
-        ],
+        "elements": [_element_signature(element) for element in state.elements],
         "truncated": state.truncated,
     }
     encoded = json.dumps(structural, sort_keys=True, separators=(",", ":")).encode()
@@ -1476,6 +1503,7 @@ __all__ = [
     "AccessibilityElement",
     "AccessibilityError",
     "AccessibilityState",
+    "AccessibilityStateDiff",
     "DesktopApp",
     "DesktopRect",
     "ElementActionTarget",
@@ -1484,4 +1512,5 @@ __all__ = [
     "ScreenshotOnlyAccessibilityBackend",
     "app_targetable",
     "create_accessibility_backend",
+    "diff_accessibility_states",
 ]

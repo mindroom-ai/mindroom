@@ -21,6 +21,7 @@ from mindroom.desktop.accessibility import (
 )
 from mindroom.desktop.command_journal import DesktopCommandJournal, controller_journal_key
 from mindroom.desktop.command_parameters import (
+    optional_bool_parameter,
     reject_unexpected_parameters,
     required_object_parameter,
     required_str_parameter,
@@ -50,6 +51,7 @@ from mindroom.desktop.protocol import (
     DesktopObservationMode,
     DesktopProtocolError,
     DesktopResponse,
+    desktop_full_state,
     desktop_observation_mode,
     desktop_settle_ms,
     event_content,
@@ -89,6 +91,10 @@ _MAX_FUTURE_SKEW_MS = 30_000
 _EFFECTFUL_SHELL_ACTIONS = frozenset({"run_shell", "kill_shell"})
 _STOP_DELIVERY_TIMEOUT_SECONDS = 2.0
 _MAX_ERROR_CHARS = 2_048
+_READ_STATE_PARAMETERS: dict[str, frozenset[str]] = {
+    "get_app_state": frozenset({"app", "full_state"}),
+    "screenshot": frozenset({"app"}),
+}
 _OMITTED_STATE_WARNING = "Desktop state exceeded the inline reply size limit and was omitted."
 
 
@@ -736,6 +742,11 @@ class DesktopBridge:
             supplied="settle_ms" in command.parameters,
             mode=mode,
         )
+        desktop_full_state(
+            command.action,
+            command.parameters.get("full_state", False),
+            supplied="full_state" in command.parameters,
+        )
         if settle_ms > 0 and command.expires_at_ms - round(self.clock() * 1000) <= settle_ms:
             msg = "Desktop settle_ms exceeds the remaining command lifetime."
             raise DesktopProtocolError(msg)
@@ -845,6 +856,8 @@ class DesktopBridge:
                 allow_window_fallback=allow_window_fallback,
             )
         except (AccessibilityActionOutcomeUnknownError, PlaywrightActionOutcomeUnknownError) as exc:
+            if isinstance(exc, AccessibilityError):
+                self._invalidate_app_diff_bases_for_command(command)
             return self._unknown_control_response(command, reason=str(exc))
         except (
             AccessibilityError,
@@ -854,6 +867,8 @@ class DesktopBridge:
             DesktopFilesystemError,
             DesktopShellError,
         ) as exc:
+            if isinstance(exc, AccessibilityError):
+                self._invalidate_app_diff_bases_for_command(command)
             return self._error_response(command, self._with_shell_hint(str(exc)))
         except Exception:
             logger.exception(
@@ -943,7 +958,9 @@ class DesktopBridge:
                 timeout_seconds=MEDIA_UPLOAD_TIMEOUT_SECONDS,
             )
         except (AccessibilityError, DesktopProviderError, DesktopMediaError) as exc:
-            return self._capture_error_response(
+            if isinstance(exc, AccessibilityError):
+                self._observations.invalidate_diff_bases(app_id)
+            response = self._capture_error_response(
                 command,
                 result=result,
                 error=self._with_shell_hint(str(exc)),
@@ -951,6 +968,10 @@ class DesktopBridge:
                 mode=mode,
                 controller_key=controller_key,
             )
+            if isinstance(exc, AccessibilityError):
+                # Also mark the just-remembered capture-error state ineligible (conservative; next read sends full).
+                self._observations.invalidate_diff_bases(app_id)
+            return response
         except Exception:
             logger.exception("desktop_follow_up_screenshot_failed", action=command.action)
             return self._capture_error_response(
@@ -1080,7 +1101,14 @@ class DesktopBridge:
         suffix = " Shell commands remain available." if self.policy.shell_enabled else ""
         return f"macOS {names} permission is not granted yet.{suffix}"
 
+    def _invalidate_app_diff_bases_for_command(self, command: DesktopCommand) -> None:
+        app_id = command.parameters.get("app")
+        if isinstance(app_id, str) and "state_id" in command.parameters:
+            self._observations.invalidate_diff_bases(app_id)
+
     def _with_shell_hint(self, error: str) -> str:
+        if "request get_app_state" in error.lower() and "full_state=true" not in error.lower():
+            error = f"{error} Pass full_state=True on desktop_read(action='get_app_state') for a complete tree."
         if (
             self.policy.shell_enabled
             and ("Accessibility" in error or "Screen Recording" in error)
@@ -1123,15 +1151,10 @@ class DesktopBridge:
             return _Execution(reply(leftmost_fitting(command, 0, len(listed), reply)))
         provider = self._gui_provider_for_action(command, mode=mode)
         if command.action == "launch_app":
-            reject_unexpected_parameters(parameters, allowed=frozenset({"app"}))
-            app_id = required_str_parameter(parameters, "app")
-            await asyncio.to_thread(provider.launch_app, app_id)
-            return _Execution(
-                {"action": command.action, "action_completed": True},
-                follow_up_app=app_id,
-            )
-        if command.action in {"get_app_state", "screenshot"}:
-            reject_unexpected_parameters(parameters, allowed=frozenset({"app"}))
+            return await self._launch_app(provider, command, parameters)
+        if command.action in _READ_STATE_PARAMETERS:
+            reject_unexpected_parameters(parameters, allowed=_READ_STATE_PARAMETERS[command.action])
+            optional_bool_parameter(parameters, "full_state")
             state = await asyncio.to_thread(
                 provider.get_app_state,
                 required_str_parameter(parameters, "app"),
@@ -1157,6 +1180,23 @@ class DesktopBridge:
                     state_id=state_id,
                     allow_window_fallback=allow_window_fallback,
                 )
+        return _Execution(
+            {"action": command.action, "action_completed": True},
+            follow_up_app=app_id,
+        )
+
+    async def _launch_app(
+        self,
+        provider: DesktopProvider,
+        command: DesktopCommand,
+        parameters: dict[str, object],
+    ) -> _Execution:
+        reject_unexpected_parameters(parameters, allowed=frozenset({"app"}))
+        app_id = required_str_parameter(parameters, "app")
+        try:
+            await asyncio.to_thread(provider.launch_app, app_id)
+        finally:
+            self._observations.invalidate_diff_bases(app_id)
         return _Execution(
             {"action": command.action, "action_completed": True},
             follow_up_app=app_id,
@@ -1358,22 +1398,35 @@ class DesktopBridge:
                 return success_response(command, result=result, screenshot=screenshot)
             return self._bounded_fallback_response(command, result, screenshot=screenshot)
 
+        full_state = command.action == "get_app_state" and optional_bool_parameter(command.parameters, "full_state")
+        previous = (
+            None
+            if mode == "screenshot" or full_state
+            else self._observations.previous_state(
+                observed_state.app_id,
+                command=command,
+                controller_key=controller_key,
+            )
+        )
+
         fitted = self._fit_observed_state(
             command,
             result,
             observed_state=observed_state,
             mode=mode,
             screenshot=screenshot,
+            previous=previous,
         )
         if fitted is None:
             return self._bounded_fallback_response(command, result, screenshot=screenshot)
-        fitted_state, candidate = fitted
+        fitted_state, candidate, rendered_full = fitted
         self._observations.remember(
             fitted_state,
             command,
             controller_key=controller_key,
             screenshot_captured=screenshot is not None,
             tree_captured=mode != "screenshot",
+            rendered_full=rendered_full,
         )
         return success_response(command, result=candidate, screenshot=screenshot)
 
@@ -1385,18 +1438,31 @@ class DesktopBridge:
         observed_state: AccessibilityState,
         mode: DesktopObservationMode,
         screenshot: EncryptedDesktopMedia | None,
-    ) -> tuple[AccessibilityState, dict[str, object]] | None:
+        previous: AccessibilityState | None = None,
+    ) -> tuple[AccessibilityState, dict[str, object], bool] | None:
         if mode == "screenshot":
             candidate = {**result, "state": observed_state.to_result(include_elements=False)}
             return (
-                (replace(observed_state, elements=()), candidate)
+                (replace(observed_state, elements=()), candidate, False)
                 if fits_inline(command, candidate, screenshot=screenshot)
                 else None
             )
 
+        if previous is not None and not observed_state.truncated:
+            diff_state = observed_state.to_result(previous=previous)
+            diff_elements = diff_state.get("elements")
+            if (
+                "diff" in diff_state
+                and isinstance(diff_elements, list)
+                and len(diff_elements) < len(observed_state.elements)
+            ):
+                diff_candidate = {**result, "state": diff_state}
+                if fits_inline(command, diff_candidate, screenshot=screenshot):
+                    return observed_state, diff_candidate, False
+
         full_candidate = {**result, "state": observed_state.to_result()}
         if fits_inline(command, full_candidate, screenshot=screenshot):
-            return observed_state, full_candidate
+            return observed_state, full_candidate, True
 
         elements = observed_state.elements
         total = len(elements)
@@ -1417,7 +1483,7 @@ class DesktopBridge:
         dropped = leftmost_fitting(command, 1, total, build, screenshot=screenshot)
         fitted_state = state_with_dropped(dropped)
         candidate = {**result, "state": fitted_state.to_result()}
-        return (fitted_state, candidate) if fits_inline(command, candidate, screenshot=screenshot) else None
+        return (fitted_state, candidate, True) if fits_inline(command, candidate, screenshot=screenshot) else None
 
     @staticmethod
     def _bounded_fallback_response(
@@ -1479,7 +1545,8 @@ class DesktopBridge:
             warning = (
                 f"Accessibility state was read, but its app-window screenshot failed: {error} "
                 "The state may now be stale; "
-                "request get_app_state again before acting."
+                "request get_app_state again before acting "
+                "(pass full_state=True on desktop_read(action='get_app_state') for a complete tree)."
             )
             return self._finalize_app_response(
                 command,

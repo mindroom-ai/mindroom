@@ -32,6 +32,7 @@ from mindroom.desktop.protocol import (
     DesktopSetupOffer,
     DesktopSetupRequest,
     EncryptedDesktopMedia,
+    desktop_full_state,
     desktop_observation_mode,
     desktop_pairing_verification,
     desktop_settle_ms,
@@ -458,3 +459,22 @@ def test_observation_mode_and_settle_ms_validation() -> None:
     ):
         with pytest.raises(DesktopProtocolError, match=pattern):
             desktop_settle_ms(action, value, supplied=supplied, mode=mode)
+
+
+def test_full_state_validation() -> None:
+    """full_state accepts booleans on get_app_state and rejects non-booleans or other actions."""
+    assert desktop_full_state("get_app_state", False, supplied=False) is False
+    assert desktop_full_state("get_app_state", False, supplied=True) is False
+    assert desktop_full_state("get_app_state", True, supplied=True) is True
+    assert desktop_full_state("screenshot", False, supplied=False) is False
+
+    for action, value, supplied, pattern in (
+        ("get_app_state", "true", True, "must be a boolean"),
+        ("get_app_state", 1, True, "must be a boolean"),
+        ("screenshot", True, True, "requires the get_app_state action"),
+        ("screenshot", False, True, "requires the get_app_state action"),
+        ("list_apps", True, True, "requires the get_app_state action"),
+        ("click", True, True, "requires the get_app_state action"),
+    ):
+        with pytest.raises(DesktopProtocolError, match=pattern):
+            desktop_full_state(action, value, supplied=supplied)
