@@ -12,7 +12,9 @@ import yaml
 from mindroom import model_defaults
 from mindroom.config.main import Config
 from mindroom.config.personal_agents import PersonalAgentRosterEntry, expand_personal_agents
+from mindroom.matrix_identifiers import agent_username_localpart
 from mindroom.providers.anthropic.wire import checks_thinking_prefix
+from tests.conftest import test_runtime_paths
 
 if TYPE_CHECKING:
     from mindroom.providers.anthropic.settings import ClaudeRouteKind
@@ -99,6 +101,7 @@ def test_saas_default_config_is_generated_from_config_init() -> None:
 
     assert yaml.safe_load(config_path.read_text(encoding="utf-8")) == generated
     assert generated["agents"] == {}
+    assert "matrix_username" not in generated["personal_agents"]["mind"]
     agent = generated["personal_agents"]["mind"]["agent"]
     # An explicit worker_tools list would override the chart's sandbox routing for execution tools.
     assert "worker_tools" not in generated["defaults"]
@@ -114,7 +117,7 @@ def test_saas_default_config_is_generated_from_config_init() -> None:
     assert agent["skill_learning"] == {"enabled": True}
 
 
-def test_saas_default_config_expands_a_personal_mind() -> None:
+def test_saas_default_config_expands_a_personal_mind(tmp_path: Path) -> None:
     """The hosted seed gives each onboarded human a named, owner-scoped Mind."""
     repo_root = Path(__file__).resolve().parents[1]
     seed = yaml.safe_load((repo_root / "cluster/k8s/instance/default-config.yaml").read_text(encoding="utf-8"))
@@ -133,7 +136,8 @@ def test_saas_default_config_expands_a_personal_mind() -> None:
     config = Config.model_validate(expanded.data)
     mind = config.agents["alice_mind"]
 
-    assert expanded.instances["alice_mind"].matrix_username == "alice.mind"
+    assert expanded.instances[entry.agent_name].matrix_username is None
+    assert agent_username_localpart(entry.agent_name, test_runtime_paths(tmp_path)) == "mindroom_alice_mind"
     assert template.workspace_template == "mind"
     assert mind.display_name == "Alice's Mind"
     assert mind.role == "Personal assistant for @alice:example.test with persistent file-based identity and memory"

@@ -56,7 +56,7 @@ def test_manage_invites_and_seats(workspace):
 
     for email, localpart in [
         (" Mindroom_Ops@EXAMPLE.COM ", "u.mindroom_ops"),
-        ("mind@example.com", "u.mind_2"),
+        ("mind@example.com", "u.mind"),
         ("alex@example.com", "alex"),
         ("alex@example.org", "alex_2"),
     ]:
@@ -75,23 +75,6 @@ def test_manage_invites_and_seats(workspace):
     replacement = client.post(MEMBERS, json={"email": "alex@example.net"}).json()
     assert replacement["matrix_localpart"] == "alex"
     assert replacement["id"] != original["id"]
-
-
-def test_invites_avoid_hosted_personal_agent_localparts(workspace):
-    client, sb, _ = workspace
-    sb.row("accounts", id=OWNER)["email"] = "a.mind@example.com"
-    long_stem = "x" * 43
-
-    for email, localpart in [
-        ("alice.mind@example.org", "alice.mind_2"),
-        (f"{long_stem}.mind-extra@example.org", f"{long_stem}.mi_2"),
-        ("a@example.org", "a_2"),  # Its personal agent must not take the owner's a.mind.
-    ]:
-        response = client.post(MEMBERS, json={"email": email})
-        assert response.status_code == 200, response.text
-        assert response.json()["matrix_localpart"] == localpart
-
-    assert sb.row("instance_members", role="owner")["matrix_localpart"] == "a.mind"
 
 
 def test_invite_retries_if_localpart_is_taken_after_allocation(workspace, monkeypatch):

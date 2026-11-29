@@ -86,7 +86,6 @@ def saas_config() -> dict:
     config["personal_agents"] = {
         "mind": {
             "name": "{username}_mind",
-            "matrix_username": "{username}.mind",
             "workspace_template": "mind",
             "agent": mind,
         },

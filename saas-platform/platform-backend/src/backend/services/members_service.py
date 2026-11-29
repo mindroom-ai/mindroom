@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from supabase import Client
 
 _RESERVED = {"mindroom", "mind", "router", "admin", "server", "tuwunel", "conduit", "system", "support"}
-_HOSTED_PERSONAL_AGENT_SUFFIX = ".mind"
 _OCCUPIED = ["active", "invited"]
 _ACCESS_DENIED = "Instance not found or access denied"
 _SEAT_LIMIT = "This workspace has reached its plan seat limit."
@@ -48,10 +47,7 @@ def allocate_member_localpart(sb: Client, *, instance_id: int | str, email: str)
     if base.startswith("mindroom_") or base in _RESERVED:
         base = f"u.{base}"
     candidate, n = _truncate_localpart(base, 48), 2
-    # Reserve the hosted template's .mind suffix and avoid direct clashes with frozen human IDs.
-    while candidate.endswith(_HOSTED_PERSONAL_AGENT_SUFFIX) or _first(
-        _members(sb, instance_id).in_("matrix_localpart", [candidate, candidate + _HOSTED_PERSONAL_AGENT_SUFFIX])
-    ):
+    while _first(_members(sb, instance_id).eq("matrix_localpart", candidate)):
         suffix = f"_{n}"
         candidate = _truncate_localpart(base, 48 - len(suffix)) + suffix
         n += 1

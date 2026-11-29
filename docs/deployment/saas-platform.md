@@ -173,9 +173,9 @@ Invitees sign in or create a platform account with the invited email, confirm it
 Public Matrix registration and federation stay disabled.
 Billing, instance lifecycle, and the instance admin dashboard remain owner-only.
 
-Fresh hosted instances use `personal_agents` and `personal_rooms`, with `worker_scope: user` and `matrix_username: "{username}.mind"` on the Mind template.
+Fresh hosted instances use `personal_agents` and `personal_rooms`, with `worker_scope: user` on the Mind template.
 The owner and each invited member automatically get their own private Mind agent and personal room when they join `#lobby`.
-The generated account IDs do not get the `mindroom_` username prefix that MindRoom Chat currently requires to honor [agent-sent UI actions](../tools/chat-ui.md#what-the-user-sees) such as navigation.
+The Mind's default Matrix username is `mindroom_{username}_mind`, for example `mindroom_alice_mind`.
 Update or re-provision older instances before inviting members; the migration adds `#lobby` and makes any existing `#personal` room invite-only by default.
 
 After a downgrade, an active seat count above the new limit blocks future non-owner sign-ins until the owner removes enough members or upgrades. Pending invites cannot be claimed once active seats reach the cap.

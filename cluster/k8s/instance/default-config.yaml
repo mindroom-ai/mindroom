@@ -129,7 +129,6 @@ voice:
 personal_agents:
   mind:
     name: '{username}_mind'
-    matrix_username: '{username}.mind'
     workspace_template: mind
     agent:
       display_name: '{user_first_name}''s Mind'

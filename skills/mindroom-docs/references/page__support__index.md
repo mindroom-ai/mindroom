@@ -80,8 +80,6 @@ Any existing `#personal` room stays invite-only by default.
 Create a shared room in MindRoom Chat to collaborate.
 Workspace billing and the admin dashboard remain owner-only.
 
-MindRoom Chat currently ignores [agent-sent UI actions](https://docs.mindroom.chat/tools/chat-ui/#what-the-user-sees) such as navigation from default `*.mind` accounts because they lack the required `mindroom_` username prefix.
-
 Personal agents have separate rooms, memories, workspaces, and connections, but the instance's shared static sandbox runner can access every agent's files.
 There is no OS or container isolation between members' agents, so code run by one member's agent can read another's files despite that logical separation.
 Invite only members you trust with those files.
