@@ -17,7 +17,9 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from mindroom.cancellation import CancelSource
+    from mindroom.hooks.types import TurnOutcome
     from mindroom.interactive import InteractiveMetadata
+    from mindroom.run_telemetry import RunTelemetry
     from mindroom.tool_system.events import ToolTraceEntry
 
 _VisibleBodyState = Literal["none", "placeholder_only", "visible_body"]
@@ -94,6 +96,14 @@ class Owed:
 
 
 type TurnEnding = Completed | Suppressed | Cancelled | Failed | AwaitingApproval | Owed
+
+
+@dataclass(frozen=True, slots=True)
+class TurnEnd:
+    """The terminal facts a locked run leaves for its approval's turn:ended."""
+
+    outcome: TurnOutcome
+    run: RunTelemetry | None = None
 
 
 def approval_failure(ending: Cancelled | Failed | Suppressed) -> ApprovalFailure:

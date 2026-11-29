@@ -28,6 +28,9 @@ from mindroom.desktop.accessibility import (
     KeyboardTarget,
     MacAccessibilityBackend,
     ScreenshotOnlyAccessibilityBackend,
+    _element_signature,
+    _state_fingerprint,
+    diff_accessibility_states,
 )
 
 
@@ -1797,3 +1800,376 @@ def test_mac_click_element_fallback_rejects_disabled_secure_slider_passive_out_o
     services.attributes["stale-btn"]["title"] = "Changed"
     with pytest.raises(AccessibilityError, match="target element changed"):
         backend.click_element(state.app_id, state.state_id, by_name["Stale"].index)
+
+
+_DEFAULT_ELEMENT_BOUNDS = DesktopRect(0, 0, 100, 30)
+_DEFAULT_WINDOW_BOUNDS = DesktopRect(0, 0, 800, 600)
+
+
+def _el(
+    index: int,
+    *,
+    depth: int,
+    parent_index: int | None,
+    role: str,
+    name: str | None = None,
+    value: str | float | bool | None = None,
+    enabled: bool | None = True,
+    settable: bool = False,
+    bounds: DesktopRect | None = _DEFAULT_ELEMENT_BOUNDS,
+    actions: tuple[str, ...] = (),
+) -> AccessibilityElement:
+    return AccessibilityElement(
+        index=index,
+        depth=depth,
+        parent_index=parent_index,
+        role=role,
+        subrole=None,
+        name=name,
+        value=value,
+        enabled=enabled,
+        settable=settable,
+        bounds=bounds,
+        actions=actions,
+    )
+
+
+def _state(
+    state_id: str,
+    elements: tuple[AccessibilityElement, ...],
+    *,
+    app_id: str = "com.example.Editor",
+    window: DesktopRect = _DEFAULT_WINDOW_BOUNDS,
+    truncated: bool = False,
+    stability: str = "stable",
+) -> AccessibilityState:
+    return AccessibilityState(
+        state_id=state_id,
+        app_id=app_id,
+        app_name="Editor",
+        window=window,
+        elements=elements,
+        truncated=truncated,
+        stability=stability,  # type: ignore[arg-type]
+    )
+
+
+def test_accessibility_diff_classification_duplicates_moves_and_identical() -> None:
+    """Pure diff classifies added/changed/removed/unchanged, duplicate paths in order, moves, and identical states."""
+    prev = _state(
+        "s1",
+        (
+            _el(0, depth=0, parent_index=None, role="AXWindow", name="Editor"),
+            _el(1, depth=1, parent_index=0, role="AXGroup", name="Toolbar"),
+            _el(2, depth=2, parent_index=1, role="AXButton", name="Save", actions=("AXPress",)),
+            _el(3, depth=2, parent_index=1, role="AXTextField", name="Search", value="old", settable=True),
+            _el(4, depth=1, parent_index=0, role="AXGroup", name="Footer"),
+            _el(5, depth=1, parent_index=0, role="AXRow", name=None, value="row-0"),
+            _el(6, depth=1, parent_index=0, role="AXRow", name=None, value="row-1"),
+            _el(7, depth=1, parent_index=0, role="AXRow", name=None, value="row-2"),
+            _el(8, depth=2, parent_index=1, role="AXButton", name="Obsolete", actions=("AXPress",)),
+        ),
+    )
+    curr = _state(
+        "s2",
+        (
+            _el(0, depth=0, parent_index=None, role="AXWindow", name="Editor"),
+            _el(1, depth=1, parent_index=0, role="AXGroup", name="Toolbar"),
+            _el(2, depth=2, parent_index=1, role="AXTextField", name="Search", value="new", settable=True),
+            _el(3, depth=1, parent_index=0, role="AXGroup", name="Footer"),
+            # Save moved from Toolbar -> Footer (path changed => removed + added).
+            _el(4, depth=2, parent_index=3, role="AXButton", name="Save", actions=("AXPress",)),
+            # Duplicate path keys matched pairwise in order: row-0 unchanged, row-1 changed, row-2 removed.
+            _el(5, depth=1, parent_index=0, role="AXRow", name=None, value="row-0"),
+            _el(6, depth=1, parent_index=0, role="AXRow", name=None, value="row-1-edited"),
+            # Brand new element.
+            _el(7, depth=2, parent_index=1, role="AXButton", name="Share", actions=("AXPress",)),
+        ),
+    )
+
+    diff = diff_accessibility_states(prev, curr)
+    assert diff.base_state_id == "s1"
+    assert [(el.role, el.name) for el in diff.added] == [("AXButton", "Save"), ("AXButton", "Share")]
+    assert [(el.role, el.name, el.value) for el in diff.changed] == [
+        ("AXTextField", "Search", "new"),
+        ("AXRow", None, "row-1-edited"),
+    ]
+    assert [(el.role, el.name) for el in diff.removed] == [
+        ("AXButton", "Save"),
+        ("AXRow", None),
+        ("AXButton", "Obsolete"),
+    ]
+    assert diff.unchanged_count == 4
+
+    serialized = curr.to_result(previous=prev)
+    assert serialized["state_id"] == "s2"
+    assert serialized["diff"] == {
+        "base_state_id": "s1",
+        "added": 2,
+        "changed": 2,
+        "removed": 3,
+        "unchanged": 4,
+    }
+    assert serialized["removed"] == [
+        {
+            "role": "AXButton",
+            "name": "Save",
+            "path": [["AXWindow", "Editor"], ["AXGroup", "Toolbar"], ["AXButton", "Save"]],
+        },
+        {
+            "role": "AXRow",
+            "path": [["AXWindow", "Editor"], ["AXRow", None]],
+        },
+        {
+            "role": "AXButton",
+            "name": "Obsolete",
+            "path": [["AXWindow", "Editor"], ["AXGroup", "Toolbar"], ["AXButton", "Obsolete"]],
+        },
+    ]
+    assert all("ref" not in item and "index" not in item for item in serialized["removed"])  # type: ignore[union-attr]
+    elements = serialized["elements"]
+    assert isinstance(elements, list)
+    assert [el["ref"] for el in elements] == [curr.element_ref(i) for i in (2, 4, 6, 7)]
+    for el in elements:
+        assert "index" not in el
+        assert "parent_index" not in el
+    assert elements[0]["path"] == [["AXWindow", "Editor"], ["AXGroup", "Toolbar"]]
+    assert elements[1]["path"] == [["AXWindow", "Editor"], ["AXGroup", "Footer"]]
+
+    # Identical trees yield empty elements/removed and full unchanged count.
+    same = replace(prev, state_id="s-same")
+    identical = same.to_result(previous=prev)
+    assert identical["elements"] == []
+    assert identical["removed"] == []
+    assert identical["diff"] == {
+        "base_state_id": "s1",
+        "added": 0,
+        "changed": 0,
+        "removed": 0,
+        "unchanged": len(prev.elements),
+    }
+
+    # Factored _element_signature matches fingerprint inputs (passive-volatile text normalized).
+    passive_a = _el(1, depth=1, parent_index=0, role="AXStaticText", name="12:00", value="12:00")
+    passive_b = _el(1, depth=1, parent_index=0, role="AXStaticText", name="12:01", value="12:01")
+    assert _element_signature(passive_a) == _element_signature(passive_b)
+    assert _state_fingerprint(_state("f1", (passive_a,))) == _state_fingerprint(_state("f2", (passive_b,)))
+
+
+def test_accessibility_to_result_diff_guards_and_window_change() -> None:
+    """to_result falls back to full serialization when guards fail, including on window geometry change."""
+    prev = _state(
+        "s1",
+        (
+            _el(0, depth=0, parent_index=None, role="AXWindow", name="Editor"),
+            _el(1, depth=1, parent_index=0, role="AXButton", name="Save", actions=("AXPress",)),
+        ),
+    )
+    curr = _state(
+        "s2",
+        (
+            _el(0, depth=0, parent_index=None, role="AXWindow", name="Editor"),
+            _el(1, depth=1, parent_index=0, role="AXButton", name="Save", actions=("AXPress",)),
+        ),
+    )
+
+    full = curr.to_result(previous=None)
+    assert "diff" not in full
+    assert "removed" not in full
+    assert len(full["elements"]) == 2  # type: ignore[arg-type]
+
+    no_elements = curr.to_result(include_elements=False, previous=prev)
+    assert "elements" not in no_elements
+    assert "diff" not in no_elements
+
+    for bad_prev, bad_curr in (
+        (prev, replace(curr, truncated=True, stability="truncated")),
+        (replace(prev, truncated=True, stability="truncated"), curr),
+        (replace(prev, stability="unstable"), curr),
+        (replace(prev, app_id="com.example.Other"), curr),
+    ):
+        rendered = bad_curr.to_result(previous=bad_prev)
+        assert "diff" not in rendered
+        assert "removed" not in rendered
+        assert len(rendered["elements"]) == 2  # type: ignore[arg-type]
+
+    # Window resize/move invalidates base refs in the backend, so to_result must emit a full render.
+    moved_window = _state(
+        "s3",
+        (
+            _el(0, depth=0, parent_index=None, role="AXWindow", name="Editor", bounds=DesktopRect(50, 50, 900, 600)),
+            _el(1, depth=1, parent_index=0, role="AXButton", name="Save", actions=("AXPress",)),
+        ),
+        window=DesktopRect(50, 50, 900, 600),
+    )
+    full_after_move = moved_window.to_result(previous=prev)
+    assert "diff" not in full_after_move
+    assert "removed" not in full_after_move
+    assert len(full_after_move["elements"]) == 2  # type: ignore[arg-type]
+    assert [el["ref"] for el in full_after_move["elements"]] == [  # type: ignore[union-attr]
+        moved_window.element_ref(0),
+        moved_window.element_ref(1),
+    ]
+
+
+def test_accessibility_diff_locatability_survives_parent_index_shift() -> None:
+    """Inserting a sibling before an unchanged subtree shifts indexes without corrupting paths or marking siblings changed."""
+    prev = _state(
+        "s1",
+        (
+            _el(0, depth=0, parent_index=None, role="AXWindow", name="Main"),
+            _el(1, depth=1, parent_index=0, role="AXGroup", name="Sidebar"),
+            _el(2, depth=2, parent_index=1, role="AXButton", name="Home", actions=("AXPress",)),
+            _el(3, depth=2, parent_index=1, role="AXTextField", name="Filter", value="alpha", settable=True),
+        ),
+    )
+    curr = _state(
+        "s2",
+        (
+            _el(0, depth=0, parent_index=None, role="AXWindow", name="Main"),
+            _el(1, depth=1, parent_index=0, role="AXButton", name="Dismiss Banner", actions=("AXPress",)),
+            _el(2, depth=1, parent_index=0, role="AXGroup", name="Sidebar"),
+            # parent_index shifted 1 -> 2, but Home is unchanged and must stay unchanged.
+            _el(3, depth=2, parent_index=2, role="AXButton", name="Home", actions=("AXPress",)),
+            # parent_index shifted 1 -> 2 and value changed; path must still match Sidebar under Main.
+            _el(4, depth=2, parent_index=2, role="AXTextField", name="Filter", value="beta", settable=True),
+        ),
+    )
+
+    rendered = curr.to_result(previous=prev)
+    assert rendered["diff"] == {"base_state_id": "s1", "added": 1, "changed": 1, "removed": 0, "unchanged": 3}
+    elements = rendered["elements"]
+    assert isinstance(elements, list)
+    assert [(el["name"], el["ref"], el["path"]) for el in elements] == [
+        ("Dismiss Banner", curr.element_ref(1), [["AXWindow", "Main"]]),
+        ("Filter", curr.element_ref(4), [["AXWindow", "Main"], ["AXGroup", "Sidebar"]]),
+    ]
+    assert all("index" not in el and "parent_index" not in el for el in elements)
+
+
+def test_accessibility_diff_reports_visible_passive_and_image_changes_and_disambiguates_removed() -> None:
+    """Diff reports static-text/progress/image updates (unlike stability fingerprint) and removed element paths."""
+    prev = _state(
+        "s1",
+        (
+            _el(0, depth=0, parent_index=None, role="AXWindow", name="Calc"),
+            _el(1, depth=1, parent_index=0, role="AXStaticText", name="Display", value="12"),
+            _el(2, depth=1, parent_index=0, role="AXProgressIndicator", name="Sync", value=0),
+            _el(3, depth=1, parent_index=0, role="AXImage", name="Icon", bounds=DesktopRect(0, 0, 16, 16)),
+            _el(4, depth=1, parent_index=0, role="AXGroup", name="Pane 1"),
+            _el(5, depth=2, parent_index=4, role="AXButton", name="Delete", actions=("AXPress",)),
+            _el(6, depth=1, parent_index=0, role="AXGroup", name="Pane 2"),
+            _el(7, depth=2, parent_index=6, role="AXButton", name="Delete", actions=("AXPress",)),
+        ),
+    )
+    curr = _state(
+        "s2",
+        (
+            _el(0, depth=0, parent_index=None, role="AXWindow", name="Calc"),
+            _el(1, depth=1, parent_index=0, role="AXStaticText", name="Display", value="42"),
+            _el(2, depth=1, parent_index=0, role="AXProgressIndicator", name="Sync", value=100),
+            _el(3, depth=1, parent_index=0, role="AXImage", name="Icon", bounds=DesktopRect(10, 0, 24, 24)),
+            _el(4, depth=1, parent_index=0, role="AXGroup", name="Pane 1"),
+            _el(5, depth=1, parent_index=0, role="AXGroup", name="Pane 2"),
+            _el(6, depth=2, parent_index=5, role="AXButton", name="Delete", actions=("AXPress",)),
+        ),
+    )
+
+    rendered = curr.to_result(previous=prev)
+    assert rendered["diff"] == {"base_state_id": "s1", "added": 0, "changed": 3, "removed": 1, "unchanged": 4}
+    elements = rendered["elements"]
+    assert isinstance(elements, list)
+    assert [(el["role"], el["name"], el.get("value")) for el in elements] == [
+        ("AXStaticText", "Display", "42"),
+        ("AXProgressIndicator", "Sync", 100),
+        ("AXImage", "Icon", None),
+    ]
+    assert rendered["removed"] == [
+        {
+            "role": "AXButton",
+            "name": "Delete",
+            "path": [["AXWindow", "Calc"], ["AXGroup", "Pane 1"], ["AXButton", "Delete"]],
+        },
+    ]
+
+
+def test_accessibility_diff_uses_condensed_fields_include_bounds_and_rejects_filtered_states() -> None:
+    """Delta replies use condensed 0-1000 bounds/8-char refs, honor include_bounds, and skip filtered states."""
+    prev = _state(
+        "s1",
+        (
+            _el(0, depth=0, parent_index=None, role="AXWindow", name="Editor", bounds=_DEFAULT_WINDOW_BOUNDS),
+            _el(
+                1,
+                depth=1,
+                parent_index=0,
+                role="AXStaticText",
+                name="Status",
+                value="Idle",
+                bounds=DesktopRect(80, 60, 160, 30),
+            ),
+            _el(
+                2,
+                depth=1,
+                parent_index=0,
+                role="AXButton",
+                name="Save",
+                bounds=DesktopRect(400, 300, 80, 60),
+                actions=("AXPress",),
+            ),
+        ),
+    )
+    curr = _state(
+        "s2",
+        (
+            _el(0, depth=0, parent_index=None, role="AXWindow", name="Editor", bounds=_DEFAULT_WINDOW_BOUNDS),
+            _el(
+                1,
+                depth=1,
+                parent_index=0,
+                role="AXStaticText",
+                name="Status",
+                value="Ready",
+                bounds=DesktopRect(80, 60, 160, 30),
+            ),
+            _el(
+                2,
+                depth=1,
+                parent_index=0,
+                role="AXButton",
+                name="Save",
+                enabled=False,
+                bounds=DesktopRect(400, 300, 80, 60),
+                actions=("AXPress",),
+            ),
+        ),
+    )
+
+    condensed_delta = curr.to_result(previous=prev)
+    assert condensed_delta["diff"] == {"base_state_id": "s1", "added": 0, "changed": 2, "removed": 0, "unchanged": 1}
+    delta_elements = condensed_delta["elements"]
+    assert isinstance(delta_elements, list)
+    status_delta, button_delta = delta_elements
+    assert len(status_delta["ref"]) == 8
+    assert "bounds" not in status_delta
+    assert "enabled" not in status_delta
+    assert "settable" not in status_delta
+    assert "actions" not in status_delta
+    assert button_delta["enabled"] is False
+    assert button_delta["bounds"] == [500, 500, 100, 100]
+
+    bounded_delta = curr.to_result(previous=prev, include_bounds=True)
+    bounded_elements = bounded_delta["elements"]
+    assert isinstance(bounded_elements, list)
+    assert bounded_elements[0]["bounds"] == [100, 100, 200, 50]
+
+    for filtered_prev, filtered_curr in (
+        (replace(prev, filtered=True), curr),
+        (prev, replace(curr, filtered=True)),
+    ):
+        rendered = filtered_curr.to_result(previous=filtered_prev)
+        assert "diff" not in rendered
+        assert "removed" not in rendered
+        assert len(rendered["elements"]) == 3  # type: ignore[arg-type]
+        if filtered_curr.filtered:
+            assert rendered["filtered"] is True

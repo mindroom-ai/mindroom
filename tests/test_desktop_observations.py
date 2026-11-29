@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import pytest
 
-from mindroom.desktop.accessibility import AccessibilityElement, AccessibilityState, DesktopRect
+from mindroom.desktop.accessibility import STATE_TTL_SECONDS, AccessibilityElement, AccessibilityState, DesktopRect
 from mindroom.desktop.observations import DesktopObservations
 from mindroom.desktop.protocol import DesktopCommand, DesktopProtocolError
 
@@ -286,3 +286,82 @@ def test_resolve_root_ref_rejects_ambiguous_cross_snapshot_collision(monkeypatch
     )
     with pytest.raises(DesktopProtocolError, match="ambiguous"):
         cache.resolve_root_ref(get_state_cmd, controller_key="ctrl-a")
+
+
+def test_previous_state_returns_newest_complete_stable_observation() -> None:
+    """previous_state skips truncated, screenshot-only, unstable, expired, and other-app/scope states."""
+    now = 100.0
+    cache = DesktopObservations(clock=lambda: now)
+    assert cache.previous_state("com.example.Editor") is None
+
+    s1 = replace(STATE, state_id="s1")
+    s2 = replace(STATE, state_id="s2")
+    other_app = replace(STATE, state_id="other-app", app_id="com.example.Notes")
+    truncated = replace(STATE, state_id="trunc", truncated=True, stability="truncated")
+    unstable = replace(STATE, state_id="unstable", truncated=False, stability="unstable")
+    screenshot_only = replace(STATE, state_id="shot", elements=(), truncated=False, stability="stable")
+    other_caller_state = replace(STATE, state_id="other-caller")
+
+    cache.remember(s1, COMMAND)
+    cache.remember(s2, COMMAND)
+    cache.remember(other_app, COMMAND)
+    cache.remember(truncated, COMMAND)
+    cache.remember(unstable, COMMAND)
+    cache.remember(screenshot_only, COMMAND, screenshot_captured=True, tree_captured=False)
+    other_cmd = replace(COMMAND, requester_id="@bob:example.org")
+    cache.remember(other_caller_state, other_cmd)
+
+    assert cache.previous_state("com.example.Other") is None
+    assert cache.previous_state("com.example.Notes") == other_app
+    # Unscoped lookup returns the newest complete matching state.
+    assert cache.previous_state("com.example.Editor") == other_caller_state
+    # Scoped lookup isolates callers and controllers.
+    assert cache.previous_state("com.example.Editor", command=COMMAND) == s2
+    assert cache.previous_state("com.example.Editor", command=COMMAND, controller_key="ctrl-b") is None
+
+    # Diff-rendered observations (rendered_full=False) are skipped as diff bases and reject bare element_index.
+    diff_only = replace(STATE, state_id="s-diff")
+    cache.remember(diff_only, COMMAND, rendered_full=False)
+    assert cache.previous_state("com.example.Editor", command=COMMAND) == s2
+    with pytest.raises(DesktopProtocolError, match=r"element_ref.*full_state=True"):
+        cache.resolve(
+            replace(COMMAND, parameters={"app": "com.example.Editor", "state_id": "s-diff", "element_index": 0}),
+        )
+    resolved_ref = cache.resolve(
+        replace(
+            COMMAND,
+            parameters={"app": "com.example.Editor", "state_id": "s-diff", "element_ref": diff_only.element_ref(0)},
+        ),
+    )
+    assert resolved_ref.parameters["element_index"] == 0
+
+    # Invalidating diff bases makes prior observations ineligible for diffing without breaking resolve().
+    cache.invalidate_diff_bases("com.example.Editor")
+    assert cache.previous_state("com.example.Editor", command=COMMAND) is None
+    assert cache.previous_state("com.example.Notes") == other_app
+    assert cache.resolve(replace(COMMAND, parameters={**COMMAND.parameters, "state_id": "s2"})) is not None
+
+    # Expired states are pruned and error messages mention full_state=True.
+    now += STATE_TTL_SECONDS + 1.0
+    assert cache.previous_state("com.example.Notes") is None
+    with pytest.raises(DesktopProtocolError, match="full_state=True"):
+        cache.resolve(replace(COMMAND, parameters={**COMMAND.parameters, "state_id": "s2"}))
+
+
+def test_previous_state_skips_filtered_and_checks_newest_base_include_bounds() -> None:
+    """previous_state never selects filtered snapshots and never jumps past a newer include_bounds=False base."""
+    cache = DesktopObservations()
+    full_with_bounds = replace(STATE, state_id="s-bounds")
+    filtered = replace(STATE, state_id="s-filtered", filtered=True)
+    full_without_bounds = replace(STATE, state_id="s-plain")
+
+    cache.remember(full_with_bounds, COMMAND, include_bounds=True)
+    cache.remember(filtered, COMMAND, include_bounds=True)
+    assert cache.previous_state("com.example.Editor", command=COMMAND) == full_with_bounds
+    assert cache.previous_state("com.example.Editor", command=COMMAND, include_bounds=True) == full_with_bounds
+
+    # A newer full unfiltered state rendered without passive bounds becomes the newest base;
+    # asking for include_bounds=True must return None rather than jumping back to s-bounds.
+    cache.remember(full_without_bounds, COMMAND, include_bounds=False)
+    assert cache.previous_state("com.example.Editor", command=COMMAND) == full_without_bounds
+    assert cache.previous_state("com.example.Editor", command=COMMAND, include_bounds=True) is None

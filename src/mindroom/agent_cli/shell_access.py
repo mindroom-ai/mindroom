@@ -12,6 +12,8 @@ import ipaddress
 import os
 import shlex
 import sys
+import tempfile
+from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
@@ -62,8 +64,16 @@ def _local_bin_dir(runtime_paths: RuntimePaths) -> str:
     # that lost its exec bit (a crash before `chmod`, a restore without modes) fails every command.
     if not launcher.is_file() or launcher.read_text() != _LAUNCHER or not os.access(launcher, os.X_OK):
         bin_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        launcher.write_text(_LAUNCHER)
-        launcher.chmod(0o700)
+        staged = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", dir=bin_dir, delete=False) as temp:
+                staged = Path(temp.name)
+                temp.write(_LAUNCHER)
+            staged.chmod(0o700)
+            staged.replace(launcher)
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
     return str(bin_dir)
 
 
@@ -154,6 +164,8 @@ def minimal_shell_problems(
     agent_name: str,
     *,
     worker_target: ResolvedWorkerTarget | None = None,
+    require_api_server: bool = True,
+    headless_base_url: str | None = None,
 ) -> list[str]:
     """Return what keeps minimal Bash from reaching MindRoom where this agent's shell runs, each phrased as its fix."""
     runs_in_primary = _shell_runs_in_primary(config, runtime_paths, agent_name)
@@ -180,7 +192,7 @@ def minimal_shell_problems(
         except ValueError:
             return [f"Fix the `shell` tool configuration of `{agent_name}` so it loads."]
     # Only this process's API serves the response grants, wherever the shell runs.
-    if get_api_server_address() is None:
+    if require_api_server and headless_base_url is None and get_api_server_address() is None:
         return ["Run MindRoom with its API server (without `--no-api`), because the CLI calls back through it."]
     if not runs_in_primary:
         return _worker_problems(runtime_paths)
@@ -192,12 +204,22 @@ def minimal_shell_problems(
     return []
 
 
-def agent_cli_shell_env(config: Config, runtime_paths: RuntimePaths, agent_name: str, token: str) -> AgentCliShellEnv:
-    """Return the CLI environment for one response's commands, once `minimal_shell_problems` found none."""
+def agent_cli_shell_env(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    agent_name: str,
+    token: str,
+    *,
+    headless_base_url: str | None = None,
+) -> AgentCliShellEnv:
+    """Return the CLI environment once `minimal_shell_problems` found none, using the owning listener's origin."""
     if _shell_runs_in_primary(config, runtime_paths, agent_name):
-        api_address = get_api_server_address()
-        assert api_address is not None
-        return AgentCliShellEnv(api_address.base_url, token, _local_bin_dir(runtime_paths))
+        base_url = headless_base_url
+        if base_url is None:
+            api_address = get_api_server_address()
+            assert api_address is not None
+            base_url = api_address.base_url
+        return AgentCliShellEnv(base_url, token, _local_bin_dir(runtime_paths))
     primary_url = _worker_primary_url(runtime_paths)
     assert primary_url is not None
     return AgentCliShellEnv(primary_url, token)

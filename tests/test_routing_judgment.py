@@ -20,7 +20,6 @@ from mindroom.constants import ROUTER_AGENT_NAME, SOURCE_KIND_KEY, TEAM_MEMBERS_
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.judgment.client import JudgmentClient
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.routing_judgment import ResponderSelection, judge_thread_responder
@@ -29,6 +28,7 @@ from mindroom.thread_utils import get_last_thread_responder
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
 from tests.conftest import bind_runtime_paths, install_model_providers, make_visible_message, test_runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
+from tests.judgment_helpers import install_judgment_post
 from tests.room_settings_helpers import set_room_model_override
 
 if TYPE_CHECKING:
@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.judgment.client import JudgmentClient
     from mindroom.llm.provider import ModelRequest, StreamEvent
 
 
@@ -102,7 +103,7 @@ def _choice_provider(monkeypatch: pytest.MonkeyPatch, choice: str | None) -> lis
             },
         ).encode()
 
-    monkeypatch.setattr(JudgmentClient, "_post", post)
+    install_judgment_post(monkeypatch, post)
     return posted
 
 
@@ -129,7 +130,7 @@ async def test_router_selects_with_openai_decisions(tmp_path: Path, monkeypatch:
             {"answers": [answer], "model": "gpt-6-luna", "usage": {"input_tokens": 42, "output_tokens": 0}},
         ).encode()
 
-    monkeypatch.setattr(JudgmentClient, "_post", post)
+    install_judgment_post(monkeypatch, post)
     result = await routing.suggest_responder(
         "Fix my Python code",
         ["code", "research", "crew"],
@@ -344,7 +345,7 @@ async def test_typesafe_routing_uses_shared_client_and_fallback(
             else b"bad json"
         )
 
-    monkeypatch.setattr(JudgmentClient, "_post", post)
+    install_judgment_post(monkeypatch, post)
     paths = replace(
         _paths(tmp_path),
         process_env={"TYPESAFE_API_KEY": "" if scenario == "missing_key" else "synthetic"},

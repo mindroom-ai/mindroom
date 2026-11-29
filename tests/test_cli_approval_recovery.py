@@ -25,7 +25,7 @@ from mindroom.agent_cli.events import emit_cli_suspension
 from mindroom.agent_cli.lifetime import current_cli_lifetime
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.session import CONFIG_RELOAD_CALL, RELOAD_STOPPED, CliAuthenticationError, TurnToolRegistry
-from mindroom.agent_cli.shell_contract import AgentCliShellEnv, current_agent_cli_shell_env
+from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agent_loop.tools import PlannedCall
 from mindroom.ai_run_metadata import with_prior_usage
@@ -251,13 +251,14 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
     model = ScriptedModel([answer("Recovered with knowledge.")])
     install_model_providers(monkeypatch, {"default": model})
     resumed_counts = []
+    real_shell_env = response_owner.agent_cli_shell_env
 
-    def shell_env(_config, _runtime_paths, _agent_name, token):
+    def shell_env(config, runtime_paths, agent_name, token, *, headless_base_url=None):
         # The resumed response issues its grant with the remaining continuation budget.
         lifetime = current_cli_lifetime()
         assert lifetime is not None
         resumed_counts.append(lifetime.continuation_count)
-        return AgentCliShellEnv("http://127.0.0.1:8765", token)
+        return real_shell_env(config, runtime_paths, agent_name, token, headless_base_url=headless_base_url)
 
     monkeypatch.setattr(response_owner, "agent_cli_shell_env", shell_env)
     store = create_session_storage("helper", runtime.config, runtime.runtime_paths, identity)
@@ -373,11 +374,6 @@ async def test_a_recovered_call_s_follow_up_publishes_the_usage_its_turn_spent_b
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
     identity = runtime.execution_identity
     install_model_providers(monkeypatch, {"default": ScriptedModel([answer("Recovered.", usage(30, 3))])})
-    monkeypatch.setattr(
-        response_owner,
-        "agent_cli_shell_env",
-        lambda _config, _runtime_paths, _agent_name, token: AgentCliShellEnv("http://127.0.0.1:8765", token),
-    )
     store = create_session_storage("helper", runtime.config, runtime.runtime_paths, identity)
     spent = RunMetrics(tokens=TokenCounts(input_tokens=100, output_tokens=5))
     _saved(
@@ -1045,7 +1041,7 @@ async def _checkpointed_batch(
             user_id=runtime.requester_id,
             session=session,
         ),
-        runtime_context=runtime,
+        authority=runtime,
         store=store,
         middleware=(),
         max_tool_calls_per_turn=None,

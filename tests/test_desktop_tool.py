@@ -855,7 +855,8 @@ def test_desktop_exposes_folder_actions_and_separate_run_desktop_shell_tool() ->
     assert (control_fn.offer_background_after, control_fn.offer_output_path) == (False, False)
     assert read_fn.parameters["required"] == ["action"]
     assert control_fn.parameters["required"] == ["action", "app"]
-    assert len(properties) == 12
+    assert len(properties) == 13
+    assert (properties["full_state"]["type"], properties["full_state"]["default"]) == ("boolean", False)
     assert len(control_properties) == 21
     assert {"interactive_only", "query", "root_ref", "include_bounds"} <= set(properties)
     assert properties["interactive_only"]["type"] == "boolean"
@@ -883,6 +884,9 @@ def test_desktop_exposes_folder_actions_and_separate_run_desktop_shell_tool() ->
     assert "kill_shell" not in read_desc
     assert "gui_mode (observe_only/control) covers app control only" in read_desc
     assert "[x, y, w, h]" in read_desc
+    assert "base_state_id" in read_desc
+    assert "full_state=true" in read_desc
+    assert "base_state_id" in control_desc
 
     shell_fn = toolkit_offers(DesktopTools(), "run_desktop_shell")
     shell_schema = shell_fn.parameters
@@ -1993,3 +1997,119 @@ async def test_desktop_read_get_app_state_filter_and_bounds_parameters(
         "include_bounds": True,
         "observation": "tree",
     }
+
+
+@pytest.mark.asyncio
+async def test_get_app_state_threads_full_state_and_rejects_other_actions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """full_state=True forwards on get_app_state, omits by default, and fails before delivery elsewhere."""
+    responses = iter(
+        [
+            DesktopResponse(
+                "r1",
+                "s",
+                True,
+                result={"observation": {"mode": "tree"}, "state": {"state_id": "s1", "elements": []}},
+            ),
+            DesktopResponse(
+                "r2",
+                "s",
+                True,
+                result={"observation": {"mode": "tree"}, "state": {"state_id": "s2", "elements": []}},
+            ),
+        ],
+    )
+    request = AsyncMock(side_effect=lambda *_args, **_kwargs: next(responses))
+    monkeypatch.setattr(
+        "mindroom.custom_tools.desktop.get_tool_runtime_context",
+        lambda: SimpleNamespace(requester_id="@alice:example.org", agent_name="computer", client=object()),
+    )
+    monkeypatch.setattr(
+        "mindroom.custom_tools.desktop.desktop_response_router",
+        lambda _client: SimpleNamespace(request=request),
+    )
+    tool = _configured_tool(monkeypatch)
+
+    default_res = await tool.desktop_read("get_app_state", app="com.example.Editor", observation="tree")
+    assert json.loads(default_res.content)["status"] == "ok"
+    assert request.await_args_list[0].args[1].parameters == {"app": "com.example.Editor", "observation": "tree"}
+
+    full_res = await tool.desktop_read("get_app_state", app="com.example.Editor", observation="tree", full_state=True)
+    assert json.loads(full_res.content)["status"] == "ok"
+    assert request.await_args_list[1].args[1].parameters == {
+        "app": "com.example.Editor",
+        "observation": "tree",
+        "full_state": True,
+    }
+
+    for action, kwargs in (
+        ("screenshot", {"app": "com.example.Editor", "full_state": True}),
+        ("list_apps", {"full_state": True}),
+        ("read_file", {"root_id": "r", "path": "a.txt", "full_state": True}),
+        ("get_app_state", {"app": "com.example.Editor", "full_state": "yes"}),
+    ):
+        err = await tool.desktop_read(action, **kwargs)  # type: ignore[arg-type]
+        assert json.loads(err.content)["status"] == "error"
+    assert request.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_screenshot_failure_preserves_state_id_for_empty_no_change_delta_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Screenshot decryption failure keeps state_id on an empty no-change diff, but strips it on an empty tree."""
+    context = SimpleNamespace(
+        session_id="session-1",
+        requester_id="@alice:example.org",
+        agent_name="computer",
+        client=object(),
+    )
+    no_change_diff = {
+        "state_id": "state-diff",
+        "elements": [],
+        "diff": {"base_state_id": "state-1", "added": 0, "changed": 0, "removed": 0, "unchanged": 4},
+        "removed": [],
+        "truncated": False,
+        "stability": "stable",
+    }
+    truly_empty = {
+        "state_id": "state-empty",
+        "elements": [],
+        "truncated": False,
+        "stability": "stable",
+    }
+    responses = iter(
+        [
+            DesktopResponse(
+                "r1",
+                "session-1",
+                True,
+                result={"observation": {"mode": "both"}, "state": no_change_diff},
+                screenshot=MEDIA,
+            ),
+            DesktopResponse(
+                "r2",
+                "session-1",
+                True,
+                result={"observation": {"mode": "both"}, "state": truly_empty},
+                screenshot=MEDIA,
+            ),
+        ],
+    )
+    monkeypatch.setattr("mindroom.custom_tools.desktop.get_tool_runtime_context", lambda: context)
+    monkeypatch.setattr(
+        "mindroom.custom_tools.desktop.desktop_response_router",
+        lambda _client: SimpleNamespace(request=AsyncMock(side_effect=lambda *_args, **_kwargs: next(responses))),
+    )
+    monkeypatch.setattr(
+        "mindroom.custom_tools.desktop.download_encrypted_screenshot",
+        AsyncMock(side_effect=DesktopMediaError("Decryption failed.")),
+    )
+    tool = _configured_tool(monkeypatch)
+
+    diff_payload = json.loads((await tool.desktop_read("get_app_state", app="com.example.Editor")).content)
+    assert diff_payload["status"] == "partial"
+    assert diff_payload["result"]["state"]["state_id"] == "state-diff"
+
+    empty_payload = json.loads((await tool.desktop_read("get_app_state", app="com.example.Editor")).content)
+    assert empty_payload["status"] == "partial"
+    assert "state_id" not in empty_payload["result"]["state"]

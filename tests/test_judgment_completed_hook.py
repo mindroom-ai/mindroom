@@ -1,0 +1,393 @@
+"""Judgment hooks are bounded, content-free notifications of settled evaluations."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import asdict, replace
+from functools import partial
+from typing import TYPE_CHECKING
+from uuid import UUID
+
+import httpx
+import pytest
+from structlog.testing import capture_logs
+
+from mindroom.background_tasks import drain_tasks
+from mindroom.config.judgment import OpenAIDecisionsJudgmentConfig
+from mindroom.config.main import Config
+from mindroom.hooks import execution
+from mindroom.hooks.context import HookBindings, JudgmentCompletedContext
+from mindroom.hooks.execution import judgment_observation
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.sender import build_hook_message_sender
+from mindroom.hooks.types import (
+    EVENT_JUDGMENT_COMPLETED,
+    RegisteredHook,
+    default_timeout_ms_for_event,
+    validate_event_name,
+)
+from mindroom.judgment.client import JudgmentClient
+from mindroom.judgment.evaluator import BatchEvaluator, _logged_evaluator
+from mindroom.judgment.execution import JudgmentCapacity
+from mindroom.judgment.observation import current_judgment_observer
+from mindroom.judgment.openai_decisions import OPENAI_DECISIONS
+from mindroom.judgment.rerank import _JudgmentReranker
+from mindroom.judgment.state import ChoiceQuestion, JudgmentMessage, JudgmentQuestion, build_judgment_request
+from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
+from mindroom.message_target import MessageTarget
+from mindroom.mid_turn import MidTurnGate, MidTurnOutcome, QueuedMessage
+from mindroom.model_defaults import OPENAI_DECISIONS_MODEL
+from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
+from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.conftest import (
+    make_conversation_reader_mock,
+    make_matrix_client_mock,
+    make_relation_lookup,
+    test_runtime_paths,
+)
+
+if TYPE_CHECKING:
+    from contextlib import AbstractContextManager
+    from pathlib import Path
+
+    from mindroom.hooks.types import HookCallback
+    from mindroom.judgment.evaluator import _JudgmentEvaluator
+    from mindroom.judgment.state import JudgmentRequest
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+
+_EVENT = EVENT_JUDGMENT_COMPLETED
+_SETTINGS = OpenAIDecisionsJudgmentConfig(provider="openai_decisions")
+_QUESTION = JudgmentQuestion(id="example", instructions="private rubric", when_true="approve", when_false="reject")
+_MESSAGES = (JudgmentMessage("user", "private prompt"),)
+_ROOM = "!room:localhost"
+
+
+def _bindings(callback: HookCallback) -> HookBindings:
+    hook = RegisteredHook("example", "collect", _EVENT, 0, None, callback, {}, 0, 0, ("agent",), (_ROOM,))
+    return HookBindings(registry=HookRegistry({_EVENT: (hook,)}))
+
+
+def _observe(
+    tmp_path: Path,
+    bindings: HookBindings,
+    *,
+    agent: str = "agent",
+    room: str = _ROOM,
+    turn: str = "turn",
+) -> AbstractContextManager[None]:
+    return judgment_observation(
+        bindings,
+        Config(),
+        test_runtime_paths(tmp_path),
+        correlation_id="corr",
+        agent_name=agent,
+        room_id=room,
+        thread_id="$thread",
+        turn_id=turn,
+        parent_turn_id="parent",
+    )
+
+
+def _tool_context(tmp_path: Path, bindings: HookBindings) -> ToolRuntimeContext:
+    return make_test_tool_runtime_context(
+        agent_name="agent",
+        target=MessageTarget.resolve(room_id=_ROOM, thread_id="$thread", reply_to_event_id="$event"),
+        requester_id="@owner:localhost",
+        client=make_matrix_client_mock(),
+        config=Config(),
+        runtime_paths=test_runtime_paths(tmp_path),
+        hooks=bindings,
+        conversation_reader=make_conversation_reader_mock(),
+        relations=make_relation_lookup(),
+        correlation_id="corr",
+        turn_id="turn",
+        parent_turn_id="parent",
+    )
+
+
+@pytest.fixture
+def observations() -> tuple[HookBindings, asyncio.Queue[JudgmentCompletedContext]]:
+    """One observer and the events the hooks actually receive."""
+    events: asyncio.Queue[JudgmentCompletedContext] = asyncio.Queue()
+
+    async def collect(context: object) -> None:
+        assert isinstance(context, JudgmentCompletedContext)
+        events.put_nowait(context)
+
+    return _bindings(collect), events
+
+
+def _reply(*answers: dict[str, object], usage: object = None) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "model": OPENAI_DECISIONS_MODEL,
+            "answers": answers,
+            "usage": {"input_tokens": 13, "output_tokens": 0} if usage is None else usage,
+        },
+    )
+
+
+def _boolean_evaluator(
+    client: JudgmentClient,
+    question_id: str = "example",
+    *,
+    summary_question_id: str | None = None,
+) -> _JudgmentEvaluator[bool]:
+    return _logged_evaluator(
+        partial(client.judge, owner="private owner", allow_network=True),
+        _SETTINGS,
+        question_id=question_id,
+        summary_question_id=summary_question_id,
+    )
+
+
+def test_judgment_namespace(tmp_path: Path) -> None:
+    """Core judgments have one built-in event and allocate no observer without subscribers."""
+    assert validate_event_name(_EVENT) == _EVENT
+    assert default_timeout_ms_for_event(_EVENT) == 500
+    with pytest.raises(ValueError, match="reserved namespace"):
+        validate_event_name("judgment:plugin_event")
+    with _observe(tmp_path, HookBindings()):
+        assert current_judgment_observer() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("score", "decision"), [(0.9, True), (0.1, False), (None, None)])
+async def test_boolean_summary(
+    tmp_path: Path,
+    observations: tuple[HookBindings, asyncio.Queue[JudgmentCompletedContext]],
+    score: float | None,
+    decision: bool | None,
+) -> None:
+    """False is an answer; refusals have usage but no decision and content never reaches the hook."""
+    bindings, events = observations
+    answer: dict[str, object] = {"type": "refusal"} if score is None else {"type": "predicate", "probability": score}
+    client = JudgmentClient(
+        api_key="fake",
+        wire=OPENAI_DECISIONS,
+        transport=httpx.MockTransport(lambda _: _reply(answer)),
+    )
+    request = build_judgment_request(_QUESTION, _MESSAGES, instructions="private guidance")
+    with _observe(tmp_path, bindings):
+        evaluate = _boolean_evaluator(
+            client,
+            "reactive_trigger:private-trigger-id",
+            summary_question_id="reactive_trigger",
+        )
+        result = await evaluate(request)
+    context = await asyncio.wait_for(events.get(), 1)
+    summary = context.summary
+    assert summary.decision is result.decision is decision
+    assert summary.outcome == ("abstained" if decision is None else "answered")
+    assert summary.question_id == "reactive_trigger"
+    assert (summary.kind, summary.backend, summary.model_id) == ("boolean", "openai_decisions", OPENAI_DECISIONS_MODEL)
+    assert (summary.input_tokens, summary.output_tokens, summary.probability) == (13, 0, score)
+    assert summary.state_bytes == request.state_bytes
+    assert (context.correlation_id, context.turn_id, context.parent_turn_id) == ("corr", "turn", "parent")
+    [attempt] = summary.provider_calls
+    assert UUID(hex=attempt.provider_attempt_id).hex == attempt.provider_attempt_id
+    assert attempt.outcome == "completed"
+    assert attempt.duration_ms >= 0
+    assert attempt.tokens is not None
+    assert attempt.tokens.input_tokens == 13
+    assert attempt.run_id is attempt.parent_run_id is attempt.workflow_run_id is None
+    assert "private" not in repr(asdict(summary))
+
+
+@pytest.mark.asyncio
+async def test_choice_and_cached_reranker(
+    tmp_path: Path,
+    observations: tuple[HookBindings, asyncio.Queue[JudgmentCompletedContext]],
+) -> None:
+    """Expose just the chosen option or counts; a cached reranker uses each invocation's scope."""
+    bindings, events = observations
+
+    def respond(post: httpx.Request) -> httpx.Response:
+        if json.loads(post.content)["questions"][0]["type"] == "choice":
+            return _reply(
+                {
+                    "type": "choice",
+                    "choice": "a",
+                    "confidence": 0.9,
+                    "probabilities": [{"value": "a", "probability": 0.9}, {"value": "b", "probability": 0.1}],
+                },
+            )
+        return _reply({"type": "predicate", "probability": 0.9}, {"type": "refusal"})
+
+    client = JudgmentClient(api_key="fake", wire=OPENAI_DECISIONS, transport=httpx.MockTransport(respond))
+    choice = _logged_evaluator(
+        partial(client.judge_choice, owner="fake", allow_network=True),
+        _SETTINGS,
+        question_id="example",
+        kind="choice",
+    )
+    choice_request = build_judgment_request(
+        ChoiceQuestion(id="example", instructions="private rubric", options=(("a", "private a"), ("b", "private b"))),
+        _MESSAGES,
+        instructions="",
+    )
+    batch = BatchEvaluator(
+        evaluate=_logged_evaluator(
+            partial(client.judge_many, owner="fake", allow_network=True),
+            _SETTINGS,
+            question_id="batch",
+            kind="batch",
+            summary_question_id="knowledge_rerank",
+        ),
+        fits=client.batch_fits,
+    )
+    reranker = _JudgmentReranker(batch)
+    with _observe(tmp_path, bindings):
+        await choice(choice_request)
+    selected = (await asyncio.wait_for(events.get(), 1)).summary
+    assert (selected.kind, selected.decision, selected.probability) == ("choice", "a", 0.9)
+    tool_context = _tool_context(tmp_path, bindings)
+    for turn in ("first", "second"):
+        with tool_runtime_context(replace(tool_context, turn_id=turn)):
+            assert await reranker.ascore("private query", ["private passage one", "private passage two"]) == [0.9, 0.0]
+        context = await asyncio.wait_for(events.get(), 1)
+        summary = context.summary
+        assert context.turn_id == turn
+        assert (summary.question_id, summary.kind, summary.decision) == ("knowledge_rerank", "batch", None)
+        assert (summary.batch_answered, summary.batch_abstained) == (1, 1)
+        assert "private" not in repr(asdict(summary))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("times_out", "failure", "attempt_outcome"),
+    [(False, "invalid_response", "failed"), (True, "timeout", "interrupted")],
+)
+async def test_failed_attempt(
+    tmp_path: Path,
+    observations: tuple[HookBindings, asyncio.Queue[JudgmentCompletedContext]],
+    times_out: bool,
+    failure: str,
+    attempt_outcome: str,
+) -> None:
+    """Invalid counters and timeout never leak response text or manufacture tokens."""
+    bindings, events = observations
+
+    async def respond(_: httpx.Request) -> httpx.Response:
+        if times_out:
+            await asyncio.Event().wait()
+        return _reply({"type": "refusal"}, usage={"input_tokens": True, "output_tokens": "private payload"})
+
+    client = JudgmentClient(
+        api_key="fake",
+        wire=OPENAI_DECISIONS,
+        transport=httpx.MockTransport(respond),
+        timeout_seconds=0.05 if times_out else 1.5,
+    )
+    with _observe(tmp_path, bindings):
+        await _boolean_evaluator(client)(build_judgment_request(_QUESTION, _MESSAGES, instructions=""))
+    summary = (await asyncio.wait_for(events.get(), 1)).summary
+    assert (summary.outcome, summary.failure) == ("failed", failure)
+    [attempt] = summary.provider_calls
+    assert attempt.outcome == attempt_outcome
+    assert attempt.tokens is None
+    assert "private" not in repr(asdict(summary))
+
+
+@pytest.mark.asyncio
+async def test_capacity_and_cancellation(
+    tmp_path: Path,
+    observations: tuple[HookBindings, asyncio.Queue[JudgmentCompletedContext]],
+) -> None:
+    """A capacity refusal sends nothing, and cancellation still records the attempt that was sent."""
+    bindings, events = observations
+    sent = asyncio.Event()
+
+    async def hold(_: httpx.Request) -> httpx.Response:
+        sent.set()
+        await asyncio.Event().wait()
+        return httpx.Response(500)
+
+    capacity = JudgmentCapacity(max_concurrent=1, max_per_owner=1)
+    client = JudgmentClient(
+        api_key="fake",
+        wire=OPENAI_DECISIONS,
+        transport=httpx.MockTransport(hold),
+        capacity=capacity,
+    )
+    request = build_judgment_request(_QUESTION, _MESSAGES, instructions="")
+    with _observe(tmp_path, bindings):
+        evaluate = _boolean_evaluator(client)
+        task = asyncio.create_task(evaluate(request))
+        try:
+            await asyncio.wait_for(sent.wait(), 1)
+            assert (await evaluate(request)).failure == "capacity_exhausted"
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    refused, cancelled = [(await asyncio.wait_for(events.get(), 1)).summary for _ in range(2)]
+    assert (refused.outcome, refused.failure, refused.provider_calls) == ("failed", "capacity_exhausted", ())
+    assert (cancelled.outcome, cancelled.failure) == ("cancelled", None)
+    [attempt] = cancelled.provider_calls
+    assert attempt.outcome == "interrupted"
+    assert attempt.tokens is None
+
+
+@pytest.mark.asyncio
+async def test_detached_scope_backpressure_and_recursion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A delayed hook keeps the room restriction, not the tool scope or send exemption."""
+    entered, release = asyncio.Event(), asyncio.Event()
+    sends: list[str | None] = []
+    client = JudgmentClient(
+        api_key="fake",
+        wire=OPENAI_DECISIONS,
+        transport=httpx.MockTransport(lambda _: _reply({"type": "predicate", "probability": 0.9})),
+    )
+    request = build_judgment_request(_QUESTION, _MESSAGES, instructions="")
+
+    async def callback(context: object) -> None:
+        assert isinstance(context, JudgmentCompletedContext)
+        assert current_judgment_observer() is None
+        assert get_tool_runtime_context() is None
+        assert (context.agent_name, context.room_id, context.thread_id) == ("agent", _ROOM, "$thread")
+        sends.append(await context.send_message(_ROOM, "Must not reach the room"))
+        entered.set()
+        await release.wait()
+        # Recursion still has a hard cap if the hook explicitly enters another observed scope.
+        with _observe(tmp_path, tool_context.hooks):
+            await evaluate(request)
+
+    async def may_wait(request: JudgmentRequest) -> bool | None:
+        return (await evaluate(request)).decision
+
+    bindings = _bindings(callback)
+    tool_context = _tool_context(tmp_path, bindings)
+    sender = build_hook_message_sender(
+        tool_context.client,
+        tool_context.config,
+        tool_context.runtime_paths,
+        conversation_reader=tool_context.conversation_reader,
+    )
+    tool_context = replace(tool_context, hooks=replace(bindings, message_sender=sender))
+    with _observe(tmp_path, bindings, turn="constructor"):
+        evaluate = _boolean_evaluator(client)
+        gate = MidTurnGate(active_text="active request", evaluate=may_wait)
+    await evaluate(request)
+    assert not execution._pending_judgments  # An evaluator does not keep its construction scope.
+
+    with capture_logs() as logs, tool_runtime_context(tool_context), guarded_room(_ROOM), allowed_send():
+        with monkeypatch.context() as limits:
+            limits.setattr(execution, "_MAX_PENDING_JUDGMENTS", 1)
+            pending = (QueuedMessage("$queued", "new question"),)
+            assert await asyncio.create_task(gate.decide(pending, current=lambda: True)) is MidTurnOutcome.WAIT
+            await asyncio.wait_for(entered.wait(), 1)
+            await evaluate(request)  # Drop the newest observation while its predecessor waits.
+        release.set()
+        await asyncio.wait_for(drain_tasks(execution._pending_judgments), 1)
+    assert sends == [None] * execution._MAX_EMIT_DEPTH
+    assert sum(record["event"] == "matrix_send_refused_in_guarded_room" for record in logs) == len(sends)
+    assert any(record.get("dropped") is not None for record in logs)
+    assert any("recursion limit" in record["event"] for record in logs)
+    for agent, room in [("wrong-agent", _ROOM), ("agent", "!other:localhost")]:
+        with _observe(tmp_path, bindings, agent=agent, room=room):
+            await evaluate(request)
+        await asyncio.wait_for(drain_tasks(execution._pending_judgments), 1)
+        assert len(sends) == execution._MAX_EMIT_DEPTH

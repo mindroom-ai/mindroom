@@ -30,7 +30,6 @@ from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.custom_tools.job import JobTools
 from mindroom.event_journal import ApprovalCall, approval_arguments_digest
 from mindroom.history.request_messages import build_resume_request
-from mindroom.judgment.client import JudgmentClient
 from mindroom.judgment.conversation import conversation_context_before_sources
 from mindroom.judgment.state import MAX_REQUEST_BYTES, JudgmentMessage
 from mindroom.judgment.typesafe import _PINNED_MODEL
@@ -67,6 +66,7 @@ from tests.conftest import install_model_providers, make_visible_message, reques
 from tests.cpu_budget_helpers import cpu_budget
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.judgment_helpers import install_judgment_post
 from tests.tool_job_helpers import (
     JOB_TEST_TIMEOUT,
     always_owned,
@@ -86,6 +86,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
     from pathlib import Path
 
+    from mindroom.judgment.client import JudgmentClient
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_jobs.execution_authority import JobTool
@@ -781,7 +782,7 @@ async def test_configured_backends_control_resumed_turns(
             },
         ).encode()
 
-    monkeypatch.setattr(JudgmentClient, "_post", post)
+    install_judgment_post(monkeypatch, post)
 
     async def time_out() -> None:
         raise TimeoutError
@@ -999,7 +1000,7 @@ async def test_interrupt_probability_preserves_continuation_threshold(
             {"model": model, "usage": {"input_tokens": 20, "output_tokens": 1}, "answers": answers},
         ).encode()
 
-    monkeypatch.setattr(JudgmentClient, "_post", post)
+    install_judgment_post(monkeypatch, post)
     config = Config.model_validate(
         {
             "agents": {

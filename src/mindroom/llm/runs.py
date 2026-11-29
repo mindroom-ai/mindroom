@@ -18,7 +18,7 @@ from uuid import NAMESPACE_URL, uuid5
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.legacy_run_content import legacy_failure_text
 from mindroom.llm.messages import Message
-from mindroom.llm.usage import RunMetrics
+from mindroom.llm.usage import ProviderCall, RunMetrics
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -299,6 +299,8 @@ class _RunRecordCommon:
     # delegation's result can start without anyone deciding, keeps counting them.
     failing_tools: dict[str, FailingTool] = field(default_factory=dict)
     metrics: RunMetrics | None = None
+    # Observational detail owned by this run, independent of which messages it keeps for replay.
+    provider_calls: list[ProviderCall] = field(default_factory=list)
     metadata: dict[str, Any] | None = None
     created_at: int = field(default_factory=_now)
     # The content a resumed run carried from its pause, set by the resume (``resumed_record``); the loop joins what the
@@ -357,7 +359,10 @@ class _RunRecordCommon:
     # as it reads: older rows hold ``tools = []`` on runs without tool calls, and interrupted-turn records carry no
     # ``metrics`` at all.
     def _metrics_dict(self) -> dict[str, Any]:
-        return {} if self.metrics is None else {"metrics": self.metrics.to_dict()}
+        usage: dict[str, Any] = {} if self.metrics is None else {"metrics": self.metrics.to_dict()}
+        if self.provider_calls:
+            usage["provider_calls"] = [call.to_dict() for call in self.provider_calls]
+        return usage
 
     def _history_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {"messages": [message.to_dict() for message in self.messages]}
@@ -411,11 +416,19 @@ def _common_from_dict(data: Mapping[str, Any]) -> dict[str, Any]:
             name: FailingTool.from_dict(tool) for name, tool in (data.get("failing_tools") or {}).items()
         },
         "metrics": None if metrics is None else RunMetrics.from_dict(metrics),
+        "provider_calls": list(provider_calls_from_dicts(data.get("provider_calls")) or ()),
         "metadata": data.get("metadata"),
     }
     if "created_at" in data:
         values["created_at"] = data["created_at"]
     return values
+
+
+def provider_calls_from_dicts(value: object) -> tuple[ProviderCall, ...] | None:
+    """Keep usable attempts without letting malformed detail affect the rest of a run."""
+    if not isinstance(value, list):
+        return None
+    return tuple(call for item in value if (call := ProviderCall.from_dict(item)) is not None) or None
 
 
 @dataclass(kw_only=True)
@@ -527,5 +540,6 @@ __all__ = [
     "ToolExecution",
     "denial_note_for",
     "joined_texts",
+    "provider_calls_from_dicts",
     "run_tool_executions",
 ]

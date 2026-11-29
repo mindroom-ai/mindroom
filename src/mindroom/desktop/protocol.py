@@ -228,6 +228,17 @@ def _optional_filter_str(parameters: dict[str, object], key: str) -> str | None:
     return value
 
 
+def desktop_full_state(action: str, value: object = False, *, supplied: bool = False) -> bool:
+    """Validate the optional full-tree override for ``get_app_state``."""
+    if not isinstance(value, bool):
+        msg = "Desktop parameter full_state must be a boolean."
+        raise DesktopProtocolError(msg)
+    if (supplied or value) and action != "get_app_state":
+        msg = "Desktop full_state requires the get_app_state action."
+        raise DesktopProtocolError(msg)
+    return value
+
+
 class DesktopProtocolError(ValueError):
     """One desktop wire payload is malformed or unsupported."""
 
@@ -895,6 +906,7 @@ __all__ = [
     "DesktopSetupRequest",
     "EncryptedDesktopMedia",
     "desktop_app_state_options",
+    "desktop_full_state",
     "desktop_observation_mode",
     "desktop_pairing_verification",
     "desktop_settle_ms",

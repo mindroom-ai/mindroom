@@ -27,7 +27,7 @@ print(result.text)
 
 ## API
 
-`mindroom.headless.run_turn(config, *, agent, prompt, storage, workdir=None, requester_id=None, request_headers=None)` is a coroutine that returns a `HeadlessResult`.
+`mindroom.headless.run_turn(config, *, agent, prompt, storage, workdir=None, requester_id=None, request_headers=None, minimal=False)` is a coroutine that returns a `HeadlessResult`.
 
 | Argument | Meaning |
 |---|---|
@@ -37,6 +37,7 @@ print(result.text)
 | `storage` | The directory where MindRoom keeps the run's state: sessions, saved tool outputs, subagent records, and the agent's workspace. |
 | `workdir` | The existing directory where `shell` runs and `filesystem` resolves paths, for the agent and its subagents; without it they work in the agent's workspace under `storage`. |
 | `requester_id` | The Matrix user ID the agent answers; it must be in `administrators`, and defaults to the first of them. |
+| `minimal` | Run the lead agent in [minimal mode](https://docs.mindroom.chat/tools/agent-cli/) instead of standard mode. |
 | `request_headers` | A function that takes a `HeadlessRun` and returns the headers that run's model requests carry; see [Request headers](#request-headers). |
 
 Provider API keys come from the process environment, or from a `.env` file in `storage`.
@@ -56,7 +57,7 @@ Each call is a new conversation, so the agent sees no history from earlier calls
 
 Cancelling the call, directly or through `asyncio.timeout`, stops the turn, its subagents, and any shell command still running before the cancellation reaches the caller.
 
-`mindroom.headless.validate_config(config, *, agent, storage, workdir=None, requester_id=None)` checks the same things without running a turn and returns the validated config.
+`mindroom.headless.validate_config(config, *, agent, storage, workdir=None, requester_id=None, minimal=False)` checks the same things without running a turn and returns the validated config.
 
 ## Request headers
 
@@ -93,7 +94,7 @@ The checks cover the agent and every agent it can reach through `delegate_to`.
 | A team as `agent` | Headless runs answer with one agent. |
 | Tools that run in a worker, through `worker_tools` or the sandbox settings | Every tool of a headless run runs in the calling process. |
 | `shell` without `defaults.allow_shell_without_worker: true` | Without it, every command the agent runs returns an error. |
-| [MCP](https://docs.mindroom.chat/mcp/) tools | A running MindRoom connects to MCP servers. |
+| OAuth-backed [MCP](https://docs.mindroom.chat/mcp/) servers | A running MindRoom manages their OAuth connections. |
 | [`knowledge_bases`](https://docs.mindroom.chat/knowledge/), semantic file `memory_search`, and the [knowledge graph](https://docs.mindroom.chat/knowledge-graph/) | A running MindRoom indexes them. |
 | Enabled [`plugins`](https://docs.mindroom.chat/plugins/) | A running MindRoom loads them. |
 | A requester who is not in `administrators`, or no administrators | Without a room, only administrators pass every shared agent's responder access, which delegation checks. |
@@ -102,11 +103,24 @@ The checks cover the agent and every agent it can reach through `delegate_to`.
 Memory runs headless: [Mem0](https://docs.mindroom.chat/memory/) memories are recalled into the turn, and file memory is read as in Matrix; set `memory: none` to run without memory.
 As in the [OpenAI-compatible API](https://docs.mindroom.chat/openai-api/#limitations), tools that need a Matrix room, such as `scheduler`, and tool functions that a [tool approval](https://docs.mindroom.chat/tool-approval/) rule gates are hidden from the agent.
 
+## MCP servers
+
+Headless turns can use non-OAuth [MCP](https://docs.mindroom.chat/mcp/) servers over `stdio`, `sse`, or `streamable-http`.
+Each turn connects only to enabled servers used by the lead or its reachable subagents and disconnects on exit, including on cancellation.
+If discovery fails for one of those servers, `required: true` raises an `MCPConnectionError` before the first model request; optional servers contribute no tools while unavailable.
+`validate_config` checks the settings without connecting to any server.
+
 ## Subagents
 
 An agent's `run_subagent` and `continue_subagent` work as in Matrix, following its `delegate_to` ([Agent Orchestration](https://docs.mindroom.chat/tools/agent-orchestration/)), which may name the agent itself to run copies of it.
 Subagents run inside the turn and share its `workdir`, and several `run_subagent` calls in one model response run at the same time.
-They run in standard mode; [minimal mode](https://docs.mindroom.chat/tools/agent-cli/) needs `mindroom run`.
+Use `run_subagent(..., minimal=True)` to run an eligible child in minimal mode, whether the lead uses standard or minimal mode.
+
+## Minimal mode
+
+With `minimal=True`, the lead sees only Bash and uses `mindroom-agent` inside Bash to call its tools over a private loopback listener.
+The lead and any minimal subagent each need a local `shell` with `run_shell_command` enabled and `defaults.allow_shell_without_worker: true`.
+An OS-sandboxed or approval-gated shell cannot run in headless minimal mode.
 
 ## Files
 

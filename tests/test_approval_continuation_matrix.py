@@ -1205,9 +1205,15 @@ async def test_owner_unavailable_final_recovery(
     continuation = await _claimed(bot, by=_PREVIOUS)
     if final is not None:
         await _final(bot, continuation, final)
-    with _observed(bot) as observer, _final_delivery_stalled():
-        assert await _runner(bot).approvals.recover_approval_final(continuation.approval_id) is recovered
+    approvals = _runner(bot).approvals
+    with (
+        _observed(bot) as observer,
+        _final_delivery_stalled(),
+        patch.object(approvals, "_persisted_run_telemetry", new_callable=AsyncMock) as read_run,
+    ):
+        assert await approvals.recover_approval_final(continuation.approval_id) is recovered
     assert await _outcome(bot, observer) == expected
+    read_run.assert_not_awaited()  # No terminal hooks need telemetry for the recovered answer.
 
 
 # ---------------------------------------------------------------------------

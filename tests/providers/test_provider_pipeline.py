@@ -2055,7 +2055,9 @@ async def test_usage_telemetry_is_logged_without_the_request_log(
         await drain(WrappedProvider(inner, partial(logged_stream, log=log)), ModelRequest(messages=[_user()]))
 
     assert list(tmp_path.iterdir()) == []
-    assert [entry for entry in logs if entry["event"] == "LLM usage"] == [
+    [usage_log] = [entry for entry in logs if entry["event"] == "LLM usage"]
+    assert len(usage_log.pop("provider_attempt_id")) == 32
+    assert [usage_log] == [
         {
             "event": "LLM usage",
             "log_level": "info",

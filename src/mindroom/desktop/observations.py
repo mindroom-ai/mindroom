@@ -29,6 +29,9 @@ class _Observation:
     expires_at: float
     screenshot_captured: bool = False
     tree_captured: bool = True
+    rendered_full: bool = True
+    diff_base_eligible: bool = True
+    include_bounds: bool = False
 
 
 @dataclass
@@ -46,6 +49,8 @@ class DesktopObservations:
         controller_key: str = "",
         screenshot_captured: bool = False,
         tree_captured: bool = True,
+        rendered_full: bool = True,
+        include_bounds: bool = False,
     ) -> None:
         """Retain an observed state without extending existing reference lifetimes."""
         self._prune()
@@ -62,6 +67,15 @@ class DesktopObservations:
             self.clock() + STATE_TTL_SECONDS,
             screenshot_captured=screenshot_captured,
             tree_captured=tree_captured,
+            rendered_full=rendered_full,
+            diff_base_eligible=(
+                rendered_full
+                and tree_captured
+                and not state.truncated
+                and not state.filtered
+                and state.stability == "stable"
+            ),
+            include_bounds=include_bounds,
         )
         while len(self._states) > MAX_RETAINED_STATES:
             self._states.popitem(last=False)
@@ -71,7 +85,10 @@ class DesktopObservations:
         self._prune()
         state_id = command.parameters.get("state_id")
         if not isinstance(state_id, str) or state_id not in self._states:
-            msg = "Desktop observation is missing or expired; request get_app_state before acting."
+            msg = (
+                "Desktop observation is missing or expired; request get_app_state before acting "
+                "(pass full_state=True on desktop_read(action='get_app_state') for a complete tree)."
+            )
             raise DesktopProtocolError(msg)
         observed = self._states[state_id]
         if observed.scope != _scope(command, controller_key) or observed.state.app_id != command.parameters.get("app"):
@@ -127,6 +144,38 @@ class DesktopObservations:
         msg = "Desktop root_ref is unknown or expired; request get_app_state again."
         raise DesktopProtocolError(msg)
 
+    def invalidate_diff_bases(self, app_id: str) -> None:
+        """Mark all retained observations for ``app_id`` ineligible as future diff bases."""
+        for state_id, observation in list(self._states.items()):
+            if observation.state.app_id == app_id and observation.diff_base_eligible:
+                self._states[state_id] = replace(observation, diff_base_eligible=False)
+
+    def previous_state(
+        self,
+        app_id: str,
+        *,
+        command: DesktopCommand | None = None,
+        controller_key: str = "",
+        include_bounds: bool = False,
+    ) -> AccessibilityState | None:
+        """Return the newest eligible full-rendered, complete, unfiltered, stable retained state for ``app_id``."""
+        self._prune()
+        expected_scope = _scope(command, controller_key) if command is not None else None
+        for observation in reversed(self._states.values()):
+            state = observation.state
+            if (
+                state.app_id == app_id
+                and (expected_scope is None or observation.scope == expected_scope)
+                and observation.rendered_full
+                and observation.diff_base_eligible
+                and observation.tree_captured
+                and not state.truncated
+                and not state.filtered
+                and state.stability == "stable"
+            ):
+                return state if (not include_bounds or observation.include_bounds) else None
+        return None
+
     def allows_window_fallback(self, state_id: object) -> bool:
         """Return whether this retained returned observation should use window-level screenshot fallback."""
         if not isinstance(state_id, str):
@@ -148,6 +197,12 @@ class DesktopObservations:
 
 def _resolve_without_ref(command: DesktopCommand, observed: _Observation) -> DesktopCommand:
     if "element_index" in command.parameters:
+        if observed.tree_captured and not observed.rendered_full:
+            msg = (
+                "Delta observations do not accept bare element_index; pass element_ref "
+                "or request desktop_read(action='get_app_state', full_state=True) for a complete tree."
+            )
+            raise DesktopProtocolError(msg)
         element_index = command.parameters["element_index"]
         if type(element_index) is not int or not any(
             element.index == element_index for element in observed.state.elements
@@ -157,12 +212,18 @@ def _resolve_without_ref(command: DesktopCommand, observed: _Observation) -> Des
         return command
     if command.action in DESKTOP_CONTROL_ACTIONS:
         if observed.state.filtered:
-            msg = "Accessibility fallback requires an unfiltered observation; request get_app_state again."
+            msg = (
+                "Accessibility fallback requires an unfiltered observation; request get_app_state again "
+                "(pass full_state=True on desktop_read(action='get_app_state') for a complete tree)."
+            )
             raise DesktopProtocolError(msg)
         if not observed.screenshot_captured and (
             not observed.tree_captured or observed.state.truncated or observed.state.stability != "stable"
         ):
-            msg = "Accessibility fallback requires a stable complete observation; request get_app_state again."
+            msg = (
+                "Accessibility fallback requires a stable complete observation; request get_app_state again "
+                "(pass full_state=True on desktop_read(action='get_app_state') for a complete tree)."
+            )
             raise DesktopProtocolError(msg)
     return command
 

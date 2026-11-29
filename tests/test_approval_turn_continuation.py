@@ -41,12 +41,13 @@ from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.mid_turn_compaction import without_run_usage
 from mindroom.history.run_checkpoint import STOPPED_BY_USER_NOTE, is_recovered_run
 from mindroom.history.storage import remove_history_of_redacted_events
+from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.hooks import EnrichmentItem
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolStarted
 from mindroom.llm.messages import system_text
 from mindroom.llm.provider import ToolCallReady
-from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution
+from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution, provider_calls_from_dicts
 from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnMode
@@ -61,6 +62,7 @@ from mindroom.response_turn import (
     TurnResume,
     TurnSinks,
 )
+from mindroom.run_telemetry import TurnTelemetry
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.events import (
     CollectedStreamPresentation,
@@ -68,7 +70,7 @@ from mindroom.tool_system.events import (
     ToolTraceEntry,
 )
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import current_execution_identity
+from mindroom.tool_system.runtime_context import current_execution_identity, tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY
 from tests.approval_continuation_helpers import RECEIPT_CALLS, approval_continuation, carries_approval_receipt
@@ -83,9 +85,10 @@ from tests.conftest import (
 )
 from tests.delegation_helpers import turn_tool_context
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
+from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _bot
 from tests.scripted_agent_helpers import stop_turn, stored_runs
-from tests.usage_helpers import counted_total, counted_usage
+from tests.usage_helpers import counted_total, counted_usage, usage_rows
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Collection
@@ -196,7 +199,6 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Approval executes the persisted command in a new fleet and retires it after the resumed reply."""
-    from mindroom.tool_system.runtime_context import tool_runtime_context  # noqa: PLC0415
     from mindroom.workers import named  # noqa: PLC0415
     from mindroom.workers.runtime import idle_worker_cleanup_owner  # noqa: PLC0415
     from tests.test_named_workers import (  # noqa: PLC0415
@@ -1228,6 +1230,8 @@ async def _approve_add(
     paused: PausedAttempt,
     call_id: str,
     system_enrichment_items: tuple[EnrichmentItem, ...] = (),
+    *,
+    turn_recorder: TurnRecorder | None = None,
 ) -> CompletedApprovalRun | PausedAttempt:
     """Approve ``paused``'s addition ``call_id`` through a response runner built after the pause, as after a restart.
 
@@ -1264,6 +1268,7 @@ async def _approve_add(
         quiet=False,
         progress=None,
         system_enrichment_items=system_enrichment_items,
+        turn_recorder=turn_recorder,
     )
 
 
@@ -1452,18 +1457,49 @@ async def test_an_approved_reply_publishes_the_usage_of_the_attempt_its_turn_spe
     """
     paths, config = _usage_config(tmp_path)
     identity = _identity("usage-session")
-    spent = answer("", usage(100, 5)) if before == "empty_retry" else _continue_call("spent", usage(100, 5))
+    config.models["alternate"] = config.models["default"].model_copy(update={"id": "alternate"})
+    spent = (
+        answer("", usage(100, 5))
+        if before == "empty_retry"
+        else _continue_call("spent", usage(100, 5), model_name="alternate")
+    )
     resumed = [answer("Done.", usage(30, 3))]
     if after == "continued":
         resumed = [_continue_call("continue", usage(20, 2)), *resumed]
-    install_model_providers(monkeypatch, {"default": _CheckedModel([spent, _add("approved", 10, 1), *resumed])})
-    paused = await _paused_turn(config, paths, identity, "Add them.", show_tool_calls=False)
-
-    result = await _approve_add(tmp_path, config, paths, identity, paused, "approved")
-
+    model = pipeline_provider(_CheckedModel([spent, _add("approved", 10, 1), *resumed]))
+    install_model_providers(monkeypatch, {"default": model, "alternate": model})
+    # The switch tool needs the active thread context to actually end the first run.
+    with tool_runtime_context(turn_tool_context(config, paths, identity)):
+        paused = await _paused_turn(config, paths, identity, "Add them.", show_tool_calls=False)
     storage = create_session_storage("general", config, paths, execution_identity=identity)
+    persisted = storage.get_run(paused.run_id)
+    assert persisted is not None
+    [pre_pause] = persisted.provider_calls
+    [spent_id] = prior_usage_by_run(persisted.metadata)
+    [snapshot] = usage_rows(storage, spent_id)
+    [earlier] = provider_calls_from_dicts(snapshot["provider_calls"]) or ()
+    if before == "empty_retry":
+        assert storage.get_run(spent_id) is None  # The empty run survives only in the ledger.
+
+    telemetry = TurnTelemetry(config, "default", None)
+    result = await _approve_add(
+        tmp_path,
+        config,
+        paths,
+        identity,
+        paused,
+        "approved",
+        turn_recorder=TurnRecorder(telemetry=telemetry),
+    )
+
     assert counted_total(storage, identity.session_id) == ((140, 9) if after == "answered" else (160, 11))
     assert _published_tokens(result) == counted_total(storage, identity.session_id)
+    assert telemetry.run is not None
+    attempt_ids = [call.provider_attempt_id for call in telemetry.run.provider_calls]
+    assert attempt_ids[:2] == [earlier.provider_attempt_id, pre_pause.provider_attempt_id]
+    assert len(attempt_ids) == len(set(attempt_ids)) == 2 + len(resumed)
+    for record in storage.list_runs(identity.session_id):
+        assert all(call.run_id == record.run_id for call in record.provider_calls)
 
 
 @pytest.mark.asyncio

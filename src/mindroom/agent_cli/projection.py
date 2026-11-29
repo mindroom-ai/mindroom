@@ -87,7 +87,7 @@ def project_cli_result(
 def register_cli_media(
     response: ToolValue,
     *,
-    context: ToolRuntimeContext,
+    context: ToolRuntimeContext | None,
     policy: ToolOutputFilePolicy | None,
     call_id: str,
 ) -> list[dict[str, object]]:
@@ -108,7 +108,7 @@ def register_cli_media(
             if not isinstance(saved, str):
                 path = saved.absolute_path
                 reference["path"] = relative
-        if path is not None and context.storage_path is not None:
+        if path is not None and context is not None and context.storage_path is not None:
             record = register_local_attachment(
                 context.storage_path,
                 path,

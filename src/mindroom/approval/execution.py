@@ -70,6 +70,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal import ApprovalContinuation
+    from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.hooks import EnrichmentItem
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.knowledge.search import AgentKnowledge
@@ -209,6 +210,7 @@ async def _continue_persisted_agent(
     quiet: bool,
     subagent_cost: SubagentCost,
     live_ai_run: ReplyAiRunProgress | None = None,
+    turn_recorder: TurnRecorder | None = None,
 ) -> CompletedApprovalRun | PausedAttempt:
     """Resume a persisted agent with event streaming so presentation order is retained.
 
@@ -319,6 +321,7 @@ async def _continue_persisted_agent(
         system_enrichment_items=system_enrichment_items,
         quiet=quiet,
         subagent_cost=subagent_cost,
+        turn_recorder=turn_recorder,
     )
 
 
@@ -363,6 +366,7 @@ async def _stream_continuation_turn(
     reusable_build: AgentBuild | None = None,
     delegation_depth: int = 0,
     media: MediaInputs | None = None,
+    turn_recorder: TurnRecorder | None = None,
 ) -> CompletedApprovalRun | PausedAttempt:
     """Stream resumed work and any fresh attempts into the continued reply through the shared response driver.
 
@@ -378,6 +382,12 @@ async def _stream_continuation_turn(
         add_approval_receipt_reader(run_id)
     run_metadata: dict[str, Any] = {}
     completed: list[CompletedAttempt] = []
+
+    def note_resolved_model(model_name: str) -> None:
+        if turn_recorder is not None and turn_recorder.telemetry is not None:
+            turn_recorder.telemetry.model_name = model_name
+        note_reply_model(config, model_name)
+
     stream = stream_agent_response(
         replace(
             ctx,
@@ -397,9 +407,10 @@ async def _stream_continuation_turn(
         runtime_paths,
         config,
         sinks=TurnSinks(
+            turn_recorder=turn_recorder,
             run_metadata_collector=run_metadata,
             on_completed=completed.append,
-            on_model_resolved=partial(note_reply_model, config),
+            on_model_resolved=note_resolved_model,
             active_model=lambda: span_handle.reply_model if (span_handle := current_span()) is not None else None,
             subagent_cost=subagent_cost,
             response_event_id=current_reply_event_id,
@@ -460,6 +471,7 @@ class AgentApprovalExecution:
         progress: ProgressPublisher | None,
         system_enrichment_items: tuple[EnrichmentItem, ...],
         quiet: bool,
+        turn_recorder: TurnRecorder | None = None,
     ) -> CompletedApprovalRun | PausedAttempt:
         """Apply exact decisions and continue the matching persisted paused run under ``tool_context``'s identity.
 
@@ -525,6 +537,10 @@ class AgentApprovalExecution:
         model = continuation_model(config, self.runtime_paths, continuation)
         # A continuation stored without its model learns it here, before the resume shows any progress.
         note_reply_model(config, model.model_name)
+        telemetry = turn_recorder.telemetry if turn_recorder is not None else None
+        if telemetry is not None:
+            telemetry.model_name = model.model_name
+            await telemetry.observe_approval_resume(persisted, store)
         build = await asyncio.to_thread(
             create_agent,
             continuation.entity_name,
@@ -557,7 +573,7 @@ class AgentApprovalExecution:
             session_id=continuation.session_id,
             storage_factory=storage_factory,
         )
-        storage = scope_run_storage(scope_context)
+        storage = scope_run_storage(scope_context, telemetry=telemetry)
         # The resumed turn goes on from what its subagents had cost before the pause.
         subagent_cost = SubagentCost(stored_receipts(persisted.metadata))
         delegation_depth = cli_call.delegation_depth if cli_call is not None else 0
@@ -622,6 +638,7 @@ class AgentApprovalExecution:
                             system_enrichment_items=system_enrichment_items,
                             quiet=quiet,
                             subagent_cost=subagent_cost,
+                            turn_recorder=turn_recorder,
                         )
                 # The resume itself refuses decisions that do not cover the waiting calls exactly; this binds each
                 # approval to the toolkit it was granted for before the agent's tools are reached.
@@ -649,6 +666,7 @@ class AgentApprovalExecution:
                         quiet=quiet,
                         subagent_cost=subagent_cost,
                         live_ai_run=live_ai_run,
+                        turn_recorder=turn_recorder,
                     )
         finally:
             await finalize_consumption()
