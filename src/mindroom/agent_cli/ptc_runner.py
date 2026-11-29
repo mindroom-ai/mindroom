@@ -9,12 +9,12 @@ import sys
 import traceback
 import types
 from contextlib import contextmanager, suppress
+from io import TextIOWrapper
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
-    from io import TextIOWrapper
     from typing import TextIO
 
 _COMMAND_FILENAME = "<string>"
@@ -109,19 +109,20 @@ def _execute(source: str | bytes, filename: str, file: Path | None) -> None:
 
 @contextmanager
 def _line_buffered_output() -> Iterator[None]:
-    stdout = cast("TextIOWrapper", sys.stdout)
+    stdout = sys.stdout
     original = None
-    with suppress(AttributeError, OSError, ValueError):
-        original = stdout.line_buffering
-        stdout.reconfigure(line_buffering=True)
+    if isinstance(stdout, TextIOWrapper):
+        with suppress(OSError, ValueError):
+            original = stdout.line_buffering
+            stdout.reconfigure(line_buffering=True)
     try:
         yield
     finally:
         for stream in (sys.stdout, sys.stderr):
             with suppress(AttributeError, OSError, ValueError):
                 stream.flush()
-        if original is not None:
-            with suppress(AttributeError, OSError, ValueError):
+        if original is not None and isinstance(stdout, TextIOWrapper):
+            with suppress(OSError, ValueError):
                 stdout.reconfigure(line_buffering=original)
 
 
