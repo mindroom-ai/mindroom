@@ -226,7 +226,6 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
     code: str | None = None,
     error_type: str | None = None,
     retry_after_seconds: float | None = None,
-    public_message: str | None = None,
 ) -> ProviderError:
     """Return the normalized error of one failed provider response; the first rule that matches decides.
 
@@ -234,7 +233,6 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
     numeric ``code``, as OpenAI-compatible servers send in one, counts as its status. ``code`` and ``error_type``
     name the failure as the provider does, such as ``rate_limit_error`` or ``server_error``; the error keeps ``code``
     as its ``provider_code``. ``retry_after_seconds`` is the response's ``Retry-After`` hint.
-    ``public_message`` replaces the diagnostic text in the returned error without changing its classification.
 
     1. A 429 status, or a rate-limit name on an event without a status, is ``RateLimited``, unless its wording says the
        request alone is larger than the account's tokens-per-minute limit, which makes it ``ContextWindowExceeded``
@@ -265,7 +263,7 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
 
     def typed(kind: type[ProviderError], *, marker: str | None = None) -> ProviderError:
         return kind(
-            message if public_message is None else public_message,
+            message,
             provider=provider,
             status_code=status_code,
             code=marker,

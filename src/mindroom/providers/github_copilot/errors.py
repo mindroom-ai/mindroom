@@ -65,7 +65,6 @@ def classify_copilot_error(
         status_code=status_code,
         code=code,
         error_type=error_type,
-        public_message=_GENERIC_HINT,
     )
     hint = _QUOTA_HINT if failure.code == QUOTA_EXHAUSTED else _PUBLIC_HINTS.get(type(failure), _GENERIC_HINT)
     # Build the public error without the runtime-supplied provider_code.

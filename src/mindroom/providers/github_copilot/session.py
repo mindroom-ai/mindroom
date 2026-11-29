@@ -108,21 +108,23 @@ class _Runtime:
             report()
 
     async def close(self) -> None:
-        """Delete persisted state while the owning connection still exists, then stop it."""
+        """Detach the session, stop its runtime, and remove its scratch state."""
         self.closing = True
         try:
+            if self.session is not None:
+                with suppress(Exception):
+                    async with asyncio.timeout(_DELETE_SECONDS):
+                        await self.session.disconnect()
             # delete_session can start a new process if no transport is installed. Never do that here.
             if self.session_id is not None and self.client._client is self.rpc and self.rpc is not None:
                 try:
                     async with asyncio.timeout(_DELETE_SECONDS):
                         await self.client.delete_session(self.session_id)
-                except Exception:
-                    if not self.disconnected:
+                except Exception as error:
+                    # The RPC can look under COPILOT_HOME instead of config_directory; we remove scratch below.
+                    missing_session_file = isinstance(error, JsonRpcError) and "Session file not found" in error.message
+                    if not self.disconnected and not missing_session_file:
                         logger.warning("github_copilot_session_delete_failed")
-            if self.disconnected and self.session is not None:
-                with suppress(Exception):
-                    async with asyncio.timeout(_DELETE_SECONDS):
-                        await self.session.disconnect()
         finally:
             try:
                 async with asyncio.timeout(_STOP_SECONDS):
