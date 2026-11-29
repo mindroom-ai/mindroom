@@ -65,6 +65,9 @@ The one-time conversions of a database from an earlier release read its rows as 
 The thread exporter writes into a private instance only for the requester that the primary's owner record names, so an owner record planted in `private_instances` gets no export.
 Automations likewise run for a private instance only as the requester that record names, and post only in that requester's personal room, so their replies quoting private files never reach another room.
 The Claude Code model route keeps its executable shell wrapper, empty working directory, and temporary system-prompt files under primary-only `claude_code/` and refuses to use either directory if it is a symlink.
+The GitHub Copilot model route starts a separate runtime with an allowlisted environment and uses private, symlink-checked scratch directories under primary-only `github_copilot/`.
+Token mode keeps the runtime's state in the scratch directory; host-login mode uses the MindRoom user's local Copilot sign-in and stores runtime logs in scratch. MindRoom deletes the runtime session before a normal shutdown; a killed runtime may leave its host-login transcript behind.
+The runtime is not an OS sandbox. MindRoom disables tool and configuration discovery, denies runtime permission requests, and verifies the effective tool inventory before sending a prompt. Only MindRoom executes offered tools and applies its approval rules.
 The knowledge graph database lives in the primary-only `knowledge_graph/` storage directory, and its embedded server opens no TCP port and listens on a Unix socket in a private temporary directory of the primary, so no worker can reach it.
 Knowledge indexes, including private agents' indexes and their publication and refresh-status files, live in the primary-only `knowledge_db/` storage directory, like knowledge Git directories, so no worker can write the index files the primary opens.
 

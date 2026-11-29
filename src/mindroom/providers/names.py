@@ -1,7 +1,7 @@
 """Provider name spelling shared by config validation, model dispatch, pricing, and the wire adapters; imports nothing."""
 
 # ``provider`` values that select the same route as the value they map to.
-_PROVIDER_ALIASES = {"gemini": "google", "openai_codex": "codex", "kimi_code": "kimi"}
+_PROVIDER_ALIASES = {"copilot": "github_copilot", "gemini": "google", "openai_codex": "codex", "kimi_code": "kimi"}
 
 # The provider name of each route the provider registry builds a model for, as ``provider_route`` names it: runs
 # store it as their ``model_provider``, usage rows and prices key by it with the model ID, and errors name it.
@@ -13,6 +13,7 @@ ROUTE_PROVIDERS = {
     "claude_code": "Anthropic (Claude Code)",
     "codex": "OpenAI Codex",
     "deepseek": "DeepSeek",
+    "github_copilot": "GitHub Copilot",
     "google": "Google",
     "groq": "Groq",
     "kimi": "Kimi",

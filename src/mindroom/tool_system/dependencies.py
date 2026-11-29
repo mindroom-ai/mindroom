@@ -106,6 +106,7 @@ _PIP_TO_IMPORT: dict[str, str] = {
     "firecrawl-py": "firecrawl",
     "linkup-sdk": "linkup",
     "mem0ai": "mem0",
+    "microsoft-copilot-sdk": "copilot",
     "newspaper4k": "newspaper",
     "google-api-python-client": "googleapiclient",
     "google-auth": "google.auth",

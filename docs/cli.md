@@ -324,7 +324,7 @@ It checks, in one pass:
   Doctor also warns about each environment variable a model needs but nothing sets, such as a missing key, Bedrock region, or Azure endpoint, as `config validate` does.
   Doctor checks the key the runtime uses, whether it comes from the environment or was saved in the dashboard, and names its source (see [Credentials from the Environment](oauth-framework.md#credentials-from-the-environment)).
   Doctor skips the key check and reports it as not checked for a model that uses a custom endpoint, meaning its config sets an endpoint or headers (such as `base_url` or `default_headers`) or its provider's endpoint variable (such as `OPENAI_BASE_URL`) is set.
-  For `claude_code` models, doctor starts Claude Code without sending it a prompt; see [Claude Models with a Claude Subscription](configuration/models.md#claude-models-with-a-claude-subscription) for what the check reports.
+  For `claude_code` and `github_copilot` models, doctor starts the provider runtime without sending it a prompt. For details, see [Claude Code](configuration/models.md#claude-models-with-a-claude-subscription) and [GitHub Copilot](configuration/models.md#models-with-github-copilot).
 - **Memory config**: the memory LLM and embedder are reachable (Ollama, OpenAI embeddings, sentence-transformers).
 - **Matrix homeserver**: the homeserver answers `/_matrix/client/versions`.
 - **Pairing**: on hosted installs, whether this machine is paired with MindRoom Chat; before the first run it passes with `Not paired yet`, because `mindroom run` pairs automatically.
