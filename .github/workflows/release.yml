@@ -101,6 +101,8 @@ jobs:
       contents: write
     outputs:
       superseded: ${{ steps.appcast-metadata.outputs.superseded }}
+      desktop_helper_sha256: ${{ steps.package-helper.outputs.sha256 }}
+      desktop_helper_changed: ${{ steps.desktop-helper-changes.outputs.changed }}
     steps:
       # Short-lived token from the mindroom-release-bot GitHub App; minted first
       # so a misconfigured app fails the job before the expensive notarized build.
@@ -169,11 +171,18 @@ jobs:
       # Notarizing MindRoom.dmg notarizes every nested Mach-O binary by CDHash,
       # including MindRoom Desktop Helper.app; archive it only after notarization succeeds.
       - name: Package signed desktop helper
+        id: package-helper
         run: |
           macos/verify-desktop-helper.sh "dist/macos/MindRoom.app/Contents/Helpers/MindRoom Desktop Helper.app"
           tar -C dist/macos/MindRoom.app/Contents/Helpers -czf dist/macos/MindRoom-Desktop-Helper-arm64.tar.gz "MindRoom Desktop Helper.app"
           (cd dist/macos && shasum -a 256 MindRoom-Desktop-Helper-arm64.tar.gz > MindRoom-Desktop-Helper-arm64.tar.gz.sha256)
           (cd dist/macos && shasum -a 256 -c MindRoom-Desktop-Helper-arm64.tar.gz.sha256)
+          HELPER_SHA256=$(awk '{print $1}' dist/macos/MindRoom-Desktop-Helper-arm64.tar.gz.sha256)
+          if [[ ! "$HELPER_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Unexpected desktop helper sha256: ${HELPER_SHA256}" >&2
+            exit 1
+          fi
+          echo "sha256=$HELPER_SHA256" >> "$GITHUB_OUTPUT"
       - name: Upload macOS app to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -185,6 +194,22 @@ jobs:
             dist/macos/MindRoom-Desktop-Helper-arm64.tar.gz \
             dist/macos/MindRoom-Desktop-Helper-arm64.tar.gz.sha256 \
             --clobber
+      - name: Check desktop helper changes
+        id: desktop-helper-changes
+        env:
+          TAG_NAME: ${{ inputs.release_ref }}
+        run: |
+          PREV_TAG=$(git describe --tags --abbrev=0 --match 'v*' --exclude "$TAG_NAME" HEAD^ 2>/dev/null || true)
+          if [[ -z "$PREV_TAG" ]]; then
+            echo "No previous release tag found before ${TAG_NAME}; desktop helper pin sync needed."
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          elif ! git diff --quiet "$PREV_TAG" HEAD -- src/mindroom/desktop/ macos/ ':!macos/appcast.xml'; then
+            echo "Desktop helper files changed between ${PREV_TAG} and ${TAG_NAME}; desktop helper pin sync needed."
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No desktop helper file changes between ${PREV_TAG} and ${TAG_NAME}; skipping desktop helper pin sync."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Update Sparkle appcast
         env:
           GH_TOKEN: ${{ github.token }}
@@ -372,3 +397,51 @@ jobs:
             -f event_type=mindroom-release \
             -F "client_payload[tag_name]=$TAG_NAME" \
             -F "client_payload[asset_url]=https://github.com/mindroom-ai/mindroom/releases/download/${TAG_NAME}/MindRoom.dmg"
+  sync_mindroom_chat_desktop_helper:
+    name: Trigger mindroom-chat desktop helper pin sync
+    needs: build_macos_app
+    if: >-
+      needs.build_macos_app.outputs.superseded != 'true' &&
+      needs.build_macos_app.outputs.desktop_helper_changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      # repository_dispatch needs contents write on mindroom-ai/mindroom-chat,
+      # which the mindroom-release-bot app installation grants.
+      - name: Mint release bot token
+        id: release-bot
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ vars.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          owner: mindroom-ai
+          repositories: mindroom-chat
+      - name: Dispatch mindroom-chat desktop helper release
+        env:
+          GH_TOKEN: ${{ steps.release-bot.outputs.token }}
+          TAG_NAME: ${{ inputs.release_ref }}
+          ASSET_NAME: MindRoom-Desktop-Helper-arm64.tar.gz
+          HELPER_SHA256: ${{ needs.build_macos_app.outputs.desktop_helper_sha256 }}
+        run: |
+          if [[ ! "$HELPER_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Missing or invalid desktop helper sha256 output." >&2
+            exit 1
+          fi
+          jq -n \
+            --arg event_type "mindroom-desktop-helper-release" \
+            --arg tag "$TAG_NAME" \
+            --arg version "${TAG_NAME#v}" \
+            --arg asset_name "$ASSET_NAME" \
+            --arg sha256 "$HELPER_SHA256" \
+            --arg download_url "https://github.com/mindroom-ai/mindroom/releases/download/${TAG_NAME}/${ASSET_NAME}" \
+            '{
+              event_type: $event_type,
+              client_payload: {
+                tag: $tag,
+                version: $version,
+                asset_name: $asset_name,
+                sha256: $sha256,
+                download_url: $download_url
+              }
+            }' | gh api --method POST repos/mindroom-ai/mindroom-chat/dispatches --input -
