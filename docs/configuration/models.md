@@ -43,7 +43,7 @@ The [macOS app's local model setup](../installation/macos-app.md#local-ai-models
 | `id` | Yes | - | Model ID specific to the provider; for Azure OpenAI, the deployment name |
 | `display_name` | No | `null` | Friendly model name shown in clients |
 | `icon` | No | `null` | Image path relative to the config file's directory, or a Matrix `mxc://` URI |
-| `api` | No | `null` | `responses` or `chat_completions`; valid only with `provider: openai` (see [OpenAI API Models](#openai-api-models)); unset selects automatically |
+| `api` | No | `null` | `responses` or `chat_completions` for `openai` and `openrouter`; unset selects automatically for `openai` and uses Chat Completions for `openrouter` (see [OpenAI API Models](#openai-api-models)) |
 | `host` | No | `null` | Host URL for self-hosted models (e.g., Ollama) |
 | `api_key` | No | `null` | Model-specific API key used instead of the provider's shared key; equivalent to `extra_kwargs.api_key` |
 | `extra_kwargs` | No | `null` | Additional provider-specific parameters (see [Extra Kwargs](#extra-kwargs)) |
@@ -265,8 +265,8 @@ The plain variable wins when the process environment or the `.env` beside `confi
 
 ## OpenAI API Models
 
-Set `api: responses` or `api: chat_completions` on an `openai` model to choose the API independently of its model ID or endpoint.
-When `api` is unset, GPT 5.4 and newer on the first-party OpenAI endpoint use Responses, and every other route, including all custom OpenAI-compatible endpoints, uses Chat Completions.
+Set `api: responses` or `api: chat_completions` on an `openai` or `openrouter` model to choose its API.
+When `api` is unset, GPT 5.4 and newer on the first-party OpenAI endpoint use Responses. Other `openai` models and all `openrouter` models default to Chat Completions.
 The endpoint must support the selected API.
 
 ```yaml
@@ -563,7 +563,7 @@ Any `ANTHROPIC_CUSTOM_HEADERS` are also sent to OpenRouter, even with a model-sp
 Put OpenRouter routing fields (`provider`, `models`, and `fallbacks`) under `extra_kwargs.request_params.extra_body`.
 Do not change an existing thread's OpenRouter `provider.order` or `provider.only` pin to an upstream that cannot read earlier signed thinking: OpenRouter returns HTTP 400 in that case, while unpinned requests stay on a compatible upstream.
 This route uses the partner limits of 5 MiB per base64 image and 16 MB of inline media per request.
-The `provider: openrouter` route uses Chat Completions and keeps text compaction.
+The default Chat Completions route on `provider: openrouter` keeps text compaction.
 
 ```yaml
 models:
@@ -578,8 +578,15 @@ models:
 
 ## GPT Through OpenRouter Responses
 
-Use `provider: openai` with `api: responses`, OpenRouter's `https://openrouter.ai/api/v1` endpoint, an `openai/` GPT model ID (GPT-5.3 Codex, GPT-5.4, or GPT-6), and `context_window` to enable OpenAI Responses [native compaction](history.md#native-compaction) through OpenRouter.
-Always set a model-specific OpenRouter `api_key`; without it, MindRoom can send your shared OpenAI key to OpenRouter.
+Use `provider: openrouter` with `api: responses` to send requests to OpenRouter's Responses endpoint (`https://openrouter.ai/api/v1`).
+MindRoom uses the shared OpenRouter credential, including `OPENROUTER_API_KEY` or `OPENROUTER_API_KEY_FILE`, unless you set a model-specific `api_key`.
+Use an `openai/` GPT model ID (GPT-5.3 Codex, GPT-5.4, or GPT-6) and set `context_window` to enable planning for [native compaction](history.md#native-compaction).
+Omit `api` or set `api: chat_completions` to keep using Chat Completions and text compaction.
+
+Existing configs with `provider: openai`, `api: responses`, and `extra_kwargs.base_url: https://openrouter.ai/api/v1` still work.
+With that form, always set a model-specific OpenRouter key (for example, `api_key: ${OPENROUTER_API_KEY}`); otherwise MindRoom can send your shared OpenAI key to OpenRouter.
+The OpenRouter-specific replay and storage behavior below applies only at OpenRouter's endpoint, not at a custom proxy URL.
+
 OpenRouter rejects `store: true` on this endpoint, so MindRoom sends `store: false` unless you set `store` yourself.
 OpenRouter binds encrypted compaction checkpoints and encrypted reasoning to the upstream provider that created them (for example OpenAI, Azure, or Amazon Bedrock).
 OpenRouter's routing answers HTTP 400 when the request's `provider` preferences exclude the upstream that created earlier encrypted items, and HTTP 429 while that upstream is rate-limited.
@@ -588,18 +595,16 @@ A transient failure of that resend is retried only as often as the request has t
 On a very long thread whose full stored history exceeds the context window, you may need `/compact` after an upstream switch.
 To restrict routing to one provider at the cost of failover, set `provider: {only: [openai]}` under `extra_kwargs.request_params.extra_body` (`order` with `allow_fallbacks: false` can still admit other providers). One provider slug can still match several of that provider's endpoints.
 Model-rerouting fields (`models`, `model`, `route`, `preset`, or `@preset/` model IDs) turn native compaction off.
-The `provider: openrouter` route uses Chat Completions and keeps text compaction.
 
 ```yaml
 models:
   sol_native:
-    provider: openai
+    provider: openrouter
     api: responses
     id: openai/gpt-6.2-sol
-    api_key: ${OPENROUTER_API_KEY}
     context_window: 1050000
     extra_kwargs:
-      base_url: https://openrouter.ai/api/v1
+      reasoning_effort: low
       # Optional: restrict routing to one provider at the cost of failover
       # request_params:
       #   extra_body:
@@ -627,12 +632,12 @@ A null, empty, or whitespace-only `base_url`, `project_id`, `region`, `location`
 | `zai`, `llama_cpp` (standard Chat Completions keys) | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `frequency_penalty`, `logit_bias`, `logprobs`, `max_completion_tokens`, `max_tokens`, `metadata`, `organization`, `presence_penalty`, `reasoning_effort`, `request_params`, `seed`, `service_tier`, `stop`, `store`, `strict_output`, `temperature`, `timeout`, `top_logprobs`, `top_p`, `user`, `verbosity` |
 | `openai` with Chat Completions | The Chat Completions keys, plus `prompt_cache_retention` |
 | `azure` | The Chat Completions keys, plus `api_version`, `azure_endpoint`, `azure_deployment`, and `azure_ad_token` |
-| `openrouter` | The Chat Completions keys, plus `models` and `extended_cache_time` |
+| `openrouter` with Chat Completions | The Chat Completions keys, plus `models` and `extended_cache_time` |
 | `deepseek` | The Chat Completions keys, plus `use_thinking` |
 | `kimi` | The Chat Completions keys, plus `kimi_home` and `prompt_cache_key` |
 | `groq` | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_headers`, `extra_query`, `frequency_penalty`, `logit_bias`, `logprobs`, `max_tokens`, `presence_penalty`, `request_params`, `seed`, `stop`, `temperature`, `timeout`, `top_logprobs`, `top_p`, `user` |
 | `cerebras` | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `max_completion_tokens`, `parallel_tool_calls`, `repetition_penalty`, `request_params`, `strict_output`, `temperature`, `timeout`, `top_k`, `top_p` |
-| `openai` with Responses | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `include`, `max_output_tokens`, `max_tool_calls`, `metadata`, `organization`, `parallel_tool_calls`, `prompt_cache_retention`, `reasoning`, `reasoning_effort`, `reasoning_summary`, `request_params`, `service_tier`, `store`, `strict_output`, `temperature`, `timeout`, `top_p`, `truncation`, `user`, `verbosity` |
+| `openai` or `openrouter` with Responses | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `include`, `max_output_tokens`, `max_tool_calls`, `metadata`, `organization`, `parallel_tool_calls`, `prompt_cache_retention`, `reasoning`, `reasoning_effort`, `reasoning_summary`, `request_params`, `service_tier`, `store`, `strict_output`, `temperature`, `timeout`, `top_p`, `truncation`, `user`, `verbosity` |
 | `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `codex_home`, `default_instructions`, `prompt_cache_key`, and `session_id` |
 | `anthropic` | `api_key`, `auth_token`, `base_url`, `betas`, `cache_system_prompt`, `client_params`, `context_management`, `default_headers`, `extended_cache_time`, `max_tokens`, `output_config`, `request_params`, `stop_sequences`, `temperature`, `thinking`, `timeout`, `top_k`, `top_p` |
 | `claude_code` | `api_key`, `cli_path`, `effort` |
@@ -663,10 +668,10 @@ An agent's system prompt has a stable part (identity, role, instructions, worksp
 Cache reads and writes appear in usage metrics as cached and cache-write input tokens.
 
 The `anthropic`, `bedrock_claude`, and `vertexai_claude` providers enable prompt caching with a one-hour lifetime by default.
-The `openrouter` provider caches the same way for model IDs that route to Anthropic, such as `anthropic/claude-sonnet-5.5` and `~anthropic/claude-sonnet-latest`, using OpenRouter [`cache_control` breakpoints](https://openrouter.ai/docs/guides/best-practices/prompt-caching); other OpenRouter model families cache implicitly.
+On Chat Completions, the `openrouter` provider caches the same way for model IDs that route to Anthropic, such as `anthropic/claude-sonnet-5.5` and `~anthropic/claude-sonnet-latest`, using OpenRouter [`cache_control` breakpoints](https://openrouter.ai/docs/guides/best-practices/prompt-caching); other OpenRouter model families cache implicitly.
 Set `extra_kwargs.cache_system_prompt: false` to turn off MindRoom's Claude cache breakpoints, or `extra_kwargs.extended_cache_time: false` to use the five-minute lifetime.
 
-The `openai` Responses API and `codex` providers rely on provider-managed caching; on the public OpenAI API, GPT-5.6 and later also get an explicit cache breakpoint after the stable part of the system prompt.
+The `openai` and `openrouter` Responses routes and `codex` rely on provider-managed caching; on the public OpenAI API, GPT-5.6 and later also get an explicit cache breakpoint after the stable part of the system prompt.
 See [OpenAI's prompt caching guide](https://developers.openai.com/api/docs/guides/prompt-caching) for eligibility and accounting.
 Set `extra_kwargs.prompt_cache_retention: "24h"` on a supported OpenAI or Codex model to request 24-hour retention.
 Set `extra_kwargs.cache_system_prompt: false` to stop MindRoom from relying on that route's prompt cache; on Responses it also turns off the explicit breakpoint, but does not disable implicit provider caching.

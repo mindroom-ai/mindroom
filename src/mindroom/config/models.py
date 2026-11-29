@@ -994,7 +994,10 @@ class ModelConfig(BaseModel):
     icon: str | None = Field(default=None, description="Config-relative image path or Matrix mxc URI")
     api: Literal["responses", "chat_completions"] | None = Field(
         default=None,
-        description="OpenAI API transport; unset keeps automatic model/endpoint selection",
+        description=(
+            "API transport for openai or openrouter; unset selects automatically for openai and uses "
+            "Chat Completions for openrouter"
+        ),
     )
     host: str | None = Field(default=None, description="Optional host URL (e.g., for Ollama)")
     api_key: OptionalNonBlankStr = Field(
@@ -1127,8 +1130,8 @@ class ModelConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_api_provider(self) -> Self:
-        if self.api is not None and self.provider.strip().lower() != "openai":
-            msg = "Model api is only supported for provider: openai"
+        if self.api is not None and provider_route(self.provider) not in {"openai", "openrouter"}:
+            msg = "Model api is only supported for providers: openai, openrouter"
             raise ValueError(msg)
         return self
 

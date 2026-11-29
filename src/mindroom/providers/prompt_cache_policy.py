@@ -49,6 +49,9 @@ def _ollama_prompt_cache(keep_alive: object) -> PromptCachePolicy | None:
 def configured_prompt_cache_policy(model_config: ModelConfig) -> PromptCachePolicy | None:
     """Return the same conservative policy used by the runtime provider for this config."""
     route = provider_route(model_config.provider)
+    if route == "openrouter" and model_config.api == "responses":
+        # Responses uses provider-managed caching, not OpenRouter's Chat Completions cache controls.
+        route = "openai"
     extra = model_config.extra_kwargs or {}
     if route == "ollama":
         params = extra.get("request_params") or {}

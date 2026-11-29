@@ -12,9 +12,16 @@ import yaml
 from mindroom import model_defaults
 from mindroom.config.main import Config
 from mindroom.config.personal_agents import PersonalAgentRosterEntry, expand_personal_agents
+from mindroom.config.resolution import resolve_scope
+from mindroom.constants import resolve_runtime_paths
+from mindroom.history.native import configure_native_history
+from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.matrix_identifiers import agent_username_localpart
 from mindroom.providers.anthropic.wire import checks_thinking_prefix
+from mindroom.providers.openai.build import build_provider
+from mindroom.providers.openai.responses import ResponsesAdapter
 from tests.conftest import test_runtime_paths
+from tests.providers.openai_family_support import provider_runtime
 
 if TYPE_CHECKING:
     from mindroom.providers.anthropic.settings import ClaudeRouteKind
@@ -149,8 +156,47 @@ def test_saas_default_config_expands_a_personal_mind(tmp_path: Path) -> None:
     assert mind.delegate_to == ["alice_mind"]
 
 
-def test_saas_default_uses_current_gemini_hydrogen() -> None:
-    """The SaaS default and named Hydrogen preset should use the current Gemini 4 Hydrogen model."""
+@pytest.mark.asyncio
+async def test_saas_default_plans_native_compaction_on_sol_with_mounted_key(tmp_path: Path) -> None:
+    """The generated seed uses Sol on Responses and the tenant's mounted OpenRouter key."""
+    config_path = Path(__file__).resolve().parents[1] / "cluster/k8s/instance/default-config.yaml"
+    config = Config.model_validate(yaml.safe_load(config_path.read_text(encoding="utf-8")))
+    key_file = tmp_path / "openrouter_key"
+    key_file.write_text("test-tenant-key\n", encoding="utf-8")
+    runtime = resolve_runtime_paths(
+        config_path=tmp_path / config_path.name,
+        storage_path=tmp_path / "data",
+        process_env={"OPENROUTER_API_KEY_FILE": str(key_file)},
+    )
+    model_name = config.personal_agents["mind"].agent.model
+    assert model_name == "default"
+    adapter = build_provider(config.models[model_name], provider_runtime(runtime))
+    assert isinstance(adapter, ResponsesAdapter)
+    assert adapter.identity.id == "openai/gpt-6.2-sol"
+    assert adapter.settings.reasoning_effort == "low"
+    assert adapter.capabilities.native_compaction is True
+    assert (await adapter.clients.client()).api_key == "test-tenant-key"
+
+    settings = resolve_scope(config, None).history_settings
+    inputs = resolve_history_preparation_inputs(config=config, history_settings=settings, active_model_name=model_name)
+    assert inputs.execution_plan.replay_window_tokens == 1_050_000
+    native = configure_native_history(
+        adapter,
+        plan=inputs.execution_plan,
+        history_settings=settings,
+        session=None,
+        allowed=True,
+        runs=[],
+        static_tokens=1_000,
+    )
+    assert native is not None
+    assert native.native_compaction is not None
+    assert config.defaults.compaction is not None
+    assert native.native_compaction.threshold == config.defaults.compaction.threshold_tokens == 200_000
+
+
+def test_saas_named_gemini_preset_uses_current_hydrogen() -> None:
+    """The named Hydrogen preset should use the current Gemini 4 Hydrogen model."""
     expected_model = "google/gemini-4-hydrogen"
     superseded_models = {
         "google/gemini-3-flash-preview",
@@ -158,7 +204,6 @@ def test_saas_default_uses_current_gemini_hydrogen() -> None:
         "google/gemini-3.8-flash",
     }
 
-    assert model_defaults.SAAS_MODEL_PRESETS["default"].id == expected_model
     assert model_defaults.SAAS_MODEL_PRESETS["gemini_hydrogen"].id == expected_model
     assert superseded_models.isdisjoint(preset.id for preset in model_defaults.SAAS_MODEL_PRESETS.values())
 
