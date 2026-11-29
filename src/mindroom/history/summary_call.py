@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from mindroom.cancellation import request_task_cancel
 from mindroom.history.types import COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS
@@ -27,20 +27,22 @@ from mindroom.llm.provider import (
     ModelIdentity,
     ModelRequest,
     ModelTurn,
+    ProviderCallSink,
     RequestOverrides,
     StreamTracker,
     TurnCompleted,
     answering_identity,
 )
+from mindroom.llm.usage import MessageMetrics
 from mindroom.logging_config import get_logger
 from mindroom.timing import timed
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable
 
     from mindroom.llm.provider import ModelProvider
-    from mindroom.llm.usage import MessageMetrics
+    from mindroom.llm.usage import ProviderCall
 
 logger = get_logger(__name__)
 
@@ -50,6 +52,21 @@ _COMPACTION_CANCEL_DRAIN_TIMEOUT_SECONDS = 1.0
 # output budget the summary needs; a model that thinks by default still thinks. The transport timeout stays the route's
 # own, so a shorter authored provider timeout still applies; the summary call's wall deadline bounds every request.
 _SUMMARY_OVERRIDES = RequestOverrides(transient_retries="caller", prompt_cache=False, omit_thinking_setting=True)
+
+
+class SummaryUsageRecorder(Protocol):
+    """Record one billed summary entry; the request's attempts accompany only one entry."""
+
+    def __call__(
+        self,
+        identity: ModelIdentity,
+        usage: MessageMetrics,
+        /,
+        *,
+        provider_calls: tuple[ProviderCall, ...] = (),
+    ) -> Awaitable[None]:
+        """Persist summary usage and its optional attempt detail."""
+        ...
 
 
 class _CompactionSummaryTimeoutError(TimeoutError):
@@ -195,7 +212,7 @@ def _summary_usage_entries(
     tracker: StreamTracker,
     *,
     completed: TurnCompleted | None,
-    failure: Exception | None,
+    failure: BaseException | None,
 ) -> list[tuple[ModelIdentity, MessageMetrics]]:
     """Return every billed ``(identity, metrics)`` entry for a summary request."""
     entries = list(tracker.prior_usage)
@@ -210,16 +227,34 @@ def _summary_usage_entries(
     return [(identity, usage) for identity, usage in entries if usage.reported]
 
 
+async def _persist_summary_usage(
+    active_model: ModelIdentity,
+    entries: list[tuple[ModelIdentity, MessageMetrics]],
+    calls: tuple[ProviderCall, ...],
+    on_usage: SummaryUsageRecorder,
+) -> None:
+    """Keep all attempts together, without duplicating them across the billed entries."""
+    if not entries and calls:
+        entries.append((active_model, MessageMetrics()))
+    for index, (identity, usage) in enumerate(entries):
+        try:
+            await on_usage(identity, usage, provider_calls=calls if index == 0 else ())
+        except Exception as error:
+            logger.warning("compaction_summary_usage_save_failed", error_type=type(error).__name__, exc_info=True)
+
+
 async def _request_summary(
     model: ModelProvider,
     request: ModelRequest,
     provider_done: asyncio.Future[None],
-    on_usage: Callable[[ModelIdentity, MessageMetrics], Awaitable[None]] | None,
+    on_usage: SummaryUsageRecorder | None,
 ) -> ModelTurn:
-    """Send the summary request, then persist the usage it reported under each billed model."""
+    """Send a summary in its own attempt scope, then persist its attempts and billed usage."""
     tracker = StreamTracker(model.identity)
     completed: TurnCompleted | None = None
-    failure: Exception | None = None
+    failure: BaseException | None = None
+    calls: list[ProviderCall] = []
+    request = replace(request, provider_call_sink=ProviderCallSink(record=calls.append))
     try:
         events = model.stream(request)
         async with closing_async_stream(events):
@@ -227,22 +262,20 @@ async def _request_summary(
                 tracker.observe(event)
                 if isinstance(event, TurnCompleted):
                     completed = event
-    except Exception as error:
+    except (Exception, asyncio.CancelledError) as error:
         failure = error
     finally:
         provider_done.set_result(None)
     if failure is None and completed is None:
         failure = incomplete_stream_error(provider=tracker.identity.provider)
     if on_usage is not None:
-        for identity, usage in _summary_usage_entries(tracker, completed=completed, failure=failure):
-            try:
-                await on_usage(identity, usage)
-            except Exception as error:
-                logger.warning(
-                    "compaction_summary_usage_save_failed",
-                    error_type=type(error).__name__,
-                    exc_info=True,
-                )
+        # Cancellation used to bypass billed entries altogether; still keep the attempt detail.
+        entries = (
+            []
+            if isinstance(failure, asyncio.CancelledError)
+            else _summary_usage_entries(tracker, completed=completed, failure=failure)
+        )
+        await _persist_summary_usage(tracker.identity, entries, tuple(calls), on_usage)
     if failure is not None:
         raise failure
     assert completed is not None
@@ -255,7 +288,7 @@ async def request_compaction_summary(
     model: ModelProvider,
     request: ModelRequest,
     timeout_seconds: float,
-    on_usage: Callable[[ModelIdentity, MessageMetrics], Awaitable[None]] | None,
+    on_usage: SummaryUsageRecorder | None,
     reject_tool_calls: bool = False,
 ) -> str:
     """Bound one compaction summary request, persist returned usage, and validate the returned summary text."""
@@ -303,7 +336,7 @@ async def generate_compaction_summary(
     summary_input: str,
     summary_prompt: str,
     timeout_seconds: float,
-    on_usage: Callable[[ModelIdentity, MessageMetrics], Awaitable[None]] | None,
+    on_usage: SummaryUsageRecorder | None,
     keep_thinking_setting: bool = False,
     allow_transient_fallback: bool = False,
 ) -> str:

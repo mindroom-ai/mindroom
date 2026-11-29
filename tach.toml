@@ -13973,7 +13973,7 @@ depends_on = ["mindroom.redaction"]
 
 [[modules]]
 path = "mindroom.judgment.client"
-depends_on = ["mindroom.json_utils", "mindroom.judgment.answers", "mindroom.judgment.execution", "mindroom.judgment.state"]
+depends_on = ["mindroom.json_utils", "mindroom.judgment.answers", "mindroom.judgment.execution", "mindroom.judgment.state", "mindroom.llm", "mindroom.judgment._provider_calls"]
 
 [[modules]]
 path = "mindroom.judgment.typesafe"
@@ -14016,7 +14016,7 @@ depends_on = ["mindroom.judgment.answers", "mindroom.judgment.state"]
 
 [[modules]]
 path = "mindroom.judgment.llm"
-depends_on = ["mindroom.providers.registry", "mindroom.json_utils", "mindroom.judgment.answers", "mindroom.judgment.execution", "mindroom.llm"]
+depends_on = ["mindroom.providers.registry", "mindroom.json_utils", "mindroom.judgment.answers", "mindroom.judgment.execution", "mindroom.llm", "mindroom.judgment._provider_calls"]
 
 [[modules]]
 path = "mindroom.judgment.evaluator"
@@ -18413,3 +18413,7 @@ depends_on = [
 [[interfaces]]
 from = ["mindroom.custom_tools.subagent_parent"]
 expose = ["SubagentParentTools"]
+
+[[modules]]
+path = "mindroom.judgment._provider_calls"
+depends_on = ["mindroom.llm"]

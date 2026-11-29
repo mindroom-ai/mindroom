@@ -26,6 +26,7 @@ from mindroom.judgment.state import (
 )
 from mindroom.model_defaults import OPENAI_DECISIONS_MODEL
 from tests.conftest import test_runtime_paths
+from tests.judgment_helpers import install_judgment_post
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -338,7 +339,7 @@ async def test_evaluators_use_the_shared_openai_credential(tmp_path: Path, monke
         calls.append((self._api_key, self._wire.endpoint))
         return json.dumps(next(bodies)).encode()
 
-    monkeypatch.setattr(JudgmentClient, "_post", post)
+    install_judgment_post(monkeypatch, post)
     evaluate = create_judgment_evaluator(settings, Config(), paths, owner="agent", question_id="simple_task")
     choose = create_choice_evaluator(settings, Config(), paths, owner="router", question_id="responder")
     assert evaluate is not None
@@ -370,7 +371,7 @@ async def test_named_credentials_service_replaces_the_openai_credential(
         calls.append(self._api_key)
         return response
 
-    monkeypatch.setattr(JudgmentClient, "_post", post)
+    install_judgment_post(monkeypatch, post)
     evaluate = create_judgment_evaluator(settings, Config(), paths, owner="agent", question_id="simple_task")
     assert evaluate is not None
     assert (await evaluate(_request())).decision is True
@@ -436,7 +437,7 @@ async def test_batch_evaluator_logs_a_count_not_every_probability(
     async def post(_self: JudgmentClient, _request_body: bytes) -> bytes:
         return response
 
-    monkeypatch.setattr(JudgmentClient, "_post", post)
+    install_judgment_post(monkeypatch, post)
     settings = OpenAIDecisionsJudgmentConfig(provider="openai_decisions")
     batch = create_batch_evaluator(
         settings,
@@ -473,7 +474,7 @@ async def test_batch_evaluator_uses_its_own_capacity(tmp_path: Path, monkeypatch
         await both_running.wait()
         return response
 
-    monkeypatch.setattr(JudgmentClient, "_post", post)
+    install_judgment_post(monkeypatch, post)
     batch = create_batch_evaluator(settings, paths, owner="root:rerank", capacity=capacity)
     assert batch is not None
     assert batch.fits(_batch_request())

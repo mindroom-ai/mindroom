@@ -1,24 +1,24 @@
 """Token telemetry for every provider request, and the opt-in full request log.
 
-Each request emits one ``LLM usage`` log line once it ends, completed or not, attributed to the turn
-its request context names. With ``debug.log_llm_requests`` the body each route hands its SDK
-(``ModelRequest.on_send``), the model settings, and the request's usage are appended to the day's
-``llm-requests-YYYY-MM-DD.jsonl``, joined by ``request_log_id`` and attributed to the same turn. A request that never
-reaches its SDK, such as one whose attachment cannot be read, logs no record.
+A request that reaches ``ModelRequest.on_send`` gets a provider attempt id. It joins the ``LLM usage`` log line and
+optional ``ProviderCall`` with the ``debug.log_llm_requests`` JSONL records (where it is called ``request_log_id``).
+Requests that never reach dispatch have no id, sink entry, or JSONL records.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from mindroom.constants import llm_request_log_dir
-from mindroom.llm.provider import ReportedUsage, TurnCompleted
+from mindroom.llm.provider import ReasoningDelta, ReportedUsage, TextDelta, ToolCallReady, TurnCompleted, UsageReported
 from mindroom.llm.request_context import REQUEST_ATTRIBUTION_FIELDS, current_llm_request_log_context, json_safe
+from mindroom.llm.usage import ProviderCall
 from mindroom.logging_config import get_logger
 from mindroom.model_usage import metrics_context_tokens
 from mindroom.providers.names import ROUTE_PROVIDERS, is_openrouter_gemini_model
@@ -30,8 +30,15 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.config.models import DebugConfig
-    from mindroom.llm.provider import ModelProvider, ModelRequest, StopReason, StreamEvent
-    from mindroom.llm.usage import MessageMetrics
+    from mindroom.llm.provider import (
+        ModelIdentity,
+        ModelProvider,
+        ModelRequest,
+        ProviderCallSink,
+        StopReason,
+        StreamEvent,
+    )
+    from mindroom.llm.usage import MessageMetrics, ProviderCallOutcome
 
 __all__ = ["RequestLog", "logged_stream"]
 
@@ -187,8 +194,8 @@ def _write_request_record(
     )
     record: dict[str, Any] = {
         "timestamp": datetime.now().astimezone().isoformat(),
-        "request_log_id": request_log_id,
         **context,
+        "request_log_id": request_log_id,
         "model_name": log.model_name,
         "model_id": model_id,
         "body": safe_body,
@@ -226,6 +233,7 @@ def _log_usage(
     stop_reason: StopReason | None,
     raw_stop_reason: str | None,
     context: Mapping[str, Any],
+    provider_attempt_id: str | None,
 ) -> None:
     identity = inner.identity
     payload: dict[str, Any] = {
@@ -234,6 +242,8 @@ def _log_usage(
         "provider": identity.provider,
         "usage_available": usage is not None,
     }
+    if provider_attempt_id is not None:
+        payload["provider_attempt_id"] = provider_attempt_id
     if served_provider is not None:
         payload["served_provider"] = served_provider
     if stop_reason is not None:
@@ -271,65 +281,95 @@ def _served_provider(provider_data: Mapping[str, Any] | None) -> str | None:
     return served if isinstance(served, str) else None
 
 
-async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: RequestLog) -> AsyncIterator[StreamEvent]:
-    """Stream ``request``, emitting usage telemetry when it ends and the request record when enabled."""
-    context = current_llm_request_log_context()
-    request_log_id = uuid4().hex
-    # Set once the request record is written, so the response record joins only a logged request.
+@dataclass(slots=True)
+class _RequestAttempt:
+    """Adapter-local facts, recorded before outer stages can rewrite events or combine usage across attempts."""
+
+    provider_attempt_id: str | None = None
+    started_at: float = 0.0
+    time_to_first_token_ms: float | None = None
+    # Set only once the request record is written; a response record joins only a logged request.
     logged_path: Path | None = None
-    if log.debug.log_llm_requests:
-        log_path = _daily_log_path(log.debug.llm_request_log_dir, log.storage_root, datetime.now().astimezone())
-        deferred_tool_names = sorted(request.deferred_tools.names)
-
-        async def write_request_record(body: Mapping[str, Any]) -> None:
-            nonlocal logged_path
-            try:
-                await asyncio.to_thread(
-                    _write_request_record,
-                    log_path,
-                    body,
-                    log,
-                    provider=inner.identity.provider,
-                    model_id=inner.identity.id,
-                    model_params=inner.model_params,
-                    deferred_tool_names=deferred_tool_names,
-                    request_log_id=request_log_id,
-                    context=context,
-                )
-            except Exception:
-                logger.exception(
-                    "Failed to persist LLM request log",
-                    model_name=log.model_name,
-                    model_id=inner.identity.id,
-                )
-            else:
-                logged_path = log_path
-
-        request = replace(request, on_send=write_request_record)
-    reported = ReportedUsage()
+    reported: ReportedUsage = field(default_factory=ReportedUsage)
     served_provider: str | None = None
     stop_reason: StopReason | None = None
     raw_stop_reason: str | None = None
-    try:
-        events = inner.stream(request)
-        async with closing_async_stream(events):
-            async for event in events:
-                reported.observe(event)
-                if isinstance(event, TurnCompleted):
-                    served_provider = _served_provider(event.message.provider_data)
-                    stop_reason = event.stop_reason
-                    raw_stop_reason = event.raw_stop_reason
-                yield event
-    finally:
-        # A report whose counters are all zero is one the provider did not make.
-        usage = received if (received := reported.received) is not None and received.reported else None
+    outcome: ProviderCallOutcome = "interrupted"
+
+    def observe(self, event: StreamEvent) -> None:
+        """Snapshot mutable usage before yielding its event; its token counts are already immutable."""
+        if isinstance(event, UsageReported):
+            self.reported.observe(replace(event, usage=replace(event.usage)))
+        elif isinstance(event, TurnCompleted):
+            self.outcome = "completed"
+            self.served_provider = _served_provider(event.message.provider_data)
+            self.stop_reason = event.stop_reason
+            self.raw_stop_reason = event.raw_stop_reason
+        elif (
+            self.provider_attempt_id is not None
+            and self.time_to_first_token_ms is None
+            and isinstance(event, TextDelta | ReasoningDelta | ToolCallReady)
+        ):
+            self.time_to_first_token_ms = (monotonic() - self.started_at) * 1000
+
+    def record(
+        self,
+        sink: ProviderCallSink | None,
+        identity: ModelIdentity,
+        model_name: str,
+        usage: MessageMetrics | None,
+    ) -> None:
+        """Emit one immutable attempt snapshot without letting the sink change the request's result."""
+        if sink is None or self.provider_attempt_id is None:
+            return
         try:
-            _log_usage(inner, log, usage, served_provider, stop_reason, raw_stop_reason, context)
-            if logged_path is not None and usage is not None:
+            sink.record(
+                ProviderCall(
+                    provider_attempt_id=self.provider_attempt_id,
+                    provider=identity.provider,
+                    model_name=model_name,
+                    model_id=identity.id,
+                    run_id=sink.run_id,
+                    parent_run_id=sink.parent_run_id,
+                    workflow_run_id=sink.workflow_run_id,
+                    started_at=self.started_at,
+                    duration_ms=(monotonic() - self.started_at) * 1000,
+                    time_to_first_token_ms=self.time_to_first_token_ms,
+                    outcome=self.outcome,
+                    tokens=usage.tokens if usage is not None else None,
+                ),
+            )
+        except Exception:
+            logger.exception("Failed to record provider call", provider_attempt_id=self.provider_attempt_id)
+
+    async def finish(
+        self,
+        *,
+        inner: ModelProvider,
+        log: RequestLog,
+        sink: ProviderCallSink | None,
+        context: Mapping[str, Any],
+    ) -> None:
+        received = self.reported.received
+        self.record(sink, inner.identity, log.model_name, received)
+        # Preserve the request log's historical no-usage marker for all-zero reports.
+        usage = received if received is not None and received.reported else None
+        try:
+            _log_usage(
+                inner,
+                log,
+                usage,
+                self.served_provider,
+                self.stop_reason,
+                self.raw_stop_reason,
+                context,
+                self.provider_attempt_id,
+            )
+            if self.logged_path is not None and usage is not None:
                 response: dict[str, Any] = {
                     "timestamp": datetime.now().astimezone().isoformat(),
                     "record": "response",
-                    "request_log_id": request_log_id,
+                    "request_log_id": self.provider_attempt_id,
                     **_attribution(context),
                     "model_name": log.model_name,
                     "model_id": inner.identity.id,
@@ -340,10 +380,58 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
                         "cache_write_tokens": usage.tokens.cache_write_tokens,
                     },
                 }
-                await asyncio.to_thread(_write_line, logged_path, response)
+                await asyncio.to_thread(_write_line, self.logged_path, response)
         except Exception:
             logger.exception(
                 "Failed to emit LLM response telemetry",
                 model_name=log.model_name,
                 model_id=inner.identity.id,
             )
+
+
+async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: RequestLog) -> AsyncIterator[StreamEvent]:
+    """Stream ``request``, recording each dispatch whether or not the full request log is enabled."""
+    context = current_llm_request_log_context()
+    attempt = _RequestAttempt()
+
+    async def on_send(body: Mapping[str, Any]) -> None:
+        nonlocal attempt
+        await request.on_send(body)
+        if attempt.provider_attempt_id is not None:
+            # A replacement dispatch in the same adapter stream ends the preceding attempt here, not at stream EOF.
+            previous, attempt = attempt, _RequestAttempt()
+            await previous.finish(inner=inner, log=log, sink=request.provider_call_sink, context=context)
+        attempt.provider_attempt_id = request_log_id = uuid4().hex
+        attempt.started_at = monotonic()
+        if not log.debug.log_llm_requests:
+            return
+        log_path = _daily_log_path(log.debug.llm_request_log_dir, log.storage_root, datetime.now().astimezone())
+        try:
+            await asyncio.to_thread(
+                _write_request_record,
+                log_path,
+                body,
+                log,
+                provider=inner.identity.provider,
+                model_id=inner.identity.id,
+                model_params=inner.model_params,
+                deferred_tool_names=sorted(request.deferred_tools.names),
+                request_log_id=request_log_id,
+                context=context,
+            )
+        except Exception:
+            logger.exception("Failed to persist LLM request log", model_name=log.model_name, model_id=inner.identity.id)
+        else:
+            attempt.logged_path = log_path
+
+    try:
+        events = inner.stream(replace(request, on_send=on_send))
+        async with closing_async_stream(events):
+            async for event in events:
+                attempt.observe(event)
+                yield event
+    except Exception:
+        attempt.outcome = "failed"
+        raise
+    finally:
+        await attempt.finish(inner=inner, log=log, sink=request.provider_call_sink, context=context)

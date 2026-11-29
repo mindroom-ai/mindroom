@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from mindroom.tool_system.plugins import config_plugins
 from tests.conftest import completed_ai_response_mock, completing, install_model_providers
+from tests.judgment_helpers import install_judgment_post
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator, Sequence
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.spec import RunContext
+    from mindroom.judgment.client import JudgmentClient
     from mindroom.knowledge.registry import PublishedIndexResolution
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.teams.members import BuiltTeam, ResolvedExactTeamMembers
@@ -66,7 +68,6 @@ from mindroom.history.session_context import (
     load_bound_scope_session,
 )
 from mindroom.history.types import HistoryScope, PreparedHistoryState, ResolvedReplayPlan
-from mindroom.judgment.client import JudgmentClient
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.search import AgentKnowledge
@@ -3055,7 +3056,7 @@ class TestAutoRouting:
                 },
             ).encode()
 
-        monkeypatch.setattr(JudgmentClient, "_post", post)
+        install_judgment_post(monkeypatch, post)
         with (
             _openai_client(test_config, runtime_paths) as app_client,
             patch("mindroom.api.openai_compat.ai_response", new_callable=completed_ai_response_mock) as response_agent,

@@ -1,15 +1,16 @@
 # Adapted from Agno (https://github.com/agno-agi/agno), Copyright 2025-2026 Agno Inc., Apache License 2.0; modified by MindRoom.
 """Token usage and timing metrics, with the dict shapes stored in runs and usage rows.
 
-``to_dict`` omits None, zero integers, and empty containers: the stored shape that ``usage/storage.py`` and the budget
-code read.
+The aggregate metrics' ``to_dict`` omits None, zero integers, and empty containers: the stored shape that
+``usage/storage.py`` and the budget code read.
 """
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, fields, replace
+from math import isfinite
 from time import time
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Literal, Self
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -303,6 +304,85 @@ class RequestUsage:
     model: ModelProvenance | None = None
 
 
+type ProviderCallOutcome = Literal["completed", "failed", "interrupted"]
+
+
+def _finite_time(value: object) -> float | None:
+    """Read a JSON number as a finite float without accepting bools or overflowing."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if isfinite(number) else None
+
+
+def _valid_provider_call_labels(values: Mapping[str, object]) -> bool:
+    """Check the required labels and the types of optional ones."""
+    outcome = values.get("outcome")
+    return (
+        isinstance(outcome, str)
+        and outcome in ("completed", "failed", "interrupted")
+        and all(isinstance(value := values.get(name), str) and value for name in ("provider_attempt_id", "provider"))
+        and all(
+            values.get(name) is None or isinstance(values[name], str)
+            for name in ("model_name", "model_id", "run_id", "parent_run_id", "workflow_run_id")
+        )
+    )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ProviderCall:
+    """One dispatched provider attempt, with no content or usage carried over from other attempts.
+
+    ``started_at`` is the dispatch time on the monotonic clock; durations are in milliseconds. An interrupted
+    attempt can report tokens even without completing; ``tokens=None`` means no usage was reported.
+    """
+
+    provider_attempt_id: str
+    provider: str
+    started_at: float
+    duration_ms: float
+    outcome: ProviderCallOutcome
+    model_name: str | None = None
+    model_id: str | None = None
+    run_id: str | None = None
+    parent_run_id: str | None = None
+    workflow_run_id: str | None = None
+    tokens: TokenCounts | None = None
+    time_to_first_token_ms: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the JSON shape, keeping zero timings and counters and omitting absent fields."""
+        return {key: value for key, value in asdict(self).items() if value is not None}
+
+    @classmethod
+    def from_dict(cls, data: object) -> Self | None:
+        """Read an attempt from JSON values; reject unknown fields and malformed values."""
+        if not isinstance(data, dict):
+            return None
+        values = _known_fields(cls, data)
+        if values.keys() != data.keys() or not _valid_provider_call_labels(values):
+            return None
+        started_at = _finite_time(values.get("started_at"))
+        duration_ms = _finite_time(values.get("duration_ms"))
+        if started_at is None or duration_ms is None or duration_ms < 0:
+            return None
+        if (ttft := values.get("time_to_first_token_ms")) is not None:
+            ttft = _finite_time(ttft)
+            if ttft is None or ttft < 0:
+                return None
+        if (tokens := values.get("tokens")) is not None:
+            if not isinstance(tokens, dict) or any(
+                key not in TOKEN_FIELDS or type(count) is not int or count < 0 for key, count in tokens.items()
+            ):
+                return None
+            values["tokens"] = TokenCounts(**tokens)
+        values.update(started_at=started_at, duration_ms=duration_ms, time_to_first_token_ms=ttft)
+        return cls(**values)
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class VoiceDuration:
     """The billed duration of a live voice session so far, and whether the session has ended."""
@@ -320,7 +400,8 @@ class HelperUsage:
     ``ModelIdentity.provider``, while other writers store a label of their own, such as the name Mem0's usage is
     priced by (``"OpenAI"``). ``metrics`` sums its requests by model, and ``requests`` lists each request whose
     usage describes it alone: a retried request's usage sums its attempts, so ``metrics`` counts it but ``requests``
-    does not list it. ``voice`` is set for a live voice session, which is billed by duration and lists no requests.
+    does not list it. ``provider_calls`` lists dispatched attempts separately, including failed or interrupted ones.
+    ``voice`` is set for a live voice session, which is billed by duration and lists no requests.
     ``created_at`` defaults to when the value is built, which is when a helper prompt finished; Mem0 dates it by its
     first call, voice transcription by when its request was sent, a helper run by its start, a live voice or realtime
     call by its start, and a compaction summary by when it was stored.
@@ -331,6 +412,7 @@ class HelperUsage:
     provider: str | None
     metrics: RunMetrics
     requests: tuple[RequestUsage, ...] = ()
+    provider_calls: tuple[ProviderCall, ...] = ()
     voice: VoiceDuration | None = None
     created_at: float = field(default_factory=lambda: int(time()))
 
@@ -349,6 +431,8 @@ __all__ = [
     "HelperUsage",
     "MessageMetrics",
     "ModelMetrics",
+    "ProviderCall",
+    "ProviderCallOutcome",
     "RequestUsage",
     "RunMetrics",
     "TokenCounts",

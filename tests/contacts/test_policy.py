@@ -21,7 +21,6 @@ from mindroom.contacts.policy import (
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide
 from mindroom.entity_resolution import current_entity_id
 from mindroom.hooks import EVENT_CONTACT_BEFORE_SEND, ContactBeforeSendContext, HookBindings, HookRegistry, hook
-from mindroom.judgment.client import JudgmentClient
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.message_target import MessageTarget
 from tests.authorization_helpers import make_test_tool_runtime_context
@@ -35,6 +34,7 @@ from tests.conftest import (
 )
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
+from tests.judgment_helpers import install_judgment_post
 from tests.test_tool_hooks import _plugin
 
 if TYPE_CHECKING:
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.judgment.client import JudgmentClient
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 ALICE = "@alice:localhost"
@@ -524,7 +525,7 @@ async def test_probability_judge_threshold_is_applied_once(
             },
         ).encode()
 
-    monkeypatch.setattr(JudgmentClient, "_post", post)
+    install_judgment_post(monkeypatch, post)
 
     verdict = await _check(_tool_context(config, paths))
 

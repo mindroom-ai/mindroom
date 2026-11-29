@@ -6,6 +6,7 @@ import json
 from typing import TYPE_CHECKING
 
 from mindroom.json_utils import object_with_unique_keys
+from mindroom.judgment._provider_calls import current_provider_call_sink
 from mindroom.judgment.answers import ChoiceDecision, JudgmentError, JudgmentResponse, JudgmentResult, TokenUsage
 from mindroom.judgment.execution import run_judgment, run_judgment_thread
 from mindroom.llm.messages import Message
@@ -132,7 +133,10 @@ async def _judge_with_llm[T](
             Message(role="system", content=instruction),
             Message(role="user", content=body),
         )
-        turn = await complete(provider, ModelRequest(messages=messages, tool_choice="none"))
+        turn = await complete(
+            provider,
+            ModelRequest(messages=messages, tool_choice="none", provider_call_sink=current_provider_call_sink.get()),
+        )
         if turn.tool_calls or not isinstance(turn.message.content, str):
             raise JudgmentError(failure="invalid_response")
         usage = turn.usage

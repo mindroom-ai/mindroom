@@ -60,7 +60,7 @@ if TYPE_CHECKING:
 
     from mindroom.llm.provider import ModelIdentity
     from mindroom.llm.runs import AnyRunRecord, RunRecord
-    from mindroom.llm.usage import MessageMetrics
+    from mindroom.llm.usage import MessageMetrics, ProviderCall
     from mindroom.session_storage.types import SessionKind
     from mindroom.usage.storage import IndependentUsageKind
 
@@ -568,8 +568,9 @@ def save_compaction_usage(
     model: ModelIdentity,
     usage: MessageMetrics,
     initial_session: ConversationSession | None,
+    provider_calls: tuple[ProviderCall, ...] = (),
 ) -> None:
-    """Persist one summary response's returned counters, with the model that answered it, apart from the conversation."""
+    """Persist one summary usage entry and its optional provider attempts, apart from the conversation."""
     created_at = time()
     summary = HelperUsage(
         run_id=str(uuid4()),
@@ -577,13 +578,12 @@ def save_compaction_usage(
         provider=model.provider,
         metrics=RunMetrics(tokens=usage.tokens),
         requests=(
-            RequestUsage(
-                created_at=created_at,
-                metrics=usage,
-                model=ModelProvenance(model_id=model.id, provider=model.provider),
-            ),
+            (RequestUsage(created_at=created_at, metrics=usage, model=ModelProvenance(model.id, model.provider)),)
+            if usage.reported
+            else ()
         ),
         created_at=created_at,
+        provider_calls=provider_calls,
     )
     store.save_independent_usage(
         session_id=session_id,
