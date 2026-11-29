@@ -7,7 +7,13 @@ from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
-from mindroom.desktop.accessibility import MAX_RETAINED_STATES, STATE_TTL_SECONDS, AccessibilityState
+from mindroom.desktop.accessibility import (
+    MAX_RETAINED_STATES,
+    PRIMARY_SCREEN_APP_ID,
+    STATE_TTL_SECONDS,
+    AccessibilityState,
+    state_fingerprint,
+)
 from mindroom.desktop.protocol import DESKTOP_CONTROL_ACTIONS, DesktopCommand, DesktopProtocolError
 
 if TYPE_CHECKING:
@@ -116,6 +122,20 @@ class DesktopObservations:
             and observed.screenshot_captured
             and (not observed.tree_captured or observed.state.truncated or observed.state.stability != "stable")
         )
+
+    def state_fingerprint(self, state_id: object) -> str | None:
+        """Return the structural fingerprint for a complete retained tree observation."""
+        if not isinstance(state_id, str):
+            return None
+        observed = self._states.get(state_id)
+        if (
+            observed is None
+            or not observed.tree_captured
+            or observed.state.truncated
+            or observed.state.app_id == PRIMARY_SCREEN_APP_ID
+        ):
+            return None
+        return state_fingerprint(observed.state)
 
     def _prune(self) -> None:
         now = self.clock()

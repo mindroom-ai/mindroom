@@ -90,6 +90,10 @@ _EFFECTFUL_SHELL_ACTIONS = frozenset({"run_shell", "kill_shell"})
 _STOP_DELIVERY_TIMEOUT_SECONDS = 2.0
 _MAX_ERROR_CHARS = 2_048
 _OMITTED_STATE_WARNING = "Desktop state exceeded the inline reply size limit and was omitted."
+_DEFAULT_FOLLOW_UP_WAIT_BUDGET_MS = 450
+_TREE_REPLY_HEADROOM_SECONDS = 0.5
+_SCREENSHOT_REPLY_HEADROOM_SECONDS = 1.0
+_MAX_HEADROOM_FRACTION = 0.25
 
 
 async def _run_macos_application_events() -> None:
@@ -207,12 +211,23 @@ class _ControlGrant:
 
 
 @dataclass(frozen=True, slots=True)
+class _PreparedCommand:
+    command: DesktopCommand
+    mode: DesktopObservationMode
+    settle_ms: int
+    settle_ms_supplied: bool
+    allow_window_fallback: bool = False
+    previous_fingerprint: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class _Execution:
     result: dict[str, object]
     observed_state: AccessibilityState | None = None
     capture_app: str | None = None
     capture_state_id: str | None = None
     follow_up_app: str | None = None
+    previous_fingerprint: str | None = None
     browser_image: BrowserImage | None = None
 
 
@@ -701,39 +716,50 @@ class DesktopBridge:
         if policy_error is not None:
             return self._error_response(command, policy_error)
         try:
-            resolved, mode, settle_ms, allow_window_fallback = self._prepare_command(command, controller_key)
+            prepared = self._prepare_command(command, controller_key)
         except DesktopProtocolError as exc:
             return self._error_response(command, str(exc))
         self._journal.remember_started(command, command_fingerprint, controller_key)
         execution_command = replace(
-            resolved,
+            prepared.command,
             parameters={
-                key: value for key, value in resolved.parameters.items() if key not in {"observation", "settle_ms"}
+                key: value
+                for key, value in prepared.command.parameters.items()
+                if key not in {"observation", "settle_ms"}
             },
         )
         execution = await self._execute_safely(
             execution_command,
             controller_key,
-            mode=mode,
-            allow_window_fallback=allow_window_fallback,
+            mode=prepared.mode,
+            allow_window_fallback=prepared.allow_window_fallback,
+            previous_fingerprint=prepared.previous_fingerprint,
         )
-        return await self._execution_response(command, execution, mode, controller_key, settle_ms=settle_ms)
+        return await self._execution_response(
+            command,
+            execution,
+            prepared.mode,
+            controller_key,
+            settle_ms=prepared.settle_ms,
+            settle_ms_supplied=prepared.settle_ms_supplied,
+        )
 
     def _prepare_command(
         self,
         command: DesktopCommand,
         controller_key: str,
-    ) -> tuple[DesktopCommand, DesktopObservationMode, int, bool]:
+    ) -> _PreparedCommand:
         if command.action in DESKTOP_FILE_ACTIONS | DESKTOP_SHELL_ACTIONS:
             unexpected = sorted({"observation", "settle_ms"} & command.parameters.keys())
             if unexpected:
                 msg = f"Unexpected desktop parameters: {', '.join(unexpected)}."
                 raise DesktopProtocolError(msg)
         mode = desktop_observation_mode(command.action, command.parameters.get("observation", "both"))
+        settle_ms_supplied = "settle_ms" in command.parameters
         settle_ms = desktop_settle_ms(
             command.action,
             command.parameters.get("settle_ms"),
-            supplied="settle_ms" in command.parameters,
+            supplied=settle_ms_supplied,
             mode=mode,
         )
         if settle_ms > 0 and command.expires_at_ms - round(self.clock() * 1000) <= settle_ms:
@@ -741,9 +767,32 @@ class DesktopBridge:
             raise DesktopProtocolError(msg)
         if "state_id" in command.parameters:
             resolved = self._observations.resolve(command, controller_key=controller_key)
-            allow_window_fallback = self._observations.allows_window_fallback(resolved.parameters["state_id"])
-            return resolved, mode, settle_ms, allow_window_fallback
-        return command, mode, settle_ms, False
+            state_id = resolved.parameters["state_id"]
+            return _PreparedCommand(
+                command=resolved,
+                mode=mode,
+                settle_ms=settle_ms,
+                settle_ms_supplied=settle_ms_supplied,
+                allow_window_fallback=self._observations.allows_window_fallback(state_id),
+                previous_fingerprint=self._observations.state_fingerprint(state_id),
+            )
+        return _PreparedCommand(
+            command=command,
+            mode=mode,
+            settle_ms=settle_ms,
+            settle_ms_supplied=settle_ms_supplied,
+        )
+
+    def _poll_deadline_monotonic(
+        self,
+        command: DesktopCommand,
+        *,
+        mode: DesktopObservationMode,
+    ) -> float:
+        remaining_seconds = max(0.0, command.expires_at_ms / 1000.0 - self.clock())
+        desired_headroom = _TREE_REPLY_HEADROOM_SECONDS if mode == "tree" else _SCREENSHOT_REPLY_HEADROOM_SECONDS
+        headroom = min(desired_headroom, remaining_seconds * _MAX_HEADROOM_FRACTION)
+        return self.monotonic_clock() + max(0.0, remaining_seconds - headroom)
 
     async def _execution_response(
         self,
@@ -753,14 +802,20 @@ class DesktopBridge:
         controller_key: str,
         *,
         settle_ms: int = 0,
+        settle_ms_supplied: bool = False,
     ) -> DesktopResponse:
         """Collect the requested fresh observation after an action."""
         if isinstance(execution, DesktopResponse):
             return execution
         if execution.follow_up_app is not None and mode != "none":
-            if settle_ms > 0:
-                await self.sleep(settle_ms / 1000)
-            execution = await self._attach_follow_up_state(command, execution, controller_key, mode=mode)
+            execution = await self._attach_follow_up_state(
+                command,
+                execution,
+                controller_key,
+                mode=mode,
+                settle_ms=settle_ms,
+                settle_ms_supplied=settle_ms_supplied,
+            )
             if isinstance(execution, DesktopResponse):
                 return execution
         if command.action in DESKTOP_APP_ACTIONS:
@@ -836,6 +891,7 @@ class DesktopBridge:
         *,
         mode: DesktopObservationMode,
         allow_window_fallback: bool = False,
+        previous_fingerprint: str | None = None,
     ) -> _Execution | DesktopResponse:
         try:
             return await self._execute(
@@ -843,6 +899,7 @@ class DesktopBridge:
                 controller_key,
                 mode=mode,
                 allow_window_fallback=allow_window_fallback,
+                previous_fingerprint=previous_fingerprint,
             )
         except (AccessibilityActionOutcomeUnknownError, PlaywrightActionOutcomeUnknownError) as exc:
             return self._unknown_control_response(command, reason=str(exc))
@@ -872,10 +929,22 @@ class DesktopBridge:
         controller_key: str,
         *,
         mode: DesktopObservationMode,
+        settle_ms: int = 0,
+        settle_ms_supplied: bool = False,
     ) -> _Execution | DesktopResponse:
         app_id = execution.follow_up_app
         if app_id is None:
             return execution
+        previous_fingerprint = execution.previous_fingerprint if mode != "screenshot" else None
+        use_change_aware_wait = previous_fingerprint is not None
+        if not use_change_aware_wait and settle_ms > 0:
+            refused = self._observation_refused(command, execution, app_id, controller_key, mode=mode)
+            if refused is not None:
+                return refused
+            deadline = self._poll_deadline_monotonic(command, mode=mode)
+            sleep_seconds = min(settle_ms / 1000.0, max(0.0, deadline - self.monotonic_clock()))
+            if sleep_seconds > 0.0:
+                await self.sleep(sleep_seconds)
         refused = self._observation_refused(command, execution, app_id, controller_key, mode=mode)
         if refused is not None:
             return refused
@@ -891,11 +960,18 @@ class DesktopBridge:
                 mode=mode,
                 controller_key=controller_key,
             )
+        wait_budget_ms = 0
+        if use_change_aware_wait:
+            wait_budget_ms = settle_ms if settle_ms_supplied else _DEFAULT_FOLLOW_UP_WAIT_BUDGET_MS
+        deadline = self._poll_deadline_monotonic(command, mode=mode)
         try:
             state = await asyncio.to_thread(
                 self._required_gui_provider().get_app_state,
                 app_id,
                 include_elements=mode != "screenshot",
+                previous_fingerprint=previous_fingerprint,
+                wait_budget_ms=wait_budget_ms,
+                deadline_monotonic=deadline,
             )
         except Exception:
             logger.exception(
@@ -1044,6 +1120,7 @@ class DesktopBridge:
         *,
         mode: DesktopObservationMode,
         allow_window_fallback: bool = False,
+        previous_fingerprint: str | None = None,
     ) -> _Execution:
         if command.action in DESKTOP_FILE_ACTIONS:
             return _Execution(await execute_file(self.filesystem, command))
@@ -1055,6 +1132,7 @@ class DesktopBridge:
             controller_key,
             mode=mode,
             allow_window_fallback=allow_window_fallback,
+            previous_fingerprint=previous_fingerprint,
         )
 
     def _gui_permission_error(self, command: DesktopCommand, *, mode: DesktopObservationMode) -> str | None:
@@ -1096,6 +1174,7 @@ class DesktopBridge:
         *,
         mode: DesktopObservationMode,
         allow_window_fallback: bool = False,
+        previous_fingerprint: str | None = None,
     ) -> _Execution:
         parameters = command.parameters
         if command.action in DESKTOP_BROWSER_ACTIONS:
@@ -1136,6 +1215,7 @@ class DesktopBridge:
                 provider.get_app_state,
                 required_str_parameter(parameters, "app"),
                 include_elements=mode != "screenshot",
+                deadline_monotonic=self._poll_deadline_monotonic(command, mode=mode),
             )
             return _Execution(
                 {"action": command.action},
@@ -1160,6 +1240,7 @@ class DesktopBridge:
         return _Execution(
             {"action": command.action, "action_completed": True},
             follow_up_app=app_id,
+            previous_fingerprint=previous_fingerprint,
         )
 
     def _agent_input(self) -> AbstractContextManager[None]:

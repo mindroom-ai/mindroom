@@ -3050,7 +3050,7 @@ async def test_oversized_ax_state_fits_inline_and_drops_unreturned_elements(
     )
     state_seq = iter(f"big-state-{n}" for n in range(1, 5))
     provider = FakeProvider()
-    provider.get_app_state = lambda _app_id, *, include_elements=True: AccessibilityState(  # type: ignore[method-assign]
+    provider.get_app_state = lambda _app_id, *, include_elements=True, **_kwargs: AccessibilityState(  # type: ignore[method-assign]
         next(state_seq),
         APP_ID,
         "Editor",
@@ -3385,8 +3385,22 @@ async def test_wire_trimmed_screenshot_backed_click_succeeds_after_unrelated_ax_
         }
 
     class _MacBackedProvider(FakeProvider):
-        def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
-            return backend.get_app_state(app_id, include_elements=include_elements)
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            previous_fingerprint: str | None = None,
+            wait_budget_ms: int = 0,
+            deadline_monotonic: float | None = None,
+        ) -> AccessibilityState:
+            return backend.get_app_state(
+                app_id,
+                include_elements=include_elements,
+                previous_fingerprint=previous_fingerprint,
+                wait_budget_ms=wait_budget_ms,
+                deadline_monotonic=deadline_monotonic,
+            )
 
         def click(
             self,
@@ -3601,9 +3615,23 @@ async def test_chained_observation_none_and_settle_ms_sequence(transport: AsyncM
     timeline: list[tuple[str, object]] = []
 
     class _TimelineProvider(FakeProvider):
-        def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            previous_fingerprint: str | None = None,
+            wait_budget_ms: int = 0,
+            deadline_monotonic: float | None = None,
+        ) -> AccessibilityState:
             timeline.append(("get_app_state", app_id))
-            return super().get_app_state(app_id, include_elements=include_elements)
+            return super().get_app_state(
+                app_id,
+                include_elements=include_elements,
+                previous_fingerprint=previous_fingerprint,
+                wait_budget_ms=wait_budget_ms,
+                deadline_monotonic=deadline_monotonic,
+            )
 
         def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
             timeline.append(("screenshot", state_id))
@@ -3744,7 +3772,17 @@ async def test_settle_ms_sleep_revocation_and_expiry_return_completed_receipts(t
 
     calls_before = len(provider.calls)
     on_sleep.append(bridge.revoke_local_control)
-    await _send(bridge, "click", 2, app=OTHER_APP_ID, state_id=s1, x=10, y=10, settle_ms=200)
+    await _send(
+        bridge,
+        "click",
+        2,
+        app=OTHER_APP_ID,
+        state_id=s1,
+        x=10,
+        y=10,
+        observation="screenshot",
+        settle_ms=200,
+    )
     rev_resp = _response(transport)
     assert (rev_resp.ok, rev_resp.result["action_completed"], "warning" in rev_resp.result, rev_resp.screenshot) == (
         True,
@@ -3757,7 +3795,17 @@ async def test_settle_ms_sleep_revocation_and_expiry_return_completed_receipts(t
     bridge.grant_local_control(computer=True)
     calls_before = len(provider.calls)
     on_sleep.append(lambda: now.__setitem__(0, NOW_SECONDS + 100.0))
-    await _send(bridge, "click", 3, app=OTHER_APP_ID, state_id=s1, x=10, y=10, settle_ms=200)
+    await _send(
+        bridge,
+        "click",
+        3,
+        app=OTHER_APP_ID,
+        state_id=s1,
+        x=10,
+        y=10,
+        observation="screenshot",
+        settle_ms=200,
+    )
     exp_resp = _response(transport)
     assert (
         exp_resp.ok,
@@ -3781,9 +3829,23 @@ async def test_launch_app_with_observation_none_invalidates_prior_state_id(
     _install_fake_appkit(monkeypatch)
 
     class _BackendBackedProvider(FakeProvider):
-        def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            previous_fingerprint: str | None = None,
+            wait_budget_ms: int = 0,
+            deadline_monotonic: float | None = None,
+        ) -> AccessibilityState:
             self.calls.append(("get_app_state", app_id))
-            return backend.get_app_state(app_id, include_elements=include_elements)
+            return backend.get_app_state(
+                app_id,
+                include_elements=include_elements,
+                previous_fingerprint=previous_fingerprint,
+                wait_budget_ms=wait_budget_ms,
+                deadline_monotonic=deadline_monotonic,
+            )
 
         def launch_app(self, app_id: str) -> None:
             self.calls.append(("launch_app", app_id))
@@ -3811,4 +3873,210 @@ async def test_launch_app_with_observation_none_invalidates_prior_state_id(
     assert _response(transport).ok is False
     assert "request get_app_state" in (_response(transport).error or "")
     assert [name for name, _ in provider.calls] == ["get_app_state", "screenshot", "launch_app"]
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_follow_up_passes_pre_action_fingerprint_adaptive_budget_and_strict_deadline(
+    transport: AsyncMock,
+) -> None:
+    """Tree/both follow-ups use change-aware wait_budget_ms with zero blind sleep; screenshot/launch keep bounded sleep."""
+    sleeps: list[float] = []
+    monotonic = [500.0]
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(round(seconds, 4))
+
+    provider = FakeProvider()
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=lambda: monotonic[0],
+        sleep=fake_sleep,
+    )
+    expires = round((NOW_SECONDS + 10.0) * 1000)
+
+    # 1) Direct get_app_state receives a monotonic deadline strictly earlier than command expiry.
+    await _send(bridge, "get_app_state", 1, expires_at_ms=expires, app=APP_ID, observation="tree")
+    s1 = _response(transport).result["state"]["state_id"]
+    direct_kwargs = provider.get_app_state_kwargs[-1]
+    assert direct_kwargs["previous_fingerprint"] is None
+    assert direct_kwargs["wait_budget_ms"] == 0
+    assert isinstance(direct_kwargs["deadline_monotonic"], float)
+    assert monotonic[0] < direct_kwargs["deadline_monotonic"] < monotonic[0] + 10.0
+
+    # 2) Default control follow-up passes pre-action fingerprint and default 450ms budget without blind sleep.
+    expected_fp = replace(STATE, app_id=APP_ID, state_id=s1).fingerprint
+    await _send(bridge, "click_element", 2, expires_at_ms=expires, app=APP_ID, state_id=s1, element_index=0)
+    default_kwargs = provider.get_app_state_kwargs[-1]
+    assert default_kwargs["previous_fingerprint"] == expected_fp
+    assert default_kwargs["wait_budget_ms"] == 450
+    assert isinstance(default_kwargs["deadline_monotonic"], float)
+    assert monotonic[0] < default_kwargs["deadline_monotonic"] < monotonic[0] + 10.0
+    assert sleeps == []
+
+    # 3) Explicit settle_ms overrides wait_budget_ms on tree/both without blind asyncio.sleep.
+    s2 = _response(transport).result["state"]["state_id"]
+    await _send(
+        bridge,
+        "click_element",
+        3,
+        expires_at_ms=expires,
+        app=APP_ID,
+        state_id=s2,
+        element_index=0,
+        observation="tree",
+        settle_ms=1500,
+    )
+    override_kwargs = provider.get_app_state_kwargs[-1]
+    assert override_kwargs["previous_fingerprint"] == expected_fp
+    assert override_kwargs["wait_budget_ms"] == 1500
+    assert sleeps == []
+
+    # 4) Explicit settle_ms=0 on tree sets wait_budget_ms=0.
+    s3 = _response(transport).result["state"]["state_id"]
+    await _send(
+        bridge,
+        "click_element",
+        4,
+        expires_at_ms=expires,
+        app=APP_ID,
+        state_id=s3,
+        element_index=0,
+        observation="tree",
+        settle_ms=0,
+    )
+    assert provider.get_app_state_kwargs[-1]["wait_budget_ms"] == 0
+    assert sleeps == []
+
+    # 5) observation="screenshot" keeps bounded sleep honoring settle_ms and passes previous_fingerprint=None.
+    await _send(
+        bridge,
+        "click",
+        5,
+        expires_at_ms=expires,
+        app=APP_ID,
+        state_id=s3,
+        x=10,
+        y=10,
+        observation="screenshot",
+        settle_ms=600,
+    )
+    assert sleeps == [0.6]
+    assert provider.get_app_state_kwargs[-1]["previous_fingerprint"] is None
+    assert provider.get_app_state_kwargs[-1]["wait_budget_ms"] == 0
+
+    # 6) launch_app has no pre-action state_id -> bounded sleep when settle_ms > 0.
+    sleeps.clear()
+    await _send(bridge, "launch_app", 6, expires_at_ms=expires, app=APP_ID, observation="tree", settle_ms=300)
+    assert sleeps == [0.3]
+    assert provider.get_app_state_kwargs[-1]["previous_fingerprint"] is None
+    assert provider.get_app_state_kwargs[-1]["wait_budget_ms"] == 0
+
+    # 7) Screenshot-only pre-action observation has no tree fingerprint -> bounded sleep even with observation="both".
+    sleeps.clear()
+    await _send(bridge, "screenshot", 7, expires_at_ms=expires, app=APP_ID, observation="screenshot")
+    s_shot = _response(transport).result["state"]["state_id"]
+    await _send(
+        bridge,
+        "click",
+        8,
+        expires_at_ms=expires,
+        app=APP_ID,
+        state_id=s_shot,
+        x=10,
+        y=10,
+        observation="both",
+        settle_ms=250,
+    )
+    assert sleeps == [0.25]
+    assert provider.get_app_state_kwargs[-1]["previous_fingerprint"] is None
+    assert provider.get_app_state_kwargs[-1]["wait_budget_ms"] == 0
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_change_aware_settle_ms_exits_early_with_mac_backend(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With tree observation, settle_ms=1500 exits immediately when the dialog appears at 80ms."""
+    now = [100.0]
+    ax_sleeps: list[float] = []
+    bridge_sleeps: list[float] = []
+
+    def fake_ax_sleep(seconds: float) -> None:
+        ax_sleeps.append(round(seconds, 4))
+        now[0] += seconds
+
+    async def fake_bridge_sleep(seconds: float) -> None:
+        bridge_sleeps.append(seconds)
+
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", fake_ax_sleep)
+    backend, services, _ = _fake_mac_backend()
+    services.attributes["dialog"] = {"role": "AXSheet", "title": "Confirm Export"}
+
+    class _DelayedDialogProvider(FakeProvider):
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            previous_fingerprint: str | None = None,
+            wait_budget_ms: int = 0,
+            deadline_monotonic: float | None = None,
+        ) -> AccessibilityState:
+            return backend.get_app_state(
+                app_id,
+                include_elements=include_elements,
+                previous_fingerprint=previous_fingerprint,
+                wait_budget_ms=wait_budget_ms,
+                deadline_monotonic=deadline_monotonic,
+            )
+
+        def click_element(self, *, app_id: str, state_id: str, element_index: int) -> None:
+            backend.click_element(app_id, state_id, element_index)
+            services.collection_count = 0
+
+            def open_dialog_on_third_walk(count: int) -> None:
+                if count == 3:
+                    services.attributes["window-1"]["children"] = UserList(["button", "password", "dialog"])
+
+            services.collection_hook = open_dialog_on_third_walk
+
+    bridge = DesktopBridge(
+        object(),
+        _DelayedDialogProvider(),
+        _policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=lambda: now[0],
+        sleep=fake_bridge_sleep,
+    )
+    expires = round((NOW_SECONDS + 10.0) * 1000)
+    await _send(bridge, "get_app_state", 1, expires_at_ms=expires, app=APP_ID, observation="tree")
+    state1 = _response(transport).result["state"]
+    button_ref = next(el["ref"] for el in state1["elements"] if el["role"] == "AXButton")
+
+    ax_sleeps.clear()
+    await _send(
+        bridge,
+        "click_element",
+        2,
+        expires_at_ms=expires,
+        app=APP_ID,
+        state_id=state1["state_id"],
+        element_ref=button_ref,
+        observation="tree",
+        settle_ms=1500,
+    )
+    resp = _response(transport)
+    assert resp.ok is True
+    assert any(el["role"] == "AXSheet" and el["name"] == "Confirm Export" for el in resp.result["state"]["elements"])
+    assert resp.result["state"]["stability"] == "stable"
+    assert bridge_sleeps == []
+    assert ax_sleeps == [0.04, 0.08, 0.04]
+    assert sum(ax_sleeps) < 0.25
     bridge.close()

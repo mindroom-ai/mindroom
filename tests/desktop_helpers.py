@@ -199,6 +199,7 @@ class FakeProvider:
     state_error_after: int | None = None
     state_count: int = 0
     include_elements_calls: list[bool] = field(default_factory=list)
+    get_app_state_kwargs: list[dict[str, object]] = field(default_factory=list)
     window_fallback_calls: list[tuple[str, bool]] = field(default_factory=list)
 
     def status(self) -> dict[str, object]:
@@ -222,10 +223,26 @@ class FakeProvider:
         """Record one exact allowlisted application launch."""
         self.calls.append(("launch_app", app_id))
 
-    def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
+    def get_app_state(
+        self,
+        app_id: str,
+        *,
+        include_elements: bool = True,
+        previous_fingerprint: str | None = None,
+        wait_budget_ms: int = 0,
+        deadline_monotonic: float | None = None,
+    ) -> AccessibilityState:
         """Return a fresh state or fail after the configured number of reads."""
         self.calls.append(("get_app_state", app_id))
         self.include_elements_calls.append(include_elements)
+        self.get_app_state_kwargs.append(
+            {
+                "include_elements": include_elements,
+                "previous_fingerprint": previous_fingerprint,
+                "wait_budget_ms": wait_budget_ms,
+                "deadline_monotonic": deadline_monotonic,
+            },
+        )
         if self.state_error_after is not None and self.state_count >= self.state_error_after:
             msg = "App state failed."
             raise AccessibilityError(msg)
