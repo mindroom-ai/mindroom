@@ -21,6 +21,7 @@ import pytest
 from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 
 from mindroom.desktop.accessibility import (
+    AccessibilityActionOutcomeUnknownError,
     AccessibilityElement,
     AccessibilityError,
     AccessibilityState,
@@ -1523,6 +1524,7 @@ async def test_list_apps_and_status_expose_only_coarse_local_authority(transport
         "control_lease_expires_at_ms": 20_000,
         "observation_modes": ["tree", "screenshot", "both", "none"],
         "max_settle_ms": 2000,
+        "batch_max_steps": 10,
         "durable_commands": True,
     }
 
@@ -3811,4 +3813,486 @@ async def test_launch_app_with_observation_none_invalidates_prior_state_id(
     assert _response(transport).ok is False
     assert "request get_app_state" in (_response(transport).error or "")
     assert [name for name, _ in provider.calls] == ["get_app_state", "screenshot", "launch_app"]
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_batch_executes_all_steps_with_single_follow_up_and_supports_observation_none(
+    transport: AsyncMock,
+) -> None:
+    """A valid batch runs steps in order, honors waits/settle, and captures at most one follow-up observation."""
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    provider = FakeProvider()
+    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS, sleep=fake_sleep)
+    await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
+    state = _response(transport).result["state"]
+    s1 = state["state_id"]
+    ref0 = state["elements"][0]["ref"]
+
+    calls_before = len(provider.calls)
+    await _send(
+        bridge,
+        "batch",
+        2,
+        app=APP_ID,
+        state_id=s1,
+        steps=[
+            {"action": "set_value", "element_ref": ref0, "value": "hello"},
+            {"action": "wait", "ms": 200},
+            {"action": "keypress", "element_ref": ref0, "keys": ["Return"]},
+        ],
+        settle_ms=300,
+    )
+    resp = _response(transport)
+    assert resp.ok is True
+    assert resp.result["action"] == "batch"
+    assert resp.result["action_completed"] is True
+    assert (resp.result["completed_steps"], resp.result["total_steps"]) == (3, 3)
+    assert resp.result["observation"] == {"mode": "both"}
+    assert resp.screenshot is not None
+    assert resp.result["state"]["state_id"] == "state-2"
+    assert sleeps == [0.2, 0.3]
+    assert provider.calls[calls_before:] == [
+        ("set_value", (APP_ID, s1, 0, "hello")),
+        ("keypress", (APP_ID, s1, ["return"], 0)),
+        ("get_app_state", APP_ID),
+        ("screenshot", (APP_ID, "state-2")),
+    ]
+
+    # observation="none" skips follow-up state and screenshot on full success.
+    calls_before = len(provider.calls)
+    await _send(
+        bridge,
+        "batch",
+        3,
+        app=APP_ID,
+        state_id=s1,
+        steps=[
+            {"action": "click_element", "element_ref": ref0},
+            {"action": "keypress", "keys": ["tab"]},
+        ],
+        observation="none",
+    )
+    none_resp = _response(transport)
+    assert (none_resp.ok, none_resp.screenshot, none_resp.result["observation"]) == (True, None, {"mode": "none"})
+    assert (
+        none_resp.result["action_completed"],
+        none_resp.result["completed_steps"],
+        none_resp.result["total_steps"],
+    ) == (
+        True,
+        2,
+        2,
+    )
+    assert "state" not in none_resp.result
+    assert provider.calls[calls_before:] == [
+        ("click_element", (APP_ID, s1, 0)),
+        ("keypress", (APP_ID, s1, ["tab"])),
+    ]
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_batch_fails_closed_before_step_zero_on_validation_resolution_or_ttl_errors(
+    transport: AsyncMock,
+) -> None:
+    """Invalid refs, unexpected top-level params, or excessive wait/settle durations fail before step 0 runs."""
+    provider = FakeProvider()
+    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+    await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
+    state = _response(transport).result["state"]
+    s1 = state["state_id"]
+    ref0 = state["elements"][0]["ref"]
+    calls_before = len(provider.calls)
+
+    for seq, params, pattern in (
+        (
+            2,
+            {
+                "app": APP_ID,
+                "state_id": s1,
+                "steps": [
+                    {"action": "click_element", "element_ref": ref0},
+                    {"action": "click_element", "element_ref": "bad-ref"},
+                ],
+            },
+            "reference",
+        ),
+        (
+            3,
+            {"app": APP_ID, "state_id": s1, "x": 10, "steps": [{"action": "click_element", "element_ref": ref0}]},
+            "Unexpected desktop parameters: x",
+        ),
+        (
+            4,
+            {
+                "app": APP_ID,
+                "state_id": s1,
+                "steps": [{"action": "wait", "ms": 2_000}, {"action": "wait", "ms": 1_100}],
+            },
+            "exceed 3000ms",
+        ),
+        (
+            5,
+            {
+                "app": APP_ID,
+                "state_id": s1,
+                "steps": [{"action": "wait", "ms": 700}],
+                "settle_ms": 400,
+            },
+            "remaining command lifetime",
+        ),
+    ):
+        await _send(bridge, "batch", seq, **params)
+        resp = _response(transport)
+        assert resp.ok is False
+        assert pattern in (resp.error or "")
+
+    # With a longer command TTL, sum(wait.ms) + settle_ms > MAX_BATCH_TOTAL_WAIT_MS still fails before step 0.
+    long_cmd = replace(
+        _command(
+            "batch",
+            request_id="batch-6",
+            sequence=6,
+            parameters={
+                "app": APP_ID,
+                "state_id": s1,
+                "steps": [{"action": "wait", "ms": 2_000}],
+                "settle_ms": 1_500,
+            },
+        ),
+        expires_at_ms=20_000,
+    )
+    await _handle(bridge, _event(long_cmd))
+    long_resp = _response(transport)
+    assert long_resp.ok is False
+    assert "exceed 3000ms" in (long_resp.error or "")
+
+    assert provider.calls[calls_before:] == []
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_batch_reports_step_zero_error_partial_with_fresh_state_and_unknown_outcomes(
+    transport: AsyncMock,
+) -> None:
+    """Batch reports exact completed_steps boundaries for step-0 safe errors, step>0 partial errors, and unknown outcomes."""
+
+    class _FaultyProvider(FakeProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_on: dict[str, Exception] = {}
+
+        def click_element(self, *, app_id: str, state_id: str, element_index: int) -> None:
+            if "click_element" in self.fail_on:
+                raise self.fail_on["click_element"]
+            super().click_element(app_id=app_id, state_id=state_id, element_index=element_index)
+
+        def click(self, **kwargs: object) -> None:
+            if "click" in self.fail_on:
+                raise self.fail_on["click"]
+            super().click(**kwargs)  # type: ignore[arg-type]
+
+        def keypress(self, **kwargs: object) -> None:
+            if "keypress" in self.fail_on:
+                raise self.fail_on["keypress"]
+            super().keypress(**kwargs)  # type: ignore[arg-type]
+
+    provider = _FaultyProvider()
+    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+    await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
+    state = _response(transport).result["state"]
+    s1 = state["state_id"]
+    ref0 = state["elements"][0]["ref"]
+
+    # 1. Step 0 safe error -> standard ok=False error response.
+    provider.fail_on = {"click_element": AccessibilityError("Element disabled.")}
+    await _send(
+        bridge,
+        "batch",
+        2,
+        app=APP_ID,
+        state_id=s1,
+        steps=[{"action": "click_element", "element_ref": ref0}, {"action": "keypress", "keys": ["return"]}],
+    )
+    resp0 = _response(transport)
+    assert resp0.ok is False
+    assert "Element disabled." in (resp0.error or "")
+
+    # 2. Step k > 0 safe error (even when observation="none"!) -> ok=True, action_outcome="partial" + fresh state & screenshot.
+    provider.fail_on = {"click": AccessibilityError("Accessibility state changed.")}
+    await _send(
+        bridge,
+        "batch",
+        3,
+        app=APP_ID,
+        state_id=s1,
+        observation="none",
+        steps=[
+            {"action": "click_element", "element_ref": ref0},
+            {"action": "click", "x": 100, "y": 200},
+            {"action": "keypress", "keys": ["return"]},
+        ],
+    )
+    partial_resp = _response(transport)
+    assert partial_resp.ok is True
+    assert partial_resp.result["action_completed"] is False
+    assert partial_resp.result["action_outcome"] == "partial"
+    assert (partial_resp.result["completed_steps"], partial_resp.result["total_steps"]) == (1, 3)
+    assert partial_resp.result["failed_step"] == {
+        "index": 1,
+        "action": "click",
+        "error": "Accessibility state changed.",
+    }
+    assert "1 of 3 steps" in str(partial_resp.result["warning"])
+    assert partial_resp.screenshot is not None
+    assert "state" in partial_resp.result
+
+    # 3. Step k > 0 indeterminate error (AccessibilityActionOutcomeUnknownError) -> action_outcome="unknown".
+    provider.fail_on = {"keypress": AccessibilityActionOutcomeUnknownError("Focus changed mid-keypress.")}
+    await _send(
+        bridge,
+        "batch",
+        4,
+        app=APP_ID,
+        state_id=s1,
+        steps=[
+            {"action": "click_element", "element_ref": ref0},
+            {"action": "keypress", "keys": ["return"]},
+            {"action": "wait", "ms": 50},
+        ],
+    )
+    unk_resp = _response(transport)
+    assert unk_resp.ok is True
+    assert unk_resp.result["action_outcome"] == "unknown"
+    assert (unk_resp.result["completed_steps"], unk_resp.result["total_steps"]) == (1, 3)
+    assert unk_resp.result["failed_step"] == {"index": 1, "action": "keypress"}
+    assert "Focus changed mid-keypress." in str(unk_resp.result["warning"])
+    assert unk_resp.screenshot is None
+
+    # 4. Step k unexpected Exception -> action_outcome="unknown" without leaking exception text.
+    provider.fail_on = {"click": RuntimeError("secret-internal-boom")}
+    await _send(
+        bridge,
+        "batch",
+        5,
+        app=APP_ID,
+        state_id=s1,
+        steps=[{"action": "click_element", "element_ref": ref0}, {"action": "click", "x": 10, "y": 10}],
+    )
+    boom_resp = _response(transport)
+    assert boom_resp.ok is True
+    assert boom_resp.result["action_outcome"] == "unknown"
+    assert (boom_resp.result["completed_steps"], boom_resp.result["total_steps"]) == (1, 2)
+    assert boom_resp.result["failed_step"] == {"index": 1, "action": "click"}
+    assert "secret-internal-boom" not in str(boom_resp.result["warning"])
+
+    # 5. Step 0 indeterminate error -> action_outcome="unknown" with completed_steps=0.
+    provider.fail_on = {"click_element": AccessibilityActionOutcomeUnknownError("AXPress error -25200.")}
+    await _send(
+        bridge,
+        "batch",
+        6,
+        app=APP_ID,
+        state_id=s1,
+        steps=[{"action": "click_element", "element_ref": ref0}, {"action": "wait", "ms": 50}],
+    )
+    unk0_resp = _response(transport)
+    assert unk0_resp.ok is True
+    assert unk0_resp.result["action_outcome"] == "unknown"
+    assert (unk0_resp.result["completed_steps"], unk0_resp.result["total_steps"]) == (0, 2)
+    assert unk0_resp.result["failed_step"] == {"index": 0, "action": "click_element"}
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_batch_rechecks_control_policy_app_scope_and_deadline_before_every_step(
+    transport: AsyncMock,
+) -> None:
+    """Mid-batch revocation, scope loss, or deadline expiry stops safely before dispatching the next step."""
+    now = [NOW_SECONDS]
+    on_sleep = []
+
+    async def fake_sleep(_seconds: float) -> None:
+        if on_sleep:
+            on_sleep.pop(0)()
+
+    provider = FakeProvider(running_apps=[DesktopApp(OTHER_APP_ID, "Terminal", True)])
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=True),
+        clock=lambda: now[0],
+        sleep=fake_sleep,
+    )
+    bridge.grant_local_control(computer=True)
+    await _send(bridge, "get_app_state", 1, app=OTHER_APP_ID, observation="tree")
+    state = _response(transport).result["state"]
+    s1 = state["state_id"]
+    ref0 = state["elements"][0]["ref"]
+
+    # 1. Revoking control during step 0 (wait) halts before step 1 and refuses follow-up observation of OTHER_APP_ID.
+    calls_before = len(provider.calls)
+    on_sleep.append(bridge.revoke_local_control)
+    await _send(
+        bridge,
+        "batch",
+        2,
+        app=OTHER_APP_ID,
+        state_id=s1,
+        steps=[{"action": "wait", "ms": 50}, {"action": "click_element", "element_ref": ref0}],
+    )
+    rev_resp = _response(transport)
+    assert (rev_resp.ok, rev_resp.result["action_outcome"], rev_resp.result["completed_steps"]) == (True, "partial", 1)
+    assert rev_resp.result["failed_step"]["index"] == 1
+    assert rev_resp.result["failed_step"]["action"] == "click_element"
+    assert rev_resp.screenshot is None
+    assert provider.calls[calls_before:] == []
+
+    # 2. Expiring command deadline during step 0 (wait) halts before step 1.
+    bridge.grant_local_control(computer=True)
+    calls_before = len(provider.calls)
+    on_sleep.append(lambda: now.__setitem__(0, NOW_SECONDS + 10.0))
+    await _send(
+        bridge,
+        "batch",
+        3,
+        app=OTHER_APP_ID,
+        state_id=s1,
+        steps=[{"action": "wait", "ms": 50}, {"action": "click_element", "element_ref": ref0}],
+    )
+    exp_resp = _response(transport)
+    assert (exp_resp.ok, exp_resp.result["action_outcome"], exp_resp.result["completed_steps"]) == (True, "partial", 1)
+    assert "expired" in str(exp_resp.result["failed_step"]["error"]).lower()
+    assert exp_resp.result["follow_up_state"] == "expired"
+    assert provider.calls[calls_before:] == []
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_batch_with_mac_backend_chains_set_value_then_keypress_and_blocks_post_mutation_click(
+    transport: AsyncMock,
+) -> None:
+    """With real MacAccessibilityBackend: set_value->keypress succeeds (targeted & untargeted), while set_value->click fails safely."""
+    backend, services, _ = _fake_mac_backend()
+    services.attributes["button"].update(role="AXSearchField", settable=True, value="")
+
+    class _MacBackedProvider(FakeProvider):
+        def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
+            self.calls.append(("get_app_state", app_id))
+            return backend.get_app_state(app_id, include_elements=include_elements)
+
+        def set_value(self, *, app_id: str, state_id: str, element_index: int, value: str) -> None:
+            backend.set_value(app_id, state_id, element_index, value)
+            super().set_value(app_id=app_id, state_id=state_id, element_index=element_index, value=value)
+
+        def keypress(
+            self,
+            *,
+            app_id: str,
+            state_id: str,
+            keys: list[str],
+            element_index: int | None = None,
+            allow_window_fallback: bool = False,
+        ) -> None:
+            target = (
+                backend.prepare_element_keypress(app_id, state_id, element_index)
+                if element_index is not None
+                else backend.prepare_keyboard(app_id, state_id, allow_window_fallback=allow_window_fallback)
+            )
+            target()
+            super().keypress(
+                app_id=app_id,
+                state_id=state_id,
+                keys=keys,
+                element_index=element_index,
+                allow_window_fallback=allow_window_fallback,
+            )
+
+        def click(
+            self,
+            *,
+            app_id: str,
+            state_id: str,
+            x: int,
+            y: int,
+            button: str,
+            allow_window_fallback: bool = False,
+        ) -> None:
+            backend.prepare_fallback(app_id, state_id, allow_window_fallback=allow_window_fallback)
+            super().click(
+                app_id=app_id,
+                state_id=state_id,
+                x=x,
+                y=y,
+                button=button,
+                allow_window_fallback=allow_window_fallback,
+            )
+
+    provider = _MacBackedProvider()
+    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+
+    # 1. set_value -> element-targeted keypress on same field succeeds.
+    await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
+    state1 = _response(transport).result["state"]
+    field_ref1 = next(el["ref"] for el in state1["elements"] if el["role"] == "AXSearchField")
+    await _send(
+        bridge,
+        "batch",
+        2,
+        app=APP_ID,
+        state_id=state1["state_id"],
+        observation="tree",
+        steps=[
+            {"action": "set_value", "element_ref": field_ref1, "value": "first query"},
+            {"action": "keypress", "element_ref": field_ref1, "keys": ["return"]},
+        ],
+    )
+    resp1 = _response(transport)
+    assert (resp1.ok, resp1.result["action_completed"], resp1.result["completed_steps"]) == (True, True, 2)
+    assert services.focused_element == "button"
+
+    # 2. set_value -> untargeted keypress succeeds via prior_mutated window binding.
+    state2 = resp1.result["state"]
+    field_ref2 = next(el["ref"] for el in state2["elements"] if el["role"] == "AXSearchField")
+    await _send(
+        bridge,
+        "batch",
+        3,
+        app=APP_ID,
+        state_id=state2["state_id"],
+        observation="tree",
+        steps=[
+            {"action": "set_value", "element_ref": field_ref2, "value": "second query"},
+            {"action": "keypress", "keys": ["return"]},
+        ],
+    )
+    resp2 = _response(transport)
+    assert (resp2.ok, resp2.result["action_completed"], resp2.result["completed_steps"]) == (True, True, 2)
+
+    # 3. set_value -> coordinate click fails safely at step 1 because coordinate steps never relax _fresh_state.
+    state3 = resp2.result["state"]
+    field_ref3 = next(el["ref"] for el in state3["elements"] if el["role"] == "AXSearchField")
+    await _send(
+        bridge,
+        "batch",
+        4,
+        app=APP_ID,
+        state_id=state3["state_id"],
+        observation="tree",
+        steps=[
+            {"action": "set_value", "element_ref": field_ref3, "value": "third query"},
+            {"action": "click", "x": 100, "y": 100},
+        ],
+    )
+    resp3 = _response(transport)
+    assert (resp3.ok, resp3.result["action_completed"], resp3.result["action_outcome"]) == (True, False, "partial")
+    assert (resp3.result["completed_steps"], resp3.result["total_steps"]) == (1, 2)
+    assert resp3.result["failed_step"]["index"] == 1
+    assert "Accessibility state changed" in str(resp3.result["failed_step"]["error"])
+    assert resp3.result["state"]["state_id"] != state3["state_id"]
     bridge.close()
