@@ -855,7 +855,8 @@ def test_desktop_exposes_folder_actions_and_separate_run_desktop_shell_tool() ->
     assert (control_fn.offer_background_after, control_fn.offer_output_path) == (False, False)
     assert read_fn.parameters["required"] == ["action"]
     assert control_fn.parameters["required"] == ["action", "app"]
-    assert len(properties) == 8
+    assert len(properties) == 9
+    assert (properties["full_state"]["type"], properties["full_state"]["default"]) == ("boolean", False)
     assert len(control_properties) == 21
     assert properties["observation"]["enum"] == ["tree", "screenshot", "both"]
     assert control_properties["observation"]["enum"] == ["none", "tree", "screenshot", "both"]
@@ -877,6 +878,9 @@ def test_desktop_exposes_folder_actions_and_separate_run_desktop_shell_tool() ->
     assert "check_shell" not in read_desc
     assert "kill_shell" not in read_desc
     assert "gui_mode (observe_only/control) covers app control only" in read_desc
+    assert "base_state_id" in read_desc
+    assert "full_state=true" in read_desc
+    assert "base_state_id" in control_desc
 
     shell_fn = toolkit_offers(DesktopTools(), "run_desktop_shell")
     shell_schema = shell_fn.parameters
@@ -1929,3 +1933,56 @@ async def test_observation_none_settle_ms_validation_wire_omission_and_legacy_co
 
     assert json.loads((await click(observation="both")).content)["status"] == "partial"
     assert json.loads((await click(observation="none")).content)["status"] == "partial"
+
+
+@pytest.mark.asyncio
+async def test_get_app_state_threads_full_state_and_rejects_other_actions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """full_state=True forwards on get_app_state, omits by default, and fails before delivery elsewhere."""
+    responses = iter(
+        [
+            DesktopResponse(
+                "r1",
+                "s",
+                True,
+                result={"observation": {"mode": "tree"}, "state": {"state_id": "s1", "elements": []}},
+            ),
+            DesktopResponse(
+                "r2",
+                "s",
+                True,
+                result={"observation": {"mode": "tree"}, "state": {"state_id": "s2", "elements": []}},
+            ),
+        ],
+    )
+    request = AsyncMock(side_effect=lambda *_args, **_kwargs: next(responses))
+    monkeypatch.setattr(
+        "mindroom.custom_tools.desktop.get_tool_runtime_context",
+        lambda: SimpleNamespace(requester_id="@alice:example.org", agent_name="computer", client=object()),
+    )
+    monkeypatch.setattr(
+        "mindroom.custom_tools.desktop.desktop_response_router",
+        lambda _client: SimpleNamespace(request=request),
+    )
+    tool = _configured_tool(monkeypatch)
+
+    default_res = await tool.desktop_read("get_app_state", app="com.example.Editor", observation="tree")
+    assert json.loads(default_res.content)["status"] == "ok"
+    assert request.await_args_list[0].args[1].parameters == {"app": "com.example.Editor", "observation": "tree"}
+
+    full_res = await tool.desktop_read("get_app_state", app="com.example.Editor", observation="tree", full_state=True)
+    assert json.loads(full_res.content)["status"] == "ok"
+    assert request.await_args_list[1].args[1].parameters == {
+        "app": "com.example.Editor",
+        "observation": "tree",
+        "full_state": True,
+    }
+
+    for action, kwargs in (
+        ("screenshot", {"app": "com.example.Editor", "full_state": True}),
+        ("list_apps", {"full_state": True}),
+        ("read_file", {"root_id": "r", "path": "a.txt", "full_state": True}),
+        ("get_app_state", {"app": "com.example.Editor", "full_state": "yes"}),
+    ):
+        err = await tool.desktop_read(action, **kwargs)  # type: ignore[arg-type]
+        assert json.loads(err.content)["status"] == "error"
+    assert request.await_count == 2
