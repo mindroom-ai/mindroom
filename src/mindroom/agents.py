@@ -188,6 +188,16 @@ class _ToolkitEntry:
 
 
 @dataclass(frozen=True)
+class _PromptToolCapabilities:
+    """Which optional instructions match the tool surface the agent can use."""
+
+    output_redirect: bool = False
+    skill_authoring: bool = False
+    egress_credentials: bool = False
+    temporary_secrets: bool = False
+
+
+@dataclass(frozen=True)
 class _AgentToolAssembly:
     """Toolkits and dynamic-tool visibility assembled for one agent instance."""
 
@@ -200,8 +210,7 @@ class _AgentToolAssembly:
     worker_routed_tool_names: tuple[str, ...]
     cli_deferred: tuple[DeferredAgentToolkit, ...]
     named_workers: bool
-    supports_output_redirect: bool
-    supports_workspace_skill_authoring: bool
+    prompt_tools: _PromptToolCapabilities
     # The tool-call policy the loop runs around every call, the hook bridge; a browser's computer announcement is
     # its functions' own.
     tool_middleware: tuple[ToolMiddleware, ...]
@@ -1115,8 +1124,8 @@ def _prompt_tool_capabilities(
     portable_deferred_tools: bool,
     narrowed_tools: tuple[str, ...] | None,
     supports_native_tool_approval: bool,
-) -> tuple[bool, bool]:
-    """Return ``(supports_output_redirect, supports_workspace_skill_authoring)`` for the final offered surface."""
+) -> _PromptToolCapabilities:
+    """Return the optional prompt capabilities of the final offered surface."""
 
     def deferred_entry_offers(entry: EffectiveToolConfig, *, function_name: str | None = None) -> bool:
         """Return whether a CLI-deferred entry offers ``function_name``, or any workspace writer when omitted."""
@@ -1166,7 +1175,15 @@ def _prompt_tool_capabilities(
     supports_output_redirect = any(_function_accepts_output_path(function) for function in discoverable) or any(
         name not in _NO_OUTPUT_REDIRECT_TOOLKITS for name in deferred_configs
     )
-    return supports_output_redirect, not has_skill_manage and has_workspace_skill_writer
+    discoverable_toolkits = {function.registered_toolkit for function in discoverable}
+    # The shell toolkit exposes only command functions, which receive both kinds of secrets.
+    has_shell = "shell" in discoverable_toolkits
+    return _PromptToolCapabilities(
+        output_redirect=supports_output_redirect,
+        skill_authoring=not has_skill_manage and has_workspace_skill_writer,
+        egress_credentials=has_shell and "egress_credentials" in discoverable_toolkits,
+        temporary_secrets=has_shell and "temporary_secrets" in discoverable_toolkits,
+    )
 
 
 def _agent_create_timing(label: str, **event_data: object) -> AbstractContextManager[None]:
@@ -1588,8 +1605,8 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         cli_deferred.append(
             DeferredAgentToolkit(deferred_entry.name, metadata.description if metadata else "", materialize),
         )
-    supports_output_redirect, supports_workspace_skill_authoring = (
-        (False, False)
+    prompt_tools = (
+        _PromptToolCapabilities()
         if sandboxed
         else _prompt_tool_capabilities(
             offered,
@@ -1623,8 +1640,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
                 and named_workers_refusal(target.routing_agent_name, config, runtime_paths) is None
             )
         ),
-        supports_output_redirect=supports_output_redirect,
-        supports_workspace_skill_authoring=supports_workspace_skill_authoring,
+        prompt_tools=prompt_tools,
         local_tool_names=tuple(local_tool_names),
         worker_routed_tool_names=tuple(worker_routed_tool_names),
         tool_middleware=(hook_middleware,),
@@ -1801,16 +1817,11 @@ def _build_agent_instructions(
     disable_runtime_capabilities: bool,
     native_deferred_tool_names: tuple[str, ...],
     portable_deferred_toolkits: Sequence[DeferredToolkit],
-    output_redirect: bool,
-    skill_authoring: bool,
+    prompt_tools: _PromptToolCapabilities,
+    allow_skill_authoring: bool,
+    agent_mode: AgentMode,
 ) -> list[str]:
-    """Accumulate the configured and runtime instruction blocks for one agent instance.
-
-    ``output_redirect`` adds ``OUTPUT_REDIRECT_PROMPT`` when offered or deferred tools accept ``mindroom_output_path``
-    and the prompt is non-empty;
-    ``skill_authoring`` adds ``WORKSPACE_SKILL_AUTHORING_PROMPT`` when workspace writers are offered without
-    ``skill_manage``.
-    """
+    """Accumulate the configured and runtime instruction blocks for one agent instance."""
     instructions = [*configured_instructions, *skill_instructions]
     if native_deferred_tool_names:
         # Compact discovery guidance for provider-native deferred tools.
@@ -1830,11 +1841,20 @@ def _build_agent_instructions(
         instructions.extend(
             prompt_text
             for name, enabled in (
-                ("OUTPUT_REDIRECT_PROMPT", output_redirect),
-                ("WORKSPACE_SKILL_AUTHORING_PROMPT", skill_authoring),
+                ("OUTPUT_REDIRECT_PROMPT", prompt_tools.output_redirect),
+                ("WORKSPACE_SKILL_AUTHORING_PROMPT", allow_skill_authoring and prompt_tools.skill_authoring),
             )
             if enabled and (prompt_text := config.get_prompt(name)).strip()
         )
+
+    if agent_mode == "standard" and not disable_runtime_capabilities:
+        prompt_name = {
+            (True, True): "SECRET_TOOLS_PROMPT",
+            (True, False): "EGRESS_CREDENTIALS_PROMPT",
+            (False, True): "TEMPORARY_SECRETS_PROMPT",
+        }.get((prompt_tools.egress_credentials, prompt_tools.temporary_secrets))
+        if prompt_name is not None and (prompt_text := config.get_prompt(prompt_name)).strip():
+            instructions.append(prompt_text)
 
     file_mode_knowledge_instruction = (
         None
@@ -2369,8 +2389,9 @@ def create_agent(
         disable_runtime_capabilities=disable_runtime_capabilities,
         native_deferred_tool_names=() if portable_deferred_tools else tool_assembly.deferred_tool_names,
         portable_deferred_toolkits=tool_assembly.deferred_toolkits if portable_deferred_tools else (),
-        output_redirect=tool_assembly.supports_output_redirect,
-        skill_authoring=persona is None and tool_names is None and tool_assembly.supports_workspace_skill_authoring,
+        prompt_tools=tool_assembly.prompt_tools,
+        allow_skill_authoring=persona is None and tool_names is None,
+        agent_mode=agent_mode,
     )
 
     toolkits = tool_assembly.toolkits
