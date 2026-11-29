@@ -1,11 +1,12 @@
 """Forming a team from one Matrix turn: who was asked, who is eligible, and in which mode the team works.
 
-Team formation is pure policy over mentions, thread history, the room's responders the sender may see, and configured
+Team formation is pure policy over mentions, the room's responders the sender may see, and configured
 access; only the execution-time mode choice for an ad hoc team asks a model.
 """
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Literal
@@ -16,6 +17,8 @@ from mindroom.agent_loop.helper import complete_prompt
 from mindroom.agent_policy import unsupported_team_agent_message
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.helper_usage import record_system_usage
+from mindroom.judgment.evaluator import create_choice_evaluator
+from mindroom.judgment.state import ChoiceQuestion, JudgmentMessage, fit_judgment_request
 from mindroom.logging_config import get_logger
 from mindroom.providers import registry as provider_registry
 from mindroom.teams.spec import TeamMode
@@ -45,7 +48,6 @@ class TeamIntent(str, Enum):
 
     EXPLICIT_MEMBERS = "explicit_members"
     CONFIGURED_TEAM = "configured_team"
-    IMPLICIT_THREAD_TEAM = "implicit_thread_team"
     DM_AUTO_TEAM = "dm_auto_team"
 
 
@@ -151,33 +153,63 @@ async def select_ad_hoc_team_mode(
     member_names: Sequence[str],
     config: Config,
     runtime_paths: RuntimePaths,
+    *,
+    fallback_mode: TeamMode = TeamMode.COLLABORATE,
 ) -> TeamMode:
-    """Ask the default model whether an ad hoc team of ``member_names`` should coordinate or collaborate on ``message``.
+    """Refine an ad hoc team's mode at execution time, keeping the provisional mode if judgment fails."""
+    settings = config.router.judgment
+    if settings is not None:
+        question = ChoiceQuestion(
+            id="team_mode",
+            instructions="Choose how the listed agents should work together on the user's request.",
+            options=(
+                ("coordinate", "Delegate distinct tasks to the right specialists and synthesize their results."),
+                ("collaborate", "Have all members work on the same task, bringing their perspectives together."),
+            ),
+        )
+        request = fit_judgment_request(
+            question,
+            (),
+            JudgmentMessage("user", message),
+            instructions=f"Team members: {', '.join(member_names)}",
+            max_context_messages=1,
+        )
+        evaluate = create_choice_evaluator(
+            settings,
+            config,
+            runtime_paths,
+            owner=f"{runtime_paths.storage_root}:team_mode",
+            question_id=question.id,
+        )
+        if request is not None and evaluate is not None:
+            result = await evaluate(request)
+            if result.failure is None and result.decision is not None:
+                return TeamMode(result.decision.option)
+        return fallback_mode
 
-    Team formation itself is pure; this refinement runs only where the team response executes. A failed call or an
-    answer outside the schema collaborates.
-    """
     prompt = config.render_prompt(
         "TEAM_MODE_SELECTION_PROMPT_TEMPLATE",
         message=message,
         agent_names=", ".join(member_names),
     )
-
     try:
-        result = await complete_prompt(
-            provider_registry.build_model_provider(config, runtime_paths, "default"),
-            prompt,
-            instructions=["Determine team mode"],
-            schema=_TeamModeDecision,
+        result = await asyncio.wait_for(
+            complete_prompt(
+                provider_registry.build_model_provider(config, runtime_paths, config.router.model),
+                prompt,
+                instructions=["Determine team mode"],
+                schema=_TeamModeDecision,
+            ),
+            timeout=5.0,
         )
         await record_system_usage(result.usage, runtime_paths=runtime_paths, kind="team_mode")
-    except Exception as e:
-        logger.warning("team_mode_decision_failed", error=str(e))
-        return TeamMode.COLLABORATE
+    except Exception as error:
+        logger.warning("team_mode_decision_failed", error_type=type(error).__name__)
+        return fallback_mode
     decision = result.content
     if not isinstance(decision, _TeamModeDecision):
         logger.debug("team_mode_decision_unexpected_type", response_type=type(decision).__name__)
-        return TeamMode.COLLABORATE
+        return fallback_mode
     logger.info("team_mode_decided", mode=decision.mode, reasoning=decision.reasoning)
     return TeamMode(decision.mode)
 
@@ -209,8 +241,6 @@ def resolve_team_materializable_agent_names(
 
 def decide_team_formation(
     tagged_agents: list[MatrixID],
-    agents_in_thread: list[MatrixID],
-    all_mentioned_in_thread: list[MatrixID],
     runtime_paths: RuntimePaths,
     config: Config,
     *,
@@ -224,13 +254,11 @@ def decide_team_formation(
     ``available_responders_in_room`` are the room's responders the sender may see and ``materializable_agent_names``
     the live agents that can answer now, when known; explicitly tagged requester-private agents may join. A team
     carries a heuristic provisional mode: COORDINATE when agents are explicitly tagged (they likely have different
-    roles), COLLABORATE when agents come from thread history (likely discussing the same topic). The execution layer
+    roles), COLLABORATE when a DM starts a team. The execution layer
     may refine it with ``select_ad_hoc_team_mode``.
     """
     team_request = _select_team_request(
         tagged_agents,
-        all_mentioned_in_thread,
-        agents_in_thread,
         config,
         runtime_paths,
         is_dm_room=is_dm_room,
@@ -294,8 +322,6 @@ def _normalize_team_request_members(
 
 def _select_team_request(
     tagged_agents: list[MatrixID],
-    all_mentioned_in_thread: list[MatrixID],
-    agents_in_thread: list[MatrixID],
     config: Config,
     runtime_paths: RuntimePaths,
     *,
@@ -305,20 +331,13 @@ def _select_team_request(
 ) -> _SelectedTeamRequest | None:
     """Return the normalized team request implied by one message context, or None when it implies no team.
 
-    One tagged agent answers alone; with none tagged, the thread's agents or a DM room's responders may form a team.
+    One tagged agent answers alone; with none tagged, only an unthreaded DM can form a team by default.
     """
     tagged_members = _normalize_team_request_members(tagged_agents, config, runtime_paths)
     if len(tagged_members) > 1:
         return _requested_team("tagged_agents", TeamIntent.EXPLICIT_MEMBERS, tagged_members)
     if tagged_members:
         return None
-    for trigger, thread_agents in (
-        ("previously_mentioned_agents", all_mentioned_in_thread),
-        ("thread_agents", agents_in_thread),
-    ):
-        thread_members = _normalize_team_request_members(thread_agents, config, runtime_paths)
-        if len(thread_members) > 1:
-            return _requested_team(trigger, TeamIntent.IMPLICIT_THREAD_TEAM, thread_members)
     if not is_dm_room or is_thread:
         return None
     responders = _normalize_team_request_members(available_responders_in_room, config, runtime_paths)

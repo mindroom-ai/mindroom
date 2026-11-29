@@ -1,4 +1,4 @@
-"""Optional probability-backend selection over the router's already eligible responders."""
+"""Judgment over the router's already eligible responders."""
 
 from __future__ import annotations
 
@@ -6,9 +6,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from mindroom.agent_descriptions import describe_agent
+from mindroom.config.judgment import LLMJudgmentConfig
+from mindroom.constants import ROUTER_AGENT_NAME
+from mindroom.entity_resolution import entity_identity_registry
 from mindroom.judgment.conversation import message_judgment_text
 from mindroom.judgment.evaluator import create_choice_evaluator
 from mindroom.judgment.state import ChoiceQuestion, JudgmentMessage, fit_judgment_request
+from mindroom.thread_utils import thread_participation_messages, thread_reply_team_members
 from mindroom.tool_system.plugins import config_plugins
 
 if TYPE_CHECKING:
@@ -23,7 +27,8 @@ if TYPE_CHECKING:
 class ResponderSelection:
     """An accepted selection, including an explicit no-fit outcome."""
 
-    entity_name: str | None
+    entity_name: str | None = None
+    team_members: tuple[str, ...] = ()
 
 
 async def judge_responder(
@@ -71,6 +76,7 @@ async def judge_responder(
         return None
     evaluate = create_choice_evaluator(
         settings,
+        config,
         runtime_paths,
         owner=f"{runtime_paths.storage_root}:router",
         question_id=question.id,
@@ -84,3 +90,100 @@ async def judge_responder(
         return ResponderSelection(None)
     name = choices.get(result.decision.option)
     return ResponderSelection(name) if name is not None else None
+
+
+async def judge_thread_responder(
+    message: str,
+    candidates: Sequence[str],
+    last_responder: str | None,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    thread_history: Sequence[ResolvedVisibleMessage],
+    *,
+    room_id: str | None = None,
+) -> ResponderSelection:
+    """Choose a solo or joint reply in a multi-agent thread; history precedes the current request."""
+    team_members = tuple(name for name in candidates if name in config.agents)
+    team = ResponderSelection(team_members=team_members) if len(team_members) >= 2 else None
+    fallback = (
+        team
+        if last_responder == "team" and team is not None
+        else ResponderSelection(
+            last_responder if last_responder in candidates else (candidates[-1] if candidates else None),
+        )
+    )
+    if not 2 <= len(candidates) <= 255 - (team is not None):
+        return fallback
+    choices = {f"candidate_{index}": name for index, name in enumerate(candidates)}
+    tools = config_plugins(config, runtime_paths).tools
+    options = [
+        (key, f"Only agent {name} replies. {describe_agent(name, config, tools)}") for key, name in choices.items()
+    ]
+    if team is not None:
+        options.append(
+            (
+                "team",
+                "Both/all participating agents reply together as a team. Choose when the user asks what multiple agents "
+                "think or recommend ('what do you both think/recommend'), assigns tasks to multiple agents in one message, "
+                "or asks a follow-up to a joint comparison that needs multiple domains.",
+            ),
+        )
+    question = ChoiceQuestion(
+        id="thread_responder",
+        instructions=(
+            "Decide who should answer the user's latest message in this multi-agent thread: "
+            "one specific participating agent, or the participating agents together as a team."
+        ),
+        options=tuple(options),
+    )
+    last_label = "team" if last_responder == "team" else (f"agent {last_responder}" if last_responder else "none")
+    guidance = (
+        f"The most recent reply came from: {last_label}. "
+        "If the user addresses a specific agent by name, pick that agent. "
+        "If the user asks for one agent's domain or action alone, pick only that agent. "
+        "If the user sends a brief direct follow-up ('yes', 'do it', 'why?', 'does that include X?'), keep the most recent responder. "
+        "Pick team when the user asks for both/all agents' views or recommendations, asks multiple agents to work together, "
+        "or continues a multi-agent comparison."
+    )
+    registry = entity_identity_registry(config, runtime_paths)
+    history: list[JudgmentMessage] = []
+    for item in list(thread_participation_messages(thread_history, room_id))[-6:]:
+        name = registry.current_entity_name_for_user_id(item.sender)
+        text = message_judgment_text(item)
+        if text is None or name == ROUTER_AGENT_NAME:
+            continue
+        if name is None:
+            history.append(JudgmentMessage("user", f"[user] {text}"))
+        else:
+            label = "team" if thread_reply_team_members(item, config) else name
+            history.append(JudgmentMessage("assistant", f"[{label}] {text}"))
+    request = fit_judgment_request(
+        question,
+        history,
+        JudgmentMessage("user", f"[user] {message}"),
+        instructions=guidance,
+        max_context_messages=6,
+    )
+    if request is None:
+        return fallback
+    settings = config.router.judgment or LLMJudgmentConfig(
+        provider="llm",
+        model=config.router.model,
+        timeout_seconds=5.0,
+    )
+    evaluate = create_choice_evaluator(
+        settings,
+        config,
+        runtime_paths,
+        owner=f"{runtime_paths.storage_root}:router",
+        question_id=question.id,
+    )
+    if evaluate is None:
+        return fallback
+    result = await evaluate(request)
+    if result.failure is not None or result.decision is None:
+        return fallback
+    if result.decision.option == "team" and team is not None:
+        return team
+    name = choices.get(result.decision.option)
+    return ResponderSelection(name) if name is not None else fallback

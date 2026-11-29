@@ -40,7 +40,7 @@ from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.message_target import MessageTarget
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, ThreadTagRecord, ThreadTagsError, ThreadTagsState
-from mindroom.thread_utils import get_all_mentioned_agents_in_thread
+from mindroom.thread_utils import history_mentioned_user_ids
 from mindroom.tool_system.events import (
     ToolTraceEntry,
     body_without_tool_markers,
@@ -653,7 +653,12 @@ async def test_moved_message_mentions_whom_its_original_did(tmp_path: Path, case
     names = {user_id: name for name, user_id in move.ids.items()}
 
     def mentioned(messages: list[ResolvedVisibleMessage]) -> list[str]:
-        return [names[agent.full_id] for agent in get_all_mentioned_agents_in_thread(messages, config, runtime_paths)]
+        return [
+            names[user_id]
+            for message in messages
+            for user_id in history_mentioned_user_ids(message.content, config, runtime_paths)
+            if user_id in names
+        ]
 
     async def moved(messages: list[ResolvedVisibleMessage]) -> list[ResolvedVisibleMessage]:
         with _matrix(move, messages) as mocks:

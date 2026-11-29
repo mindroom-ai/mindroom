@@ -1051,7 +1051,10 @@ class TestAgentBot(AgentBotTestBase):
         with (
             patch.object(bot._turn_dispatcher, "_prepare_dispatch", new=AsyncMock(return_value=dispatch)),
             patch.object(bot._turn_dispatcher, "_execute_response_action", new=AsyncMock()) as respond,
-            patch("mindroom.turns.dispatch.execute_router_relay", new=AsyncMock(return_value=True)) as relay,
+            patch(
+                "mindroom.turns.dispatch.execute_router_relay",
+                new=AsyncMock(return_value=ResponseAction(kind="individual")),
+            ) as relay,
             patch("mindroom.turns.dispatch.maybe_generate_prompt_summary", new=AsyncMock()) as summary,
         ):
             await dispatch_test_turn(bot._turn_dispatcher, room, event, event.sender)
@@ -2265,6 +2268,7 @@ class TestAgentBot(AgentBotTestBase):
             action.form_team.eligible_member_names,
             bot._turn_ingress.deps.runtime.config,
             bot._turn_ingress.deps.runtime_paths,
+            fallback_mode=action.form_team.mode,
         )
         assert mock_generate_team_response.await_count == 1
         assert mock_generate_team_response.await_args.kwargs["team_mode"] == "coordinate"

@@ -42,7 +42,7 @@ from mindroom.router.relay import execute_router_relay
 from mindroom.routing import ResponderSelection, suggest_responder_for_message
 from mindroom.teams.formation import TeamOutcome, TeamResolution
 from mindroom.thread_utils import AgentResponseDecision
-from mindroom.turn_policy import PreparedDispatch, TurnPolicy, _ResponderAvailability
+from mindroom.turn_policy import PreparedDispatch, ResponseAction, TurnPolicy, _ResponderAvailability
 from mindroom.turn_record import TurnRecord
 from tests.access_schema_support import with_current_room_member_access
 from tests.authorization_helpers import (
@@ -342,7 +342,7 @@ def _router_readiness_event(event_id: str) -> nio.RoomMessageText:
     )
 
 
-def _router_relay(router_bot: AgentBot, room: nio.MatrixRoom, event_id: str) -> Awaitable[bool]:
+def _router_relay(router_bot: AgentBot, room: nio.MatrixRoom, event_id: str) -> Awaitable[ResponseAction | None]:
     return execute_router_relay(
         router_bot._turn_dispatcher.deps,
         room,
@@ -775,7 +775,7 @@ class TestRoutingRegression:
 
         answers_itself = await _router_relay(healthy_bot, room, "$routes-to-itself")
 
-        assert answers_itself is True
+        assert answers_itself == ResponseAction(kind="individual")
         healthy_bot.client.room_send.assert_not_awaited()
         assert not await healthy_bot._turn_store.is_handled(room.room_id, "$routes-to-itself")
 
@@ -797,7 +797,7 @@ class TestRoutingRegression:
 
         visible_responses = router_bot._turn_dispatcher.deps.visible_responses
         with patch.object(visible_responses, "settle_source_events_ignored", AsyncMock()) as settle:
-            assert await _router_relay(router_bot, room, "$lost-the-room") is False
+            assert await _router_relay(router_bot, room, "$lost-the-room") is None
 
         router_bot.client.room_send.assert_not_awaited()
         assert settle.await_args.args[0].source_event_ids == ("$lost-the-room",)
@@ -821,7 +821,7 @@ class TestRoutingRegression:
 
         visible_responses = healthy_bot._turn_dispatcher.deps.visible_responses
         with patch.object(visible_responses, "settle_source_events_ignored", AsyncMock()) as settle:
-            assert await _router_relay(healthy_bot, room, "$lost-before-answering") is False
+            assert await _router_relay(healthy_bot, room, "$lost-before-answering") is None
 
         healthy_bot.client.room_send.assert_not_awaited()
         assert settle.await_args.args[0].source_event_ids == ("$lost-before-answering",)
@@ -871,7 +871,7 @@ class TestRoutingRegression:
             end=None,
         )
 
-        assert await _router_relay(router_bot, room, "$crash-after-send") is False
+        assert await _router_relay(router_bot, room, "$crash-after-send") is None
 
         # Exactly one route: the replay sent nothing and selected nobody new.
         router_bot.client.room_send.assert_awaited_once()
@@ -934,7 +934,7 @@ class TestRoutingRegression:
             handled_turn=batch,
         )
 
-        assert routed is False
+        assert routed is None
         route = router_bot.client.room_send.await_args.kwargs["content"][ROUTE_EVENT_TYPE]
         assert route["event_ids"] == ["$first", "$second"]
         record = await turn_store.get_turn_record("$second")
@@ -966,7 +966,8 @@ class TestRoutingRegression:
             ),
         )
 
-        assert await _router_relay(healthy_bot, room, "$answering-itself") is still_steward
+        expected = ResponseAction(kind="individual") if still_steward else None
+        assert await _router_relay(healthy_bot, room, "$answering-itself") == expected
 
         mock_suggest_responder.assert_not_awaited()
         healthy_bot.client.room_send.assert_not_awaited()

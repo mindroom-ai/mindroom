@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.ai_run_metadata import build_ai_run_metadata_content
 from mindroom.budgets.pricing import model_prices
+from mindroom.constants import TEAM_MEMBERS_CONTENT_KEY
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.llm.events import TextDelta, ToolCompleted, ToolStarted
 from mindroom.llm.runs import RunStatus, TeamRunRecord, run_tool_executions
@@ -194,7 +195,7 @@ class TeamAttempt:
             tool_count=len(run_tool_executions(record)),
             prepared_history=self.prepared_history,
             error_info=error_info,
-        )
+        ) | {TEAM_MEMBERS_CONTENT_KEY: list(self.members.requested_agent_names)}
 
 
 __all__ = ["TeamAttempt"]

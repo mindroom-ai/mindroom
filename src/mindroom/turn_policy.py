@@ -43,7 +43,6 @@ from mindroom.thread_utils import (
     check_agent_mentioned,
     decide_agent_response,
     get_agents_in_thread,
-    get_all_mentioned_agents_in_thread,
     has_multiple_non_agent_users_in_thread,
     thread_requires_explicit_agent_targeting,
 )
@@ -274,7 +273,20 @@ class TurnPolicy:
             raise ReplyMembershipPendingError
         return self._filter_materializable_responders(candidates.allowed, availability)
 
-    def _response_owner_for_team_resolution(
+    def resolve_routed_team(self, members: list[MatrixID], responder_pool: list[MatrixID]) -> TeamResolution:
+        """Resolve a steward-selected team using the same membership rules as explicit team mentions."""
+        resolution = decide_team_formation(
+            members,
+            self.deps.runtime_paths,
+            self.deps.runtime.config,
+            is_dm_room=False,
+            is_thread=True,
+            available_responders_in_room=responder_pool,
+            materializable_agent_names=self._responder_availability().materializable_agent_names,
+        )
+        return replace(resolution, mode=TeamMode.COLLABORATE) if resolution.outcome is TeamOutcome.TEAM else resolution
+
+    def response_owner_for_team_resolution(
         self,
         form_team: TeamResolution,
         responder_pool: list[MatrixID],
@@ -369,10 +381,10 @@ class TurnPolicy:
             member.full_id in pending_ids for member in form_team.eligible_members
         ):
             raise ReplyMembershipPendingError
-        response_owner = self._response_owner_for_team_resolution(form_team, responder_pool)
+        response_owner = self.response_owner_for_team_resolution(form_team, responder_pool)
         if pending_ids:
             resolved_pool = [responder for responder in responder_pool if responder.full_id not in pending_ids]
-            resolved_owner = self._response_owner_for_team_resolution(form_team, resolved_pool)
+            resolved_owner = self.response_owner_for_team_resolution(form_team, resolved_pool)
             # A proven rejection may proceed only if every remaining membership
             # outcome chooses the same authorized visible owner.
             if response_owner != resolved_owner:
@@ -455,7 +467,6 @@ class TurnPolicy:
 
     async def _decide_team_for_sender(
         self,
-        agents_in_thread: list[MatrixID],
         context: MessageContext,
         room: nio.MatrixRoom,
         *,
@@ -463,31 +474,15 @@ class TurnPolicy:
         available_responders_in_room: list[MatrixID],
     ) -> TeamResolution:
         """Decide team formation using sender-visible candidates without losing explicit intent."""
+        # Untagged threads are routed by the steward; only current mentions can form a team here.
+        if context.is_thread and not context.mentioned_agents:
+            return TeamResolution.none()
         # Each agent answers its contact room as its owner's contact turn; a team turn would show an unrestricted reply.
         if (
             contact_room(self.deps.runtime.config, self.deps.runtime_paths, room.room_id, self.deps.agent_name)
             is not None
         ):
             return TeamResolution.none()
-        planning_thread_history = context.planning_thread_history
-        if (
-            context.is_thread
-            and not context.mentioned_agents
-            and has_multiple_non_agent_users_in_thread(
-                planning_thread_history,
-                self.deps.runtime.config,
-                self.deps.runtime_paths,
-                room_id=room.room_id,
-            )
-        ):
-            return TeamResolution.none()
-
-        all_mentioned_in_thread = get_all_mentioned_agents_in_thread(
-            planning_thread_history,
-            self.deps.runtime.config,
-            self.deps.runtime_paths,
-            room_id=room.room_id,
-        )
         # Only a DM auto team depends on DM status, and it needs an unthreaded message
         # with several responders, so skip the homeserver lookup otherwise.
         # An unknown status forms no DM auto team for this message.
@@ -498,8 +493,6 @@ class TurnPolicy:
         )
         return decide_team_formation(
             context.mentioned_agents,
-            agents_in_thread,
-            all_mentioned_in_thread,
             config=self.deps.runtime.config,
             runtime_paths=self.deps.runtime_paths,
             is_dm_room=is_dm,
@@ -763,8 +756,6 @@ class TurnPolicy:
         # Two or more tagged agents ask for the same team in any thread or room.
         form_team = decide_team_formation(
             mentioned_agents,
-            [],
-            [],
             config=self.deps.runtime.config,
             runtime_paths=self.deps.runtime_paths,
             is_dm_room=False,
@@ -773,7 +764,7 @@ class TurnPolicy:
             materializable_agent_names=availability.materializable_agent_names,
         )
         responder_pool = self._filter_materializable_responders(sender_visible_responders, availability)
-        return self._response_owner_for_team_resolution(form_team, responder_pool) == self.deps.matrix_id
+        return self.response_owner_for_team_resolution(form_team, responder_pool) == self.deps.matrix_id
 
     def _reply_mode_requires_mention(
         self,
@@ -909,7 +900,6 @@ class TurnPolicy:
             # Use sender-visible responders here so explicit team requests can distinguish
             # hidden members from visible-but-not-materializable members.
             form_team = await self._decide_team_for_sender(
-                agents_in_thread,
                 context,
                 room,
                 availability=availability,
@@ -945,11 +935,14 @@ class TurnPolicy:
             require_resolved_membership=True,
         )
         if not agent_response_decision.should_respond and agent_is_responder_candidate:
-            if self._should_queue_follow_up_in_active_response_thread(
-                context=context,
-                target=dispatch.target,
-                source_envelope=dispatch.envelope,
-                has_active_response_for_target=has_active_response_for_target,
+            if (
+                agent_response_decision.skip_reason != "multiple_agents_in_thread"
+                and self._should_queue_follow_up_in_active_response_thread(
+                    context=context,
+                    target=dispatch.target,
+                    source_envelope=dispatch.envelope,
+                    has_active_response_for_target=has_active_response_for_target,
+                )
             ):
                 return ResponseAction(kind="individual")
             self._log_multi_agent_thread_skip(context, agent_response_decision)
@@ -1063,7 +1056,7 @@ class TurnPolicy:
             return
 
         self.deps.logger.info(
-            "Skipping response: multiple agents in thread require explicit mention",
+            "Skipping individual response: multiple agents have participated in thread",
             agent_name=self.deps.agent_name,
             thread_id=context.thread_id,
             agents_in_thread=[agent.full_id for agent in agents_in_thread],

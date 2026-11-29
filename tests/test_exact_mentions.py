@@ -29,8 +29,7 @@ from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.large_messages import prepare_large_message
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.scheduling.tasks import ScheduledWorkflow
-from mindroom.teams.formation import TeamOutcome, decide_team_formation
-from mindroom.thread_utils import check_agent_mentioned, get_all_mentioned_agents_in_thread
+from mindroom.thread_utils import check_agent_mentioned, history_mentioned_user_ids
 from tests.bot_helpers import make_test_agent_bot
 from tests.conftest import (
     TEST_PASSWORD,
@@ -40,7 +39,6 @@ from tests.conftest import (
     make_conversation_reader_mock,
     make_matrix_client_mock,
     make_pending_event,
-    make_visible_message,
     runtime_paths_for,
     sync_bot_runtime_state,
     test_runtime_paths,
@@ -137,12 +135,6 @@ def _mentioned(config: Config, content: dict[str, Any]) -> list[str]:
     return [agent.full_id for agent in mentioned_agents]
 
 
-def _mentioned_in_thread(config: Config, content: dict[str, Any]) -> list[MatrixID]:
-    """Return the agents a thread holding ``content`` counts as mentioned when it forms a team."""
-    message = make_visible_message(sender=ROUTER, body=content["body"], content=content)
-    return get_all_mentioned_agents_in_thread([message], config, runtime_paths_for(config))
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["bot", "schedule"])
 @pytest.mark.parametrize(
@@ -156,27 +148,14 @@ async def test_hook_card_mentions_only_whom_the_hook_names(
     mentions: list[str] | None,
     expected: list[str],
 ) -> None:
-    """Agents a card only quotes are mentioned neither in its message nor later in its thread, so no team forms."""
+    """Agents a card only quotes are mentioned neither in its message nor when the message is copied."""
     content = await _sent_card(config, route, mentions)
 
     # The quoted names still render as pills.
     assert f"https://matrix.to/#/{ALPHA}" in content["formatted_body"]
     assert f"https://matrix.to/#/{BETA}" in content["formatted_body"]
     assert _mentioned(config, content) == expected
-    in_thread = _mentioned_in_thread(config, content)
-    assert [agent.full_id for agent in in_thread] == expected
-    team = decide_team_formation(
-        [],
-        [],
-        in_thread,
-        runtime_paths_for(config),
-        config,
-        is_dm_room=False,
-        is_thread=True,
-        available_responders_in_room=in_thread,
-        materializable_agent_names={"alpha", "beta"},
-    )
-    assert (team.outcome is TeamOutcome.TEAM) is (len(expected) > 1)
+    assert history_mentioned_user_ids(content, config, runtime_paths_for(config)) == expected
 
 
 def _room_with(*user_ids: str) -> nio.MatrixRoom:
@@ -222,7 +201,8 @@ async def test_card_that_wakes_no_one_keeps_its_mentions_but_activates_no_agent(
     assert [agent.full_id for agent in mentioned_agents] == woken
     assert am_i_mentioned is (ALPHA in woken)
     assert has_non_agent_mentions is (ALICE in listed)
-    assert [agent.full_id for agent in _mentioned_in_thread(config, content)] == woken
+    expected_history = listed if wake_mentioned else [user_id for user_id in listed if user_id == ALICE]
+    assert history_mentioned_user_ids(content, config, runtime_paths_for(config)) == expected_history
 
 
 @pytest.mark.asyncio

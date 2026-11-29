@@ -29,7 +29,7 @@ from mindroom.entity_resolution import entity_identity_registry
 from mindroom.logging_config import get_logger
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.message_target import MessageTarget
-from mindroom.teams.formation import TeamIntent, TeamOutcome
+from mindroom.teams.formation import TeamIntent
 from mindroom.teams.spec import TeamMode
 from mindroom.thread_utils import history_mentioned_user_ids
 from mindroom.turn_origin import TurnIntent
@@ -359,34 +359,27 @@ async def test_thread_owned_by_other_agent_is_ignored(config: Config) -> None:
 
 
 @pytest.mark.asyncio
-async def test_thread_with_two_participating_agents_forms_implicit_team_for_owner(config: Config) -> None:
-    """Two agents already in one thread re-form an implicit team owned by the lowest agent ID."""
+@pytest.mark.parametrize("steward", [ROUTER_AGENT_NAME, "general"])
+@pytest.mark.parametrize("multiple_humans", [False, True])
+async def test_only_steward_routes_multi_agent_thread(
+    config: Config,
+    steward: str,
+    multiple_humans: bool,
+) -> None:
+    """Only the steward can route two participating agents, and only for a single human."""
     room = _room_with_members(_SENDER, _entity_id(config, "general").full_id, _entity_id(config, "research").full_id)
     history = [
-        make_visible_message(sender=_SENDER, body="please help"),
-        make_visible_message(sender=_entity_id(config, "general").full_id, body="general here"),
-        make_visible_message(sender=_entity_id(config, "research").full_id, body="research here"),
+        make_visible_message(sender=_SENDER, body="Compare the two sketches"),
+        make_visible_message(sender=_entity_id(config, "general").full_id, body="Use the first"),
+        make_visible_message(sender=_entity_id(config, "research").full_id, body="Use the second"),
     ]
+    if multiple_humans:
+        history.append(make_visible_message(sender="@alice:localhost", body="I agree"))
     context = _context(thread_id="$thread:localhost", thread_history=history)
-
-    owner_plan = await _plan(
-        _policy_for(config, "general"),
-        room,
-        _dispatch(context, agent_name="general"),
-    )
-    other_plan = await _plan(
-        _policy_for(config, "research"),
-        room,
-        _dispatch(context, agent_name="research"),
-    )
-
-    assert owner_plan.kind == "respond"
-    assert owner_plan.response_action.kind == "team"
-    assert owner_plan.response_action.form_team.outcome is TeamOutcome.TEAM
-    assert owner_plan.response_action.form_team.intent is TeamIntent.IMPLICIT_THREAD_TEAM
-    # Formation is pure: thread-history teams carry the COLLABORATE provisional mode.
-    assert owner_plan.response_action.form_team.mode is TeamMode.COLLABORATE
-    assert other_plan.kind == "ignore"
+    for name in (ROUTER_AGENT_NAME, "general", "research"):
+        plan = await _plan(_policy_for(config, name, steward=steward), room, _dispatch(context, agent_name=name))
+        assert plan.kind == ("route" if name == steward and not multiple_humans else "ignore")
+        assert plan.response_action is None
 
 
 @pytest.mark.asyncio
@@ -415,8 +408,8 @@ async def test_untagged_follow_up_after_a_skip_marked_notice_stays_with_the_thre
 
 
 @pytest.mark.asyncio
-async def test_untagged_follow_up_in_a_moved_team_thread_still_gets_the_team(config: Config) -> None:
-    """A thread moved after a person tagged two agents keeps their team, though only its mover posted there."""
+async def test_moved_mentions_do_not_form_a_team_on_follow_up(config: Config) -> None:
+    """Only the mover participated in this thread; earlier mentions do not form a team."""
     general_id = _entity_id(config, "general").full_id
     research_id = _entity_id(config, "research").full_id
     room = _room_with_members(_SENDER, general_id, research_id)
@@ -435,8 +428,7 @@ async def test_untagged_follow_up_in_a_moved_team_thread_still_gets_the_team(con
     research_plan = await _plan(_policy_for(config, "research"), room, _dispatch(context, agent_name="research"))
 
     assert general_plan.kind == "respond"
-    assert general_plan.response_action.kind == "team"
-    assert general_plan.response_action.form_team.intent is TeamIntent.IMPLICIT_THREAD_TEAM
+    assert general_plan.response_action.kind == "individual"
     assert research_plan.kind == "ignore"
 
 

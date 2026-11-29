@@ -137,7 +137,9 @@ from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
 from mindroom.scheduling.executor import _prepare_scheduled_trigger
 from mindroom.scheduling.tasks import ScheduledWorkflow
 from mindroom.steward_duties import runs_room_hooks
+from mindroom.teams.spec import TeamMode
 from mindroom.thread_models import resolve_thread_model_override
+from mindroom.thread_utils import check_agent_mentioned
 from mindroom.tool_system.runtime_context import ToolRuntimeSupport
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import PreparedDispatch, ResponseAction, TurnPolicy
@@ -182,7 +184,7 @@ from tests.conftest import (
 )
 from tests.journal_helpers import admit_dispatch_event
 from tests.reply_span_helpers import no_reply_jobs
-from tests.runtime_fakes import ready_runtime
+from tests.runtime_fakes import ReadyRuntime, ready_runtime
 from tests.turn_dispatch_helpers import make_test_turn, nothing_else_queued
 
 if TYPE_CHECKING:
@@ -195,8 +197,10 @@ if TYPE_CHECKING:
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.event_info import EventInfo
+    from mindroom.matrix.identity import MatrixID
     from mindroom.matrix.thread_history_result import ThreadHistoryResult
     from mindroom.response_runner import ResponseRunner
+    from mindroom.teams.formation import TeamResolution
     from mindroom.turns.facts import IngressFacts
 
 _ROOM_ID = "!focused:localhost"
@@ -457,8 +461,18 @@ class _SpyTurnPolicy:
         self,
         room: nio.MatrixRoom,
         requester_user_id: str,
-    ) -> list[object]:
-        return list(await self.inner.responder_candidates_for_room(room, requester_user_id))
+    ) -> list[MatrixID]:
+        return await self.inner.responder_candidates_for_room(room, requester_user_id)
+
+    def resolve_routed_team(self, members: list[MatrixID], responder_pool: list[MatrixID]) -> TeamResolution:
+        return self.inner.resolve_routed_team(members, responder_pool)
+
+    def response_owner_for_team_resolution(
+        self,
+        resolution: TeamResolution,
+        responder_pool: list[MatrixID],
+    ) -> MatrixID | None:
+        return self.inner.response_owner_for_team_resolution(resolution, responder_pool)
 
     def adaptive_participation(self, **kwargs: Any) -> Any:  # noqa: ANN401
         return self.inner.adaptive_participation(**kwargs)
@@ -6470,7 +6484,7 @@ async def test_router_relay_replay_picks_nobody_new_past_its_own_unreadable_hist
     event = _text_event("route this", event_id="$router-replay:localhost")
     handled_turn = TurnRecord.create([event.event_id], completed=False)
 
-    async def route() -> bool:
+    async def route() -> ResponseAction | None:
         return await execute_router_relay(
             harness.dispatcher.deps,
             room,
@@ -6490,7 +6504,7 @@ async def test_router_relay_replay_picks_nobody_new_past_its_own_unreadable_hist
     unreadable = AsyncMock(side_effect=UnresolvedOpaqueRoomHistoryError("own ciphertext"))
     monkeypatch.setattr(harness.gateway, "sent_route", unreadable)
 
-    assert await route() is False
+    assert await route() is None
 
     unreadable.assert_awaited_once()
     assert len(harness.gateway.routes) == 1
@@ -9599,3 +9613,98 @@ async def test_voice_ingress_forwards_submission_id_to_lane_slot(
     assert slot.delivery.submission_id == expected_submission_id
     release.set()
     await harness.gate.drain_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("local_owner", [True, False], ids=["local", "relayed"])
+@pytest.mark.parametrize("team", [True, False], ids=["team", "solo"])
+async def test_steward_routes_only_participants_and_answers_or_relays_with_exact_owner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    local_owner: bool,
+    team: bool,
+) -> None:
+    """A solo or team route answers once, under its chosen owner and with the expected durable scope."""
+    config = bind_runtime_paths(
+        Config(agents={name: AgentConfig(display_name=name) for name in ("ops", "fin", "maya")}),
+        test_runtime_paths(tmp_path / "runtime"),
+    )
+    names = ("ops", "fin")
+    owner = "fin"
+    steward = owner if local_owner else ROUTER_AGENT_NAME
+    event = _text_event("What do you recommend?", thread_id=_THREAD_ROOT)
+    history = thread_history_result(
+        [
+            make_visible_message(sender=_SENDER, body="Compare the sketches", event_id=_THREAD_ROOT),
+            make_visible_message(sender=_entity_user_id(config, "ops"), body="Sketch one is simpler"),
+            make_visible_message(sender=_entity_user_id(config, "fin"), body="Sketch two will cost less"),
+            make_visible_message(sender=_SENDER, body=event.body, event_id=event.event_id),
+        ],
+        is_full_history=True,
+    )
+    room = _room_with_members(config, steward, *names, "maya")
+    harness = _build_harness(config, tmp_path, agent_name=steward, thread_history=history)
+    assert isinstance(harness.runtime.orchestrator, ReadyRuntime)
+    harness.runtime.orchestrator.steward = steward
+    harness.runner.answers = not (local_owner and team)
+    selection = ResponderSelection(team_members=names) if team else ResponderSelection(owner)
+    judge = AsyncMock(return_value=selection)
+    monkeypatch.setattr("mindroom.router.relay.judge_thread_responder", judge)
+    monkeypatch.setattr("mindroom.turns.dispatch.select_ad_hoc_team_mode", AsyncMock(return_value=TeamMode.COLLABORATE))
+    await harness.deliver(room, event)
+    judge.assert_awaited_once()
+    assert judge.await_args.args[:3] == (event.body, list(names), "fin")
+    assert all(msg.event_id != event.event_id for msg in judge.await_args.args[5])
+    if local_owner:
+        assert harness.gateway.routes == []
+        responder = harness
+        turn_id = event.event_id
+    else:
+        [content] = harness.gateway.routes
+        route = content[constants.ROUTE_EVENT_TYPE]
+        assert route["entity"] == _entity_user_id(config, owner)
+        assert route.get("entities") == ([_entity_user_id(config, name) for name in names] if team else None)
+        routed = _route_as_delivered(config, content, steward=steward)
+        mentions, _, _ = check_agent_mentioned(routed.source, None, config, runtime_paths_for(config), room=room)
+        assert [member.full_id for member in mentions] == [
+            _entity_user_id(config, name) for name in (names if team else (owner,))
+        ]
+        responder = _build_harness(config, tmp_path, agent_name=owner, thread_history=history)
+        await responder.deliver(room, routed)
+        other = _build_harness(config, tmp_path, agent_name="ops", thread_history=history)
+        await other.deliver(room, routed)
+        assert await other.turn_store.get_turn_record(routed.event_id) is None
+        turn_id = routed.event_id
+    record = await responder.turn_store.get_turn_record(turn_id)
+    assert record is not None
+    assert record.history_scope is not None
+    assert record.history_scope.kind == ("team" if team else "agent")
+    if local_owner and team:
+        # The recording runner leaves the turn pending; its persisted scope is the only decision a replay needs.
+        assert not record.completed
+        resumed = await execute_router_relay(
+            harness.dispatcher.deps,
+            room,
+            event,
+            (),
+            _THREAD_ROOT,
+            requester_user_id=_SENDER,
+        )
+        assert resumed is not None
+        assert resumed.kind == "team"
+        assert resumed.form_team is not None
+        assert set(resumed.form_team.eligible_member_names) == set(names)
+        judge.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "members",
+    [None, [""], ["@ops:localhost", 123], ["@ops:localhost"] * 2, ["@ops:localhost", "bad"]],
+)
+def test_team_route_rejects_malformed_members(config: Config, members: object) -> None:
+    """Malformed team mentions never normalize to a valid hidden route."""
+    content = _route_content(config)
+    content[constants.ROUTE_EVENT_TYPE]["entities"] = members
+    with pytest.raises(TypeError, match="distinct Matrix user IDs"):
+        _route_as_delivered(config, content, steward=ROUTER_AGENT_NAME)

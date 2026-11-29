@@ -16,8 +16,9 @@ import pytest
 
 from mindroom.authorization import get_available_responders_in_room
 from mindroom.config.agent import AgentConfig
+from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
-from mindroom.config.models import DefaultsConfig
+from mindroom.config.models import DefaultsConfig, ModelConfig, RouterConfig
 from mindroom.llm.errors import ProviderError
 from mindroom.matrix.identity import MatrixID
 from mindroom.teams.formation import (
@@ -254,8 +255,6 @@ class TestShouldFormTeam:
                     entity_ids(mock_config, runtime_paths_for(mock_config))["email"],
                     entity_ids(mock_config, runtime_paths_for(mock_config))["phone"],
                 ],
-                agents_in_thread=[],
-                all_mentioned_in_thread=[],
                 room=_matrix_room(mock_config),
                 config=mock_config,
             )
@@ -269,8 +268,6 @@ class TestShouldFormTeam:
         """Test when no team formation is needed."""
         result = decide_team_formation_for_test(
             tagged_agents=[entity_ids(mock_config, runtime_paths_for(mock_config))["email"]],  # Only one agent
-            agents_in_thread=[],
-            all_mentioned_in_thread=[],
             room=_matrix_room(mock_config),
             config=mock_config,
         )
@@ -279,60 +276,18 @@ class TestShouldFormTeam:
         assert result.eligible_members == []
         assert result.mode is None
 
-    def test_decide_team_formation_thread_agents(self, mock_config):
-        """Test team formation with agents from thread history."""
-        result = decide_team_formation_for_test(
-            tagged_agents=[],
-            agents_in_thread=[
-                entity_ids(mock_config, runtime_paths_for(mock_config))["research"],
-                entity_ids(mock_config, runtime_paths_for(mock_config))["analyst"],
-            ],
-            all_mentioned_in_thread=[],
-            room=_matrix_room(mock_config),
+    def test_a_thread_without_teamable_tags_does_not_form_a_team(self, mock_config):
+        """Tags that name no configured agent do not create an ad hoc team."""
+        result = decide_team_formation(
+            tagged_agents=[MatrixID.parse("@unknown:localhost"), MatrixID.parse("@alice:localhost")],
             config=mock_config,
+            runtime_paths=runtime_paths_for(mock_config),
+            is_dm_room=False,
+            is_thread=True,
+            available_responders_in_room=list(entity_ids(mock_config, runtime_paths_for(mock_config)).values()),
+            materializable_agent_names=None,
         )
-
-        assert result.outcome is TeamOutcome.TEAM
-        assert _agent_names(result.eligible_members, mock_config) == ["research", "analyst"]
-        # Provisional heuristic: no tagged agents = COLLABORATE
-        assert result.mode == TeamMode.COLLABORATE
-
-    def test_decide_team_formation_mentioned_agents(self, mock_config):
-        """Test team formation with previously mentioned agents."""
-        result = decide_team_formation_for_test(
-            tagged_agents=[],
-            agents_in_thread=[],
-            all_mentioned_in_thread=[
-                entity_ids(mock_config, runtime_paths_for(mock_config))["email"],
-                entity_ids(mock_config, runtime_paths_for(mock_config))["phone"],
-                entity_ids(mock_config, runtime_paths_for(mock_config))["research"],
-            ],
-            room=_matrix_room(mock_config),
-            config=mock_config,
-        )
-
-        assert result.outcome is TeamOutcome.TEAM
-        assert _agent_names(result.eligible_members, mock_config) == ["email", "phone", "research"]
-        assert result.mode == TeamMode.COLLABORATE
-
-    def test_a_thread_team_collaborates_when_its_message_tags_only_entities_that_cannot_join(self, mock_config):
-        """Tags that name no teamable agent leave the thread's team, which collaborates as any thread team does."""
-        ids = entity_ids(mock_config, runtime_paths_for(mock_config))
-        result = decide_team_formation_for_test(
-            tagged_agents=[MatrixID.parse("@mindroom_unknown:localhost"), MatrixID.parse("@alice:localhost")],
-            agents_in_thread=[ids["research"], ids["analyst"]],
-            all_mentioned_in_thread=[],
-            room=_matrix_room(mock_config),
-            config=mock_config,
-        )
-
-        assert result.outcome is TeamOutcome.TEAM
-        assert _agent_names(result.eligible_members, mock_config) == ["research", "analyst"]
-        assert result.mode == TeamMode.COLLABORATE
-
-
-class TestIntegrationScenarios:
-    """Test formation plus execution-time mode refinement together."""
+        assert result.outcome is TeamOutcome.NONE
 
     @pytest.mark.asyncio
     async def test_email_then_call_scenario(self, mock_config, monkeypatch: pytest.MonkeyPatch):
@@ -342,8 +297,6 @@ class TestIntegrationScenarios:
                 entity_ids(mock_config, runtime_paths_for(mock_config))["email"],
                 entity_ids(mock_config, runtime_paths_for(mock_config))["phone"],
             ],
-            agents_in_thread=[],
-            all_mentioned_in_thread=[],
             room=_matrix_room(mock_config),
             config=mock_config,
         )
@@ -369,8 +322,6 @@ class TestIntegrationScenarios:
                 entity_ids(mock_config, runtime_paths_for(mock_config))["research"],
                 entity_ids(mock_config, runtime_paths_for(mock_config))["analyst"],
             ],
-            agents_in_thread=[],
-            all_mentioned_in_thread=[],
             room=_matrix_room(mock_config),
             config=mock_config,
         )
@@ -387,3 +338,66 @@ class TestIntegrationScenarios:
         )
 
         assert mode == TeamMode.COLLABORATE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("choice", "expected"), [("collaborate", TeamMode.COLLABORATE), (None, TeamMode.COORDINATE)])
+async def test_team_mode_uses_choice_judgment_or_keeps_provisional_mode(
+    tmp_path,
+    monkeypatch,
+    choice,
+    expected,
+):
+    """The dedicated judge can refine the team mode; abstention keeps the action's mode."""
+    config = Config(
+        models={"default": ModelConfig(provider="openai", id="routing")},
+        router=RouterConfig(judgment=LLMJudgmentConfig(provider="llm", model="default")),
+    )
+    model = ScriptedModel([answer(json.dumps({"choice": choice}))])
+    install_model_providers(monkeypatch, {"default": model})
+    assert (
+        await select_ad_hoc_team_mode(
+            "Compare the two sketches",
+            ["maya", "fin"],
+            config,
+            test_runtime_paths(tmp_path),
+            fallback_mode=TeamMode.COORDINATE,
+        )
+        is expected
+    )
+    body = json.loads(model.requests[0].messages[-1].get_content_string())
+    assert body["question"]["id"] == "team_mode"
+    assert set(body["question"]["criteria"]) == {"coordinate", "collaborate"}
+
+
+@pytest.mark.asyncio
+async def test_team_mode_uses_router_model_and_falls_back_on_timeout(tmp_path, monkeypatch):
+    """An otherwise hung router-model call is cancelled at the mode decision's bound."""
+    config = Config(
+        models={
+            "default": ModelConfig(provider="openai", id="reply"),
+            "router_only": ModelConfig(provider="openai", id="routing"),
+        },
+        router=RouterConfig(model="router_only"),
+    )
+    model = _mode_model("collaborate", "joint feedback")
+    install_model_providers(monkeypatch, {"router_only": model})
+
+    async def time_out(call, **kwargs: float) -> None:
+        assert kwargs == {"timeout": 5.0}
+        # Complete the fake model call to prove the alias used, then simulate expiry without five seconds of wall time.
+        await call
+        raise TimeoutError
+
+    monkeypatch.setattr("mindroom.teams.formation.asyncio.wait_for", time_out)
+    assert (
+        await select_ad_hoc_team_mode(
+            "Compare the two sketches",
+            ["maya", "fin"],
+            config,
+            test_runtime_paths(tmp_path),
+            fallback_mode=TeamMode.COORDINATE,
+        )
+        is TeamMode.COORDINATE
+    )
+    assert len(model.requests) == 1

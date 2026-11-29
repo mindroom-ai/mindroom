@@ -12,13 +12,18 @@ from pydantic import ValidationError
 from structlog.testing import capture_logs
 
 from mindroom import routing
+from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
+from mindroom.config.models import RouterConfig
+from mindroom.constants import TEAM_MEMBERS_CONTENT_KEY, THREAD_SUMMARY_CONTENT_KEY
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
+from mindroom.entity_resolution import entity_identity_registry
 from mindroom.judgment.client import JudgmentClient
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+from mindroom.routing_judgment import ResponderSelection, judge_thread_responder
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
-from tests.conftest import install_model_providers, test_runtime_paths
+from tests.conftest import bind_runtime_paths, install_model_providers, make_visible_message, test_runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 
 if TYPE_CHECKING:
@@ -284,11 +289,14 @@ async def test_disabled_judgment_keeps_existing_router(tmp_path: Path, monkeypat
     assert posted == []
 
 
-@pytest.mark.parametrize("alias", ["default", "missing"])
-def test_router_rejects_duplicate_llm_judgment_configuration(alias: str) -> None:
-    """LLM routing has one configuration entry point: router.model."""
-    with pytest.raises(ValidationError, match="typesafe"):
-        _config({"provider": "llm", "model": alias})
+def test_router_validates_llm_judgment_model() -> None:
+    """Router choice judgment accepts a configured model alias and points out missing aliases."""
+    assert _config({"provider": "llm", "model": "default"}).router.judgment == LLMJudgmentConfig(
+        provider="llm",
+        model="default",
+    )
+    with pytest.raises(ValidationError, match=r"Unknown router\.judgment\.model.*missing"):
+        _config({"provider": "llm", "model": "missing"})
 
 
 @pytest.mark.asyncio
@@ -390,3 +398,70 @@ async def test_llm_router_context_drops_tool_markers(tmp_path: Path, monkeypatch
     await routing.suggest_responder("Help", ["code", "research"], config, _paths(tmp_path), history)
     assert "Listing." in prompts[0]
     assert "🔧" not in prompts[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("candidates", "prior", "output", "selection"),
+    [
+        (["code", "research"], "research", '{"choice":"team"}', ResponderSelection(team_members=("code", "research"))),
+        (["code", "research"], "code", '{"choice":null}', ResponderSelection("code")),
+        (["code", "research"], "team", "not JSON", ResponderSelection(team_members=("code", "research"))),
+        (["code", "research"], None, "not JSON", ResponderSelection("research")),
+        (["code", "crew"], "crew", '{"choice":"team"}', ResponderSelection("crew")),
+    ],
+    ids=["team", "abstain", "keep-team", "last-candidate", "not-teamable"],
+)
+async def test_thread_choice_uses_variant_e_and_preserves_prior_on_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    candidates: list[str],
+    prior: str | None,
+    output: str,
+    selection: ResponderSelection,
+) -> None:
+    """By default the router model judges only eligible participants, with clearly labeled evidence."""
+    paths = test_runtime_paths(tmp_path)
+    config = _config()
+    config.models["steering"] = config.models["default"]
+    config.router = RouterConfig(model="steering")
+    bind_runtime_paths(config, paths)
+    model = ScriptedModel([answer(output)])
+    install_model_providers(monkeypatch, {"steering": model})
+    ids = entity_identity_registry(config, paths).current_ids
+    history = [
+        *(make_visible_message(body=f"Earlier question {i}") for i in range(6)),
+        make_visible_message(sender=ids["code"].full_id, body="I favor the first sketch."),
+        make_visible_message(
+            sender=ids["research"].full_id,
+            body="We compared both sketches.",
+            content={TEAM_MEMBERS_CONTENT_KEY: ["code", "research"]},
+        ),
+        make_visible_message(
+            sender=ids["hidden"].full_id,
+            body="Unrelated status",
+            content={THREAD_SUMMARY_CONTENT_KEY: {}},
+        ),
+    ]
+    assert (
+        await judge_thread_responder("What do you both think?", candidates, prior, config, paths, history) == selection
+    )
+    [sent] = model.requests
+    payload = json.loads(sent.messages[-1].get_content_string())
+    criteria = payload["question"]["criteria"]
+    assert criteria["candidate_0"].startswith("Only agent code replies. ")
+    assert set(criteria) == (
+        {"candidate_0", "candidate_1", "team"} if "research" in candidates else {"candidate_0", "candidate_1"}
+    )
+    label = "none" if prior is None else "team" if prior == "team" else f"agent {prior}"
+    assert payload["guidance"].startswith(f"The most recent reply came from: {label}. ")
+    assert "keep the most recent responder" in payload["guidance"]
+    assert "continues a multi-agent comparison" in payload["guidance"]
+    conversation = payload["state"]["conversation"]
+    assert len(conversation) == 7
+    assert conversation[0] == {"role": "user", "text": "[user] Earlier question 2"}
+    assert conversation[-3:] == [
+        {"role": "assistant", "text": "[code] I favor the first sketch."},
+        {"role": "assistant", "text": "[team] We compared both sketches."},
+        {"role": "user", "text": "[user] What do you both think?"},
+    ]

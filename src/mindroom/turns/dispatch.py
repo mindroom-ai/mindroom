@@ -19,6 +19,7 @@ from mindroom.constants import (
     ROUTE_PROMPT_FILE_KEY,
     ROUTE_PROMPT_STRUCTURED_KEY,
     ROUTE_REVISION_KEY,
+    ROUTE_TEAM_OWNER_KEY,
     ROUTE_TOO_LARGE_KEY,
     ROUTE_TOO_LARGE_NOTICE,
     ROUTE_VOICE_TRANSCRIPTS_KEY,
@@ -56,6 +57,7 @@ from mindroom.response_payload_preparation import (
 from mindroom.response_sources import ResponseSources
 from mindroom.router.relay import execute_router_relay
 from mindroom.teams.formation import TeamIntent, select_ad_hoc_team_mode
+from mindroom.teams.spec import TeamMode
 from mindroom.thread_models import apply_root_thread_model, copy_thread_model_override
 from mindroom.thread_summary.automatic import maybe_generate_prompt_summary
 from mindroom.thread_summary.schedule import first_reply_reaches_first_threshold
@@ -93,7 +95,6 @@ if TYPE_CHECKING:
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
     from mindroom.response_runner import ResponseRunner
     from mindroom.response_sources import SourceFate
-    from mindroom.teams.spec import TeamMode
     from mindroom.turn_policy import DispatchPlan, TurnPolicy
     from mindroom.turn_store import TurnClaim, TurnStore
     from mindroom.turns.facts import RunIdentity
@@ -671,11 +672,11 @@ class TurnDispatcher:
             return
         message_attachment_ids, trusted_attachment_ids, route_extra_content = _attachment_parts(prepared)
         if plan.kind == "route":
-            if not await self._execute_route_plan(prepared, route_extra_content or None):
+            local_action = await self._execute_route_plan(prepared, route_extra_content or None)
+            if local_action is None:
                 return
-            # The steward selected itself, so it answers as if the message had named it.
+            response_action = local_action
             self._queue_prompt_summary(prepared)
-            response_action = ResponseAction(kind="individual")
         else:
             assert plan.response_action is not None
             response_action = plan.response_action
@@ -794,8 +795,8 @@ class TurnDispatcher:
         self,
         prepared: _PreparedTextDispatch,
         extra_content: dict[str, Any] | None,
-    ) -> bool:
-        """Route a turn as the room's steward; return whether the steward itself was selected and answers it."""
+    ) -> ResponseAction | None:
+        """Route a turn as the room's steward, returning an action when the steward itself answers it."""
         turn = prepared.turn
         ids = prepared.handled_turn.source_event_ids
         route_event = turn.media_events[0] if turn.media_events and len(ids) == 1 else turn.event
@@ -1145,7 +1146,7 @@ class TurnDispatcher:
                 return
 
             if not dispatch.context.am_i_mentioned:
-                self.deps.logger.info("Will respond: only agent in thread")
+                self.deps.logger.info("Will respond to unmentioned turn")
 
             context_ready_monotonic = time.monotonic()
 
@@ -1166,6 +1167,9 @@ class TurnDispatcher:
                         action.form_team.eligible_member_names,
                         self.deps.runtime.config,
                         self.deps.runtime_paths,
+                        fallback_mode=(
+                            TeamMode.COLLABORATE if ROUTE_TEAM_OWNER_KEY in event.source else action.form_team.mode
+                        ),
                     )
             payload_preparation = ResponsePayloadPreparation(
                 dispatch=dispatch,

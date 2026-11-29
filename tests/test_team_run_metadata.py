@@ -12,7 +12,7 @@ import pytest
 
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
-from mindroom.constants import AI_RUN_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import AI_RUN_METADATA_KEY, TEAM_MEMBERS_CONTENT_KEY, resolve_runtime_paths
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
@@ -98,6 +98,7 @@ async def test_a_team_reply_publishes_the_leader_s_identity_and_the_whole_team_s
     text = await team.respond(run_metadata_collector=collector)
 
     assert "Member answer" in text
+    assert collector[TEAM_MEMBERS_CONTENT_KEY] == ["general"]
     payload = collector[AI_RUN_METADATA_KEY]
     assert (payload["version"], payload["run_id"], payload["status"]) == (1, "run-1", "completed")
     assert payload["model"] == {"config": "default", "id": "scripted-model", "provider": "Synthetic"}

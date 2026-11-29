@@ -10,7 +10,7 @@ import nio
 import pytest
 
 from mindroom.authorization import get_available_responders_in_room
-from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
+from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.matrix.users import AgentMatrixUser
@@ -119,7 +119,7 @@ class TestTeamFormation:
         )
 
     @pytest.mark.asyncio
-    async def test_multiple_agents_in_thread_form_team(
+    async def test_multiple_agents_in_thread_are_participants(
         self,
         mock_code_agent: AgentMatrixUser,
         mock_security_agent: AgentMatrixUser,
@@ -230,8 +230,6 @@ class TestRouterTeamFormation:
         # Test DM room with multiple agents and no mentions
         result = decide_team_formation(
             tagged_agents=[],  # No agents mentioned
-            agents_in_thread=[],  # No agents have spoken yet
-            all_mentioned_in_thread=[],  # No mentions in thread
             runtime_paths=runtime_paths_for(config),
             config=config,
             is_dm_room=True,  # This is a DM room
@@ -250,8 +248,6 @@ class TestRouterTeamFormation:
         room = _matrix_room("!dm:localhost", [ids["agent1"].full_id])
         result = decide_team_formation(
             tagged_agents=[],
-            agents_in_thread=[],
-            all_mentioned_in_thread=[],
             runtime_paths=runtime_paths_for(config),
             config=config,
             is_dm_room=True,
@@ -285,14 +281,9 @@ class TestRouterTeamFormation:
             ],
         )
 
-        # Thread has only calculator participating so far
-        agents_in_thread = [entity_ids(config, runtime_paths_for(config))["calculator"]]
-
         # Should NOT form a team inside a thread with a single agent
         result = decide_team_formation(
             tagged_agents=[],
-            agents_in_thread=agents_in_thread,
-            all_mentioned_in_thread=[],
             runtime_paths=runtime_paths_for(config),
             config=config,
             is_dm_room=True,
@@ -330,8 +321,6 @@ class TestRouterTeamFormation:
 
         result = decide_team_formation(
             tagged_agents=[],
-            agents_in_thread=[],
-            all_mentioned_in_thread=[],
             runtime_paths=runtime_paths_for(config),
             config=config,
             is_dm_room=True,
@@ -342,142 +331,6 @@ class TestRouterTeamFormation:
 
         assert result.outcome is TeamOutcome.INDIVIDUAL
         assert result.intent is TeamIntent.DM_AUTO_TEAM
-        assert _agent_names(result.eligible_members, config) == ["calculator"]
-
-    @pytest.mark.asyncio
-    async def test_thread_history_unavailable_agents_degrade_to_individual(self) -> None:
-        """Implicit thread continuation should not reject when one historical agent is off-room."""
-        config = _runtime_bound_config(
-            Config(
-                agents={
-                    "calculator": AgentConfig(display_name="Calculator", role="Math"),
-                    "general": AgentConfig(display_name="General", role="General"),
-                },
-                models={"default": ModelConfig(provider="ollama", id="test-model")},
-            ),
-        )
-
-        room = _matrix_room(
-            "!thread:localhost",
-            [entity_ids(config, runtime_paths_for(config))["calculator"].full_id],
-        )
-
-        result = decide_team_formation(
-            tagged_agents=[],
-            agents_in_thread=[
-                entity_ids(config, runtime_paths_for(config))["calculator"],
-                entity_ids(config, runtime_paths_for(config))["general"],
-            ],
-            all_mentioned_in_thread=[],
-            runtime_paths=runtime_paths_for(config),
-            config=config,
-            available_responders_in_room=get_available_responders_in_room(room, config, runtime_paths_for(config)),
-            is_thread=True,
-            is_dm_room=False,
-            materializable_agent_names=None,
-        )
-
-        assert result.outcome is TeamOutcome.INDIVIDUAL
-        assert result.intent is TeamIntent.IMPLICIT_THREAD_TEAM
-        assert _agent_names(result.eligible_members, config) == ["calculator"]
-
-    @pytest.mark.asyncio
-    async def test_thread_history_ignores_configured_team_participants(self) -> None:
-        """Implicit thread teams must ignore configured team bots instead of treating them as leaf members."""
-        config = _runtime_bound_config(
-            Config(
-                agents={
-                    "agent_alpha": AgentConfig(display_name="Agent Alpha", role="Alpha"),
-                    "agent_beta": AgentConfig(display_name="Agent Beta", role="Beta"),
-                    "agent_gamma": AgentConfig(display_name="Agent Gamma", role="Gamma"),
-                },
-                teams={
-                    "meta_team": TeamConfig(
-                        display_name="Meta Team",
-                        role="Combined agent team",
-                        agents=["agent_alpha", "agent_beta", "agent_gamma"],
-                        mode="coordinate",
-                    ),
-                },
-                models={"default": ModelConfig(provider="ollama", id="test-model")},
-            ),
-        )
-
-        room = _matrix_room(
-            "!thread:localhost",
-            [
-                entity_ids(config, runtime_paths_for(config))["meta_team"].full_id,
-                entity_ids(config, runtime_paths_for(config))["agent_alpha"].full_id,
-                entity_ids(config, runtime_paths_for(config))["agent_beta"].full_id,
-                entity_ids(config, runtime_paths_for(config))["agent_gamma"].full_id,
-            ],
-        )
-
-        result = decide_team_formation(
-            tagged_agents=[],
-            agents_in_thread=[
-                entity_ids(config, runtime_paths_for(config))["meta_team"],
-                entity_ids(config, runtime_paths_for(config))["agent_alpha"],
-                entity_ids(config, runtime_paths_for(config))["agent_beta"],
-                entity_ids(config, runtime_paths_for(config))["agent_gamma"],
-            ],
-            all_mentioned_in_thread=[],
-            runtime_paths=runtime_paths_for(config),
-            config=config,
-            available_responders_in_room=get_available_responders_in_room(room, config, runtime_paths_for(config)),
-            is_thread=True,
-            is_dm_room=False,
-            materializable_agent_names=None,
-        )
-
-        assert result.outcome is TeamOutcome.TEAM
-        assert result.intent is TeamIntent.IMPLICIT_THREAD_TEAM
-        assert sorted(_agent_names(result.requested_members, config)) == [
-            "agent_alpha",
-            "agent_beta",
-            "agent_gamma",
-        ]
-        assert sorted(_agent_names(result.eligible_members, config)) == [
-            "agent_alpha",
-            "agent_beta",
-            "agent_gamma",
-        ]
-
-    @pytest.mark.asyncio
-    async def test_previously_mentioned_off_room_agents_degrade_to_individual(self) -> None:
-        """Implicit thread mentions should degrade instead of surfacing explicit-request rejection."""
-        config = _runtime_bound_config(
-            Config(
-                agents={
-                    "calculator": AgentConfig(display_name="Calculator", role="Math"),
-                    "general": AgentConfig(display_name="General", role="General"),
-                },
-                models={"default": ModelConfig(provider="ollama", id="test-model")},
-            ),
-        )
-
-        room = _matrix_room(
-            "!thread:localhost",
-            [entity_ids(config, runtime_paths_for(config))["calculator"].full_id],
-        )
-
-        result = decide_team_formation(
-            tagged_agents=[],
-            agents_in_thread=[],
-            all_mentioned_in_thread=[
-                entity_ids(config, runtime_paths_for(config))["calculator"],
-                entity_ids(config, runtime_paths_for(config))["general"],
-            ],
-            runtime_paths=runtime_paths_for(config),
-            config=config,
-            available_responders_in_room=get_available_responders_in_room(room, config, runtime_paths_for(config)),
-            is_thread=True,
-            is_dm_room=False,
-            materializable_agent_names=None,
-        )
-
-        assert result.outcome is TeamOutcome.INDIVIDUAL
-        assert result.intent is TeamIntent.IMPLICIT_THREAD_TEAM
         assert _agent_names(result.eligible_members, config) == ["calculator"]
 
     @pytest.mark.asyncio
@@ -503,8 +356,6 @@ class TestRouterTeamFormation:
                 entity_ids(config, runtime_paths_for(config))["calculator"],
                 entity_ids(config, runtime_paths_for(config))["general"],
             ],
-            agents_in_thread=[],
-            all_mentioned_in_thread=[],
             runtime_paths=runtime_paths_for(config),
             config=config,
             available_responders_in_room=get_available_responders_in_room(room, config, runtime_paths_for(config)),
@@ -540,8 +391,6 @@ class TestRouterTeamFormation:
                 entity_ids(config, runtime_paths_for(config))["calculator"],
                 entity_ids(config, runtime_paths_for(config))["general"],
             ],
-            agents_in_thread=[],
-            all_mentioned_in_thread=[],
             runtime_paths=runtime_paths_for(config),
             config=config,
             available_responders_in_room=[],
@@ -575,8 +424,6 @@ class TestRouterTeamFormation:
                 entity_ids(config, runtime_paths_for(config))["general"],
                 entity_ids(config, runtime_paths_for(config))["research"],
             ],
-            agents_in_thread=[],
-            all_mentioned_in_thread=[],
             runtime_paths=runtime_paths_for(config),
             config=config,
             available_responders_in_room=[entity_ids(config, runtime_paths_for(config))["calculator"]],
@@ -626,8 +473,6 @@ class TestRouterTeamFormation:
                 entity_ids(config, runtime_paths_for(config))["general"],
                 entity_ids(config, runtime_paths_for(config))["private_worker"],
             ],
-            agents_in_thread=[],
-            all_mentioned_in_thread=[],
             runtime_paths=runtime_paths_for(config),
             config=config,
             available_responders_in_room=get_available_responders_in_room(room, config, runtime_paths_for(config)),
@@ -668,8 +513,6 @@ class TestRouterTeamFormation:
                 entity_ids(config, runtime_paths_for(config))["alpha"],
                 entity_ids(config, runtime_paths_for(config))["calculator"],
             ],
-            agents_in_thread=[],
-            all_mentioned_in_thread=[],
             runtime_paths=runtime_paths_for(config),
             config=config,
             available_responders_in_room=[
@@ -712,8 +555,6 @@ class TestRouterTeamFormation:
                 entity_ids(config, runtime_paths_for(config))["alpha"],
                 entity_ids(config, runtime_paths_for(config))["general"],
             ],
-            agents_in_thread=[],
-            all_mentioned_in_thread=[],
             runtime_paths=runtime_paths_for(config),
             config=config,
             available_responders_in_room=[
@@ -773,8 +614,6 @@ class TestRouterTeamFormation:
                 entity_ids(config, runtime_paths_for(config))["code"],
                 entity_ids(config, runtime_paths_for(config))["analyst"],
             ],
-            agents_in_thread=[],
-            all_mentioned_in_thread=[],
             runtime_paths=runtime_paths_for(config),
             config=config,
             available_responders_in_room=get_available_responders_in_room(room, config, runtime_paths_for(config)),
@@ -797,7 +636,7 @@ def _decide(
     *,
     room_members: list[str],
     tagged: Sequence[str] = (),
-    mentioned_in_thread: Sequence[str] = (),
+    is_thread: bool = False,
     sender_visible: Sequence[str] | None = None,
 ) -> TeamResolution:
     """Decide formation in a room whose members are ``room_members``, by agent name, all of whom the sender sees.
@@ -808,11 +647,9 @@ def _decide(
     ids = entity_ids(config, runtime_paths)
     return decide_team_formation(
         tagged_agents=[ids[name] for name in tagged],
-        agents_in_thread=[],
-        all_mentioned_in_thread=[ids[name] for name in mentioned_in_thread],
         runtime_paths=runtime_paths,
         config=config,
-        is_thread=bool(mentioned_in_thread),
+        is_thread=is_thread,
         available_responders_in_room=[
             ids[name] for name in (room_members if sender_visible is None else sender_visible)
         ],
@@ -899,39 +736,11 @@ def test_a_mixed_reject_explains_private_delegation_and_unavailability_per_membe
     assert result.reason == expected_reason
 
 
-def test_an_implicit_thread_team_whose_members_all_left_the_room_forms_no_team() -> None:
-    """Earlier mentions of agents no longer in the room neither form a team nor reject the message."""
+def test_untagged_follow_up_does_not_form_a_team() -> None:
+    """With two responders available, only an unthreaded DM forms an automatic team."""
     config = _formation_config(
-        calculator=AgentConfig(display_name="Calculator", role="Math"),
-        general=AgentConfig(display_name="General", role="General"),
-        research=AgentConfig(display_name="Research", role="Research"),
+        ops=AgentConfig(display_name="Ops", role="Operations"),
+        fin=AgentConfig(display_name="Fin", role="Finance"),
     )
-
-    result = _decide(config, room_members=["research"], mentioned_in_thread=["calculator", "general"])
-
-    assert result.outcome is TeamOutcome.NONE
-    assert result.intent is TeamIntent.IMPLICIT_THREAD_TEAM
-    assert result.eligible_members == []
-    assert {member.name: member.status for member in result.member_statuses} == {
-        "calculator": TeamMemberStatus.HIDDEN_FROM_SENDER,
-        "general": TeamMemberStatus.HIDDEN_FROM_SENDER,
-    }
-
-
-def test_an_implicit_thread_team_names_only_its_members_still_in_the_room() -> None:
-    """A team formed without a member who left the room names its members by agent name, in their order."""
-    config = _formation_config(
-        calculator=AgentConfig(display_name="Calculator", role="Math"),
-        general=AgentConfig(display_name="General", role="General"),
-        research=AgentConfig(display_name="Research", role="Research"),
-    )
-
-    result = _decide(
-        config,
-        room_members=["research", "calculator"],
-        mentioned_in_thread=["research", "general", "calculator"],
-    )
-
-    assert result.outcome is TeamOutcome.TEAM
-    assert result.eligible_member_names == ("research", "calculator")
-    assert list(result.eligible_member_names) == _agent_names(result.eligible_members, config)
+    result = _decide(config, room_members=["ops", "fin"], is_thread=True)
+    assert result == TeamResolution.none()

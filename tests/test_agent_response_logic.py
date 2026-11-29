@@ -245,7 +245,7 @@ class TestAgentResponseLogic:
             reason="Team request includes unsupported members.",
         )
         responder_pool = [ids["private_worker"], ids["shared"]]
-        owner = policy._response_owner_for_team_resolution(team_resolution, responder_pool)
+        owner = policy.response_owner_for_team_resolution(team_resolution, responder_pool)
         action = policy._team_response_action(team_resolution, responder_pool, [])
 
         assert owner == ids["shared"]
@@ -291,7 +291,7 @@ class TestAgentResponseLogic:
             outcome=TeamOutcome.TEAM,
             mode=TeamMode.COORDINATE,
         )
-        owner = policy._response_owner_for_team_resolution(
+        owner = policy.response_owner_for_team_resolution(
             team_resolution,
             responder_pool=[ids["private_one"], ids["ops"], ids["shared"]],
         )
@@ -444,7 +444,7 @@ class TestAgentResponseLogic:
         matching_calls = [
             call
             for call in logger.info.call_args_list
-            if call.args == ("Skipping response: multiple agents in thread require explicit mention",)
+            if call.args == ("Skipping individual response: multiple agents have participated in thread",)
         ]
         assert matching_calls
         assert matching_calls[0].kwargs["agent_name"] == "calculator"
@@ -516,7 +516,7 @@ class TestAgentResponseLogic:
         matching_calls = [
             call
             for call in logger.info.call_args_list
-            if call.args == ("Skipping response: multiple agents in thread require explicit mention",)
+            if call.args == ("Skipping individual response: multiple agents have participated in thread",)
         ]
         assert not matching_calls
 
@@ -1258,7 +1258,7 @@ class TestAgentResponseLogic:
 
         # Thread with only one human sender → auto-respond (single agent room)
         single_human_thread = [
-            _message(sender="@alice:localhost", body="Can someone help?"),
+            _message(sender=self.sender, body="Can someone help?"),
         ]
         assert (
             agent_response_should_respond(
@@ -1276,10 +1276,10 @@ class TestAgentResponseLogic:
 
         # Agent already participating in multi-human thread → still require mention
         owned_thread_history = [
-            _message(sender="@alice:localhost", body="help"),
+            _message(sender=self.sender, body="help"),
             _message(sender="@bob:localhost", body="me too"),
             _message(sender=self.agent_id("calculator"), body="Sure, I can help."),
-            _message(sender="@alice:localhost", body="Can you continue?"),
+            _message(sender=self.sender, body="Can you continue?"),
         ]
         assert (
             agent_response_should_respond(

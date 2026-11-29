@@ -328,7 +328,7 @@ async def test_evaluators_use_the_shared_openai_credential(tmp_path: Path, monke
     paths = test_runtime_paths(tmp_path)
     settings = OpenAIDecisionsJudgmentConfig(provider="openai_decisions", threshold=0.7, timeout_seconds=2)
     assert create_judgment_evaluator(settings, Config(), paths, owner="agent", question_id="simple_task") is None
-    assert create_choice_evaluator(settings, paths, owner="router", question_id="responder") is None
+    assert create_choice_evaluator(settings, Config(), paths, owner="router", question_id="responder") is None
 
     get_runtime_shared_credentials_manager(paths).save_credentials("openai", {"api_key": "stored-openai-key"})
     calls: list[tuple[str, str]] = []
@@ -340,7 +340,7 @@ async def test_evaluators_use_the_shared_openai_credential(tmp_path: Path, monke
 
     monkeypatch.setattr(JudgmentClient, "_post", post)
     evaluate = create_judgment_evaluator(settings, Config(), paths, owner="agent", question_id="simple_task")
-    choose = create_choice_evaluator(settings, paths, owner="router", question_id="responder")
+    choose = create_choice_evaluator(settings, Config(), paths, owner="router", question_id="responder")
     assert evaluate is not None
     assert choose is not None
 

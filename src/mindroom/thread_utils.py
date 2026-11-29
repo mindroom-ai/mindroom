@@ -10,9 +10,17 @@ from mindroom import authorization
 from mindroom.constants import (
     COPIED_MENTIONS_KEY,
     EXACT_MENTIONS_KEY,
+    NON_TURN_META_NOTICE_CONTENT_KEYS,
+    ROUTER_AGENT_NAME,
     SKIP_MENTIONS_KEY,
+    TEAM_MEMBERS_CONTENT_KEY,
+    THREAD_SUMMARY_CONTENT_KEY,
+    TODO_POKE_CONTENT_KEY,
+    VISIBLE_ROUTER_VOICE_ECHO_KEY,
+    VOICE_TRANSCRIPT_KEY,
     WAKE_MENTIONED_KEY,
 )
+from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND, source_kind_from_content
 from mindroom.entity_resolution import entity_identity_registry, persisted_owner_matrix_id
 from mindroom.matrix.mentions import resolve_mentioned_user_ids_from_text
 from mindroom.matrix.room_membership import room_membership_is_complete
@@ -20,7 +28,7 @@ from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 
     import nio
 
@@ -208,6 +216,35 @@ def _local_thread_history(
     return [msg for msg in thread_history if msg.room_id is None or msg.room_id == room_id]
 
 
+def _is_agent_participation_message(msg: ResolvedVisibleMessage) -> bool:
+    content = msg.content
+    return not (
+        source_kind_from_content(content) == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+        or content.get(VOICE_TRANSCRIPT_KEY)
+        or content.get(VISIBLE_ROUTER_VOICE_ECHO_KEY)
+        or any(
+            key in content
+            for key in (THREAD_SUMMARY_CONTENT_KEY, TODO_POKE_CONTENT_KEY, *NON_TURN_META_NOTICE_CONTENT_KEYS)
+        )
+    )
+
+
+def thread_participation_messages(
+    history: Sequence[ResolvedVisibleMessage],
+    room_id: str | None,
+) -> Iterator[ResolvedVisibleMessage]:
+    """Yield local conversation messages, not relays or runtime notices."""
+    return (msg for msg in _local_thread_history(history, room_id) if _is_agent_participation_message(msg))
+
+
+def thread_reply_team_members(msg: ResolvedVisibleMessage, config: Config) -> tuple[str, ...]:
+    """Read configured team members from a reply whose sender the caller has already verified as managed."""
+    members = msg.content.get(TEAM_MEMBERS_CONTENT_KEY)
+    if not isinstance(members, list) or not all(isinstance(name, str) for name in members):
+        return ()
+    return tuple(dict.fromkeys(name for name in members if name in config.agents))
+
+
 def get_agents_in_thread(
     thread_history: Sequence[ResolvedVisibleMessage],
     config: Config,
@@ -215,17 +252,43 @@ def get_agents_in_thread(
     *,
     room_id: str | None = None,
 ) -> list[MatrixID]:
-    """Get list of unique agents that have participated in thread.
-
-    Note: The owner account is excluded from the participant list as it's not
-    a conversation participant. When ``room_id`` is provided, foreign cross-room
-    fork prefix rows are ignored so destination-local participation governs routing.
-
-    Preserves the order of first participation while preventing duplicates.
-    """
+    """Return local participating agents and teams in order of first participation, excluding the owner account."""
     registry = entity_identity_registry(config, runtime_paths)
-    local_history = _local_thread_history(thread_history, room_id)
-    return _agents_from_user_ids(dict.fromkeys(msg.sender for msg in local_history), registry)
+    names: dict[str, None] = {}
+    for msg in thread_participation_messages(thread_history, room_id):
+        sender = registry.current_entity_name_for_user_id(msg.sender)
+        if sender is None:
+            continue
+        if sender != ROUTER_AGENT_NAME:
+            names.setdefault(sender)
+        for member in thread_reply_team_members(msg, config):
+            names.setdefault(member)
+    return [registry.current_ids[name] for name in names if name in registry.current_ids]
+
+
+def get_last_thread_responder(
+    thread_history: Sequence[ResolvedVisibleMessage],
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    room_id: str | None = None,
+    eligible_agent_names: Collection[str] | None = None,
+) -> str | None:
+    """Return the most recent eligible local responder, including a team where multiple members may still reply."""
+    registry = entity_identity_registry(config, runtime_paths)
+    eligible = registry.current_ids if eligible_agent_names is None else eligible_agent_names
+    for msg in reversed(_local_thread_history(thread_history, room_id)):
+        if not _is_agent_participation_message(msg):
+            continue
+        sender = registry.current_entity_name_for_user_id(msg.sender, include_router=False)
+        if sender is None:
+            continue
+        members = [name for name in thread_reply_team_members(msg, config) if name in eligible]
+        if members:
+            return "team" if len(members) > 1 else members[0]
+        if sender in eligible:
+            return sender
+    return None
 
 
 def _agents_from_user_ids(user_ids: Iterable[str], registry: EntityIdentityRegistry) -> list[MatrixID]:
@@ -281,7 +344,7 @@ def thread_requires_explicit_agent_targeting(
     available_responders_in_room: Sequence[MatrixID] | None = None,
     room_id: str | None = None,
 ) -> bool:
-    """Return whether a thread already has visible ownership or multiple human participants."""
+    """Block steward routing when one agent already owns the thread or multiple humans are talking."""
     sender_visible_responders = _filter_thread_agents_for_sender(
         get_agents_in_thread(thread_history, config, runtime_paths, room_id=room_id),
         sender_id,
@@ -290,7 +353,7 @@ def thread_requires_explicit_agent_targeting(
         membership_index,
         available_responders_in_room=available_responders_in_room,
     )
-    if sender_visible_responders:
+    if len(sender_visible_responders) == 1:
         return True
     return has_multiple_non_agent_users_in_thread(
         thread_history,
@@ -324,36 +387,6 @@ def _filter_thread_agents_for_sender(
     )
 
 
-def get_all_mentioned_agents_in_thread(
-    thread_history: Sequence[ResolvedVisibleMessage],
-    config: Config,
-    runtime_paths: RuntimePaths,
-    *,
-    room_id: str | None = None,
-) -> list[MatrixID]:
-    """Get all unique agent MatrixIDs the thread's messages count as mentioning; see ``history_mentioned_user_ids``.
-
-    When ``room_id`` is provided, foreign cross-room fork prefix rows are ignored so
-    parent-room mentions do not implicitly form teams in the destination room.
-
-    Preserves the order of first mention while preventing duplicates.
-    """
-    mentioned_agents = []
-    seen_ids: set[str] = set()
-    registry = entity_identity_registry(config, runtime_paths)
-
-    for msg in _local_thread_history(thread_history, room_id):
-        user_ids = history_mentioned_user_ids(msg.content, config, runtime_paths)
-        agents = _agents_from_user_ids(user_ids, registry)
-
-        for agent in agents:
-            if agent.full_id not in seen_ids:
-                mentioned_agents.append(agent)
-                seen_ids.add(agent.full_id)
-
-    return mentioned_agents
-
-
 def _decide_thread_agent_response(
     *,
     agent_matrix_id: MatrixID,
@@ -367,7 +400,13 @@ def _decide_thread_agent_response(
     room_id: str,
 ) -> AgentResponseDecision:
     """Decide unmentioned thread continuation for an available agent."""
-    if has_multiple_non_agent_users_in_thread(thread_history, config, runtime_paths, room_id=room_id):
+    if has_multiple_non_agent_users_in_thread(
+        thread_history,
+        config,
+        runtime_paths,
+        current_sender_id=sender_id,
+        room_id=room_id,
+    ):
         return AgentResponseDecision(False, "multiple_non_agent_users_in_thread")
 
     thread_agents = agents_in_thread
