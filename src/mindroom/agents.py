@@ -47,7 +47,7 @@ from mindroom.delegation.personas import (
     persona_tool_policy,
     require_built_persona_tools,
 )
-from mindroom.delegation.state import is_delegation_function
+from mindroom.delegation.state import is_delegate_toolkit_function, is_delegation_function
 from mindroom.desktop.credentials import has_ready_self_service_desktop
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
@@ -71,6 +71,7 @@ from mindroom.shared_directories.paths import describe_agent_pending_invitations
 from mindroom.system_prompt import render_session_context
 from mindroom.timing import timed, timed_block
 from mindroom.tool_jobs.authorization import authority_snapshot
+from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_jobs.execution import JobActor, approval_can_run_as_job, assembled_job_tools, with_job_admission
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled, toolkit_is_background_excluded
 from mindroom.tool_system import toolkit_builder
@@ -883,11 +884,15 @@ def apply_tool_approval_capability(
         if not may_gate:
             return function
         alias = toolkit_approval_alias(config, tools, registered_tool_name, function.name)
-        if alias is None or not alias.allow_non_resumable_passthrough:
-            return None
-        return _wrap_non_resumable_alias_entrypoint(function, config=config, alias=alias)
+        return (
+            _wrap_non_resumable_alias_entrypoint(function, config=config, alias=alias)
+            if alias is not None and alias.allow_non_resumable_passthrough
+            else None
+        )
 
     def offered(function: ToolFunction) -> ToolFunction | None:
+        if function.require_explicit_approval and job_owns_execution():
+            return None
         policy_names = approval_policy_names(config, tools, registered_tool_name, function.name)
         own_may_gate = function.name in policy_names and tool_may_require_approval(
             config,
@@ -1040,8 +1045,9 @@ def _is_schedulable_gated_function(function: ToolFunction) -> bool:
     return (
         function.toolkit not in {None, "scheduler"}
         and function.registered_toolkit != "scheduler"
-        and not is_delegation_function(function)
+        and not is_delegate_toolkit_function(function)
         and not function.controls_run
+        and not function.require_explicit_approval
         and function.gate is not None
     )
 
@@ -2376,7 +2382,13 @@ def create_agent(
         and agent_mode == "standard"
         and delegation_depth == 0
         and not disable_runtime_capabilities
-        and standard_cli_eligible(config, runtime_paths, agent_name, execution_identity)
+        and standard_cli_eligible(
+            config,
+            runtime_paths,
+            agent_name,
+            execution_identity,
+            worker_target=agent_runtime.execution.worker_target,
+        )
         else None
     )
     if windowed_toolkits is not None:

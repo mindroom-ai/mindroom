@@ -57,6 +57,7 @@ from mindroom.tool_system.worker_proxy_client import (
     execute_worker_proxy_request,
     post_worker_proxy_request,
     record_proxy_response_failure_for_worker,
+    strip_primary_shell_settings,
     to_json_compatible,
     worker_request_headers,
 )
@@ -891,6 +892,8 @@ def _build_execute_request(
     _reject_sandbox_output_path(has_output_path=has_output_path, sandbox=admitted_sandbox)
     sandboxed = admitted_sandbox is not None
     config_overrides = dict(stand_ins.tool_config_overrides or {})
+    strip_primary_shell_settings(tool_name, config_overrides)
+    strip_primary_shell_settings(tool_name, init_overrides)
     if sandboxed:
         call_environment = ToolEnvironment()
         execution_env: dict[str, str] = {}

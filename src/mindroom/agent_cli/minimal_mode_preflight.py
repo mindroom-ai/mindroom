@@ -6,6 +6,7 @@ complete list at once instead of one requirement per attempt.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindroom.agent_cli.shell_access import minimal_shell_problems
@@ -83,7 +84,7 @@ def minimal_mode_problems(
     ).worker_target
     return [
         *_shell_problems(config, runtime_paths, agent_name, worker_target),
-        *minimal_shell_problems(config, runtime_paths, agent_name),
+        *minimal_shell_problems(config, runtime_paths, agent_name, worker_target=worker_target),
     ]
 
 
@@ -97,14 +98,23 @@ def minimal_subagent_candidates(
     if caller_identity is not None and caller_identity.channel != "matrix":
         return []
     tools = config_plugins(config, runtime_paths).tools
-    return [
-        name
-        for name in agent_names
-        if name in config.agents
-        and not tool_may_require_approval(config, SHELL_FUNCTION, agent_name=name)
-        and _effective_shell(config, name, tools) is not None
-        and not minimal_shell_problems(config, runtime_paths, name)
-    ]
+    candidates = []
+    for name in agent_names:
+        if (
+            name not in config.agents
+            or tool_may_require_approval(config, SHELL_FUNCTION, agent_name=name)
+            or _effective_shell(config, name, tools) is None
+        ):
+            continue
+        # Before a child session exists, only its agent name changes; credentials are scoped to the caller's identity.
+        identity = replace(caller_identity, agent_name=name) if caller_identity is not None else None
+        try:
+            target = resolve_agent_execution(name, config, runtime_paths, execution_identity=identity).worker_target
+        except ValueError:
+            continue  # A private child may not have a valid requester scope to advertise.
+        if not minimal_shell_problems(config, runtime_paths, name, worker_target=target):
+            candidates.append(name)
+    return candidates
 
 
 def render_minimal_mode_problems(agent_name: str, problems: list[str], runtime_paths: RuntimePaths) -> str:

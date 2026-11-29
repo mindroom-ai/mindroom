@@ -29,7 +29,11 @@ from mindroom.agent_loop.output_limit import output_limit_policy
 from mindroom.agent_loop.tools import failed_answer
 from mindroom.approval.receipt import approval_receipt_hook
 from mindroom.custom_tools.read_tool_output import READ_TOOL_OUTPUT_NAME
-from mindroom.delegation.lifecycle import child_usage_hook
+from mindroom.delegation.lifecycle import (
+    child_steering_before_request_hook,
+    child_steering_continue_hook,
+    child_usage_hook,
+)
 from mindroom.history.message_content import has_in_turn_fallback, prune_in_turn_tool_images
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
@@ -50,7 +54,13 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
-    from mindroom.agent_loop.model_loop import AnswerToolCalls, BeforeRequestHook, LoopState, TurnProgressHook
+    from mindroom.agent_loop.model_loop import (
+        AnswerToolCalls,
+        BeforeRequestHook,
+        ContinueAfterTextHook,
+        LoopState,
+        TurnProgressHook,
+    )
     from mindroom.agent_loop.spec import AgentSpec
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -144,6 +154,8 @@ def agent_loop_hooks(
         queued_notices=queued_notices,
         steering=steering,
         skill_review_capture=skill_review_capture,
+        before_compaction=(child_steering_before_request_hook(),),
+        continue_after_text=(child_steering_continue_hook(),),
     )
     # First, so a delegated child's usage shows before a compaction the request may wait for.
     hooks = replace(hooks, before_request=(child_usage_hook(turn.config), *hooks.before_request))
@@ -207,6 +219,8 @@ def _loop_hooks(
     queued_notices: bool,
     steering: bool,
     skill_review_capture: SkillReviewCapture | None,
+    before_compaction: tuple[BeforeRequestHook, ...] = (),
+    continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
 ) -> LoopHooks:
     """Return the hooks of one run or resume, in the order the loop applies them before each request.
 
@@ -215,9 +229,9 @@ def _loop_hooks(
     compaction's sizing see the definitions the request sends; the participation gate decides next, so a reply that
     stays silent never compacts or requests; the bound approval receipt then joins the messages of a run that reads
     it, before its first request as a reader; in-turn tool-image pruning next batch-prunes older seen tool images
-    unless the route enforces strict thinking prefixes or a fallback already answered in this turn; mid-turn
-    compaction last sizes the request that is sent, rewrites the
-    live messages, keeping the receipt, and folds into the scope only when the run replays it; the checkpoint then
+    unless the route enforces strict thinking prefixes or a fallback already answered in this turn. Any parent
+    steering joins the request before mid-turn compaction sizes it, so unread updates count toward the budget but
+    are kept verbatim. The checkpoint then
     saves the run as that request finds it, and again before each tool batch runs. Queued-message notices
     follow every tool batch and a resume's entry when ``queued_notices`` is on, and a ``steering`` run ends at such a
     batch for a message that steers it instead; the run hears of the ended jobs of
@@ -230,6 +244,7 @@ def _loop_hooks(
         before_request.append(participation_hook(participation, model))
     before_request.append(approval_receipt_hook)
     before_request.append(_prune_in_turn_tool_images_hook(model))
+    before_request.extend(before_compaction)
     before_request.append(
         mid_turn_compaction_hook(
             config=turn.config,
@@ -255,6 +270,7 @@ def _loop_hooks(
     notice_text = turn.config.get_prompt("QUEUED_MESSAGE_NOTICE_TEXT")
     return LoopHooks(
         before_request=tuple(before_request),
+        continue_after_text=continue_after_text,
         after_turn=(
             native_compaction_after_turn_hook(
                 config=turn.config,

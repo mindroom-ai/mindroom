@@ -20,7 +20,7 @@ from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.lifecycle import MAX_DELEGATION_DEPTH
-from mindroom.delegation.state import DELEGATION_FUNCTIONS
+from mindroom.delegation.state import DELEGATE_TOOLKIT_FUNCTIONS, DELEGATION_FUNCTIONS
 from mindroom.knowledge.utils import _KnowledgeResolution
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
@@ -139,10 +139,39 @@ class TestDelegateTools:
         """Test that the toolkit is registered with the correct name."""
         assert tools.name == "delegate"
 
-    def test_toolkit_offers_exactly_the_delegation_functions(self, tools: DelegateTools) -> None:
-        """The names the driver, the approval capability, and the tool metadata share are the toolkit's own functions."""
+    def test_toolkit_offers_exactly_the_delegation_functions(
+        self,
+        tools: DelegateTools,
+        config: Config,
+        tmp_path: Path,
+    ) -> None:
+        """Only a caller with managed jobs gets steering, after the two delegation functions."""
         assert tuple(tools.functions) == DELEGATION_FUNCTIONS
-        assert builtin_tool_registry().entries["delegate"].function_names == DELEGATION_FUNCTIONS
+        assert builtin_tool_registry().entries["delegate"].function_names == DELEGATE_TOOLKIT_FUNCTIONS
+
+        context = get_tool_runtime_context()
+        assert context is not None
+        with patch("mindroom.custom_tools.delegate.get_background_runtime", return_value=MagicMock()):
+            background = DelegateTools(
+                "leader",
+                context.runtime_paths,
+                config,
+                tmp_path,
+                execution_identity=context.execution_identity,
+                calls_as_jobs=True,
+            )
+        assert (
+            tuple(background.functions)
+            == DELEGATE_TOOLKIT_FUNCTIONS
+            == (
+                "run_subagent",
+                "continue_subagent",
+                "steer_subagent",
+            )
+        )
+        steer = toolkit_offers(background, "steer_subagent")
+        assert steer.offer_background_after is False
+        assert steer.offer_output_path is False
 
     def test_schema_requires_task_and_title_and_allows_omitted_or_null_agent_name(self, tools: DelegateTools) -> None:
         """The model must be able to request a self subagent using only its task and the title people see it by."""

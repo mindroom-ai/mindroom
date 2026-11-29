@@ -39,6 +39,8 @@ _TRIGGER_ID_PATTERN = r"^[a-zA-Z0-9_-]+$"
 _TRIGGER_RECORDS_VERSION = 1
 _EXTERNAL_TRIGGER_STATE_DIR = "external_triggers"
 _TRIGGER_RECORDS_FILENAME = "triggers.json"
+MIN_HEARTBEAT_INTERVAL_SECONDS = 30
+MAX_HEARTBEAT_INTERVAL_SECONDS = 7 * 86400
 
 
 class ExternalTriggerStoreError(RuntimeError):
@@ -114,6 +116,19 @@ class ExternalTriggerRecord(BaseModel):
     created_at: int
     updated_at: int
     last_fired_at: int | None = None
+    # LEGACY_COMPAT: Trigger records without heartbeat fields.
+    # Legacy format: triggers.json records omit the interval and both heartbeat timestamps.
+    # Last legacy release: v2026.11.720 at implementation; the heartbeat release first writes the added fields.
+    # Handling: Missing fields default to None, leaving existing triggers unarmed.
+    # Coverage: tests/test_external_trigger_store.py::test_legacy_record_without_activity_fields_loads
+    heartbeat_interval_seconds: int | None = Field(
+        default=None,
+        strict=True,
+        ge=MIN_HEARTBEAT_INTERVAL_SECONDS,
+        le=MAX_HEARTBEAT_INTERVAL_SECONDS,
+    )
+    last_heartbeat_at: int | None = None
+    heartbeat_alerted_at: int | None = None
 
     @field_validator("owner_user_id")
     @classmethod
@@ -150,7 +165,10 @@ class ExternalTriggerRecord(BaseModel):
 
     @model_validator(mode="after")
     def validate_auth(self) -> ExternalTriggerRecord:
-        """Require exactly the key material used by the selected auth mode."""
+        """Require valid key material and reusable delivery for heartbeat monitoring."""
+        if self.heartbeat_interval_seconds is not None and self.delivery_mode != "reusable":
+            msg = "Heartbeat monitoring is only supported for reusable triggers."
+            raise ValueError(msg)
         if self.auth == "ed25519":
             if not self.key_id or not self.public_key or not self.public_key_fingerprint:
                 msg = "ed25519 triggers require key id, public key, and fingerprint"
@@ -173,6 +191,22 @@ class ExternalTriggerRecord(BaseModel):
             msg = "capability triggers must be single use"
             raise ValueError(msg)
         return self
+
+
+def heartbeat_grace_seconds(interval_seconds: int) -> int:
+    """Return the additional time to allow before declaring a trigger quiet."""
+    return min(max(30, interval_seconds // 4), 300)
+
+
+def last_heartbeat_or_delivery_at(record: ExternalTriggerRecord) -> int | None:
+    """Return the last activity timestamp, excluding trigger management changes."""
+    return max((ts for ts in (record.last_fired_at, record.last_heartbeat_at) if ts is not None), default=None)
+
+
+def heartbeat_activity_anchor(record: ExternalTriggerRecord) -> int:
+    """Return the start of the current heartbeat monitoring window."""
+    last_activity = last_heartbeat_or_delivery_at(record)
+    return record.updated_at if last_activity is None else max(record.updated_at, last_activity)
 
 
 class TriggerDeliverySnapshot(BaseModel):
@@ -274,6 +308,7 @@ class ExternalTriggerStore:
         replay_window_seconds: int | None = None,
         max_body_bytes: int | None = None,
         enabled: bool = True,
+        heartbeat_interval_seconds: int | None = None,
         config: Config,
     ) -> ExternalTriggerRecord:
         """Create one trigger record after validating current config policy."""
@@ -304,6 +339,7 @@ class ExternalTriggerStore:
             max_body_bytes=min(max_body_bytes or policy.default_max_body_bytes, policy.max_body_bytes),
             created_at=now,
             updated_at=now,
+            heartbeat_interval_seconds=heartbeat_interval_seconds,
         )
         return self._insert_record(record, config=config)
 
@@ -366,6 +402,32 @@ class ExternalTriggerStore:
             self._write_records(records)
         return record
 
+    def update_heartbeat(
+        self,
+        trigger_id: str,
+        *,
+        heartbeat_interval_seconds: int | None,
+        actor_user_id: str,
+        config: Config,
+    ) -> ExternalTriggerRecord:
+        """Set or clear a heartbeat interval as the trigger owner."""
+        with advisory_file_lock(self._lock_path):
+            records = self._read_records()
+            record = self._require_owned_record(records, trigger_id, actor_user_id, config, allow_admin=False)
+            if record.delivery_mode != "reusable":
+                msg = "Heartbeat monitoring is only supported for reusable triggers."
+                raise ExternalTriggerStoreError(msg)
+            updated = _validate_record_update(
+                record,
+                heartbeat_interval_seconds=heartbeat_interval_seconds,
+                heartbeat_alerted_at=None if heartbeat_interval_seconds is None else record.heartbeat_alerted_at,
+                version=record.version + 1,
+                updated_at=int(time.time()),
+            )
+            records.triggers[trigger_id] = updated
+            self._write_records(records)
+            return updated
+
     def set_enabled(
         self,
         trigger_id: str,
@@ -379,9 +441,11 @@ class ExternalTriggerStore:
             records = self._read_records()
             record = self._require_owned_record(records, trigger_id, actor_user_id, config)
             updated = _validate_record_update(
-                record.model_copy(
-                    update={"enabled": enabled, "version": record.version + 1, "updated_at": int(time.time())},
-                ),
+                record,
+                enabled=enabled,
+                heartbeat_alerted_at=record.heartbeat_alerted_at if enabled else None,
+                version=record.version + 1,
+                updated_at=int(time.time()),
             )
             records.triggers[trigger_id] = updated
             self._write_records(records)
@@ -413,16 +477,13 @@ class ExternalTriggerStore:
                 msg = "only ed25519 trigger keys can be rotated"
                 raise ExternalTriggerStoreError(msg)
             updated = _validate_record_update(
-                record.model_copy(
-                    update={
-                        "auth_epoch": record.auth_epoch + 1,
-                        "key_id": non_empty_stripped(key_id, field_name="key_id"),
-                        "public_key": normalized_public_key,
-                        "public_key_fingerprint": _public_key_fingerprint_from_bytes(public_key_bytes),
-                        "version": record.version + 1,
-                        "updated_at": int(time.time()),
-                    },
-                ),
+                record,
+                auth_epoch=record.auth_epoch + 1,
+                key_id=non_empty_stripped(key_id, field_name="key_id"),
+                public_key=normalized_public_key,
+                public_key_fingerprint=_public_key_fingerprint_from_bytes(public_key_bytes),
+                version=record.version + 1,
+                updated_at=int(time.time()),
             )
             records.triggers[trigger_id] = updated
             self._write_records(records)
@@ -436,17 +497,56 @@ class ExternalTriggerStore:
             records.triggers.pop(trigger_id)
             self._write_records(records)
 
-    def record_fired(self, trigger_id: str, *, expected_uid: str, fired_at: int) -> None:
-        """Record one successful, non-duplicate delivery timestamp if the same trigger still exists."""
+    def record_fired(self, trigger_id: str, *, expected_uid: str, fired_at: int) -> bool:
+        """Record successful delivery if the trigger still exists, returning whether it was quiet."""
+        return self._record_activity(trigger_id, expected_uid=expected_uid, timestamp=fired_at, heartbeat=False)
+
+    def record_heartbeat(self, trigger_id: str, *, expected_uid: str, heartbeat_at: int) -> bool:
+        """Record an authenticated heartbeat, returning whether the trigger was quiet."""
+        return self._record_activity(trigger_id, expected_uid=expected_uid, timestamp=heartbeat_at, heartbeat=True)
+
+    def _record_activity(self, trigger_id: str, *, expected_uid: str, timestamp: int, heartbeat: bool) -> bool:
         with advisory_file_lock(self._lock_path):
             records = self._read_records()
             record = records.triggers.get(trigger_id)
             if record is None or record.uid != expected_uid:
-                return
+                return False
+            if heartbeat and (not record.enabled or record.delivery_mode != "reusable"):
+                return False
             records.triggers[trigger_id] = _validate_record_update(
-                record.model_copy(update={"last_fired_at": fired_at}),
+                record,
+                last_fired_at=record.last_fired_at if heartbeat else timestamp,
+                last_heartbeat_at=timestamp if heartbeat else record.last_heartbeat_at,
+                heartbeat_alerted_at=None,
             )
             self._write_records(records)
+            return record.heartbeat_alerted_at is not None
+
+    def mark_heartbeat_alerted(
+        self,
+        trigger_id: str,
+        *,
+        expected_uid: str,
+        expected_anchor: int,
+        alerted_at: int,
+    ) -> bool:
+        """Mark a quiet period alerted only if the enabled, armed trigger is unchanged."""
+        with advisory_file_lock(self._lock_path):
+            records = self._read_records()
+            record = records.triggers.get(trigger_id)
+            if (
+                record is None
+                or record.uid != expected_uid
+                or not record.enabled
+                or record.delivery_mode != "reusable"
+                or record.heartbeat_interval_seconds is None
+                or record.heartbeat_alerted_at is not None
+                or heartbeat_activity_anchor(record) != expected_anchor
+            ):
+                return False
+            records.triggers[trigger_id] = _validate_record_update(record, heartbeat_alerted_at=alerted_at)
+            self._write_records(records)
+            return True
 
     def consume_single_use(self, trigger_id: str, *, expected_uid: str) -> None:
         """Delete the same single-use trigger that produced a delivery snapshot."""
@@ -516,20 +616,22 @@ class ExternalTriggerStore:
         trigger_id: str,
         actor_user_id: str,
         config: Config,
+        *,
+        allow_admin: bool = True,
     ) -> ExternalTriggerRecord:
         record = records.triggers.get(trigger_id)
         if record is None:
             msg = f"external trigger not found: {trigger_id}"
             raise ExternalTriggerStoreError(msg)
         actor_ids = equivalent_requester_ids(actor_user_id, config, self._runtime_paths)
-        if record.owner_user_id not in actor_ids and not is_external_trigger_administrator(
-            config,
-            self._runtime_paths,
-            actor_user_id,
+        if record.owner_user_id in actor_ids or (
+            allow_admin and is_external_trigger_administrator(config, self._runtime_paths, actor_user_id)
         ):
-            msg = "external trigger can only be changed by its owner or an external trigger admin"
-            raise ExternalTriggerStoreError(msg)
-        return record
+            return record
+        msg = "external trigger can only be changed by its owner"
+        if allow_admin:
+            msg += " or an external trigger admin"
+        raise ExternalTriggerStoreError(msg)
 
     def _validate_record_against_config(self, record: ExternalTriggerRecord, config: Config) -> None:
         require_human_owner(record.owner_user_id, config, self._runtime_paths)
@@ -660,6 +762,6 @@ def _room_ids_match(left: str, right: str, runtime_paths: RuntimePaths) -> bool:
     return resolve_room_id(left, runtime_paths) == resolve_room_id(right, runtime_paths)
 
 
-def _validate_record_update(record: ExternalTriggerRecord) -> ExternalTriggerRecord:
-    """Validate a record produced through ``model_copy(update=...)``."""
-    return ExternalTriggerRecord.model_validate(record.model_dump(mode="json"))
+def _validate_record_update(record: ExternalTriggerRecord, **updates: object) -> ExternalTriggerRecord:
+    """Build a new record, validating every changed field."""
+    return ExternalTriggerRecord.model_validate(record.model_dump() | updates)

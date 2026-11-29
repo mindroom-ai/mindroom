@@ -35,6 +35,8 @@ class ToolGate(StrEnum):
     DELEGATION = "delegation"
 
 
+# Authored confirmation that neither a timed grant nor an auto-approve window can satisfy.
+EXPLICIT_CONFIRMATION_APPROVAL_TYPE = "mindroom_explicit_confirm"
 # The gates whose call pauses its run until a human confirms or denies it.
 CONFIRMATION_GATES = frozenset({ToolGate.CONFIRM, ToolGate.POLICY})
 # The ``approval_type`` a paused call stores when an approval rule, not the tool, asks for its confirmation; a timed
@@ -81,6 +83,7 @@ class ToolFunction:
     compat_parameters: frozenset[str] = frozenset()
     strict: bool | None = None
     gate: ToolGate | None = None
+    require_explicit_approval: bool = False
     stop_after_call: bool = False
     may_stop_run: bool = False
     offer_background_after: bool = True
@@ -117,6 +120,8 @@ class ToolFunction:
             execution.external_execution_required = True
         if self.gate is ToolGate.POLICY:
             execution.approval_type = POLICY_CONFIRMATION_APPROVAL_TYPE
+        elif self.gate is ToolGate.CONFIRM and self.require_explicit_approval:
+            execution.approval_type = EXPLICIT_CONFIRMATION_APPROVAL_TYPE
         return execution
 
 

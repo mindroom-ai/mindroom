@@ -23,6 +23,7 @@ from mindroom.constants import RuntimePaths, resolve_runtime_paths, workspace_ho
 from mindroom.path_confinement import MAX_READ_BYTES
 from mindroom.shell.background_log import BackgroundLogPolicy, open_background_log
 from mindroom.shell.background_scope import shell_background_scope
+from mindroom.shell.environment import _workspace_home_contract_env_from_process_env, shell_subprocess_env
 from mindroom.shell.output import (
     _CAPPED_STREAM_BURST_READS,
     _MAX_OUTPUT_BYTES,
@@ -56,8 +57,6 @@ from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.toolkits import toolkit_function
 from mindroom.tools.shell import (
     _shell_output_policies,
-    _shell_subprocess_env,
-    _workspace_home_contract_env_from_process_env,
     shell_tools,
 )
 from tests.process_helpers import assert_linux_pid_not_running
@@ -841,7 +840,7 @@ def test_shell_subprocess_env_exports_workspace_from_base_dir_without_home_contr
     """Local execution keeps the host HOME but still exports the workspace env var."""
     workspace = tmp_path / "workspace"
 
-    env = _shell_subprocess_env(
+    env = shell_subprocess_env(
         {},
         call_environment=ToolEnvironment(),
         base_process_env={"HOME": "/home/host-user"},
@@ -861,7 +860,7 @@ def test_shell_subprocess_env_replaces_incomplete_workspace_contract(tmp_path: P
         "MINDROOM_AGENT_WORKSPACE": str(stale_workspace),
     }
 
-    env = _shell_subprocess_env(
+    env = shell_subprocess_env(
         {"MINDROOM_AGENT_WORKSPACE": str(stale_workspace)},
         call_environment=ToolEnvironment(),
         base_process_env=base_env,
@@ -884,7 +883,7 @@ def test_shell_subprocess_env_prefers_worker_home_contract_over_base_dir(tmp_pat
         "VIRTUAL_ENV": str(tmp_path / "venv"),
     }
 
-    env = _shell_subprocess_env(
+    env = shell_subprocess_env(
         {},
         call_environment=ToolEnvironment(),
         base_process_env=base_env,
@@ -899,7 +898,7 @@ def test_shell_subprocess_env_prefers_worker_home_contract_over_base_dir(tmp_pat
 def test_shell_strips_runner_state_from_sandboxed_call_overlays_only(sandbox: bool) -> None:
     """The final scrub covers per-call overlays without affecting other runner calls."""
     runner_key = "MINDROOM_SANDBOX_DEDICATED_WORKER_KEY"
-    subprocess_env = _shell_subprocess_env(
+    subprocess_env = shell_subprocess_env(
         {},
         call_environment=ToolEnvironment(values={runner_key: "worker-key", "NO_PROXY": "localhost"}),
         process_environ={},

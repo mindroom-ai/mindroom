@@ -53,7 +53,11 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.progress import tool_progress_through
 from mindroom.tool_system.runtime_context import current_execution_identity, get_tool_runtime_context
 from mindroom.tool_system.tool_calls import ToolCallTiming, record_tool_failure, record_tool_success
-from mindroom.tool_system.tool_environment import ToolEnvironment, collected_tool_environment
+from mindroom.tool_system.tool_environment import (
+    ToolEnvironment,
+    collected_primary_shell_broker_environment,
+    collected_tool_environment,
+)
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 
 if TYPE_CHECKING:
@@ -84,7 +88,7 @@ type _ToolApprovalGate = Callable[[BackgroundScriptToolOrigin, str, dict[str, An
 logger = get_logger(__name__)
 # The shell command call, by toolkit and function: the one call a temporary secret is a variable of, and the call whose
 # command gets the egress broker's env when it runs in the primary.
-_SHELL_COMMAND = ("shell", "run_shell_command")
+_SHELL_COMMANDS = {("shell", "run_shell_command"), ("shell", "run_unsandboxed_shell_command")}
 
 
 @dataclass(slots=True)
@@ -735,11 +739,14 @@ async def _execute_bridge(  # noqa: C901, PLR0915
     # Only a shell command gets it. A terminal started with it would keep it past its lifetime, for everyone who
     # types there.
     given = await _given_secrets(resolved_context)
-    if given and (registered_toolkit, tool_name) == _SHELL_COMMAND:
+    if given and (registered_toolkit, tool_name) in _SHELL_COMMANDS:
         environment = environment.then(ToolEnvironment(values=given))
     # The egress broker's env goes over everything else, as the sandbox proxy puts it over a worker call's own.
-    if (registered_toolkit, tool_name) == _SHELL_COMMAND and egress_broker_enabled(resolved_context.runtime_paths):
-        environment = environment.then(await _primary_shell_broker_environment(resolved_context))
+    if (registered_toolkit, tool_name) in _SHELL_COMMANDS and egress_broker_enabled(resolved_context.runtime_paths):
+        broker_env = await _primary_shell_broker_environment(resolved_context)
+        environment = environment.then(broker_env)
+    else:
+        broker_env = ToolEnvironment()
 
     # Refuse the tool body to work that was stopped, or lost its grant, while its hooks and approval ran.
     try:
@@ -752,7 +759,7 @@ async def _execute_bridge(  # noqa: C901, PLR0915
     masked = _without_given_secrets(func, given)
 
     async def tool(**kwargs: Any) -> _ToolHookResult:  # noqa: ANN401 - the tool's own arguments
-        with collected_tool_environment(environment):
+        with collected_tool_environment(environment), collected_primary_shell_broker_environment(broker_env):
             return await masked(**kwargs)
 
     # The result-transform hooks check the masked result outside the call's environment, and the record gets what

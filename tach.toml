@@ -502,6 +502,7 @@ expose = [
 [[modules]]
 path = "mindroom.agent_cli.shell_access"
 depends_on = [
+    "mindroom.tool_system.settings",
     "mindroom.agent_cli.shell_contract",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.placement",
@@ -1080,6 +1081,7 @@ depends_on = [
     "mindroom.approval.tool_approval",
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.authorization",
+    "mindroom.tool_jobs.control",
     "mindroom.tool_jobs.settings",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.dynamic_toolkits",
@@ -2469,6 +2471,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.delegate"
 depends_on = [
+    "mindroom.delegation.steering",
+    "mindroom.delegation.storage",
     "mindroom.agent_cli.minimal_mode_preflight",
     "mindroom.agent_descriptions",
     "mindroom.delegation.direct",
@@ -2731,6 +2735,7 @@ depends_on = [
 path = "mindroom.external_triggers.executor"
 depends_on = [
     "mindroom.constants",
+    "mindroom.external_triggers.models",
     "mindroom.hooks.sender",
     "mindroom.matrix.mentions",
     "mindroom.matrix.message_builder",
@@ -2740,6 +2745,24 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.requester_identity",
 ]
+
+[[interfaces]]
+from = ["mindroom.external_triggers.executor"]
+expose = [
+    "execute_external_trigger",
+    "is_external_trigger_owner_joined_target_room",
+    "post_external_trigger_notice",
+]
+
+[[modules]]
+path = "mindroom.external_triggers.heartbeat"
+depends_on = [
+    "mindroom.authorization",
+    "mindroom.background_tasks",
+    "mindroom.external_triggers.executor",
+    "mindroom.external_triggers.store",
+]
+visibility = ["mindroom.orchestrator"]
 
 [[modules]]
 path = "mindroom.api.report_headers"
@@ -5315,6 +5338,7 @@ depends_on = [
     "mindroom.memory.legacy_team_memory",
     "mindroom.orchestration.config_lifecycle",
     "mindroom.orchestration.external_trigger_runtime",
+    "mindroom.external_triggers.heartbeat",
     "mindroom.orchestration.rooms",
     "mindroom.orchestration.runtime",
     "mindroom.orchestration.script_runtime",
@@ -7873,6 +7897,7 @@ depends_on = [
     "mindroom.cli.config",
     "mindroom.constants",
     "mindroom.external_triggers.auth",
+    "mindroom.external_triggers.models",
     "mindroom.external_triggers.store",
 ]
 visibility = ["mindroom.cli.main"]
@@ -8311,6 +8336,7 @@ depends_on = [
     "mindroom.config.tool_aliases",
     "mindroom.credentials.manager",
     "mindroom.mcp.config",
+    "mindroom.runtime_env_policy",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.dependencies",
     "mindroom.tool_system.filters",
@@ -8939,6 +8965,8 @@ depends_on = []
 [[modules]]
 path = "mindroom.tool_system.agent_tools"
 depends_on = [
+    "mindroom.runtime_env_policy",
+    "mindroom.tool_system.placement",
     "mindroom.config.models",
     "mindroom.config.resolution",
     "mindroom.constants",
@@ -11748,6 +11776,8 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.delegation.execution"
 depends_on = [
+    "mindroom.delegation.audit",
+    "mindroom.delegation.steering",
     "mindroom.tool_jobs.runtime",
     "mindroom.delegation.parent_updates",
     "mindroom.agent_loop.build",
@@ -11938,6 +11968,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.delegation.audit"
 depends_on = [
+    "mindroom.logging_config",
     "mindroom.ai_run_metadata",
     "mindroom.delegation.records",
     "mindroom.delegation.state",
@@ -11945,9 +11976,14 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.delegation.steering"
+depends_on = ["mindroom.redaction", "mindroom.tool_system.worker_routing"]
+
+[[modules]]
 path = "mindroom.delegation.storage"
 depends_on = ["mindroom.config.agent"]
 visibility = [
+    "mindroom.custom_tools.delegate",
     "mindroom.delegation.execution",
     "mindroom.delegation.sessions",
     "mindroom.delegation.lifecycle",
@@ -12275,6 +12311,7 @@ depends_on = ["mindroom.constants"]
 [[modules]]
 path = "mindroom.delegation.lifecycle"
 depends_on = [
+    "mindroom.delegation.steering",
     "mindroom.delegation.parent_updates",
     "mindroom.agent_cli.session",
     "mindroom.config.models",
@@ -13115,6 +13152,7 @@ visibility = [
 path = "mindroom.tool_jobs.control"
 depends_on = []
 visibility = [
+    "mindroom.agents",
     "mindroom.custom_tools.subagent_parent",
     "mindroom.custom_tools.workflow",
     "mindroom.delegation.execution",
@@ -13133,6 +13171,7 @@ visibility = [
     "mindroom.custom_tools.job",
     "mindroom.secret_request_cards",
     "mindroom.shell.policy",
+    "mindroom.tools.shell",
 ]
 
 [[modules]]
@@ -13217,6 +13256,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.tool_jobs.execution"
 depends_on = [
+    "mindroom.delegation.state",
     "mindroom.custom_tools.subagent_parent",
     "mindroom.active_runs",
     "mindroom.agent_loop",
@@ -15199,8 +15239,36 @@ depends_on = ["mindroom.shell.process"]
 visibility = ["mindroom.api.sandbox_runner"]
 
 [[modules]]
+path = "mindroom.shell.environment"
+depends_on = ["mindroom.constants", "mindroom.runtime_env_policy", "mindroom.vendor_telemetry"]
+visibility = ["mindroom.shell.local_sandbox", "mindroom.tools.shell"]
+
+[[modules]]
+path = "mindroom.shell._bwrap"
+depends_on = []
+visibility = ["mindroom.shell.local_sandbox"]
+
+[[modules]]
+path = "mindroom.shell._seatbelt"
+depends_on = []
+visibility = ["mindroom.shell.local_sandbox"]
+
+[[modules]]
+path = "mindroom.shell.local_sandbox"
+depends_on = [
+    "mindroom.constants",
+    "mindroom.runtime_env_policy",
+    "mindroom.shell._bwrap",
+    "mindroom.shell._seatbelt",
+    "mindroom.shell.environment",
+]
+visibility = ["mindroom.shell.runner", "mindroom.tools.shell"]
+
+[[modules]]
 path = "mindroom.shell.runner"
 depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.shell.local_sandbox",
     "mindroom.shell.output",
     "mindroom.shell.output_capture",
     "mindroom.shell.process",
@@ -15262,6 +15330,9 @@ depends_on = [
 [[modules]]
 path = "mindroom.tools.shell"
 depends_on = [
+    "mindroom.shell.local_sandbox",
+    "mindroom.shared_directories.tool_roots",
+    "mindroom.tool_jobs.control",
     "mindroom.constants",
     "mindroom.path_confinement",
     "mindroom.shell.background_log",
@@ -15282,7 +15353,7 @@ depends_on = [
     "mindroom.workers.models",
     "mindroom.runtime_env_policy",
     "mindroom.terminal.lines",
-    "mindroom.vendor_telemetry",
+    "mindroom.shell.environment",
 ]
 
 # Built-in tools. Keep tools/__init__.py undeclared: its registration imports would merge unrelated cycles.

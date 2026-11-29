@@ -820,6 +820,13 @@ def _create_credential_lease(
         raise RuntimeError(msg) from exc
 
 
+def strip_primary_shell_settings(tool_name: str, overrides: dict[str, object]) -> None:
+    """Local OS sandbox settings apply only to primary execution, not to a worker rebuild."""
+    if tool_name == "shell":
+        overrides.pop("local_sandbox", None)
+        overrides.pop("local_sandbox_network", None)
+
+
 def _collect_credential_overrides(
     tool_name: str,
     function_name: str,
@@ -858,6 +865,7 @@ def _collect_credential_overrides(
         )
         if isinstance(credentials, Mapping):
             merged_overrides.update(_filter_internal_credential_keys(credentials))
+    strip_primary_shell_settings(tool_name, merged_overrides)
     return merged_overrides
 
 

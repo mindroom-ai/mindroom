@@ -53,6 +53,11 @@ def _media_list[T](decode: Callable[[Mapping[str, Any]], T], items: list[Mapping
     return [decode(item) for item in items]
 
 
+def is_parent_steering_message(message: Message) -> bool:
+    """Return whether this input was sent by the parent of a delegated turn."""
+    return message.meta.parent_steering
+
+
 def is_queued_notice_message(message: Message) -> bool:
     """Return whether a message is a queued-message notice MindRoom wrote."""
     marker = message.meta.queued_message_notice
@@ -204,7 +209,7 @@ class Message:
         """Rebuild from a stored dict.
 
         Keys this type does not model are ignored. Stored ``add_to_agent_memory: False`` decodes as
-        ``is_turn_context=True``, and the 18 internal MindRoom keys stored inside ``provider_data`` decode into
+        ``is_turn_context=True``, and the internal MindRoom keys stored inside ``provider_data`` decode into
         ``meta``.
         """
         # LEGACY_COMPAT: Agno 3 message dicts carry keys the owned Message dropped.
@@ -393,6 +398,7 @@ __all__ = [
     "Unset",
     "is_media_follow_up",
     "is_own_model_message",
+    "is_parent_steering_message",
     "is_queued_notice_message",
     "media_items",
     "stable_serialize",

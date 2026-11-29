@@ -220,6 +220,7 @@ Matrix sync callback
 | `event_journal/tool_jobs.py` | Background tool job snapshots and outcome payloads, written only by the runtime generation that owns them |
 | `tool_jobs/runtime.py` | Accepted execution ownership, what a job runs and how it is known, durable outcomes, scoped discovery, and result claims |
 | `delegation/background.py` | A subagent call's job: the child it is known by, its saved snapshot, its outcome, and its cleanup inside the generic execution owner |
+| `delegation/steering.py` | Parent-owned in-process mailbox for updates to a running managed subagent turn |
 | `delegation/job_approvals.py` | A child's approval requests, asked through the cards of the job that runs it |
 | `tool_jobs/instances.py` | One per-storage-root instance: startup-pinned setting and published runtime |
 | `tool_jobs/settings.py` | Startup-pinned feature and toolkit exclusion settings |
@@ -588,6 +589,8 @@ Matrix sync callback
 | `shell/spill_receipt.py` | SDK- and filesystem-free recognition of shell output spill receipts |
 | `shell/output_capture.py` | Workspace output-file destination policy, completion validation, and atomic publication composing `SpoolCapture` |
 | `shell/background_log.py` | Bounded live log files, rotation/sweeping, and status trailers for auto-backgrounded shell runs |
+| `shell/environment.py` | Child environment and Bash startup handling for shell tool launches |
+| `shell/local_sandbox.py` | Primary-local shell policy, child environment, and per-command resources for bubblewrap (`shell/_bwrap.py`) and Seatbelt (`shell/_seatbelt.py`) |
 | `shell/runner.py` | Registry-free foreground shell execution (`run_foreground`) and the shared `ActiveCommand` lifecycle helper |
 | `shell/registry.py` | Background shell process ownership (`ProcessRegistry`, `BackgroundProcess`), handle reservations, limits, and structured status/signal results |
 | `shell/background_scope.py` | Turn-scoped shell auto-backgrounding and remote cleanup tracking |
@@ -752,6 +755,7 @@ Matrix sync callback
 | `slack/legacy_watch_migration.py` | One-time atomic migration of legacy `<control_state>/slack/watches.json` rules and unexpired replay watch thread roots into `reactive_triggers.db` before archiving `watches.json.migrated` |
 | `custom_tools/slack.py` | The `slack` toolkit: personal calls with the requester's own Slack user token, project calls with the app's bot token only in listed channels the bot belongs to; search, recent conversations, read, post, edit, delete, react, workspace downloads and uploads through `slack/files.py`, rendered by `slack/render.py`, refusing writes during Slack trigger turns |
 | `event_sources.py` | Slim internal and plugin-extensible `EventSource` base class, descriptors, `EventSourceContext`, `ValidatedSubscription`, reload-safe token-fenced `EventSourceRegistry`, and `EventSourceEmitter` seam |
+| `external_triggers/heartbeat.py` | Supervised monitor for reusable webhooks that posts quiet-period notices without waking agents |
 | `reactive_triggers/` | Durable event-driven reactive triggers in the primary runtime: room messages, thread tag transitions, GitHub PR watches, scheduled `script_check` triggers, YAML webhook and registered `EventSource` external event sources, tool-less cheap triage, and owner-scoped Matrix wake-agent dispatch |
 | `reactive_triggers/models.py` | Validated Pydantic models for reactive trigger rules, source specs (`room_message`, `thread_tag`, `external_event`, `github_pr`, `script_check`), checkpoints (`ScriptCheckCheckpoint`), triage specs, target specs, normalized `TriggerEvent`, and firing records |
 | `reactive_triggers/store.py` | Primary-only SQLite store (`<control_state>/reactive_triggers.db`) for reactive trigger rules, in-place rule updates, monotonic room cursors, thread tag, GitHub PR, and `script_check_checkpoints` tables, `applied_migrations`, idempotent firing queues, recent firing history, atomic `once`/rate-limit/cooldown/quota claims, and 30-day pruning |

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -17,6 +18,7 @@ from mindroom.approval.receipt_readers import add_approval_receipt_reader, appro
 from mindroom.approval.resume import ResumeDecisions, ResumeRunner, approval_decisions, forward_resume
 from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.approval.tool_owners import required_approval_tool_names, validate_approval_tool_owners
+from mindroom.delegation.audit import record_undelivered_child_steering
 from mindroom.delegation.background import child_snapshot, delegation_job, delegation_outcome
 from mindroom.delegation.cost import receive_subagent_cost, stored_receipts, subagent_cost_metadata
 from mindroom.delegation.hooks import after_delegation, before_delegation
@@ -53,6 +55,7 @@ from mindroom.delegation.state import (
     delegation_card_id,
     member_call_id,
 )
+from mindroom.delegation.steering import steering_channel
 from mindroom.delegation.storage import freeze_delegation_storage
 from mindroom.delegation.targets import DelegationTarget, resolve_delegation_target
 from mindroom.delegation.workers import validate_sandbox_target
@@ -109,6 +112,7 @@ if TYPE_CHECKING:
         ChildResponseRunner,
         DelegationTerminalStatus,
     )
+    from mindroom.delegation.steering import SteeringChannel
     from mindroom.event_journal import ApprovalCall
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.events import RunEvent
@@ -261,27 +265,27 @@ async def _run_child(
     run_child: ChildResponseRunner,
     config: Config,
     runtime_paths: RuntimePaths,
-    caller_identity: ToolExecutionIdentity,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     approval_calls: Sequence[ApprovalCall] | None,
     fresh: bool,
     prompt: str | None = None,
     receipts: Mapping[str, float] | None = None,
+    steering: SteeringChannel | None = None,
 ) -> _ChildOutcome:
-    """Reserve the child and run it in its execution scope; the caller holds its liveness through settlement.
+    """Run the reserved child in its execution scope; the caller holds its liveness through settlement.
 
     ``approval_calls`` are the decided calls a paused child resumes with, or None when no approval answers it; they
     name the child's calls by its own ids, as ``child_call_id`` gives them, and so does a bound approval receipt within
     the scope. ``prompt`` is what a fresh child's first response is sent in place of its task, and ``receipts`` what
     its turn starts from having received.
     """
-    await reserve_child_turn(child, owner=caller_identity, runtime_paths=runtime_paths)
     async with child_run_context(
         child,
         config=config,
         runtime_paths=runtime_paths,
         receipts=receipts,
         resume=not fresh,
+        steering=steering,
     ) as observation:
         with approval_receipt_call_ids(partial(child_call_id, child.delegation_id)):
             response = await _execute_child(
@@ -677,7 +681,7 @@ def _child_result_text(child: DelegationChild, receipt: str) -> str:
     return f"{result}\n\n{receipt}"
 
 
-async def _run_job_child(
+async def _run_job_child(  # noqa: C901
     child: DelegationChild,
     *,
     job_id: str,
@@ -716,12 +720,22 @@ async def _run_job_child(
         child,
         run_child=run_child,
         runtime_paths=runtime_paths,
-        caller_identity=owner,
         refresh_scheduler=refresh_scheduler,
     )
     # Settlement stays inside this claim, so recovery cannot take a child that failed before its terminal state.
-    async with subagent_liveness(child, runtime_paths):
+    async with subagent_liveness(child, runtime_paths), AsyncExitStack() as stack:
+        steering: SteeringChannel | None = None
         primary_error: str | None = None
+
+        async def audit_unread_steering() -> None:
+            if steering is not None:
+                await record_undelivered_child_steering(
+                    child,
+                    steering.close(),
+                    config=config,
+                    runtime_paths=runtime_paths,
+                )
+
         try:
             if paused is None:
                 await start_child_turn(
@@ -734,12 +748,32 @@ async def _run_job_child(
                 )
                 # From here on, recovery after a crash settles the child's audit record from the job's saved child.
                 await runtime.save_adapter(job_id, child=child_snapshot(child))
+            # Publish only after reserving the turn, so a competing follow-up cannot replace its mailbox.
+            await reserve_child_turn(child, owner=owner, runtime_paths=runtime_paths)
+            if child.workflow_run_id is None:
+                steering = stack.enter_context(
+                    steering_channel(
+                        storage_root=runtime_paths.storage_root,
+                        subagent_id=child.subagent_id,
+                        child_agent_name=child.child_agent_name,
+                        caller_agent_name=child.caller_agent_name,
+                        owner=owner,
+                        caller_depth=child.depth - 1,
+                        storage_bindings=child.storage_bindings,
+                        status_provider=lambda: (
+                            "awaiting_approval"
+                            if (job := runtime.retained_job(job_id)) is not None and job.status == "awaiting_approval"
+                            else "running"
+                        ),
+                    ),
+                )
             outcome = paused or await run(
                 config=config,
                 approval_calls=None,
                 fresh=True,
                 prompt=prompt,
                 receipts=receipts,
+                steering=steering,
             )
             while outcome.response.status == RunStatus.paused:
                 calls = await request_child_approvals(
@@ -758,11 +792,16 @@ async def _run_job_child(
                     config=live_delegation_config(config),
                     approval_calls=calls,
                     fresh=False,
+                    steering=steering,
                 )
         except asyncio.CancelledError:
-            await interrupt_stopped_child(child, config=config, runtime_paths=runtime_paths)
+            try:
+                await audit_unread_steering()
+            finally:
+                await interrupt_stopped_child(child, config=config, runtime_paths=runtime_paths)
             raise
         except Exception as error:
+            await audit_unread_steering()
             # What the failed child hands its caller, credentials redacted, however its cleanup ends.
             primary_error = redact_sensitive_text(failure_text(error))
             try:
@@ -1176,12 +1215,12 @@ async def advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
                     )
                     # Persist the child before execution, with startup covered by cleanup.
                     await persist(state)
+                await reserve_child_turn(child, owner=caller_identity, runtime_paths=runtime_paths)
                 child_outcome = await _run_child(
                     child,
                     run_child=run_child,
                     config=authorization,
                     runtime_paths=runtime_paths,
-                    caller_identity=caller_identity,
                     refresh_scheduler=refresh_scheduler,
                     approval_calls=child_calls,
                     fresh=fresh,

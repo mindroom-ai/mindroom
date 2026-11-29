@@ -7,7 +7,11 @@ from mindroom.external_triggers.auth import (
     sign_trigger_request,
     verify_trigger_request,
 )
-from mindroom.external_triggers.models import ExternalTriggerAcceptedResponse, ExternalTriggerPayload
+from mindroom.external_triggers.models import (
+    HEARTBEAT_TRIGGER_KIND,
+    ExternalTriggerAcceptedResponse,
+    ExternalTriggerPayload,
+)
 from mindroom.external_triggers.store import (
     ExternalTriggerRecord,
     ExternalTriggerStore,
@@ -16,6 +20,7 @@ from mindroom.external_triggers.store import (
 )
 
 __all__ = (
+    "HEARTBEAT_TRIGGER_KIND",
     "ExternalTriggerAcceptedResponse",
     "ExternalTriggerPayload",
     "ExternalTriggerRecord",

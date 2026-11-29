@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
 
+from mindroom.background_tasks import run_blocking_or_compensate
+from mindroom.shell.local_sandbox import LocalSandboxError, prepare_local_sandbox
 from mindroom.shell.output import (
     ShellOutputBuffer,
     ShellOutputProgress,
@@ -24,6 +26,7 @@ from mindroom.shell.process import ManagedProcess, classify_launch_failure
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from mindroom.shell.local_sandbox import LocalSandboxPolicy, PreparedLocalSandbox
     from mindroom.shell.output_capture import ShellOutputDestination, ShellSpillPolicy
 
 POST_EXIT_READER_GRACE_SECONDS = 0.5
@@ -46,6 +49,7 @@ class ShellRunResult:
     """The exit status of a command that ended within the call; None when it did not start or still runs."""
     timed_out: bool = False
     background_rejected: bool = False
+    not_started: bool = False
 
     @property
     def failed(self) -> bool:
@@ -101,10 +105,11 @@ class ActiveCommand:
     tail: int
     kill_group_after_exit: bool
     _extra_sinks: tuple[list[Callable[[str], None]], list[Callable[[str], None]]]
+    sandbox_cleanup: Callable[[], None] | None
     spill: ShellOutputSpill | None
 
     @classmethod
-    async def start(
+    async def start(  # noqa: C901, PLR0912 - owns preparation, process spawn, and stream setup.
         cls,
         *,
         argv: list[str],
@@ -118,30 +123,61 @@ class ActiveCommand:
         stderr: int = asyncio.subprocess.PIPE,
         kill_group_after_exit: bool = False,
         launch_failure_exits: bool = False,
+        sandbox: LocalSandboxPolicy | None = None,
     ) -> ActiveCommand | ShellRunResult:
         """Allocate optional output capture, spawn the subprocess, and start stream reader tasks."""
         if output_destination is not None and spool is not None:
             msg = "Pass either output_destination or spool, not both."
             raise ValueError(msg)
+        prepared: PreparedLocalSandbox | None = None
+        if sandbox is not None:
+            try:
+                prepared = await run_blocking_or_compensate(
+                    partial(prepare_local_sandbox, sandbox, argv, env, cwd),
+                    lambda plan: plan.cleanup(),
+                )
+            except LocalSandboxError as exc:
+                return ShellRunResult(
+                    f"Error: {exc}",
+                    output_file_handled=output_destination is not None,
+                    execution_error=True,
+                    not_started=True,
+                )
+            argv, env, cwd = prepared.argv, prepared.env, prepared.cwd
+            kill_group_after_exit = True
         capture: ShellOutputCapture | None = None
         try:
             if output_destination is not None:
                 capture = ShellOutputCapture(output_destination)
             started_at = time.monotonic()
         except Exception as exc:
+            if prepared is not None:
+                prepared.cleanup()
             if capture is not None:
                 capture.close()
-            return ShellRunResult(f"Error: {exc}", execution_error=True)
+            return ShellRunResult(f"Error: {exc}", execution_error=True, not_started=prepared is not None)
 
         try:
             managed = await ManagedProcess.spawn(argv, env, cwd, stdin=stdin, stderr=stderr)
         except BaseException as exc:
             try:
                 if isinstance(exc, Exception):
-                    exited = _launch_failure(argv, env, cwd, exc, capture) if launch_failure_exits else None
-                    return exited or ShellRunResult(f"Error: {exc}", execution_error=True)
+                    exited = (
+                        _launch_failure(argv, env, cwd, exc, capture)
+                        if launch_failure_exits and prepared is None
+                        else None
+                    )
+                    prefix = "Local shell sandbox launcher: " if prepared else ""
+                    return exited or ShellRunResult(
+                        f"Error: {prefix}{exc}",
+                        output_file_handled=prepared is not None and capture is not None,
+                        execution_error=True,
+                        not_started=prepared is not None,
+                    )
                 raise
             finally:
+                if prepared is not None:
+                    prepared.cleanup()
                 if capture is not None:
                     capture.close()
 
@@ -183,6 +219,7 @@ class ActiveCommand:
             tail,
             kill_group_after_exit,
             (stdout_sinks, stderr_sinks),
+            prepared.cleanup if prepared else None,
             spill,
         )
 
@@ -285,8 +322,7 @@ class ActiveCommand:
             try:
                 await cancel_pending_tasks(self.stdout_reader, self.stderr_reader)
             finally:
-                if self.output_capture is not None:
-                    self.output_capture.close()
+                self.close_captures()
 
     async def discard_unregistered(self) -> None:
         """Force-kill and clean up a command that was rejected before background registration."""
@@ -294,13 +330,32 @@ class ActiveCommand:
         try:
             await cancel_pending_tasks(self.stdout_reader, self.stderr_reader)
         finally:
-            if self.output_capture is not None:
-                self.output_capture.close()
+            self.close_captures()
+
+    def close_captures(self) -> None:
+        """Release command-owned resources; an adopted command transferred its cleanup to the registry."""
+        if self.sandbox_cleanup is not None:
+            self.sandbox_cleanup()
+            self.sandbox_cleanup = None
+        if self.output_capture is not None:
+            self.output_capture.close()
 
     async def finish_result(self) -> ShellRunResult:
         """Format or publish the result of a command that finished in the foreground."""
         return_code = self.managed.returncode
         assert return_code is not None
+        if (
+            self.sandbox_cleanup is not None
+            and return_code
+            and self.stderr_buf.render().startswith(
+                ("bwrap: ", "sandbox-exec: "),
+            )
+        ):
+            return ShellRunResult(
+                f"Error: Local shell sandbox launcher: {self.stderr_buf.render().strip()}",
+                output_file_handled=self.output_capture is not None,
+                execution_error=True,
+            )
         readers_cancelled = self.stdout_reader.cancelled() or self.stderr_reader.cancelled()
         if self.spool is not None:
             self.spool.incomplete |= readers_cancelled
@@ -341,6 +396,7 @@ async def run_foreground(
     stderr: int = asyncio.subprocess.PIPE,
     kill_group_after_exit: bool = False,
     launch_failure_exits: bool = False,
+    sandbox: LocalSandboxPolicy | None = None,
 ) -> ShellRunResult:
     """Run one shell command in the foreground with zero background registry state.
 
@@ -359,6 +415,7 @@ async def run_foreground(
         stderr=stderr,
         kill_group_after_exit=kill_group_after_exit,
         launch_failure_exits=launch_failure_exits,
+        sandbox=sandbox,
     )
     if isinstance(started, ShellRunResult):
         return started
@@ -373,3 +430,4 @@ async def run_foreground(
         return await started.finish_result()
     finally:
         started.close_spill()
+        started.close_captures()

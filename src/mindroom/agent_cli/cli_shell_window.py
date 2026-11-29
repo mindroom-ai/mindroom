@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.tool_function import AdaptedToolkit
-    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+    from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 
 __all__ = ["STANDARD_CLI_NOTE", "standard_cli_eligible", "wrap_native_shell_window"]
 
@@ -33,12 +33,14 @@ def standard_cli_eligible(
     runtime_paths: RuntimePaths,
     agent_name: str,
     execution_identity: ToolExecutionIdentity | None,
+    *,
+    worker_target: ResolvedWorkerTarget,
 ) -> bool:
     """Return whether this standard agent's shell can reach MindRoom's CLI routes in a Matrix conversation."""
     return (
         execution_identity is not None
         and execution_identity.channel == "matrix"
-        and not minimal_shell_problems(config, runtime_paths, agent_name)
+        and not minimal_shell_problems(config, runtime_paths, agent_name, worker_target=worker_target)
     )
 
 

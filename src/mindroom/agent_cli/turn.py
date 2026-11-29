@@ -36,7 +36,7 @@ from mindroom.agent_cli.session import (
     CliOperationError,
     TurnToolBridge,
 )
-from mindroom.agent_cli.shell_contract import bound_agent_cli_shell_env
+from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, bound_agent_cli_shell_env
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.cancellation import current_task_is_process_shutdown, request_task_cancel, task_is_process_shutdown
 from mindroom.llm.events import ReportedCall, ToolCallOrigin, ToolCompleted, ToolStarted
@@ -1038,7 +1038,9 @@ class LiveTurnTools(TurnToolBridge):
                     call_id,
                     arguments,
                     parent=window,
-                    shell_leaf=partial(self._invoke_shell, binding, window=window) if key.toolkit == "shell" else None,
+                    shell_leaf=partial(self._invoke_shell, binding, window=window)
+                    if key == ToolKey("shell", SHELL_FUNCTION)
+                    else None,
                     authorize=authorize,
                 )
                 async with closing_async_stream(events):
