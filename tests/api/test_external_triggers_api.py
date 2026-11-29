@@ -150,7 +150,7 @@ def _config_payload(
             },
         },
         "rooms": {"campground": {"display_name": "Campground"}},
-        "external_trigger_policy": {
+        "triggers": {
             "default_max_body_bytes": min(max_body_bytes, 65536),
             "max_body_bytes": max_body_bytes,
         },

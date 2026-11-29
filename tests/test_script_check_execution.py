@@ -105,7 +105,7 @@ def _script_ctx(
         "models": {"default": {"provider": "openai", "id": "gpt-4o-mini"}},
         "agents": {"coder": {"display_name": "Coder", "rooms": [_ROOM], "tools": tools, "model": "default"}},
         "authorization": {"global_users": [_OWNER]},
-        "external_trigger_policy": {"enabled": True, **(policy or {})},
+        "triggers": {"enabled": True, **(policy or {})},
     }
     if tool_approval is not None:
         raw_cfg["tool_approval"] = tool_approval
@@ -679,10 +679,10 @@ async def test_cold_launch_timeout_releases_slot_immediately_and_execution_timeo
         )
         cp_loop = h.trig_store.get_script_check_checkpoint(r_loop.trigger_id)
         assert cp_loop is not None
-        fast_pol = h.ctx.config.external_trigger_policy.model_construct(
-            **{**h.ctx.config.external_trigger_policy.model_dump(), "script_check_timeout_seconds": 1},
+        fast_pol = h.ctx.config.triggers.model_construct(
+            **{**h.ctx.config.triggers.model_dump(), "script_check_timeout_seconds": 1},
         )
-        fast_cfg = h.ctx.config.model_copy(update={"external_trigger_policy": fast_pol})
+        fast_cfg = h.ctx.config.model_copy(update={"triggers": fast_pol})
         out_to = await h.runner(r_loop, cp_loop, fast_cfg, 2000.0)
         assert (out_to.status, out_to.error_code, out_to.state) == ("error", "timeout", None)
 

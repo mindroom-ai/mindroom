@@ -16,7 +16,7 @@ Use them for:
 `external_trigger_manager` remains a backward-compatible alias in `config.yaml`.
 Both `triggers: {defer: true}` and `external_trigger_manager: {defer: true}` are supported when using [dynamic tools](tools/dynamic-tools.md).
 
-Triggers are created and managed by tool calls in a live Matrix conversation, not in `config.yaml` (except shared [external event sources](#shared-external-event-sources), which admins declare under `external_trigger_policy.event_sources`).
+Triggers are created and managed by tool calls in a live Matrix conversation, not in `config.yaml` (except shared [external event sources](#shared-external-event-sources), which admins declare under `triggers.event_sources`).
 Trigger records are stored in the primary runtime's [control state](deployment/storage.md#data-persistence) (`reactive_triggers.db` for reactive triggers, alongside direct trigger records and replay claims).
 Agent workers and sandbox runners do not receive the control state path.
 
@@ -36,7 +36,7 @@ agents:
     tools:
       - triggers: {defer: true}
 
-external_trigger_policy:
+triggers:
   enabled: true
   reactive_enabled: true
   max_triggers_per_owner: 20
@@ -61,7 +61,7 @@ external_trigger_policy:
         - "@alice:example.org"
 ```
 
-`external_trigger_policy` is optional; every field has a default.
+`triggers` is optional; every field has a default.
 
 | Field | Type | Default | Valid values | Meaning |
 | --- | --- | --- | --- | --- |
@@ -132,7 +132,7 @@ By default (`include_bots=False`), bot and agent messages are skipped; pass `inc
 | `new_thread` | `false` | Open a fresh thread per firing (or per `thread_key`); mutually exclusive with `target_thread_id`. |
 | `thread_key` | none | Optional grouping key (requires `new_thread=True`) so repeated firings reuse one thread. |
 | `once` | `false` | Disable the trigger automatically after one firing. |
-| `max_fires_per_hour` | `10` | Per-rule hourly cap, bounded by `external_trigger_policy.max_fires_per_hour`. |
+| `max_fires_per_hour` | `10` | Per-rule hourly cap, bounded by `triggers.max_fires_per_hour`. |
 | `cooldown_seconds` | `0` | Minimum seconds between consecutive firings. |
 | `expires_in_hours` | none | Optional lifetime in hours (positive, up to `8760`). |
 | `trigger_id` | auto (`tr_<12 hex>`) | Optional custom ID matching `^[A-Za-z0-9_-]{1,64}$`. |
@@ -159,7 +159,7 @@ Live tag updates fire immediately, and offline transitions that remain in the ne
 | `new_thread` | `false` | Open a fresh thread (or reuse `thread_key`). |
 | `thread_key` | none | Optional grouping key (requires `new_thread=True`). |
 | `once` | `true` | Disable automatically after one firing. |
-| `max_fires_per_hour` | `10` | Per-rule hourly cap, bounded by `external_trigger_policy.max_fires_per_hour`. |
+| `max_fires_per_hour` | `10` | Per-rule hourly cap, bounded by `triggers.max_fires_per_hour`. |
 | `cooldown_seconds` | `0` | Minimum seconds between consecutive firings. |
 | `expires_in_hours` | none | Optional lifetime in hours (positive, up to `8760`). |
 | `trigger_id` | auto (`tr_<12 hex>`) | Optional custom ID matching `^[A-Za-z0-9_-]{1,64}$`. |
@@ -167,12 +167,12 @@ Live tag updates fire immediately, and offline transitions that remain in the ne
 
 ### Subscribing to shared event sources (`action="subscribe_event"`)
 
-`triggers_write(action="subscribe_event", ...)` attaches a reactive trigger to a named source configured under `external_trigger_policy.event_sources` (such as GitHub PR merges, generic HMAC-SHA256 webhooks, or shared Ed25519 fan-out events). Call `triggers_read(action="list")` to discover which event sources you are authorized to subscribe to.
+`triggers_write(action="subscribe_event", ...)` attaches a reactive trigger to a named source configured under `triggers.event_sources` (such as GitHub PR merges, generic HMAC-SHA256 webhooks, or shared Ed25519 fan-out events). Call `triggers_read(action="list")` to discover which event sources you are authorized to subscribe to.
 The requester must be listed in that source's `subscribers` (or be a trigger/platform administrator), and `kind` and `match` are validated against the source's `allowed_events`, `allowed_repos`, or `allowed_kinds`.
 
 | Argument | Default | Meaning |
 | --- | --- | --- |
-| `source_id` | required | Key under `external_trigger_policy.event_sources`. |
+| `source_id` | required | Key under `triggers.event_sources`. |
 | `kind` | required | Normalized event kind to match (for example `"pull_request.merged"`, `"push"`, or a custom Ed25519 `kind`). |
 | `prompt` | required | Instruction delivered to the woken agent when the event matches. |
 | `match` | none | Optional dictionary of exact equality checks (`str`, `int`, or `bool`) against structured `event.data` fields (for example `{"repo": "mindroom-ai/mindroom", "number": 4198}`). Supports dotted keys for nested objects. |
@@ -186,7 +186,7 @@ The requester must be listed in that source's `subscribers` (or be a trigger/pla
 | `new_thread` | `false` | Open a fresh thread (or reuse `thread_key`). |
 | `thread_key` | none | Optional grouping key (requires `new_thread=True`). |
 | `once` | `true` | Disable automatically after one firing. |
-| `max_fires_per_hour` | `10` | Per-rule hourly cap, bounded by `external_trigger_policy.max_fires_per_hour`. |
+| `max_fires_per_hour` | `10` | Per-rule hourly cap, bounded by `triggers.max_fires_per_hour`. |
 | `cooldown_seconds` | `0` | Minimum seconds between consecutive firings. |
 | `expires_in_hours` | none | Optional lifetime in hours (positive, up to `8760`). |
 | `trigger_id` | auto (`tr_<12 hex>`) | Optional custom ID matching `^[A-Za-z0-9_-]{1,64}$`. |
@@ -199,7 +199,7 @@ Use a [shared event source](#shared-external-event-sources) if the system can no
 For a continuous stream or socket connection, use a [background script](tools/background-scripts.md) instead.
 When `check()` returns `None`, updated `state` is saved and **zero LLM tokens** are spent; when `check()` returns a `dict`, it enters the reactive trigger pipeline (optional cheap triage, deduplication, rate limits, cooldown, expiry, `once`, and `reopen_on_fire`).
 
-Set `external_trigger_policy.script_check_runtime` to choose how new checks run.
+Set `triggers.script_check_runtime` to choose how new checks run.
 
 - `auto`: keeps CPython on dedicated Docker or Kubernetes workers; otherwise tries Monty and uses CPython only if the source cannot load in Monty and existing placement permits CPython.
 - `monty`: uses the Python subset from the `python-sandbox` extra on Linux and macOS, without a dedicated worker for the check itself.
@@ -226,7 +226,7 @@ def check():
 | `prompt` | required | Instruction delivered to the woken agent when `check()` returns an event dict (max 4,000 chars). |
 | `source` | none | Inline Python source defining top-level synchronous `def check():` (mutually exclusive with `path`; UTF-8, max 64 KiB). |
 | `path` | none | Workspace file path to snapshot once at create time (mutually exclusive with `source`; max 64 KiB, never re-read from disk on ticks). |
-| `poll_interval_seconds` | `300` | Seconds between ticks, clamped to `[external_trigger_policy.min_script_check_poll_interval_seconds, 86400]`. |
+| `poll_interval_seconds` | `300` | Seconds between ticks, clamped to `[triggers.min_script_check_poll_interval_seconds, 86400]`. |
 | `triage_instructions` | none | Optional plain-English criteria for [cheap tool-less triage](#cheap-tool-less-triage) (max 1,000 chars). |
 | `triage_model` | none | Configured model alias from `models` when `triage_provider="llm"`. |
 | `triage_provider` | `"llm"` | Triage backend: `"llm"`, `"typesafe"`, or `"openai_decisions"`. |
@@ -238,7 +238,7 @@ def check():
 | `thread_key` | none | Optional grouping key (requires `new_thread=True`). |
 | `reopen_on_fire` | `false` | When `true`, removes the `resolved` thread tag before delivering the wake message. |
 | `once` | `false` | Disable automatically after one firing. |
-| `max_fires_per_hour` | `10` | Per-rule hourly cap, bounded by `external_trigger_policy.max_fires_per_hour`. |
+| `max_fires_per_hour` | `10` | Per-rule hourly cap, bounded by `triggers.max_fires_per_hour`. |
 | `cooldown_seconds` | `0` | Minimum seconds between consecutive firings. |
 | `expires_in_hours` | none | Optional lifetime in hours (positive, up to `8760`). |
 | `trigger_id` | auto (`tr_<12 hex>`) | Optional custom ID matching `^[A-Za-z0-9_-]{1,64}$`. |
@@ -288,9 +288,9 @@ Users normally describe what they want in plain language in chat and let the age
 
 #### Guardrails and security
 
-- **Authoring authority:** `triggers` stays `executes_code=False`. Creating a `watch_script` trigger requires `external_trigger_policy.enabled`, `reactive_enabled`, and `script_check_enabled`, an agent configured with `triggers` plus `script` or `workflow`, a direct-agent Matrix room turn (refusing team-transport authoring, unattended automation including router-relayed scheduled turns, event-source watch turns, tool-filtered turns, and personas without `script`/`workflow`; targeting a team via `target_agent` is still supported), and supported placement for the chosen runtime. `watch_script` is evaluated under `script_write` approval rules via `ApprovalAlias(judged_as="script_write", allow_non_resumable_passthrough=True)`. An agent relying on `workflow` without `script` is refused (`workflow_approval_required`) whenever `workflow_write(action="start")` may require approval (grant `script` or allow unapproved `workflow_write` launch).
+- **Authoring authority:** `triggers` stays `executes_code=False`. Creating a `watch_script` trigger requires `triggers.enabled`, `reactive_enabled`, and `script_check_enabled`, an agent configured with `triggers` plus `script` or `workflow`, a direct-agent Matrix room turn (refusing team-transport authoring, unattended automation including router-relayed scheduled turns, event-source watch turns, tool-filtered turns, and personas without `script`/`workflow`; targeting a team via `target_agent` is still supported), and supported placement for the chosen runtime. `watch_script` is evaluated under `script_write` approval rules via `ApprovalAlias(judged_as="script_write", allow_non_resumable_passthrough=True)`. An agent relying on `workflow` without `script` is refused (`workflow_approval_required`) whenever `workflow_write(action="start")` may require approval (grant `script` or allow unapproved `workflow_write` launch).
 - **Non-interactive fail-closed tick execution:** Each tick rechecks policy, placement, executing-agent capability, and owner authorization in the source room. Ticks are bounded by `script_check_timeout_seconds`, with at most 4 concurrent ticks globally, 1 per owner, and 1 per trigger.
-  Both runtimes enforce a restricted-toolkit blocklist (blocking `triggers`, `script`, `workflow`, `delegate`, `terminal`, `desktop`, `scheduler`, `browser`, `browser_mcp`, `config_manager`, `oauth_connections`, `callback_manager`, `shared_directories`, and other sensitive toolkits) plus optional `external_trigger_policy.script_check_allowed_tools`. Any tool call requiring live `tool_approval` or `ToolGate.CONFIRM` is denied immediately without posting Matrix approval cards or honoring transient `!auto_approve` windows. Any policy-, hook-, or approval-denied tool call (including an approval-script evaluation failure) fails the tick (`tool_denied` / `approval_required`) without committing `state` or firing even if caught inside `check()`.
+  Both runtimes enforce a restricted-toolkit blocklist (blocking `triggers`, `script`, `workflow`, `delegate`, `terminal`, `desktop`, `scheduler`, `browser`, `browser_mcp`, `config_manager`, `oauth_connections`, `callback_manager`, `shared_directories`, and other sensitive toolkits) plus optional `triggers.script_check_allowed_tools`. Any tool call requiring live `tool_approval` or `ToolGate.CONFIRM` is denied immediately without posting Matrix approval cards or honoring transient `!auto_approve` windows. Any policy-, hook-, or approval-denied tool call (including an approval-script evaluation failure) fails the tick (`tool_denied` / `approval_required`) without committing `state` or firing even if caught inside `check()`.
 - **Private checkpoint storage and redaction:** Snapshotted source (`source_utf8`), captured execution identity (`identity_json`), and persisted `state_json` are stored only in the primary-only `script_check_checkpoints` table inside `<control_state>/reactive_triggers.db` and never returned by `triggers_read(action="list")` or `/api/rooms/{room_id}/triggers`. `action="update"` is metadata-only for `script_check` triggers (updating `poll_interval_seconds` bumps the checkpoint revision atomically so in-flight ticks cannot overwrite the new schedule; delete and re-create with `watch_script` to replace script code). Disabling and re-enabling preserves `state`, resets error counters, bumps the revision, and rechecks policy, capability, placement, and quota.
 - **Worker requirements:** CPython on Docker needs `MINDROOM_SCRIPT_GATEWAY_URL` or `MINDROOM_PUBLIC_URL`; Kubernetes needs an isolated gateway (`MINDROOM_SCRIPT_GATEWAY_ISOLATED=true` plus `MINDROOM_SCRIPT_GATEWAY_URL`).
   CPython on workers does not support the shared `static_runner` backend or `private.per: user` agents.
@@ -310,14 +310,14 @@ A `False` decision, `None` result, timeout, missing API key, or provider error d
 ### Rate limits, cooldown, and expiry
 
 - **`once`**: disables the rule atomically inside the SQLite claim transaction so retries or concurrent events cannot double-fire.
-- **`max_fires_per_hour`**: counts `claimed` and `delivered` firings over the trailing hour; capped by `external_trigger_policy.max_fires_per_hour`.
+- **`max_fires_per_hour`**: counts `claimed` and `delivered` firings over the trailing hour; capped by `triggers.max_fires_per_hour`.
 - **`cooldown_seconds`**: minimum elapsed time since `last_fired_at` before the next claim succeeds.
 - **`expires_in_hours`**: sets an absolute Unix expiry timestamp after which the rule stops matching and firing.
 - Finished firing records older than 30 days are pruned periodically.
 
 ## Shared External Event Sources
 
-Admins can configure shared inbound event sources under `external_trigger_policy.event_sources` so one webhook or signed emitter can fan out to multiple subscribed reactive triggers.
+Admins can configure shared inbound event sources under `triggers.event_sources` so one webhook or signed emitter can fan out to multiple subscribed reactive triggers.
 
 Every configured source is served at:
 
@@ -344,7 +344,7 @@ At both `subscribe_event` creation and event fan-out, MindRoom checks that each 
 Configure a GitHub webhook source with an HMAC-SHA256 secret stored in an environment variable (`secret_env` holds only the variable name, never the secret itself):
 
 ```yaml
-external_trigger_policy:
+triggers:
   event_sources:
     github:
       kind: github
@@ -392,7 +392,7 @@ Attacker-controlled free text (such as PR titles and bodies) is isolated in `tit
 Configure a generic HMAC-SHA256 source for any webhook provider that signs the raw request body with a shared secret (such as Linear, custom services, or internal alert relays):
 
 ```yaml
-external_trigger_policy:
+triggers:
   event_sources:
     linear:
       kind: hmac
@@ -433,7 +433,7 @@ Verified HMAC webhooks populate `event.data` with the parsed JSON object and ext
 Configure a shared Ed25519 source when one trusted watcher emits structured events that multiple users or rules should subscribe to:
 
 ```yaml
-external_trigger_policy:
+triggers:
   event_sources:
     ci:
       kind: ed25519
@@ -473,7 +473,7 @@ Senders use the same `MINDROOM-TRIGGER-V1` signature format and JSON payload sha
 | `400` | Malformed JSON, missing required webhook headers/fields, disallowed `kind` on `hmac`, or oversized `event_id`. |
 | `401` | Invalid GitHub/`hmac` HMAC-SHA256 signature or invalid/expired Ed25519 signature. |
 | `403` | GitHub event type or repository is not in `allowed_events` / `allowed_repos`. |
-| `404` | Unknown `source_id`, or `external_trigger_policy.enabled` / `reactive_enabled` is `false`. |
+| `404` | Unknown `source_id`, or `triggers.enabled` / `reactive_enabled` is `false`. |
 | `409` | Reused Ed25519 signature nonce. |
 | `413` | Request body exceeds the source's `max_body_bytes`. |
 | `422` | Invalid Ed25519 JSON payload or `kind` not in `allowed_kinds`. |
@@ -558,7 +558,7 @@ Use `triggers_write(action="watch_pr", repo="owner/repo", number=..., events=...
 
 - **Delivery modes (`delivery_mode`):**
   - **`"webhook"`:** Selected automatically at creation when an authorized shared `github` webhook event source covers `repo` **and** its `allowed_events` covers every requested category (`"pull_request"` always; `"issue_comment"`, `"pull_request_review"`, and `"pull_request_review_comment"` when `"activity"` is watched; at least one of `"check_run"` or `"check_suite"` when `"ci"` is watched). Webhook-backed watches do zero idle polling (`next_poll_at=None`) and wake the ETag REST poller immediately whenever a signed webhook arrives for `repo`. Later revocation fails closed without falling back to periodic polling.
-  - **`"poll"`:** Selected at creation when no covering webhook source exists and `external_trigger_policy.github_pr_polling_enabled` is `true` (interval clamped to `min_github_pr_poll_interval_seconds..86400`, default `300s`).
+  - **`"poll"`:** Selected at creation when no covering webhook source exists and `triggers.github_pr_polling_enabled` is `true` (interval clamped to `min_github_pr_poll_interval_seconds..86400`, default `300s`).
 - **CI scope (`"ci"`):** Tracks GitHub Check Runs (fail-fast on failed runs and one all-green notification when every Check Run passes); legacy GitHub Commit Statuses are not tracked.
 - **Auth modes (`auth_mode`):** Uses the watch owner's connected GitHub credentials (`"app"` or `"token"`), falling back to `"anonymous"` only when no owner credentials exist. Unreadable owner credential stores fail closed and never downgrade to anonymous requests.
 - **Auto-disable (`pr_closed`):** When `auto_disable_on_close=True` (default), closing or merging the PR disables the watch with `disabled_reason="pr_closed"` once any terminal firing settles (or immediately if close/merge is not subscribed). Retired `pr_closed` watches do not consume `max_reactive_triggers_per_owner` or `max_github_pr_watches_per_owner`, and re-enabling enforces both quotas and silently re-seeds the checkpoint.
@@ -641,13 +641,13 @@ Deduplication requires every API process that accepts triggers to share one cont
 
 A trigger delivers only when all of these hold:
 
-- The trigger exists, is enabled, and `external_trigger_policy.enabled` is true (plus `external_trigger_policy.reactive_enabled` for reactive triggers).
+- The trigger exists, is enabled, and `triggers.enabled` is true (plus `triggers.reactive_enabled` for reactive triggers).
 - The owner is still allowed to talk to the target agent in the target room.
 - The owner, or one of the owner's `authorization.aliases`, is currently joined to the target room; bot accounts do not count.
 - The target agent or team is running and joined to the target room.
 - For reactive `room_message` watches, the owner is also still joined to the watched source room and permitted to hear the sender.
 - For reactive `external_event` subscriptions, the owner is still authorized in the source's `subscribers` (or is an administrator).
-- For reactive `script_check` triggers, `external_trigger_policy.script_check_enabled` is true, the executing agent still has `triggers` plus `script` or `workflow`, placement permits the saved runtime, and the owner is still authorized for the executing agent in the source room.
+- For reactive `script_check` triggers, `triggers.script_check_enabled` is true, the executing agent still has `triggers` plus `script` or `workflow`, placement permits the saved runtime, and the owner is still authorized for the executing agent in the source room.
 
 The triggered turn runs on behalf of the trigger owner.
 For a private agent (`private.per`), the trigger wakes the owner's private instance, so a trigger created by `@alice:example.org` uses Alice's private state.
@@ -722,7 +722,7 @@ agents:
 ```
 
 No callback-specific configuration exists.
-Callbacks follow `external_trigger_policy` and count toward `max_triggers_per_owner` until used or deleted.
+Callbacks follow `triggers` and count toward `max_triggers_per_owner` until used or deleted.
 
 ### Tool Result
 

@@ -40,7 +40,6 @@ from mindroom.config.budgets import BudgetsConfig  # noqa: TC001
 from mindroom.config.calls import CallsConfig, CascadedCallProfile, LiveCallProfile
 from mindroom.config.egress_broker import EgressBrokerConfig
 from mindroom.config.email_invites import EmailInvitesConfig
-from mindroom.config.external_trigger_policy import ExternalTriggerPolicyConfig
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig, RerankerConfig
 from mindroom.config.knowledge_graph import KnowledgeGraphConfig
@@ -49,6 +48,7 @@ from mindroom.config.legacy_fields import (
     RETIRED_PROMPT_NAMES,
     drop_retired_fields,
     dynamic_workflow_deprecation_warning,
+    rename_legacy_external_trigger_policy,
     rename_legacy_knowledge_reranker,
 )
 from mindroom.config.matrix import (
@@ -91,6 +91,7 @@ from mindroom.config.resolution import cheap_model as agent_cheap_model
 from mindroom.config.schema_hints import DashboardJsonSchema, dashboard_hint, redact_config_for_display
 from mindroom.config.slack import SlackConfig, validate_slack_agents
 from mindroom.config.tailnet_ssh import TailnetSshConfig
+from mindroom.config.triggers import TriggersConfig
 from mindroom.config.validation import TimezoneName  # noqa: TC001
 from mindroom.config.voice import VoiceConfig
 from mindroom.config.yaml_includes import ConfigIncludeError, source_files_fingerprint
@@ -178,7 +179,7 @@ _OPTIONAL_SECTION_NAMES = (
     "matrix_space",
     "server_emoji",
     "debug",
-    "external_trigger_policy",
+    "triggers",
     "matrix_sync",
     "tool_approval",
     "tailnet_ssh",
@@ -403,9 +404,9 @@ class Config(BaseModel):
         default_factory=dict,
         description="MCP server configurations keyed by server id",
     )
-    external_trigger_policy: ExternalTriggerPolicyConfig = Field(
-        default_factory=ExternalTriggerPolicyConfig,
-        description="Global policy for tool-managed signed external triggers",
+    triggers: TriggersConfig = Field(
+        default_factory=TriggersConfig,
+        description="Global settings for direct signed webhooks, reactive watches, shared event sources, and script checks",
     )
     # Validating the default turns it into a ``ModelTable`` too, so an omitted ``models`` still reads references.
     models: dict[str, ModelConfig] = Field(
@@ -610,6 +611,7 @@ class Config(BaseModel):
         if not isinstance(data, dict):
             return data
         normalized = rename_legacy_knowledge_reranker(cast("dict[str, Any]", data.copy()))
+        normalized = rename_legacy_external_trigger_policy(normalized)
         for name in _OPTIONAL_SECTION_NAMES:
             if normalized.get(name) is None:
                 normalized[name] = {}

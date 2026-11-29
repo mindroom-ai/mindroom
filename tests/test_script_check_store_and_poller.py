@@ -13,8 +13,8 @@ import pytest
 from pydantic import ValidationError
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.config.external_trigger_policy import ExternalTriggerPolicyConfig
 from mindroom.config.main import Config
+from mindroom.config.triggers import TriggersConfig
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot
 from mindroom.reactive_triggers.models import (
@@ -80,7 +80,7 @@ def _cfg(paths: RuntimePaths, *, policy: dict[str, Any] | None = None, allow_loc
                     "watcher": {"display_name": "Watcher", "tools": ["triggers"]},
                 },
                 "defaults": {"allow_shell_without_worker": allow_local},
-                "external_trigger_policy": policy or {},
+                "triggers": policy or {},
             },
         ),
         paths,
@@ -127,21 +127,21 @@ def _req_cp(store: ReactiveTriggerStore, tid: str) -> ScriptCheckCheckpoint:
 def test_script_check_policy_models_and_access(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Policy defaults/validators, spec/checkpoint models, and unified check_script_check_access enforce bounds."""
     monkeypatch.setattr(script_manager_module, "background_script_supervision_supported", lambda: True)
-    pol = ExternalTriggerPolicyConfig()
+    pol = TriggersConfig()
     assert (pol.script_check_enabled, pol.min_script_check_poll_interval_seconds, pol.max_script_checks_per_owner) == (
         True,
         60,
         10,
     )
     assert (pol.script_check_timeout_seconds, pol.script_check_allowed_tools) == (30, None)
-    assert ExternalTriggerPolicyConfig(enabled=True, reactive_enabled=False).is_reactive_active is False
+    assert TriggersConfig(enabled=True, reactive_enabled=False).is_reactive_active is False
     for kwargs in (
         {"min_script_check_poll_interval_seconds": 9},
         {"min_script_check_poll_interval_seconds": 86401},
         {"script_check_timeout_seconds": 4},
     ):
         with pytest.raises(ValidationError):
-            ExternalTriggerPolicyConfig(**kwargs)
+            TriggersConfig(**kwargs)
     with pytest.raises(ValidationError):
         ScriptCheckSourceSpec(agent="coder", room_id=_ROOM, source_digest="not-hex")
 

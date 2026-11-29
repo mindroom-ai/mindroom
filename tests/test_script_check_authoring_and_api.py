@@ -168,7 +168,7 @@ def _make_ctx(
                     },
                 },
                 "administrators": [_OTHER],
-                "external_trigger_policy": {
+                "triggers": {
                     "enabled": True,
                     "admin_users": [_OTHER],
                     "script_check_runtime": script_check_runtime,

@@ -151,7 +151,7 @@ def set_trigger_enabled_sync(
             now=time.time(),
             refreshed_tag_present=refreshed_tag_present,
         )
-    pol = config.external_trigger_policy
+    pol = config.triggers
     caps = {
         "max_per_owner": pol.max_reactive_triggers_per_owner,
         "max_github_pr_per_owner": pol.max_github_pr_watches_per_owner,

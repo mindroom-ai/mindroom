@@ -71,7 +71,7 @@ def _config(
                 },
             },
             "rooms": {"lobby": {"display_name": "Lobby"}},
-            "external_trigger_policy": policy_overrides,
+            "triggers": policy_overrides,
             "bot_accounts": bot_accounts or [],
             "mindroom_user": mindroom_user,
             "administrators": [_OWNER] if administrators is None else administrators,

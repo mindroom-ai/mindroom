@@ -180,7 +180,7 @@ async def resolve_script_check_source(
     read_source: Callable[[], Awaitable[bytes]],
 ) -> tuple[str, str, ScriptCheckRuntime]:
     """Resolve and validate authoring source, preserving a dedicated worker by default."""
-    policy = config.external_trigger_policy
+    policy = config.triggers
     selected = policy.script_check_runtime
     try:
         use_monty = selected != "worker"

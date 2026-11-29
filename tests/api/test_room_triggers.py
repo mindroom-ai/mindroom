@@ -18,9 +18,9 @@ from mindroom.api.main import app as main_app
 from mindroom.api.room_triggers import ScriptCheckSummary
 from mindroom.config.agent import AgentConfig
 from mindroom.config.auth import AuthorizationConfig
-from mindroom.config.external_trigger_policy import ExternalTriggerPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig
+from mindroom.config.triggers import TriggersConfig
 from mindroom.event_sources import EventSource, EventSourceEmitter, EventSourceRegistry
 from mindroom.external_triggers.store import ExternalTriggerRecord, ExternalTriggerStore, ExternalTriggerTarget
 from mindroom.matrix.state import MatrixState
@@ -87,7 +87,7 @@ class _Harness:
             administrators=admins or [],
             authorization=AuthorizationConfig(aliases=aliases or {}),
             defaults=DefaultsConfig(allow_shell_without_worker=allow_local_script_checks),
-            external_trigger_policy=ExternalTriggerPolicyConfig(
+            triggers=TriggersConfig(
                 admin_users=admins or [],
                 max_reactive_triggers_per_owner=max_reactive_triggers_per_owner,
                 max_github_pr_watches_per_owner=max_github_pr_watches_per_owner,

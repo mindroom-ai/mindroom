@@ -1319,7 +1319,7 @@ def _agent_has_tool(config: Config, agent_name: str, tool_name: str) -> bool:
 
 
 def _script_check_policy_enabled(config: Config) -> bool:
-    pol = config.external_trigger_policy
+    pol = config.triggers
     return pol.is_reactive_active and pol.script_check_enabled
 
 

@@ -142,7 +142,7 @@ def migrate_legacy_slack_watches(runtime_paths: RuntimePaths, store: ReactiveTri
 
         now = time.time()
         default_max = SlackEventSource.default_max_fires_per_hour or 60
-        max_fires = min(default_max, config.external_trigger_policy.max_fires_per_hour)
+        max_fires = min(default_max, config.triggers.max_fires_per_hour)
         replay_store = slack_replay_store(control_state_root)
         records: list[ReactiveTriggerRecord] = []
         thread_keys: list[tuple[str, str, str, float]] = []

@@ -17,6 +17,7 @@ from mindroom.config.knowledge import KnowledgeRerankerConfig
 from mindroom.config.main import Config, config_validation_issues
 from mindroom.config.models import DefaultsConfig, EmbedderConfig, ToolConfigEntry, ToolTracePreviewConfig
 from mindroom.config.runtime import validate_config_with_runtime
+from mindroom.config.triggers import TriggersConfig
 from mindroom.config.validation import duplicate_items, validate_history_limit_choice
 from mindroom.config.voice import SpeechServiceConfig, VoiceSTTConfig
 from mindroom.constants import resolve_runtime_paths
@@ -559,6 +560,30 @@ def test_both_reranker_keys_rejected() -> None:
 
     with pytest.raises(ValidationError, match=r"'knowledge_reranker'.*'reranker'"):
         Config.model_validate({"knowledge_reranker": reranker, "reranker": reranker})
+
+
+def test_external_trigger_policy_key_still_loads() -> None:
+    """A config using the legacy trigger key loads it and saves it under the new name."""
+    config = Config.model_validate({"external_trigger_policy": {"enabled": False}})
+
+    assert config.triggers == TriggersConfig(enabled=False)
+    dumped = config.model_dump(exclude_unset=True)
+    assert "external_trigger_policy" not in dumped
+    assert dumped["triggers"] == {"enabled": False}
+    assert config.authored_model_dump()["triggers"] == {"enabled": False}
+
+
+def test_null_external_trigger_policy_loads_defaults() -> None:
+    """A null legacy trigger section uses the same defaults as an omitted section."""
+    config = Config.model_validate({"external_trigger_policy": None})
+
+    assert config.triggers == TriggersConfig()
+
+
+def test_both_trigger_keys_rejected() -> None:
+    """Setting both the retired and the current trigger key fails, naming both."""
+    with pytest.raises(ValidationError, match=r"'external_trigger_policy'.*'triggers'"):
+        Config.model_validate({"external_trigger_policy": {"enabled": False}, "triggers": {"enabled": True}})
 
 
 @pytest.mark.parametrize("speed", [None, 0.25, 1, 1.0, 1.5])

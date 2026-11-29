@@ -250,7 +250,7 @@ class ReactiveTriggerService:
 
     async def sync(self, config: Config) -> None:
         """Start or stop the background loop to match the active reactive trigger policy."""
-        if self._store is not None and config.external_trigger_policy.is_reactive_active:
+        if self._store is not None and config.triggers.is_reactive_active:
             self.start()
             self._schedule_thread_tag_reconcile()
             self.notify_work()
@@ -338,7 +338,7 @@ class ReactiveTriggerService:
         store = self._store
         config = self.config_provider()
         source = self.event_sources.get(source_id)
-        if store is None or not config.external_trigger_policy.is_reactive_active or source is None:
+        if store is None or not config.triggers.is_reactive_active or source is None:
             return 0
         if event.source_type != "external_event" or event.source_id != source_id:
             msg = f"Event source_type/source_id mismatch for {source_id!r}"
@@ -538,7 +538,7 @@ class ReactiveTriggerService:
         if self._store is None:
             return
         config = self.config_provider()
-        if not config.external_trigger_policy.is_reactive_active:
+        if not config.triggers.is_reactive_active:
             return
         observed = _extract_thread_tag_observation(source)
         if observed is None:
@@ -671,11 +671,7 @@ class ReactiveTriggerService:
     async def restore_room(self, bot: AgentBot, room_id: str) -> None:
         """Reconcile thread_tag rules against room state on startup/join without reading rooms lacking rules."""
         client = bot.client
-        if (
-            self._store is None
-            or client is None
-            or not self.config_provider().external_trigger_policy.is_reactive_active
-        ):
+        if self._store is None or client is None or not self.config_provider().triggers.is_reactive_active:
             return
         if self._still_watched(bot, room_id):
             return
@@ -863,7 +859,7 @@ class ReactiveTriggerService:
         if self._store is None:
             return
         config = self.config_provider()
-        if not config.external_trigger_policy.is_reactive_active:
+        if not config.triggers.is_reactive_active:
             return
 
         now = time.time()
@@ -1338,7 +1334,7 @@ class ReactiveTriggerService:
         """Return True when policy, rule state, target/source access, and optional claim guards allow proceeding."""
         assert self._store is not None
         store = self._store
-        if not config.external_trigger_policy.is_reactive_active:
+        if not config.triggers.is_reactive_active:
             await self._run_store_update_safe(store.mark_skipped, firing.id, "reactive_triggers_disabled")
             return False
         if not rule.enabled or _is_rule_expired(rule, time.time()):
@@ -1368,7 +1364,7 @@ class ReactiveTriggerService:
             guard_status = await asyncio.to_thread(
                 store.can_claim_now,
                 firing.id,
-                policy_max_fires_per_hour=config.external_trigger_policy.max_fires_per_hour,
+                policy_max_fires_per_hour=config.triggers.max_fires_per_hour,
             )
             if guard_status != "ok":
                 if guard_status != "missing":
@@ -1429,7 +1425,7 @@ class ReactiveTriggerService:
             store.claim_firing,
             firing.id,
             triage_reason=triage_reason,
-            policy_max_fires_per_hour=config.external_trigger_policy.max_fires_per_hour,
+            policy_max_fires_per_hour=config.triggers.max_fires_per_hour,
         )
         return claim_status == "claimed", triage_reason
 

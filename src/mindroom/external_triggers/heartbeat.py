@@ -60,7 +60,7 @@ class ExternalTriggerHeartbeatMonitor:
 
     async def sync(self, config: Config) -> None:
         """Run the monitor only when API ingress, the store, and policy are available."""
-        if self._store is None or not config.external_trigger_policy.enabled:
+        if self._store is None or not config.triggers.enabled:
             await self.stop()
         else:
             self._loop.start()
@@ -77,7 +77,7 @@ class ExternalTriggerHeartbeatMonitor:
     async def _check_once(self, *, now: int | None = None) -> int:
         """Post notices for triggers past their heartbeat deadline and return the number posted."""
         store = self._store
-        if store is None or not self._config_provider().external_trigger_policy.enabled:
+        if store is None or not self._config_provider().triggers.enabled:
             return 0
         current_time = int(time.time()) if now is None else now
         posted = 0
@@ -90,7 +90,7 @@ class ExternalTriggerHeartbeatMonitor:
             if record.heartbeat_alerted_at is not None or current_time < deadline:
                 continue
             config = self._config_provider()
-            if not config.external_trigger_policy.enabled:
+            if not config.triggers.enabled:
                 break
             if await self._post_if_still_quiet(store, record, anchor, config):
                 await asyncio.to_thread(

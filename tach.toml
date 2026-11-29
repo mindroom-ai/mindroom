@@ -2667,7 +2667,7 @@ depends_on = [
     "mindroom.reactive_triggers.external_sources",
     "mindroom.reactive_triggers.store",
     "mindroom.response_admission",
-    "mindroom.config.external_trigger_policy",
+    "mindroom.config.triggers",
     "mindroom.external_triggers.auth",
     "mindroom.external_triggers.models",
     "mindroom.external_triggers.store",
@@ -2728,7 +2728,7 @@ depends_on = [
     "mindroom.entity_resolution",
     "mindroom.external_triggers.policy",
     "mindroom.matrix.state",
-    "mindroom.config.external_trigger_policy",
+    "mindroom.config.triggers",
     "mindroom.config.validation",
     "mindroom.matrix.identity",
     "mindroom.authorization",
@@ -5919,7 +5919,6 @@ depends_on = [
     "mindroom.config.auth",
     "mindroom.config.budgets",
     "mindroom.config.calls",
-    "mindroom.config.external_trigger_policy",
     "mindroom.config.knowledge",
     "mindroom.config.legacy_access",
     "mindroom.config.legacy_fields",
@@ -5927,6 +5926,7 @@ depends_on = [
     "mindroom.config.personal_agents",
     "mindroom.config.personal_rooms",
     "mindroom.config.plugin",
+    "mindroom.config.triggers",
     "mindroom.config.validation",
     "mindroom.config.voice",
     "mindroom.matrix.identity",
@@ -15038,7 +15038,7 @@ depends_on = ["mindroom.matrix.event_types", "mindroom.matrix.state_failures", "
 [[modules]]
 path = "mindroom.event_sources"
 depends_on = [
-    "mindroom.config.external_trigger_policy",
+    "mindroom.config.triggers",
     "mindroom.reactive_triggers.matching",
     "mindroom.reactive_triggers.models",
     "mindroom.logging_config",
@@ -15123,7 +15123,7 @@ depends_on = [
 path = "mindroom.reactive_triggers.github_pr"
 depends_on = [
     "mindroom.credentials.manager",
-    "mindroom.config.external_trigger_policy",
+    "mindroom.config.triggers",
     "mindroom.github_client",
     "mindroom.oauth.providers",
     "mindroom.reactive_triggers.models",
@@ -15166,7 +15166,7 @@ depends_on = [
 path = "mindroom.reactive_triggers.external_sources"
 depends_on = [
     "mindroom.credentials.environment",
-    "mindroom.config.external_trigger_policy",
+    "mindroom.config.triggers",
     "mindroom.delivery_replay",
     "mindroom.reactive_triggers.github_pr",
     "mindroom.reactive_triggers.matching",
@@ -15225,7 +15225,7 @@ depends_on = [
     "mindroom.custom_tools.external_trigger_context",
     "mindroom.custom_tools.tool_payloads",
     "mindroom.tools.native_helpers",
-    "mindroom.config.external_trigger_policy",
+    "mindroom.config.triggers",
     "mindroom.external_triggers.policy",
     "mindroom.external_triggers.store",
     "mindroom.agent_reply_membership",
@@ -17667,10 +17667,6 @@ path = "mindroom.config.calls"
 depends_on = ["mindroom.config.schema_hints", "mindroom.config.validation", "mindroom.config.voice"]
 
 [[modules]]
-path = "mindroom.config.external_trigger_policy"
-depends_on = ["mindroom.config.schema_hints"]
-
-[[modules]]
 path = "mindroom.config.knowledge"
 depends_on = [
     "mindroom.config.judgment",
@@ -17713,6 +17709,10 @@ depends_on = ["mindroom.config.schema_hints", "mindroom.config.validation"]
 [[modules]]
 path = "mindroom.config.room_activity"
 depends_on = []
+
+[[modules]]
+path = "mindroom.config.triggers"
+depends_on = ["mindroom.config.schema_hints"]
 
 [[modules]]
 path = "mindroom.config.validation"

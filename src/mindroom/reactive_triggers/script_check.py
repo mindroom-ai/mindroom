@@ -269,7 +269,7 @@ def check_script_check_access(
     require_placement: bool = True,
 ) -> _ScriptCheckAccessFailure | None:
     """Verify policy, optional human owner, executing-agent capability, and optional placement."""
-    pol = config.external_trigger_policy
+    pol = config.triggers
     failure: _ScriptCheckAccessFailure | None = None
     if not pol.is_reactive_active:
         failure = (

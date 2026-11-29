@@ -1159,8 +1159,8 @@ _CONFIG_EDITS: dict[str, tuple[Callable[[Config], object], bool]] = {
         lambda config: setattr(config.defaults, "compaction", CompactionConfig(replay_window_tokens=32000)),
         False,
     ),
-    "external_trigger_policy": (
-        lambda config: setattr(config.external_trigger_policy, "enabled", not config.external_trigger_policy.enabled),
+    "triggers": (
+        lambda config: setattr(config.triggers, "enabled", not config.triggers.enabled),
         False,
     ),
     "mcp_server": (
