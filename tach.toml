@@ -277,7 +277,6 @@ depends_on = [
     "mindroom.delegation.state",
     "mindroom.event_journal",
     "mindroom.response_turn",
-    "mindroom.tool_system.runtime_context",
     "mindroom.llm",
     "mindroom.tool_system.tool_function",
 ]
@@ -420,6 +419,10 @@ expose = [
 path = "mindroom.agent_cli.session"
 depends_on = []
 visibility = [
+    "mindroom.agent_cli.minimal_agent",
+    "mindroom.agent_cli.minimal_mode_preflight",
+    "mindroom.delegation.targets",
+    "mindroom.headless",
     "mindroom.agent_cli.response_owner",
     "mindroom.agent_cli.turn",
     "mindroom.agent_cli.cli_approval_recovery",
@@ -432,6 +435,9 @@ visibility = [
 [[interfaces]]
 from = ["mindroom.agent_cli.session"]
 expose = [
+    "ScopedAgentCliEndpoint",
+    "headless_agent_cli_endpoint",
+    "scoped_agent_cli_endpoint",
     "CONFIG_RELOAD_CALL",
     "CliAuthenticationError",
     "CliBashWindowRequiredError",
@@ -3047,6 +3053,7 @@ depends_on = [
 path = "mindroom.api.listener"
 depends_on = ["mindroom.background_tasks", "mindroom.logging_config"]
 visibility = [
+    "mindroom.headless",
     "mindroom.api.plugin_origins",
     "mindroom.api.script_gateway",
     "mindroom.api.tailnet_ssh_gateway",
@@ -11930,6 +11937,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.delegation.targets"
 depends_on = [
+    "mindroom.agent_cli.session",
     "mindroom.delegation.lifecycle",
     "mindroom.delegation.personas",
     "mindroom.delegation.recovery",
@@ -13448,6 +13456,8 @@ visibility = ["mindroom.knowledge.collections", "mindroom.knowledge.index_reader
 [[modules]]
 path = "mindroom.tool_system.agent_tool_calls"
 depends_on = [
+    "mindroom.runtime_resolution",
+    "mindroom.workers.placements",
     "mindroom.agent_cli.shell_contract",
     "mindroom.agent_loop",
     "mindroom.tool_jobs.control",
@@ -13470,6 +13480,7 @@ expose = [
     "AgentToolCallStep",
     "AgentToolCallWaiting",
     "DeferredAgentToolkit",
+    "HeadlessToolAuthority",
     "PreparedAgentToolBinding",
     "PreparedAgentToolCatalog",
     "execute_agent_tool_call",
@@ -13552,6 +13563,8 @@ visibility = ["mindroom.agents"]
 [[modules]]
 path = "mindroom.agent_cli.minimal_agent"
 depends_on = [
+    "mindroom.tool_system.agent_tool_calls",
+    "mindroom.agent_cli.session",
     "mindroom.agent_cli.bash",
     "mindroom.agent_loop.prompt",
     "mindroom.agent_cli.context",
@@ -13598,6 +13611,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.agent_cli.minimal_mode_preflight"
 depends_on = [
+    "mindroom.agent_cli.session",
     "mindroom.agent_cli.shell_access",
     "mindroom.agent_cli.shell_contract",
     "mindroom.approval.tool_approval",
@@ -17934,6 +17948,10 @@ depends_on = ["mindroom.constants"]
 [[modules]]
 path = "mindroom.headless"
 depends_on = [
+    "mindroom.agent_cli.minimal_mode_preflight",
+    "mindroom.agent_cli.session",
+    "mindroom.api.agent_cli",
+    "mindroom.api.listener",
     "mindroom.agent_reply_membership",
     "mindroom.ai",
     "mindroom.config.runtime",

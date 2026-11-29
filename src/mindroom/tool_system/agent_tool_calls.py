@@ -20,11 +20,17 @@ from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_loop.spec import UnstoredSession
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.runs import RunRequirement
+from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.invocation import execute_tool_call, model_tool_outcome, run_tool_call
 from mindroom.tool_system.progress import structured_result_requested
-from mindroom.tool_system.runtime_context import note_call_refusal, tool_runtime_context
+from mindroom.tool_system.runtime_context import (
+    detached_requester_context,
+    detached_tool_scope,
+    note_call_refusal,
+    tool_runtime_context,
+)
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, validate_tool_arguments
 from mindroom.tool_system.tool_function import (
     EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
@@ -35,17 +41,21 @@ from mindroom.tool_system.tool_function import (
 )
 from mindroom.tool_system.tool_hooks import owned_sync_tool_completion
 from mindroom.workers.named import named_workers_refusal
+from mindroom.workers.placements import placement_for_session
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 
     from mindroom.agent_loop.spec import RunContext
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
     from mindroom.llm.runs import RunRecord
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.invocation import CallResult, ToolMiddleware
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.runtime_context import DetachedRequesterContext, ToolRuntimeContext
     from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolkitClose, ToolValue
+    from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 
 _INNER: ContextVar[bool] = ContextVar("cli_inner_dispatch", default=False)
 
@@ -128,11 +138,19 @@ class AgentToolCallMedia:
 type AgentToolCallEvent = AgentToolCallStep | AgentToolCallWaiting | AgentToolCallMedia
 
 
+@dataclass(frozen=True, slots=True)
+class HeadlessToolAuthority:
+    """The authenticated requester and roomless execution identity of a headless tool catalog."""
+
+    context: DetachedRequesterContext
+    execution_identity: ToolExecutionIdentity
+
+
 @dataclass
 class PreparedAgentToolCatalog:
     """One turn's catalog of the agent's tools, each under the registered tool it comes from.
 
-    ``runtime_context`` is the agent's own, under which the functions generated for its build run.
+    Tools run under ``authority``: the agent's Matrix runtime or its headless requester and identity.
     ``run`` is the turn's run identity, whose session holds the state its calls share and receives the catalog's
     checkpoints and delegations; ``store`` is the store they write, and ``record`` is the run itself once known: the live run after its first
     tool batch is planned, or the stored run a recovery continues. ``middleware`` is the build's tool-call policy,
@@ -142,7 +160,7 @@ class PreparedAgentToolCatalog:
     """
 
     run: RunContext
-    runtime_context: ToolRuntimeContext
+    authority: ToolRuntimeContext | HeadlessToolAuthority
     store: ConversationStore | None
     middleware: Sequence[ToolMiddleware]
     max_tool_calls_per_turn: int | None
@@ -161,7 +179,75 @@ class PreparedAgentToolCatalog:
         if isinstance(self.run.session, UnstoredSession):
             msg = "A tool catalog needs a run that belongs to a session"
             raise TypeError(msg)
+        if (detached := self.detached_authority) is not None:
+            context, identity = detached.context, detached.execution_identity
+            if (
+                identity.channel != "headless"
+                or identity.room_id is not None
+                or identity.agent_name not in context.config.agents
+                or identity.requester_id != context.requester_id
+                or self.run.user_id != context.requester_id
+                or not identity.session_id
+                or identity.session_id != self.run.session_id
+            ):
+                msg = "Detached tool catalog requires its authenticated headless requester"
+                raise ValueError(msg)
         self._idle.set()
+
+    @property
+    def runtime_context(self) -> ToolRuntimeContext | None:
+        """Return the catalog's Matrix context, if any."""
+        return None if isinstance(self.authority, HeadlessToolAuthority) else self.authority
+
+    @property
+    def detached_authority(self) -> HeadlessToolAuthority | None:
+        """Return the catalog's headless authority, if any."""
+        return self.authority if isinstance(self.authority, HeadlessToolAuthority) else None
+
+    @property
+    def agent_name(self) -> str:
+        """Return the configured agent whose tools this catalog holds."""
+        return self.effective_execution_identity.agent_name
+
+    @property
+    def config(self) -> Config:
+        """Return the config snapshot under which the tools were prepared."""
+        authority = self.authority
+        return (authority.context if isinstance(authority, HeadlessToolAuthority) else authority).config
+
+    @property
+    def runtime_paths(self) -> RuntimePaths:
+        """Return the paths of the runtime this catalog belongs to."""
+        authority = self.authority
+        return (authority.context if isinstance(authority, HeadlessToolAuthority) else authority).runtime_paths
+
+    @property
+    def effective_execution_identity(self) -> ToolExecutionIdentity:
+        """Return the trusted identity of the agent's run."""
+        return self.authority.execution_identity
+
+    def resolve_worker_target(self) -> ResolvedWorkerTarget:
+        """Resolve the agent's current routing, including any session-specific placement."""
+        if (runtime := self.runtime_context) is not None:
+            return runtime.resolve_worker_target()
+        identity = self.effective_execution_identity
+        target = resolve_agent_execution(
+            identity.agent_name,
+            self.config,
+            self.runtime_paths,
+            execution_identity=identity,
+        ).worker_target
+        return replace(target, placement=placement_for_session(identity.session_id))
+
+    @contextmanager
+    def tool_scope(self) -> Iterator[None]:
+        """Rebind this catalog's authority without manufacturing a Matrix conversation."""
+        if (detached := self.detached_authority) is not None:
+            with detached_requester_context(detached.context), detached_tool_scope(detached.execution_identity):
+                yield
+        else:
+            with tool_runtime_context(self.runtime_context):
+                yield
 
     @property
     def session(self) -> ConversationSession:
@@ -345,7 +431,7 @@ class PreparedAgentToolCatalog:
                 check_current()
             deferred = self._deferred.get(toolkit_name)
             if deferred is not None:
-                with tool_runtime_context(self.runtime_context):
+                with self.tool_scope():
                     toolkit = await deferred.materialize()
                 await connect_toolkits((toolkit,), self._closes)
                 # A deferred toolkit's functions are reached under the name it was listed under, which an agent's
@@ -402,8 +488,8 @@ def _invalid_arguments_reason(binding: PreparedAgentToolBinding, arguments: dict
         and not {"worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only"}.isdisjoint(arguments)
         and "worker" not in binding.function.parameters.get("properties", {})
     ):
-        context = binding.catalog.runtime_context
-        reason = named_workers_refusal(context.agent_name, context.config, context.runtime_paths)
+        catalog = binding.catalog
+        reason = named_workers_refusal(catalog.agent_name, catalog.config, catalog.runtime_paths)
         # A CLI call reports this as a named-worker refusal, as it does one its shell raises.
         note_call_refusal()
         return reason or "Named workers need a shell that runs in a worker."
@@ -558,7 +644,7 @@ async def _execute_agent_tool_call(
             function = replace(function, entrypoint=shell_entrypoint)
         # A job's call has no time limit, so what it offloads must not hold a shared pool's thread. The synchronous
         # bodies the call started keep the catalog until they finish, so their threads never outlive the catalog.
-        with tool_runtime_context(catalog.runtime_context):
+        with catalog.tool_scope():
             async with owned_sync_tool_completion(JOB_CALL_EXECUTOR if job_owns_execution() else None):
                 with cli_dispatch_scope():
                     context = catalog.run.call_context(call_id)
@@ -588,6 +674,7 @@ __all__ = [
     "AgentToolCallStep",
     "AgentToolCallWaiting",
     "DeferredAgentToolkit",
+    "HeadlessToolAuthority",
     "PreparedAgentToolBinding",
     "PreparedAgentToolCatalog",
     "cli_dispatch_active",

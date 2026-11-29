@@ -9,8 +9,15 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from fastapi import FastAPI
+
+from mindroom.agent_cli.minimal_mode_preflight import minimal_mode_problems
+from mindroom.agent_cli.session import ScopedAgentCliEndpoint, TurnToolRegistry, scoped_agent_cli_endpoint
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.ai import ai_response
+from mindroom.api.agent_cli import bind_agent_cli_registry
+from mindroom.api.agent_cli import router as agent_cli_router
+from mindroom.api.listener import serve_listener
 from mindroom.config.resolution import agent_knowledge_base_ids, memory_backend, memory_search, uses_knowledge_graph
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import AI_RUN_METADATA_KEY, resolve_runtime_paths
@@ -20,7 +27,6 @@ from mindroom.llm.request_context import bind_request_headers
 from mindroom.logging_config import use_library_logging
 from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.mcp.errors import MCPConnectionError, MCPError
-from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import mcp_server_manager_scope
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.response_turn import detached_turn_context
@@ -42,6 +48,8 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.mcp.manager import MCPServerManager
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 
 __all__ = ["HeadlessConfigError", "HeadlessResult", "HeadlessRun", "run_turn", "validate_config"]
@@ -173,6 +181,8 @@ async def _headless_mcp_scope(
         with mcp_server_manager_scope(None):
             yield None
         return
+    from mindroom.mcp.manager import MCPServerManager  # noqa: PLC0415 - keep the SDK transports out of ordinary runs.
+
     subset = config.model_copy(update={"mcp_servers": servers})
     manager = MCPServerManager(runtime_paths)
     try:
@@ -193,6 +203,54 @@ async def _headless_mcp_scope(
             yield manager
     finally:
         await manager.shutdown()
+
+
+@asynccontextmanager
+async def _headless_cli_scope(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    identity: ToolExecutionIdentity,
+    *,
+    minimal: bool,
+) -> AsyncIterator[None]:
+    """Serve only the CLI routes, and only when the turn or a reachable child can use them."""
+    delegatees = {
+        child
+        for name in config.get_agent_delegation_closure(identity.agent_name)
+        for child in config.agents[name].delegate_to
+    }
+    if not minimal and not any(
+        not minimal_mode_problems(
+            config,
+            runtime_paths,
+            child,
+            replace(identity, agent_name=child),
+            require_api_server=False,
+        )
+        for child in delegatees
+    ):
+        with scoped_agent_cli_endpoint(None):
+            yield
+        return
+    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+    app.include_router(agent_cli_router)
+    registry = TurnToolRegistry()
+    bind_agent_cli_registry(app, registry)
+    async with serve_listener(
+        app,
+        name="headless_agent_cli",
+        host="127.0.0.1",
+        port=0,
+        log_level="WARNING",
+        ws="none",
+        access_log=False,
+        configure_logging=False,
+    ) as port:
+        try:
+            with scoped_agent_cli_endpoint(ScopedAgentCliEndpoint(registry, f"http://127.0.0.1:{port}")):
+                yield
+        finally:
+            registry.close()
 
 
 def _problems(
@@ -235,8 +293,9 @@ def _validated(
     storage: Path,
     workdir: Path | None,
     requester_id: str | None,
-) -> tuple[Config, RuntimePaths, Path | None, str]:
-    """Return the validated config, its runtime paths, the workdir, and the requester, or raise ``HeadlessConfigError``.
+    minimal: bool,
+) -> tuple[Config, RuntimePaths, Path | None, ToolExecutionIdentity]:
+    """Return the validated config, paths, and turn identity, or raise ``HeadlessConfigError``.
 
     The path tools open their base directory without following a link, so the workdir is the directory itself.
     """
@@ -250,7 +309,21 @@ def _validated(
     if problems := _problems(validated, runtime_paths, agent, requester, workdir):
         raise HeadlessConfigError(problems)
     assert requester is not None, "a missing requester is one of the problems"
-    return validated, runtime_paths, workdir, requester
+    identity = build_tool_execution_identity(
+        channel="headless",
+        agent_name=agent,
+        runtime_paths=runtime_paths,
+        requester_id=requester,
+        room_id=None,
+        thread_id=None,
+        resolved_thread_id=None,
+        session_id=f"headless:{uuid4().hex}",
+    )
+    if minimal and (
+        problems := minimal_mode_problems(validated, runtime_paths, agent, identity, require_api_server=False)
+    ):
+        raise HeadlessConfigError([f"agent {agent!r}: {problem}" for problem in problems])
+    return validated, runtime_paths, workdir, identity
 
 
 def validate_config(
@@ -260,9 +333,17 @@ def validate_config(
     storage: Path,
     workdir: Path | None = None,
     requester_id: str | None = None,
+    minimal: bool = False,
 ) -> Config:
     """Validate ``config`` as ``run_turn`` would run it, raising ``HeadlessConfigError`` for what it cannot serve."""
-    return _validated(config, agent=agent, storage=storage, workdir=workdir, requester_id=requester_id)[0]
+    return _validated(
+        config,
+        agent=agent,
+        storage=storage,
+        workdir=workdir,
+        requester_id=requester_id,
+        minimal=minimal,
+    )[0]
 
 
 async def run_turn(
@@ -274,32 +355,27 @@ async def run_turn(
     workdir: Path | None = None,
     requester_id: str | None = None,
     request_headers: Callable[[HeadlessRun], Mapping[str, str]] | None = None,
+    minimal: bool = False,
 ) -> HeadlessResult:
     """Run ``agent``'s reply to ``prompt`` on this event loop, as ``requester_id`` or else the first administrator.
 
     MindRoom keeps its state under ``storage``. ``workdir``, when set, is where the file and shell tools of the agent
     and its subagents work. ``request_headers``, when set, gives the headers a run's OpenAI-family and Claude model
     requests carry.
+    With ``minimal=True``, the lead agent reaches its tools through Bash.
     Cancelling the call cancels the turn and its running tool calls.
     """
-    validated, runtime_paths, workdir, requester = _validated(
+    validated, runtime_paths, workdir, identity = _validated(
         config,
         agent=agent,
         storage=storage,
         workdir=workdir,
         requester_id=requester_id,
+        minimal=minimal,
     )
     persist_offline_entity_accounts(validated, runtime_paths)
-    identity = build_tool_execution_identity(
-        channel="headless",
-        agent_name=agent,
-        runtime_paths=runtime_paths,
-        requester_id=requester,
-        room_id=None,
-        thread_id=None,
-        resolved_thread_id=None,
-        session_id=f"headless:{uuid4().hex}",
-    )
+    requester = identity.requester_id
+    assert requester is not None
     authority = DetachedRequesterContext(
         requester_id=requester,
         config=validated,
@@ -319,10 +395,17 @@ async def run_turn(
     headers = (
         nullcontext() if request_headers is None else bind_request_headers(lambda: request_headers(_running_run(agent)))
     )
-    async with _headless_mcp_scope(validated, runtime_paths, agent):
+    async with (
+        _headless_mcp_scope(validated, runtime_paths, agent),
+        _headless_cli_scope(validated, runtime_paths, identity, minimal=minimal),
+    ):
         with detached_requester_context(authority), detached_tool_scope(identity), tool_workdir(workdir), headers:
             result = await _closing_connections_after_last_turn(
-                ai_response(replace(turn, show_tool_calls=False), runtime_paths, validated),
+                ai_response(
+                    replace(turn, show_tool_calls=False, agent_mode="minimal" if minimal else "standard"),
+                    runtime_paths,
+                    validated,
+                ),
             )
     metadata = result.run_metadata
     return HeadlessResult(

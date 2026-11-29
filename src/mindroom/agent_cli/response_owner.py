@@ -6,7 +6,12 @@ import time
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from mindroom.agent_cli.session import MAX_CLI_GRANT_LIFETIME_NS, CliCatalogReloadedError, cli_turn_owner
+from mindroom.agent_cli.session import (
+    MAX_CLI_GRANT_LIFETIME_NS,
+    CliCatalogReloadedError,
+    cli_turn_owner,
+    headless_agent_cli_endpoint,
+)
 from mindroom.agent_cli.shell_access import agent_cli_shell_env, minimal_shell_problems
 from mindroom.agent_cli.turn import LiveTurnTools
 from mindroom.approval.tool_owners import authorize_prepared_tool_call, check_prepared_catalog_authority
@@ -24,7 +29,7 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import RunRecord
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.run_storage import RunStorage
-    from mindroom.tool_system.agent_tool_calls import PreparedAgentToolBinding
+    from mindroom.tool_system.agent_tool_calls import HeadlessToolAuthority, PreparedAgentToolBinding
     from mindroom.tool_system.output_files import ToolOutputFilePolicy
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_access import ToolKey
@@ -42,7 +47,7 @@ def tool_catalog(
     build: AgentBuild,
     *,
     run: RunContext,
-    runtime: ToolRuntimeContext,
+    authority: ToolRuntimeContext | HeadlessToolAuthority,
     storage: RunStorage,
     record: RunRecord | None = None,
 ) -> PreparedAgentToolCatalog:
@@ -50,19 +55,20 @@ def tool_catalog(
 
     ``record`` is the stored run an approval recovery continues.
     In minimal mode the batch checkpoint sets it for a live turn.
-    ``runtime`` must be the build's agent's, since the catalog's generated functions run under it.
+    The authority must be the build's agent's, since the catalog's generated functions run under it.
     """
-    if runtime.agent_name != build.spec.id:
-        msg = f"A tool catalog for agent {build.spec.id!r} needs its runtime context, not {runtime.agent_name!r}'s"
-        raise ValueError(msg)
-    return PreparedAgentToolCatalog(
+    catalog = PreparedAgentToolCatalog(
         run=run,
-        runtime_context=runtime,
+        authority=authority,
         store=storage.store,
         middleware=agent_tool_middleware(build),
         max_tool_calls_per_turn=build.spec.max_tool_calls_per_turn,
         record=record,
     )
+    if catalog.agent_name != build.spec.id:
+        msg = f"A tool catalog for agent {build.spec.id!r} needs its runtime context, not {catalog.agent_name!r}'s"
+        raise ValueError(msg)
+    return catalog
 
 
 def _build_cli_authorizer(
@@ -77,7 +83,7 @@ def _build_cli_authorizer(
 
         def check_authority(target: ToolKey | str) -> None:
             try:
-                check_prepared_catalog_authority(current.runtime_context, key=target)
+                check_prepared_catalog_authority(current, key=target)
             except PermissionError as exc:
                 if reload_ends_run:
                     owner.end_run_for_reload()
@@ -119,18 +125,26 @@ def bind_response_owner(
     minted and no registry entry is created: Bash runs purely inside the isolated sandbox pod.
     """
     runtime = catalog.runtime_context
-    if not sandbox_only:
-        assert runtime.orchestrator is not None
+    detached = catalog.detached_authority
+    endpoint = headless_agent_cli_endpoint(detached.execution_identity) if detached is not None else None
+    headless_base_url = endpoint.base_url if endpoint is not None else None
+    registry = endpoint.registry if endpoint is not None else None
+    if runtime is not None and runtime.orchestrator is not None:
+        registry = runtime.orchestrator.agent_cli_registry
+    if not sandbox_only and registry is None:
+        msg = "Minimal Bash requires an active managed response owner"
+        raise RuntimeError(msg)
     if (existing := lifetime.owner) is not None:
         existing.bind_catalog(catalog, context=context_documents)
         return existing
-    expected_target = runtime.resolve_worker_target()
+    expected_target = catalog.resolve_worker_target()
     if not sandbox_only and (
         problems := minimal_shell_problems(
-            runtime.config,
-            runtime.runtime_paths,
-            runtime.agent_name,
+            catalog.config,
+            catalog.runtime_paths,
+            catalog.agent_name,
             worker_target=expected_target,
+            headless_base_url=headless_base_url,
         )
     ):
         # Check that Bash can reach MindRoom before any grant exists.
@@ -144,7 +158,11 @@ def bind_response_owner(
     )
 
     new_owner = LiveTurnTools(
-        cli_turn_owner(runtime, replace(response_context, run_id=catalog.run.run_id)),
+        cli_turn_owner(
+            runtime,
+            replace(response_context, run_id=catalog.run.run_id),
+            detached=detached,
+        ),
         catalog=catalog,
         authorize=authorize,
         context=context_documents,
@@ -157,15 +175,16 @@ def bind_response_owner(
     if sandbox_only:
         lifetime.register(new_owner, None)
         return new_owner
-    assert runtime.orchestrator is not None
-    lifetime.register(new_owner, runtime.orchestrator.agent_cli_registry)
+    assert registry is not None
+    lifetime.register(new_owner, registry)
     now = time.time_ns()
     lifetime.grant_expires_at_ns = now + MAX_CLI_GRANT_LIFETIME_NS
     grant = new_owner.issue(now_ns=now, expires_at_ns=lifetime.grant_expires_at_ns)
     new_owner.shell_env = agent_cli_shell_env(
-        runtime.config,
-        runtime.runtime_paths,
-        runtime.agent_name,
+        catalog.config,
+        catalog.runtime_paths,
+        catalog.agent_name,
         grant.raw_token,
+        headless_base_url=headless_base_url,
     )
     return new_owner

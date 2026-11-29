@@ -3,19 +3,47 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import os
+import pickle
+import shlex
+import socket
+import subprocess
 import sys
 import textwrap
-from typing import TYPE_CHECKING, Any
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, NoReturn
 
+import httpx
+import nio
 import pytest
 
 from mindroom import logging_config
-from mindroom.headless import run_turn, validate_config
+from mindroom.agent_cli.session import (
+    ScopedAgentCliEndpoint,
+    TurnToolRegistry,
+    cli_turn_owner,
+    headless_agent_cli_endpoint,
+    scoped_agent_cli_endpoint,
+)
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.constants import resolve_runtime_paths
+from mindroom.delegation.targets import minimal_mode_refusal
+from mindroom.headless import HeadlessConfigError, run_turn, validate_config
 from mindroom.mcp.errors import MCPConnectionError
+from mindroom.response_turn import detached_turn_context
+from mindroom.tool_system.agent_tool_calls import HeadlessToolAuthority
+from mindroom.tool_system.runtime_context import (
+    DetachedRequesterContext,
+    current_execution_identity,
+    detached_requester_context,
+)
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
+from tests.test_headless import _header_config, _model_server, _run_headers, _sent_run
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -106,6 +134,21 @@ async def test_stdio_mcp_discovery_call_and_shutdown(
     assert not unused.exists()
 
 
+def test_import_headless_leaves_the_sdk_sse_opener_untouched() -> None:
+    """Import in a fresh interpreter so an already-loaded MCP manager cannot hide an import side effect."""
+    probe = textwrap.dedent("""\
+        import importlib
+        import inspect
+        from mcp.client import sse
+
+        opener = sse.sse_within_origin
+        importlib.import_module("mindroom.headless")
+        assert sse.sse_within_origin is opener
+        assert inspect.signature(opener).parameters["max_event_size"].default == 1048576
+        """)
+    subprocess.run([sys.executable, "-c", probe], check=True, timeout=30)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("required", [True, False])
 async def test_mcp_discovery_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, required: bool) -> None:
@@ -119,8 +162,15 @@ async def test_mcp_discovery_failure(tmp_path: Path, monkeypatch: pytest.MonkeyP
     model.install(monkeypatch)
     storage = tmp_path / "storage"
     if required:
-        with pytest.raises(MCPConnectionError, match=r"Required MCP servers failed discovery: first .*second "):
+        with pytest.raises(
+            MCPConnectionError,
+            match=r"Required MCP servers failed discovery: first .*second ",
+        ) as failed:
             await run_turn(config, agent="coder", prompt="go", storage=storage)
+        restored = pickle.loads(pickle.dumps(failed.value))  # noqa: S301 - trusted exception serialized by this test.
+        assert isinstance(restored, MCPConnectionError)
+        assert restored.server_id == "first"
+        assert str(restored) == str(failed.value)
         assert not model.requests
     else:
         assert (await run_turn(config, agent="coder", prompt="go", storage=storage)).completed
@@ -173,3 +223,301 @@ async def test_mcp_turns_isolate_same_server_and_cancellation(
 
     assert "b:hello" in _tool_result(b.requests[1])
     _assert_process_gone(tmp_path / "b.pid")
+
+
+def _cli(tool: str, /, **arguments: object) -> str:
+    return f"mindroom-agent tools call {tool} --json {shlex.quote(json.dumps(arguments))}"
+
+
+def _forbidden(*_args: object, **_kwargs: object) -> NoReturn:
+    msg = "Unexpected Matrix client, listener, or subprocess"
+    raise AssertionError(msg)
+
+
+@pytest.mark.asyncio
+async def test_minimal_listener_preserves_host_uvicorn_logging(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Starting a headless loopback listener cannot reconfigure host Uvicorn loggers."""
+    loggers = [logging.getLogger(name) for name in ("uvicorn.access", "uvicorn.error")]
+    handlers = [logging.NullHandler() for _ in loggers]
+    for logger, handler in zip(loggers, handlers, strict=True):
+        monkeypatch.setattr(logger, "level", logging.DEBUG)
+        monkeypatch.setattr(logger, "handlers", [handler])
+    ScriptedProvider().install(monkeypatch)
+
+    result = await run_turn(_config("shell"), agent="coder", prompt="go", storage=tmp_path, minimal=True)
+
+    assert result.completed
+    assert [logger.level for logger in loggers] == [logging.DEBUG, logging.DEBUG]
+    assert [logger.handlers for logger in loggers] == [[handler] for handler in handlers]
+
+
+@pytest.mark.asyncio
+async def test_minimal_prompt_and_cli_exclude_room_only_toolkits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The prompt and live catalog omit scheduler but keep room-independent attachment lookup."""
+    model = ScriptedProvider(steps=[[("bash", {"command": "mindroom-agent tools list", "timeout": 15})], "done"])
+    model.install(monkeypatch)
+    result = await run_turn(
+        _config("shell", "scheduler", "attachments"),
+        agent="coder",
+        prompt="go",
+        storage=tmp_path,
+        minimal=True,
+    )
+
+    assert result.completed
+    roster = next(
+        line
+        for message in model.requests[0].messages
+        if message.role == "system"
+        for line in str(message.content).splitlines()
+        if line.startswith("Toolkits callable through mindroom-agent:")
+    )
+    assert "attachments" in roster
+    assert "scheduler" not in roster
+    listing = _tool_result(model.requests[1])
+    assert "view_file" in listing
+    assert "scheduler" not in listing
+
+
+@pytest.mark.asyncio
+async def test_minimal_bash_calls_file_and_mcp_tools(
+    tmp_path: Path,
+    mcp_script: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Use only Bash on the model wire, with local file and MCP calls over the scoped CLI."""
+    monkeypatch.setattr(nio.AsyncClient, "__init__", _forbidden)
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    pidfile = tmp_path / "mcp.pid"
+    config = _config("shell", "file", "mcp_echo")
+    config["models"] = _header_config("chat")["models"]
+    config["mcp_servers"] = {"echo": _stdio(mcp_script, pidfile, "stdio")}
+    command = " && ".join(
+        (
+            'printf "%s\\n" "$MINDROOM_AGENT_CLI_URL" > listener.txt',
+            _cli("file.write_file", path="note.txt", content="written by CLI"),
+            _cli("file.read_file", path="note.txt"),
+            _cli("mcp_echo.echo_echo", text="hello"),
+        ),
+    )
+    wire = _model_server(monkeypatch, "chat", ("bash", {"command": command, "timeout": 20}), "done")
+
+    result = await run_turn(
+        config,
+        agent="coder",
+        prompt="go",
+        storage=tmp_path / "storage",
+        workdir=workdir,
+        minimal=True,
+        request_headers=_run_headers,
+    )
+
+    assert (result.completed, result.text, result.tool_calls) == (True, "done", 1)
+    first, last = wire.requests
+    assert [tool["function"]["name"] for tool in json.loads(first.content)["tools"]] == ["bash"]
+    assert _sent_run(first) == _sent_run(last) == ("coder", "lead", "-", "0")
+    assert b"written by CLI" in last.content
+    assert b"stdio:hello" in last.content
+    assert (workdir / "note.txt").read_text() == "written by CLI"
+    _assert_process_gone(pidfile)
+    async with httpx.AsyncClient(trust_env=False, timeout=3) as client:
+        with pytest.raises(httpx.ConnectError):
+            await client.get((workdir / "listener.txt").read_text().strip())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("minimal_lead", [False, True], ids=["standard-lead", "minimal-lead"])
+async def test_headless_delegates_to_minimal_child(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    minimal_lead: bool,
+) -> None:
+    """Both lead modes can run a minimal child in their workdir with a distinct lineage on model requests."""
+    monkeypatch.setattr(nio.AsyncClient, "__init__", _forbidden)
+    config = _config("shell", delegate_to=["helper"])
+    config["models"] = _header_config("chat")["models"]
+    config["agents"]["helper"] = {"display_name": "Helper", "tools": ["shell", "file"]}
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    arguments = {"agent_name": "helper", "task": "write a note", "title": "Write note", "minimal": True}
+    delegate = (
+        ("bash", {"command": _cli("delegate.run_subagent", **arguments), "timeout": 25})
+        if minimal_lead
+        else ("run_subagent", arguments)
+    )
+    wire = _model_server(
+        monkeypatch,
+        "chat",
+        delegate,
+        (
+            "bash",
+            {"command": _cli("file.write_file", path="child.txt", content="from child") + " && pwd", "timeout": 15},
+        ),
+        "child done",
+        "lead done",
+    )
+    result = await run_turn(
+        config,
+        agent="coder",
+        prompt="go",
+        storage=tmp_path / "storage",
+        workdir=workdir,
+        minimal=minimal_lead,
+        request_headers=_run_headers,
+    )
+
+    assert (result.completed, result.text) == (True, "lead done")
+    first, child_first, child_last, last = wire.requests
+    assert _sent_run(first) == _sent_run(last) == ("coder", "lead", "-", "0")
+    child_run = _sent_run(child_first)[1]
+    assert child_run not in ("", "lead")
+    assert _sent_run(child_first) == _sent_run(child_last) == ("helper", child_run, "-", "1")
+    assert str(workdir).encode() in child_last.content
+    assert b"child done" in last.content
+    assert (workdir / "child.txt").read_text() == "from child"
+
+
+@pytest.mark.parametrize(
+    ("tools", "approval", "problem"),
+    [
+        ([], [], "Add the `shell` tool"),
+        ([{"shell": {"local_sandbox": "workspace_write"}}], [], "OS-sandboxed shell"),
+        (
+            ["shell"],
+            [{"match": "run_shell_command", "action": "require_approval"}],
+            "approval-gated `run_shell_command`",
+        ),
+    ],
+)
+def test_static_minimal_refusals(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tools: list[object],
+    approval: list[dict[str, str]],
+    problem: str,
+) -> None:
+    """Report unavailable minimal shells during validation without starting a listener or subprocess."""
+    monkeypatch.setattr(socket, "create_server", _forbidden)
+    monkeypatch.setattr(subprocess, "Popen", _forbidden)
+    config = _config(tools=tools)
+    config["tool_approval"] = {"rules": approval}
+    with pytest.raises(HeadlessConfigError, match=problem):
+        validate_config(config, agent="coder", storage=tmp_path, minimal=True)
+    validate_config(_config("shell"), agent="coder", storage=tmp_path, minimal=True)
+
+
+def test_scoped_listener_does_not_enable_other_detached_channels(tmp_path: Path) -> None:
+    """A scoped endpoint cannot authorize another channel or a different headless turn identity."""
+    config = validate_config(_config("shell"), agent="coder", storage=tmp_path)
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
+    requester = "@alice:localhost"
+    detached = DetachedRequesterContext(requester, config, paths, AgentReplyMembershipIndex(), lambda: config, None)
+    identity = ToolExecutionIdentity("openai_compat", "coder", requester, None, None, None, "session")
+    turn = replace(detached_turn_context("coder", session_id="session", execution_identity=identity), run_id="run")
+    with (
+        detached_requester_context(detached),
+        scoped_agent_cli_endpoint(ScopedAgentCliEndpoint(TurnToolRegistry(), "http://127.0.0.1:1")),
+    ):
+        assert minimal_mode_refusal("minimal", execution_identity=identity, runtime_context=None) is not None
+        with pytest.raises(ValueError, match="headless requester"):
+            cli_turn_owner(None, turn, detached=HeadlessToolAuthority(detached, identity))
+
+        headless = replace(identity, channel="headless")
+        authority = HeadlessToolAuthority(detached, headless)
+        with pytest.raises(ValueError, match="headless requester"):
+            cli_turn_owner(
+                None,
+                replace(turn, execution_identity=replace(headless, account_id="other")),
+                detached=authority,
+            )
+        assert (
+            cli_turn_owner(None, replace(turn, execution_identity=headless), detached=authority).execution_identity
+            == headless
+        )
+
+
+@pytest.mark.asyncio
+async def test_concurrent_minimal_turns_share_storage_but_not_grants(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent Bash calls use isolated listeners, only live grants, and the same atomic launcher."""
+    ready = {name: asyncio.Event() for name in ("a", "b")}
+    finish = asyncio.Event()
+    registries: dict[str, TurnToolRegistry] = {}
+
+    async def hold(name: str) -> None:
+        endpoint = headless_agent_cli_endpoint(current_execution_identity())
+        assert endpoint is not None
+        registries[name] = endpoint.registry
+        ready[name].set()
+        await finish.wait()
+
+    command = 'printf "%s\\n" "$MINDROOM_AGENT_CLI_URL" "$MINDROOM_AGENT_CLI_TOKEN" > grant.txt && ' + _cli(
+        "file.write_file",
+        path="result.txt",
+        content="ok",
+    )
+
+    def model(name: str) -> ScriptedModel:
+        async def wait() -> None:
+            await hold(name)
+
+        return ScriptedModel(
+            [
+                calls(tool_call("bash", "bash", command=command, timeout=20)),
+                [Await(wait), *answer(name)],
+            ],
+        )
+
+    install_model_providers(monkeypatch, {name: model(name) for name in ready})
+    storage = tmp_path / "shared"
+    async with asyncio.timeout(35), asyncio.TaskGroup() as group:
+        turns = {}
+        for name in ready:
+            workdir = tmp_path / name
+            workdir.mkdir()
+            turns[name] = group.create_task(
+                run_turn(
+                    _config("shell", "file", model=name),
+                    agent="coder",
+                    prompt=name,
+                    storage=storage,
+                    workdir=workdir,
+                    minimal=True,
+                ),
+            )
+        await asyncio.gather(*(event.wait() for event in ready.values()))
+        url_a, token_a = (tmp_path / "a" / "grant.txt").read_text().splitlines()
+        url_b, token_b = (tmp_path / "b" / "grant.txt").read_text().splitlines()
+        assert url_a != url_b
+        async with httpx.AsyncClient(trust_env=False, timeout=3) as client:
+
+            async def status(url: str, token: str) -> int:
+                response = await client.post(
+                    f"{url}/api/agent-cli/operations",
+                    headers={"Authorization": f"Bearer {token}"},
+                    json={"operation": "tools.list"},
+                )
+                return response.status_code
+
+            assert await status(url_a, token_a) == 200
+            assert await status(url_b, token_a) == 401
+            assert await status(url_b, token_b) == 200
+            turns["a"].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await turns["a"]
+            with pytest.raises(httpx.ConnectError):
+                await client.get(url_a)
+            assert await status(url_b, token_b) == 200
+            registries["b"].close()
+            assert await status(url_b, token_b) == 401
+        finish.set()
+
+    assert turns["b"].result().completed
+    assert [(tmp_path / name / "result.txt").read_text() for name in ready] == ["ok", "ok"]
