@@ -79,9 +79,11 @@ SANDBOX_CA_FILE_ENV = frozenset(
     ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS"],
 )
 _CA_ENV = SANDBOX_CA_FILE_ENV | {"SSL_CERT_DIR"}
+_SANDBOX_PYTHON_ENV = frozenset({"VIRTUAL_ENV", "PYTHONPATH"})
 _RESERVED_ENV = (
     _SYSTEM_ENV
     | _CA_ENV
+    | _SANDBOX_PYTHON_ENV
     | SHELL_NON_INTERACTIVE_ENV_DEFAULTS.keys()
     | {
         "HOME",
@@ -91,8 +93,6 @@ _RESERVED_ENV = (
         "PIP_CACHE_DIR",
         "UV_CACHE_DIR",
         "PYTHONPYCACHEPREFIX",
-        "VIRTUAL_ENV",
-        "PYTHONPATH",
         "BASH_ENV",
         "ENV",
         "NODE_USE_ENV_PROXY",
@@ -244,9 +244,9 @@ def shell_subprocess_env(
         env["PATH"] = path_value
     env.update(vendor_telemetry_env_values())
     if sandbox:
-        # Keep the runner's state in RuntimePaths for validation, not in the command's environment.
-        runner_state = sandbox_runner_runtime_state_env(env)
-        return {name: value for name, value in env.items() if name not in runner_state}
+        # Keep runner state available for validation, and keep runner Python settings out of sandbox commands.
+        blocked = _SANDBOX_PYTHON_ENV | sandbox_runner_runtime_state_env(env).keys()
+        return {name: value for name, value in env.items() if name not in blocked}
     return env
 
 
