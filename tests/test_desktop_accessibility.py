@@ -1513,3 +1513,95 @@ def test_mac_flatten_discounts_unnamed_wrappers_up_to_raw_depth_cap() -> None:
     semantic_state = backend.get_app_state("com.example.Editor")
     assert semantic_state.truncated is True
     assert max(el.depth for el in semantic_state.elements) == 12
+
+
+def test_mac_get_app_state_interactive_only_and_query_filtering(monkeypatch: pytest.MonkeyPatch) -> None:
+    """interactive_only and query filter the public view while keeping full local indices and blocking secrets."""
+    backend, services, _ = _fake_mac_backend()
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    services.attributes["window-1"]["children"] = UserList(["status", "card", "button", "password"])
+    services.attributes["status"] = {"role": "AXStaticText", "title": "Ready", "description": "Current status"}
+    services.attributes["card"] = {
+        "role": "AXGroup",
+        "title": "Project Card",
+        "description": "Open deployment logs",
+    }
+    services.actions["card"] = UserList(["AXPress"])
+
+    interactive = backend.get_app_state("com.example.Editor", interactive_only=True)
+    assert interactive.filtered is True
+    assert interactive.to_result()["filtered"] is True
+    assert [element.name for element in interactive.elements] == ["Project Card", "Save", "Password"]
+    # Retained original indices from full window tree (window=0, status=1, card=2, button=3, password=4).
+    assert [element.index for element in interactive.elements] == [2, 3, 4]
+    backend.click_element(interactive.app_id, interactive.state_id, 3)
+    assert services.performed_actions == [("button", "AXPress")]
+
+    # Filtered reads reject untargeted fallback while still allowing screenshot capture.
+    assert backend.prepare_capture(interactive.app_id, interactive.state_id).state.state_id == interactive.state_id
+    with pytest.raises(AccessibilityError, match="stable complete observation"):
+        backend.prepare_fallback(interactive.app_id, interactive.state_id)
+
+    # Case-insensitive query matches description, role, subrole, value, and name, never secure field values.
+    by_desc = backend.get_app_state("com.example.Editor", query="DEPLOYMENT")
+    assert [element.name for element in by_desc.elements] == ["Project Card"]
+    by_value = backend.get_app_state("com.example.Editor", query="DRAFT")
+    assert [element.name for element in by_value.elements] == ["Save"]
+    by_subrole = backend.get_app_state("com.example.Editor", query="securetextfield")
+    assert [element.name for element in by_subrole.elements] == ["Password"]
+    secret_query = backend.get_app_state("com.example.Editor", query="must-not-leave-machine")
+    assert secret_query.elements == ()
+
+
+def test_mac_get_app_state_root_ref_scopes_subtree_and_preserves_fresh_indices(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """root_ref tracks the native AX node across sibling shifts and keeps fresh indices actionable."""
+    backend, services, _ = _fake_mac_backend()
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    services.attributes["window-1"]["children"] = UserList(["toolbar", "sidebar"])
+    services.attributes["toolbar"] = {"role": "AXGroup", "title": "Toolbar", "children": UserList(["button"])}
+    services.attributes["sidebar"] = {
+        "role": "AXGroup",
+        "title": "Sidebar",
+        "children": UserList(["nav-label", "nav-btn"]),
+    }
+    services.attributes["nav-label"] = {"role": "AXStaticText", "title": "Channels"}
+    services.attributes["nav-btn"] = {"role": "AXButton", "title": "General", "enabled": True}
+    services.actions["nav-btn"] = UserList(["AXPress"])
+
+    first = backend.get_app_state("com.example.Editor")
+    sidebar = next(el for el in first.elements if el.name == "Sidebar")
+    sidebar_ref = first.element_ref(sidebar.index)
+
+    # Insert an unrelated banner before toolbar/sidebar to shift indices in the fresh snapshot.
+    services.attributes["banner"] = {"role": "AXStaticText", "title": "Notice"}
+    services.attributes["window-1"]["children"] = UserList(["banner", "toolbar", "sidebar"])
+
+    scoped = backend.get_app_state(
+        "com.example.Editor",
+        root_ref=sidebar_ref,
+        root_state_id=first.state_id,
+        root_element_index=sidebar.index,
+    )
+    assert scoped.state_id != first.state_id
+    assert scoped.filtered is True
+    assert [element.name for element in scoped.elements] == ["Sidebar", "Channels", "General"]
+    nav_btn = next(el for el in scoped.elements if el.name == "General")
+    assert nav_btn.index > sidebar.index
+    backend.click_element(scoped.app_id, scoped.state_id, nav_btn.index)
+    assert services.performed_actions == [("nav-btn", "AXPress")]
+
+    # Direct root_ref lookup + composition with interactive_only works too.
+    scoped_interactive = backend.get_app_state("com.example.Editor", root_ref=sidebar_ref, interactive_only=True)
+    assert [element.name for element in scoped_interactive.elements] == ["General"]
+
+    # Removing the referenced subtree fails closed cleanly.
+    services.attributes["window-1"]["children"] = UserList(["banner", "toolbar"])
+    with pytest.raises(AccessibilityError, match="root_ref is stale"):
+        backend.get_app_state(
+            "com.example.Editor",
+            root_ref=sidebar_ref,
+            root_state_id=first.state_id,
+            root_element_index=sidebar.index,
+        )

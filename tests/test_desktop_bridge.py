@@ -3812,3 +3812,175 @@ async def test_launch_app_with_observation_none_invalidates_prior_state_id(
     assert "request get_app_state" in (_response(transport).error or "")
     assert [name for name, _ in provider.calls] == ["get_app_state", "screenshot", "launch_app"]
     bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_bridge_scoped_and_filtered_get_app_state_end_to_end(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bridge threads interactive_only, query, root_ref, and include_bounds while blocking fallback on filtered states."""
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    backend, services, _ = _fake_mac_backend()
+    services.attributes["window-1"]["children"] = UserList(["status", "sidebar"])
+    services.attributes["status"] = {
+        "role": "AXStaticText",
+        "title": "Idle",
+        "position": SimpleNamespace(x=20, y=30),
+        "size": SimpleNamespace(width=100, height=20),
+    }
+    services.attributes["sidebar"] = {
+        "role": "AXGroup",
+        "title": "Sidebar",
+        "position": SimpleNamespace(x=10, y=20),
+        "size": SimpleNamespace(width=200, height=600),
+        "children": UserList(["nav-text", "button"]),
+    }
+    services.attributes["nav-text"] = {
+        "role": "AXStaticText",
+        "title": "Workspace",
+        "position": SimpleNamespace(x=20, y=60),
+        "size": SimpleNamespace(width=120, height=20),
+    }
+
+    class _MacFilteredProvider(FakeProvider):
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            interactive_only: bool = False,
+            query: str | None = None,
+            root_ref: str | None = None,
+            root_state_id: str | None = None,
+            root_element_index: int | None = None,
+        ) -> AccessibilityState:
+            return backend.get_app_state(
+                app_id,
+                include_elements=include_elements,
+                interactive_only=interactive_only,
+                query=query,
+                root_ref=root_ref,
+                root_state_id=root_state_id,
+                root_element_index=root_element_index,
+            )
+
+        def click_element(self, *, app_id: str, state_id: str, element_index: int) -> None:
+            backend.click_element(app_id, state_id, element_index)
+
+    bridge = DesktopBridge(
+        client=object(),
+        provider=_MacFilteredProvider(),
+        policy=_policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+    )
+
+    # 1. Initial full state omits passive bounds by default.
+    await _handle(bridge, _event(_command("get_app_state", request_id="f1", sequence=1, parameters={"app": APP_ID})))
+    full_resp = _response(transport)
+    assert full_resp.ok
+    full_elements = full_resp.result["state"]["elements"]
+    status_el = next(el for el in full_elements if el.get("name") == "Idle")
+    sidebar_el = next(el for el in full_elements if el.get("name") == "Sidebar")
+    assert "bounds" not in status_el
+    assert "filtered" not in full_resp.result["state"]
+
+    # 2. include_bounds=True emits compact bounds on passive nodes too.
+    await _handle(
+        bridge,
+        _event(
+            _command(
+                "get_app_state",
+                request_id="f2",
+                sequence=2,
+                parameters={"app": APP_ID, "include_bounds": True, "observation": "tree"},
+            ),
+        ),
+    )
+    bounds_resp = _response(transport)
+    assert bounds_resp.ok
+    status_with_bounds = next(el for el in bounds_resp.result["state"]["elements"] if el.get("name") == "Idle")
+    assert isinstance(status_with_bounds["bounds"], list)
+    assert len(status_with_bounds["bounds"]) == 4
+
+    # 3. root_ref + query scopes to sidebar subtree, emits filtered=True, and fresh element_ref clicks cleanly.
+    await _handle(
+        bridge,
+        _event(
+            _command(
+                "get_app_state",
+                request_id="f3",
+                sequence=3,
+                parameters={"app": APP_ID, "root_ref": sidebar_el["ref"], "interactive_only": True, "query": "save"},
+            ),
+        ),
+    )
+    filtered_resp = _response(transport)
+    assert filtered_resp.ok
+    filtered_state = filtered_resp.result["state"]
+    assert filtered_state["filtered"] is True
+    assert [el["name"] for el in filtered_state["elements"]] == ["Save"]
+    save_ref = filtered_state["elements"][0]["ref"]
+    filtered_state_id = filtered_state["state_id"]
+
+    async def dispatch(cmd: DesktopCommand) -> DesktopResponse:
+        await bridge.on_to_device_event(_event(cmd))
+        await _execute(bridge)
+        await bridge.deliver_pending()
+        return _response(transport)
+
+    # Untargeted coordinate fallback is blocked on the filtered state even though a screenshot was captured.
+    fallback_resp = await dispatch(
+        _command(
+            "click",
+            request_id="f4",
+            sequence=4,
+            parameters={"app": APP_ID, "state_id": filtered_state_id, "x": 500, "y": 500, "button": "left"},
+        ),
+    )
+    assert not fallback_resp.ok
+    assert "unfiltered observation" in (fallback_resp.error or "")
+
+    # Semantic click_element using the filtered observation's fresh element_ref succeeds.
+    click_resp = await dispatch(
+        _command(
+            "click_element",
+            request_id="f5",
+            sequence=5,
+            parameters={
+                "app": APP_ID,
+                "state_id": filtered_state_id,
+                "element_ref": save_ref,
+                "observation": "none",
+            },
+        ),
+    )
+    assert click_resp.ok
+    assert services.performed_actions == [("button", "AXPress")]
+
+    # Cross-session root_ref is rejected before execution.
+    cross_session_resp = await dispatch(
+        replace(
+            _command(
+                "get_app_state",
+                request_id="f6",
+                sequence=6,
+                parameters={"app": APP_ID, "root_ref": sidebar_el["ref"]},
+            ),
+            session_id="other-session",
+        ),
+    )
+    assert not cross_session_resp.ok
+    assert "scope" in (cross_session_resp.error or "")
+
+    # Tree filters with observation="screenshot" fail protocol validation.
+    bad_mode_resp = await dispatch(
+        _command(
+            "get_app_state",
+            request_id="f7",
+            sequence=7,
+            parameters={"app": APP_ID, "observation": "screenshot", "interactive_only": True},
+        ),
+    )
+    assert not bad_mode_resp.ok
+    assert "tree observation" in (bad_mode_resp.error or "")

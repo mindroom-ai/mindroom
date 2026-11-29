@@ -184,3 +184,84 @@ def test_screenshot_backed_observation_allows_fallback_while_screenshotless_reje
     complete = replace(STATE, state_id="snapshot-complete", truncated=False, stability="stable")
     cache.remember(complete, COMMAND, screenshot_captured=True, tree_captured=True)
     assert cache.allows_window_fallback("snapshot-complete") is False
+
+
+def test_filtered_observations_disallow_window_fallback_but_allow_returned_element_actions() -> None:
+    """Filtered reads never unlock untargeted coordinate fallback, even with screenshots or truncation."""
+    cache = DesktopObservations()
+    kept = AccessibilityElement(3, 1, 0, "AXButton", None, "Save", None, True, False, None, ("AXPress",))
+    filtered_state = replace(
+        STATE,
+        state_id="filtered-1",
+        elements=(kept,),
+        truncated=True,
+        stability="truncated",
+        filtered=True,
+    )
+    cache.remember(filtered_state, COMMAND, screenshot_captured=True, tree_captured=True)
+
+    assert cache.allows_window_fallback("filtered-1") is False
+    for action, params in (
+        ("click", {"x": 100, "y": 100, "button": "left"}),
+        ("keypress", {"keys": ["enter"]}),
+        ("type_text", {"text": "hello"}),
+    ):
+        fallback = replace(
+            COMMAND,
+            action=action,
+            parameters={"app": "com.example.Editor", "state_id": "filtered-1", **params},
+        )
+        with pytest.raises(DesktopProtocolError, match="unfiltered observation"):
+            cache.resolve(fallback)
+
+    ref = filtered_state.element_ref(3)
+    semantic = replace(
+        COMMAND,
+        action="click_element",
+        parameters={"app": "com.example.Editor", "state_id": "filtered-1", "element_ref": ref},
+    )
+    assert cache.resolve(semantic).parameters["element_index"] == 3
+
+    filtered_out = replace(
+        COMMAND,
+        action="click_element",
+        parameters={"app": "com.example.Editor", "state_id": "filtered-1", "element_index": 0},
+    )
+    with pytest.raises(DesktopProtocolError, match="index"):
+        cache.resolve(filtered_out)
+
+
+def test_resolve_root_ref_enforces_scope_app_and_ttl() -> None:
+    """root_ref resolves only for the owning controller, caller, session, app, and live TTL."""
+    now = 0.0
+    cache = DesktopObservations(clock=lambda: now)
+    cache.remember(STATE, COMMAND, controller_key="ctrl-a")
+    root_ref = STATE.element_ref(0)
+    get_state_cmd = replace(
+        COMMAND,
+        action="get_app_state",
+        parameters={"app": "com.example.Editor", "root_ref": root_ref},
+    )
+
+    resolved = cache.resolve_root_ref(get_state_cmd, controller_key="ctrl-a")
+    assert (resolved.state_id, resolved.element_index, resolved.element) == ("snapshot-1", 0, ELEMENT)
+
+    for bad_cmd, controller in (
+        (get_state_cmd, "ctrl-b"),
+        (replace(get_state_cmd, requester_id="@bob:example.org"), "ctrl-a"),
+        (replace(get_state_cmd, agent_name="other"), "ctrl-a"),
+        (replace(get_state_cmd, session_id="other-session"), "ctrl-a"),
+        (replace(get_state_cmd, parameters={"app": "com.example.Other", "root_ref": root_ref}), "ctrl-a"),
+    ):
+        with pytest.raises(DesktopProtocolError, match="scope"):
+            cache.resolve_root_ref(bad_cmd, controller_key=controller)
+
+    with pytest.raises(DesktopProtocolError, match="unknown or expired"):
+        cache.resolve_root_ref(
+            replace(get_state_cmd, parameters={"app": "com.example.Editor", "root_ref": "deadbeef"}),
+            controller_key="ctrl-a",
+        )
+
+    now = 120.0
+    with pytest.raises(DesktopProtocolError, match="unknown or expired"):
+        cache.resolve_root_ref(get_state_cmd, controller_key="ctrl-a")

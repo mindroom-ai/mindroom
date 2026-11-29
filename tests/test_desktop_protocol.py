@@ -19,6 +19,7 @@ from mindroom.desktop.protocol import (
     MAX_SETTLE_MS,
     MAX_SHELL_OUTPUT_BYTES,
     SHELL_OUTPUT_MIME_TYPE,
+    DesktopAppStateOptions,
     DesktopCommand,
     DesktopDisconnectConfirmed,
     DesktopDisconnectRequest,
@@ -32,6 +33,7 @@ from mindroom.desktop.protocol import (
     DesktopSetupOffer,
     DesktopSetupRequest,
     EncryptedDesktopMedia,
+    desktop_app_state_options,
     desktop_observation_mode,
     desktop_pairing_verification,
     desktop_settle_ms,
@@ -458,3 +460,40 @@ def test_observation_mode_and_settle_ms_validation() -> None:
     ):
         with pytest.raises(DesktopProtocolError, match=pattern):
             desktop_settle_ms(action, value, supplied=supplied, mode=mode)
+
+
+def test_app_state_filter_options_validation() -> None:
+    """get_app_state filter options validate types, bounds, action scope, and tree observation mode."""
+    assert desktop_app_state_options("get_app_state", {}) == DesktopAppStateOptions()
+    options = desktop_app_state_options(
+        "get_app_state",
+        {"interactive_only": True, "query": "Save", "root_ref": "a1b2c3d4", "include_bounds": True},
+        mode="tree",
+    )
+    assert options == DesktopAppStateOptions(
+        interactive_only=True,
+        query="Save",
+        root_ref="a1b2c3d4",
+        include_bounds=True,
+    )
+    assert options.is_filtered is True
+    assert desktop_app_state_options("get_app_state", {"include_bounds": True}).is_filtered is False
+    assert desktop_app_state_options("screenshot", {}) == DesktopAppStateOptions()
+
+    for action, params, mode, pattern in (
+        ("screenshot", {"interactive_only": True}, "screenshot", "Unexpected desktop parameters"),
+        ("click_element", {"query": "Save"}, "both", "Unexpected desktop parameters"),
+        ("get_app_state", {"interactive_only": "yes"}, "both", "interactive_only must be a boolean"),
+        ("get_app_state", {"include_bounds": 1}, "both", "include_bounds must be a boolean"),
+        ("get_app_state", {"query": ""}, "both", "query must be a non-empty string"),
+        ("get_app_state", {"query": "   "}, "both", "query must be a non-empty string"),
+        ("get_app_state", {"query": "q" * 257}, "both", "query must not exceed 256"),
+        ("get_app_state", {"root_ref": ""}, "both", "root_ref must be a non-empty string"),
+        ("get_app_state", {"root_ref": 123}, "both", "root_ref must be a non-empty string"),
+        ("get_app_state", {"interactive_only": True}, "screenshot", "require a tree observation"),
+        ("get_app_state", {"query": "Save"}, "screenshot", "require a tree observation"),
+        ("get_app_state", {"root_ref": "a1b2c3d4"}, "screenshot", "require a tree observation"),
+        ("get_app_state", {"include_bounds": True}, "screenshot", "require a tree observation"),
+    ):
+        with pytest.raises(DesktopProtocolError, match=pattern):
+            desktop_app_state_options(action, params, mode=mode)

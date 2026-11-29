@@ -121,8 +121,18 @@ class DesktopProvider(Protocol):
         """Launch or unhide one exact allowlisted application without stealing foreground focus."""
         ...
 
-    def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
-        """Return one fresh app-scoped accessibility state."""
+    def get_app_state(
+        self,
+        app_id: str,
+        *,
+        include_elements: bool = True,
+        interactive_only: bool = False,
+        query: str | None = None,
+        root_ref: str | None = None,
+        root_state_id: str | None = None,
+        root_element_index: int | None = None,
+    ) -> AccessibilityState:
+        """Return one fresh app-scoped accessibility state, optionally filtered."""
         ...
 
     def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
@@ -308,8 +318,28 @@ class PyAutoGuiDesktopProvider:
         """Launch or unhide one exact allowlisted application without stealing foreground focus."""
         self._accessibility.launch_app(app_id)
 
-    def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
+    def get_app_state(
+        self,
+        app_id: str,
+        *,
+        include_elements: bool = True,
+        interactive_only: bool = False,
+        query: str | None = None,
+        root_ref: str | None = None,
+        root_state_id: str | None = None,
+        root_element_index: int | None = None,
+    ) -> AccessibilityState:
         """Capture a fresh semantic state for one allowed application."""
+        if interactive_only or query is not None or root_ref is not None or root_state_id is not None:
+            return self._accessibility.get_app_state(
+                app_id,
+                include_elements=include_elements,
+                interactive_only=interactive_only,
+                query=query,
+                root_ref=root_ref,
+                root_state_id=root_state_id,
+                root_element_index=root_element_index,
+            )
         return self._accessibility.get_app_state(app_id, include_elements=include_elements)
 
     def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:

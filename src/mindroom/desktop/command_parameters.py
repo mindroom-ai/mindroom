@@ -75,3 +75,10 @@ def optional_str_parameter(parameters: dict[str, object], key: str, *, default: 
     if key not in parameters:
         return default
     return required_str_parameter(parameters, key)
+
+
+def optional_nullable_str_parameter(parameters: dict[str, object], key: str) -> str | None:
+    """Return the non-empty string parameter ``key``, or ``None`` when it is absent."""
+    if key not in parameters:
+        return None
+    return required_str_parameter(parameters, key)
