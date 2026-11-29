@@ -65,32 +65,41 @@ function ConfiguredAuthWrapper({
 
   useEffect(() => {
     let active = true
+    let pendingVerification: Promise<void> | null = null
     function redirect() {
       if (!active || hasRedirected.current) return
       hasRedirected.current = true
+      setCheckingSession(true)
       router.replace(computedRedirect)
     }
 
-    // The Auth UI does not redirect after password sign-in.
+    function verifyAndRedirect() {
+      if (!active || hasRedirected.current) return
+      return pendingVerification ??= Promise.resolve()
+        .then(() => auth.getUser())
+        .catch(() => null)
+        .then((result) => {
+          if (result && !result.error && result.data.user) redirect()
+        })
+        .finally(() => { pendingVerification = null })
+    }
+
+    // SIGNED_IN can be emitted for a restored local session, not just a new sign-in.
+    // Do not await in the listener: getUser() can need the same auth lock.
     const { data: { subscription } } = auth.onAuthStateChange((event, session) => {
-      if (event === 'SIGNED_IN' && session) redirect()
+      if (event === 'SIGNED_IN' && session) void verifyAndRedirect()
     })
 
-    async function hasVerifiedSession() {
+    async function checkInitialSession() {
       try {
         const { data: { session }, error } = await auth.getSession()
-        if (!active || error || !session) return false
-        // A stale local session can loop back here from the dashboard, which verifies the user.
-        const { data: { user }, error: userError } = await auth.getUser()
-        return !userError && !!user
+        if (!error && session) await verifyAndRedirect()
       } catch {
-        return false
+        // Let visitors sign in if the local session cannot be read.
       }
+      if (active && !hasRedirected.current) setCheckingSession(false)
     }
-    void hasVerifiedSession().then((verified) => {
-      if (verified) redirect()
-      else if (active && !hasRedirected.current) setCheckingSession(false)
-    })
+    void checkInitialSession()
 
     return () => {
       active = false

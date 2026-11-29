@@ -210,6 +210,7 @@ describe('AuthWrapper', () => {
 
   describe('Authentication State Handling', () => {
     const session = { user: { id: 'user-123' } }
+    const revokedUser = { data: { user: null }, error: new Error('Session revoked') }
 
     it.each(['sign_in', 'sign_up'] as const)(
       'should redirect a verified existing session for %s without showing the form',
@@ -227,13 +228,28 @@ describe('AuthWrapper', () => {
 
     it('should show the form without redirecting when the local session is revoked', async () => {
       mockSupabaseClient.auth.getSession.mockResolvedValue({ data: { session }, error: null })
-      mockSupabaseClient.auth.getUser.mockResolvedValue({ data: { user: null }, error: new Error('Session revoked') })
+      mockSupabaseClient.auth.getUser.mockResolvedValue(revokedUser)
 
       render(<AuthWrapper />)
       mockSupabaseClient.auth._authCallback('INITIAL_SESSION', session)
 
       expect(await screen.findByTestId('auth-ui')).toBeInTheDocument()
       expect(mockSupabaseClient.auth.getUser).toHaveBeenCalledTimes(1)
+      expect(mockRouter.replace).not.toHaveBeenCalled()
+    })
+
+    it('should not redirect when SIGNED_IN fires during restoration of a revoked session', async () => {
+      const restored = Promise.withResolvers()
+      mockSupabaseClient.auth.getSession.mockReturnValue(restored.promise)
+      mockSupabaseClient.auth.getUser.mockResolvedValue(revokedUser)
+      render(<AuthWrapper />)
+
+      // Supabase can restore the session under its auth lock; the listener must not return a Promise.
+      expect(mockSupabaseClient.auth._authCallback('SIGNED_IN', session)).toBeUndefined()
+      expect(mockRouter.replace).not.toHaveBeenCalled()
+      restored.resolve({ data: { session }, error: null })
+
+      expect(await screen.findByTestId('auth-ui')).toBeInTheDocument()
       expect(mockRouter.replace).not.toHaveBeenCalled()
     })
 
@@ -246,14 +262,19 @@ describe('AuthWrapper', () => {
       expect(mockRouter.replace).not.toHaveBeenCalled()
     })
 
-    it('should redirect only once when verification succeeds and SIGNED_IN fires', async () => {
+    it('should verify and redirect only once when SIGNED_IN overlaps the mount check', async () => {
+      const verification = Promise.withResolvers()
       mockSupabaseClient.auth.getSession.mockResolvedValue({ data: { session }, error: null })
-      mockSupabaseClient.auth.getUser.mockResolvedValue({ data: { user: session.user }, error: null })
+      mockSupabaseClient.auth.getUser.mockReturnValue(verification.promise)
       render(<AuthWrapper />)
 
-      await waitFor(() => expect(mockRouter.replace).toHaveBeenCalledWith('http://localhost:3000/auth/callback'))
+      await waitFor(() => expect(mockSupabaseClient.auth.getUser).toHaveBeenCalledTimes(1))
       mockSupabaseClient.auth._authCallback('SIGNED_IN', session)
+      expect(mockRouter.replace).not.toHaveBeenCalled()
+      verification.resolve({ data: { user: session.user }, error: null })
 
+      await waitFor(() => expect(mockRouter.replace).toHaveBeenCalledWith('http://localhost:3000/auth/callback'))
+      expect(mockSupabaseClient.auth.getUser).toHaveBeenCalledTimes(1)
       expect(mockRouter.replace).toHaveBeenCalledTimes(1)
     })
 
@@ -266,13 +287,19 @@ describe('AuthWrapper', () => {
       )
     })
 
-    it('should redirect on SIGNED_IN event', async () => {
+    it('should verify a new SIGNED_IN after a failed mount verification', async () => {
+      mockSupabaseClient.auth.getSession.mockResolvedValue({ data: { session }, error: null })
+      mockSupabaseClient.auth.getUser
+        .mockResolvedValueOnce(revokedUser)
+        .mockResolvedValueOnce({ data: { user: session.user }, error: null })
       render(<AuthWrapper redirectTo="/dashboard" />)
       await screen.findByTestId('auth-ui')
 
       mockSupabaseClient.auth._authCallback('SIGNED_IN', session)
 
-      expect(mockRouter.replace).toHaveBeenCalledWith('http://localhost:3000/dashboard')
+      await waitFor(() => expect(mockRouter.replace).toHaveBeenCalledWith('http://localhost:3000/dashboard'))
+      expect(mockSupabaseClient.auth.getUser).toHaveBeenCalledTimes(2)
+      expect(mockRouter.replace).toHaveBeenCalledTimes(1)
     })
 
     it('should not redirect on other auth events', async () => {
