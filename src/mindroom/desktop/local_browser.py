@@ -50,7 +50,7 @@ if TYPE_CHECKING:
     from mindroom.desktop.filesystem import DesktopFilesystem
 
 # Test seam: tests may monkeypatch this directly; normal runtime loads playwright lazily.
-async_playwright: Callable[[], Any] | None = None
+_async_playwright: Callable[[], Any] | None = None
 
 _LOCAL_BROWSER_MODES = frozenset({"profile", "cdp"})
 
@@ -255,7 +255,7 @@ class LocalPlaywrightDesktopBrowser:
             await self._launch_or_connect_locked()
 
     async def _launch_or_connect_locked(self) -> None:
-        pw_factory = load_async_playwright(override=async_playwright)
+        pw_factory = load_async_playwright(override=_async_playwright)
         resolved_cdp_ws: str | None = None
         if self._mode == "cdp":
             assert self._cdp_url is not None

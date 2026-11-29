@@ -342,7 +342,7 @@ async def test_profile_mode_lazy_status_start_stop_restart_and_permanent_close(
     """Profile mode stays lazy until start/open, launches through BrowserDestinationProxy, restarts after stop, and forbids post-close."""
     managers = [_FakePlaywrightManager(), _FakePlaywrightManager()]
     launched_managers = list(managers)
-    monkeypatch.setattr("mindroom.desktop.local_browser.async_playwright", lambda: launched_managers.pop(0))
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: launched_managers.pop(0))
 
     profile_dir = tmp_path / "managed-profile"
     provider = LocalPlaywrightDesktopBrowser(
@@ -417,7 +417,7 @@ async def test_profile_mode_external_chromium_quit_resets_dead_context_and_relau
         _FakePlaywrightManager(profile_context=ctx_3),
     ]
     queue = list(managers)
-    monkeypatch.setattr("mindroom.desktop.local_browser.async_playwright", lambda: queue.pop(0))
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: queue.pop(0))
 
     provider = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path, headless=True)
     await provider.execute("start", {})
@@ -466,7 +466,7 @@ async def test_cdp_mode_attaches_existing_tabs_preserves_ids_and_does_not_disrup
     context = _FakeContext([page_a, page_b])
     browser = _FakeBrowser([context])
     manager = _FakePlaywrightManager(cdp_browser=browser)
-    monkeypatch.setattr("mindroom.desktop.local_browser.async_playwright", lambda: manager)
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
 
     provider = LocalPlaywrightDesktopBrowser(
         mode="cdp",
@@ -602,7 +602,7 @@ async def test_cdp_json_version_rejects_redirects_and_non_loopback_websocket_url
     # 4. In LocalPlaywrightDesktopBrowser, redirect fails closed before Playwright even starts!
     _patch_cdp_version_response(monkeypatch, httpx.Response(302, headers={"Location": "http://evil.example"}))
     manager = _FakePlaywrightManager()
-    monkeypatch.setattr("mindroom.desktop.local_browser.async_playwright", lambda: manager)
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
     provider = LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path, cdp_url="http://127.0.0.1:9222")
     with pytest.raises(PlaywrightBrowserError, match="redirect") as caught:
         await provider.execute("start", {})
@@ -621,7 +621,7 @@ async def test_closed_tab_fails_closed_without_touching_neighbor_tabs(
     page_b = _FakePage(url="https://example.com/b", title_text="B")
     context = _FakeContext([page_a, page_b])
     manager = _FakePlaywrightManager(profile_context=context)
-    monkeypatch.setattr("mindroom.desktop.local_browser.async_playwright", lambda: manager)
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
 
     provider = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path, headless=True)
     started = await provider.execute("start", {})
@@ -673,7 +673,7 @@ async def test_full_action_parity_act_dialog_console_snapshot_screenshot_pdf_nav
     _install_public_url_validator(monkeypatch)
     context = _FakeContext()
     manager = _FakePlaywrightManager(profile_context=context)
-    monkeypatch.setattr("mindroom.desktop.local_browser.async_playwright", lambda: manager)
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
 
     provider = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path, headless=True)
 
@@ -791,7 +791,7 @@ async def test_url_and_private_network_security_policy(
     _install_public_url_validator(monkeypatch)
     context = _FakeContext([_FakePage(url="https://example.com")])
     manager = _FakePlaywrightManager(profile_context=context)
-    monkeypatch.setattr("mindroom.desktop.local_browser.async_playwright", lambda: manager)
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
 
     strict = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path / "strict", headless=True)
     await strict.execute("start", {})
@@ -834,7 +834,7 @@ async def test_url_and_private_network_security_policy(
     # With allow_private_networks=True, loopback is permitted while file:// and metadata stay blocked.
     private_ctx = _FakeContext([_FakePage(url="about:blank")])
     monkeypatch.setattr(
-        "mindroom.desktop.local_browser.async_playwright",
+        "mindroom.desktop.local_browser._async_playwright",
         lambda: _FakePlaywrightManager(profile_context=private_ctx),
     )
     permissive = LocalPlaywrightDesktopBrowser(
@@ -874,7 +874,7 @@ async def test_scoped_upload_enforces_desktop_filesystem_boundary_and_cleans_sta
     page = _FakePage(url="https://example.com/upload")
     context = _FakeContext([page])
     monkeypatch.setattr(
-        "mindroom.desktop.local_browser.async_playwright",
+        "mindroom.desktop.local_browser._async_playwright",
         lambda: _FakePlaywrightManager(profile_context=context),
     )
 
@@ -897,7 +897,7 @@ async def test_scoped_upload_enforces_desktop_filesystem_boundary_and_cleans_sta
     try:
         page2 = _FakePage(url="https://example.com/upload")
         monkeypatch.setattr(
-            "mindroom.desktop.local_browser.async_playwright",
+            "mindroom.desktop.local_browser._async_playwright",
             lambda: _FakePlaywrightManager(profile_context=_FakeContext([page2])),
         )
         provider = LocalPlaywrightDesktopBrowser(
@@ -953,7 +953,7 @@ async def test_post_dispatch_control_failure_reports_unknown_outcome(
     page = _FakePage(url="https://example.com")
     page.goto_error = PlaywrightError("net::ERR_CONNECTION_RESET")
     monkeypatch.setattr(
-        "mindroom.desktop.local_browser.async_playwright",
+        "mindroom.desktop.local_browser._async_playwright",
         lambda: _FakePlaywrightManager(profile_context=_FakeContext([page])),
     )
     provider = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path, headless=True)
@@ -977,7 +977,7 @@ async def test_missing_playwright_fails_cleanly_at_start_and_reports_runtime_mis
     tmp_path: Path,
 ) -> None:
     """When playwright is not installed, local_browser still constructs and reports missing runtime cleanly."""
-    monkeypatch.setattr("mindroom.desktop.local_browser.async_playwright", None)
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", None)
     monkeypatch.setitem(sys.modules, "playwright", None)
     monkeypatch.setitem(sys.modules, "playwright.async_api", None)
 

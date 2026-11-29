@@ -31,6 +31,7 @@ from structlog.testing import capture_logs
 from mindroom.browser import destination_proxy as browser_proxy
 from mindroom.browser import fetch_guard as browser_fetch_guard
 from mindroom.browser import page_controller as pc
+from mindroom.browser.destination_proxy import _UpstreamProxy
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager, scoped_credentials_path
@@ -62,7 +63,7 @@ from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.tool_schema import closed_parameters
 from mindroom.tool_system.toolkit_builder import build_agent_toolkit
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
-from mindroom.worker_computer.browser_proxy import BrowserEgress, _UpstreamProxy
+from mindroom.worker_computer.browser_proxy import BrowserEgress
 from mindroom.worker_computer.protocol import BrowserSession
 from mindroom.worker_computer.runtime import WorkerComputerRuntime
 from mindroom.worker_computer.worker_browser import WorkerBrowserRuntime

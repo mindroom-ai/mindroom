@@ -11,9 +11,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from mindroom.browser.destination_proxy import _UpstreamProxy
 from mindroom.egress_broker import dial
 from mindroom.egress_broker.dial import DestinationBlockedError, DialPolicy
-from mindroom.worker_computer.browser_proxy import BrowserEgress, UpstreamTunnelRefusedError, _UpstreamProxy
+from mindroom.worker_computer.browser_proxy import BrowserEgress, UpstreamTunnelRefusedError
 from tests.egress_broker.conftest import (
     connect_request,
     open_upstream,

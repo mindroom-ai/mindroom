@@ -28,7 +28,7 @@ class DesktopFilesystemError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
-class DesktopUploadSource:
+class _DesktopUploadSource:
     """One descriptor-confined local regular file authorized for desktop browser upload."""
 
     root_fd: int
@@ -185,7 +185,7 @@ class DesktopFilesystem:
             message = f"Cannot read local file: {exc}"
             raise DesktopFilesystemError(message) from exc
 
-    def resolve_upload_source(self, raw_path: str) -> DesktopUploadSource:
+    def resolve_upload_source(self, raw_path: str) -> _DesktopUploadSource:
         """Resolve one absolute local path inside a pinned desktop folder without following symlinks."""
         if self._closed:
             message = "Local file access is closed."
@@ -221,7 +221,7 @@ class DesktopFilesystem:
         except (OSError, ValueError) as exc:
             message = f"Cannot upload local file {raw_path!r}: {exc}"
             raise DesktopFilesystemError(message) from exc
-        return DesktopUploadSource(
+        return _DesktopUploadSource(
             root_fd=root_fd,
             relative=relative,
             display_path=str(canonical_root / relative),
