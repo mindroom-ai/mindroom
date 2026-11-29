@@ -204,7 +204,7 @@ class DynamicToolsToolkit(Toolkit):
                 state.returned_instructions[domain] = text
         return rendered, instructions, any_stubbed
 
-    @tool(offer_background_after=False)
+    @tool(offer_background_after=False, read_only=True)
     def tool_search(self, query: str = "", max_results: int = 5) -> str:
         """Search deferred functions by name or keywords and return their full definitions, or list them.
 

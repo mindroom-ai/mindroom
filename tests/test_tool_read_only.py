@@ -7,15 +7,19 @@ from typing import TYPE_CHECKING, cast
 import pytest
 
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
-from mindroom.agent_loop.tools import PlannedCall, dispatch_tool_calls
+from mindroom.agent_loop.tools import PlannedCall, dispatch_tool_calls, plan_tool_batch
+from mindroom.custom_tools.dynamic_tools import DynamicToolsToolkit
 from mindroom.custom_tools.filesystem import FilesystemTools
 from mindroom.custom_tools.script import ScriptTools
 from mindroom.llm.runs import ToolExecution
+from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.tool_system.authoring import Toolkit, tool
+from mindroom.tool_system.dynamic_toolkits import DeferredToolkit, defer_toolkit
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.skills import SkillsToolkit
 from mindroom.tool_system.toolkits import adapt_toolkit, configure_toolkit_functions
+from tests.fakes.scripted_model import tool_call
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -122,6 +126,41 @@ def test_filesystem_reads_opt_in_but_an_output_path_or_write_does_not(tmp_path: 
     assert read.is_read_only_call(args)
     assert read.is_read_only_call({**args, "mindroom_output_path": "  "})
     assert not read.is_read_only_call({**args, "mindroom_output_path": "copy.txt"})
+
+
+@pytest.mark.asyncio
+async def test_portable_search_and_resolved_read_keep_replay_proof(tmp_path: Path) -> None:
+    """Discovery and a routed read both leave proof, but the fallback wrapper does not."""
+    (tmp_path / "notes.txt").write_text("Example contents", encoding="utf-8")
+    filesystem = adapt_toolkit(FilesystemTools(base_dir=str(tmp_path)))
+    deferral, deferred = defer_toolkit("filesystem", "Workspace files", filesystem, portable_search=True)
+    catalog = (DeferredToolkit(deferral, deferred.functions),)
+    search = adapt_toolkit(DynamicToolsToolkit(deferred_toolkits=lambda: catalog))
+    functions = {function.name: function for function in (*search.functions, *deferred.functions)}
+    assert functions["tool_search"].read_only
+    assert not functions["call_tool"].read_only
+
+    run = RunContext(run_id="run", session=UnstoredSession("session"))
+    discover = tool_call("tool_search", "search", query="read_file")
+    invoke = tool_call("call_tool", "read", name="read_file", arguments={"path": "notes.txt"})
+    for index, (wire, name, result) in enumerate(
+        ((discover, "tool_search", '"name": "read_file"'), (invoke, "read_file", "Example contents")),
+    ):
+        batch = plan_tool_batch(
+            resolve_call_tool_calls([wire], functions),
+            functions,
+            calls_so_far=index,
+            max_tool_calls_per_turn=None,
+            entity=None,
+            failing_tools={},
+        )
+        (planned,) = batch.planned
+        async for _ in dispatch_tool_calls(batch.planned, run=run, middleware=()):
+            pass
+        assert planned.execution.tool_name == name
+        assert planned.execution.read_only
+        assert planned.execution.result is not None
+        assert result in planned.execution.result
 
 
 def test_tool_execution_persists_only_positive_read_only_proof() -> None:
