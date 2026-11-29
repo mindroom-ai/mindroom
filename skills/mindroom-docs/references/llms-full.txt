@@ -2684,6 +2684,7 @@ A signed-in `gh` may work if its token has Copilot access. MindRoom does not rea
 
 The route sends text and images. Tools and approvals stay with MindRoom; Copilot's own tools are not available. All requests count against the selected Copilot account's plan.
 `extra_kwargs.reasoning_effort` defaults to the selected model's setting. You can set `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` when the model supports it.
+Leave `extra_kwargs.reasoning_effort` unset with `id: auto`.
 [`mindroom doctor`](https://docs.mindroom.chat/cli/#doctor) checks authentication, model access, and the configured reasoning effort without sending a prompt or installing the SDK.
 
 ## OpenRouter Provider Routing

@@ -13,15 +13,15 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
-from mindroom.llm.errors import AuthenticationFailed
+from mindroom.llm.errors import AuthenticationFailed, InvalidRequest
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelRequest, complete
+from mindroom.llm.provider import ModelRequest, RequestOverrides, complete
 from mindroom.providers.credentials import missing_model_api_key_provider
 from mindroom.providers.github_copilot.adapter import GitHubCopilotProvider
 from mindroom.providers.github_copilot.builder import build_provider
 from mindroom.providers.registry import build_model_provider
 from tests.providers.bare_adapter import bare_adapter
-from tests.providers.github_copilot.fake_copilot import MODEL_ID, TOKEN
+from tests.providers.github_copilot.fake_copilot import MODEL_ID, TOKEN, auto_metadata
 from tests.providers.github_copilot.support import fake_cli
 
 if TYPE_CHECKING:
@@ -203,6 +203,51 @@ def test_doctor_checks_model_access_with_the_dashboard_credential_and_without_pr
     assert [entry["sdk_token_matches"] for entry in cli.entries("spawn")] == [True, False]
     assert not cli.rpc("session.create")
     assert not cli.rpc("session.send")
+
+
+def test_auto_with_reasoning_effort_fails_preflight_stream_and_doctor(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cli = fake_cli(tmp_path, models=[], auto=auto_metadata(enabled=True))
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=cli.storage, process_env={})
+    model = ModelConfig(
+        provider="github_copilot",
+        id="auto",
+        extra_kwargs={"cli_path": str(cli.root / "copilot"), "reasoning_effort": "high"},
+    )
+    provider = build_provider(model, paths, execution_identity=None, auto_install=False)
+
+    async def check() -> None:
+        async with asyncio.timeout(10):
+            with pytest.raises(InvalidRequest, match="does not support reasoning effort"):
+                await provider.preflight()
+            with pytest.raises(InvalidRequest, match="does not support reasoning effort"):
+                await complete(provider, ModelRequest(messages=[Message(role="user", content="Hello")]))
+
+    asyncio.run(check())
+    assert _check_providers(Config(models={"target": model}), paths) == (0, 1, 0)
+    message = "GitHub Copilot model 'auto' does not support reasoning effort."
+    assert f"GitHub Copilot cannot answer ({message})" in capsys.readouterr().out
+    assert not cli.rpc("session.create")
+    assert not cli.rpc("session.send")
+
+
+@pytest.mark.asyncio
+async def test_auto_streams_when_the_reasoning_setting_is_omitted(tmp_path: Path) -> None:
+    cli = fake_cli(tmp_path, {"text": ["Hello!"]}, models=[], auto=auto_metadata(enabled=True))
+    provider = cli.provider(model="auto", reasoning_effort="high")
+    request = ModelRequest(
+        messages=[Message(role="user", content="Hello")],
+        overrides=RequestOverrides(omit_thinking_setting=True),
+    )
+
+    async with asyncio.timeout(10):
+        turn = await complete(provider, request)
+
+    assert turn.message.content == "Hello!"
+    [created] = cli.rpc("session.create")
+    assert "reasoningEffort" not in created["inference"]
 
 
 def test_unreadable_credentials_do_not_abort_doctor(

@@ -207,6 +207,9 @@ async def _authenticate(client: CopilotClient, options: _LaunchOptions) -> None:
 
 
 def _validate_model_access(catalog: ModelList, options: _LaunchOptions, hint: str) -> None:
+    if options.model == "auto" and options.reasoning_effort is not None:
+        msg = "GitHub Copilot model 'auto' does not support reasoning effort."
+        raise InvalidRequest(msg, provider=options.provider)
     auto = catalog.auto
     auto_enabled = auto is not None and any(tier.status.enabled for tier in auto.tiers)
     if not catalog.models and not auto_enabled:
