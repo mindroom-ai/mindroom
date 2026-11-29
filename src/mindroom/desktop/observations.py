@@ -106,6 +106,28 @@ class DesktopObservations:
         parameters = {key: value for key, value in command.parameters.items() if key != "element_ref"}
         return replace(command, parameters={**parameters, "element_index": index})
 
+    def previous_state(
+        self,
+        app_id: str,
+        *,
+        command: DesktopCommand | None = None,
+        controller_key: str = "",
+    ) -> AccessibilityState | None:
+        """Return the newest complete, stable retained state for ``app_id``."""
+        self._prune()
+        expected_scope = _scope(command, controller_key) if command is not None else None
+        for observation in reversed(self._states.values()):
+            state = observation.state
+            if (
+                state.app_id == app_id
+                and (expected_scope is None or observation.scope == expected_scope)
+                and observation.tree_captured
+                and not state.truncated
+                and state.stability == "stable"
+            ):
+                return state
+        return None
+
     def allows_window_fallback(self, state_id: object) -> bool:
         """Return whether this retained returned observation should use window-level screenshot fallback."""
         if not isinstance(state_id, str):
