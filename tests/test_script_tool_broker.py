@@ -90,7 +90,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
 
 _WORKER_RUN_ID = f"script-{'a' * 32}"
 
@@ -244,7 +244,7 @@ class _RuntimeResolver:
         self,
         run: ScriptRunRecord,
         *,
-        context: ToolRuntimeContext,
+        context: ToolExecutionContext,
     ) -> ScriptRuntimeWorkerAuthority:
         del run
         worker_target = context.resolve_worker_target()

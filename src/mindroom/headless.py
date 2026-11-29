@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections import Counter
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any
+from sys import float_info
+from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 from fastapi import FastAPI
 
+from mindroom._headless_workflow import execute_workflow
 from mindroom.agent_cli.minimal_mode_preflight import minimal_mode_problems
 from mindroom.agent_cli.session import ScopedAgentCliEndpoint, TurnToolRegistry, scoped_agent_cli_endpoint
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
@@ -18,10 +21,11 @@ from mindroom.ai import ai_response
 from mindroom.api.agent_cli import bind_agent_cli_registry
 from mindroom.api.agent_cli import router as agent_cli_router
 from mindroom.api.listener import serve_listener
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.config.resolution import agent_knowledge_base_ids, memory_backend, memory_search, uses_knowledge_graph
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import AI_RUN_METADATA_KEY, resolve_runtime_paths
-from mindroom.delegation.lifecycle import running_child_run
+from mindroom.delegation.lifecycle import detached_child_run_scope, running_child_run
 from mindroom.entity_resolution import persist_offline_entity_accounts
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.logging_config import use_library_logging
@@ -30,29 +34,48 @@ from mindroom.mcp.errors import MCPConnectionError, MCPError
 from mindroom.mcp.toolkit import mcp_server_manager_scope
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.response_turn import detached_turn_context
+from mindroom.script_runs.manager import ScriptRunManagerError, workflow_placement
+from mindroom.shell.supervisor import background_script_supervision_supported
+from mindroom.tool_jobs.runtime import background_runtime_scope
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.output_files import tool_workdir
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import (
     DetachedRequesterContext,
-    detached_requester_context,
-    detached_tool_scope,
+    DetachedToolRuntime,
+    detached_authority_scope,
 )
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
+from mindroom.workflow_runs.start import validate_max_cost_usd
+from mindroom.workflow_runs.store import WorkflowRunStoreError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+    from contextlib import AbstractContextManager
     from pathlib import Path
+
+    from pydantic import JsonValue
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.mcp.manager import MCPServerManager
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+    from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState, WorkflowRun, WorkflowRunState
 
 
-__all__ = ["HeadlessConfigError", "HeadlessResult", "HeadlessRun", "run_turn", "validate_config"]
+__all__ = [
+    "HeadlessConfigError",
+    "HeadlessResult",
+    "HeadlessRun",
+    "HeadlessWorkflowNode",
+    "HeadlessWorkflowResult",
+    "HeadlessWorkflowUsage",
+    "run_turn",
+    "run_workflow",
+    "validate_config",
+]
 
 
 class HeadlessConfigError(ValueError):
@@ -90,6 +113,48 @@ class HeadlessRun:
     parent_subagent_id: str | None
     # 0 for the lead, 1 for its subagents, and one more for each nested level.
     depth: int
+    workflow_run_id: str | None = None
+    workflow_node_key: str | None = None
+    workflow_node_label: str | None = None
+    workflow_node_name: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HeadlessWorkflowNode:
+    """One current node in the root workflow, in durable sequence order."""
+
+    id: str
+    key: str
+    kind: str
+    label: str
+    name: str | None
+    state: WorkflowNodeState
+    generation: int
+    cached: bool
+
+
+@dataclass(frozen=True, slots=True)
+class HeadlessWorkflowUsage:
+    """Recorded usage; cost is a lower bound when ``cost_unknown`` is true."""
+
+    input_tokens: int
+    output_tokens: int
+    tool_calls: int
+    cost_usd: float
+    cost_unknown: bool
+    attempt_cost_usd: float
+
+
+@dataclass(frozen=True, slots=True)
+class HeadlessWorkflowResult:
+    """The terminal root state, its script report, and a summary of its durable nodes and usage."""
+
+    run_id: str
+    state: WorkflowRunState
+    result: JsonValue
+    error: str | None
+    nodes: tuple[HeadlessWorkflowNode, ...]
+    usage: HeadlessWorkflowUsage
 
 
 def _running_run(lead: str) -> HeadlessRun:
@@ -106,7 +171,7 @@ def _running_run(lead: str) -> HeadlessRun:
     )
 
 
-# How many headless turns each event loop is running; the last one to end closes the loop's pooled model connections.
+# The last headless turn or workflow to end closes its event loop's pooled model connections.
 _ACTIVE_TURNS: Counter[asyncio.AbstractEventLoop] = Counter()
 
 
@@ -202,7 +267,31 @@ async def _headless_mcp_scope(
         with mcp_server_manager_scope(manager):
             yield manager
     finally:
-        await manager.shutdown()
+        await run_coroutine_until_complete(manager.shutdown())
+
+
+def _cli_reachable(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    identity: ToolExecutionIdentity,
+    *,
+    include_self: bool = False,
+) -> bool:
+    delegatees = {
+        child
+        for name in config.get_agent_delegation_closure(identity.agent_name)
+        for child in config.agents[name].delegate_to
+    }
+    return any(
+        not minimal_mode_problems(
+            config,
+            runtime_paths,
+            child,
+            replace(identity, agent_name=child),
+            require_api_server=False,
+        )
+        for child in (delegatees | {identity.agent_name} if include_self else delegatees)
+    )
 
 
 @asynccontextmanager
@@ -214,21 +303,7 @@ async def _headless_cli_scope(
     minimal: bool,
 ) -> AsyncIterator[None]:
     """Serve only the CLI routes, and only when the turn or a reachable child can use them."""
-    delegatees = {
-        child
-        for name in config.get_agent_delegation_closure(identity.agent_name)
-        for child in config.agents[name].delegate_to
-    }
-    if not minimal and not any(
-        not minimal_mode_problems(
-            config,
-            runtime_paths,
-            child,
-            replace(identity, agent_name=child),
-            require_api_server=False,
-        )
-        for child in delegatees
-    ):
+    if not minimal and not _cli_reachable(config, runtime_paths, identity):
         with scoped_agent_cli_endpoint(None):
             yield
         return
@@ -294,11 +369,14 @@ def _validated(
     workdir: Path | None,
     requester_id: str | None,
     minimal: bool,
+    workflow: bool = False,
 ) -> tuple[Config, RuntimePaths, Path | None, ToolExecutionIdentity]:
     """Return the validated config, paths, and turn identity, or raise ``HeadlessConfigError``.
 
     The path tools open their base directory without following a link, so the workdir is the directory itself.
     """
+    if minimal and workflow:
+        raise HeadlessConfigError(["workflow=True cannot be combined with minimal=True; select minimal on agent nodes"])
     # The calling program owns the process's output, so MindRoom logs through its logging setup instead of stdout.
     use_library_logging()
     storage = storage.expanduser().resolve()
@@ -323,6 +401,19 @@ def _validated(
         problems := minimal_mode_problems(validated, runtime_paths, agent, identity, require_api_server=False)
     ):
         raise HeadlessConfigError([f"agent {agent!r}: {problem}" for problem in problems])
+    if workflow:
+        tools = config_plugins(validated, runtime_paths).tools
+        problems = []
+        if "workflow" not in resolve_agent_tools(validated, agent, tools).tool_names:
+            problems.append(f"agent {agent!r} needs the workflow tool grant")
+        if not background_script_supervision_supported():
+            problems.append("Headless workflows require Linux or macOS process supervision")
+        elif (placement := workflow_placement(validated, runtime_paths)) != "local":
+            problems.append(f"Headless workflows require local placement (got {placement})")
+        if runtime_paths.control_state_root != storage / "control_state":
+            problems.append("Headless workflows require control state under their own storage (no overrides)")
+        if problems:
+            raise HeadlessConfigError(problems)
     return validated, runtime_paths, workdir, identity
 
 
@@ -334,8 +425,9 @@ def validate_config(
     workdir: Path | None = None,
     requester_id: str | None = None,
     minimal: bool = False,
+    workflow: bool = False,
 ) -> Config:
-    """Validate ``config`` as ``run_turn`` would run it, raising ``HeadlessConfigError`` for what it cannot serve."""
+    """Validate a turn or (with ``workflow=True``) workflow config without starting any services."""
     return _validated(
         config,
         agent=agent,
@@ -343,7 +435,49 @@ def validate_config(
         workdir=workdir,
         requester_id=requester_id,
         minimal=minimal,
+        workflow=workflow,
     )[0]
+
+
+def _requester_context(
+    validated: Config,
+    runtime_paths: RuntimePaths,
+    identity: ToolExecutionIdentity,
+) -> DetachedRequesterContext:
+    requester = identity.requester_id
+    assert requester is not None
+    return DetachedRequesterContext(
+        requester_id=requester,
+        config=validated,
+        runtime_paths=runtime_paths,
+        agent_reply_memberships=AgentReplyMembershipIndex(),
+        config_provider=lambda: validated,
+        budget_monitor=None,
+    )
+
+
+def _headers_scope(
+    agent: str,
+    request_headers: Callable[[HeadlessRun], Mapping[str, str]] | None,
+    run: WorkflowRun | None = None,
+    node: WorkflowNode | None = None,
+) -> AbstractContextManager[None]:
+    if request_headers is None:
+        return bind_request_headers(None)
+    if run is None or node is None:
+        return bind_request_headers(lambda: request_headers(_running_run(agent)))
+    run_id, key, label, name = run.run_id, node.key, node.label, node.name
+    return bind_request_headers(
+        lambda: request_headers(
+            replace(
+                _running_run(agent),
+                workflow_run_id=run_id,
+                workflow_node_key=key,
+                workflow_node_label=label,
+                workflow_node_name=name,
+            ),
+        ),
+    )
 
 
 async def run_turn(
@@ -374,16 +508,8 @@ async def run_turn(
         minimal=minimal,
     )
     persist_offline_entity_accounts(validated, runtime_paths)
-    requester = identity.requester_id
-    assert requester is not None
-    authority = DetachedRequesterContext(
-        requester_id=requester,
-        config=validated,
-        runtime_paths=runtime_paths,
-        agent_reply_memberships=AgentReplyMembershipIndex(),
-        config_provider=lambda: validated,
-        budget_monitor=None,
-    )
+    authority = _requester_context(validated, runtime_paths, identity)
+    requester = authority.requester_id
     model = resolve_turn_model(validated, runtime_paths, ModelScope(entity=agent), TurnBudget(None, requester))
     turn = detached_turn_context(
         agent,
@@ -392,14 +518,17 @@ async def run_turn(
         model_name=model.model_name,
         prompt=prompt,
     )
-    headers = (
-        nullcontext() if request_headers is None else bind_request_headers(lambda: request_headers(_running_run(agent)))
-    )
     async with (
         _headless_mcp_scope(validated, runtime_paths, agent),
         _headless_cli_scope(validated, runtime_paths, identity, minimal=minimal),
     ):
-        with detached_requester_context(authority), detached_tool_scope(identity), tool_workdir(workdir), headers:
+        with (
+            detached_authority_scope(authority, identity),
+            detached_child_run_scope(),
+            tool_workdir(workdir),
+            background_runtime_scope(runtime_paths, None),
+            _headers_scope(agent, request_headers),
+        ):
             result = await _closing_connections_after_last_turn(
                 ai_response(
                     replace(turn, show_tool_calls=False, agent_mode="minimal" if minimal else "standard"),
@@ -414,4 +543,94 @@ async def run_turn(
         failed=result.failed is not None,
         tool_calls=metadata.get(AI_RUN_METADATA_KEY, {}).get("tools", {}).get("count", 0),
         run_metadata=metadata,
+    )
+
+
+async def run_workflow(
+    config: Mapping[str, Any],
+    *,
+    agent: str,
+    storage: Path,
+    source: str | None = None,
+    name: str | None = None,
+    args: Mapping[str, JsonValue] | None = None,
+    workdir: Path | None = None,
+    requester_id: str | None = None,
+    request_headers: Callable[[HeadlessRun], Mapping[str, str]] | None = None,
+    max_concurrent: int = 16,
+    max_cost_usd: float | None = None,
+    max_wall_seconds: float | None = None,
+) -> HeadlessWorkflowResult:
+    """Run trusted local workflow Python as ``agent`` without a Matrix homeserver.
+
+    Supply either inline ``source`` or the ``name`` of a saved workflow in the owner's workspace. ``workdir``
+    changes the file and shell tools' base directory, not the script workspace. Cancellation stops the owned
+    process and agent jobs before propagating; a wall deadline instead returns an interrupted result.
+    """
+    if (source is None) == (name is None):
+        raise HeadlessConfigError(["Give exactly one of source or name."])
+    if isinstance(max_concurrent, bool) or not isinstance(max_concurrent, int) or max_concurrent < 1:
+        raise HeadlessConfigError(["max_concurrent must be a whole number of at least 1."])
+    if max_wall_seconds is not None and (
+        isinstance(max_wall_seconds, bool)
+        or not isinstance(max_wall_seconds, (float, int))
+        or not 0 < max_wall_seconds <= float_info.max
+    ):
+        raise HeadlessConfigError(["max_wall_seconds must be positive and finite."])
+    try:
+        validate_max_cost_usd(max_cost_usd)
+        script_args = json.loads(json.dumps(dict(args) if args is not None else {}, allow_nan=False))
+    except WorkflowRunStoreError as exc:
+        raise HeadlessConfigError([str(exc)]) from exc
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise HeadlessConfigError(["args must be a JSON-serializable object with finite numbers."]) from exc
+    validated, paths, workdir, identity = _validated(
+        config,
+        agent=agent,
+        storage=storage,
+        workdir=workdir,
+        requester_id=requester_id,
+        minimal=False,
+        workflow=True,
+    )
+    persist_offline_entity_accounts(validated, paths)
+    context = DetachedToolRuntime(
+        _requester_context(validated, paths, identity),
+        identity,
+        config_plugins(validated, paths),
+    )
+
+    async def execute() -> tuple[WorkflowRun, list[WorkflowNode], dict[str, Any]]:
+        async with _headless_mcp_scope(validated, paths, agent) as mcp:
+            return await execute_workflow(
+                context,
+                {
+                    "source": source,
+                    "name": name,
+                    "args": script_args,
+                    "max_concurrent": max_concurrent,
+                    "max_cost_usd": max_cost_usd,
+                },
+                workdir=workdir,
+                mcp=mcp,
+                cli_reachable=_cli_reachable(validated, paths, identity, include_self=True),
+                headers=lambda run, node: _headers_scope(agent, request_headers, run, node),
+                wall_seconds=max_wall_seconds,
+            )
+
+    try:
+        with detached_child_run_scope():
+            run, nodes, usage = await _closing_connections_after_last_turn(execute())
+    except (ScriptRunManagerError, WorkflowRunStoreError) as exc:
+        raise HeadlessConfigError([str(exc)]) from exc
+    return HeadlessWorkflowResult(
+        run.run_id,
+        run.state,
+        cast("JsonValue", run.result),
+        run.error,
+        tuple(
+            HeadlessWorkflowNode(f"n{n.seq}", n.key, n.kind, n.label, n.name, n.state, n.generation, n.cached)
+            for n in nodes
+        ),
+        HeadlessWorkflowUsage(**usage),
     )

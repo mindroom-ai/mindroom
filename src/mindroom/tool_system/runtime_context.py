@@ -304,27 +304,98 @@ class ToolRuntimeContext:
         A private agent's workspace is its requester's. ``create`` makes the workspace, and a private instance's owner
         record, when they do not exist yet.
         """
-        # why-lazy: runtime resolution loads the config and credential modules, which slim tool authoring must not.
-        if create:
-            from mindroom.runtime_resolution import resolve_agent_runtime  # noqa: PLC0415
+        return _agent_workspace_root(self, create=create)
 
-            return resolve_agent_runtime(
-                self.agent_name,
-                self.config,
-                self.runtime_paths,
-                execution_identity=self.execution_identity,
-                create=True,
-            ).workspace.root
 
-        from mindroom.runtime_resolution import resolve_agent_storage  # noqa: PLC0415
+@dataclass(frozen=True, slots=True)
+class DetachedToolRuntime:
+    """Roomless owner of a durable tool call, with no Matrix or delivery authority."""
 
-        storage = resolve_agent_storage(
+    authority: DetachedRequesterContext
+    execution_identity: ToolExecutionIdentity
+    plugins: ConfigPlugins
+    correlation_id: str | None = None
+    hooks: HookBindings = field(default_factory=HookBindings)
+    tool_function_filter: Callable[[ToolFunction], bool] | None = None
+    persona: SubagentPersona | None = None
+
+    @property
+    def config(self) -> Config:
+        """Return the validated invocation config."""
+        return self.authority.config
+
+    @property
+    def current_config(self) -> Config:
+        """Return the invocation config, which is not reloaded by a managed runtime."""
+        return self.config
+
+    @property
+    def runtime_paths(self) -> RuntimePaths:
+        """Return the invocation's runtime paths."""
+        return self.authority.runtime_paths
+
+    @property
+    def agent_name(self) -> str:
+        """Return the agent that owns the call."""
+        return self.execution_identity.agent_name
+
+    @property
+    def requester_id(self) -> str:
+        """Return the authenticated requester."""
+        return self.authority.requester_id
+
+    def agent_workspace_root(self, *, create: bool = False) -> Path:
+        """Return the actual owner workspace, not the tool workdir override."""
+        return _agent_workspace_root(self, create=create)
+
+    def resolve_worker_target(self) -> ResolvedWorkerTarget:
+        """Resolve the live tool routing target independently of a durable row."""
+        from mindroom.runtime_resolution import resolve_agent_execution  # noqa: PLC0415
+
+        return resolve_agent_execution(
             self.agent_name,
             self.config,
             self.runtime_paths,
             execution_identity=self.execution_identity,
-        )
-        return storage.workspace(self.config, self.runtime_paths).root
+        ).worker_target
+
+
+type ToolExecutionContext = ToolRuntimeContext | DetachedToolRuntime
+
+
+@contextmanager
+def tool_execution_scope(context: ToolExecutionContext) -> Iterator[None]:
+    """Bind the correct tool authority, without inventing a Matrix context for a detached owner."""
+    if isinstance(context, DetachedToolRuntime):
+        with detached_authority_scope(context.authority, context.execution_identity):
+            yield
+    else:
+        with tool_runtime_context(context):
+            yield
+
+
+def _agent_workspace_root(context: ToolExecutionContext, *, create: bool) -> Path:
+    # why-lazy: runtime resolution loads the config and credential modules, which slim tool authoring must not.
+    if create:
+        from mindroom.runtime_resolution import resolve_agent_runtime  # noqa: PLC0415
+
+        return resolve_agent_runtime(
+            context.agent_name,
+            context.config,
+            context.runtime_paths,
+            execution_identity=context.execution_identity,
+            create=True,
+        ).workspace.root
+
+    from mindroom.runtime_resolution import resolve_agent_storage  # noqa: PLC0415
+
+    storage = resolve_agent_storage(
+        context.agent_name,
+        context.config,
+        context.runtime_paths,
+        execution_identity=context.execution_identity,
+    )
+    return storage.workspace(context.config, context.runtime_paths).root
 
 
 @dataclass(frozen=True, slots=True)

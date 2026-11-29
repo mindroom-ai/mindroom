@@ -116,7 +116,7 @@ if TYPE_CHECKING:
     from mindroom.script_runs.manager import ScriptRunLimits
     from mindroom.script_runs.models import ScriptToolGrant
     from mindroom.tool_jobs.runtime import BackgroundJob, JobGrant
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
     from mindroom.workflow_runs.engine import ResumeAccess
     from tests.tool_job_helpers import ProcessRuntime
 
@@ -399,7 +399,7 @@ class _StackResolver:
         self,
         run: ScriptRunRecord,
         *,
-        context: ToolRuntimeContext,
+        context: ToolExecutionContext,
     ) -> ScriptRuntimeWorkerAuthority:
         return ScriptRuntimeWorkerAuthority(
             worker_id=run.worker_id,

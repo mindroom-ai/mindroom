@@ -1,0 +1,172 @@
+"""Shared workflow source preflight, operator limits, and durable admission."""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+from dataclasses import fields
+from functools import partial
+from sys import float_info
+from typing import TYPE_CHECKING, Any
+
+from mindroom.background_tasks import run_blocking_or_compensate
+from mindroom.config.resolution import authored_tool_entries
+from mindroom.delegation.lifecycle import running_child_run
+from mindroom.script_runs.manager import workflow_placement
+from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.settings import resolve_tool_settings
+from mindroom.tool_system.worker_routing import durable_conversation_scope, serialize_tool_execution_identity
+from mindroom.workflow_runs.limits import WorkflowLimits, ceiling
+from mindroom.workflow_runs.models import WorkflowRun, new_workflow_run_id
+from mindroom.workflow_runs.nodes import resolve_source
+from mindroom.workflow_runs.store import WorkflowRunStoreError
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from mindroom.tool_system.runtime_context import ToolExecutionContext
+    from mindroom.workflow_runs.engine import WorkflowEngine
+
+
+async def reserve_workflow(
+    limits: WorkflowLimits,
+    engine: WorkflowEngine,
+    context: ToolExecutionContext,
+    origin: str,
+    arguments: Mapping[str, Any],
+    job_id: str | None = None,
+    outer: tuple[str, str, int] | None = None,
+    source: bytes | None = None,
+) -> WorkflowRun:
+    """Check one start and write its intent, or return the run *origin* reserved before; a refusal raises.
+
+    *job_id* names the job the run is reserved for, which no call that waits for its run itself has. *outer* is
+    the call of a run that this start is made in: the new run is a run inside that one, under that call, and
+    *source* is its script as its key was made from.
+    """
+    title = arguments.get("title")
+    raw_max_concurrent = arguments.get("max_concurrent")
+    max_concurrent = 16 if raw_max_concurrent is None else raw_max_concurrent
+    if isinstance(max_concurrent, bool) or not isinstance(max_concurrent, int) or max_concurrent < 1:
+        msg = "max_concurrent must be a whole number of at least 1."
+        raise WorkflowRunStoreError(msg)
+    max_cost = validate_max_cost_usd(arguments.get("max_cost_usd"))
+    # The operator's ceiling is the most a start may ask for.
+    max_concurrent = min(max_concurrent, limits.max_concurrent_agents or max_concurrent)
+    if max_concurrent.bit_length() > 63:  # SQLite stores signed 64-bit integers.
+        msg = "max_concurrent is too large for the workflow store."
+        raise WorkflowRunStoreError(msg)
+    placement = workflow_placement(context.config, context.runtime_paths)
+    if placement not in ("worker", "local"):
+        raise WorkflowRunStoreError(placement)
+    raw = await resolve_source(engine, context, arguments) if source is None else source
+    text = preflight_source(raw)
+    hours = limits.max_runtime_hours
+    intent = WorkflowRun(
+        run_id=new_workflow_run_id(),
+        agent_name=context.agent_name,
+        owner_user_id=context.requester_id,
+        room_id=durable_conversation_scope(context.execution_identity),
+        thread_root_event_id=context.execution_identity.resolved_thread_id,
+        execution_identity=serialize_tool_execution_identity(context.execution_identity),
+        # The tools a narrowed agent was left with are the run's, whatever its agent has, and a run inside a
+        # run has no more than that run.
+        persona=ceiling(context, engine.store.get_run(outer[0]).persona if outer else None),
+        # Kept whole: a frame that shows it shortens it.
+        title=str(title) if title else None,
+        source=text,
+        source_digest=hashlib.sha256(text.encode()).hexdigest(),
+        args=arguments.get("args"),
+        max_concurrent=max_concurrent,
+        max_cost_usd=max_cost,
+        resource_profile=arguments.get("resource_profile"),
+        runtime_seconds_left=hours * 3600 if hours else None,
+        origin_job_id=origin,
+        owner=origin,
+        job_id=job_id,
+        parent_run_id=outer[0] if outer else None,
+        parent_node_key=outer[1] if outer else None,
+        # The agents the run runs are subagents of the one that starts it, one level below it. A script that
+        # starts a run is no agent: its run's agents are as deep as its own.
+        depth=child.child.depth
+        if (child := running_child_run()) is not None
+        else engine.store.get_run(outer[0]).depth
+        if outer
+        else 0,
+    )
+    store = engine.store
+
+    def take_back(reserved: tuple[WorkflowRun, bool]) -> None:
+        if reserved[1]:
+            store.delete_intent(reserved[0].run_id, origin, 0)
+
+    # On a thread, where it waits for the store's writer. A call cancelled meanwhile takes back the intent it
+    # wrote; the engine keeps an inline caller's cancellation away from here and ends the run itself.
+    reserve = partial(store.reserve_run, intent, max_active=limits.max_concurrent_runs)
+    run, created = await run_blocking_or_compensate(reserve, take_back)
+    if outer is not None and created:
+        await engine.nest(run)
+    return run
+
+
+def preflight_source(raw: bytes) -> str:
+    """Compile without executing and validate a plain entry point before trailing declarations."""
+    filename = "<workflow>"
+    try:
+        tree = ast.parse(raw, filename=filename)
+        compile(tree, filename, "exec")
+    except SyntaxError as exc:
+        location = f" on line {exc.lineno}" if exc.lineno is not None else ""
+        msg = f"SyntaxError{location}: {exc.msg}"
+        raise WorkflowRunStoreError(msg) from exc
+    # Look past declarations such as ARGS and helpers; leave dynamic cases to the worker.
+    for main in reversed(tree.body):
+        if isinstance(main, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if main.name != "main" and not main.decorator_list:
+                continue
+        elif isinstance(main, (ast.Assign, ast.AnnAssign)):
+            targets = main.targets if isinstance(main, ast.Assign) else [main.target]
+            if all(isinstance(target, ast.Name) and target.id != "main" for target in targets):
+                continue
+        break
+    else:
+        return raw.decode()
+    if isinstance(main, (ast.FunctionDef, ast.AsyncFunctionDef)) and main.name == "main" and not main.decorator_list:
+        if isinstance(main, ast.AsyncFunctionDef):
+            msg = f"Line {main.lineno}: main(args) must be synchronous; use def main(args)."
+            raise WorkflowRunStoreError(msg)
+        args = main.args
+        positional = len(args.posonlyargs) + len(args.args)
+        if (positional == 0 and args.vararg is None) or positional - len(args.defaults) > 1 or None in args.kw_defaults:
+            msg = f"Line {main.lineno}: main must accept one positional argument; use def main(args)."
+            raise WorkflowRunStoreError(msg)
+    return raw.decode()
+
+
+def validate_max_cost_usd(value: object) -> float | None:
+    """Return *value* as a positive finite USD amount, None when omitted, or raise."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= float_info.max:
+        msg = "max_cost_usd must be a positive amount in USD."
+        raise WorkflowRunStoreError(msg)
+    return float(value)
+
+
+def workflow_limits(context: ToolExecutionContext, agent_name: str) -> WorkflowLimits:
+    """Return the limits the agent's `workflow` entry sets now, for a run that goes on with no call of the toolkit."""
+    entries = authored_tool_entries(context.config, agent_name)
+    overrides = next((entry.tool_config_overrides for entry in entries if entry.name == "workflow"), None)
+    target = context.resolve_worker_target()
+    allowed = context.config.get_worker_grantable_credentials() if target.worker_scope is not None else None
+    settings = resolve_tool_settings(
+        "workflow",
+        context.runtime_paths,
+        tools=config_plugins(context.config, context.runtime_paths).tools,
+        worker_target=target,
+        allowed_shared_services=allowed,
+        tool_config_overrides=overrides,
+    )
+    names = {limit.name for limit in fields(WorkflowLimits)}
+    limits: dict[str, Any] = {name: value for name, value in settings.values.items() if name in names}
+    return WorkflowLimits(**limits)
