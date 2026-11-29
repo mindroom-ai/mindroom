@@ -334,7 +334,7 @@ class _ScriptCheckRunner:
             self.runtime_paths,
             source_spec.agent,
             owner_user_id=rule.owner_user_id,
-            require_placement=source_spec.runtime == "worker",
+            require_placement=source_spec.requires_placement,
         ):
             return ScriptCheckTickOutcome(status="unauthorized", error_code=failure.code)
         manager, agent_bot = self.manager_provider(), self.bots().get(source_spec.agent)

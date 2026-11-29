@@ -53,7 +53,7 @@ from mindroom.script_runs.manager import ScriptRunManager, ScriptRunManagerError
 from mindroom.script_runs.models import ScriptRunRecord, ScriptToolGrant, utc_timestamp
 from mindroom.script_runs.policy import resolve_current_script_tool
 from mindroom.script_runs.reasons import PROCESS_EXIT_OBSERVED
-from mindroom.script_runs.store import ScriptRunStore, mint_script_capability
+from mindroom.script_runs.store import ScriptRunStore, ScriptRunStoreError, mint_script_capability
 from mindroom.script_runs.worker_client import ScriptWorkerClient
 from mindroom.shell.supervisor import _ShellSupervisorManager
 from mindroom.tool_system.authoring import Toolkit
@@ -401,6 +401,17 @@ def test_legacy_script_run_rows_default_to_process_runtime(tmp_path: Path) -> No
     with closing(sqlite3.connect(store.database_path)) as conn:
         conn.execute("ALTER TABLE script_runs DROP COLUMN runtime")
     assert ScriptRunStore(ctx.runtime_paths).get_run(run.run_id) == run
+
+
+def test_script_run_store_rejects_unknown_runtime(tmp_path: Path) -> None:
+    """A persisted runtime the primary does not understand must not be treated as a process."""
+    ctx = _script_ctx(tmp_path, tools=["triggers", "script"])
+    store = ScriptRunStore(ctx.runtime_paths)
+    run, _ = _create_run(store, ctx, f"script-{'1' * 32}", sc_uid="watch")
+    with closing(sqlite3.connect(store.database_path)) as conn, conn:
+        conn.execute("UPDATE script_runs SET runtime = 'unexpected' WHERE run_id = ?", (run.run_id,))
+    with pytest.raises(ScriptRunStoreError, match="Unknown script run runtime"):
+        store.get_run(run.run_id)
 
 
 @pytest.mark.asyncio
@@ -982,15 +993,22 @@ async def test_reconcile_pass_skips_active_runner_owned_script_check_runs(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_monty_check_delivers_on_change_without_a_worker(tmp_path: Path) -> None:
-    """Exercise actual Monty and broker calls, state persistence, and source-room delivery."""
+async def test_monty_check_delivers_on_change_without_a_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise first-class tool calls, state persistence, and delivery using the installed Monty."""
+    monkeypatch.setenv("MONTY_BIN", str(tmp_path / "stale-monty"))
     items = ["a"]
     feed = _FeedToolkit(items)
     source = """\
 import json
 
+def poll(call):
+    return call("feed", "fetch_items")
+
 def check():
-    items = json.loads(tool("feed", "fetch_items"))["items"]
+    items = json.loads(poll(tool))["items"]
     previous = state.get("seen")
     state.set("seen", items)
     if previous is None or items == previous:
@@ -1064,6 +1082,67 @@ def check():
             assert cp.state["bad_arguments"] is True
             assert cp.state["unknown_denied"] is True
             assert feed.reads == 0
+
+
+@pytest.mark.asyncio
+async def test_monty_tick_reports_host_tool_timeout(tmp_path: Path) -> None:
+    """A deadline while waiting for a host call is a tick timeout, not a guest script error."""
+
+    async def wait_indefinitely(*_args: object, **_kwargs: object) -> None:
+        await asyncio.Future()
+
+    execute = AsyncMock(side_effect=wait_indefinitely)
+    async with _live_harness(
+        tmp_path,
+        tools=["triggers", "script"],
+        policy={"script_check_timeout_seconds": 5},
+        runtime="monty",
+    ) as h:
+        rule = _create_live_rule(h, "sc_timeout", 'def check(): return tool("feed", "fetch_items")', runtime="monty")
+        with patch.object(ScriptToolBroker, "execute_for_script_check", execute):
+            assert await h.service.poll_script_checks_once() == 0
+        execute.assert_awaited_once()
+        cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        assert (cp.last_error_code, cp.state) == ("timeout", {})
+
+
+@pytest.mark.asyncio
+async def test_monty_rejects_oversized_tool_requests_before_brokering(tmp_path: Path) -> None:
+    """The gateway budget counts the encoded body, not the unescaped argument length."""
+    source = """\
+def check():
+    try:
+        tool("feed", "fetch_items", query="é" * 11000)
+    except RuntimeError as exc:
+        state.set("error", str(exc))
+"""
+    async with _live_harness(tmp_path, tools=["triggers", "script"], runtime="monty") as h:
+        rule = _create_live_rule(h, "sc_too_large", source, runtime="monty")
+        with patch.object(ScriptToolBroker, "execute_for_script_check", new_callable=AsyncMock) as execute:
+            assert await h.service.poll_script_checks_once() == 0
+        execute.assert_not_called()
+        cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        assert (cp.last_error_code, cp.state) == (None, {"error": "Script call request is too large."})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "check_body",
+    [
+        'return {"text": "x" * 65536}',
+        'state._data = {"large": "x" * 32768}; state.changed = True',
+    ],
+    ids=["result", "state-snapshot"],
+)
+async def test_monty_rejects_oversized_guest_output(tmp_path: Path, check_body: str) -> None:
+    """Reject oversized output before it can commit state or enqueue an event."""
+    source = f'def check():\n    state.set("seen", True)\n    {check_body}\n'
+    async with _live_harness(tmp_path, tools=["triggers", "script"], runtime="monty") as h:
+        rule = _create_live_rule(h, "sc_too_large", source, runtime="monty")
+        assert await h.service.poll_script_checks_once() == 0
+        cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        assert (cp.last_error_code, cp.state) == ("script_error", {})
+        assert h.trig_store.list_firings(trigger_id=rule.trigger_id) == []
 
 
 @pytest.mark.asyncio

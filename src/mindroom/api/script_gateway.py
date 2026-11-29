@@ -22,6 +22,7 @@ from mindroom.script_runs.broker import (
     ScriptRuntimeUnavailableError,
     ScriptToolCallRequest,
 )
+from mindroom.script_runs.launch_contract import MAX_SCRIPT_TOOL_REQUEST_BYTES as _MAX_REQUEST_BYTES
 from mindroom.script_runs.models import ScriptCallRecord, ScriptCallState, ScriptToolGrant
 from mindroom.script_runs.store import (
     ScriptCallConflictError,
@@ -52,7 +53,6 @@ __all__ = [
     "submit_script_check_result",
 ]
 
-_MAX_REQUEST_BYTES = 64 * 1024
 _MAX_CHECK_RESULT_BYTES = 128 * 1024
 
 

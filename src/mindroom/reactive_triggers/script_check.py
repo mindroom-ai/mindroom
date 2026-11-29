@@ -28,8 +28,8 @@ if TYPE_CHECKING:
     from mindroom.matrix.room_reconciliation import RoomStateSnapshot
 
 _MAX_SCRIPT_CHECK_SOURCE_BYTES = 64 * 1024
-_MAX_SCRIPT_CHECK_STATE_BYTES = 32 * 1024
-_MAX_SCRIPT_CHECK_RESULT_BYTES = 64 * 1024
+MAX_SCRIPT_CHECK_STATE_BYTES = 32 * 1024
+MAX_SCRIPT_CHECK_RESULT_BYTES = 64 * 1024
 _SCRIPT_CHECK_EVENT_KIND = "script_check.match"
 
 _ENVELOPE_STR_LIMITS = {"title": 500, "summary": 2000, "text": 8000, "actor": 256, "dedupe_key": 256}
@@ -104,8 +104,8 @@ def _validate_json_object(value: object, *, label: str, max_bytes: int) -> dict[
 
 
 def validate_script_check_state(state: object) -> dict[str, Any]:
-    """Validate strict finite JSON state object within _MAX_SCRIPT_CHECK_STATE_BYTES."""
-    return _validate_json_object(state, label="state", max_bytes=_MAX_SCRIPT_CHECK_STATE_BYTES)
+    """Validate strict finite JSON state object within MAX_SCRIPT_CHECK_STATE_BYTES."""
+    return _validate_json_object(state, label="state", max_bytes=MAX_SCRIPT_CHECK_STATE_BYTES)
 
 
 def _extract_envelope_strings(payload: dict[str, Any]) -> dict[str, str | None]:
@@ -148,7 +148,7 @@ def normalize_script_check_event(
     """Normalize a check() return value into a TriggerEvent or None."""
     if raw_result is None:
         return None
-    payload = _validate_json_object(raw_result, label="result", max_bytes=_MAX_SCRIPT_CHECK_RESULT_BYTES)
+    payload = _validate_json_object(raw_result, label="result", max_bytes=MAX_SCRIPT_CHECK_RESULT_BYTES)
     env = _extract_envelope_strings(payload)
     event_data = _extract_event_data(payload)
     dedupe_key = env["dedupe_key"]
@@ -329,10 +329,13 @@ SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR = "tool() is not allowed during module load;
 SCRIPT_CHECK_AGENT_ERROR = (
     "agent() is not allowed inside script_check triggers; return a dict payload from check() to wake the target agent."
 )
-SCRIPT_CHECK_STATE_PRELUDE = """\
+SCRIPT_CHECK_STATE_PRELUDE = (
+    f"""\
+_MAX_STATE_BYTES = {MAX_SCRIPT_CHECK_STATE_BYTES}
+_MAX_RESULT_BYTES = {MAX_SCRIPT_CHECK_RESULT_BYTES}
+"""
+    """\
 import json as _check_json
-
-_MAX_STATE_BYTES = 32 * 1024
 
 class _Missing: pass
 _MISSING = _Missing()
@@ -396,6 +399,7 @@ class _CheckState:
             self._data.clear()
             self.changed = True
 """
+)
 
 SCRIPT_CHECK_BOOTSTRAP_SOURCE = (
     SCRIPT_CHECK_STATE_PRELUDE
@@ -408,7 +412,7 @@ _MODULE_LOAD_TOOL_ERROR = {SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR!r}
 _AGENT_ERROR = {SCRIPT_CHECK_AGENT_ERROR!r}
 """
     + """\
-_MAX_RESULT_BYTES, _MAX_ERROR_CHARS = 64 * 1024, 8000
+_MAX_ERROR_CHARS = 8000
 
 def _main():
     transport = ScriptGatewayTransport(timeout_seconds=10.0)

@@ -202,6 +202,11 @@ class ScriptCheckSourceSpec(BaseModel):
     source_digest: str
     poll_interval_seconds: StrictInt = Field(default=300, ge=30, le=86400)
 
+    @property
+    def requires_placement(self) -> bool:
+        """Whether this watch needs a supported CPython process placement."""
+        return self.runtime == "worker"
+
     @field_validator("agent", "room_id")
     @classmethod
     def validate_non_empty_fields(cls, value: str, info: ValidationInfo) -> str:

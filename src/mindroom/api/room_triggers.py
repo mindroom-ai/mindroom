@@ -224,7 +224,7 @@ async def update_room_trigger(
                 config,
                 runtime_paths,
                 source.agent,
-                require_placement=source.runtime == "worker",
+                require_placement=source.requires_placement,
             )
         ):
             raise HTTPException(409 if failure.category == "placement" else 403, failure.message)

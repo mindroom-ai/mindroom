@@ -28,7 +28,6 @@ from mindroom.reactive_triggers.models import (
     TriggerTargetSpec,
 )
 from mindroom.reactive_triggers.script_check import (
-    SCRIPT_CHECK_BOOTSTRAP_SOURCE,
     agent_supports_script_check,
     build_script_check_dry_run_event,
     check_script_check_access,
@@ -200,8 +199,7 @@ def test_script_check_policy_models_and_access(tmp_path: Path, monkeypatch: pyte
 
 
 def test_validate_source_state_and_normalize_event() -> None:
-    """AST validation, finite-JSON state checks, event normalization, and bootstrap result cap work cleanly."""
-    assert "64 * 1024" in SCRIPT_CHECK_BOOTSTRAP_SOURCE
+    """Validate source, finite JSON state, and size-limited event payloads."""
     text, digest = validate_script_check_source(b"def check():\n    return {'ok': True}\n")
     assert digest == hashlib.sha256(text.encode()).hexdigest()
     validate_script_check_source(b"def check(*, y=2, **kw):\n    return None\n")

@@ -538,13 +538,6 @@ class ScriptRunStore:
             for statement in _SCHEMA_STATEMENTS:
                 connection.execute(statement)
             migrate_legacy_script_run_columns(connection)
-            # LEGACY_COMPAT: Existing run rows have no runtime column.
-            # Legacy format: A script_runs table from before the Monty tick runner.
-            # Last legacy release: v2026.11.739 at this base; new rows have an explicit runtime.
-            # Handling: Add the column with the original process runtime as its default.
-            # Coverage: tests/test_script_check_execution.py::test_legacy_script_run_rows_default_to_process_runtime.
-            if not any(row["name"] == "runtime" for row in connection.execute("PRAGMA table_info(script_runs)")):
-                connection.execute("ALTER TABLE script_runs ADD COLUMN runtime TEXT NOT NULL DEFAULT 'process'")
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -708,6 +701,10 @@ def _run_values(run: ScriptRunRecord) -> tuple[object, ...]:
 
 def _run_from_row(row: sqlite3.Row) -> ScriptRunRecord:
     execution_identity = json.loads(str(row["execution_identity_json"]))
+    runtime = row["runtime"]
+    if runtime not in ("process", "monty"):
+        msg = f"Unknown script run runtime: {runtime!r}"
+        raise ScriptRunStoreError(msg)
     return ScriptRunRecord(
         run_id=str(row["run_id"]),
         agent_name=str(row["agent_name"]),
@@ -728,7 +725,7 @@ def _run_from_row(row: sqlite3.Row) -> ScriptRunRecord:
         script_check_rule_uid=_nullable_string(row["script_check_rule_uid"]),
         name=_nullable_string(row["name"]),
         local_unsafe=bool(row["local_unsafe"]),
-        runtime="monty" if row["runtime"] == "monty" else "process",
+        runtime=runtime,
         resource_profile=_nullable_string(row["resource_profile"]),
         resource_requests=cast("dict[str, str]", json.loads(str(row["resource_requests_json"]))),
         resource_limits=cast("dict[str, str]", json.loads(str(row["resource_limits_json"]))),

@@ -51,6 +51,7 @@ from mindroom.reactive_triggers.models import (
     TriggerEvent,
     TriggerTargetSpec,
 )
+from mindroom.reactive_triggers.monty_check import MontyScriptCheckError, _probe_monty_script_check_source
 from mindroom.reactive_triggers.script_check import check_script_check_access
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.router.relay import _router_handoff_extra_content
@@ -1123,7 +1124,7 @@ async def test_unsupported_worker_backend_rejected_at_create_and_reenable(tmp_pa
 @pytest.mark.parametrize(
     ("setting", "dedicated", "allow_local", "source", "expected"),
     [
-        ("auto", False, False, _SRC, "monty"),
+        ("auto", False, False, "poll_tool = tool\n" + _SRC, "monty"),
         ("auto", True, False, _SRC, "worker"),
         ("monty", True, False, _SRC, "monty"),
         ("worker", False, False, _SRC, "Route this agent to a worker"),
@@ -1165,3 +1166,11 @@ async def test_watch_script_runtime_selection(
     if expected == "monty" and not dedicated:
         assert (await _call(tool, ctx, action="set_enabled", trigger_id="check", enabled=False))["status"] == "ok"
         assert _patch_room_trigger(ctx, "check", enabled=True).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_monty_authoring_probe_reports_module_load_timeout() -> None:
+    """A module-load deadline is explained without launching an actual tick."""
+    pytest.importorskip("pydantic_monty")
+    with pytest.raises(MontyScriptCheckError, match="exceeded its time limit during module load"):
+        await _probe_monty_script_check_source("while True: pass\n" + _SRC, timeout_seconds=1)

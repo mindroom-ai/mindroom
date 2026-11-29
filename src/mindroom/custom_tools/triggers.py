@@ -2914,6 +2914,6 @@ def _require_script_check_reenable(context: ToolRuntimeContext, source: ScriptCh
         context.config,
         context.runtime_paths,
         source.agent,
-        require_placement=source.runtime == "worker",
+        require_placement=source.requires_placement,
     ):
         raise ReactiveTriggerStoreError(failure.message)

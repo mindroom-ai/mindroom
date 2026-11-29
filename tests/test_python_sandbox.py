@@ -11,11 +11,11 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from mindroom import monty_runtime
 from mindroom.agents import _is_workspace_writer
 from mindroom.api.connections_contacts import _reach
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
-from mindroom.custom_tools import python_sandbox as sandbox_module
 from mindroom.custom_tools.python_sandbox import PythonSandboxTools
 from mindroom.tool_approval_grants import grant_operation
 from mindroom.tool_system.declarations import SetupType, ToolCategory, ToolExecutionTarget, ToolFileAccess, ToolStatus
@@ -220,18 +220,18 @@ def test_binary_lookup_finds_split_venv_runtime(monkeypatch: pytest.MonkeyPatch,
     monkeypatch.setenv("PATH", str(polluted.parent))
     monkeypatch.setenv("MONTY_BIN", str(polluted))
     monkeypatch.setattr(sys, "executable", str(worker_python))
-    monkeypatch.setattr(sandbox_module.sysconfig, "get_path", {"scripts": str(worker_bin)}.__getitem__)
-    monkeypatch.setattr(sandbox_module.site, "ENABLE_USER_SITE", False)
+    monkeypatch.setattr(monty_runtime.sysconfig, "get_path", {"scripts": str(worker_bin)}.__getitem__)
+    monkeypatch.setattr(monty_runtime.site, "ENABLE_USER_SITE", False)
     worker_monty = worker_bin / "monty"
     for has_worker_monty in (False, True):
         if has_worker_monty:
             worker_monty.symlink_to(executable_target)
-        found = sandbox_module._resolve_monty_binary()
+        found = monty_runtime.resolve_monty_binary()
         assert found.parent.resolve() / found.name == binary.parent.resolve() / binary.name
 
     binary.unlink()
     binary.touch(mode=0o600)
-    assert sandbox_module._resolve_monty_binary() == worker_monty
+    assert monty_runtime.resolve_monty_binary() == worker_monty
 
 
 @pytest.fixture
@@ -257,10 +257,10 @@ def test_binary_lookup_prefers_active_installation_over_base(monkeypatch: pytest
     (base / "python").touch()
     (active / "python").symlink_to(base / "python")
     monkeypatch.setattr(sys, "executable", str(active / "python"))
-    monkeypatch.setattr(sandbox_module.site, "ENABLE_USER_SITE", False)
-    monkeypatch.setattr(sandbox_module.sysconfig, "get_path", lambda _name: str(scripts))
+    monkeypatch.setattr(monty_runtime.site, "ENABLE_USER_SITE", False)
+    monkeypatch.setattr(monty_runtime.sysconfig, "get_path", lambda _name: str(scripts))
     for directory in (active, scripts, base):
-        assert sandbox_module._resolve_monty_binary() == directory / "monty"
+        assert monty_runtime.resolve_monty_binary() == directory / "monty"
         (directory / "monty").unlink()
 
 
@@ -289,19 +289,19 @@ def test_binary_lookup_uses_user_script_scheme(
     monkeypatch.setattr(sys, "executable", str(active / "python"))
     monkeypatch.setattr(sys, "base_prefix", str(active))
     monkeypatch.setattr(sys, "prefix", str(tmp_path / "venv" if in_venv else active))
-    monkeypatch.setattr(sandbox_module.site, "ENABLE_USER_SITE", user_site)
-    monkeypatch.setattr(sandbox_module.sysconfig, "get_preferred_scheme", {"user": "osx_framework_user"}.__getitem__)
+    monkeypatch.setattr(monty_runtime.site, "ENABLE_USER_SITE", user_site)
+    monkeypatch.setattr(monty_runtime.sysconfig, "get_preferred_scheme", {"user": "osx_framework_user"}.__getitem__)
     monkeypatch.setattr(
-        sandbox_module.sysconfig,
+        monty_runtime.sysconfig,
         "get_path",
         lambda _name, scheme=None: str(user if scheme == "osx_framework_user" else active),
     )
 
     if user_site and not in_venv:
-        assert sandbox_module._resolve_monty_binary() == user / "monty"
+        assert monty_runtime.resolve_monty_binary() == user / "monty"
     else:
         with pytest.raises(FileNotFoundError, match="reinstall"):
-            sandbox_module._resolve_monty_binary()
+            monty_runtime.resolve_monty_binary()
 
 
 @pytest.mark.parametrize("binary_missing", [False, True], ids=["spawn-failure", "not-installed"])
@@ -320,7 +320,7 @@ async def test_worker_failure_does_not_expose_host_path(
             raise FileNotFoundError(broken_binary)
         return broken_binary
 
-    monkeypatch.setattr(sandbox_module, "_resolve_monty_binary", resolve_binary)
+    monkeypatch.setattr(monty_runtime, "resolve_monty_binary", resolve_binary)
     result = _error(await PythonSandboxTools().python_sandbox("1"), counts_as_tool_failure=True)
     assert ("reinstall" if binary_missing else "worker") in result
     assert broken_binary.name not in result
@@ -366,7 +366,7 @@ async def test_sandbox_traceback(code: str, source: str, exception: str, printed
     assert 'File "main.py", line 2' in result
     assert f"\n    {source}\n" in result
     assert exception in result
-    assert str(sandbox_module._resolve_monty_binary()) not in result
+    assert str(monty_runtime.resolve_monty_binary()) not in result
     assert ("\n\nPartial output:\nbefore\n" in result) == printed
 
 

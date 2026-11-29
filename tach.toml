@@ -3030,6 +3030,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.script_gateway"
 depends_on = [
+    "mindroom.script_runs.launch_contract",
     "mindroom.api.listener",
     "mindroom.api.agent_cli",
     "mindroom.api.workflow_gateway",
@@ -15126,6 +15127,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.reactive_triggers.monty_check"
 depends_on = [
+    "mindroom.monty_runtime",
+    "mindroom.script_runs.launch_contract",
     "mindroom.json_utils",
     "mindroom.reactive_triggers.script_check",
     "mindroom.script_runs.models",
@@ -17148,7 +17151,12 @@ depends_on = ["mindroom.tool_system.authoring", "mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.custom_tools.python_sandbox"
-depends_on = ["mindroom.tool_system.authoring", "mindroom.tool_system.tool_function"]
+depends_on = ["mindroom.monty_runtime", "mindroom.tool_system.authoring", "mindroom.tool_system.tool_function"]
+
+[[modules]]
+path = "mindroom.monty_runtime"
+depends_on = []
+visibility = ["mindroom.custom_tools.python_sandbox", "mindroom.reactive_triggers.monty_check"]
 
 [[modules]]
 path = "mindroom.custom_tools.react"
