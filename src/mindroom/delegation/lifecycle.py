@@ -62,7 +62,7 @@ from mindroom.redaction import redact_sensitive_text
 from mindroom.requester_identity import is_access_checked_requester_id
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
-from mindroom.tool_system.progress import cap_report, report_tool_progress
+from mindroom.tool_system.progress import cap_report, report_tool_progress, structured_tool_result
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import (
     attachment_id_available_in_tool_runtime_context,
@@ -599,10 +599,12 @@ async def child_run_context(
         # The operator's current setting decides, not the snapshot the parent's response started with.
         placement = child_placement(child, live_delegation_config(config), runtime_paths)
         # The child's run collects what its subagents cost, a resumed run too, which has no turn of its own.
+        # A parent's structured result request is for the delegation call, not the child's tools.
         async with shell_background_scope():
             with (
                 dedicated_worker_placement(child.session_id, placement),
                 receiving_subagent_cost(observation.subagent_cost),
+                structured_tool_result(enabled=False),
             ):
                 yield observation
     except BaseException as error:

@@ -244,6 +244,7 @@ depends_on = [
     "mindroom.agent_cli.shell_contract",
 ]
 visibility = [
+    "mindroom.agent_cli.workflow_bridge",
     "mindroom.agent_cli.main",
 ]
 
@@ -329,6 +330,7 @@ visibility = [
 from = ["mindroom.agent_cli.json_io"]
 expose = [
     "MAX_ENVELOPE_BYTES",
+    "MAX_RAW_RESULT_BYTES",
     "canonical_json",
     "read_json",
 ]
@@ -360,6 +362,7 @@ expose = [
 [[modules]]
 path = "mindroom.agent_cli.main"
 depends_on = [
+    "mindroom.agent_cli.ptc_runner",
     "mindroom.agent_cli.client",
     "mindroom.agent_cli.json_io",
     "mindroom.script_runs.launch_contract",
@@ -465,6 +468,8 @@ depends_on = [
     "mindroom.llm",
     "mindroom.tool_system.tool_function",
     "mindroom.tool_system.invocation",
+    "mindroom.tool_system.progress",
+    "mindroom.tool_system.worker_proxy_client",
     "mindroom.background_tasks",
 ]
 visibility = [
@@ -3095,6 +3100,7 @@ depends_on = [
     "mindroom.api.homeassistant_integration",
     "mindroom.api.knowledge",
     "mindroom.api.matrix_operations",
+    "mindroom.api.matrix_room_policies",
     "mindroom.api.openai_compat",
     "mindroom.api.oauth",
     "mindroom.api.plugin_routes",
@@ -3531,7 +3537,21 @@ depends_on = [
 # The workflow SDK runs inside script processes too, under the same rule.
 [[modules]]
 path = "mindroom.workflow"
-depends_on = ["mindroom.script_runs.transport"]
+depends_on = [
+    "mindroom.agent_cli.workflow_bridge",
+    "mindroom.script_runs.launch_contract",
+    "mindroom.script_runs.transport",
+]
+
+[[modules]]
+path = "mindroom.agent_cli.workflow_bridge"
+depends_on = ["mindroom.agent_cli.client"]
+visibility = ["mindroom.workflow"]
+
+[[modules]]
+path = "mindroom.agent_cli.ptc_runner"
+depends_on = ["mindroom.workflow"]
+visibility = ["mindroom.agent_cli.main"]
 
 [[modules]]
 path = "mindroom.script_runs.supervised"
@@ -3579,6 +3599,7 @@ expose = [
     "WorkflowNodeState",
     "WorkflowRun",
     "WorkflowRunState",
+    "display_run_status",
     "new_workflow_run_id",
     "validated_workflow_run_id",
 ]
@@ -5280,6 +5301,7 @@ depends_on = [
     "mindroom.access_policy",
     "mindroom.entity_rooms",
     "mindroom.logging_config",
+    "mindroom.requester_identity",
 ]
 
 [[modules]]
@@ -6518,6 +6540,7 @@ visibility = [
 path = "mindroom.matrix.room_reconciliation"
 depends_on = ["mindroom.matrix.room_power", "mindroom.logging_config"]
 visibility = [
+    "mindroom.api.matrix_room_policies",
     "mindroom.custom_tools.triggers",
     "mindroom.email_invites.policy",
     "mindroom.external_triggers.executor",
@@ -6584,6 +6607,7 @@ visibility = [
     "mindroom.room_tree.note",
     "mindroom.email_invites.policy",
     "mindroom.custom_tools.email_invite",
+    "mindroom.automations.runner",
 ]
 
 [[modules]]
@@ -8098,6 +8122,7 @@ depends_on = [
     "mindroom.tool_system.worker_routing",
     "mindroom.workflow_runs.answers",
     "mindroom.workflow_runs.graph",
+    "mindroom.workflow_runs.models",
     "mindroom.workflow_runs.saved",
     "mindroom.tool_jobs.client_cancel",
     "mindroom.tool_jobs.runtime",
@@ -8702,6 +8727,8 @@ depends_on = ["mindroom.agent_cli.shell_contract", "mindroom.constants", "mindro
 path = "mindroom.tool_system.progress"
 depends_on = ["mindroom.redaction"]
 visibility = [
+    "mindroom.agent_cli.turn",
+    "mindroom.tool_system.agent_tool_calls",
     "mindroom.agent_loop",
     "mindroom.delegation.activity",
     "mindroom.delegation.lifecycle",
@@ -8881,6 +8908,7 @@ depends_on = [
     "mindroom.runtime_env_policy",
 ]
 visibility = [
+    "mindroom.agent_cli.turn",
     "mindroom.mcp_gateway.tools",
     "mindroom.tool_system.sandbox_proxy",
     "mindroom.tool_system.worker_media",
@@ -11726,6 +11754,19 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.api.matrix_room_policies"
+depends_on = [
+    "mindroom.api.auth",
+    "mindroom.api.config_lifecycle",
+    "mindroom.logging_config",
+    "mindroom.matrix.room_reconciliation",
+    "mindroom.matrix.state",
+    "mindroom.matrix_identifiers",
+    "mindroom.runtime_state",
+]
+visibility = ["mindroom.api.main"]
+
+[[modules]]
 path = "mindroom.cli.api"
 depends_on = ["mindroom.constants"]
 
@@ -13401,6 +13442,7 @@ depends_on = [
     "mindroom.tool_system.tool_hooks",
     "mindroom.llm",
     "mindroom.tool_system.invocation",
+    "mindroom.tool_system.progress",
     "mindroom.tool_system.tool_function",
     "mindroom.workers.named",
 ]
@@ -13418,6 +13460,7 @@ expose = [
     "execute_agent_tool_call",
     "execute_agent_shell_call",
     "cli_dispatch_active",
+    "structured_result_preview",
 ]
 
 [[modules]]
@@ -14298,6 +14341,7 @@ depends_on = [
     "mindroom.config.automations",
     "mindroom.constants",
     "mindroom.entity_resolution",
+    "mindroom.matrix.client_room_admin",
     "mindroom.matrix.state",
     "mindroom.runtime_resolution",
     "mindroom.thread_summary.notices",
@@ -18168,6 +18212,7 @@ depends_on = [
     "mindroom.matrix.room_member_joins",
     "mindroom.matrix.room_thread_mode",
     "mindroom.matrix.state_failures",
+    "mindroom.orchestration.rooms",
     "mindroom.room_settings",
 ]
 

@@ -13,12 +13,21 @@
 {{- $create -}}
 {{- end }}
 
+{{- define "mindroom.operatorApiKeyEnabled" -}}
+{{- $enabled := has (lower (toString .operatorApiKeyEnabled)) (list "1" "true" "yes" "on") -}}
+{{- or $enabled (not (empty .operatorApiKey)) -}}
+{{- end }}
+
 {{- define "mindroom.instanceSecretHash" -}}
 {{- $instanceSecrets := .instanceSecrets | default (dict) -}}
 {{- if $instanceSecrets.hash -}}
 {{- $instanceSecrets.hash -}}
 {{- else -}}
-{{- printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s" (.openai_key | default "") (.anthropic_key | default "") (.openrouter_key | default "") (.google_key | default "") (.deepseek_key | default "") (.sandbox_proxy_token | default "") (.credentials_encryption_key | default "") (.matrixOidc.clientSecret | default "") (.matrixRegistrationSharedSecret | default "") (.platformSsoSecret | default "") | sha256sum -}}
+{{- $secretValues := printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s" (.openai_key | default "") (.anthropic_key | default "") (.openrouter_key | default "") (.google_key | default "") (.deepseek_key | default "") (.sandbox_proxy_token | default "") (.credentials_encryption_key | default "") (.matrixOidc.clientSecret | default "") (.matrixRegistrationSharedSecret | default "") (.platformSsoSecret | default "") -}}
+{{- if and (eq (include "mindroom.instanceSecretsCreate" .) "true") (eq (include "mindroom.operatorApiKeyEnabled" .) "true") -}}
+{{- $secretValues = printf "%s|%s" $secretValues (.operatorApiKey | default "") -}}
+{{- end -}}
+{{- $secretValues | sha256sum -}}
 {{- end -}}
 {{- end }}
 

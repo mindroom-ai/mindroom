@@ -20,6 +20,11 @@ export type GdprCancelDeletion = SuccessJson<'/my/gdpr/cancel-deletion', 'post'>
 export type GdprConsent = SuccessJson<'/my/gdpr/consent', 'post'>
 export type Instances = SuccessJson<'/my/instances', 'get'>
 export type Instance = Instances['instances'][number]
+export type InstanceMembersResponse = SuccessJson<'/my/instances/{instance_id}/members', 'get'>
+export type InstanceMember = SuccessJson<'/my/instances/{instance_id}/members', 'post'>
+export type RemoveMemberResponse = SuccessJson<'/my/instances/{instance_id}/members/{member_id}', 'delete'>
+export type MembershipsResponse = SuccessJson<'/my/memberships', 'get'>
+export type SharedWorkspace = MembershipsResponse['memberships'][number]
 export type Provision = SuccessJson<'/my/instances/provision', 'post'>
 export type Subscription = SuccessJson<'/my/subscription', 'get'>
 export type PricingConfig = SuccessJson<'/pricing/config', 'get'>
@@ -142,6 +147,29 @@ export async function restartInstance(
   instanceId: string | number
 ): Promise<SuccessJson<'/my/instances/{instance_id}/restart', 'post'>> {
   return request(`/my/instances/${String(instanceId)}/restart`, 'Failed to restart instance', { method: 'POST' })
+}
+
+// Workspace members
+export async function listInstanceMembers(instanceId: Instance['instance_id'], expectedUserId?: string): Promise<InstanceMembersResponse> {
+  return request(`/my/instances/${encodeURIComponent(instanceId)}/members`, 'Failed to load workspace members', {}, expectedUserId)
+}
+
+export async function inviteInstanceMember(instanceId: Instance['instance_id'], email: string, expectedUserId?: string): Promise<InstanceMember> {
+  const body: RequestJson<'/my/instances/{instance_id}/members', 'post'> = { email }
+  return request(`/my/instances/${encodeURIComponent(instanceId)}/members`, 'Failed to invite member', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  }, expectedUserId)
+}
+
+export async function removeInstanceMember(instanceId: Instance['instance_id'], memberId: string, expectedUserId?: string): Promise<RemoveMemberResponse> {
+  return request(`/my/instances/${encodeURIComponent(instanceId)}/members/${encodeURIComponent(memberId)}`, 'Failed to remove member', {
+    method: 'DELETE',
+  }, expectedUserId)
+}
+
+export async function listMyMemberships(expectedUserId?: string): Promise<MembershipsResponse> {
+  return request('/my/memberships', 'Failed to load shared workspaces', {}, expectedUserId)
 }
 
 // Pricing

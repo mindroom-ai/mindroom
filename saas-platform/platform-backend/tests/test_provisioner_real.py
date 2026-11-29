@@ -3,9 +3,12 @@
 import base64
 import json
 import os
+from datetime import datetime
+from functools import partial
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 import pytest
 
 # Set test environment before importing any modules that use config
@@ -13,6 +16,7 @@ os.environ["PLATFORM_DOMAIN"] = "test.mindroom.chat"
 os.environ["ENVIRONMENT"] = "test"
 
 from backend.services import provisioner_service  # noqa: E402
+from tests.fake_supabase import FakeSupabase
 
 
 class TestProvisionerCommandValidation:
@@ -235,21 +239,63 @@ class TestProvisionerCommandValidation:
         assert [args[0] for args in calls] == ["apply", "get"]
 
     @pytest.mark.asyncio
-    async def test_helm_install_command_honors_instance_overrides(self):
+    @pytest.mark.parametrize("rooms_ready", [False, True])
+    async def test_helm_install_command_honors_instance_overrides(self, rooms_ready):
         """Provisioner should forward configured instance chart overrides to Helm."""
         from backend.routes.provisioner import provision_instance
 
         captured_helm_args = []
         captured_secret_manifests = []
+        account_id = "11111111-1111-4111-8111-111111111111"
+        instance = {"instance_id": "123", "account_id": account_id, "status": "running"}
+        owner = {"id": account_id, "email": "changed@example.com"}
+        db = FakeSupabase(
+            {
+                "accounts": [owner],
+                "instances": [instance],
+                "instance_members": [
+                    {
+                        "instance_id": "123",
+                        "account_id": account_id,
+                        "status": "active",
+                        "role": "owner",
+                        "matrix_localpart": "frozen",
+                    }
+                ],
+            }
+        )
+        checks = []
+
+        def readiness(request: httpx.Request) -> httpx.Response:
+            checks.append(request)
+            # The pod can be ready before the runtime can verify the hosted rooms.
+            if len(checks) == 1:
+                return httpx.Response(503)
+            return httpx.Response(
+                200,
+                json={
+                    "rooms": {
+                        "lobby": {
+                            "configured": True,
+                            "exists": True,
+                            "join_rule": "public" if rooms_ready else "invite",
+                        },
+                        "personal": {"configured": False, "exists": False},
+                    }
+                },
+            )
+
+        client_factory = partial(httpx.AsyncClient, transport=httpx.MockTransport(readiness))
 
         async def capture_helm_command(args):
+            assert captured_secret_manifests[0]["stringData"]["mindroom_api_key"]
             captured_helm_args.append(args)
             return (0, "Success", "")
 
         async def capture_kubectl_command(args, namespace=None):
             if args[:2] == ["apply", "-f"]:
                 captured_secret_manifests.append(json.loads(Path(args[2]).read_text(encoding="utf-8")))
-            return (0, "Success", "")
+            return (0, "", "")
 
         with (
             patch("backend.routes.provisioner.PROVISIONER_API_KEY", "test-key"),
@@ -258,6 +304,7 @@ class TestProvisionerCommandValidation:
                 PROVISIONER_API_KEY="test-key",
                 PLATFORM_DOMAIN="platform.example.test",
                 INSTANCE_BASE_DOMAIN="local",
+                INSTANCE_CREDENTIALS_ENCRYPTION_SECRET="test-root",
                 INSTANCE_STORAGE_CLASS_NAME="standard",
                 INSTANCE_MINDROOM_IMAGE="ghcr.io/mindroom-ai/mindroom:latest",
                 INSTANCE_MINDROOM_IMAGE_PULL_POLICY="IfNotPresent",
@@ -282,12 +329,15 @@ class TestProvisionerCommandValidation:
             patch("backend.services.provisioner_service.run_helm", side_effect=capture_helm_command),
             patch("backend.services.provisioner_service.run_kubectl", side_effect=capture_kubectl_command),
             patch("backend.services.provisioner_service.wait_for_deployment_ready", return_value=True),
-            patch("backend.routes.provisioner.ensure_supabase") as mock_sb,
+            patch("backend.routes.provisioner.ensure_supabase", return_value=db),
+            patch.object(provisioner_service.httpx, "AsyncClient", client_factory),
+            patch.object(provisioner_service.anyio, "sleep", AsyncMock()),
         ):
-            mock_sb.return_value.table().insert().execute.return_value = Mock(data=[{"instance_id": "123"}])
-
             await provision_instance(
-                None, {"subscription_id": "sub-123", "account_id": "acc-123", "tier": "byok"}, "Bearer test-key", None
+                None,
+                {"instance_id": "123", "subscription_id": "sub-123", "account_id": account_id, "tier": "byok"},
+                "Bearer test-key",
+                None,
             )
 
         helm_args = captured_helm_args[0]
@@ -326,11 +376,32 @@ class TestProvisionerCommandValidation:
         assert set_args["trustedUpstreamAuth.jwtUserIdClaim"] == "sub"
         assert set_args["trustedUpstreamAuth.jwtMatrixUserIdClaim"] == "matrix_user_id"
         assert set_args["matrixOidc.enabled"] == "true"
+        assert "roomDefaults.joinPolicy" not in set_args
+        assert set_args["roomDefaults.listed"] == "false"
+        assert set_string_args["matrixAutoJoinRoomKeys[0]"] == "lobby"
+        assert set_string_args["administrators[0]"] == "@frozen:123.local"
+        assert set_string_args["roomDefaults.admins[0]"] == "@frozen:123.local"
+        assert set_string_args["roomDefaults.inviteUsers[0]"] == "@frozen:123.local"
+        assert instance["status"] == "running"
+        assert len(checks) == (2 if rooms_ready else 5)
+        secret_data = captured_secret_manifests[0]["stringData"]
+        operator_key = secret_data["mindroom_api_key"]
+        for request in checks:
+            assert request.method == "GET"
+            assert str(request.url) == "https://123.api.local/api/matrix/room-policies?key=lobby&key=personal"
+            assert request.headers["Authorization"] == f"Bearer {operator_key}"
+        if rooms_ready:
+            assert datetime.fromisoformat(instance["multi_user_ready_at"]).tzinfo is not None
+        else:
+            assert instance.get("multi_user_ready_at") is None
         assert set_args["matrixOidc.issuer"] == "https://api.mindroom.chat/matrix-oidc"
         assert set_args["matrixOidc.clientId"] == "mindroom-matrix"
         assert set_args["instanceSecrets.create"] == "false"
         assert set_args["instanceSecrets.name"] == "mindroom-api-keys-123"
-        assert "instanceSecrets.hash" in set_string_args
+        assert set_string_args["instanceSecrets.hash"] == provisioner_service._instance_secret_hash(secret_data)
+        assert set_args["operatorApiKeyEnabled"] == "true"
+        assert operator_key not in " ".join(helm_args)
+        assert "mindroom_api_key" not in " ".join(helm_args)
         assert "matrix-client-secret" not in " ".join(helm_args)
         assert set_file_args == {}
         assert captured_secret_manifests[0]["stringData"]["matrix_oidc_client_secret"] == "matrix-client-secret"
@@ -426,6 +497,7 @@ class TestInstanceStatusUpdates:
     def test_concurrent_status_updates_each_report_success(self):
         """Status updates from several threads at once each report success."""
         import threading
+
         from backend.services.instances_data import update_instance_status
 
         instance_id = 999
@@ -471,8 +543,9 @@ class TestProvisionerErrorRecovery:
     @pytest.mark.asyncio
     async def test_failed_helm_install_marks_the_instance_error(self):
         """A failed Helm install fails the provision and records the instance as errored, so it can be retried."""
-        from backend.routes.provisioner import provision_instance
         from fastapi import HTTPException
+
+        from backend.routes.provisioner import provision_instance
 
         async def helm_with_failure(args):
             return (1, "", "Error: timed out waiting for deployment")

@@ -8,6 +8,7 @@ function subscription(tier: Subscription['tier']): Subscription {
     id: 'sub-1',
     account_id: 'acc-1',
     tier,
+    max_members: tier === 'hobby' ? 5 : 1,
     status: 'active',
     can_run_instances: tier !== 'free',
     stripe_subscription_ended: tier === 'free',

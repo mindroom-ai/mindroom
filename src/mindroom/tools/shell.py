@@ -346,6 +346,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             allow_without_worker: bool = False,
             named_workers: bool = False,
             in_sandbox_request: bool = False,
+            sandbox: bool = False,
             runs_in_worker: bool = False,
             shared_directory_roots: Callable[[], tuple[SharedDirectoryRoot, ...]] = no_shared_directory_roots,
         ) -> None:
@@ -373,6 +374,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             self._named_workers = named_workers
             self._in_worker = runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
             self._in_sandbox_request = in_sandbox_request
+            self._sandbox = sandbox
             self._runs_in_worker = runs_in_worker
             self._local_sandbox_active = (local_sandbox != "off") and not self._in_worker and not self._runs_in_worker
             self._local_sandbox = local_sandbox
@@ -476,6 +478,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 process_environ=process_environ,
                 interactive=interactive,
                 in_sandbox_request=self._in_sandbox_request,
+                sandbox=self._sandbox,
             )
 
         def _resolve_workdir(self, workdir: str | None, env: Mapping[str, str]) -> str | None:

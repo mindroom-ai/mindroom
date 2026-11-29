@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -17,7 +18,13 @@ from mindroom.workflow_runs.graph import (
     node_label,
     projected_cost_usd,
 )
-from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState, WorkflowRun, WorkflowRunState
+from mindroom.workflow_runs.models import (
+    WorkflowNode,
+    WorkflowNodeState,
+    WorkflowRun,
+    WorkflowRunState,
+    display_run_status,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -426,6 +433,17 @@ def test_stale_nodes_are_not_in_the_graph() -> None:
 
     assert [node["id"] for node in snapshot["nodes"]] == ["n1"]
     assert meta["counts"]["failed"] == 0
+
+
+def test_starting_display_status_ignores_stale_calls_groups_and_peer_waits() -> None:
+    """Stale calls, group nodes, and peer waits do not change the displayed status."""
+    run = replace(_RUN, state=WorkflowRunState.STARTING)
+    nodes = (
+        _node(1, state=WorkflowNodeState.RUNNING, stale=True),
+        _node(2, kind="group", state=WorkflowNodeState.WAITING),
+        _node(3, state=WorkflowNodeState.WAITING, waiting_on="peer"),
+    )
+    assert display_run_status(run, iter(nodes)) == "starting"
 
 
 def test_run_inside_a_run_is_a_group_under_the_call_that_started_it() -> None:

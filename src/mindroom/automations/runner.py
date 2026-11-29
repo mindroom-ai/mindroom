@@ -2,6 +2,7 @@
 
 A shared agent's automations maintain its one workspace; a private agent's run once for each requester whose private
 instance the primary recorded an owner for, in that requester's personal room and as that requester.
+A generated personal agent with no configured destination uses its recorded owner's personal room and identity.
 At a due time the automation's check runs off the event loop; when it returns a prompt, the agent posts it in its
 room as a hook-dispatched message, like a todo poke, so the agent answers it with a normal visible run.
 When that run's response is final, or after an hour without one, the prompt's continuation runs off the loop and
@@ -38,9 +39,10 @@ from mindroom.constants import (
 )
 from mindroom.entity_resolution import mindroom_user_id
 from mindroom.logging_config import get_logger
+from mindroom.matrix.client_room_admin import get_room_members
 from mindroom.matrix.personal_room_store import personal_room_record_path, read_personal_room
 from mindroom.matrix.state import resolve_room_id
-from mindroom.requester_identity import agent_instances
+from mindroom.requester_identity import agent_instances, is_human_requester_id, resolve_human_requester_alias
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.thread_summary.notices import ThreadSummaryWriteError, set_manual_thread_summary
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, set_thread_tag
@@ -73,16 +75,21 @@ class _Chain:
     """One automation's run of prompts for one agent or private instance, from its check until its last step."""
 
     key: str
-    agent_name: str
-    # The requester whose private instance the chain maintains, or None for a shared agent.
+    instance: _Instance
+    # The authority the check and prompt use. An owner's generated agent still has just one workspace and schedule.
     requester_id: str | None
     settings: Automation
     room_id: str
 
     @property
-    def instance(self) -> _Instance:
-        """Return the agent or private instance whose automations this chain holds."""
-        return (self.agent_name, self.requester_id)
+    def agent_name(self) -> str:
+        """Return the agent whose automation is running."""
+        return self.instance[0]
+
+    @property
+    def uses_personal_default(self) -> bool:
+        """Whether this single-workspace instance is running as its generated agent's owner."""
+        return self.instance[1] is None and self.requester_id is not None
 
     @property
     def hook_source(self) -> str:
@@ -120,14 +127,23 @@ def _instances(config: Config, runtime_paths: RuntimePaths) -> list[_Instance]:
     )
 
 
+def _run_requester(config: Config, instance: _Instance, room: str | None) -> str | None:
+    """Use the generated agent's owner only when falling back to the personal room as the default destination."""
+    agent_name, requester_id = instance
+    if requester_id is not None or room is not None or config.get_agent(agent_name).rooms:
+        return requester_id
+    personal = config.personal_agent_instance(agent_name)
+    return personal.user_id if personal is not None else None
+
+
 def _room_id(
     config: Config,
     runtime_paths: RuntimePaths,
-    instance: _Instance,
+    agent_name: str,
+    requester_id: str | None,
     room: str | None,
 ) -> str | None:
     """Return where the instance's prompts go: the configured room, or the requester's personal room with the agent."""
-    agent_name, requester_id = instance
     if requester_id is not None:
         # Replies quote the requester's private files, so they go to the requester's personal room, never a shared one.
         record = read_personal_room(personal_room_record_path(runtime_paths, agent_name, requester_id))
@@ -141,7 +157,7 @@ def _room_id(
 
 
 def _state_dir(runtime_paths: RuntimePaths, chain: _Chain, state_root: Path) -> Path:
-    if chain.requester_id is None:
+    if chain.instance[1] is None:
         return automations_tracking_root(runtime_paths) / chain.agent_name
     # Keyed by the instance's canonical state root, below the tracking directory that no worker mounts.
     return primary_records_dir(state_root, runtime_paths) / "automations"
@@ -163,7 +179,7 @@ def _check(
             requester=chain.requester_id,
         )
         return None
-    # The requester the prompt's turn runs as, so the check and the run resolve the same private instance.
+    # Use the same requester for the check and the dispatched turn to resolve the same workspace and credentials.
     identity = (
         None
         if chain.requester_id is None
@@ -200,7 +216,7 @@ class AutomationRunner:
     bot_provider: Callable[[str], AgentBot | None]
     # The automations the active plugin snapshot provides, beside the built-ins, by name.
     definition_provider: Callable[[str], AutomationDefinition | None]
-    # Who may use which agent, which a private instance's requester must still pass before a run on their behalf.
+    # Who may use which agent, which a requester must still pass before a run on their behalf.
     agent_reply_memberships: AgentReplyMembershipIndex
     # Each automation's (cron, timezone) and the next time it is due, recomputed when either changes.
     _next_due: dict[str, tuple[tuple[str, str], datetime]] = field(default_factory=dict, init=False)
@@ -293,10 +309,18 @@ class AutomationRunner:
         key: str,
         clock_offset: timedelta,
     ) -> None:
-        agent_name, requester_id = instance
+        agent_name = instance[0]
         posted = False
         try:
-            room_id = await asyncio.to_thread(_room_id, config, self.runtime_paths, instance, automation.room)
+            requester_id = _run_requester(config, instance, automation.room)
+            room_id = await asyncio.to_thread(
+                _room_id,
+                config,
+                self.runtime_paths,
+                agent_name,
+                requester_id,
+                automation.room,
+            )
             if room_id is None and requester_id is not None:
                 # A requester who never got a personal room is a normal state, not a misconfiguration.
                 logger.info(
@@ -309,26 +333,19 @@ class AutomationRunner:
             if room_id is None:
                 logger.warning("Automation has no room to post in", agent=agent_name, automation=automation.name)
                 return
-            # Unresolved membership counts as no, so a run on the requester's behalf waits for a proven grant.
-            if requester_id is not None and not is_sender_allowed_for_agent_reply_in_room(
-                requester_id,
-                agent_name,
-                config,
-                room_id,
-                self.runtime_paths,
-                self.agent_reply_memberships,
-            ):
-                logger.info(
-                    "Automation requester may no longer use the agent; skipped",
+            bot = self.bot_provider(agent_name)
+            if bot is None:
+                logger.warning(
+                    "Automation agent is not running",
                     agent=agent_name,
                     automation=automation.name,
                     requester=requester_id,
                 )
                 return
-            bot = self.bot_provider(agent_name)
-            if bot is None:
-                logger.warning(
-                    "Automation agent is not running",
+            chain = _Chain(key, instance, requester_id, automation, room_id)
+            if not await self._requester_can_run(config, bot, chain):
+                logger.info(
+                    "Automation requester cannot run in this room; skipped",
                     agent=agent_name,
                     automation=automation.name,
                     requester=requester_id,
@@ -342,7 +359,6 @@ class AutomationRunner:
                     requester=requester_id,
                 )
                 return
-            chain = _Chain(key, agent_name, requester_id, automation, room_id)
             try:
                 step = await asyncio.to_thread(_check, config, self.runtime_paths, chain, definition)
             except (OSError, ValueError) as exc:
@@ -370,6 +386,8 @@ class AutomationRunner:
             bot = self.bot_provider(chain.agent_name)
             if pending.ask.then is None or bot is None:
                 return
+            if chain.uses_personal_default and not await self._can_continue_in_personal_room(config, bot, chain):
+                return
             name = chain.settings.name
             try:
                 step = await asyncio.to_thread(pending.ask.then, config, pending.thread_id, timed_out)
@@ -394,6 +412,47 @@ class AutomationRunner:
         finally:
             if not posted:
                 self._release(chain.instance)
+
+    async def _requester_can_run(self, config: Config, bot: AgentBot, chain: _Chain) -> bool:
+        requester_id = chain.requester_id
+        if requester_id is None:
+            return True
+        # Unresolved reply access counts as no, even if both parties are joined to the room.
+        if not is_sender_allowed_for_agent_reply_in_room(
+            requester_id,
+            chain.agent_name,
+            config,
+            chain.room_id,
+            self.runtime_paths,
+            self.agent_reply_memberships,
+        ):
+            return False
+        if not chain.uses_personal_default:
+            return True
+        client = bot.client
+        if (
+            client is None
+            or not is_human_requester_id(requester_id, config, self.runtime_paths)
+            or resolve_human_requester_alias(requester_id, config, self.runtime_paths) != requester_id
+        ):
+            return False
+        # The record pins the room, but neither it nor an explicit reply grant proves current membership.
+        members = await get_room_members(client, chain.room_id)
+        return members is not None and {requester_id, client.user_id} <= members
+
+    async def _can_continue_in_personal_room(self, config: Config, bot: AgentBot, chain: _Chain) -> bool:
+        personal = config.personal_agent_instance(chain.agent_name)
+        if personal is None or personal.user_id != chain.requester_id:
+            return False
+        room_id = await asyncio.to_thread(
+            _room_id,
+            config,
+            self.runtime_paths,
+            chain.agent_name,
+            chain.requester_id,
+            None,
+        )
+        return room_id == chain.room_id and await self._requester_can_run(config, bot, chain)
 
     async def _notify(self, bot: AgentBot, chain: _Chain, thread_id: str | None, text: str) -> None:
         """Post ``text`` as a notice whose mentions no agent acts on, so it starts no run."""
@@ -498,8 +557,8 @@ class AutomationRunner:
         # The prompt owns its thread, or answers in its chain's thread, and the session that goes with it, even for an
         # agent in room thread mode.
         extra_content: dict[str, str | bool] = {PER_FIRE_THREAD_ROOT_KEY: True}
-        # A private instance's message runs as its requester, so the turn resolves their files and applies their access
-        # and budget; a shared agent's runs as MindRoom's internal user, like a todo poke without a human requester.
+        # A requester-bound check's message runs as the same requester, so the turn resolves their files and applies
+        # their access and budget. Otherwise it runs as MindRoom's internal user, like a requester-less todo poke.
         original_sender = chain.requester_id or mindroom_user_id(config, self.runtime_paths)
         if original_sender is not None:
             extra_content[ORIGINAL_SENDER_KEY] = original_sender

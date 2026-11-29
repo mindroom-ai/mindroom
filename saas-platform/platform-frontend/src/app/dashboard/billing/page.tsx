@@ -317,7 +317,7 @@ export default function BillingPage() {
             .filter(([key]) => key !== 'free' && key !== 'enterprise')
             .map(([key, plan]) => {
               const isCurrentPlan = key === activePlanTier
-              const downgrade = isDowngrade(activePlanTier, key)
+              const downgrade = isDowngrade(pricingConfig.plans, activePlanTier, key)
 
               return (
                 <div

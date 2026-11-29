@@ -75,6 +75,22 @@ describe('UpgradePage', () => {
     expect(await screen.findByText(/Selected:/)).toHaveTextContent('Selected: Pro')
   })
 
+  it('offers a new plan from pricing config in the configured upgrade order', async () => {
+    const { byok, hobby, pro } = pricing.plans
+    ;(getPricingConfig as jest.Mock).mockResolvedValue({
+      ...pricing,
+      plans: { byok, hobby, family: { ...plan('Family', false), price_monthly: '$40', max_members: 8, features: ['Up to 8 members'] }, pro },
+    })
+    window.history.pushState({}, '', '/dashboard/billing/upgrade?plan=family')
+    ;(useSubscription as jest.Mock).mockReturnValue({ subscription: { tier: 'hobby', status: 'active', can_run_instances: true, stripe_subscription_ended: false }, loading: false })
+
+    render(<UpgradePage />)
+
+    expect(await screen.findByText(/Selected:/)).toHaveTextContent('Selected: Family')
+    expect(screen.getAllByRole('heading', { level: 3 }).map(heading => heading.textContent)).toEqual(['Your own keys', 'Hobby', 'Family', 'Pro'])
+    expect(screen.getByText('Up to 8 members')).toBeInTheDocument()
+  })
+
   it('keeps a plan with a billing problem current instead of offering it again', async () => {
     ;(useSubscription as jest.Mock).mockReturnValue({ subscription: { tier: 'hobby', status: 'unpaid', can_run_instances: false, stripe_subscription_ended: false }, loading: false })
 

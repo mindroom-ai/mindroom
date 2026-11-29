@@ -12,6 +12,7 @@ const activeSubscription: Subscription = {
   id: 'sub-active',
   account_id: 'acc-123',
   tier: 'hobby',
+  max_members: 5,
   status: 'active',
   stripe_subscription_id: null,
   stripe_customer_id: null,

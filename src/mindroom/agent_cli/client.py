@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import UUID
 
-from mindroom.agent_cli.json_io import MAX_ENVELOPE_BYTES, canonical_json, read_json
+from mindroom.agent_cli.json_io import MAX_ENVELOPE_BYTES, MAX_RAW_RESULT_BYTES, canonical_json, read_json
 from mindroom.agent_cli.shell_contract import (
     AGENT_CLI_TOKEN_ENV,
     AGENT_CLI_URL_ENV,
@@ -119,6 +119,12 @@ class AgentCliClient:
         if params:
             route = f"{route}?{'&'.join(params)}"
         return self._request(route, timeout=min(timeout, _HTTP_TIMEOUT_SECONDS))
+
+    def call_result(self, call_id: str, *, timeout: float = _HTTP_TIMEOUT_SECONDS) -> object:
+        """Fetch the full JSON value of a referenced result in this command window."""
+        with self._response(f"/api/agent-cli/calls/{UUID(call_id)}/result", timeout=timeout) as response:
+            payload = response.read(MAX_RAW_RESULT_BYTES + 1)
+        return read_json(payload, max_bytes=MAX_RAW_RESULT_BYTES)
 
     def cancel(self, call_id: str, *, timeout: float = _CANCEL_TIMEOUT_SECONDS) -> dict[str, object]:
         """Idempotently cancel one canonical call ID."""

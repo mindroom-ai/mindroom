@@ -107,11 +107,19 @@ matrixRegistrationSharedSecret: ""
 # Per-instance key the platform uses to sign dashboard login tickets for this instance.
 # With instanceSecrets.create=false, the provisioner writes platform_sso_secret into the existing instance Secret.
 platformSsoSecret: ""
+# Hosted deployments must pre-apply the instance Secret with mindroom_api_key,
+# set instanceSecrets.create=false and enable this flag. Never pass real hosted keys through Helm.
+operatorApiKeyEnabled: false
+# For standalone deployments or template rendering only. A nonblank value also enables this mode
+# and is required when the mode is enabled and instanceSecrets.create=true. Helm stores the value
+# in its release metadata on install or upgrade.
+operatorApiKey: ""
 
 # Supabase (shared auth). Tenant workloads get only the public anon key, never the service-role key.
 supabaseUrl: ""
 supabaseAnonKey: ""
-# Without Supabase, the primary gets a generated MINDROOM_API_KEY because sidecar tool code can reach its API on localhost.
+# Without Supabase or operator API-key mode, the primary gets a generated MINDROOM_API_KEY
+# because sidecar tool code can reach its API on localhost.
 # Set true only when other API auth is configured.
 allowUnauthenticatedPrimary: false
 

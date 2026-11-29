@@ -703,11 +703,9 @@ def login_redirect_for_request(request: Request, *, next_path: str | None = None
     auth_settings = _request_auth_state(request).settings
     if auth_settings.trusted_upstream.enabled:
         return None
-    if (
-        _platform_auth_credentials(auth_settings) is not None
-        and auth_settings.platform_sso_url
-        and auth_settings.platform_sso_secret
-    ):
+    if _platform_auth_credentials(auth_settings) is not None:
+        if not (auth_settings.platform_sso_url and auth_settings.platform_sso_secret):
+            return None
         redirect_to = quote(_platform_redirect_target(request, auth_settings, next_path), safe="")
         return RedirectResponse(f"{auth_settings.platform_sso_url}?redirect_to={redirect_to}")
     if auth_settings.mindroom_api_key:
@@ -1217,8 +1215,9 @@ def _standalone_auth_cookie(request: Request) -> str:
 @router.post("/api/auth/session", include_in_schema=False)
 async def create_auth_session(request: Request, payload: _AuthSessionRequest, response: Response) -> dict[str, bool]:
     """Set a same-origin cookie for standalone dashboard auth."""
-    mindroom_api_key = _request_auth_state(request).settings.mindroom_api_key
-    if not mindroom_api_key:
+    auth_state = _request_auth_state(request)
+    mindroom_api_key = auth_state.settings.mindroom_api_key
+    if auth_state.supabase_auth is not None or not mindroom_api_key:
         raise HTTPException(status_code=404, detail="Dashboard auth is not enabled")
 
     if not _api_key_matches(payload.api_key, mindroom_api_key):
@@ -1293,7 +1292,7 @@ async def complete_platform_sso(request: Request, ticket: str, next: str = "/") 
 async def standalone_login(request: Request, next: str = "/") -> Response:  # noqa: A002
     """Render the standalone dashboard login form when API-key auth is enabled."""
     auth_state = _request_auth_state(request)
-    if not auth_state.settings.mindroom_api_key:
+    if auth_state.supabase_auth is not None or not auth_state.settings.mindroom_api_key:
         raise HTTPException(status_code=404, detail="Not found")
 
     next_path = sanitize_next_path(next)

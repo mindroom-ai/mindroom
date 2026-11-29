@@ -8,12 +8,11 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-
 import yaml
+
 from backend.openrouter import CreatedOpenRouterKey
 from backend.routes.instances import _background_sync_instance_status
 from backend.services import provisioner_service
-
 from tests.fake_supabase import FakeSupabase
 
 _REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
@@ -77,9 +76,9 @@ class TestHelmArgsAssembly:
         assert "matrixOidc.enabled=true" in set_pairs
         assert "matrixOidc.issuer=https://api.mindroom.test/matrix-oidc" in set_pairs
         assert "matrixOidc.clientId=mindroom-matrix" in set_pairs
-        assert "roomDefaults.joinPolicy=public" in set_pairs
+        assert "roomDefaults.joinPolicy=public" not in set_pairs
         assert "roomDefaults.listed=false" in set_pairs
-        assert set_string_pairs[0] == "matrixAutoJoinRoomKeys[0]=personal"
+        assert set_string_pairs[0] == "matrixAutoJoinRoomKeys[0]=lobby"
         assert len(set_string_pairs) == len(provisioner_service._HOSTED_MATRIX_AUTO_JOIN_ROOM_KEYS)
 
     def test_matrix_oidc_helm_args_normalize_enabled_flag_for_chart(self):

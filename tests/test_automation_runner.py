@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -27,7 +27,9 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.automations import DreamingAutomation, PluginAutomation, PromptCurationAutomation
 from mindroom.config.main import Config
 from mindroom.config.models import RouterConfig
+from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentRosterEntry
 from mindroom.config.plugin import PluginEntryConfig
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import (
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
@@ -43,6 +45,7 @@ from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.thread_tags import ThreadTagsError
 from mindroom.token_counting import families
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
+from tests.access_schema_support import joined_members_response
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, delivered_matrix_side_effect
 from tests.fakes.token_counter import fake_token_counter
 from tests.identity_helpers import persist_entity_accounts
@@ -888,6 +891,183 @@ ALICE = "@alice:example.test"
 BOB = "@bob:example.test"
 ALICE_ROOM = "!alice-personal:example.test"
 BOB_ROOM = "!bob-personal:example.test"
+
+GENERATED_AGENT = "alice_assistant"
+LOBBY = "!lobby:example.test"
+
+
+def _generated_setup(tmp_path: Path) -> tuple[Config, RuntimePaths, AutomationRunner, _Bot]:
+    """Expand an owner-bound agent with per-user workers and a personal room instead of static rooms."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
+    config = validate_config_with_runtime(
+        {
+            "models": {"default": {"provider": "openai", "id": "test"}},
+            "rooms": {"lobby": {}},
+            "personal_agents": {
+                "assistant": {
+                    "agent": {
+                        "display_name": "Alice's Assistant",
+                        "memory_backend": "file",
+                        "worker_scope": "user",
+                        "automations": ["prompt_curation", "dreaming"],
+                        "rooms": [],
+                    },
+                },
+            },
+            "personal_rooms": {"agent": "assistant", "onboarding_rooms": ["lobby"]},
+        },
+        paths,
+        roster=PersonalAgentRoster(
+            entries=[
+                PersonalAgentRosterEntry(
+                    template="assistant",
+                    user_id=ALICE,
+                    username="alice",
+                    agent_name=GENERATED_AGENT,
+                    matrix_username=None,
+                    user_display_name="Alice",
+                    source_room_id=LOBBY,
+                ),
+            ],
+        ),
+    )
+    for requester, room_id in ((ALICE, ALICE_ROOM), (BOB, BOB_ROOM)):
+        write_personal_room(
+            personal_room_record_path(paths, GENERATED_AGENT, requester),
+            PersonalRoomRecord(
+                user_id=requester,
+                alias=f"#{room_id.removeprefix('!')}",
+                source_room_id=LOBBY,
+                room_id=room_id,
+            ),
+        )
+    bot = _Bot()
+    bot.client.user_id = f"@mindroom_{GENERATED_AGENT}:example.test"
+    bot.client.joined_members = AsyncMock(return_value=joined_members_response(ALICE_ROOM, ALICE, bot.client.user_id))
+    runner = AutomationRunner(
+        runtime_paths=paths,
+        config_provider=lambda: config,
+        bot_provider=lambda name: cast("AgentBot", bot) if name == GENERATED_AGENT else None,
+        definition_provider=_provider(),
+        agent_reply_memberships=AgentReplyMembershipIndex(),
+    )
+    return config, paths, runner, bot
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize(
+    "entry",
+    [PromptCurationAutomation(trigger_tokens=1_000), DreamingAutomation()],
+    ids=["prompt_curation", "dreaming"],
+)
+async def test_generated_automation_checks_and_posts_as_owner_in_their_recorded_room(
+    tmp_path: Path,
+    entry: Automation,
+) -> None:
+    """Both built-ins inspect the owner's agent workspace and dispatch under the same requester identity."""
+    config, paths, runner, bot = _generated_setup(tmp_path)
+    config.agents[GENERATED_AGENT].automations = [entry]
+    identity = build_requester_execution_identity(agent_name=GENERATED_AGENT, runtime_paths=paths, requester_id=ALICE)
+    runtime = resolve_agent_runtime(GENERATED_AGENT, config, paths, identity, create=True)
+    root = runtime.workspace.file_memory_path
+    assert root is not None
+    (root / "MEMORY.md").write_text(MEMORY, encoding="utf-8")
+    (root / "memory").mkdir(exist_ok=True)
+    yesterday = datetime.now(UTC).date() - timedelta(days=1)
+    (root / "memory" / f"{yesterday}.md").write_text("# Yesterday\n- A new observation.\n", encoding="utf-8")
+    seen: list[AutomationContext] = []
+    definition = runner.definition_provider(entry.name)
+    assert definition is not None
+
+    def check(ctx: AutomationContext) -> Ask | None:
+        seen.append(ctx)
+        return definition.check(ctx)
+
+    runner.definition_provider = lambda _name: replace(definition, check=check)
+
+    await _tick(runner, NOON)
+    await _tick(runner, DAY_LATER)
+
+    (ctx,) = seen
+    assert (ctx.requester_id, ctx.execution_identity, ctx.workspace) == (ALICE, identity, root)
+    assert runtime.execution.execution_scope == "user"
+    assert ctx.state_dir == automations_tracking_root(paths) / GENERATED_AGENT
+    (prompt,) = bot.sent
+    assert prompt["room_id"] == ALICE_ROOM
+    assert prompt["source_hook"] == f"automation/{entry.name}"
+    assert prompt["trigger_dispatch"] is True
+    assert prompt["extra_content"] == {ORIGINAL_SENDER_KEY: ALICE, PER_FIRE_THREAD_ROOT_KEY: True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("gate", ["no_record", "not_joined", "access_revoked", "owner_aliased"])
+async def test_generated_automation_does_not_check_or_fall_back_when_owner_cannot_run(
+    tmp_path: Path,
+    gate: str,
+) -> None:
+    """A different requester or the onboarding room cannot stand in for the owner and their room."""
+    config, paths, runner, bot = _generated_setup(tmp_path)
+    if gate == "no_record":
+        personal_room_record_path(paths, GENERATED_AGENT, ALICE).unlink()
+        config.agents[GENERATED_AGENT].access.users.append(BOB)
+    elif gate == "not_joined":
+        bot.client.joined_members.return_value = joined_members_response(ALICE_ROOM, BOB, bot.client.user_id)
+    elif gate == "access_revoked":
+        config.agents[GENERATED_AGENT].access.users = [BOB]
+    else:
+        config.authorization.aliases = {BOB: [ALICE]}
+        config.agents[GENERATED_AGENT].access.users.append(BOB)
+    checks = MagicMock(return_value=Ask("Do the work", new_thread=True))
+    _use_check(runner, checks)
+
+    await _tick(runner, NOON)
+    await _tick(runner, DAY_LATER)
+
+    checks.assert_not_called()
+    assert bot.sent == []
+    assert not runner._active
+    if gate != "not_joined":
+        bot.client.joined_members.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_generated_automation_chain_stops_if_its_owner_leaves(tmp_path: Path) -> None:
+    """Following an earlier prompt does not grant authority to act on behalf of a departed owner."""
+    _config, _paths, runner, bot = _generated_setup(tmp_path)
+    follow_up = MagicMock(return_value=Ask("Do the next step", new_thread=False))
+    _use_check(runner, lambda _ctx: Ask("Do the work", new_thread=True, then=follow_up))
+    await _tick(runner, NOON)
+    await _tick(runner, DAY_LATER)
+    assert [m["room_id"] for m in bot.sent] == [ALICE_ROOM]
+
+    bot.client.joined_members.return_value = joined_members_response(ALICE_ROOM, bot.client.user_id)
+    runner.response_finished(["$event1"])
+    assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
+
+    follow_up.assert_not_called()
+    assert [m["room_id"] for m in bot.sent] == [ALICE_ROOM]
+    assert not runner._active
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit_room", [True, False])
+async def test_generated_automation_keeps_configured_room_precedence(tmp_path: Path, explicit_room: bool) -> None:
+    """A configured automation or agent room retains the normal behavior even for a generated agent."""
+    config, _paths, runner, bot = _generated_setup(tmp_path)
+    agent = config.agents[GENERATED_AGENT]
+    agent.automations = [PromptCurationAutomation(room=ROOM if explicit_room else None)]
+    agent.rooms = [] if explicit_room else [ROOM]
+    _use_check(runner, lambda _ctx: Ask("Do the work", new_thread=True))
+
+    await _tick(runner, NOON)
+    await _tick(runner, DAY_LATER)
+
+    (prompt,) = bot.sent
+    assert prompt["room_id"] == ROOM
+    assert ORIGINAL_SENDER_KEY not in prompt["extra_content"]
+    bot.client.joined_members.assert_not_awaited()
 
 
 def _private_setup(

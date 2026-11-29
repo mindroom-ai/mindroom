@@ -120,6 +120,113 @@ spec:
           capabilities:
             drop:
               - ALL
+      # LEGACY_COMPAT: hosted tenants with a static #personal room
+      # Legacy format: pre-multi-user config.yaml on the tenant PVC defined #personal, often with public joins
+      # inherited from room_defaults. The PVC config survives changes to the chart seed.
+      # Last legacy release: v2026.11.724 seeded a static #personal; the unreleased multi-user seed uses
+      # personal_agents and personal_rooms to create per-user rooms, with no static #personal.
+      # Handling: on an unmarked PVC with a config, switch public defaults to invite, remove a public override
+      # on #personal, and add #lobby if missing. With no config, mark the PVC and leave seeding to the primary.
+      # Coverage: tests/test_helm_instance_worker_isolation.py::test_instance_chart_migrates_hosted_personal_room_once,
+      # tests/test_helm_instance_worker_isolation.py::test_hosted_personal_migration_leaves_missing_or_unchanged_configs_alone.
+      - name: migrate-hosted-personal-room
+        image: {{ .Values.mindroom_image | default "ghcr.io/mindroom-ai/mindroom:latest" }}
+        imagePullPolicy: {{ .Values.mindroom_image_pull_policy | default "Always" }}
+        command: ["/app/.venv/bin/python", "-c"]
+        args:
+        - |
+          import os
+          import stat
+          import sys
+          from pathlib import Path
+          from tempfile import NamedTemporaryFile
+
+          import yaml
+
+          class Include:
+              def __init__(self, node): self.node = node
+          class Loader(yaml.SafeLoader): pass
+          class Dumper(yaml.SafeDumper): pass
+
+          # Preserve tagged scalars, sequences and mappings without resolving any includes.
+          def preserve_include(loader, tag, node):
+              return Include(node) if tag.startswith("include") or tag == "expand" else loader.construct_undefined(node)
+
+          Loader.add_multi_constructor("!", preserve_include)
+          Dumper.add_representer(Include, lambda dumper, include: include.node)
+
+          storage = Path(os.environ["STORAGE"])
+          marker = storage / ".hosted-personal-room-private-v1"
+          if marker.exists():
+              raise SystemExit(0)
+
+          path = storage / "config" / "config.yaml"
+          if not path.exists():
+              # The primary will seed the config with per-user rooms instead of a static #personal.
+              marker.touch()
+              raise SystemExit(0)
+          try:
+              config = yaml.load(path.read_text(encoding="utf-8"), Loader=Loader)
+          except Exception as exc:
+              print(f"Warning: hosted personal-room migration skipped: could not load config.yaml ({type(exc).__name__})", file=sys.stderr)
+              sys.exit(0)
+          if not isinstance(config, dict):
+              raise SystemExit(0)
+
+          changed = False
+          defaults = config.get("room_defaults")
+          if isinstance(defaults, dict) and defaults.get("join_policy") == "public":
+              config["room_defaults"] = {**defaults, "join_policy": "invite"}
+              changed = True
+
+          rooms = config.get("rooms")
+          if isinstance(rooms, Include) or isinstance(defaults, Include) or (
+              isinstance(rooms, dict) and isinstance(rooms.get("personal"), Include)
+          ):
+              print("Warning: hosted personal-room migration skipped: room policy is in an included file", file=sys.stderr)
+              sys.exit(0)
+          rooms = dict(rooms) if isinstance(rooms, dict) else {}
+          personal = rooms.get("personal")
+          if isinstance(personal, dict) and personal.get("join_policy") == "public":
+              rooms["personal"] = dict(personal)
+              del rooms["personal"]["join_policy"]
+              changed = True
+          if "lobby" not in rooms:
+              rooms["lobby"] = {
+                  "description": "Shared room for everyone on this MindRoom instance",
+                  "join_policy": "public",
+                  "listed": False,
+                  "invite_users": [],
+              }
+              changed = True
+
+          if changed:
+              config["rooms"] = rooms
+              try:
+                  rendered = yaml.dump(config, Dumper=Dumper, sort_keys=False, allow_unicode=True)
+              except Exception as exc:
+                  print(f"Warning: hosted personal-room migration skipped: could not serialize config.yaml ({type(exc).__name__})", file=sys.stderr)
+                  sys.exit(0)
+              temp = NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False)
+              try:
+                  with temp:
+                      temp.write(rendered)
+                  os.chmod(temp.name, stat.S_IMODE(os.stat(path).st_mode))
+                  os.replace(temp.name, path)
+              finally:
+                  Path(temp.name).unlink(missing_ok=True)
+          marker.touch()
+        env:
+        - name: STORAGE
+          value: {{ .Values.storagePath | quote }}
+        volumeMounts:
+        - name: storage
+          mountPath: {{ .Values.storagePath }}
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+              - ALL
       # Create the sandbox runner's storage subPaths as the runtime user; kubelet would create missing ones as root.
       - name: prepare-sandbox-runner-storage
         image: {{ .Values.mindroom_image | default "ghcr.io/mindroom-ai/mindroom:latest" }}
@@ -212,7 +319,13 @@ spec:
             secretKeyRef:
               name: {{ $instanceSecretName }}
               key: credentials_encryption_key
-        {{- if and (not .Values.allowUnauthenticatedPrimary) (not (and .Values.supabaseUrl .Values.supabaseAnonKey)) }}
+        {{- if eq (include "mindroom.operatorApiKeyEnabled" .Values) "true" }}
+        - name: MINDROOM_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ $instanceSecretName }}
+              key: mindroom_api_key
+        {{- else if and (not .Values.allowUnauthenticatedPrimary) (not (and .Values.supabaseUrl .Values.supabaseAnonKey)) }}
         # The sandbox-runner sidecar shares this pod's network, so the otherwise unauthenticated API requires a key.
         - name: MINDROOM_API_KEY
           valueFrom:

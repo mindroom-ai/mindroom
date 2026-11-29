@@ -3,13 +3,15 @@
 import base64
 import inspect
 import json
+from functools import partial
 from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 
+import httpx
 import pytest
-from backend.openrouter import CreatedOpenRouterKey, OpenRouterError
-from backend.services import provisioner_service
 from fastapi.testclient import TestClient
 
+from backend.openrouter import CreatedOpenRouterKey, OpenRouterError
+from backend.services import provisioner_service
 from tests.fake_supabase import FakeSupabase
 
 
@@ -37,6 +39,25 @@ def _assert_helm_uses_external_instance_secret(helm_args: list[str]) -> None:
 
 
 _OWNER_ACCOUNT_ID = "11111111-1111-4111-8111-111111111111"
+_PUBLIC_LOBBY = {"configured": True, "exists": True, "join_rule": "public"}
+_ABSENT_PERSONAL = {"configured": False, "exists": False}
+
+
+def _room_policy_response(rooms_ready: bool, _request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "rooms": {
+                "lobby": _PUBLIC_LOBBY,
+                "personal": {
+                    "configured": False,
+                    "exists": True,
+                    "join_rule": "invite" if rooms_ready else "public",
+                    "history_visibility": None,
+                },
+            }
+        },
+    )
 
 
 def _mock_owner_account_tables(mock_supabase: MagicMock) -> MagicMock:
@@ -48,7 +69,12 @@ def _mock_owner_account_tables(mock_supabase: MagicMock) -> MagicMock:
     accounts_table.select.return_value.eq.return_value.limit.return_value.execute.return_value = Mock(
         data=[{"email": "Owner.User+Test@example.com"}]
     )
-    tables = {"accounts": accounts_table, "instances": instances_table, "subscriptions": MagicMock()}
+    tables = {
+        "accounts": accounts_table,
+        "instances": instances_table,
+        "subscriptions": MagicMock(),
+        "instance_members": FakeSupabase().table("instance_members"),
+    }
     mock_supabase.table.side_effect = tables.__getitem__
     return accounts_table
 
@@ -64,18 +90,10 @@ def _applied_instance_secret_data(apply_secret: AsyncMock) -> dict[str, str]:
     return bound.arguments["secret_data"]
 
 
-def test_owner_matrix_user_id_from_email_escapes_what_matrix_localparts_forbid() -> None:
+def test_matrix_localpart_from_email_escapes_what_matrix_localparts_forbid() -> None:
     """Hosted owner MXIDs lowercase the email localpart and escape characters Matrix forbids or reserves."""
-    from backend.services.provisioner_service import _owner_matrix_user_id_from_email
-
-    assert (
-        _owner_matrix_user_id_from_email("Owner.User+Test@Example.COM", instance_id="42", base_domain="mindroom.chat")
-        == "@owner.user+test:42.mindroom.chat"
-    )
-    assert (
-        _owner_matrix_user_id_from_email("_Owner=Test@example.com", instance_id="42", base_domain="mindroom.chat")
-        == "@=5fowner=3dtest:42.mindroom.chat"
-    )
+    assert provisioner_service.matrix_localpart_from_email("Owner.User+Test@Example.COM") == "owner.user+test"
+    assert provisioner_service.matrix_localpart_from_email("_Owner=Test@example.com") == "=5fowner=3dtest"
 
 
 @pytest.mark.parametrize("stored_limit", ["not-a-number", object()])
@@ -401,6 +419,7 @@ class TestProvisionerEndpoints:
             "matrix_oidc_client_secret",
             "matrix_registration_shared_secret",
             "platform_sso_secret",
+            "mindroom_api_key",
         }
         assert len(bytes.fromhex(secret_data["sandbox_proxy_token"])) == 32
 
@@ -639,6 +658,7 @@ class TestProvisionerEndpoints:
     ):
         """Provisioning should authorize the platform owner inside the hosted Matrix tenant."""
         _mock_owner_account_tables(mock_supabase)
+        mock_wait_for_deployment.return_value = False
 
         with patch.multiple(
             "backend.services.provisioner_service",
@@ -656,9 +676,9 @@ class TestProvisionerEndpoints:
         helm_args = mock_helm.call_args.args[0]
         set_args = _helm_args(helm_args, "--set")
         set_string_args = _helm_args(helm_args, "--set-string")
-        assert set_args["roomDefaults.joinPolicy"] == "public"
+        assert "roomDefaults.joinPolicy" not in set_args
         assert set_args["roomDefaults.listed"] == "false"
-        assert set_string_args["matrixAutoJoinRoomKeys[0]"] == "personal"
+        assert set_string_args["matrixAutoJoinRoomKeys[0]"] == "lobby"
         assert "matrixAutoJoinRoomKeys[1]" not in set_string_args
         assert set_string_args["administrators[0]"] == "@owner.user+test:123.mindroom.test"
         assert set_string_args["roomDefaults.inviteUsers[0]"] == "@owner.user+test:123.mindroom.test"
@@ -726,43 +746,77 @@ class TestProvisionerEndpoints:
         _assert_helm_uses_external_instance_secret(helm_args)
         assert any(call_.args[0][:2] == ["apply", "-f"] for call_ in mock_kubectl.call_args_list)
 
-    def test_provision_keep_stopped_redeploys_without_starting(
+    @pytest.mark.parametrize(("oidc_enabled", "rooms_ready"), [("true", False), ("true", True), ("false", True)])
+    def test_provision_keep_stopped_checks_rooms_on_first_start(
         self,
         client: TestClient,
-        mock_supabase: MagicMock,
         mock_kubectl: AsyncMock,
         mock_helm: AsyncMock,
         mock_wait_for_deployment: AsyncMock,
+        mock_check_deployment: AsyncMock,
         valid_auth_header: dict,
         mock_config,
+        oidc_enabled: str,
+        rooms_ready: bool,
     ):
-        """A release redeploys a manually stopped instance onto the current chart and leaves it stopped."""
-        mock_supabase.table().update().eq().execute.return_value = Mock(data=[{"instance_id": "456"}])
-        mock_kubectl.side_effect = _kubectl_without_credentials_encryption_secret
-
-        response = client.post(
-            "/system/provision",
-            json={
-                "subscription_id": "sub_test_123",
-                "account_id": "acc_test_123",
-                "tier": "byok",
-                "instance_id": "456",
-                "keep_stopped": True,
-            },
-            headers=valid_auth_header,
+        """A stopped upgrade cannot enable members until the first start confirms the live room policies."""
+        db = FakeSupabase(
+            {
+                "instances": [{"instance_id": 456, "account_id": _OWNER_ACCOUNT_ID, "status": "stopped"}],
+                "accounts": [{"id": _OWNER_ACCOUNT_ID, "email": "owner@example.com", "status": "active"}],
+            }
         )
+        mock_kubectl.side_effect = _kubectl_without_credentials_encryption_secret
+        ready_request = Mock(side_effect=partial(_room_policy_response, rooms_ready))
+        client_factory = partial(httpx.AsyncClient, transport=httpx.MockTransport(ready_request))
+        with (
+            patch("backend.routes.provisioner.ensure_supabase", return_value=db),
+            patch("backend.services.instances_data.ensure_supabase", return_value=db),
+            patch.object(provisioner_service, "ensure_supabase", return_value=db),
+            patch.object(provisioner_service, "INSTANCE_MATRIX_OIDC_ENABLED", oidc_enabled),
+            patch.object(provisioner_service, "INSTANCE_MATRIX_OIDC_ISSUER", "https://api.example.test/matrix-oidc"),
+            patch.object(provisioner_service, "INSTANCE_MATRIX_OIDC_CLIENT_ID", "mindroom-matrix"),
+            patch.object(provisioner_service, "INSTANCE_MATRIX_OIDC_CLIENT_SECRET", "test-client-secret"),
+            patch.object(provisioner_service.httpx, "AsyncClient", client_factory),
+            patch.object(provisioner_service.anyio, "sleep", AsyncMock()),
+        ):
+            response = client.post(
+                "/system/provision",
+                json={
+                    "subscription_id": "sub_test_123",
+                    "account_id": _OWNER_ACCOUNT_ID,
+                    "tier": "byok",
+                    "instance_id": "456",
+                    "keep_stopped": True,
+                },
+                headers=valid_auth_header,
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["message"] == "Instance redeployed and kept stopped"
+            mock_helm.assert_called_once()
+            scales = [call_.args[0] for call_ in mock_kubectl.call_args_list if call_.args[0][0] == "scale"]
+            assert scales == [
+                ["scale", "deployment/mindroom-456", "--replicas=0"],
+                ["scale", "deployment/tuwunel-456", "--replicas=0"],
+            ]
+            mock_wait_for_deployment.assert_not_called()
+            ready_request.assert_not_called()
+            row = db.row("instances", instance_id=456)
+            assert row["status"] == "stopped"
+            assert row.get("multi_user_ready_at") is None
 
-        assert response.status_code == 200
-        assert response.json()["message"] == "Instance redeployed and kept stopped"
-        mock_helm.assert_called_once()
-        scales = [call_.args[0] for call_ in mock_kubectl.call_args_list if call_.args[0][0] == "scale"]
-        assert scales == [
-            ["scale", "deployment/mindroom-456", "--replicas=0"],
-            ["scale", "deployment/tuwunel-456", "--replicas=0"],
-        ]
-        mock_wait_for_deployment.assert_not_called()
-        updates = [call_.args[0] for call_ in mock_supabase.table().update.call_args_list if call_.args]
-        assert {"status": updates[-1]["status"], "tier": updates[-1]["tier"]} == {"status": "stopped", "tier": "byok"}
+            started = client.post("/system/instances/456/start", headers=valid_auth_header)
+            assert started.status_code == 200, started.text
+            mock_wait_for_deployment.assert_awaited_once()
+            if oidc_enabled == "true":
+                assert ready_request.call_count == (1 if rooms_ready else 5)
+                assert str(ready_request.call_args.args[0].url) == (
+                    f"{row['api_url']}/api/matrix/room-policies?key=lobby&key=personal"
+                )
+            else:
+                ready_request.assert_not_called()
+            assert row["status"] == "running"
+            assert (row.get("multi_user_ready_at") is not None) is (rooms_ready and oidc_enabled == "true")
 
     @pytest.mark.parametrize(
         "opt_in",
@@ -1155,18 +1209,15 @@ class TestProvisionerEndpoints:
         client: TestClient,
         mock_helm: AsyncMock,
         mock_kubectl: AsyncMock,
-        mock_update_status: Mock,
         valid_auth_header: dict,
     ):
         """Uninstall removes the release, volumes, out-of-release Secrets, and the OpenRouter key."""
+        instance = {"instance_id": 123, "status": "running", "openrouter_key_hash": "hash_123"}
+        sb = FakeSupabase({"instances": [instance]})
         with (
-            patch("backend.services.provisioner_service.ensure_supabase", return_value=MagicMock()),
-            patch(
-                "backend.services.provisioner_service.get_instance", return_value={"openrouter_key_hash": "hash_123"}
-            ),
+            patch("backend.deps.supabase", sb),
             patch("backend.services.provisioner_service.OPENROUTER_PROVISIONING_API_KEY", "sk-or-v1-management"),
             patch("backend.services.provisioner_service.delete_openrouter_key") as delete_key,
-            patch("backend.services.provisioner_service.update_instance") as update_instance,
         ):
             response = client.delete("/system/instances/123/uninstall", headers=valid_auth_header)
 
@@ -1206,23 +1257,23 @@ class TestProvisionerEndpoints:
             ]
         )
         delete_key.assert_called_once_with(management_api_key="sk-or-v1-management", key_hash="hash_123")
-        assert update_instance.call_args[0][2]["openrouter_key_hash"] is None
-        mock_update_status.assert_called_with(123, "deprovisioned")
+        assert instance["openrouter_key_hash"] is None
+        assert instance["status"] == "deprovisioned"
 
+    @pytest.mark.usefixtures("mock_kubectl")
     def test_uninstall_instance_already_uninstalled(
         self,
         client: TestClient,
         mock_helm: AsyncMock,
-        mock_update_status: Mock,
         valid_auth_header: dict,
-        stub_uninstall_cleanup: AsyncMock,  # noqa: ARG002
     ):
-        """Test uninstalling an already uninstalled instance."""
+        """Uninstall succeeds when neither the release nor the database row exists."""
         # Setup
         mock_helm.return_value = (1, "", "release not found")
 
         # Make request
-        response = client.delete("/system/instances/123/uninstall", headers=valid_auth_header)
+        with patch("backend.deps.supabase", FakeSupabase()):
+            response = client.delete("/system/instances/123/uninstall", headers=valid_auth_header)
 
         # Verify - should succeed
         assert response.status_code == 200
@@ -1240,6 +1291,28 @@ class TestProvisionerEndpoints:
         # Verify
         assert response.status_code == 500
         assert "Failed to uninstall instance" in response.json()["detail"]
+
+    @pytest.mark.usefixtures("mock_helm", "mock_kubectl")
+    def test_uninstall_roster_cleanup_failure_does_not_mark_deprovisioned(self, client, valid_auth_header):
+        ready_at = "2026-11-28T00:00:00Z"
+        instance = {"instance_id": 123, "status": "running", "multi_user_ready_at": ready_at}
+        sb = FakeSupabase({"instances": [instance]})
+        table = sb.table
+
+        def fail_roster_query(name):
+            if name == "instance_members":
+                assert instance["multi_user_ready_at"] is None
+                msg = "Member cleanup failed"
+                raise RuntimeError(msg)
+            return table(name)
+
+        with patch("backend.deps.supabase", sb), patch.object(sb, "table", fail_roster_query):
+            response = client.delete("/system/instances/123/uninstall", headers=valid_auth_header)
+
+        assert response.status_code == 500
+        assert "Member cleanup failed" in response.json()["detail"]
+        assert instance["status"] == "running"
+        assert instance["multi_user_ready_at"] is None
 
     def test_sync_instances_no_instances(self, client: TestClient, valid_auth_header: dict):
         """Test syncing with no instances."""
@@ -1356,3 +1429,87 @@ async def test_provisioning_recovers_an_unusable_stored_key(missing: str) -> Non
     assert key == "replacement"
     assert created.hash == "new_hash"
     assert operations == (["PATCH", "DELETE", "POST"] if missing == "remote_key" else ["DELETE", "POST"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(
+            httpx.Response(503, json={"rooms": {"lobby": _PUBLIC_LOBBY, "personal": _ABSENT_PERSONAL}}),
+            id="unavailable",
+        ),
+        pytest.param(httpx.Response(200, json={"status": "ready", "multi_user_rooms_ready": True}), id="legacy-ready"),
+        pytest.param(httpx.Response(200, json={"rooms": []}), id="malformed-rooms"),
+        pytest.param(httpx.Response(200, text="not JSON"), id="invalid-json"),
+        pytest.param(
+            httpx.Response(
+                200, json={"rooms": {"lobby": {**_PUBLIC_LOBBY, "exists": 1}, "personal": _ABSENT_PERSONAL}}
+            ),
+            id="lobby-exists-must-be-boolean",
+        ),
+        pytest.param(
+            httpx.Response(
+                200, json={"rooms": {"lobby": _PUBLIC_LOBBY, "personal": {"configured": True, "exists": False}}}
+            ),
+            id="configured-personal-not-created",
+        ),
+        pytest.param(
+            httpx.Response(
+                200,
+                json={
+                    "rooms": {
+                        "lobby": _PUBLIC_LOBBY,
+                        "personal": {
+                            "exists": True,
+                            "join_rule": "invite",
+                            "history_visibility": "world_readable",
+                        },
+                    }
+                },
+            ),
+            id="invite-only-room-with-public-history",
+        ),
+        pytest.param(
+            httpx.Response(
+                200, json={"rooms": {"lobby": _PUBLIC_LOBBY, "personal": {"exists": True, "join_rule": "invite"}}}
+            ),
+            id="missing-history-visibility",
+        ),
+    ],
+)
+async def test_check_instance_multi_user_rooms_ready_fails_closed(response):
+    client_factory = partial(httpx.AsyncClient, transport=httpx.MockTransport(lambda request: response))
+    with (
+        patch.object(provisioner_service, "INSTANCE_CREDENTIALS_ENCRYPTION_SECRET", "test-root"),
+        patch.object(provisioner_service.httpx, "AsyncClient", client_factory),
+    ):
+        assert not await provisioner_service.check_instance_multi_user_rooms_ready(
+            "456", "https://456.api.example.test"
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("oidc_enabled", "rooms_ready"), [("true", False), ("true", True), ("false", True)])
+async def test_sync_only_stamps_running_instance_with_oidc_and_live_rooms_ready(oidc_enabled, rooms_ready):
+    row = {"instance_id": 456, "api_url": "https://456.api.example.test", "status": "running"}
+    sb = FakeSupabase({"instances": [row]})
+    deployment = {"spec": {"replicas": 1}, "status": {"readyReplicas": 1, "availableReplicas": 1, "updatedReplicas": 1}}
+    ready_request = Mock(side_effect=partial(_room_policy_response, rooms_ready))
+    client_factory = partial(httpx.AsyncClient, transport=httpx.MockTransport(ready_request))
+    with (
+        patch.object(provisioner_service, "get_deployment", return_value=deployment),
+        patch.object(provisioner_service, "INSTANCE_CREDENTIALS_ENCRYPTION_SECRET", "test-root"),
+        patch.object(provisioner_service, "INSTANCE_MATRIX_OIDC_ENABLED", oidc_enabled),
+        patch.object(provisioner_service.httpx, "AsyncClient", client_factory),
+    ):
+        assert await provisioner_service.sync_instance_status(sb, 456, "running") is None
+        operator_key = provisioner_service._stable_instance_secret("operator-api-key", "456")
+    if oidc_enabled == "true":
+        ready_request.assert_called_once()
+        request = ready_request.call_args.args[0]
+        assert str(request.url) == f"{row['api_url']}/api/matrix/room-policies?key=lobby&key=personal"
+        assert request.headers["Authorization"] == f"Bearer {operator_key}"
+    else:
+        ready_request.assert_not_called()
+    assert (row.get("multi_user_ready_at") is not None) is (rooms_ready and oidc_enabled == "true")

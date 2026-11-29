@@ -20,10 +20,11 @@ function leavesPlatformOrigin(target: string): boolean {
 /** Restrict post-auth redirects to local paths or HTTPS URLs on the platform's app and API hosts. */
 export function sanitizePostAuthRedirect(
   target: string | null | undefined,
-  platformDomain = ''
+  platformDomain = '',
+  fallback = DEFAULT_REDIRECT,
 ): string {
-  if (!target || leavesPlatformOrigin(target)) {
-    return DEFAULT_REDIRECT
+  if (typeof target !== 'string' || !target || leavesPlatformOrigin(target)) {
+    return fallback
   }
 
   if (target.startsWith('/')) {
@@ -41,8 +42,17 @@ export function sanitizePostAuthRedirect(
       return url.toString()
     }
   } catch {
-    return DEFAULT_REDIRECT
+    return fallback
   }
 
-  return DEFAULT_REDIRECT
+  return fallback
+}
+
+/** Keep only a valid continuation on links between the login and signup pages. */
+export function authPageRedirect(target: string | undefined, platformDomain: string) {
+  const allowed = sanitizePostAuthRedirect(target, platformDomain, '')
+  return {
+    nextTarget: allowed || DEFAULT_REDIRECT,
+    switchQuery: allowed ? `?redirect_to=${encodeURIComponent(allowed)}` : '',
+  }
 }

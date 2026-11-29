@@ -35,6 +35,7 @@ from mindroom.matrix.room_member_joins import (
 )
 from mindroom.matrix.room_thread_mode import reconcile_room_thread_mode
 from mindroom.matrix.state_failures import StateFailure, state_failure
+from mindroom.orchestration.rooms import invite_configured_user_to_managed_rooms
 from mindroom.room_settings import on_thread_mode_change
 
 if TYPE_CHECKING:
@@ -403,6 +404,24 @@ class StewardDuties:
                     name="owner_welcome_refresh",
                     owner=self.deps.runtime,
                 )
+        elif (
+            self._is_owner
+            and event.membership == "join"
+            and event.prev_membership != "join"
+            and (client := runtime.client) is not None
+            and event.state_key != client.user_id
+        ):
+            create_background_task(
+                invite_configured_user_to_managed_rooms(
+                    client,
+                    runtime.config,
+                    runtime.runtime_paths,
+                    room.room_id,
+                    event.state_key,
+                ),
+                name="owner_join_invites",
+                owner=runtime,
+            )
         if registry.has_hooks(EVENT_ROOM_MEMBER_LEFT):
             leave = room_member_left_from_event(room, event, config=runtime.config, runtime_paths=runtime.runtime_paths)
             if leave is not None:

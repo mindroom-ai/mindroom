@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 from mindroom.agent_cli.client import AgentCliClient, AgentCliRefusedError, AgentCliUnavailableError
 from mindroom.agent_cli.json_io import MAX_ENVELOPE_BYTES, canonical_json, read_json
+from mindroom.agent_cli.ptc_runner import run_python
 from mindroom.script_runs.launch_contract import RUN_ID_ENV
 from mindroom.script_sdk import MindRoomToolCallError, MindRoomTools
 
@@ -116,6 +117,7 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     read.add_argument("--offset", type=int, default=0)
     read.add_argument("--limit", type=int, default=8000)
     _add_workers_run(groups)
+    groups.add_parser("python", help="Run Python with inline MindRoom tool helpers").set_defaults(action=None)
     args = parser.parse_args(argv)
     if args.group == "workers":
         _select_worker_command(parser, args, worker_command)
@@ -736,19 +738,30 @@ def _submit_tool_call(
     return result
 
 
-def _parsed_or_exit_code(argv: list[str] | None) -> argparse.Namespace | int:
+def _parsed_or_exit_code(argv: list[str]) -> argparse.Namespace | int:
     """Return the parsed arguments, or the exit code of a command line that asked for help or is invalid."""
-    raw_argv = sys.argv[1:] if argv is None else argv
     try:
         return parse_arguments(argv)
     except SystemExit as exc:
-        if exc.code and raw_argv[:1] != ["workers"]:
+        if exc.code and argv[:1] != ["workers"]:
             print(canonical_json({"error": "Invalid CLI arguments"}))
         return int(exc.code or 0)
 
 
+def _run_inline_python(argv: list[str]) -> int:
+    if RUN_ID_ENV in os.environ and argv[:1] not in (["-h"], ["--help"]):
+        print("mindroom-agent python: cannot run inside a background script", file=sys.stderr)
+        return 2
+    return run_python(argv)
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Print one bounded JSON envelope and return the documented exit code."""
+    """Run a local command or print one bounded JSON envelope for a gateway operation."""
+    argv = sys.argv[1:] if argv is None else argv
+    # Python's source and everything after it belong to Python, not argparse.
+    if argv[:1] == ["python"]:
+        return _run_inline_python(argv[1:])
+
     call_id: str | None = None
 
     def remember_call_id(claimed: str) -> None:

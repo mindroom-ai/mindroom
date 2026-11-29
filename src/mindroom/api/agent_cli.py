@@ -6,6 +6,7 @@ __all__ = [
     "bind_agent_cli_registry",
     "cancel_call",
     "get_call",
+    "get_call_result",
     "router",
     "stream_call",
     "submit_operation",
@@ -106,10 +107,26 @@ async def get_call(
     if not math.isfinite(wait) or wait < 0 or (after_progress is not None and after_progress < 0):
         raise HTTPException(status_code=422, detail="Invalid Agent CLI wait duration")
     try:
-        receipt = await owner.get_call(str(UUID(call_id)), wait=wait, after_progress=after_progress)
+        receipt = await owner.get_call(
+            str(UUID(call_id)),
+            wait=wait,
+            after_progress=after_progress,
+            window=request.headers.get(AGENT_CLI_WINDOW_HEADER),
+        )
     except (CliAuthenticationError, ValueError):
         raise HTTPException(status_code=401, detail="Agent CLI authority is unavailable") from None
     return _waited_response(request, receipt)
+
+
+@router.get("/calls/{call_id}/result")
+async def get_call_result(request: Request, call_id: str) -> Response:
+    """Return a complete structured result without the receipt envelope limit."""
+    owner = _owner(request)
+    try:
+        result = owner.get_call_result(str(UUID(call_id)), window=request.headers.get(AGENT_CLI_WINDOW_HEADER))
+    except (CliAuthenticationError, ValueError):
+        raise HTTPException(status_code=401, detail="Agent CLI authority is unavailable") from None
+    return Response(result, media_type="application/json", headers={"Cache-Control": "no-store"})
 
 
 @router.post("/calls/{call_id}/cancel")
@@ -117,7 +134,7 @@ async def cancel_call(request: Request, call_id: str) -> Response:
     """Idempotently cancel one owned call without requiring a free capacity slot."""
     owner = _owner(request)
     try:
-        receipt = await owner.cancel_call(str(UUID(call_id)))
+        receipt = await owner.cancel_call(str(UUID(call_id)), window=request.headers.get(AGENT_CLI_WINDOW_HEADER))
     except (CliAuthenticationError, ValueError):
         raise HTTPException(status_code=401, detail="Agent CLI authority is unavailable") from None
     return _waited_response(request, receipt)

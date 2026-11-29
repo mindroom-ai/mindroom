@@ -14,7 +14,11 @@ from mindroom.constants import (
     subprocess_path_with_prepends,
     workspace_home_identity_env,
 )
-from mindroom.runtime_env_policy import SHELL_NON_INTERACTIVE_ENV_DEFAULTS, strip_authenticated_proxy_env
+from mindroom.runtime_env_policy import (
+    SHELL_NON_INTERACTIVE_ENV_DEFAULTS,
+    sandbox_runner_runtime_state_env,
+    strip_authenticated_proxy_env,
+)
 from mindroom.vendor_telemetry import vendor_telemetry_env_values
 
 if TYPE_CHECKING:
@@ -197,6 +201,7 @@ def shell_subprocess_env(
     process_environ: Mapping[str, str] | None = None,
     interactive: bool = False,
     in_sandbox_request: bool = False,
+    sandbox: bool = False,
 ) -> dict[str, str]:
     """Build the env passed to shell subprocesses.
 
@@ -238,6 +243,10 @@ def shell_subprocess_env(
     else:
         env["PATH"] = path_value
     env.update(vendor_telemetry_env_values())
+    if sandbox:
+        # Keep the runner's state in RuntimePaths for validation, not in the command's environment.
+        runner_state = sandbox_runner_runtime_state_env(env)
+        return {name: value for name, value in env.items() if name not in runner_state}
     return env
 
 

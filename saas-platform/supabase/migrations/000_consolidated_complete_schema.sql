@@ -42,7 +42,7 @@ CREATE TABLE accounts (
     full_name TEXT,
     company_name TEXT,
     stripe_customer_id TEXT UNIQUE,
-    tier TEXT DEFAULT 'free' CHECK (tier IN ('free', 'byok', 'hobby', 'pro', 'enterprise')),
+    tier TEXT DEFAULT 'free' CHECK (tier <> ''),
     is_admin BOOLEAN DEFAULT FALSE,
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended', 'deleted', 'pending_verification')),
 
@@ -78,7 +78,7 @@ CREATE TABLE subscriptions (
     subscription_id TEXT UNIQUE, -- External subscription ID (e.g., from Stripe)
     stripe_subscription_id TEXT UNIQUE,
     stripe_price_id TEXT,
-    tier TEXT NOT NULL DEFAULT 'free' CHECK (tier IN ('free', 'byok', 'hobby', 'pro', 'enterprise')),
+    tier TEXT NOT NULL DEFAULT 'free' CHECK (tier <> ''),
     billing_cycle TEXT CHECK (billing_cycle IN ('monthly', 'yearly')), -- Billing cycle of stripe_price_id
     price_cents INTEGER, -- Amount stripe_price_id bills per billing cycle, in US cents
     status TEXT NOT NULL DEFAULT 'trialing' CHECK (status IN ('trialing', 'active', 'cancelled', 'past_due', 'paused', 'incomplete', 'incomplete_expired', 'unpaid')),
@@ -140,6 +140,7 @@ CREATE TABLE instances (
 
     -- Kubernetes sync tracking
     kubernetes_synced_at TIMESTAMPTZ,
+    multi_user_ready_at TIMESTAMPTZ NULL,
 
     -- Subscription lifecycle (set only when an inactive subscription stops the instance)
     lifecycle_stopped_at TIMESTAMPTZ,
@@ -158,6 +159,35 @@ CREATE INDEX idx_instances_status ON instances(status);
 CREATE INDEX idx_instances_subdomain ON instances(subdomain);
 CREATE INDEX idx_instances_instance_id ON instances(instance_id);
 CREATE INDEX idx_instances_kubernetes_synced_at ON instances(kubernetes_synced_at);
+
+-- ============================================================================
+-- INSTANCE MEMBERS TABLE (service role only)
+-- ============================================================================
+CREATE TABLE instance_members (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    instance_id INTEGER NOT NULL REFERENCES instances(instance_id) ON DELETE CASCADE,
+    account_id UUID NULL REFERENCES accounts(id) ON DELETE SET NULL,
+    invited_email TEXT NOT NULL,
+    matrix_localpart TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('owner', 'member')),
+    status TEXT NOT NULL CHECK (status IN ('invited', 'active', 'revoked')),
+    invited_by UUID NULL REFERENCES accounts(id) ON DELETE SET NULL,
+    invited_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    joined_at TIMESTAMPTZ NULL,
+    revoked_at TIMESTAMPTZ NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (instance_id, matrix_localpart)
+);
+
+CREATE UNIQUE INDEX idx_instance_members_active_email
+    ON instance_members (instance_id, lower(invited_email)) WHERE status IN ('invited', 'active');
+CREATE UNIQUE INDEX idx_instance_members_active_account
+    ON instance_members (instance_id, account_id) WHERE account_id IS NOT NULL AND status IN ('invited', 'active');
+CREATE UNIQUE INDEX idx_instance_members_single_owner
+    ON instance_members (instance_id) WHERE role = 'owner' AND status = 'active';
+CREATE INDEX idx_instance_members_account_id ON instance_members (account_id);
+CREATE INDEX idx_instance_members_lower_email ON instance_members (lower(invited_email));
 
 -- ============================================================================
 -- PAYMENTS TABLE (with tenant isolation)
@@ -265,6 +295,106 @@ CREATE TRIGGER update_subscriptions_updated_at BEFORE UPDATE ON subscriptions
 
 CREATE TRIGGER update_instances_updated_at BEFORE UPDATE ON instances
     FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+
+CREATE TRIGGER update_instance_members_updated_at BEFORE UPDATE ON instance_members
+    FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+
+-- Keep the Matrix localpart of every joined member reserved, without retaining the deleted account's email.
+CREATE OR REPLACE FUNCTION scrub_deleted_account_instance_members()
+RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+DECLARE v_confirmed_email TEXT;
+BEGIN
+    SELECT email INTO v_confirmed_email FROM auth.users WHERE id = OLD.id AND email_confirmed_at IS NOT NULL;
+    IF v_confirmed_email IS NOT NULL AND v_confirmed_email <> '' THEN
+        DELETE FROM public.instance_members
+            WHERE account_id IS NULL AND joined_at IS NULL AND lower(invited_email) = lower(v_confirmed_email);
+    END IF;
+    IF TG_TABLE_SCHEMA = 'auth' THEN
+        RETURN OLD;  -- Bound memberships are scrubbed by the accounts trigger on cascade.
+    END IF;
+    DELETE FROM public.instance_members WHERE account_id = OLD.id AND joined_at IS NULL;
+    UPDATE public.instance_members SET account_id = NULL, invited_email = '', status = 'revoked',
+        revoked_at = COALESCE(revoked_at, NOW()), updated_at = NOW()
+        WHERE account_id = OLD.id AND joined_at IS NOT NULL;
+    RETURN OLD;
+END;
+$$;
+
+REVOKE EXECUTE ON FUNCTION scrub_deleted_account_instance_members() FROM PUBLIC, anon, authenticated;
+CREATE TRIGGER scrub_deleted_account_instance_members BEFORE DELETE ON accounts
+    FOR EACH ROW EXECUTE FUNCTION scrub_deleted_account_instance_members();
+-- A cascaded accounts deletion runs after the auth row is no longer visible.
+CREATE TRIGGER scrub_deleted_account_instance_members BEFORE DELETE ON auth.users
+    FOR EACH ROW EXECUTE FUNCTION scrub_deleted_account_instance_members();
+
+-- Serialize operations that can increase occupied or active seats across API workers.
+-- The API supplies the price config's cap; verify that it still applies to the current tier.
+CREATE OR REPLACE FUNCTION write_instance_member(
+    p_instance_id INTEGER, p_tier TEXT, p_max_members INTEGER, p_member JSONB,
+    p_expected_at TIMESTAMPTZ DEFAULT NULL
+) RETURNS SETOF instance_members
+LANGUAGE plpgsql SET search_path = public AS $$
+DECLARE
+    member instance_members := jsonb_populate_record(NULL::instance_members, p_member);
+    claiming BOOLEAN := member.id IS NOT NULL;
+    email TEXT := lower(btrim(member.invited_email));
+    pending instance_members;
+    prior instance_members;
+BEGIN
+    IF NULLIF(email, '') IS NULL OR (claiming AND member.account_id IS NULL) THEN
+        RETURN;
+    END IF;
+
+    PERFORM 1 FROM instances i JOIN subscriptions s ON s.id = i.subscription_id
+        WHERE i.instance_id = p_instance_id AND i.multi_user_ready_at IS NOT NULL AND s.tier = p_tier
+        FOR NO KEY UPDATE OF i FOR SHARE OF s;
+    IF NOT FOUND THEN
+        RAISE SQLSTATE 'PT403' USING MESSAGE = 'Workspace readiness or plan changed; please try again.';
+    END IF;
+
+    IF claiming THEN
+        SELECT m.* INTO pending FROM instance_members m
+            WHERE m.instance_id = p_instance_id AND m.id = member.id AND m.role = 'member'
+              AND m.status = 'invited' AND m.account_id IS NULL AND m.joined_at IS NULL
+              AND m.invited_at = p_expected_at AND lower(m.invited_email) = email
+            FOR UPDATE;
+        IF NOT FOUND THEN
+            RETURN;
+        END IF;
+    END IF;
+
+    IF p_max_members IS NOT NULL AND (
+        SELECT count(*) FROM instance_members
+        WHERE instance_id = p_instance_id AND (status = 'active' OR (NOT claiming AND status = 'invited'))
+    ) >= p_max_members THEN
+        RAISE SQLSTATE 'PT403' USING MESSAGE = 'This workspace has reached its plan seat limit.';
+    END IF;
+
+    IF NOT claiming THEN
+        RETURN QUERY INSERT INTO instance_members (instance_id, invited_email, matrix_localpart, role, status, invited_by)
+            VALUES (p_instance_id, email, member.matrix_localpart, 'member', 'invited', member.invited_by)
+            RETURNING *;
+        RETURN;
+    END IF;
+
+    -- Tuwunel binds the MXID to the account's subject, not to its email address.
+    SELECT m.* INTO prior FROM instance_members m
+        WHERE m.instance_id = p_instance_id AND m.role = 'member' AND m.status = 'revoked'
+          AND m.account_id = member.account_id AND m.joined_at IS NOT NULL
+        ORDER BY m.joined_at, m.id LIMIT 1 FOR UPDATE;
+    IF FOUND THEN
+        DELETE FROM instance_members WHERE id = pending.id;
+        RETURN QUERY UPDATE instance_members m SET status = 'active', invited_email = email,
+            revoked_at = NULL, updated_at = NOW() WHERE m.id = prior.id RETURNING m.*;
+    ELSE
+        RETURN QUERY UPDATE instance_members m SET account_id = member.account_id, status = 'active',
+            joined_at = NOW() WHERE m.id = pending.id RETURNING m.*;
+    END IF;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION write_instance_member FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION write_instance_member TO service_role;
 
 -- Subdomain default trigger to mirror numeric instance_id
 CREATE OR REPLACE FUNCTION set_subdomain_from_instance_id()
@@ -470,6 +600,7 @@ $$ LANGUAGE plpgsql SECURITY DEFINER;
 ALTER TABLE accounts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE subscriptions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE instances ENABLE ROW LEVEL SECURITY;
+ALTER TABLE instance_members ENABLE ROW LEVEL SECURITY;
 ALTER TABLE payments ENABLE ROW LEVEL SECURITY;
 ALTER TABLE webhook_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE audit_logs ENABLE ROW LEVEL SECURITY;
@@ -579,6 +710,8 @@ GRANT EXECUTE ON FUNCTION hard_delete_account TO service_role;
 GRANT ALL ON TABLE accounts TO service_role;
 GRANT ALL ON TABLE subscriptions TO service_role;
 GRANT ALL ON TABLE instances TO service_role;
+REVOKE ALL ON TABLE instance_members FROM PUBLIC, anon, authenticated;
+GRANT ALL ON TABLE instance_members TO service_role;
 GRANT ALL ON TABLE payments TO service_role;
 GRANT ALL ON TABLE webhook_events TO service_role;
 GRANT ALL ON TABLE audit_logs TO service_role;

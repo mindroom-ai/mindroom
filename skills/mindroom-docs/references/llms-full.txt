@@ -9847,7 +9847,35 @@ Images, audio, and files are handled like ordinary response attachments.
 
 Scripts using `set -e` must handle exit code `3` explicitly.
 After exit code `4`, check the original call ID before retrying, because submitting with a fresh ID may repeat a side effect.
-`workers run` has [exit codes of its own](#run-commands-in-named-workers).
+`python` and `workers run` report the program’s exit status; see [inline Python](#run-inline-python) and [named workers](#run-commands-in-named-workers).
+
+## Run inline Python
+
+Run `mindroom-agent python` inside a minimal-mode Bash command or a standard-mode shell command with CLI access:
+
+```bash
+mindroom-agent python -c 'tool("calculator", "calculate", action="multiply", a=6, b=7)'
+mindroom-agent python - <<'PYTHON'
+[row.get("function", row["toolkit"]) for row in list_tools()]
+PYTHON
+mindroom-agent python report.py --format compact
+```
+
+Use `-c CODE` for a snippet, `-` or no argument to read stdin, or a filename to run a script.
+Arguments after the snippet, `-`, or the filename go to `sys.argv` unchanged.
+Snippets and stdin print a final expression if it is not `None` (as JSON when possible); files print only what the script writes.
+Run `mindroom-agent python --help` for usage.
+[Background scripts](https://docs.mindroom.chat/tools/background-scripts/#calling-agent-tools-from-a-script) already run Python; they use `MindRoomTools` for tool calls.
+[Durable workflows](https://docs.mindroom.chat/tools/workflows/) import `mindroom.workflow` directly.
+
+The runner pre-binds `mindroom.workflow` helpers: `tool`, `shell`, `foreach`, `parallel`, `list_tools`, `search_tools`, and `describe_tool`, plus their result and error types.
+`describe_tool(toolkit, function=None)` returns the tool’s description and input schema; omit `function` for single-function toolkits, including deferred ones.
+`tool` returns structured data for Python to filter without sending the full result to the model.
+`shell` also returns the command’s exit code, including non-zero exits.
+Raw results are limited to 8 MiB per call and 32 MiB retained per turn.
+They are readable only by the shell window that requested them and are discarded when that window closes.
+If a tool runs but its result cannot be delivered, the SDK reports an indeterminate result with the call ID.
+Do not retry blindly.
 
 ## Run commands in named workers
 
@@ -10672,7 +10700,9 @@ The mark is advisory: the run's log says `Large run: <n> agents, about $<project
 A run that started shows one card in its thread: a notice from the run's agent that MindRoom edits as the run goes on.
 A run inside a run has no card; it is a group in the graph of the run around it.
 
-- The card's text is `Workflow "<title>" <status>: <n> done, <n> running, <n> waiting. Stop it with !cancel_job <job id>.`, and the last sentence is left out once the run has ended.
+- The card's text starts with `Workflow "<title>" <status>:` and shows `<n> done`, plus `, <n> running, <n> waiting` while live.
+  If nonzero, the sum of the failed and indeterminate counts appears as `, <m> failed`.
+  `Stop it with !cancel_job <job id>.` follows only for live runs with a job.
 - Its content carries `io.mindroom.workflow_run` with `run`, `job_id`, `requester`, `title`, `status`, `counts`, `usage`, `phases`, `attempt`, `started_at`, `ended_at`, `error` and `large`.
   `counts` has `queued`, `running`, `waiting`, `completed`, `failed`, `indeterminate` and `cached`; a cancelled call counts as failed, and `cached` counts the completed calls whose saved result this attempt reused.
   `usage` is that of [Cost](#cost) plus `projected_cost_usd`: what the run will have cost if every agent still to end costs what a finished turn cost on average.
@@ -10738,7 +10768,7 @@ def main(args):
   Its message names the failures, for example `2 of 5 calls failed: [1] AgentError(failed): ...; [3] KeyError: 'x'`.
   A `PartialFailure` that the script does not catch fails the run.
 - An exception of the script's own code inside a function, such as a `KeyError`, fails only that item, and the run shows it as a failed call of kind `error` where it happened.
-- A run that completed although calls failed says so in the first line of its report: `3 calls failed (n4, n9, n12); workflow_read(action="get", run_id=..., nodes="failed") shows them.`
+- A run that completed although calls failed says so in the first line of its report: `3 calls failed, handled by script (n4, n9, n12); workflow_read(action="get", run_id=..., nodes="failed") shows them.`
 
 On a resume each item is matched by its value, not by its position, so adding, removing, or reordering items reuses the saved calls of the items that stayed.
 Of two equal items the first and the second are told apart by their order.
@@ -29758,6 +29788,29 @@ A plan change or resubscription on another tier always gets that tier's budget a
 Plan changes keep the instance's existing OpenRouter key and its accumulated usage.
 Downgrading never shrinks an instance's storage volumes, so a downgrade from `pro` keeps its larger volumes.
 Each Stripe customer gets a plan's trial only once, so cancelling and checking out again starts a paid subscription.
+
+## Hosted Workspace Members
+
+Your own keys (BYOK) has one seat, Hobby has five, Pro has 20, and Enterprise has no seat limit. The owner and pending invites both count toward the limit.
+
+To share your workspace, open **Dashboard → Instance → Members**, invite someone by email, and send them the copied Chat login link. If invites aren't enabled yet, update or re-provision the instance first.
+Invitees open that link or choose **Open Chat** under **Shared Workspaces** on their platform dashboard. They sign in via Platform OIDC with a platform account whose confirmed email matches the invite. They do not need a paid plan of their own.
+Members start in `#lobby`.
+On workspaces with personal agents, the owner and each invited member automatically get their own private Mind agent and personal room when they join `#lobby`.
+Any existing `#personal` room stays invite-only by default.
+Create a shared room in MindRoom Chat to collaborate.
+Workspace billing and the admin dashboard remain owner-only.
+
+Personal agents have separate rooms, memories, workspaces, and connections, but the instance's shared static sandbox runner can access every agent's files.
+There is no OS or container isolation between members' agents, so code run by one member's agent can read another's files despite that logical separation.
+Invite only members you trust with those files.
+
+If a downgrade leaves more active seats than the new plan allows, MindRoom OIDC sign-ins are blocked for non-owners until the owner removes enough members or upgrades.
+The owner can still sign in via MindRoom OIDC while the subscription is entitled.
+Removing a member immediately blocks future MindRoom OIDC sign-ins, but does not terminate existing Matrix sessions or disable any local Matrix password they set.
+Ban them from shared rooms (including `#lobby`) in MindRoom Chat.
+Kicking alone still lets them rejoin public rooms.
+On workspaces with personal agents, a removed member can still use an existing session to access their private Mind and spend the workspace's model budget until the owner removes or disables personal agents or resets the instance.
 
 ## Account Deletion
 

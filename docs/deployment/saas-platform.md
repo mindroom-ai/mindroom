@@ -157,10 +157,33 @@ Without `TRUSTED_PROXY_CIDRS`, as in the Docker Compose setup, every caller is k
 
 ### Matrix SSO
 
-With `matrixOidc.enabled: "true"` (default `"false"`), instance owners sign into their instance's Matrix server with their platform login.
+With `matrixOidc.enabled: "true"` (default `"false"`), owners and invited members sign into the instance's Matrix server through Platform OIDC.
 Enabling it requires `matrixOidc.clientSecret`, a random shared secret, and `matrixOidc.privateKey`, a PEM-encoded RSA private key such as one from `openssl genrsa 2048`; an external Secret holds them as `matrix_oidc_client_secret` and `matrix_oidc_private_key`.
 `matrixOidc.issuer` defaults to `https://api.{domain}/matrix-oidc`, `matrixOidc.clientId` to `mindroom-matrix`, and `matrixOidc.keyId` to `mindroom-platform`.
 Existing instances pick up the setting when they are re-provisioned, for example with `deploy-release.sh`.
+
+### Hosted multi-user workspaces
+
+`max_members` in `saas-platform/pricing-config.yaml` sets the total number of human seats: Your own keys (`byok`) has 1, Hobby has 5, Pro has 20, and Enterprise is unlimited.
+The owner counts toward the limit, and pending invites reserve seats.
+Keep paid plans in ascending order in the config so the frontend lists them in upgrade order.
+
+Owners invite by email in **Dashboard → Instance → Members** and share the workspace's Chat login link.
+Invitees sign in or create a platform account with the invited email, confirm it, and use Platform OIDC to join Matrix.
+Public Matrix registration and federation stay disabled.
+Billing, instance lifecycle, and the instance admin dashboard remain owner-only.
+
+Fresh hosted instances use `personal_agents` and `personal_rooms`, with `worker_scope: user` on the Mind template.
+The owner and each invited member automatically get their own private Mind agent and personal room when they join `#lobby`.
+The Mind's default Matrix username is `mindroom_{username}_mind`, for example `mindroom_alice_mind`.
+Update or re-provision older instances before inviting members; the migration adds `#lobby` and makes any existing `#personal` room invite-only by default.
+
+After a downgrade, an active seat count above the new limit blocks future MindRoom OIDC sign-ins for non-owners until the owner removes enough members or upgrades.
+Pending invites cannot be claimed once active seats reach the cap.
+Removing a member immediately blocks future MindRoom OIDC sign-ins, but does not terminate existing Matrix sessions or disable any local Matrix password they set.
+Ban them from shared rooms (including `#lobby`) in MindRoom Chat.
+Kicking alone still lets them rejoin public rooms.
+On workspaces with personal agents, a removed member can still use an existing session to access their private Mind and spend the workspace's model budget until the owner removes or disables personal agents or resets the instance.
 
 ## Local Development with Kind
 
@@ -383,6 +406,11 @@ Tenants share the namespace, so their isolation comes from these controls:
   kube-hetzner's nginx addon installs into `nginx` unless its `ingress_target_namespace` is set, so confirm the live namespace with `kubectl get pods -A -l app.kubernetes.io/name=ingress-nginx` and set `provisioner.instanceIngressControllerNamespace` in the platform chart to match; the provisioner passes it to every instance it deploys.
 - Every instance container has an ephemeral-storage limit, and the sandbox runner's workspace `emptyDir` has a 1 GiB size limit (`sandboxRunnerWorkspaceSizeLimit`), so tool code that fills the disk gets only its own pod evicted.
   The matching ephemeral-storage requests stay at 64 MiB, because every tenant's requests count against the node's allocatable ephemeral storage and large ones would leave new tenant pods unschedulable.
+
+Personal agents have separate rooms, memories, workspaces, and connections.
+All agents on an instance share the tenant's single static `sandbox-runner` container, with no OS or container isolation between them.
+The runner mounts every agent's files, so separate workspaces and access controls do not prevent code run by one member's agent from reading another member's agent files.
+Invite only members you trust with those files.
 
 Platform services run in `mindroom-{environment}` namespace.
 The hosted SaaS chart runs a Tuwunel server per tenant, with server names such as `{customer}.mindroom.chat`.

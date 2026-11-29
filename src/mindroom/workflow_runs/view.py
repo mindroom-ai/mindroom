@@ -91,8 +91,13 @@ def _card_text(content: dict[str, Any]) -> str:
     """Return the card as plain text, for a client that does not draw it."""
     counts = content["counts"]
     title = f'Workflow "{content["title"]}"' if content["title"] else "Workflow"
-    numbers = f"{counts['completed']} done, {counts['running']} running, {counts['waiting']} waiting"
-    stop = content["job_id"] and content["status"] not in TERMINAL_RUN_STATES
+    terminal = content["status"] in TERMINAL_RUN_STATES
+    numbers = f"{counts['completed']} done"
+    if not terminal:
+        numbers += f", {counts['running']} running, {counts['waiting']} waiting"
+    if failed := counts.get("failed", 0) + counts.get("indeterminate", 0):
+        numbers += f", {failed} failed"
+    stop = content["job_id"] and not terminal
     return f"{title} {content['status']}: {numbers}." + (
         f" Stop it with !cancel_job {content['job_id']}." if stop else ""
     )

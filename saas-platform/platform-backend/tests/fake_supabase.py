@@ -3,7 +3,7 @@
 Rows are plain dicts per table. Filters compare values as strings, like PostgREST query parameters.
 Embedded many-to-one selects such as ``subscription:subscriptions(*)`` or ``accounts(email)`` resolve through
 ``<table>_id`` columns.
-RPC calls are recorded in ``rpc_calls``, return ``rpc_results[name]`` (default None), and leave the tables alone.
+RPC calls are recorded in ``rpc_calls``; unmodeled RPCs return ``rpc_results[name]`` (default None).
 Deleting an auth user through ``auth.admin`` records it and removes its ``accounts`` row, like the ON DELETE CASCADE.
 A counted select whose range starts past the matching rows fails, like PostgREST's 416 (PGRST103).
 A ``head`` select returns only the count, like PostgREST's HEAD request.
@@ -15,6 +15,7 @@ from __future__ import annotations
 import re
 import uuid
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from postgrest.exceptions import APIError
@@ -59,6 +60,10 @@ class FakeQuery:
         self.action, self.payload = "update", payload
         return self
 
+    def delete(self) -> FakeQuery:
+        self.action = "delete"
+        return self
+
     def insert(self, payload: dict[str, Any]) -> FakeQuery:
         self.action, self.payload = "insert", payload
         return self
@@ -76,6 +81,9 @@ class FakeQuery:
         self.filters.append((f"not.{op}" if self.negate_next else op, column, value))
         self.negate_next = False
         return self
+
+    def filter(self, column: str, operator: str, criteria: str) -> FakeQuery:
+        return self._filter(operator, column, criteria)
 
     def eq(self, column: str, value: Any) -> FakeQuery:  # noqa: ANN401
         return self._filter("eq", column, value)
@@ -129,6 +137,8 @@ class FakeQuery:
         if self.action == "insert":
             assert self.payload is not None
             row = {"id": str(uuid.uuid4()), **self.payload}
+            if self.table_name == "instance_members":
+                row.setdefault("invited_at", datetime.now(UTC).isoformat())
             rows.append(row)
             return FakeResult([dict(row)])
         if self.action == "upsert":
@@ -146,6 +156,9 @@ class FakeQuery:
             assert self.payload is not None
             for row in matched:
                 row.update(self.payload)
+            return FakeResult([dict(row) for row in matched])
+        if self.action == "delete":
+            self.db.tables[self.table_name] = [row for row in rows if not self._matches(row)]
             return FakeResult([dict(row) for row in matched])
         # Sorting by the last key first keeps earlier keys decisive, like ORDER BY a, b.
         for column, desc in reversed(self.order_by):
@@ -175,6 +188,8 @@ def _matches_filter(op: str, current: Any, value: Any) -> bool:  # noqa: ANN401
         return current is not None and current > value
     if op == "in":
         return str(current) in {str(v) for v in value}
+    if op == "imatch":
+        return current is not None and re.search(value, current, re.IGNORECASE) is not None
     assert op == "is"
     return current is None
 
@@ -189,7 +204,88 @@ class FakeRpc:
 
     def execute(self) -> FakeResult:
         self.db.rpc_calls.append((self.name, self.params))
+        if self.name == "write_instance_member":
+            return self._write_instance_member()
         return FakeResult(self.db.rpc_results.get(self.name))
+
+    def _write_instance_member(self) -> FakeResult:
+        instance_id = self.params["p_instance_id"]
+        instance = self.db.row("instances", instance_id=instance_id)
+        subscription = self.db.row("subscriptions", id=instance["subscription_id"])
+        if instance.get("multi_user_ready_at") is None or subscription["tier"] != self.params["p_tier"]:
+            raise APIError({"code": "PT403", "message": "Workspace readiness or plan changed"})
+
+        proposed = self.params["p_member"]
+        table = self.db.table("instance_members")
+        rows = [row for row in self.db.tables.get("instance_members", []) if row["instance_id"] == instance_id]
+        member_id = proposed.get("id")
+        claiming = member_id is not None
+        account_id = proposed.get("account_id")
+        email = (proposed.get("invited_email") or "").strip().lower()
+        if not email or (claiming and account_id is None):
+            return FakeResult([])
+        if claiming:
+            target = next((row for row in rows if row["id"] == member_id), None)
+            if (
+                not target
+                or target["status"] != "invited"
+                or target["role"] != "member"
+                or target.get("account_id") is not None
+                or target.get("joined_at") is not None
+                or target["invited_at"] != self.params["p_expected_at"]
+                or target["invited_email"].lower() != email
+            ):
+                return FakeResult([])
+
+        occupied = {"active"} if claiming else {"active", "invited"}
+        limit = self.params["p_max_members"]
+        if limit is not None and sum(row["status"] in occupied for row in rows) >= limit:
+            raise APIError({"code": "PT403", "message": "This workspace has reached its plan seat limit."})
+
+        if claiming:
+            if any(row["status"] == "active" and row.get("account_id") == account_id for row in rows):
+                raise APIError({"code": "23505", "message": "idx_instance_members_active_account"})
+            now = datetime.now(UTC).isoformat()
+            prior = min(
+                (
+                    row
+                    for row in rows
+                    if row["role"] == "member"
+                    and row["status"] == "revoked"
+                    and row.get("account_id") == account_id
+                    and row.get("joined_at") is not None
+                ),
+                key=lambda row: (row["joined_at"], row["id"]),
+                default=None,
+            )
+            if prior:
+                self.db.table("instance_members").delete().eq("id", member_id).execute()
+                return (
+                    table.update({"status": "active", "invited_email": email, "revoked_at": None, "updated_at": now})
+                    .eq("id", prior["id"])
+                    .execute()
+                )
+            return (
+                table.update({"status": "active", "joined_at": now, "account_id": account_id})
+                .eq("id", member_id)
+                .execute()
+            )
+
+        if any(row["status"] in occupied and row["invited_email"].lower() == email for row in rows):
+            raise APIError({"code": "23505", "message": "idx_instance_members_active_email"})
+        if any(row["matrix_localpart"] == proposed["matrix_localpart"] for row in rows):
+            raise APIError({"code": "23505", "message": "instance_members_instance_id_matrix_localpart_key"})
+        return table.insert(
+            {
+                "instance_id": instance_id,
+                "invited_email": email,
+                "matrix_localpart": proposed["matrix_localpart"],
+                "account_id": None,
+                "invited_by": proposed.get("invited_by"),
+                "role": "member",
+                "status": "invited",
+            }
+        ).execute()
 
 
 @dataclass

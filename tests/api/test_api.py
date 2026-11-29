@@ -1402,6 +1402,46 @@ def test_get_tools(test_client: TestClient) -> None:
     assert shell_tool["agent_override_fields"] == [
         {
             "authored_override": True,
+            "default": "off",
+            "description": (
+                "Run host shell commands inside bubblewrap (Linux) or Seatbelt (macOS). "
+                "Ignored when this agent runs in a worker."
+            ),
+            "env": [],
+            "label": "Local OS Sandbox",
+            "name": "local_sandbox",
+            "options": [
+                {"label": "Off", "value": "off"},
+                {"label": "Read-only", "value": "read_only"},
+                {"label": "Workspace write", "value": "workspace_write"},
+            ],
+            "placeholder": None,
+            "required": False,
+            "type": "select",
+            "validation": None,
+        },
+        {
+            "authored_override": True,
+            "default": "off",
+            "description": (
+                "Network access inside the local OS sandbox. Ignored when this agent runs in a worker; "
+                "broker-only needs egress_credentials and a running broker."
+            ),
+            "env": [],
+            "label": "Local Sandbox Network",
+            "name": "local_sandbox_network",
+            "options": [
+                {"label": "Off", "value": "off"},
+                {"label": "Egress broker only", "value": "broker_only"},
+                {"label": "Full", "value": "full"},
+            ],
+            "placeholder": None,
+            "required": False,
+            "type": "select",
+            "validation": None,
+        },
+        {
+            "authored_override": True,
             "default": None,
             "description": "Extra env var names or glob patterns exposed to shell execution for this agent only.",
             "env": [],
@@ -4809,18 +4849,49 @@ def test_platform_frontend_redirects_to_login_when_cookie_missing(test_client: T
 
 
 @pytest.mark.usefixtures("frontend_dist")
-def test_platform_frontend_skips_sso_redirect_without_instance_secret(test_client: TestClient) -> None:
-    """Without the instance key, a platform redirect would only end in an unusable ticket."""
-    set_platform_auth(
-        valid_tokens=set(),
-        platform_sso_url="https://api.example.com/instance-sso/authorize",
-        platform_sso_secret=None,
+@pytest.mark.parametrize("platform_sso_secret", [None, PLATFORM_SSO_SECRET])
+def test_platform_operator_key_does_not_enable_browser_login(
+    test_client: TestClient,
+    temp_config_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    platform_sso_secret: str | None,
+) -> None:
+    """A hosted operator key is a probe credential, never a dashboard login."""
+    runtime_paths = constants.resolve_primary_runtime_paths(
+        config_path=temp_config_file,
+        process_env={
+            "MINDROOM_API_KEY": "test-key",
+            "SUPABASE_URL": "https://supabase.example.test",
+            "SUPABASE_ANON_KEY": "anon-key",
+            "MINDROOM_PLATFORM_SSO_URL": "https://api.example.com/instance-sso/authorize",
+            **({"MINDROOM_PLATFORM_SSO_SECRET": platform_sso_secret} if platform_sso_secret else {}),
+        },
     )
+    main.initialize_api_app(test_client.app, runtime_paths)
+    monkeypatch.setattr(auth, "_init_supabase_auth", MagicMock(return_value=MagicMock()))
 
-    response = test_client.get("/agents", follow_redirects=False)
-
-    assert response.status_code == 401
-    assert "location" not in response.headers
+    dashboard = test_client.get("/agents", follow_redirects=False)
+    if platform_sso_secret is None:
+        assert dashboard.status_code == 401
+        assert "location" not in dashboard.headers
+    else:
+        assert dashboard.status_code == 307
+        assert dashboard.headers["location"].startswith("https://api.example.com/instance-sso/authorize?redirect_to=")
+    assert test_client.get("/login", follow_redirects=False).status_code == 404
+    session = test_client.post(
+        "/api/auth/session",
+        json={"api_key": "test-key"},
+        headers={"Origin": "http://localhost"},
+    )
+    assert session.status_code == 404
+    assert "set-cookie" not in session.headers
+    operator = {"Authorization": "Bearer test-key"}
+    set_runtime_ready()
+    try:
+        assert test_client.get("/api/responses/activity/details", headers=operator).status_code == 200
+    finally:
+        reset_runtime_state()
+    assert test_client.post("/api/config/load", headers=operator).status_code == 401
 
 
 @pytest.mark.usefixtures("frontend_dist")
