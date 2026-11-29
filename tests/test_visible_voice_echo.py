@@ -15,6 +15,7 @@ from mindroom.constants import (
     ORIGINAL_SENDER_KEY,
     ROUTE_EVENT_TYPE,
     ROUTER_AGENT_NAME,
+    SUBMISSION_CONTENT_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
     VOICE_SOURCE_EVENT_ID_KEY,
@@ -341,11 +342,14 @@ async def test_transcript_replies_to_its_own_voice_message_in_a_coalesced_turn(
 ) -> None:
     """A turn of a voice message and a later text answers the text; the transcript still replies to the audio."""
     config = _config(tmp_path)
-    harness = _build_harness(config, tmp_path, debounce_seconds=0.05)
+    harness = _build_harness(config, tmp_path)
     room = _room_with_members(config, "general")
     event, normalized = _voice_event(config)
+    event.source["content"][SUBMISSION_CONTENT_KEY] = {"id": "voice-batch", "more": True}
+    normalized.source["content"][SUBMISSION_CONTENT_KEY] = {"id": "voice-batch", "more": True}
     _transcribes(monkeypatch, normalized)
     text = _text_event("and one more thing", event_id="$text:localhost", thread_id=_THREAD_ROOT)
+    text.source["content"][SUBMISSION_CONTENT_KEY] = {"id": "voice-batch", "more": False}
 
     await harness.ingress.handle_media_event(room, event)
     await harness.ingress.handle_text_event(room, text)
