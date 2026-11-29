@@ -11,6 +11,8 @@ import threading
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as package_version
 from typing import TYPE_CHECKING, cast
 
 from mindroom.desktop.accessibility import (
@@ -83,6 +85,15 @@ if TYPE_CHECKING:
     from mindroom.desktop.protocol import EncryptedDesktopMedia
 
 logger = get_logger(__name__)
+
+
+def _helper_version() -> str:
+    """Return the installed MindRoom package version for helper skew diagnostics."""
+    try:
+        return package_version("mindroom")
+    except PackageNotFoundError:
+        return "development"
+
 
 _MAX_FUTURE_SKEW_MS = 30_000
 # Checking a handle is an observation; starting or killing a command has effects that must not repeat.
@@ -1260,6 +1271,7 @@ class DesktopBridge:
             "browser_enabled": self.policy.browser_enabled,
             "gui_available": resolved_gui_available,
             "gui_permissions_ready": resolved_gui_available and not missing_macos_desktop_permissions(),
+            "version": _helper_version(),
             "observation_modes": ["tree", "screenshot", "both", "none"],
             "max_settle_ms": MAX_SETTLE_MS,
             "durable_commands": True,

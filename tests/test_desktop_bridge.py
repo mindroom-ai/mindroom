@@ -12,6 +12,7 @@ import threading
 from collections import UserList
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
+from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -20,6 +21,8 @@ import nio
 import pytest
 from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 
+from mindroom import __version__
+from mindroom.desktop import bridge as desktop_bridge_module
 from mindroom.desktop.accessibility import (
     AccessibilityElement,
     AccessibilityError,
@@ -1521,6 +1524,7 @@ async def test_list_apps_and_status_expose_only_coarse_local_authority(transport
             "handles": [],
         },
         "control_lease_expires_at_ms": 20_000,
+        "version": __version__,
         "observation_modes": ["tree", "screenshot", "both", "none"],
         "max_settle_ms": 2000,
         "durable_commands": True,
@@ -3811,4 +3815,30 @@ async def test_launch_app_with_observation_none_invalidates_prior_state_id(
     assert _response(transport).ok is False
     assert "request get_app_state" in (_response(transport).error or "")
     assert [name for name, _ in provider.calls] == ["get_app_state", "screenshot", "launch_app"]
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_bridge_status_advertises_helper_version_and_development_fallback(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both remote and local bridge status expose the helper version with a development fallback."""
+    bridge = DesktopBridge(
+        client=object(),
+        provider=FakeProvider(),
+        policy=_policy(allow_control=False),
+        clock=lambda: NOW_SECONDS,
+    )
+    await _handle(bridge, _event(_command("status", request_id="ver-1", sequence=1)))
+    assert _response(transport).result["bridge"]["version"] == __version__
+    assert bridge.local_status()["version"] == __version__
+
+    def _missing(name: str) -> str:
+        raise PackageNotFoundError(name)
+
+    monkeypatch.setattr(desktop_bridge_module, "package_version", _missing)
+    await _handle(bridge, _event(_command("status", request_id="ver-2", sequence=2)))
+    assert _response(transport).result["bridge"]["version"] == "development"
+    assert bridge.local_status()["version"] == "development"
     bridge.close()
