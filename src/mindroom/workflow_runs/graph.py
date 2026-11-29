@@ -91,6 +91,13 @@ def _bucket(state: WorkflowNodeState) -> str:
     return "failed" if state in _AS_FAILED else state.value
 
 
+def _display_state(node: WorkflowNode) -> WorkflowNodeState:
+    # Chat has no timer wait label: a waiting row with an unknown reason looks like a request for a person.
+    if node.state is WorkflowNodeState.WAITING and node.waiting_on == "timer":
+        return WorkflowNodeState.RUNNING
+    return node.state
+
+
 def graph_meta(
     run: WorkflowRun,
     nodes: Iterable[WorkflowNode],
@@ -102,7 +109,8 @@ def graph_meta(
     calls = [node for node in nodes if not node.stale and node.kind != "group"]
     counts = dict.fromkeys((*_COUNTED, "indeterminate", "cached"), 0)
     for node in calls:
-        counts["indeterminate" if node.state is WorkflowNodeState.INDETERMINATE else _bucket(node.state)] += 1
+        state = _display_state(node)
+        counts["indeterminate" if state is WorkflowNodeState.INDETERMINATE else _bucket(state)] += 1
         counts["cached"] += node.cached and node.state is WorkflowNodeState.COMPLETED
     return {
         "agent": run.agent_name,
@@ -169,7 +177,8 @@ def graph_rows(
             for state, number in (inside or {}).get(node.key, {}).items():
                 count(node.key, _bucket(WorkflowNodeState(state)), number)
             continue
-        count(parent_group(node.lane), _bucket(node.state))
+        state = _display_state(node)
+        count(parent_group(node.lane), _bucket(state))
         used, links = usage_by_node.get(node.key, {}), node.links
         message = None if node.error is None else str(node.error.get("message") or node.error.get("kind") or "")
         row: _Row = {
@@ -179,7 +188,7 @@ def graph_rows(
             "name": redact_sensitive_text(node.name, max_length=_NAME_CHARS) if node.name else None,
             "phase": phases.index(node.phase) if node.phase else None,
             "group": ids.get(parent_group(node.lane) or "") if parent_group(node.lane) in groups else None,
-            "status": node.state.value,
+            "status": state.value,
             "waiting_on": node.waiting_on,
             "agent": links.get("agent"),
             "model": links.get("model"),
@@ -221,7 +230,7 @@ def graph_rows(
 
 
 def _order(row: _Row) -> tuple[int, int]:
-    """Order calls by what a person can act on: waiting for a person, failed, running, queued, completed newest first."""
+    """Put human waits first, then failed, active (including timers), queued, completed newest first."""
     status, number = row["status"], int(row["id"][1:])
     if status == "waiting" and row["waiting_on"] != "peer":
         return 0, number

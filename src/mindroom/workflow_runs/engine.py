@@ -32,6 +32,7 @@ from mindroom.workflow_runs import interactions, nodes
 from mindroom.workflow_runs.agent_nodes import AgentRuntime, node_prompt, works
 from mindroom.workflow_runs.limits import WorkflowLimits, budget_exceeded, ceiling, limit_reached, run_usage, usd
 from mindroom.workflow_runs.models import (
+    ATTEMPT_DURABLE_WAITS,
     LIVE_NODE_STATES,
     RECHECK_SECONDS,
     SERVED_RUN_STATES,
@@ -185,8 +186,9 @@ class WorkflowEngine:
         self._runs: dict[str, _RunState] = {}
         # Tasks that admit calls: they outlive their requests, and a run's end waits for them, not stops them.
         self._admissions: set[asyncio.Task[Any]] = set()
-        # One per run with a waiter or a launch in progress: polls and `wait` sleep on it, a launch holds its lock.
+        # One per run with a waiter or a launch in progress: `wait` sleeps on it, and a launch holds its lock.
         self._conditions: WeakValueDictionary[str, asyncio.Condition] = WeakValueDictionary()
+        self._node_events: WeakValueDictionary[tuple[str, str], asyncio.Event] = WeakValueDictionary()
         self._attending: Counter[str | None] = Counter()
         self._inline_runs: dict[str, str] = {}
 
@@ -195,6 +197,23 @@ class WorkflowEngine:
         if (cond := self._conditions.get(run_id)) is None:
             cond = self._conditions[run_id] = asyncio.Condition()
         return cond
+
+    def node_event(self, run_id: str, node_id: str) -> asyncio.Event:
+        """Subscribe to the next change of this node; only active waiters keep the event alive."""
+        key = (run_id, node_id)
+        if (event := self._node_events.get(key)) is None:
+            event = self._node_events[key] = asyncio.Event()
+        return event
+
+    def wake_node(self, run_id: str, node_id: str) -> None:
+        """Wake this node's waiters. Later reads use a new event instead of clearing a pending wake."""
+        if (event := self._node_events.pop((run_id, node_id), None)) is not None:
+            event.set()
+
+    def _wake_run_nodes(self, run_id: str) -> None:
+        for owner, node_id in list(self._node_events):
+            if owner == run_id:
+                self.wake_node(run_id, node_id)
 
     async def wait_for_change(self, condition: asyncio.Condition, remaining: float | None = None) -> None:
         """Sleep on *condition* until notified or up to `RECHECK_SECONDS` (or *remaining* if shorter)."""
@@ -409,7 +428,8 @@ class WorkflowEngine:
                         if await self.check_budget(self.store.get_run(run_id)):
                             return
                         places.working.add(key)
-                        await start()
+                        if isinstance(result := await start(), NodeReceipt):
+                            self.wake_node(run_id, result.id)
                     break
                 except ScriptRuntimeUnavailableError:
                     # The bot of the call's agent is still starting, or its owner's access is not known yet.
@@ -439,7 +459,7 @@ class WorkflowEngine:
         return True
 
     async def restate(self, run_id: str) -> None:
-        """Show the run as waiting while a call of it waits for a person and none runs, and as running otherwise.
+        """Show the run as waiting while a call waits for a person or timer and none runs, and as running otherwise.
 
         Time spent waiting is no working time, so the change charges what the run used up to it. The caller holds
         the run's lock. The clock and the time of the last charge are read and written here, on the loop: the
@@ -479,7 +499,7 @@ class WorkflowEngine:
     def _time_left(self, run: WorkflowRun, span: tuple[float, float] | None = None) -> float | None:
         """Return the working time *run* has left after what it used since the last charge, or None when unchanged.
 
-        Only a running run uses any, up to where its script ended: time spent waiting for a person, starting or
+        Only a running run uses any, up to where its script ended: time spent waiting, starting or
         ended is not charged, and neither is the time until somebody looked at a script that had ended. Off the
         loop, *span* is the time of the last charge and now, which the caller read there and records itself.
         """
@@ -507,11 +527,14 @@ class WorkflowEngine:
 
     async def _fenced(self, op: Callable[..., bool], n: WorkflowNode, epoch: int, ignore: bool, **kw: object) -> bool:
         try:
-            return await asyncio.to_thread(op, n.run_id, n.key, n.generation, epoch, **kw)
+            changed = await asyncio.to_thread(op, n.run_id, n.key, n.generation, epoch, **kw)
         except SupersededAttemptError:
             if not ignore:
                 raise
             return False
+        if changed:
+            self.wake_node(n.run_id, f"n{n.seq}")
+        return changed
 
     def authorize(self, run: WorkflowRun, grant: ScriptToolGrant | None = None) -> ToolRuntimeContext | str | None:
         """Say whether *run* may act now: its owner's live context, why not, or None while that cannot be said yet.
@@ -767,8 +790,10 @@ class WorkflowEngine:
         for node in await asyncio.to_thread(self.store.nodes, run.run_id, include_stale=True, light=True):
             if node.state not in LIVE_NODE_STATES:
                 continue
-            # An agent's job outlives an attempt, and so do a nested run and a question: none outlives its run.
-            outlives = node.kind == "ask" or (node.handle is not None and node.handle.kind in ("job", "run"))
+            # Agent jobs, nested runs, questions and timers survive an attempt, not the run.
+            outlives = node.kind in ATTEMPT_DURABLE_WAITS or (
+                node.handle is not None and node.handle.kind in ("job", "run")
+            )
             if not ended and outlives:
                 continue
             if (full := await asyncio.to_thread(self.store.get_node, run.run_id, node.key)) is not None:
@@ -814,6 +839,7 @@ class WorkflowEngine:
                 def forget(written: asyncio.Future[WorkflowRun]) -> None:
                     if not written.cancelled() and written.exception() is None:
                         self.launched.pop(attempt, None)
+                        self._wake_run_nodes(run.run_id)
 
                 end = asyncio.ensure_future(
                     asyncio.to_thread(
@@ -866,9 +892,8 @@ class WorkflowEngine:
         with suppress(SupersededAttemptError, WorkflowRunStoreError):
             outer = self.store.get_run(str(child.parent_run_id))
             key = f"{child.parent_node_key}/{child.run_id}"
-            gen = 1 if (group := self.store.get_node(outer.run_id, key)) is None else group.generation
-            settle = partial(self.store.settle_node, outer.run_id, key, gen, outer.epoch, state=end, error=error)
-            await asyncio.to_thread(settle)
+            if (group := self.store.get_node(outer.run_id, key)) is not None:
+                await self.settle_node(group, outer.epoch, state=end, error=error)
 
     async def watch_time(self, run_id: str, epoch: int, hours: float) -> None:
         """Save the working time the attempt that began with *epoch* uses, and stop it when none is left."""

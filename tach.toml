@@ -3589,6 +3589,7 @@ depends_on = ["mindroom.script_runs.models"]
 [[interfaces]]
 from = ["mindroom.workflow_runs.models"]
 expose = [
+    "ATTEMPT_DURABLE_WAITS",
     "DispatchHandle",
     "LIVE_NODE_STATES",
     "LIVE_RUN_STATES",

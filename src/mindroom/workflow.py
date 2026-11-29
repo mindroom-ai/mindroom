@@ -63,6 +63,8 @@ __all__ = [
     "search_tools",
     "send",
     "shell",
+    "sleep",
+    "sleep_until",
     "spawn",
     "state",
     "tool",
@@ -309,7 +311,7 @@ def _call(
     node_key = _next_key() if key is None else key
     receipt = gateway.submit(node_key, kind, args, {k: value for k, value in meta.items() if value is not None})
     node_id = str(receipt["id"])
-    # A call that waits for a person or peer is no active lane of its fan-out: the next lane starts in its place,
+    # A waiting call is no active lane of its fan-out: the next lane starts in its place,
     # and the call takes a place again before it goes on.
     owner, waiting = _local.lanes, False
     while receipt["state"] not in _SETTLED_STATES or waiting:
@@ -694,6 +696,32 @@ def ask_user(question: str, options: list[str] | None = None) -> str:
     ):
         raise WorkflowError(_BAD_OPTIONS)
     return str(_call("ask", {"question": str(question), "options": options}))
+
+
+def sleep(seconds: float) -> None:
+    """Pause this branch for a duration, preserving its deadline across restarts."""
+    _require_durable("sleep")
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 <= seconds < math.inf:
+        msg = "seconds must be a finite non-negative number."
+        raise WorkflowError(msg)
+    _call("sleep", {"seconds": seconds})
+
+
+def sleep_until(when: str | datetime) -> None:
+    """Pause this branch until an aware datetime or an ISO-8601 timestamp with a time zone.
+
+    Fixed timestamps replay cleanly; moving deadlines like `datetime.now() + ...` are recalculated on replay.
+    """
+    _require_durable("sleep_until")
+    msg = "sleep_until() requires an ISO-8601 timestamp with a time zone."
+    try:
+        instant = datetime.fromisoformat(when) if isinstance(when, str) else when
+        aware = isinstance(instant, datetime) and instant.utcoffset() is not None
+    except (ValueError, OverflowError) as exc:
+        raise WorkflowError(msg) from exc
+    if not aware:
+        raise WorkflowError(msg)
+    _call("sleep", {"when": when.isoformat() if isinstance(when, datetime) else when})
 
 
 def shell(
