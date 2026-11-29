@@ -104,7 +104,7 @@ _DESKTOP_READ_PARAMETERS: dict[str, object] = {
         "full_state": {
             "type": "boolean",
             "default": False,
-            "description": "get_app_state only: return the complete accessibility tree instead of a delta from the last observation.",
+            "description": "get_app_state only: return the complete accessibility tree instead of a delta from the last full observation.",
         },
         "return_attachment": {
             "type": "boolean",
@@ -203,7 +203,7 @@ _DESKTOP_READ_DESCRIPTION = (
     "Status: status reports enabled capabilities (apps, folders, shell); gui_mode (observe_only/control) covers app "
     "control only. Use action='request_status' with request_id to recover unknown/timed-out desktop or shell outcomes "
     "without repeating the action.\n"
-    "Apps: list_apps -> get_app_state or screenshot. Repeated reads return a delta relative to the last "
+    "Apps: list_apps -> get_app_state or screenshot. Repeated reads return a delta relative to the last full "
     "observation of that app (diff.base_state_id); unchanged refs from that observation remain actionable while "
     "retained, and full_state=true forces a complete tree. To share a screenshot, pass action='screenshot', "
     "return_attachment=true and send the att_* handle via matrix_message(action='send', attachments=[...]) "
@@ -217,7 +217,7 @@ _DESKTOP_CONTROL_DESCRIPTION = (
     "interact. Prefer click_element/set_value/scroll_element/perform_action over coordinate fallback "
     "(0-1000 in app window, not pixels) or keyboard. Use observation='none' on intermediate steps in chained "
     "sequences (reusing state_id) and settle_ms (e.g., 500-1500) after state-changing clicks instead of follow-up "
-    "screenshot calls. Follow-up tree observations return a delta relative to the last observation "
+    "screenshot calls. Follow-up tree observations return a delta relative to the last full observation "
     "(diff.base_state_id); unchanged refs from that state remain actionable while retained (use "
     "get_app_state with full_state=true for a complete tree). Refs/indices expire with state_id—use fresh state. "
     "Never send passwords/tokens/secrets via set_value or type_text. Use run_desktop_shell for shell commands.\n"
@@ -1167,7 +1167,10 @@ def _result_without_screenshot_dependent_state_id(result: dict[str, object]) -> 
         return result
     observation = result.get("observation")
     screenshot_mode = isinstance(observation, dict) and observation.get("mode") == "screenshot"
-    if screenshot_mode or not state.get("elements") or state.get("truncated") or state.get("stability") != "stable":
+    diff = state.get("diff")
+    unchanged = diff.get("unchanged") if isinstance(diff, dict) else None
+    has_elements = bool(state.get("elements")) or (type(unchanged) is int and unchanged > 0)
+    if screenshot_mode or not has_elements or state.get("truncated") or state.get("stability") != "stable":
         return {
             **result,
             "state": {key: value for key, value in state.items() if key != "state_id"},
