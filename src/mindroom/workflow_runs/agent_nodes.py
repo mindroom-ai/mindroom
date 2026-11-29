@@ -634,9 +634,13 @@ async def _job_outcome(
     # that waited for a person's decision when the restart came had not started, and its run says so. A run that
     # cannot be found may have made some. Only the last run of a turn whose process lived on is none: a run it
     # never saved never reached a call.
-    made = [tool for rec in records for tool in rec.tools or () if tool.confirmed or not _never_started(tool)]
+    made = any(
+        not tool.read_only and (tool.confirmed or not _never_started(tool))
+        for rec in records
+        for tool in rec.tools or ()
+    )
     unread = None in cut_short or (record is None and job.status == "interrupted")
-    if may_have_written(None if unread else bool(made)):
+    if may_have_written(None if unread else made):
         return ("indeterminate", text), usage
     return ((job.status, text) if job.status in ("cancelled", "failed") else ("interrupted", _INTERRUPTED)), usage
 
@@ -654,6 +658,7 @@ def _spent(run: RunRecord, used: RunMetrics | None, cost: float | None) -> dict[
         "input_tokens": used.tokens.input_tokens if used is not None else 0,
         "output_tokens": used.tokens.output_tokens if used is not None else 0,
         "tool_calls": len(run.tools or ()),
+        "mutating_tool_calls": sum(not tool.read_only for tool in run.tools or ()),
         "cost_usd": cost,
     }
 
@@ -835,9 +840,9 @@ async def _settle_turn(
         logger.exception("workflow_agent_outcome_unreadable", run_id=node.run_id, key=node.key)
         # What the turn did is unknown, so its call is not one to run again without being asked to.
         (kind, text), usage, claim = ("indeterminate", str(exc)), [], None
-    # A further turn of the node is an entry of its own, and the node keeps whether any turn started a tool call.
+    # A further turn keeps whether an earlier one made a potentially mutating call.
     turn = int(node.links.get("turn", 1))
-    made = bool(node.links.get("made")) or any(used.get("tool_calls") for _, _, used in usage)
+    made = bool(node.links.get("made")) or any(used.get("mutating_tool_calls") for _, _, used in usage)
     further = None
     settled = False
     try:

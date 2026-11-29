@@ -164,7 +164,9 @@ class AgentKnowledge:
             tuple(source.description for source in self.sources),
             memory_search_available=memory_search_available,
         )
-        function = adapt_callable(tool(name=KNOWLEDGE_SEARCH_TOOL_NAME, description=description)(search_knowledge_base))
+        function = adapt_callable(
+            tool(name=KNOWLEDGE_SEARCH_TOOL_NAME, description=description, read_only=True)(search_knowledge_base),
+        )
         return replace(function, parameters=closed_parameters(search_knowledge_base, function.parameters))
 
     def prompt_block(self) -> str:

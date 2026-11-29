@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+from contextlib import closing, nullcontext
 from functools import partial
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -184,9 +185,9 @@ def _resolve_workflow_run_source(
     _reject_unsupported_source_fields(source, _WORKFLOW_RUN_SOURCE_KEYS, "workflow_run source")
     run_id = _required_source_text(source, "run_id", context="workflow_run source")
     explicit_title = _optional_source_text(source, "title", context="workflow_run source")
-    store = _workflow_run_store(context, run_id)
     try:
-        run = owned_run(store, run_id, agent_name=context.agent_name, requester_id=context.requester_id)
+        with _workflow_run_store(context, run_id) as store:
+            run = owned_run(store, run_id, agent_name=context.agent_name, requester_id=context.requester_id)
     except WorkflowRunStoreError as exc:
         raise ReportPublishingError(str(exc)) from exc
     if run.state is not WorkflowRunState.COMPLETED:
@@ -211,9 +212,12 @@ def _resolve_workflow_run_source(
     )
 
 
-def _workflow_run_store(context: ToolRuntimeContext, run_id: str) -> WorkflowRunStore:
+def _workflow_run_store(
+    context: ToolRuntimeContext,
+    run_id: str,
+) -> closing[WorkflowRunStore] | nullcontext[WorkflowRunStore]:
     if context.orchestrator is not None:
-        return context.orchestrator.workflow_engine.store
+        return nullcontext(context.orchestrator.workflow_engine.store)
     control_state_root = context.runtime_paths.control_state_root
     if control_state_root is None:
         msg = "Workflow runs are unavailable without a control state root."
@@ -221,7 +225,7 @@ def _workflow_run_store(context: ToolRuntimeContext, run_id: str) -> WorkflowRun
     db_path = control_state_root / "workflow_runs" / "workflow_runs.sqlite3"
     if not db_path.is_file():
         raise ReportPublishingError(str(WorkflowRunNotFoundError(run_id)))
-    return WorkflowRunStore(db_path)
+    return closing(WorkflowRunStore(db_path))
 
 
 def _render_report_html(*, title: str, body: str) -> str:

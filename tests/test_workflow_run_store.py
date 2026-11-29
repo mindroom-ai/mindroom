@@ -10,6 +10,7 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING
@@ -39,8 +40,22 @@ from mindroom.workflow_runs.store import (
 from tests.workflow_helpers import set_run
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from pathlib import Path
+
+type OpenStore = Callable[[Path], WorkflowRunStore]
+
+
+@pytest.fixture
+def open_store() -> Iterator[OpenStore]:
+    """Close each store even if its test aborts (including stores first opened on another thread)."""
+    with ExitStack() as stack:
+
+        def open_workflow_store(path: Path) -> WorkflowRunStore:
+            return stack.enter_context(closing(WorkflowRunStore(path)))
+
+        yield open_workflow_store
+
 
 _RUN_A = "wf-" + "a" * 32
 _RUN_B = "wf-" + "b" * 32
@@ -84,8 +99,75 @@ def _node(key: str = "@0", run_id: str = _RUN_A, **changes: object) -> WorkflowN
     return replace(node, **changes)
 
 
-def _store_with_node(tmp_path: Path, generation: int = 1) -> tuple[WorkflowRunStore, WorkflowNode]:
-    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+def test_connections_are_reused_per_thread_and_closed_by_the_store(open_store: OpenStore, tmp_path: Path) -> None:
+    """Reads and writes reuse per-thread connections with full durability until the store closes."""
+    store = open_store(tmp_path / "w.sqlite3")
+
+    def take_connection() -> sqlite3.Connection:
+        with store.read_connection() as connection:
+            assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+            assert connection.execute("PRAGMA synchronous").fetchone()[0] == 2  # FULL
+            assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+            return connection
+
+    main = take_connection()
+    assert take_connection() is main
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        other = worker.submit(take_connection).result()
+        assert worker.submit(take_connection).result() is other
+    assert other is not main
+    store.close()
+    store.close()
+    for connection in (main, other):
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            connection.execute("SELECT 1")
+
+
+def test_workflow_hot_path_indexes_are_available(open_store: OpenStore, tmp_path: Path) -> None:
+    """A store opens with composite indexes for its common queries."""
+    store = open_store(tmp_path / "w.sqlite3")
+    with store.read_connection() as connection:
+        for table, expected in (
+            (
+                "workflow_nodes",
+                {("run_id", "stale", "state"), ("run_id", "lane", "idx"), ("run_id", "kind", "session_key")},
+            ),
+            ("workflow_runs", {("agent_name", "owner_user_id", "parent_run_id", "state")}),
+        ):
+            indexes = {
+                tuple(
+                    row[0]
+                    for row in connection.execute("SELECT name FROM pragma_index_info(?) ORDER BY seqno", (name,))
+                )
+                for (name,) in connection.execute("SELECT name FROM pragma_index_list(?)", (table,))
+            }
+            assert expected <= indexes
+
+
+def test_first_attempt_node_stamp_does_not_load_run_payload_or_scan_for_earlier_nodes(
+    open_store: OpenStore,
+    tmp_path: Path,
+) -> None:
+    """A first-attempt write checks its fence without materializing the run or dirtying other nodes."""
+    store, node = _store_with_node(open_store, tmp_path)
+    queries: list[str] = []
+    with store.read_connection() as connection:
+        connection.set_trace_callback(queries.append)
+        try:
+            assert store.update_node(node.run_id, node.key, node.generation, 0, dirty_after=True, label="stamped")
+        finally:
+            connection.set_trace_callback(None)
+    assert any("SELECT epoch, state" in query for query in queries)
+    assert not any("SELECT * FROM workflow_runs" in query or "SET digest" in query for query in queries)
+    assert _saved(store).label == "stamped"
+
+
+def _store_with_node(
+    open_store: OpenStore,
+    tmp_path: Path,
+    generation: int = 1,
+) -> tuple[WorkflowRunStore, WorkflowNode]:
+    store = open_store(tmp_path / "w.sqlite3")
     store.reserve_run(_run())
     return store, store.put_node(_node(generation=generation, state=WorkflowNodeState.RUNNING), 0)
 
@@ -96,9 +178,9 @@ def _saved(store: WorkflowRunStore, key: str = "@0", run_id: str = _RUN_A) -> Wo
     return node
 
 
-def test_put_node_assigns_stable_sequence(tmp_path: Path) -> None:
+def test_put_node_assigns_stable_sequence(open_store: OpenStore, tmp_path: Path) -> None:
     """A new key gets the next sequence number, and writing the key again keeps it."""
-    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+    store = open_store(tmp_path / "w.sqlite3")
     run, _ = store.reserve_run(_run(origin_job_id="job-1"))
     first, second = store.put_node(_node(key="@0"), 0), store.put_node(_node(key="@1"), 0)
     again = store.put_node(
@@ -116,9 +198,9 @@ def test_put_node_assigns_stable_sequence(tmp_path: Path) -> None:
     assert store.get_node(run.run_id, "@9") is None
 
 
-def test_node_round_trips_every_field(tmp_path: Path) -> None:
+def test_node_round_trips_every_field(open_store: OpenStore, tmp_path: Path) -> None:
     """A node read back equals the node that was written."""
-    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+    store = open_store(tmp_path / "w.sqlite3")
     store.reserve_run(_run())
     node = store.put_node(
         _node(
@@ -145,9 +227,9 @@ def test_node_round_trips_every_field(tmp_path: Path) -> None:
     assert node.handle == DispatchHandle("job", "job-7", dispatched=True)
 
 
-def test_reserve_is_idempotent_per_origin_job(tmp_path: Path) -> None:
+def test_reserve_is_idempotent_per_origin_job(open_store: OpenStore, tmp_path: Path) -> None:
     """A second reserve for the same originating job returns the first run."""
-    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+    store = open_store(tmp_path / "w.sqlite3")
     first, created = store.reserve_run(_run(_RUN_A, origin_job_id="job-1"))
     second, created_again = store.reserve_run(_run(_RUN_B, origin_job_id="job-1"))
     assert (created, created_again, second.run_id) == (True, False, first.run_id)
@@ -156,9 +238,9 @@ def test_reserve_is_idempotent_per_origin_job(tmp_path: Path) -> None:
         store.get_run(_RUN_B)
 
 
-def test_prune_keeps_a_run_inside_a_run_for_as_long_as_the_run_around_it(tmp_path: Path) -> None:
+def test_prune_keeps_a_run_inside_a_run_for_as_long_as_the_run_around_it(open_store: OpenStore, tmp_path: Path) -> None:
     """What a run inside a run spent is part of the outer run's totals, and its report is its call's: it goes with it."""
-    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+    store = open_store(tmp_path / "w.sqlite3")
     old = {"state": WorkflowRunState.COMPLETED, "finished_at": "2000-01-01T00:00:00Z"}
     store.reserve_run(_run(_RUN_A))
     store.reserve_run(_run(_RUN_B, origin_job_id="nested:1", parent_run_id=_RUN_A, parent_node_key="@0"))
@@ -189,18 +271,22 @@ def test_prune_keeps_a_run_inside_a_run_for_as_long_as_the_run_around_it(tmp_pat
         {"args": {"topic": "other"}},
     ],
 )
-def test_reserve_hit_with_another_owner_or_other_args_is_refused(tmp_path: Path, changes: dict[str, object]) -> None:
+def test_reserve_hit_with_another_owner_or_other_args_is_refused(
+    open_store: OpenStore,
+    tmp_path: Path,
+    changes: dict[str, object],
+) -> None:
     """A reserve that hits a run of another owner, source or args never returns that run."""
-    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+    store = open_store(tmp_path / "w.sqlite3")
     first, _ = store.reserve_run(_run(_RUN_A, origin_job_id="job-1"))
     with pytest.raises(WorkflowRunConflictError):
         store.reserve_run(_run(_RUN_B, origin_job_id="job-1", **changes))
     assert store.list_runs() == [first]
 
 
-def test_redelivered_start_hits_its_run_after_an_edited_resume(tmp_path: Path) -> None:
+def test_redelivered_start_hits_its_run_after_an_edited_resume(open_store: OpenStore, tmp_path: Path) -> None:
     """The reservation is compared as it was made, so a resume with an edited script does not change it."""
-    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+    store = open_store(tmp_path / "w.sqlite3")
     store.reserve_run(_run(_RUN_A, origin_job_id="job-1"))
     resumed = set_run(
         store,
@@ -227,23 +313,28 @@ def test_redelivered_start_hits_its_run_after_an_edited_resume(tmp_path: Path) -
         ("thread_root_event_id", "$other"),
     ],
 )
-def test_a_run_keeps_its_owner_and_a_hit_checks_the_stored_one(tmp_path: Path, field: str, column_value: str) -> None:
+def test_a_run_keeps_its_owner_and_a_hit_checks_the_stored_one(
+    open_store: OpenStore,
+    tmp_path: Path,
+    field: str,
+    column_value: str,
+) -> None:
     """The owner cannot be updated, and a row whose owner differs anyway is never returned to the first owner."""
-    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+    store = open_store(tmp_path / "w.sqlite3")
     first, _ = store.reserve_run(_run(_RUN_A, origin_job_id="job-1"))
     with pytest.raises(WorkflowRunStoreError, match=field):
         set_run(store, _RUN_A, **{field: column_value})
     assert store.reserve_run(_run(_RUN_B, origin_job_id="job-1")) == (first, False)
 
-    with sqlite3.connect(store.database_path) as connection:
+    with closing(sqlite3.connect(store.database_path)) as connection, connection:
         connection.execute(f"UPDATE workflow_runs SET {field} = ?", (column_value,))  # noqa: S608
     with pytest.raises(WorkflowRunConflictError):
         store.reserve_run(_run(_RUN_B, origin_job_id="job-1"))
 
 
-def test_reservation_compares_canonical_json_arguments(tmp_path: Path) -> None:
+def test_reservation_compares_canonical_json_arguments(open_store: OpenStore, tmp_path: Path) -> None:
     """Key order does not matter, and a boolean is not the number it equals in Python."""
-    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+    store = open_store(tmp_path / "w.sqlite3")
     first, _ = store.reserve_run(_run(_RUN_A, origin_job_id="job-1", args={"flag": True, "items": [1, 2], "n": 1}))
     reordered = _run(_RUN_B, origin_job_id="job-1", args={"n": 1, "items": [1, 2], "flag": True})
     assert store.reserve_run(reordered) == (first, False)
@@ -253,9 +344,9 @@ def test_reservation_compares_canonical_json_arguments(tmp_path: Path) -> None:
     assert store.list_runs() == [first]
 
 
-def test_reserve_refuses_a_run_id_that_exists_or_is_malformed(tmp_path: Path) -> None:
+def test_reserve_refuses_a_run_id_that_exists_or_is_malformed(open_store: OpenStore, tmp_path: Path) -> None:
     """Run IDs are generated, validated and never reused."""
-    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+    store = open_store(tmp_path / "w.sqlite3")
     store.reserve_run(_run(_RUN_A, origin_job_id="job-1"))
     with pytest.raises(WorkflowRunConflictError):
         store.reserve_run(_run(_RUN_A, origin_job_id="job-2"))
@@ -264,9 +355,12 @@ def test_reserve_refuses_a_run_id_that_exists_or_is_malformed(tmp_path: Path) ->
     assert validated_workflow_run_id(new_workflow_run_id()) != new_workflow_run_id()
 
 
-def test_concurrent_writers_reserve_one_run_and_number_nodes_without_gaps(tmp_path: Path) -> None:
+def test_concurrent_writers_reserve_one_run_and_number_nodes_without_gaps(
+    open_store: OpenStore,
+    tmp_path: Path,
+) -> None:
     """Racing starts of one job make one run, and racing nodes each get their own sequence number."""
-    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+    store = open_store(tmp_path / "w.sqlite3")
     run_ids = [f"wf-{number:032x}" for number in range(8)]
     with ThreadPoolExecutor(max_workers=8) as pool:
         reserved = list(pool.map(lambda run_id: store.reserve_run(_run(run_id, origin_job_id="job-1")), run_ids))
@@ -278,9 +372,12 @@ def test_concurrent_writers_reserve_one_run_and_number_nodes_without_gaps(tmp_pa
     assert sorted(node.seq for node in nodes) == list(range(1, 17))
 
 
-def test_reserve_counts_the_owners_live_top_level_runs_in_the_write_that_stores_the_intent(tmp_path: Path) -> None:
+def test_reserve_counts_the_owners_live_top_level_runs_in_the_write_that_stores_the_intent(
+    open_store: OpenStore,
+    tmp_path: Path,
+) -> None:
     """Racing starts at the limit store exactly the limit; ended and nested runs and other owners take no slot."""
-    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+    store = open_store(tmp_path / "w.sqlite3")
     store.reserve_run(_run(_RUN_A, origin_job_id="job-a"))
     store.reserve_run(_run(_RUN_B, parent_run_id=_RUN_A, parent_node_key="@0"))
     store.reserve_run(_run(_RUN_C, owner_user_id="@other:example.org"))
@@ -308,9 +405,9 @@ def test_reserve_counts_the_owners_live_top_level_runs_in_the_write_that_stores_
     assert len(store.list_runs()) == 6
 
 
-def test_delete_intent_removes_only_a_run_that_never_started(tmp_path: Path) -> None:
+def test_delete_intent_removes_only_a_run_that_never_started(open_store: OpenStore, tmp_path: Path) -> None:
     """An intent is a starting run with attempt 0, deleted as its owner's at its epoch; anything else stays."""
-    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+    store = open_store(tmp_path / "w.sqlite3")
     store.reserve_run(_run(_RUN_A, owner="job-a"))
     store.reserve_run(_run(_RUN_B, owner="job-b"))
     set_run(store, _RUN_B, attempt=1)
@@ -323,9 +420,9 @@ def test_delete_intent_removes_only_a_run_that_never_started(tmp_path: Path) -> 
     assert [run.run_id for run in store.list_runs()] == [_RUN_B]
 
 
-def test_update_run_changes_named_fields_only(tmp_path: Path) -> None:
+def test_update_run_changes_named_fields_only(open_store: OpenStore, tmp_path: Path) -> None:
     """An update writes the given fields and returns the stored run."""
-    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+    store = open_store(tmp_path / "w.sqlite3")
     run, _ = store.reserve_run(_run())
     updated = set_run(
         store,
@@ -352,9 +449,9 @@ def test_update_run_changes_named_fields_only(tmp_path: Path) -> None:
         set_run(store, run.run_id, no_such_field=1)
 
 
-def test_list_runs_filters_by_owner_place_and_state(tmp_path: Path) -> None:
+def test_list_runs_filters_by_owner_place_and_state(open_store: OpenStore, tmp_path: Path) -> None:
     """Each filter narrows the list, newest first."""
-    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+    store = open_store(tmp_path / "w.sqlite3")
     store.reserve_run(_run(_RUN_A, created_at="2026-11-19T10:00:00Z"))
     store.reserve_run(_run(_RUN_B, created_at="2026-11-19T11:00:00Z", agent_name="other", room_id="!b:example.org"))
     store.reserve_run(
@@ -382,17 +479,17 @@ def test_list_runs_filters_by_owner_place_and_state(tmp_path: Path) -> None:
     assert store.child_runs(_RUN_B) == []
 
 
-def test_settle_refuses_an_old_generation(tmp_path: Path) -> None:
+def test_settle_refuses_an_old_generation(open_store: OpenStore, tmp_path: Path) -> None:
     """A late result of a replaced generation changes nothing."""
-    store, node = _store_with_node(tmp_path, generation=2)
+    store, node = _store_with_node(open_store, tmp_path, generation=2)
     assert not store.settle_node(node.run_id, node.key, 1, 0, state=WorkflowNodeState.COMPLETED, result="late")
     assert _saved(store).state is WorkflowNodeState.RUNNING
     assert _saved(store) == node
 
 
-def test_settle_records_the_end_of_the_current_generation(tmp_path: Path) -> None:
+def test_settle_records_the_end_of_the_current_generation(open_store: OpenStore, tmp_path: Path) -> None:
     """The current generation's result or error is stored with its end time."""
-    store, node = _store_with_node(tmp_path)
+    store, node = _store_with_node(open_store, tmp_path)
     assert store.settle_node(node.run_id, node.key, 1, 0, state=WorkflowNodeState.COMPLETED, result={"lines": 1})
     settled = _saved(store)
     assert (settled.state, settled.result, settled.error) == (WorkflowNodeState.COMPLETED, {"lines": 1}, None)
@@ -406,17 +503,17 @@ def test_settle_records_the_end_of_the_current_generation(tmp_path: Path) -> Non
     assert not store.settle_node(node.run_id, "@9", 1, 0, state=WorkflowNodeState.COMPLETED)
 
 
-def _two_stores(tmp_path: Path) -> tuple[WorkflowRunStore, WorkflowRunStore]:
+def _two_stores(open_store: OpenStore, tmp_path: Path) -> tuple[WorkflowRunStore, WorkflowRunStore]:
     """Two writers on one database, as an engine and a late callback are."""
     path = tmp_path / "w.sqlite3"
-    first = WorkflowRunStore(path)
+    first = open_store(path)
     first.reserve_run(_run())
-    return first, WorkflowRunStore(path)
+    return first, open_store(path)
 
 
-def test_old_snapshot_cannot_replace_or_settle_a_newer_generation(tmp_path: Path) -> None:
+def test_old_snapshot_cannot_replace_or_settle_a_newer_generation(open_store: OpenStore, tmp_path: Path) -> None:
     """A writer that read generation 1 changes nothing once generation 2 is claimed."""
-    engine, late = _two_stores(tmp_path)
+    engine, late = _two_stores(open_store, tmp_path)
     claimed = engine.put_node(_node(state=WorkflowNodeState.RUNNING), 0)
     snapshot = _saved(late)
     newer = engine.put_node(replace(claimed, generation=2, digest="edited"), 0)
@@ -428,9 +525,9 @@ def test_old_snapshot_cannot_replace_or_settle_a_newer_generation(tmp_path: Path
     assert _saved(engine) == newer
 
 
-def test_a_key_and_each_generation_are_claimed_once(tmp_path: Path) -> None:
+def test_a_key_and_each_generation_are_claimed_once(open_store: OpenStore, tmp_path: Path) -> None:
     """Of two writers that claim the same new key or the same next generation, the second is refused."""
-    engine, other = _two_stores(tmp_path)
+    engine, other = _two_stores(open_store, tmp_path)
     first = engine.put_node(_node(), 0)
     with pytest.raises(WorkflowRunConflictError):
         other.put_node(_node(digest="other"), 0)
@@ -442,9 +539,9 @@ def test_a_key_and_each_generation_are_claimed_once(tmp_path: Path) -> None:
     assert (second.seq, second.digest) == (first.seq, "digest")
 
 
-def test_late_receipt_never_replaces_a_definitive_outcome(tmp_path: Path) -> None:
+def test_late_receipt_never_replaces_a_definitive_outcome(open_store: OpenStore, tmp_path: Path) -> None:
     """Once a generation has a proven outcome, a second settlement of it is a no-op."""
-    engine, late = _two_stores(tmp_path)
+    engine, late = _two_stores(open_store, tmp_path)
     node = engine.put_node(_node(state=WorkflowNodeState.RUNNING), 0)
     assert engine.settle_node(node.run_id, node.key, 1, 0, state=WorkflowNodeState.COMPLETED, result="done")
     settled = _saved(engine)
@@ -455,9 +552,9 @@ def test_late_receipt_never_replaces_a_definitive_outcome(tmp_path: Path) -> Non
     assert _saved(late) == settled
 
 
-def test_late_receipt_resolves_an_indeterminate_node(tmp_path: Path) -> None:
+def test_late_receipt_resolves_an_indeterminate_node(open_store: OpenStore, tmp_path: Path) -> None:
     """A call whose end was unknown takes the proven outcome when its receipt does arrive."""
-    engine, late = _two_stores(tmp_path)
+    engine, late = _two_stores(open_store, tmp_path)
     node = engine.put_node(_node(state=WorkflowNodeState.RUNNING), 0)
     error = {"kind": "indeterminate", "message": "placeholder"}
     assert engine.settle_node(node.run_id, node.key, 1, 0, state=WorkflowNodeState.INDETERMINATE, error=error)
@@ -470,9 +567,9 @@ def test_late_receipt_resolves_an_indeterminate_node(tmp_path: Path) -> None:
         engine.settle_node(node.run_id, node.key, 1, 0, state=WorkflowNodeState.WAITING)
 
 
-def test_stamps_change_named_fields_and_never_an_outcome(tmp_path: Path) -> None:
+def test_stamps_change_named_fields_and_never_an_outcome(open_store: OpenStore, tmp_path: Path) -> None:
     """A stamp updates the current generation's fields, and cannot reopen or rewrite a node that ended."""
-    store, node = _store_with_node(tmp_path)
+    store, node = _store_with_node(open_store, tmp_path)
     handle = DispatchHandle("job", "job-7", dispatched=True)
     stamp = {"state": WorkflowNodeState.WAITING, "waiting_on": "user", "handle": handle, "links": {"job_id": "job-7"}}
     assert store.update_node(node.run_id, node.key, 1, 0, **stamp)
@@ -490,9 +587,9 @@ def test_stamps_change_named_fields_and_never_an_outcome(tmp_path: Path) -> None
             store.update_node(node.run_id, node.key, 1, 0, **outcome)
 
 
-def test_stale_nodes_leave_the_current_view(tmp_path: Path) -> None:
+def test_stale_nodes_leave_the_current_view(open_store: OpenStore, tmp_path: Path) -> None:
     """Nodes not reached by the run's current attempt leave the view; stale ones appear only on request."""
-    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+    store = open_store(tmp_path / "w.sqlite3")
     store.reserve_run(_run(attempt=2))
     first = store.put_node(_node(key="@0", attempt=2), 0)
     second = store.put_node(_node(key="@1", attempt=1), 0)
@@ -504,9 +601,9 @@ def test_stale_nodes_leave_the_current_view(tmp_path: Path) -> None:
     assert store.nodes(_RUN_B) == []
 
 
-def test_usage_is_append_only_and_deduplicated(tmp_path: Path) -> None:
+def test_usage_is_append_only_and_deduplicated(open_store: OpenStore, tmp_path: Path) -> None:
     """One entry per run, node, generation and turn; a repeat changes nothing."""
-    store, node = _store_with_node(tmp_path)
+    store, node = _store_with_node(open_store, tmp_path)
     assert store.add_usage(node.run_id, node.key, 1, 1, 1, {"cost_usd": 0.5, "input_tokens": 10})
     assert not store.add_usage(node.run_id, node.key, 1, 1, 1, {"cost_usd": 0.5, "input_tokens": 10})
     store.add_usage(node.run_id, node.key, 2, 1, 2, {"cost_usd": 0.25})  # a rerun in attempt 2
@@ -521,9 +618,9 @@ def test_usage_is_append_only_and_deduplicated(tmp_path: Path) -> None:
     }
 
 
-def test_unknown_price_marks_totals_unknown(tmp_path: Path) -> None:
+def test_unknown_price_marks_totals_unknown(open_store: OpenStore, tmp_path: Path) -> None:
     """A turn without a price makes the sum a lower bound, for its node and for the run."""
-    store, node = _store_with_node(tmp_path)
+    store, node = _store_with_node(open_store, tmp_path)
     store.put_node(_node(key="@1"), 0)
     store.add_usage(node.run_id, "@0", 1, 1, 1, {"cost_usd": 0.5, "output_tokens": 7, "tool_calls": 2})
     store.add_usage(node.run_id, "@1", 1, 1, 1, {"input_tokens": 3, "output_tokens": 4})
@@ -547,9 +644,9 @@ def test_unknown_price_marks_totals_unknown(tmp_path: Path) -> None:
     }
 
 
-def test_large_result_spills_to_a_file_and_prune_removes_it(tmp_path: Path) -> None:
+def test_large_result_spills_to_a_file_and_prune_removes_it(open_store: OpenStore, tmp_path: Path) -> None:
     """A result over 8 MiB lives in a file; the row keeps its path and a 64 KiB preview."""
-    store, node = _store_with_node(tmp_path)
+    store, node = _store_with_node(open_store, tmp_path)
     big = {"text": "x" * (9 * 1024 * 1024)}
     assert store.settle_node(node.run_id, node.key, 1, 0, state=WorkflowNodeState.COMPLETED, result=big)
     settled = _saved(store)
@@ -580,9 +677,9 @@ def test_large_result_spills_to_a_file_and_prune_removes_it(tmp_path: Path) -> N
     assert not (store.directory / "results" / node.run_id).exists()
 
 
-def test_settling_again_never_touches_a_committed_spill(tmp_path: Path) -> None:
+def test_settling_again_never_touches_a_committed_spill(open_store: OpenStore, tmp_path: Path) -> None:
     """A row that names a spill file keeps that file and its preview, whatever a later settlement brings."""
-    store, node = _store_with_node(tmp_path)
+    store, node = _store_with_node(open_store, tmp_path)
     first = {"text": "a" * (9 * 1024 * 1024)}
     assert store.settle_node(node.run_id, node.key, 1, 0, state=WorkflowNodeState.COMPLETED, result=first)
     settled = _saved(store)
@@ -597,11 +694,12 @@ def test_settling_again_never_touches_a_committed_spill(tmp_path: Path) -> None:
 
 
 def test_failed_spill_write_publishes_no_file_and_no_reference(
+    open_store: OpenStore,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A spill appears under its name only whole, and the row names it only after that."""
-    store, first = _store_with_node(tmp_path)
+    store, first = _store_with_node(open_store, tmp_path)
     big = {"text": "a" * (9 * 1024 * 1024)}
     assert store.settle_node(first.run_id, first.key, 1, 0, state=WorkflowNodeState.COMPLETED, result=big)
     node = store.put_node(_node(key="@1", state=WorkflowNodeState.RUNNING), 0)
@@ -623,9 +721,9 @@ def test_failed_spill_write_publishes_no_file_and_no_reference(
     assert sorted(path.name for path in results.iterdir()) == ["1-1.json", "2-1.json"]
 
 
-def test_prune_removes_only_old_finished_runs(tmp_path: Path) -> None:
+def test_prune_removes_only_old_finished_runs(open_store: OpenStore, tmp_path: Path) -> None:
     """Prune takes a finished run's rows and leaves newer and unfinished runs whole."""
-    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+    store = open_store(tmp_path / "w.sqlite3")
     for run_id in (_RUN_A, _RUN_B, _RUN_C):
         store.reserve_run(_run(run_id))
         store.put_node(_node(run_id=run_id), 0)
@@ -647,9 +745,9 @@ def test_prune_removes_only_old_finished_runs(tmp_path: Path) -> None:
     assert store.prune("2026-11-05T00:00:00Z") == 0
 
 
-def test_prune_compares_instants_at_an_exact_second_cutoff(tmp_path: Path) -> None:
+def test_prune_compares_instants_at_an_exact_second_cutoff(open_store: OpenStore, tmp_path: Path) -> None:
     """A finish later in the cutoff's own second is newer than the cutoff, however its timestamp is written."""
-    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+    store = open_store(tmp_path / "w.sqlite3")
     finishes = {
         _RUN_A: "2026-11-04T23:59:59.999999Z",
         _RUN_B: "2026-11-05T00:00:00.500000Z",
@@ -663,9 +761,9 @@ def test_prune_compares_instants_at_an_exact_second_cutoff(tmp_path: Path) -> No
     assert store.prune("2026-11-05T00:00:00.500001Z") == 2
 
 
-def test_log_returns_the_last_lines_in_order(tmp_path: Path) -> None:
+def test_log_returns_the_last_lines_in_order(open_store: OpenStore, tmp_path: Path) -> None:
     """The log is per run and reads back oldest first, capped to the newest lines."""
-    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+    store = open_store(tmp_path / "w.sqlite3")
     store.reserve_run(_run(_RUN_A))
     store.reserve_run(_run(_RUN_B))
     for number in range(4):
@@ -676,11 +774,11 @@ def test_log_returns_the_last_lines_in_order(tmp_path: Path) -> None:
 
 
 def _schema_version(path: Path) -> int:
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         return connection.execute("SELECT version FROM workflow_schema").fetchone()[0]
 
 
-def test_open_waits_for_another_opener_that_holds_the_new_database(tmp_path: Path) -> None:
+def test_open_waits_for_another_opener_that_holds_the_new_database(open_store: OpenStore, tmp_path: Path) -> None:
     """Opening a database that someone else is still creating waits for them, as every other statement does."""
     path = tmp_path / "w.sqlite3"
     holder = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
@@ -695,46 +793,50 @@ def test_open_waits_for_another_opener_that_holds_the_new_database(tmp_path: Pat
     releaser = threading.Thread(target=release)
     releaser.start()
     try:
-        store = WorkflowRunStore(path)
+        store = open_store(path)
     finally:
         releaser.join()
     assert _schema_version(path) == store_module.SCHEMA_VERSION
     assert store.reserve_run(_run())[1]
 
 
-def test_concurrent_first_opens_all_succeed(tmp_path: Path) -> None:
+def test_concurrent_first_opens_all_succeed(open_store: OpenStore, tmp_path: Path) -> None:
     """Openers that race to create the database each get a store on the same schema."""
     path = tmp_path / "fresh" / "w.sqlite3"
     barrier = threading.Barrier(8)
 
-    def open_store(_number: int) -> WorkflowRunStore:
+    def open_concurrently(_number: int) -> WorkflowRunStore:
         barrier.wait()
-        return WorkflowRunStore(path)
+        return open_store(path)
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        stores = list(pool.map(open_store, range(8)))
+        stores = list(pool.map(open_concurrently, range(8)))
     assert len(stores) == 8
     assert _schema_version(path) == store_module.SCHEMA_VERSION
     stores[0].reserve_run(_run())
     assert [run.run_id for run in stores[7].list_runs()] == [_RUN_A]
 
 
-def test_newer_schema_refuses_to_open(tmp_path: Path) -> None:
+def test_newer_schema_refuses_to_open(open_store: OpenStore, tmp_path: Path) -> None:
     """A database written by a newer MindRoom is not opened or changed."""
     path = tmp_path / "w.sqlite3"
-    WorkflowRunStore(path)
+    open_store(path)
     newer = _schema_version(path) + 1
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("UPDATE workflow_schema SET version = ?", (newer,))
     with pytest.raises(WorkflowRunStoreError, match=rf"Workflow store is from a newer MindRoom \(schema {newer}\)\."):
         WorkflowRunStore(path)
     assert _schema_version(path) == newer
 
 
-def test_migrations_run_in_order_from_version_zero(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_migrations_run_in_order_from_version_zero(
+    open_store: OpenStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Each migration runs once, in order, and the stored version follows."""
     path = tmp_path / "w.sqlite3"
-    store = WorkflowRunStore(path)
+    store = open_store(path)
     store.reserve_run(_run())
     assert _schema_version(path) == store_module.SCHEMA_VERSION == 2
 
@@ -750,22 +852,26 @@ def test_migrations_run_in_order_from_version_zero(tmp_path: Path, monkeypatch: 
 
     monkeypatch.setattr(store_module, "_MIGRATIONS", (*store_module._MIGRATIONS, second, third))
     for _ in range(2):
-        WorkflowRunStore(path)
+        open_store(path)
     assert calls == ["second", "third"]
     assert _schema_version(path) == 4
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         assert connection.execute("SELECT placeholder FROM workflow_runs").fetchall() == [("migrated",)]
 
     fresh = tmp_path / "fresh.sqlite3"
-    WorkflowRunStore(fresh)
+    open_store(fresh)
     assert calls == ["second", "third", "second", "third"]
     assert _schema_version(fresh) == 4
 
 
-def test_failed_migration_leaves_the_version_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_failed_migration_leaves_the_version_unchanged(
+    open_store: OpenStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A migration that raises rolls back, so the next open tries it again."""
     path = tmp_path / "w.sqlite3"
-    WorkflowRunStore(path)
+    open_store(path)
 
     def broken(connection: sqlite3.Connection) -> None:
         connection.execute("ALTER TABLE workflow_runs ADD COLUMN placeholder TEXT")
@@ -776,14 +882,14 @@ def test_failed_migration_leaves_the_version_unchanged(tmp_path: Path, monkeypat
     with pytest.raises(RuntimeError, match="placeholder failure"):
         WorkflowRunStore(path)
     assert _schema_version(path) == store_module.SCHEMA_VERSION
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         columns = [row[1] for row in connection.execute("PRAGMA table_info(workflow_runs)")]
     assert "placeholder" not in columns
 
 
-def test_claim_takes_an_ended_run_only_at_the_epoch_it_names(tmp_path: Path) -> None:
+def test_claim_takes_an_ended_run_only_at_the_epoch_it_names(open_store: OpenStore, tmp_path: Path) -> None:
     """A resume names the epoch the run had when it was accepted; a run that moved on since is left whole."""
-    store, node = _store_with_node(tmp_path)
+    store, node = _store_with_node(open_store, tmp_path)
     ended = set_run(store, _RUN_A, state=WorkflowRunState.FAILED, job_id="job-1", finished_at="2026-01-01T00:00:00Z")
     changes: dict[str, object] = {"state": WorkflowRunState.STARTING, "job_id": "job-2", "finished_at": None}
     claim = partial(store.update_run, _RUN_A, when=TERMINAL_RUN_STATES, rerun=[node.key], **changes)
@@ -805,9 +911,12 @@ def test_claim_takes_an_ended_run_only_at_the_epoch_it_names(tmp_path: Path) -> 
         claim(epoch=ended.epoch)
 
 
-def test_claim_counts_the_owners_live_runs_in_the_write_that_takes_the_run(tmp_path: Path) -> None:
+def test_claim_counts_the_owners_live_runs_in_the_write_that_takes_the_run(
+    open_store: OpenStore,
+    tmp_path: Path,
+) -> None:
     """An ended run that is taken becomes live again, so it needs a free slot; a refused claim changes nothing."""
-    store, node = _store_with_node(tmp_path)
+    store, node = _store_with_node(open_store, tmp_path)
     ended = set_run(store, _RUN_A, state=WorkflowRunState.COMPLETED)
     store.reserve_run(_run(_RUN_B))
     claim = partial(store.update_run, _RUN_A, ended.epoch, when=TERMINAL_RUN_STATES, rerun=[node.key])
@@ -840,9 +949,14 @@ _FENCED_WRITES: dict[str, Callable[[WorkflowRunStore, WorkflowNode, int], object
 
 @pytest.mark.parametrize("write", _FENCED_WRITES)
 @pytest.mark.parametrize("moved_on", ["next_attempt", "ended"])
-def test_every_write_of_an_attempt_is_refused_once_its_run_moved_on(tmp_path: Path, write: str, moved_on: str) -> None:
+def test_every_write_of_an_attempt_is_refused_once_its_run_moved_on(
+    open_store: OpenStore,
+    tmp_path: Path,
+    write: str,
+    moved_on: str,
+) -> None:
     """A write names the epoch it was decided on: after the run began another attempt or ended, it changes nothing."""
-    store, node = _store_with_node(tmp_path)
+    store, node = _store_with_node(open_store, tmp_path)
     store.put_node(_node("@1", attempt=0, state=WorkflowNodeState.COMPLETED), 0)
     held = set_run(store, _RUN_A, state=WorkflowRunState.RUNNING).epoch
     if moved_on == "next_attempt":
@@ -850,7 +964,7 @@ def test_every_write_of_an_attempt_is_refused_once_its_run_moved_on(tmp_path: Pa
         set_run(store, _RUN_A, state=WorkflowRunState.RUNNING)
     else:
         # The epoch alone does not open an ended run: also a write that names it is refused.
-        with sqlite3.connect(store.database_path) as connection:
+        with closing(sqlite3.connect(store.database_path)) as connection, connection:
             connection.execute("UPDATE workflow_runs SET state = 'failed'")
     before = store.get_run(_RUN_A), store.nodes(_RUN_A, include_stale=True), store.log(_RUN_A)
 
@@ -877,6 +991,7 @@ _EXPECTED_DIRTY_AFTER: dict[str, set[str]] = {
 
 @pytest.mark.parametrize(("ran", "expected"), list(_EXPECTED_DIRTY_AFTER.items()))
 def test_call_that_runs_makes_exactly_what_follows_it_in_earlier_attempts_run_again(
+    open_store: OpenStore,
     tmp_path: Path,
     ran: str,
     expected: set[str],
@@ -885,7 +1000,7 @@ def test_call_that_runs_makes_exactly_what_follows_it_in_earlier_attempts_run_ag
 
     Not a row of the call's own attempt, not an explicit rerun (''), and not an indeterminate call.
     """
-    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+    store = open_store(tmp_path / "w.sqlite3")
     store.reserve_run(_run())
     for key in _EXPECTED_DIRTY_AFTER:
         store.put_node(_node(key, state=WorkflowNodeState.COMPLETED, attempt=1), 0)
@@ -904,9 +1019,9 @@ def test_call_that_runs_makes_exactly_what_follows_it_in_earlier_attempts_run_ag
     assert _saved(store, "@10").digest == "digest"
 
 
-def test_first_attempt_and_a_clean_stamp_blank_nothing(tmp_path: Path) -> None:
+def test_first_attempt_and_a_clean_stamp_blank_nothing(open_store: OpenStore, tmp_path: Path) -> None:
     """Rows of the attempt that writes are never earlier ones, and a write without `dirty_after` leaves digests alone."""
-    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+    store = open_store(tmp_path / "w.sqlite3")
     store.reserve_run(_run())
     for key in ("@0", "@1"):
         store.put_node(_node(key, state=WorkflowNodeState.COMPLETED, attempt=1), 0, dirty_after=True)
@@ -920,9 +1035,9 @@ def test_first_attempt_and_a_clean_stamp_blank_nothing(tmp_path: Path) -> None:
     assert [node.digest for node in store.nodes(_RUN_A)] == ["digest", DIRTY_DIGEST, DIRTY_DIGEST]
 
 
-def test_prune_keeps_the_run_of_a_job_that_has_not_saved_its_report(tmp_path: Path) -> None:
+def test_prune_keeps_the_run_of_a_job_that_has_not_saved_its_report(open_store: OpenStore, tmp_path: Path) -> None:
     """An old run stays while its job still has to deliver it, and every run of a job while nobody can say which do."""
-    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+    store = open_store(tmp_path / "w.sqlite3")
     for run_id, job in ((_RUN_A, "job-a"), (_RUN_B, "job-b"), (_RUN_C, None)):
         store.reserve_run(_run(run_id, job_id=job))
         set_run(store, run_id, state=WorkflowRunState.COMPLETED, finished_at="2026-11-01T00:00:00Z")
@@ -948,9 +1063,9 @@ def test_report_that_was_accepted_is_delivered_in_a_form_that_is_no_larger_than_
     assert len(text) <= len(json.dumps(deep))
 
 
-def test_nodes_for_a_view_come_without_their_requests_and_results(tmp_path: Path) -> None:
+def test_nodes_for_a_view_come_without_their_requests_and_results(open_store: OpenStore, tmp_path: Path) -> None:
     """What a run's view reads of a call is all but its request and its result, which can be megabytes each."""
-    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+    store = open_store(tmp_path / "w.sqlite3")
     store.reserve_run(_run())
     store.put_node(_node("@0", kind="group", request={"op": "foreach"}, members=("/0:a",), label="foreach"), 0)
     call = _node("/0:a@0", request={"prompt": "p" * 10_000}, result="r" * 10_000, links={"job_id": "job"})
@@ -968,9 +1083,9 @@ def test_nodes_for_a_view_come_without_their_requests_and_results(tmp_path: Path
     assert store.nodes(_RUN_A)[1].request == call.request
 
 
-def test_every_write_of_a_run_tells_who_listens_which_run_changed(tmp_path: Path) -> None:
+def test_every_write_of_a_run_tells_who_listens_which_run_changed(open_store: OpenStore, tmp_path: Path) -> None:
     """Each write that changes what a run shows names the run, after it is saved; a refused write names none."""
-    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+    store = open_store(tmp_path / "w.sqlite3")
     store.reserve_run(_run())
     changed: list[str] = []
     store.on_change = changed.append
@@ -989,9 +1104,9 @@ def test_every_write_of_a_run_tells_who_listens_which_run_changed(tmp_path: Path
     assert store.get_run(_RUN_A).large is True
 
 
-def test_turn_costs_are_those_of_the_runs_own_priced_turns(tmp_path: Path) -> None:
+def test_turn_costs_are_those_of_the_runs_own_priced_turns(open_store: OpenStore, tmp_path: Path) -> None:
     """The cost of each model turn of a run's agents is listed by itself; a subagent's and an unpriced one are not."""
-    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+    store = open_store(tmp_path / "w.sqlite3")
     store.reserve_run(_run())
     for turn, cost in ((1, 0.6), (2, 0.0), ("cut:run", 0.3), ("sub:del", 9.0), (3, None)):
         store.add_usage(_RUN_A, "@0", 1, turn, 1, {"cost_usd": cost})
@@ -999,16 +1114,16 @@ def test_turn_costs_are_those_of_the_runs_own_priced_turns(tmp_path: Path) -> No
     assert sorted(store.usage_summary(_RUN_A).turn_costs) == [0.0, 0.3, 0.6]
 
 
-def test_v1_to_v2_migration_adds_attempt_column_and_scopes_log_queries(tmp_path: Path) -> None:
+def test_v1_to_v2_migration_adds_attempt_column_and_scopes_log_queries(open_store: OpenStore, tmp_path: Path) -> None:
     """Opening a v1 database adds workflow_log.attempt, backfills it from workflow_runs, and scopes logs by attempt."""
     path = tmp_path / "v1.sqlite3"
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("CREATE TABLE workflow_schema (version INTEGER NOT NULL)")
         store_module._create_schema(conn)
         conn.execute("INSERT INTO workflow_schema (version) VALUES (1)")
         conn.commit()
     # Populate v1 runs at attempt 1 (unambiguous) and attempt 2 (ambiguous) with pre-upgrade log rows.
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         cols = [row[1] for row in conn.execute("PRAGMA table_info(workflow_log)")]
         assert "attempt" not in cols
         for run, line in ((_run(_RUN_A, attempt=1), "legacy attempt 1"), (_run(_RUN_B, attempt=2), "legacy multi")):
@@ -1023,9 +1138,9 @@ def test_v1_to_v2_migration_adds_attempt_column_and_scopes_log_queries(tmp_path:
             )
         conn.commit()
 
-    store = WorkflowRunStore(path)
+    store = open_store(path)
     assert _schema_version(path) == 2
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         cols = [row[1] for row in conn.execute("PRAGMA table_info(workflow_log)")]
         indexes = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
     assert "attempt" in cols
@@ -1045,9 +1160,12 @@ def test_v1_to_v2_migration_adds_attempt_column_and_scopes_log_queries(tmp_path:
     assert store.log(_RUN_A, attempt=2) == ["attempt 2"]
 
 
-def test_usage_summary_scopes_by_node_to_current_generations_while_keeping_totals(tmp_path: Path) -> None:
+def test_usage_summary_scopes_by_node_to_current_generations_while_keeping_totals(
+    open_store: OpenStore,
+    tmp_path: Path,
+) -> None:
     """Per-node usage filters to current generations while run totals keep full multi-attempt spend."""
-    store, _ = _store_with_node(tmp_path)
+    store, _ = _store_with_node(open_store, tmp_path)
     store.add_usage(_RUN_A, "@0", 1, 1, 1, {"input_tokens": 100, "cost_usd": 0.50})
     store.add_usage(_RUN_A, "@0", 2, 1, 2, {"input_tokens": 50, "cost_usd": 0.25})
     store.add_usage(_RUN_A, "@1", 1, 1, 1, {"input_tokens": 20, "cost_usd": 0.10})
@@ -1065,9 +1183,12 @@ def test_usage_summary_scopes_by_node_to_current_generations_while_keeping_total
     assert store.usage_summary(_RUN_A).by_node["@0"]["cost_usd"] == pytest.approx(0.75)
 
 
-def test_node_previews_extracts_bounded_text_shell_and_json_and_skips_state_and_large_blobs(tmp_path: Path) -> None:
+def test_node_previews_extracts_bounded_text_shell_and_json_and_skips_state_and_large_blobs(
+    open_store: OpenStore,
+    tmp_path: Path,
+) -> None:
     """node_previews redacts structured secrets, survives bad UTF-8 surrogates, and skips state/null/stale/>16 KiB blobs."""
-    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+    store = open_store(tmp_path / "w.sqlite3")
     store.reserve_run(_run())
     cases: list[tuple[str, str, WorkflowNodeState, object, bool]] = [
         ("@0", "agent", WorkflowNodeState.COMPLETED, "  hello " + "a" * 80, False),
@@ -1096,7 +1217,7 @@ def test_node_previews_extracts_bounded_text_shell_and_json_and_skips_state_and_
         if state is WorkflowNodeState.COMPLETED:
             store.settle_node(_RUN_A, key, 1, 0, state=state, result=result)
     # Inject raw invalid UTF-8 surrogate bytes and malformed JSON directly into SQLite to verify resilience.
-    with sqlite3.connect(store.database_path) as conn:
+    with closing(sqlite3.connect(store.database_path)) as conn, conn:
         conn.execute(
             "UPDATE workflow_nodes SET result_json = CAST(? AS TEXT) WHERE run_id = ? AND key = '@11'",
             (b'"\xed\xa0\x80raw"', _RUN_A),
@@ -1126,7 +1247,11 @@ def test_node_previews_extracts_bounded_text_shell_and_json_and_skips_state_and_
     assert store.node_previews(_RUN_A, max_chars=0) == {}
 
 
-def test_octet_length_fallback_registers_on_older_sqlite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_octet_length_fallback_registers_on_older_sqlite(
+    open_store: OpenStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """On SQLite < 3.43, connections register a Python octet_length fallback that handles None, bytes, and UTF-8."""
     assert store_module._octet_length(None) is None
     assert store_module._octet_length(b"abc") == 3
@@ -1134,6 +1259,6 @@ def test_octet_length_fallback_registers_on_older_sqlite(tmp_path: Path, monkeyp
     assert store_module._octet_length("\ud800") == 3
 
     monkeypatch.setattr(store_module, "_OCTET_LENGTH_VERSION", (99, 0, 0))
-    store, _ = _store_with_node(tmp_path)
+    store, _ = _store_with_node(open_store, tmp_path)
     store.settle_node(_RUN_A, "@0", 1, 0, state=WorkflowNodeState.COMPLETED, result="fallback ok")
     assert store.node_previews(_RUN_A) == {"@0": "fallback ok"}

@@ -135,7 +135,7 @@ def _completed_outcome(node: WorkflowNode, call: ScriptCallRecord) -> Outcome:
 
 
 def call_outcome(node: WorkflowNode, call: ScriptCallRecord) -> Outcome:
-    """Map a broker receipt to how its node ends; the effect stamp says what is safe to run again."""
+    """Map a broker receipt to its outcome; a started call without a result may have written."""
     if call.state is ScriptCallState.COMPLETED:
         return _completed_outcome(node, call)
     details = cast("dict[str, object]", call.error if isinstance(call.error, dict) else {})

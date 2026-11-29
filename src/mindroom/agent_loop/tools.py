@@ -21,7 +21,7 @@ from mindroom.tool_system.invocation import (
     execute_tool_call,
     parse_tool_arguments,
 )
-from mindroom.tool_system.progress import shown_progress, tool_progress_reporter
+from mindroom.tool_system.progress import shown_progress, tool_progress_reporter, track_tool_output_writes
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
@@ -393,13 +393,17 @@ async def _run_call(
             flush_scheduled = True
         loop.call_soon_threadsafe(schedule_flush)
 
+    read_only = call.function.is_read_only_call(execution.tool_args)
     try:
-        with tool_progress_reporter(report):
+        with tool_progress_reporter(report), track_tool_output_writes(enabled=read_only) as output_writes:
             outcome = await execute_tool_call(call.function, execution.tool_args, context, middleware=middleware)
     finally:
         with lock:
             returned = True
         flush()  # The latest report lands before the result.
+    execution.read_only = read_only and not (
+        outcome.is_error or output_writes.started or outcome.saved_output is not None
+    )
     execution.result = outcome.content
     execution.is_error = outcome.is_error
     execution.counts_as_tool_failure = outcome.counts_as_tool_failure

@@ -1599,6 +1599,8 @@ class _MultiAgentOrchestrator:
             await run_shutdown_step("tool_job_execution", self._tool_job_runtime.quiesce())
         except Exception:
             logger.exception("Background tool job runtime shutdown failed")
+        else:
+            await run_shutdown_step("workflow_store", self._workflow_runtime.close_store())
         await run_shutdown_step("approval_runtime", shutdown_approval_runtime())
         await run_shutdown_step("config_reload", self.config_reload.cancel())
         owner = self._mcp_catalog_change_task_owner

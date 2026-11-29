@@ -512,6 +512,7 @@ async def _answer_resumed(
             # runs it without asking again.
             function = replace(state.offered.functions[execution.tool_name], gate=None)
             execution.requires_confirmation = False
+            execution.read_only = False
             planned = PlannedCall(function=function, execution=execution)
             if hooks.before_dispatch is not None:
                 # Approved calls run one after another, so each is announced alone: the record then holds the

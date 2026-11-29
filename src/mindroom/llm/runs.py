@@ -81,6 +81,8 @@ class ToolExecution:
     tool_call_id: str
     tool_name: str
     tool_args: dict[str, Any] | None = None
+    # Only a finished call observed without output writes earns durable replay proof.
+    read_only: bool = False
     is_error: bool | None = None
     result: str | None = None
     child_run_id: str | None = None
@@ -153,6 +155,13 @@ class ToolExecution:
         #   tests/llm/test_codecs.py::test_a_run_whose_tool_executions_have_no_call_ids_still_loads
         if not values.get("tool_call_id"):
             values["tool_call_id"] = _stored_call_id(data)
+        # LEGACY_COMPAT: Tool executions stored before replay proof have no `read_only` key.
+        # Legacy format: an omitted key (also omitted when false in the current format).
+        # Last legacy release: v2026.11.739; its successor stores the key on proven read-only calls.
+        # Handling: only a JSON true is proof; absent or invalid values keep the conservative default.
+        # Coverage: tests/test_tool_read_only.py::test_tool_execution_persists_only_positive_read_only_proof
+        if values.get("read_only") is not True:
+            values.pop("read_only", None)
         return cls(**values)
 
 

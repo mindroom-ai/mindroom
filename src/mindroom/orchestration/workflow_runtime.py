@@ -123,6 +123,10 @@ class WorkflowRuntimeLifecycle:
             await self.views.close()
         await self.engine.close()
 
+    async def close_store(self) -> None:
+        """Release the store after the job runtime has quiesced its workflow jobs."""
+        await asyncio.to_thread(self.engine.store.close)
+
 
 def build_workflow_runtime(script_runtime: ScriptRuntimeLifecycle) -> WorkflowRuntimeLifecycle:
     """Construct the workflow store, beside the script store, and the engine on the script runtime's manager and broker."""
