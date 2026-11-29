@@ -684,14 +684,11 @@ def _timer_node(node: WorkflowNode) -> WorkflowNode:
 async def _save_wait(engine: WorkflowEngine, run: WorkflowRun, epoch: int, node: WorkflowNode) -> NodeReceipt:
     if node.kind == "ask":
         validate_question_options(node.request.get("options"))
-        over = await engine.check_budget(run)
-        node = replace(
-            node,
-            state=WorkflowNodeState.QUEUED if over else WorkflowNodeState.WAITING,
-            waiting_on=None if over else "user",
-        )
+        node = replace(node, state=WorkflowNodeState.WAITING, waiting_on="user")
     else:
         node = _timer_node(node)
+    if node.state is WorkflowNodeState.WAITING and await engine.check_budget(run):
+        node = replace(node, state=WorkflowNodeState.QUEUED, waiting_on=None)
     saved = await asyncio.to_thread(engine.store.put_node, node, epoch, dirty_after=True)
     if saved.state is WorkflowNodeState.WAITING:
         await engine.restate(run.run_id)

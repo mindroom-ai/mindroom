@@ -121,6 +121,26 @@ async def test_timer_parks_working_time_and_does_not_take_the_execution_slot(sta
 
 
 @pytest.mark.asyncio
+async def test_child_sleep_does_not_arm_when_parent_budget_is_exhausted(stack: WorkflowStack) -> None:
+    """A queued timer's long poll ends with the interrupted attempt, not the far-off deadline."""
+    parent = stack.store.get_run(stack.run_id)
+    stack.store.update_run(parent.run_id, parent.epoch, max_cost_usd=1.0)
+    stack.store.add_usage(parent.run_id, "@0", 1, 1, parent.attempt, {"cost_usd": 1.0}, epoch=parent.epoch)
+    child = await stack.start(parent_run_id=parent.run_id, parent_node_key="@0")
+    attempt = stack.attempt
+
+    pending = await stack.submit("@0", "sleep", {"seconds": 86400})
+    assert pending.state == "queued"
+    with pytest.raises(SupersededAttemptError):
+        await asyncio.wait_for(nodes.node_receipt(stack.engine, attempt, pending.id, wait=25), timeout=5)
+
+    ended = stack.store.get_run(child.run_id)
+    assert (ended.state, ended.error) == (WorkflowRunState.INTERRUPTED, "Stopped at the cost limit ($1.00 of $1.00).")
+    timer = _saved(stack)
+    assert (timer.state, timer.waiting_on) == (WorkflowNodeState.CANCELLED, None)
+
+
+@pytest.mark.asyncio
 async def test_absolute_timestamp_normalizes_to_utc(stack: WorkflowStack) -> None:
     """An aware ISO timestamp in the past finishes now, storing its deadline in UTC."""
     done = await stack.submit("@0", "sleep", {"when": "2020-01-01T01:00:00+01:00"})
