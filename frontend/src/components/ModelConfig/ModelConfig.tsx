@@ -495,7 +495,8 @@ const MODEL_EDITOR_FIELDS = [
 ] as const;
 
 function supportsModelApiSelection(provider: string): boolean {
-  return provider === "openai" || provider === "openrouter";
+  const normalizedProvider = provider.trim().toLowerCase();
+  return normalizedProvider === "openai" || normalizedProvider === "openrouter";
 }
 
 /** Fields More settings leaves out because saving the row drops them for this provider. */

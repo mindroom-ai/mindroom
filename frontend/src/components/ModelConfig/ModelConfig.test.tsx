@@ -413,7 +413,6 @@ describe("ModelConfig", () => {
     };
 
     beforeEach(() => {
-      addModels({ default: hostedSol });
       vi.mocked(useConfigSchema).mockReturnValue({
         schema: configSchema as JsonSchema,
         error: null,
@@ -421,23 +420,29 @@ describe("ModelConfig", () => {
       });
     });
 
-    it("keeps Responses on the hosted Sol default when saving a display name", async () => {
-      render(<ModelConfig />);
-      const row = editRow("default");
-      fireEvent.change(within(row).getByLabelText("Display name"), {
-        target: { value: "Sol" },
-      });
-      fireEvent.click(within(row).getByRole("button", { name: "Save" }));
+    it.each(["openrouter", "OpenRouter"])(
+      "keeps Responses on the hosted Sol default when saving a display name (%s)",
+      async (provider) => {
+        const model = { ...hostedSol, provider };
+        addModels({ default: model });
+        render(<ModelConfig />);
+        const row = editRow("default");
+        fireEvent.change(within(row).getByLabelText("Display name"), {
+          target: { value: "Sol" },
+        });
+        fireEvent.click(within(row).getByRole("button", { name: "Save" }));
 
-      await waitFor(() => {
-        expect(mockStore.updateConfigValue).toHaveBeenCalledWith(
-          ["models", "default"],
-          { ...hostedSol, display_name: "Sol" },
-        );
-      });
-    });
+        await waitFor(() => {
+          expect(mockStore.updateConfigValue).toHaveBeenCalledWith(
+            ["models", "default"],
+            { ...model, display_name: "Sol" },
+          );
+        });
+      },
+    );
 
     it("edits the API in More settings but clears it when switching to Anthropic", async () => {
+      addModels({ default: hostedSol });
       render(<ModelConfig />);
       const row = editRow("default");
       fireEvent.click(
