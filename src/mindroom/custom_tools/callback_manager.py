@@ -57,7 +57,7 @@ class CallbackManagerTools(Toolkit):
     @staticmethod
     def _context() -> ToolRuntimeContext:
         context = require_external_trigger_owner_context("Callback manager")
-        if not context.config.external_trigger_policy.enabled:
+        if not context.config.triggers.enabled:
             msg = "Callback manager requires external triggers to be enabled."
             raise ExternalTriggerContextError(msg)
         return context

@@ -16,12 +16,6 @@ import nio
 import pytest
 from pydantic import ValidationError
 
-from mindroom.config.external_trigger_policy import (
-    Ed25519EventSourceConfig,
-    ExternalTriggerPolicyConfig,
-    GitHubEventSourceConfig,
-    HmacEventSourceConfig,
-)
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.models import lazy_loading_prohibited_reason
 from mindroom.config.personal_agents import (
@@ -31,6 +25,12 @@ from mindroom.config.personal_agents import (
 )
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.tool_aliases import TOOL_ALIASES, canonical_tool_name
+from mindroom.config.triggers import (
+    Ed25519EventSourceConfig,
+    GitHubEventSourceConfig,
+    HmacEventSourceConfig,
+    TriggersConfig,
+)
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.custom_tools.triggers import TriggersTools
 from mindroom.event_journal import ConversationCursor
@@ -127,7 +127,7 @@ def _config(
                 "other-room": {"display_name": "Other"},
                 "secret-room": {"display_name": "Secret"},
             },
-            "external_trigger_policy": ExternalTriggerPolicyConfig(
+            "triggers": TriggersConfig(
                 enabled=enabled,
                 reactive_enabled=reactive_enabled,
                 admin_users=admin_users or [],
@@ -1319,7 +1319,7 @@ async def test_list_returns_safe_authorized_event_sources_metadata(tmp_path: Pat
     assert "public_key" not in json.dumps(admin_list["event_sources"])
     assert "secret_env" not in json.dumps(admin_list["event_sources"])
 
-    disabled_config = _config(reactive_enabled=False, event_sources=config.external_trigger_policy.event_sources)
+    disabled_config = _config(reactive_enabled=False, event_sources=config.triggers.event_sources)
     with tool_runtime_context(_context(tmp_path, requester_id="@owner:example.org", config=disabled_config)):
         disabled_list = _payload(await tool.triggers_read(action="list"))
     assert disabled_list["event_sources"] == []

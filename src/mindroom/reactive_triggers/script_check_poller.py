@@ -108,7 +108,7 @@ class ScriptCheckPoller:
 
     async def admit_due(self, *, now: float | None = None) -> list[asyncio.Task[bool]]:
         """Admit due script_check triggers into available slots without blocking; return spawned tasks."""
-        pol = self._config_provider().external_trigger_policy
+        pol = self._config_provider().triggers
         if (
             self._stopped
             or self._tick_runner is None
@@ -241,7 +241,7 @@ class ScriptCheckPoller:
     ) -> bool:
         assert isinstance(rule.source, ScriptCheckSourceSpec)
         config = self._config_provider()
-        min_poll = float(config.external_trigger_policy.min_script_check_poll_interval_seconds)
+        min_poll = float(config.triggers.min_script_check_poll_interval_seconds)
         effective_interval = max(min_poll, float(rule.source.poll_interval_seconds))
         if failure := check_script_check_access(
             config,

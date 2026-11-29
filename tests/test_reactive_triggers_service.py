@@ -17,9 +17,9 @@ import pytest
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.config.agent import AgentConfig, TeamConfig
-from mindroom.config.external_trigger_policy import ExternalTriggerPolicyConfig, GitHubEventSourceConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
+from mindroom.config.triggers import GitHubEventSourceConfig, TriggersConfig
 from mindroom.constants import (
     AGENT_AUTHORED_KEY,
     SOURCE_KIND_KEY,
@@ -110,7 +110,7 @@ def _make_config(
                 "cheap": ModelConfig(provider="openai", id="gpt-mini"),
             },
             bot_accounts=bot_accounts or [],
-            external_trigger_policy=ExternalTriggerPolicyConfig(
+            triggers=TriggersConfig(
                 enabled=enabled,
                 reactive_enabled=reactive_enabled,
                 max_fires_per_hour=max_fires_per_hour,
@@ -2321,7 +2321,7 @@ async def test_cross_room_source_responder_auth_revocation_skips_room_message_an
                 "default": ModelConfig(provider="openai", id="gpt-test"),
                 "cheap": ModelConfig(provider="openai", id="gpt-mini"),
             },
-            external_trigger_policy=ExternalTriggerPolicyConfig(enabled=True, reactive_enabled=True),
+            triggers=TriggersConfig(enabled=True, reactive_enabled=True),
         ),
         test_runtime_paths(tmp_path),
     )
@@ -2422,7 +2422,7 @@ async def test_cross_room_source_responder_pending_membership_retries_before_tri
                 ),
             },
             models={"default": ModelConfig(provider="openai", id="gpt-test")},
-            external_trigger_policy=ExternalTriggerPolicyConfig(enabled=True, reactive_enabled=True),
+            triggers=TriggersConfig(enabled=True, reactive_enabled=True),
         ),
         test_runtime_paths(tmp_path),
     )
@@ -2492,7 +2492,7 @@ async def test_include_bots_polling_and_dispatch_allow_other_mindroom_bot_and_bl
             },
             bot_accounts=["@unlisted_ext_bot:example.org"],
             models={"default": ModelConfig(provider="openai", id="gpt-test")},
-            external_trigger_policy=ExternalTriggerPolicyConfig(enabled=True, reactive_enabled=True),
+            triggers=TriggersConfig(enabled=True, reactive_enabled=True),
         ),
         test_runtime_paths(tmp_path),
     )
@@ -2612,7 +2612,7 @@ async def test_include_bots_polling_requires_persisted_account_and_rejects_synth
                 "helper": AgentConfig(display_name="Helper", rooms=[_ROOM_A], access={"users": [_OWNER]}),
             },
             models={"default": ModelConfig(provider="openai", id="gpt-test")},
-            external_trigger_policy=ExternalTriggerPolicyConfig(enabled=True, reactive_enabled=True),
+            triggers=TriggersConfig(enabled=True, reactive_enabled=True),
         ),
         test_runtime_paths(tmp_path),
     )

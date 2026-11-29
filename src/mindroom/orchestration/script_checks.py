@@ -452,7 +452,7 @@ class _ScriptCheckRunner:
         _now: float,
     ) -> ScriptCheckTickOutcome:
         run_id = f"script-{uuid.uuid4().hex}"
-        timeout_seconds = config.external_trigger_policy.script_check_timeout_seconds
+        timeout_seconds = config.triggers.script_check_timeout_seconds
         try:
             prepared = await asyncio.wait_for(
                 self._prepare(rule, checkpoint, config, run_id),

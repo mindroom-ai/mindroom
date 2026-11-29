@@ -16,7 +16,7 @@ from mindroom.api import config_lifecycle
 from mindroom.api.app_state import notify_reactive_event_loop
 from mindroom.authorization import is_sender_allowed_for_agent_reply_in_room
 from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
-from mindroom.config.external_trigger_policy import (
+from mindroom.config.triggers import (
     Ed25519EventSourceConfig,
     ExternalEventSourceConfig,
     GitHubEventSourceConfig,
@@ -173,7 +173,7 @@ async def _request_config_and_trigger_snapshot(
         config, runtime_paths = config_lifecycle.read_committed_runtime_config(request)
     except HTTPException as exc:
         raise HTTPException(status_code=503, detail="External trigger configuration is not available") from exc
-    if not config.external_trigger_policy.enabled:
+    if not config.triggers.enabled:
         raise HTTPException(status_code=404, detail="External trigger not found")
 
     trigger_store = _trigger_store(runtime_paths)
@@ -726,7 +726,7 @@ def _request_config_and_event_source(
         config, runtime_paths = config_lifecycle.read_committed_runtime_config(request)
     except HTTPException as exc:
         raise HTTPException(status_code=503, detail="External event source configuration is not available") from exc
-    policy = config.external_trigger_policy
+    policy = config.triggers
     if not policy.is_reactive_active:
         raise HTTPException(status_code=404, detail="External event source not found")
     source = policy.event_sources.get(source_id)

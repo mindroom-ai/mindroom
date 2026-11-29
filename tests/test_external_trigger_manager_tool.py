@@ -80,7 +80,7 @@ def _config(
                 },
             },
             "rooms": {"lobby": {"display_name": "Lobby"}, "other-room": {"display_name": "Other"}},
-            "external_trigger_policy": {"admin_users": admin_users or []},
+            "triggers": {"admin_users": admin_users or []},
             "administrators": platform_administrators or [],
         },
     )

@@ -1,4 +1,4 @@
-"""External trigger policy configuration."""
+"""Configuration for MindRoom triggers."""
 
 from __future__ import annotations
 
@@ -407,8 +407,8 @@ ExternalEventSourceConfig = Annotated[
 ]
 
 
-class ExternalTriggerPolicyConfig(BaseModel):
-    """Global policy for tool-managed external trigger records."""
+class TriggersConfig(BaseModel):
+    """Configure direct signed webhooks, reactive watches, shared event sources, and script checks."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -525,7 +525,7 @@ class ExternalTriggerPolicyConfig(BaseModel):
         return self.enabled and self.reactive_enabled
 
     @model_validator(mode="after")
-    def validate_defaults_fit_caps(self) -> ExternalTriggerPolicyConfig:
+    def validate_defaults_fit_caps(self) -> TriggersConfig:
         """Ensure defaults never exceed policy caps."""
         if self.default_replay_window_seconds > self.max_replay_window_seconds:
             msg = "default_replay_window_seconds must not exceed max_replay_window_seconds"

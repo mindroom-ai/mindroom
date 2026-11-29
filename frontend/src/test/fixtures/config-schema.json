@@ -2721,200 +2721,6 @@
         "name"
       ]
     },
-    "ExternalTriggerPolicyConfig": {
-      "additionalProperties": false,
-      "description": "Global policy for tool-managed external trigger records.",
-      "properties": {
-        "enabled": {
-          "default": true,
-          "description": "Whether the external trigger API is enabled",
-          "title": "Enabled",
-          "type": "boolean"
-        },
-        "default_replay_window_seconds": {
-          "default": 300,
-          "description": "Default accepted signature age for newly created signed triggers",
-          "maximum": 3600,
-          "minimum": 30,
-          "title": "Default Replay Window Seconds",
-          "type": "integer"
-        },
-        "max_replay_window_seconds": {
-          "default": 3600,
-          "description": "Maximum accepted signature age any signed trigger may request",
-          "maximum": 3600,
-          "minimum": 30,
-          "title": "Max Replay Window Seconds",
-          "type": "integer"
-        },
-        "default_max_body_bytes": {
-          "default": 65536,
-          "description": "Default request body size limit for newly created triggers",
-          "maximum": 262144,
-          "minimum": 1024,
-          "title": "Default Max Body Bytes",
-          "type": "integer"
-        },
-        "max_body_bytes": {
-          "default": 262144,
-          "description": "Maximum request body size any trigger may request",
-          "maximum": 262144,
-          "minimum": 1024,
-          "title": "Max Body Bytes",
-          "type": "integer"
-        },
-        "max_triggers_per_owner": {
-          "default": 20,
-          "description": "Maximum trigger records one owner may create",
-          "maximum": 1000,
-          "minimum": 1,
-          "title": "Max Triggers Per Owner",
-          "type": "integer"
-        },
-        "admin_users": {
-          "default": [],
-          "description": "Matrix users allowed to manage external triggers for other owners",
-          "items": {
-            "type": "string"
-          },
-          "title": "Admin Users",
-          "type": "array"
-        },
-        "reactive_enabled": {
-          "default": true,
-          "description": "Whether reactive triggers are enabled",
-          "title": "Reactive Enabled",
-          "type": "boolean"
-        },
-        "max_reactive_triggers_per_owner": {
-          "default": 50,
-          "description": "Maximum reactive trigger records one owner may create",
-          "maximum": 1000,
-          "minimum": 1,
-          "title": "Max Reactive Triggers Per Owner",
-          "type": "integer"
-        },
-        "max_fires_per_hour": {
-          "default": 60,
-          "description": "Maximum allowed fires per hour cap for reactive triggers",
-          "maximum": 600,
-          "minimum": 1,
-          "title": "Max Fires Per Hour",
-          "type": "integer"
-        },
-        "event_sources": {
-          "additionalProperties": {
-            "discriminator": {
-              "mapping": {
-                "ed25519": "#/$defs/Ed25519EventSourceConfig",
-                "github": "#/$defs/GitHubEventSourceConfig",
-                "hmac": "#/$defs/HmacEventSourceConfig"
-              },
-              "propertyName": "kind"
-            },
-            "oneOf": [
-              {
-                "$ref": "#/$defs/GitHubEventSourceConfig"
-              },
-              {
-                "$ref": "#/$defs/Ed25519EventSourceConfig"
-              },
-              {
-                "$ref": "#/$defs/HmacEventSourceConfig"
-              }
-            ]
-          },
-          "default": {},
-          "description": "Named shared external event sources keyed by source_id",
-          "title": "Event Sources",
-          "type": "object"
-        },
-        "github_pr_polling_enabled": {
-          "default": true,
-          "description": "Enable polling for github_pr watches",
-          "title": "Github Pr Polling Enabled",
-          "type": "boolean"
-        },
-        "min_github_pr_poll_interval_seconds": {
-          "default": 60,
-          "description": "Min PR poll interval (s)",
-          "maximum": 3600,
-          "minimum": 30,
-          "title": "Min Github Pr Poll Interval Seconds",
-          "type": "integer"
-        },
-        "max_github_pr_watches_per_owner": {
-          "default": 20,
-          "description": "Max github_pr watches/owner",
-          "maximum": 200,
-          "minimum": 1,
-          "title": "Max Github Pr Watches Per Owner",
-          "type": "integer"
-        },
-        "script_check_enabled": {
-          "default": true,
-          "description": "Enable scheduled script_check triggers",
-          "title": "Script Check Enabled",
-          "type": "boolean"
-        },
-        "script_check_runtime": {
-          "default": "auto",
-          "description": "Runtime for new scheduled script checks",
-          "enum": [
-            "auto",
-            "monty",
-            "worker"
-          ],
-          "title": "Script Check Runtime",
-          "type": "string"
-        },
-        "min_script_check_poll_interval_seconds": {
-          "default": 60,
-          "description": "Min script_check poll (s)",
-          "maximum": 3600,
-          "minimum": 30,
-          "title": "Min Script Check Poll Interval Seconds",
-          "type": "integer"
-        },
-        "max_script_checks_per_owner": {
-          "default": 10,
-          "description": "Max active script_check triggers/owner",
-          "maximum": 200,
-          "minimum": 1,
-          "title": "Max Script Checks Per Owner",
-          "type": "integer"
-        },
-        "script_check_timeout_seconds": {
-          "default": 30,
-          "description": "Max runtime per script_check tick (s)",
-          "maximum": 120,
-          "minimum": 5,
-          "title": "Script Check Timeout Seconds",
-          "type": "integer"
-        },
-        "script_check_allowed_tools": {
-          "anyOf": [
-            {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Optional toolkit allowlist for ticks",
-          "title": "Script Check Allowed Tools",
-          "x-mindroom": {
-            "reference": "tool"
-          }
-        }
-      },
-      "title": "ExternalTriggerPolicyConfig",
-      "type": "object"
-    },
     "GitHubEventSourceConfig": {
       "additionalProperties": false,
       "description": "Shared GitHub webhook event source configuration.",
@@ -6234,6 +6040,200 @@
       "title": "ToolTracePreviewConfig",
       "type": "object"
     },
+    "TriggersConfig": {
+      "additionalProperties": false,
+      "description": "Configure direct signed webhooks, reactive watches, shared event sources, and script checks.",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "description": "Whether the external trigger API is enabled",
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "default_replay_window_seconds": {
+          "default": 300,
+          "description": "Default accepted signature age for newly created signed triggers",
+          "maximum": 3600,
+          "minimum": 30,
+          "title": "Default Replay Window Seconds",
+          "type": "integer"
+        },
+        "max_replay_window_seconds": {
+          "default": 3600,
+          "description": "Maximum accepted signature age any signed trigger may request",
+          "maximum": 3600,
+          "minimum": 30,
+          "title": "Max Replay Window Seconds",
+          "type": "integer"
+        },
+        "default_max_body_bytes": {
+          "default": 65536,
+          "description": "Default request body size limit for newly created triggers",
+          "maximum": 262144,
+          "minimum": 1024,
+          "title": "Default Max Body Bytes",
+          "type": "integer"
+        },
+        "max_body_bytes": {
+          "default": 262144,
+          "description": "Maximum request body size any trigger may request",
+          "maximum": 262144,
+          "minimum": 1024,
+          "title": "Max Body Bytes",
+          "type": "integer"
+        },
+        "max_triggers_per_owner": {
+          "default": 20,
+          "description": "Maximum trigger records one owner may create",
+          "maximum": 1000,
+          "minimum": 1,
+          "title": "Max Triggers Per Owner",
+          "type": "integer"
+        },
+        "admin_users": {
+          "default": [],
+          "description": "Matrix users allowed to manage external triggers for other owners",
+          "items": {
+            "type": "string"
+          },
+          "title": "Admin Users",
+          "type": "array"
+        },
+        "reactive_enabled": {
+          "default": true,
+          "description": "Whether reactive triggers are enabled",
+          "title": "Reactive Enabled",
+          "type": "boolean"
+        },
+        "max_reactive_triggers_per_owner": {
+          "default": 50,
+          "description": "Maximum reactive trigger records one owner may create",
+          "maximum": 1000,
+          "minimum": 1,
+          "title": "Max Reactive Triggers Per Owner",
+          "type": "integer"
+        },
+        "max_fires_per_hour": {
+          "default": 60,
+          "description": "Maximum allowed fires per hour cap for reactive triggers",
+          "maximum": 600,
+          "minimum": 1,
+          "title": "Max Fires Per Hour",
+          "type": "integer"
+        },
+        "event_sources": {
+          "additionalProperties": {
+            "discriminator": {
+              "mapping": {
+                "ed25519": "#/$defs/Ed25519EventSourceConfig",
+                "github": "#/$defs/GitHubEventSourceConfig",
+                "hmac": "#/$defs/HmacEventSourceConfig"
+              },
+              "propertyName": "kind"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/$defs/GitHubEventSourceConfig"
+              },
+              {
+                "$ref": "#/$defs/Ed25519EventSourceConfig"
+              },
+              {
+                "$ref": "#/$defs/HmacEventSourceConfig"
+              }
+            ]
+          },
+          "default": {},
+          "description": "Named shared external event sources keyed by source_id",
+          "title": "Event Sources",
+          "type": "object"
+        },
+        "github_pr_polling_enabled": {
+          "default": true,
+          "description": "Enable polling for github_pr watches",
+          "title": "Github Pr Polling Enabled",
+          "type": "boolean"
+        },
+        "min_github_pr_poll_interval_seconds": {
+          "default": 60,
+          "description": "Min PR poll interval (s)",
+          "maximum": 3600,
+          "minimum": 30,
+          "title": "Min Github Pr Poll Interval Seconds",
+          "type": "integer"
+        },
+        "max_github_pr_watches_per_owner": {
+          "default": 20,
+          "description": "Max github_pr watches/owner",
+          "maximum": 200,
+          "minimum": 1,
+          "title": "Max Github Pr Watches Per Owner",
+          "type": "integer"
+        },
+        "script_check_enabled": {
+          "default": true,
+          "description": "Enable scheduled script_check triggers",
+          "title": "Script Check Enabled",
+          "type": "boolean"
+        },
+        "script_check_runtime": {
+          "default": "auto",
+          "description": "Runtime for new scheduled script checks",
+          "enum": [
+            "auto",
+            "monty",
+            "worker"
+          ],
+          "title": "Script Check Runtime",
+          "type": "string"
+        },
+        "min_script_check_poll_interval_seconds": {
+          "default": 60,
+          "description": "Min script_check poll (s)",
+          "maximum": 3600,
+          "minimum": 30,
+          "title": "Min Script Check Poll Interval Seconds",
+          "type": "integer"
+        },
+        "max_script_checks_per_owner": {
+          "default": 10,
+          "description": "Max active script_check triggers/owner",
+          "maximum": 200,
+          "minimum": 1,
+          "title": "Max Script Checks Per Owner",
+          "type": "integer"
+        },
+        "script_check_timeout_seconds": {
+          "default": 30,
+          "description": "Max runtime per script_check tick (s)",
+          "maximum": 120,
+          "minimum": 5,
+          "title": "Script Check Timeout Seconds",
+          "type": "integer"
+        },
+        "script_check_allowed_tools": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional toolkit allowlist for ticks",
+          "title": "Script Check Allowed Tools",
+          "x-mindroom": {
+            "reference": "tool"
+          }
+        }
+      },
+      "title": "TriggersConfig",
+      "type": "object"
+    },
     "TypeSafeJudgmentConfig": {
       "additionalProperties": false,
       "description": "Use System One probabilities.",
@@ -6926,8 +6926,8 @@
       "title": "Mcp Servers",
       "type": "object"
     },
-    "external_trigger_policy": {
-      "$ref": "#/$defs/ExternalTriggerPolicyConfig",
+    "triggers": {
+      "$ref": "#/$defs/TriggersConfig",
       "default": {
         "enabled": true,
         "default_replay_window_seconds": 300,
@@ -6950,7 +6950,7 @@
         "script_check_timeout_seconds": 30,
         "script_check_allowed_tools": null
       },
-      "description": "Global policy for tool-managed signed external triggers"
+      "description": "Global settings for direct signed webhooks, reactive watches, shared event sources, and script checks"
     },
     "models": {
       "additionalProperties": {

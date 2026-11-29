@@ -405,7 +405,7 @@ def config_data(
             "other_agent": {"display_name": "Other"},
         },
         "rooms": {"launch": {"display_name": "Launch"}},
-        "external_trigger_policy": {"enabled": True, "reactive_enabled": True},
+        "triggers": {"enabled": True, "reactive_enabled": True},
         "slack": {"email_domain": "example.com", "matrix_user_id_template": "@{localpart}:example.org"},
     }
 

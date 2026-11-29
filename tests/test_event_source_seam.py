@@ -28,10 +28,10 @@ from mindroom.api.config_lifecycle import ApiSnapshot, ApiState
 from mindroom.api.plugin_routes import mount_plugin_routes
 from mindroom.config.agent import AgentConfig
 from mindroom.config.auth import AuthorizationConfig
-from mindroom.config.external_trigger_policy import ExternalTriggerPolicyConfig, GitHubEventSourceConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.config.plugin import PluginEntryConfig
+from mindroom.config.triggers import GitHubEventSourceConfig, TriggersConfig
 from mindroom.constants import HOOK_SOURCE_KEY, PER_FIRE_THREAD_ROOT_KEY, SOURCE_KIND_KEY
 from mindroom.custom_tools.triggers import _READ_ALLOWED_PARAMS, _WRITE_ALLOWED_PARAMS, TriggersTools
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND, hook_source_from_content
@@ -119,7 +119,7 @@ def _make_config(
                 "cheap": ModelConfig(provider="openai", id="gpt-mini"),
             },
             authorization=AuthorizationConfig(aliases=aliases or {}),
-            external_trigger_policy=ExternalTriggerPolicyConfig(
+            triggers=TriggersConfig(
                 enabled=True,
                 reactive_enabled=reactive_enabled,
                 event_sources=event_sources or {},
@@ -1242,7 +1242,7 @@ def _seam_env(tmp_path: Path, *, connected_users: set[str] | None = None) -> _Se
             },
             rooms={"priv": {"display_name": "Private"}, "shared": {"display_name": "Shared"}},
             models={"default": ModelConfig(provider="openai", id="gpt-test")},
-            external_trigger_policy=ExternalTriggerPolicyConfig(
+            triggers=TriggersConfig(
                 enabled=True,
                 reactive_enabled=True,
                 admin_users=[_ADMIN],
@@ -1686,7 +1686,7 @@ async def test_registered_and_yaml_external_sources_are_strictly_isolated(tmp_pa
 
     # If a source_id appears in BOTH YAML event_sources and EventSourceRegistry, subscribe_event fails closed.
     env = _seam_env(tmp_path / "conflict", connected_users={_OWNER})
-    env.config.external_trigger_policy.event_sources["slack_private"] = gh_cfg
+    env.config.triggers.event_sources["slack_private"] = gh_cfg
     assert env.registry.get("slack_private") is not None
     conflict_res = await env.subscribe(prompt="Watch")
     assert conflict_res["status"] == "error"

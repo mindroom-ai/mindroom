@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from mindroom.authorization import administrators_pass_access
-from mindroom.config.external_trigger_policy import normalize_ed25519_public_key
+from mindroom.config.triggers import normalize_ed25519_public_key
 from mindroom.config.validation import non_empty_stripped
 from mindroom.delivery_replay import DeliveryReplayStore
 from mindroom.durable_write import write_json_file_durable
@@ -313,7 +313,7 @@ class ExternalTriggerStore:
     ) -> ExternalTriggerRecord:
         """Create one trigger record after validating current config policy."""
         _validate_trigger_id(trigger_id)
-        policy = config.external_trigger_policy
+        policy = config.triggers
         now = int(time.time())
         normalized_public_key, public_key_bytes = _normalize_public_key(public_key)
         record = ExternalTriggerRecord(
@@ -359,7 +359,7 @@ class ExternalTriggerStore:
     ) -> ExternalTriggerRecord:
         """Create one bearer-authenticated trigger consumed after successful delivery."""
         _validate_trigger_id(trigger_id)
-        policy = config.external_trigger_policy
+        policy = config.triggers
         now = int(time.time())
         record = ExternalTriggerRecord(
             trigger_id=trigger_id,
@@ -395,7 +395,7 @@ class ExternalTriggerStore:
             owner_count = sum(
                 1 for existing in records.triggers.values() if existing.owner_user_id == record.owner_user_id
             )
-            if owner_count >= config.external_trigger_policy.max_triggers_per_owner:
+            if owner_count >= config.triggers.max_triggers_per_owner:
                 msg = "external trigger owner quota exceeded"
                 raise ExternalTriggerStoreError(msg)
             records.triggers[record.trigger_id] = record
@@ -582,7 +582,7 @@ class ExternalTriggerStore:
             self._validate_record_against_config(record, config)
         except ExternalTriggerStoreError as exc:
             raise ExternalTriggerRecordNotDeliverableError(str(exc)) from exc
-        policy = config.external_trigger_policy
+        policy = config.triggers
         resolved_room_id = resolve_room_id(record.target.room_id, self._runtime_paths)
         return TriggerDeliverySnapshot(
             trigger_id=record.trigger_id,

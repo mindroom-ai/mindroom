@@ -99,7 +99,7 @@ def _make_config(
             },
             "project_only": {"display_name": "Project", "tools": [{"slack": {"channels": [CHANNEL]}}]},
         },
-        "external_trigger_policy": {
+        "triggers": {
             "enabled": True,
             "reactive_enabled": reactive_enabled,
             "max_fires_per_hour": max_fires_per_hour,

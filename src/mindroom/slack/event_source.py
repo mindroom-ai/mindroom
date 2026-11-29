@@ -442,7 +442,7 @@ async def emit_slack_watch_event(attempt: SlackAttempt) -> DeliveryResult:
         or store is None
         or event_source is None
         or emitter is None
-        or not attempt.config.external_trigger_policy.is_reactive_active
+        or not attempt.config.triggers.is_reactive_active
     ):
         return "ignored"
     await event_source.ensure_migrated()

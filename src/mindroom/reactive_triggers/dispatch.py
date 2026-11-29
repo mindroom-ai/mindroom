@@ -528,7 +528,7 @@ async def check_reactive_target_access(
     room_states: dict[str, RoomStateSnapshot] | None = None,
 ) -> DispatchResult | None:
     """Verify policy, target bot readiness, owner reply authorization, and live owner target-room membership."""
-    if not config.external_trigger_policy.is_reactive_active:
+    if not config.triggers.is_reactive_active:
         return DispatchResult(status="skipped", reason="reactive_triggers_disabled")
     if target_bot is None or not target_bot.running or target_bot.client is None:
         return DispatchResult(status="retry", reason="target_bot_unavailable")

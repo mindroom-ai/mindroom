@@ -18,12 +18,12 @@ from fastapi.testclient import TestClient
 
 from mindroom.api import config_lifecycle
 from mindroom.api import main as api_main
-from mindroom.config.external_trigger_policy import (
+from mindroom.config.main import Config
+from mindroom.config.triggers import (
     Ed25519EventSourceConfig,
     GitHubEventSourceConfig,
     HmacEventSourceConfig,
 )
-from mindroom.config.main import Config
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.external_triggers.auth import sign_trigger_request
 from mindroom.external_triggers.store import ExternalTriggerStore, ExternalTriggerTarget, external_trigger_replay_store
@@ -103,7 +103,7 @@ def _config(
             },
             "models": {"default": {"provider": "openai", "id": "gpt-6-astra"}},
             "router": {"model": "default"},
-            "external_trigger_policy": {
+            "triggers": {
                 "enabled": enabled,
                 "reactive_enabled": reactive_enabled,
                 "admin_users": [_TRIGGER_ADMIN],
@@ -958,7 +958,7 @@ def _setup_event_source_api(
         "authorization": {"aliases": {_ALICE: [_ALICE_ALIAS]}},
         "models": {"default": {"provider": "openai", "id": "gpt-6-astra"}},
         "router": {"model": "default"},
-        "external_trigger_policy": {
+        "triggers": {
             "enabled": enabled,
             "reactive_enabled": reactive_enabled,
             "admin_users": [_TRIGGER_ADMIN],
@@ -1235,7 +1235,7 @@ def test_event_sources_endpoint_returns_404_when_policy_disabled(
     enabled: bool,
     reactive_enabled: bool,
 ) -> None:
-    """Endpoint returns 404 whenever external_trigger_policy.enabled or reactive_enabled is False."""
+    """Endpoint returns 404 whenever triggers.enabled or reactive_enabled is False."""
     _setup_event_source_api(
         tmp_path,
         event_sources={
@@ -1503,7 +1503,7 @@ def test_ed25519_event_source_replay_store_isolated_from_direct_trigger_writes(t
             "models": {"default": {"provider": "openai", "id": "gpt-6-astra"}},
             "agents": {"research": {"display_name": "Research", "model": "default", "rooms": [_ROOM]}},
             "rooms": {"main": {"display_name": "Main"}},
-            "external_trigger_policy": {"enabled": True, "reactive_enabled": True},
+            "triggers": {"enabled": True, "reactive_enabled": True},
         },
     )
 
@@ -1705,7 +1705,7 @@ def test_github_check_suite_preserves_id_and_url_for_subscription_matching(tmp_p
     assert len(due) == 1
     assert due[0].event.data["id"] == 987654
     assert due[0].event.data["url"] == "https://api.github.com/repos/mindroom-ai/mindroom/check-suites/987654"
-    assert config.external_trigger_policy.enabled is True
+    assert config.triggers.enabled is True
 
 
 def _hmac_sig(body: bytes, secret: str, *, prefix: str = "sha256=") -> str:
@@ -1876,7 +1876,7 @@ def test_hmac_event_source_api_fanout_dedupe_and_access_recheck(tmp_path: Path) 
         },
         env={"ALERT_HMAC_SECRET": secret},
     )
-    source_cfg = config.external_trigger_policy.event_sources["alerts"]
+    source_cfg = config.triggers.event_sources["alerts"]
     validate_subscription_against_source(source_cfg, kind="page.triggered", match={"service": "api"})
     with pytest.raises(ValueError, match="not allowed"):
         validate_subscription_against_source(source_cfg, kind="page.ignored", match={})
@@ -1922,7 +1922,7 @@ def test_hmac_event_source_api_fanout_dedupe_and_access_recheck(tmp_path: Path) 
     )
     # Revoking allowed_kinds fails closed at dispatch access check
     revoked_config = config.model_copy(deep=True)
-    revoked_src = revoked_config.external_trigger_policy.event_sources["alerts"]
+    revoked_src = revoked_config.triggers.event_sources["alerts"]
     assert isinstance(revoked_src, HmacEventSourceConfig)
     revoked_src.allowed_kinds = ["other.kind"]
     assert (

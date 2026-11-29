@@ -140,7 +140,7 @@ def _resolve_script_tools(
     agent_tools = resolve_agent_tools(config, context.agent_name, tools)
     if run_kind == "script_check":
         restricted = _SCRIPT_CHECK_RESTRICTED_TOOLKITS
-        allowed = config.external_trigger_policy.script_check_allowed_tools
+        allowed = config.triggers.script_check_allowed_tools
         allowed_set = None if allowed is None else frozenset(allowed)
     else:
         restricted = _WORKFLOW_RESTRICTED_TOOLKITS if run_kind == "workflow" else _SCRIPT_RESTRICTED_TOOLKITS
