@@ -18,7 +18,9 @@ Agent workers and sandbox runners do not receive the control state path.
 
 ## Configuration
 
-Add `triggers` (or its alias `external_trigger_manager`) to agents that may create and manage triggers. You can defer it with `{defer: true}` to keep its schema out of context until needed.
+The `mindroom config init` starter and new hosted instances give Mind the `triggers` tool with `defer: true`.
+The shared `static_runner` used by hosted instances cannot run `watch_script`, but other trigger actions work.
+Add `triggers` (or its alias `external_trigger_manager`) to other agents that may create and manage triggers.
 
 ```yaml
 agents:

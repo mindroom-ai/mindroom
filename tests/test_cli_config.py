@@ -706,10 +706,13 @@ class TestConfigInit:
             {"name": "thread_resolution", "defer": True},
             {"name": "thread_snooze", "defer": True},
             {"name": "compact_context", "defer": True},
+            {"name": "triggers", "defer": True},
             {"name": "callback_manager", "defer": True},
             {"name": "chat_ui", "defer": True, "overrides": {"enable_show_canvas": True}},
             {"name": "usage_stats", "defer": True},
             {"name": "script", "defer": True},
+            {"name": "workflow", "defer": True},
+            {"name": "report_publishing", "defer": True},
             {"name": "mcp_matrix_mcp", "defer": True},
         ]
         # Mind's shell runs in MindRoom's process until a worker is set up, so the starter allows it there.
@@ -725,6 +728,7 @@ class TestConfigInit:
             {"match": "manage_agent", "action": "require_approval"},
             {"match": "manage_team", "action": "require_approval"},
             {"match": "matrix_user_write", "action": "require_approval"},
+            {"match": "publish_report", "action": "require_approval"},
         ]
         # Background tool jobs are on by default, so the starter leaves the setting out.
         assert "background_tool_jobs" not in config
@@ -761,6 +765,14 @@ class TestConfigInit:
 
         env_content = (tmp_path / ".env").read_text()
         assert f"MINDROOM_STORAGE_PATH={(tmp_path / 'mindroom_data').resolve()}" in env_content
+
+        validation = runner.invoke(
+            app,
+            ["config", "validate", "--path", str(target)],
+            env={"OPENAI_API_KEY": "sk-test"},
+        )
+        assert validation.exit_code == 0, validation.output
+        assert "Configuration is valid." in validation.output
 
     def test_init_creates_mind_workspace_files(self, tmp_path: Path) -> None:
         """Starter config should scaffold the required canonical workspace files."""

@@ -115,6 +115,8 @@ tool_approval:
     action: require_approval
   - match: matrix_user_write
     action: require_approval
+  - match: publish_report
+    action: require_approval
 defaults:
   tools:
   - scheduler
@@ -178,7 +180,11 @@ personal_agents:
         defer: true
       - name: thread_resolution
         defer: true
+      - name: thread_snooze
+        defer: true
       - name: compact_context
+        defer: true
+      - name: triggers
         defer: true
       - name: callback_manager
         defer: true
@@ -187,6 +193,8 @@ personal_agents:
         overrides:
           enable_show_canvas: true
       - name: usage_stats
+        defer: true
+      - name: report_publishing
         defer: true
       delegate_to:
       - mind

@@ -13,6 +13,7 @@ from mindroom import model_defaults
 from mindroom.config.main import Config
 from mindroom.config.personal_agents import PersonalAgentRosterEntry, expand_personal_agents
 from mindroom.config.resolution import resolve_scope
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.history.native import configure_native_history
 from mindroom.history.policy import resolve_history_preparation_inputs
@@ -94,7 +95,7 @@ def test_saas_default_config_works_with_only_an_openrouter_key() -> None:
     assert not [name for name, model in config.models.items() if model.id.endswith(":free")]
 
 
-def test_saas_default_config_is_generated_from_config_init() -> None:
+def test_saas_default_config_is_generated_from_config_init(tmp_path: Path) -> None:
     """The committed Helm seed config must match what scripts/sync_config.py renders from the config init starter."""
     repo_root = Path(__file__).resolve().parents[1]
     config_path = repo_root / "cluster" / "k8s" / "instance" / "default-config.yaml"
@@ -110,18 +111,31 @@ def test_saas_default_config_is_generated_from_config_init() -> None:
     assert generated["agents"] == {}
     assert "matrix_username" not in generated["personal_agents"]["mind"]
     agent = generated["personal_agents"]["mind"]["agent"]
+    assert agent["skill_learning"] == {"enabled": True}
+    assert {"match": "publish_report", "action": "require_approval"} in generated["tool_approval"]["rules"]
     # An explicit worker_tools list would override the chart's sandbox routing for execution tools.
     assert "worker_tools" not in generated["defaults"]
     assert "allow_shell_without_worker" not in generated["defaults"]
-    # The platform upgrades hosted instances, so tenants must not be told to update themselves.
-    assert "update_awareness" not in yaml.dump(generated)
-    # `script` would run in the primary pod, and tenants cannot log in to matrix-mcp.
     assert "mcp_servers" not in generated
-    # Hosted tenants get thread_snooze only when someone adds it.
-    assert not {"script", "mcp_matrix_mcp", "thread_snooze"} & {
-        tool["name"] if isinstance(tool, dict) else tool for tool in agent["tools"]
-    }
-    assert agent["skill_learning"] == {"enabled": True}
+
+    runtime = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "data",
+        process_env={
+            "MATRIX_HOMESERVER": "http://tuwunel:8008",
+            "MINDROOM_WORKER_BACKEND": "static_runner",
+            "MINDROOM_SANDBOX_PROXY_URL": "http://localhost:8766",
+            "MINDROOM_SANDBOX_EXECUTION_MODE": "selective",
+            "MINDROOM_SANDBOX_PROXY_TOOLS": "shell,file,coding",
+            "MINDROOM_STATIC_RUNNER_AGENT_STORAGE": "true",
+        },
+    )
+    config = validate_config_with_runtime(generated, runtime)
+    mind_tools = config.personal_agents["mind"].agent.tools
+    assert {"triggers", "report_publishing", "thread_snooze"} <= {tool.name for tool in mind_tools if tool.defer}
+    excluded_tools = {"update_awareness", "script", "workflow", "mcp_matrix_mcp"}
+    assert excluded_tools.isdisjoint(tool.name for tool in [*mind_tools, *config.defaults.tools])
+    assert "update_awareness" not in yaml.dump(generated)
 
 
 def test_saas_default_config_expands_a_personal_mind(tmp_path: Path) -> None:
