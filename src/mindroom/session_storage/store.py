@@ -695,6 +695,7 @@ class _StoredRow(NamedTuple):
     seq: int
     created_at: int
     metadata: str | None
+    interrupted_record: str | None
 
 
 def _mirror(session: ConversationSession, saved: _Saved) -> None:
@@ -995,9 +996,9 @@ def _write_run(
     rows = {
         row[0]: _StoredRow(*row[1:])
         for row in connection.execute(
-            f"SELECT run_id, parent_run_id, status, seq, created_at, metadata FROM {quote_identifier(names.log_runs)} "  # noqa: S608
-            "WHERE session_id = ? AND run_id IN (?, ?)",
-            (session_id, run_id, parent_run_id),
+            "SELECT run_id, parent_run_id, status, seq, created_at, metadata, CASE WHEN ? THEN record END "  # noqa: S608
+            f"FROM {quote_identifier(names.log_runs)} WHERE session_id = ? AND run_id IN (?, ?)",
+            (interrupted, session_id, run_id, parent_run_id),
         )
     }
     stored, team_run = rows.get(run_id), rows.get(parent_run_id)
@@ -1014,6 +1015,9 @@ def _write_run(
         # A top-level run saved visible over its paused, cancelled, or errored row finished after the turns it awaited.
         moved = parent_run_id is None and stored.status in _NON_VISIBLE and data["status"] not in _NON_VISIBLE
         created_at, seq = stored.created_at, _next_seq(connection, names) if moved else stored.seq
+        # An interrupted replay replaces the presentation, not the same run's provider attempts.
+        calls = (decoded_mapping(stored.interrupted_record) or {}).get("provider_calls")
+        data = {"provider_calls": calls, **data} if calls else data
     # Every save of a run stores what its turn's subagents cost so far: the record's, its stored row's, the context's.
     kept = decoded_mapping(stored.metadata) if stored is not None else None
     if cost := subagent_cost_metadata(data.get("metadata"), kept):

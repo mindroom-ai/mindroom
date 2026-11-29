@@ -14,6 +14,7 @@ from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.models import ModelConfig, ModelPricing
+from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.hooks import (
     EVENT_MESSAGE_AFTER_RESPONSE,
     EVENT_MESSAGE_CANCELLED,
@@ -30,6 +31,7 @@ from mindroom.llm.errors import AuthenticationFailed
 from mindroom.llm.provider import ModelIdentity
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
+from mindroom.session_storage.agent_storage import create_session_storage
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, install_model_providers
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.providers.golden_support import pipeline_provider
@@ -46,6 +48,7 @@ from tests.test_reply_endings_characterization import (  # noqa: F401 - echo_too
     echo_tool,
 )
 from tests.test_turn_lifecycle_events import _publish_hooks
+from tests.usage_helpers import usage_rows
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -217,6 +220,28 @@ async def test_cancelled_hook_observes_the_interrupted_provider_attempt(
     [call] = run.provider_calls
     assert call.outcome == "interrupted"
     assert run.cost_usd is None
+
+
+async def test_failed_provider_attempt_survives_replay_rewrite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A post-dispatch provider error leaves the same attempt in replay history and the usage ledger."""
+
+    async def unavailable() -> None:
+        msg = "The provider refused this request"
+        raise AuthenticationFailed(msg, provider="Synthetic")
+
+    turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={"default": [[Await(unavailable)]]})
+    install_model_providers(monkeypatch, {"default": pipeline_provider(turn.models["default"])})
+    await turn.runner.generate_response(_plain_request(_target()))
+
+    [replay] = turn.agent_runs()
+    assert is_interrupted_replay_run(replay)
+    store = create_session_storage("general", turn.bot.config, turn.bot.runtime_paths, execution_identity=None)
+    record = store.get_run(replay.run_id)
+    assert record is not None
+    [attempt] = record.provider_calls
+    assert (attempt.run_id, attempt.outcome) == (record.run_id, "failed")
+    [usage_snapshot] = usage_rows(store, record.run_id)
+    assert usage_snapshot["provider_calls"] == [attempt.to_dict()]
 
 
 @pytest.mark.usefixtures("echo_tool")
