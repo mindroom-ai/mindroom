@@ -1740,6 +1740,8 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.error_handling",
     "mindroom.final_delivery",
+    "mindroom.history.turn_recorder",
+    "mindroom.run_telemetry",
 ]
 visibility = ["mindroom.bot"]
 
@@ -4962,6 +4964,7 @@ depends_on = [
     "mindroom.llm",
 ]
 visibility = [
+    "mindroom.approval.continuation_runner",
     "mindroom.matrix_rtc.call_tools",
     "mindroom.response_runner",
     "mindroom.response_turn",
@@ -5006,6 +5009,9 @@ depends_on = [
     "mindroom.hooks.types",
     "mindroom.dispatch_source",
     "mindroom.turn_origin",
+    "mindroom.llm",
+    "mindroom.run_telemetry",
+    "mindroom.judgment.observation",
 ]
 
 [[modules]]
@@ -5497,6 +5503,7 @@ depends_on = [
     "mindroom.error_handling",
     "mindroom.final_delivery",
     "mindroom.turn_origin",
+    "mindroom.run_telemetry",
 ]
 visibility = [
     "mindroom.bot",
@@ -5652,6 +5659,7 @@ depends_on = [
     "mindroom.final_delivery",
     "mindroom.logging_config",
     "mindroom.message_target",
+    "mindroom.run_telemetry",
 ]
 visibility = [
     "mindroom.bot",
@@ -10812,6 +10820,7 @@ expose = [
     "EVENT_COMPACTION_BEFORE",
     "EVENT_CONFIG_RELOADED",
     "EVENT_CONTACT_BEFORE_SEND",
+    "EVENT_JUDGMENT_COMPLETED",
     "EVENT_MESSAGE_AFTER_RESPONSE",
     "EVENT_MESSAGE_BEFORE_RESPONSE",
     "EVENT_MESSAGE_CANCELLED",
@@ -10859,19 +10868,24 @@ expose = [
     "HookRegistryState",
     "HookRoomStatePutter",
     "HookRoomStateQuerier",
+    "JudgmentCompletedContext",
+    "JudgmentSummary",
     "MessageEnrichContext",
     "MessageEnvelope",
     "MessageReceivedContext",
+    "ProviderCall",
     "ReactionReceivedContext",
     "RegisteredHook",
     "ResponseDraft",
     "ResponseResult",
     "RoomMemberJoinedContext",
     "RoomMemberLeftContext",
+    "RunTelemetry",
     "ScheduleFiredContext",
     "SenderKind",
     "SessionHookContext",
     "SystemEnrichContext",
+    "TokenCounts",
     "ToolAfterCallContext",
     "ToolBeforeCallContext",
     "ToolEnvironmentContext",
@@ -14124,7 +14138,11 @@ depends_on = [
     "mindroom.entity_resolution",
     "mindroom.thread_utils",
     "mindroom.turn_model",
-    "mindroom.agent_descriptions", "mindroom.judgment.conversation", "mindroom.judgment.evaluator", "mindroom.judgment.state", "mindroom.tool_system.plugins",
+    "mindroom.agent_descriptions",
+    "mindroom.judgment.conversation",
+    "mindroom.judgment.evaluator",
+    "mindroom.judgment.state",
+    "mindroom.tool_system.plugins",
 ]
 visibility = ["mindroom.routing", "mindroom.router.relay"]
 
@@ -18441,3 +18459,7 @@ depends_on = ["mindroom.llm"]
 [[modules]]
 path = "mindroom.judgment.observation"
 depends_on = []
+
+[[modules]]
+path = "mindroom.run_telemetry"
+depends_on = ["mindroom.constants", "mindroom.llm"]

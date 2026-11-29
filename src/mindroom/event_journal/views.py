@@ -247,6 +247,10 @@ class ConversationReadView(_HydrationMarkerView):
 
     __slots__ = ()
 
+    async def visible_message_content(self, *, room_id: str, event_id: str) -> Mapping[str, object] | None:
+        """Return the projected content of one logical event, without hydrating or refetching it."""
+        return await self._read(reads.visible_message_content, room_id=room_id, event_id=event_id)
+
     async def read_conversation(
         self,
         *,

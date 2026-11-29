@@ -16,6 +16,8 @@ from mindroom.llm.runs import RunStatus
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
 
+    from mindroom.llm.runs import AnyRunRecord, ToolExecution
+    from mindroom.llm.usage import ProviderCall
     from mindroom.tool_system.events import ToolTraceEntry
 
 type _TurnOutcome = Literal["pending", "completed", "skipped", "suspended", "interrupted"]
@@ -43,6 +45,28 @@ class TurnRecorder:
     folded_tool_call_ids: set[str] = field(default_factory=set)
     # The input around the prompt that an interrupted turn's run stores, which its record keeps.
     turn_input: TurnInput = NO_TURN_INPUT
+
+    # Optional side channel for terminal hooks, distinct from the history's replay state above.
+    collect_telemetry: bool = False
+    budget_fallback_from: str | None = None
+    terminal_metadata: dict[str, Any] = field(default_factory=dict, repr=False)
+    observed_runs: dict[str, AnyRunRecord] = field(default_factory=dict, repr=False)
+    provider_calls: dict[str, ProviderCall] = field(default_factory=dict, repr=False)
+
+    def observe_run(self, record: AnyRunRecord) -> None:
+        """Keep the latest record of each run and every distinct provider call it observed."""
+        self.observed_runs.pop(record.run_id, None)
+        self.observed_runs[record.run_id] = record
+        self.provider_calls.update((call.provider_attempt_id, call) for call in record.provider_calls)
+
+    def tools_for_run(self, run_id: str) -> list[ToolExecution]:
+        """Return the root run's recorded tools and those of its team members."""
+        return [
+            tool
+            for run in self.observed_runs.values()
+            if run_id in {run.run_id, run.parent_run_id}
+            for tool in run.tools or ()
+        ]
 
     def start(self, *, user_message: str, user_message_is_structured: bool, run_metadata: Mapping[str, Any]) -> None:
         """Seed the record of a turn that starts: its user message, and the Matrix metadata it runs with."""

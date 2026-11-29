@@ -27,6 +27,8 @@ from .models import (
 from .projection import decode_content
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from .backend import Row, Transaction
 
 _PAGE_COLUMNS = """
@@ -105,6 +107,24 @@ _DECODED_BYTES_PER_SEPARATOR = 56
 _CONVERSATION_CURSOR_CLAUSE = " AND (created_ts, logical_event_id) < (?, ?)"
 _ROOM_CURSOR_CLAUSE = " AND (created_ts, logical_event_id) > (?, ?)"
 _ROOM_UNTIL_CLAUSE = " AND created_ts <= ?"
+
+
+def visible_message_content(
+    transaction: Transaction,
+    principal_id: str,
+    *,
+    room_id: str,
+    event_id: str,
+) -> Mapping[str, object] | None:
+    """Read the current visible revision by logical event ID, omitting rows awaiting refetch."""
+    row = transaction.fetchone(
+        """
+        SELECT content_json FROM visible_messages
+        WHERE principal_id = ? AND room_id = ? AND logical_event_id = ? AND content_json IS NOT NULL
+        """,
+        (principal_id, room_id, event_id),
+    )
+    return None if row is None else decode_content(row["content_json"])
 
 
 def read_conversation(

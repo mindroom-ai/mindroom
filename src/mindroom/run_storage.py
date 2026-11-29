@@ -42,6 +42,7 @@ class RunStorage:
     scope: HistoryScope | None
     replays: Callable[[AnyRunRecord], bool] | None = None
     usage_kind: IndependentUsageKind | None = None
+    observe_run: Callable[[AnyRunRecord], None] | None = None
 
 
 def scope_run_storage(scope_context: ScopeSessionContext) -> RunStorage:
@@ -66,7 +67,13 @@ def bind_turn_session(
     run.scope_context = run.scope.with_session()
     storage = scope_run_storage(run.scope_context)
     scope = storage.scope if usage_kind is None else None
-    return replace(storage, replays=replays, usage_kind=usage_kind, scope=scope)
+    return replace(
+        storage,
+        replays=replays,
+        usage_kind=usage_kind,
+        scope=scope,
+        observe_run=run.record.observe_run if run.record.collect_telemetry else None,
+    )
 
 
 @dataclass
@@ -142,6 +149,8 @@ def persist_into[R: AnyRunRecord](
     async def persist(record: AnyRunRecord) -> None:
         if terminal is not None:
             terminal.keep(record)
+        if storage is not None and storage.observe_run is not None:
+            storage.observe_run(record)
         if store_persist is not None:
             await store_persist(record)
 

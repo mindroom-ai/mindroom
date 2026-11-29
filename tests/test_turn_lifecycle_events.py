@@ -38,6 +38,7 @@ from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.plugin_api import TurnOutcome
 from mindroom.post_response_effects import ResponseOutcome
 from mindroom.reply_lifecycle import ReplyState
+from mindroom.reply_turn.locked_turn import TurnEnd
 from mindroom.response_turn import CompletedApprovalRun
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from tests.approval_continuation_helpers import approval_continuation, dispatch_approval
@@ -504,7 +505,7 @@ async def test_an_approval_ends_its_turn_as_its_reply_ended_unless_a_completed_r
         runner = unwrap_extracted_collaborator(bot._response_runner)
         continuation = approval_continuation(turn_id="turn-1")
         if settled is not None:
-            runner.locked._turn_ends["turn-1"] = settled
+            runner.locked._turn_ends["turn-1"] = TurnEnd(settled)
         await runner.approvals.end_paused_turn(EndedApproval(continuation, reply_state))
 
     assert seen == [(EVENT_TURN_ENDED, "turn-1", outcome)]

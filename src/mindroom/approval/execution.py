@@ -70,6 +70,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal import ApprovalContinuation
+    from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.hooks import EnrichmentItem
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.knowledge.search import AgentKnowledge
@@ -209,6 +210,7 @@ async def _continue_persisted_agent(
     quiet: bool,
     subagent_cost: SubagentCost,
     live_ai_run: ReplyAiRunProgress | None = None,
+    turn_recorder: TurnRecorder | None = None,
 ) -> CompletedApprovalRun | PausedAttempt:
     """Resume a persisted agent with event streaming so presentation order is retained.
 
@@ -319,6 +321,7 @@ async def _continue_persisted_agent(
         system_enrichment_items=system_enrichment_items,
         quiet=quiet,
         subagent_cost=subagent_cost,
+        turn_recorder=turn_recorder,
     )
 
 
@@ -363,6 +366,7 @@ async def _stream_continuation_turn(
     reusable_build: AgentBuild | None = None,
     delegation_depth: int = 0,
     media: MediaInputs | None = None,
+    turn_recorder: TurnRecorder | None = None,
 ) -> CompletedApprovalRun | PausedAttempt:
     """Stream resumed work and any fresh attempts into the continued reply through the shared response driver.
 
@@ -376,7 +380,7 @@ async def _stream_continuation_turn(
         run_id = str(uuid4())
         ctx = replace(ctx, run_id=run_id)
         add_approval_receipt_reader(run_id)
-    run_metadata: dict[str, Any] = {}
+    run_metadata: dict[str, Any] = turn_recorder.terminal_metadata if turn_recorder is not None else {}
     completed: list[CompletedAttempt] = []
     stream = stream_agent_response(
         replace(
@@ -397,6 +401,7 @@ async def _stream_continuation_turn(
         runtime_paths,
         config,
         sinks=TurnSinks(
+            turn_recorder=turn_recorder,
             run_metadata_collector=run_metadata,
             on_completed=completed.append,
             on_model_resolved=partial(note_reply_model, config),
@@ -460,6 +465,7 @@ class AgentApprovalExecution:
         progress: ProgressPublisher | None,
         system_enrichment_items: tuple[EnrichmentItem, ...],
         quiet: bool,
+        turn_recorder: TurnRecorder | None = None,
     ) -> CompletedApprovalRun | PausedAttempt:
         """Apply exact decisions and continue the matching persisted paused run under ``tool_context``'s identity.
 
@@ -558,6 +564,9 @@ class AgentApprovalExecution:
             storage_factory=storage_factory,
         )
         storage = scope_run_storage(scope_context)
+        if turn_recorder is not None:
+            turn_recorder.observe_run(persisted)
+            storage = replace(storage, observe_run=turn_recorder.observe_run)
         # The resumed turn goes on from what its subagents had cost before the pause.
         subagent_cost = SubagentCost(stored_receipts(persisted.metadata))
         delegation_depth = cli_call.delegation_depth if cli_call is not None else 0
@@ -622,6 +631,7 @@ class AgentApprovalExecution:
                             system_enrichment_items=system_enrichment_items,
                             quiet=quiet,
                             subagent_cost=subagent_cost,
+                            turn_recorder=turn_recorder,
                         )
                 # The resume itself refuses decisions that do not cover the waiting calls exactly; this binds each
                 # approval to the toolkit it was granted for before the agent's tools are reached.
@@ -649,6 +659,7 @@ class AgentApprovalExecution:
                         quiet=quiet,
                         subagent_cost=subagent_cost,
                         live_ai_run=live_ai_run,
+                        turn_recorder=turn_recorder,
                     )
         finally:
             await finalize_consumption()

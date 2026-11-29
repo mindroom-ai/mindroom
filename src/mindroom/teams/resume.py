@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal import ApprovalCall
     from mindroom.history.session_context import ScopeSessionContext
+    from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import HistoryScope, ResolvedReplayPlan
     from mindroom.hooks import EnrichmentItem
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
@@ -328,6 +329,19 @@ def _hydrate_paused_team_member_runs(
     return replace(persisted, ended_member_runs=list(by_id.values())), pre_pause_finished_ids
 
 
+def _resumed_team_storage(
+    scope: ScopeSessionContext,
+    record: TeamRunRecord,
+    recorder: TurnRecorder | None,
+) -> RunStorage:
+    storage = scope_run_storage(scope)
+    if recorder is None:
+        return storage
+    for run in (record, *record.ended_member_runs):
+        recorder.observe_run(run)
+    return replace(storage, observe_run=recorder.observe_run)
+
+
 @owned_tool_execution(
     enabled=lambda *, config, runtime_paths, **_kwargs: background_tool_jobs_enabled(config, runtime_paths),
 )
@@ -355,6 +369,7 @@ async def continue_paused_team_run(
     system_enrichment_items: tuple[EnrichmentItem, ...],
     quiet: bool,
     live_ai_run: ReplyAiRunProgress | None = None,
+    turn_recorder: TurnRecorder | None = None,
 ) -> CompletedApprovalRun | PausedAttempt:
     """Rebuild a team and continue its exact persisted paused run.
 
@@ -454,7 +469,7 @@ async def continue_paused_team_run(
             tool_trace=prior_tool_trace,
             preview_limits=config.defaults.tool_trace_preview.to_limits(),
         )
-        storage = scope_run_storage(scope)
+        storage = _resumed_team_storage(scope, persisted, turn_recorder)
         attempt = TeamAttempt(
             run_id=run_id,
             members=members,

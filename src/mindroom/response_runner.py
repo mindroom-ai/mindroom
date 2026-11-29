@@ -2041,6 +2041,7 @@ class ResponseRunner:
             media_inputs=request.media or MediaInputs(),
             model_prompt=prepared_prompt,
             active_model_name=team_models.team_model_name,
+            budget_fallback_from=team_models.budget_fallback_from,
             show_tool_calls=show_tool_calls,
             tool_context=replace(tool_context, tool_calls_shown=show_tool_calls and not request.quiet),
         )
@@ -2160,7 +2161,7 @@ class ResponseRunner:
                 used_streaming=use_streaming,
             )
         # The turn driver writes the turn's record; this runner reads how it ended.
-        recorder = TurnRecorder()
+        recorder = TurnRecorder(collect_telemetry=True, budget_fallback_from=turn.runtime.budget_fallback_from)
         progress = TurnProgress()
         lifecycle = self.locked.build_lifecycle(request, response_kind=turn.response_kind)
 
@@ -2223,9 +2224,11 @@ class ResponseRunner:
                     show_tool_calls=dispatched.runtime.show_tool_calls,
                     team_member_names=dispatched.team_member_names,
                     team_mode=dispatched.team_mode,
+                    budget_fallback_from=dispatched.runtime.budget_fallback_from,
                 ),
                 participation=dispatched.runtime.participation,
                 reply_session=ReplySession(dispatched.history_scope, dispatched.runtime.tool_context),
+                recorder=recorder,
             )
 
     @asynccontextmanager
@@ -2269,7 +2272,7 @@ class ResponseRunner:
             compactions=compactions,
         )
         # The caller-owned collectors stay live: the gateway snapshots the run metadata as the stream ends.
-        run_metadata_content: dict[str, Any] = {}
+        run_metadata_content = recorder.terminal_metadata
         tool_trace: list[ToolTraceEntry] = []
 
         def note_resolved_model(model_name: str) -> None:
@@ -2521,7 +2524,7 @@ class ResponseRunner:
         resolved_target = request.response_envelope.target
         media_inputs = request.media or MediaInputs()
         resolved_model_prompt = request.model_prompt or request.prompt
-        active_model_name = resolve_turn_model(
+        turn_model = resolve_turn_model(
             self.deps.runtime.config,
             self.deps.runtime_paths,
             ModelScope(
@@ -2531,7 +2534,8 @@ class ResponseRunner:
                 explicit=active_model_name if active_model_name is not None else request.scheduled_model,
             ),
             self._turn_budget(request),
-        ).model_name
+        )
+        active_model_name = turn_model.model_name
         tool_context = self.deps.tool_runtime.build_turn_context(
             resolved_target,
             user_id=request.user_id,
@@ -2551,6 +2555,9 @@ class ResponseRunner:
             # so its tool hooks read its calls as hidden.
             tool_context=replace(tool_context, tool_calls_shown=show_tool_calls and not request.quiet),
             participation=participation,
+            budget_fallback_from=(
+                turn_model.requested_model_name if active_model_name != turn_model.requested_model_name else None
+            ),
         )
 
     async def generate_response(self, request: ResponseRequest) -> SourceFate:
