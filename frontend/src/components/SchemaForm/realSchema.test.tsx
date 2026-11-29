@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Settings } from "@/components/Settings/Settings";
@@ -121,7 +121,20 @@ describe("forms rendered from the real configuration schema", () => {
       fireEvent.click(screen.getByRole("button", { name: section.title }));
       expandEverything();
       if (section.id === "router") {
-        // Reached through the optional judgment block.
+        // The optional judgment block starts on the LLM variant.
+        const judgmentType = screen.getByRole("combobox", {
+          name: "Judgment type",
+        });
+        expect(judgmentType).toHaveDisplayValue("LLM");
+        expect(
+          screen.getByRole("spinbutton", { name: "Timeout seconds" }),
+        ).toBeInTheDocument();
+
+        const typesafe = within(judgmentType).getByRole<HTMLOptionElement>(
+          "option",
+          { name: "TypeSafe" },
+        );
+        fireEvent.change(judgmentType, { target: { value: typesafe.value } });
         expect(
           screen.getByRole("spinbutton", { name: "Threshold" }),
         ).toBeInTheDocument();

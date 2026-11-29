@@ -434,17 +434,17 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             limit=20,
         )
         saved = await _saved(context)
-        starting_statuses = {
+        statuses = {
             run.run_id: display_run_status(run, await asyncio.to_thread(engine.store.nodes, run.run_id, light=True))
             for run in runs
-            if run.state is WorkflowRunState.STARTING
+            if run.state in (WorkflowRunState.STARTING, WorkflowRunState.WAITING)
         }
         payload = {
             "runs": [
                 {
                     "run_id": run.run_id,
                     "title": run.title,
-                    "status": starting_statuses.get(run.run_id, run.state.value),
+                    "status": statuses.get(run.run_id, run.state.value),
                     "attempt": run.attempt,
                     "created_at": run.created_at,
                     "finished_at": run.finished_at,

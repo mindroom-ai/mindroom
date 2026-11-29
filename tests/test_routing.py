@@ -100,13 +100,6 @@ def _message(
     )
 
 
-def _has_any_agent_mentions_in_thread(thread_history: list[ResolvedVisibleMessage], config: Config) -> bool:
-    """Check thread mentions with the test config's bound runtime context."""
-    return bool(
-        mindroom.thread_utils.get_all_mentioned_agents_in_thread(thread_history, config, runtime_paths_for(config)),
-    )
-
-
 def has_multiple_non_agent_users_in_thread(thread_history: list[ResolvedVisibleMessage], config: Config) -> bool:
     """Check multi-human thread participation with the test config's bound runtime context."""
     return mindroom.thread_utils.has_multiple_non_agent_users_in_thread(
@@ -366,40 +359,6 @@ class TestThreadUtils:
             ),
         )
 
-    def test_has_any_agent_mentions_in_thread_with_mentions(self) -> None:
-        """Test detecting agent mentions in thread."""
-        thread_history = [
-            _message("@user:example.org", "Hello", content={}),
-            _message(
-                "@user:example.org",
-                "@calculator help me",
-                content={"m.mentions": {"user_ids": ["@mindroom_calculator:localhost"]}},
-            ),
-        ]
-
-        assert _has_any_agent_mentions_in_thread(thread_history, self.config) is True
-
-    def test_has_any_agent_mentions_in_thread_no_mentions(self) -> None:
-        """Test thread with no agent mentions."""
-        thread_history = [
-            _message("@user:example.org", "Hello", content={}),
-            _message("@mindroom_calculator:localhost", "Hi there!", content={}),
-        ]
-
-        assert _has_any_agent_mentions_in_thread(thread_history, self.config) is False
-
-    def test_has_any_agent_mentions_in_thread_user_mentions(self) -> None:
-        """Test thread with only user mentions (not agents)."""
-        thread_history = [
-            _message(
-                "@user:example.org",
-                "@friend check this out",
-                content={"m.mentions": {"user_ids": ["@friend:example.org"]}},
-            ),
-        ]
-
-        assert _has_any_agent_mentions_in_thread(thread_history, self.config) is False
-
     def test_entity_name_rejects_unconfigured(self) -> None:
         """Test that unconfigured agents are not recognized."""
         # This should return None because "fake_agent" is not in config.yaml
@@ -642,7 +601,7 @@ class TestBridgeMentionFallback:
         assert mentioned_agents[0].full_id == "@mindroom_general:localhost"
 
     def test_html_pill_in_thread_history(self) -> None:
-        """Bridge pills in thread history are detected by has_any_agent_mentions_in_thread."""
+        """Bridge pills in thread history survive mention extraction for a moved message."""
         thread_history = [
             _message(
                 "@alice:localhost",
@@ -652,7 +611,11 @@ class TestBridgeMentionFallback:
                 },
             ),
         ]
-        assert _has_any_agent_mentions_in_thread(thread_history, self.config) is True
+        assert mindroom.thread_utils.history_mentioned_user_ids(
+            thread_history[0].content,
+            self.config,
+            runtime_paths_for(self.config),
+        ) == ["@mindroom_calculator:localhost"]
 
     def test_no_pills_no_mentions(self) -> None:
         """No m.mentions and no pills means no mentions detected."""

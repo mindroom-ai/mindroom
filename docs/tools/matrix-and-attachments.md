@@ -159,7 +159,7 @@ To close out finished threads, find candidates with `thread_tags(action="list", 
 ## [`thread_snooze`]
 
 `thread_snooze` lets an agent snooze threads in the current room until a set time.
-The `mindroom config init` starter gives it to Mind, without an approval rule.
+The `mindroom config init` starter and new hosted instances give it to Mind as a deferred tool, without an approval rule.
 It is not in default tool sets, so other agents cannot snooze threads unless an operator grants it or an agent with [`self_config`](agent-orchestration.md#self_config) adds it to its own tools.
 
 `thread_snooze(action="snooze", until=..., note=None, thread_id=None)` adds the `snoozed` state, and `thread_snooze(action="unsnooze", thread_id=None)` removes it.

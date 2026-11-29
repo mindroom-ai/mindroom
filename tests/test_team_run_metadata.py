@@ -12,7 +12,7 @@ import pytest
 
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
-from mindroom.constants import AI_RUN_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import AI_RUN_METADATA_KEY, TEAM_MEMBERS_CONTENT_KEY, resolve_runtime_paths
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
@@ -49,8 +49,9 @@ def _team(
     *,
     leader: Sequence[Sequence[ScriptStep]],
     general: Sequence[Sequence[ScriptStep]],
+    team_name: str | None = None,
 ) -> TeamTurn:
-    """Build the ad hoc team of ``general`` on ``general-model``, led on ``default``."""
+    """Build a team of ``general`` on ``general-model``, led on ``default``."""
     authored = authored_team_config(
         {
             "general": {
@@ -60,6 +61,9 @@ def _team(
                 "tools": [PROBE_TOOL],
             },
         },
+        teams={team_name: {"display_name": "Dev Team", "role": "Develop", "agents": ["general"]}}
+        if team_name
+        else None,
         models=("default", "general-model"),
     )
     return build_team_turn(
@@ -67,6 +71,7 @@ def _team(
         monkeypatch,
         authored,
         members=("general",),
+        team_name=team_name,
         scripts={"default": leader, "general-model": general},
     )
 
@@ -79,14 +84,17 @@ def _delegate(metrics: Any) -> list[ScriptStep]:  # noqa: ANN401
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("team_name", [None, "dev_team"], ids=["ad-hoc", "configured"])
 async def test_a_team_reply_publishes_the_leader_s_identity_and_the_whole_team_s_usage(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    team_name: str | None,
 ) -> None:
     """Usage sums the leader's requests and the member's run; the duration stays the leader's, which spans both."""
     team = _team(
         tmp_path,
         monkeypatch,
+        team_name=team_name,
         leader=[
             _delegate(usage(500, 70, cache_read_tokens=640, cache_write_tokens=32, reasoning_tokens=24)),
             answer("Team answer", usage(300, 50)),
@@ -98,6 +106,10 @@ async def test_a_team_reply_publishes_the_leader_s_identity_and_the_whole_team_s
     text = await team.respond(run_metadata_collector=collector)
 
     assert "Member answer" in text
+    if team_name is None:
+        assert collector[TEAM_MEMBERS_CONTENT_KEY] == ["general"]
+    else:
+        assert TEAM_MEMBERS_CONTENT_KEY not in collector
     payload = collector[AI_RUN_METADATA_KEY]
     assert (payload["version"], payload["run_id"], payload["status"]) == (1, "run-1", "completed")
     assert payload["model"] == {"config": "default", "id": "scripted-model", "provider": "Synthetic"}
@@ -302,6 +314,7 @@ def test_a_team_reply_on_priced_models_publishes_its_cost_at_each_model_s_prices
         team=team_spec("team", "Team", scripted("leader-model"), "You lead the team.", ()),
         presentation=TeamStreamPresentation.new(["general"], ["GeneralAgent"], show_tool_calls=False),
         team_name="team",
+        configured_team_name=None,
         runtime_model_name="leader",
         prepared_history=None,
     )

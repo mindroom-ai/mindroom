@@ -47,6 +47,7 @@ from mindroom.command_turn_executor import CommandTurnExecutor, CommandTurnExecu
 from mindroom.commands.parsing import CommandType, command_parser
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
+from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.config.participation import ParticipationConfig
@@ -106,12 +107,13 @@ from mindroom.inbound_turn_normalizer import (
     _VoiceNormalizationResult,
 )
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
+from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content
 from mindroom.journal_dispatch import JournalCallbacks, JournalDispatcher, _route_as_message
 from mindroom.llm.messages import Message
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import build_edit_event_content
 from mindroom.matrix.conversation_reads import ConversationReader  # noqa: TC001
-from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.large_messages import prepare_large_message
 from mindroom.matrix.media import carried_media_content
 from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
@@ -137,7 +139,9 @@ from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
 from mindroom.scheduling.executor import _prepare_scheduled_trigger
 from mindroom.scheduling.tasks import ScheduledWorkflow
 from mindroom.steward_duties import runs_room_hooks
+from mindroom.teams.spec import TeamMode
 from mindroom.thread_models import resolve_thread_model_override
+from mindroom.thread_utils import check_agent_mentioned
 from mindroom.tool_system.runtime_context import ToolRuntimeSupport
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import PreparedDispatch, ResponseAction, TurnPolicy
@@ -169,6 +173,7 @@ from tests.authorization_helpers import (
 from tests.conftest import (
     SETTLE_TIMEOUT_SECONDS,
     bind_runtime_paths,
+    install_model_providers,
     make_conversation_reader_mock,
     make_ingress_facts,
     make_matrix_client_mock,
@@ -180,9 +185,10 @@ from tests.conftest import (
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.journal_helpers import admit_dispatch_event
 from tests.reply_span_helpers import no_reply_jobs
-from tests.runtime_fakes import ready_runtime
+from tests.runtime_fakes import ReadyRuntime, ready_runtime
 from tests.turn_dispatch_helpers import make_test_turn, nothing_else_queued
 
 if TYPE_CHECKING:
@@ -195,8 +201,10 @@ if TYPE_CHECKING:
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.event_info import EventInfo
+    from mindroom.matrix.identity import MatrixID
     from mindroom.matrix.thread_history_result import ThreadHistoryResult
     from mindroom.response_runner import ResponseRunner
+    from mindroom.teams.formation import TeamResolution
     from mindroom.turns.facts import IngressFacts
 
 _ROOM_ID = "!focused:localhost"
@@ -457,8 +465,18 @@ class _SpyTurnPolicy:
         self,
         room: nio.MatrixRoom,
         requester_user_id: str,
-    ) -> list[object]:
-        return list(await self.inner.responder_candidates_for_room(room, requester_user_id))
+    ) -> list[MatrixID]:
+        return await self.inner.responder_candidates_for_room(room, requester_user_id)
+
+    def resolve_routed_team(self, members: list[MatrixID], responder_pool: list[MatrixID]) -> TeamResolution:
+        return self.inner.resolve_routed_team(members, responder_pool)
+
+    def response_owner_for_team_resolution(
+        self,
+        resolution: TeamResolution,
+        responder_pool: list[MatrixID],
+    ) -> MatrixID | None:
+        return self.inner.response_owner_for_team_resolution(resolution, responder_pool)
 
     def adaptive_participation(self, **kwargs: Any) -> Any:  # noqa: ANN401
         return self.inner.adaptive_participation(**kwargs)
@@ -6470,7 +6488,7 @@ async def test_router_relay_replay_picks_nobody_new_past_its_own_unreadable_hist
     event = _text_event("route this", event_id="$router-replay:localhost")
     handled_turn = TurnRecord.create([event.event_id], completed=False)
 
-    async def route() -> bool:
+    async def route() -> ResponseAction | None:
         return await execute_router_relay(
             harness.dispatcher.deps,
             room,
@@ -6490,7 +6508,7 @@ async def test_router_relay_replay_picks_nobody_new_past_its_own_unreadable_hist
     unreadable = AsyncMock(side_effect=UnresolvedOpaqueRoomHistoryError("own ciphertext"))
     monkeypatch.setattr(harness.gateway, "sent_route", unreadable)
 
-    assert await route() is False
+    assert await route() is None
 
     unreadable.assert_awaited_once()
     assert len(harness.gateway.routes) == 1
@@ -6835,6 +6853,73 @@ async def test_numeric_interactive_selection_defers_to_tool_approval_continuatio
     assert len(harness.runner.requests) == 1
     assert await harness.turn_store.is_handled(_ROOM_ID, event.event_id) is False
     assert harness.ignored_dispatch_sources == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_answered", [False, True], ids=["open", "owner-finished"])
+async def test_steward_does_not_route_another_bots_numeric_selection(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    *,
+    already_answered: bool,
+) -> None:
+    """A two-agent thread's steward leaves a matching digit to the bot that asked the question."""
+    config = _two_agent_config(tmp_path)
+    room = _room_with_members(config, "general", "research")
+    bot_a_id = _entity_user_id(config, "general")
+    bot_b_id = _entity_user_id(config, "research")
+    root = _text_event("Help me choose", event_id=_THREAD_ROOT)
+    question = _text_event(
+        "Which option?",
+        sender=bot_a_id,
+        event_id="$question:localhost",
+        thread_id=_THREAD_ROOT,
+    )
+    prompt = InteractivePrompt("general", question.body, {"1": "one"}, {"1": "One"}, root.event_id)
+    question.source["content"].update(interactive_prompt_content(prompt))
+    history = thread_history_result(
+        [
+            make_visible_message(body=root.body, event_id=root.event_id),
+            make_visible_message(sender=bot_a_id, body=question.body, event_id=question.event_id),
+            make_visible_message(sender=bot_b_id, body="Both choices have tradeoffs", timestamp=1_000_001),
+        ],
+        is_full_history=True,
+    )
+    owner = _build_harness(config, tmp_path / "owner", agent_name="general", thread_history=history)
+    steward = _build_harness(config, tmp_path / "steward", agent_name="research", thread_history=history)
+    assert isinstance(steward.runtime.orchestrator, ReadyRuntime)
+    steward.runtime.orchestrator.steward = "research"
+    steward.runtime.orchestrator.journal_store = journal_store
+    principal = journal_store.principal(journal_principal_id("general", bot_a_id))
+    _replace_harness_deps(owner, interactive_questions=principal)
+    _replace_harness_deps(
+        steward,
+        interactive_questions=journal_store.principal(journal_principal_id("research", bot_b_id)),
+    )
+    for event in (root, question):
+        await principal.admit(
+            _inbound_event(room.room_id, event, EventKind.MESSAGE, EventClass.CONTEXT_ONLY),
+            _projected_event(room.room_id, event, EventKind.MESSAGE, self_sender=bot_a_id),
+        )
+
+    answer = _text_event("1", thread_id=_THREAD_ROOT, origin_server_ts=1_000_002)
+
+    async def answer_on_owner() -> None:
+        await principal.admit(_inbound_event(room.room_id, answer, EventKind.MESSAGE, EventClass.ACTIONABLE))
+        await owner.deliver(room, answer)
+        await principal.settle(answer.event_id)
+        [request] = owner.runner.requests
+        assert request.response_envelope.target.reply_to_event_id == question.event_id
+
+    if already_answered:
+        await answer_on_owner()
+    await steward.deliver(room, answer)
+    assert steward.policy.plan_turn_calls == 1
+    assert steward.ignored_dispatch_sources == [(answer.event_id,)]
+    assert steward.gateway.routes == []
+    assert steward.runner.requests == []
+    if not already_answered:
+        await answer_on_owner()
 
 
 @pytest.mark.asyncio
@@ -9182,6 +9267,44 @@ async def test_a_steward_routes_the_prompt_it_read(tmp_path: Path, monkeypatch: 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [MidTurnMode.QUEUE, MidTurnMode.STEER, MidTurnMode.AUTO])
+async def test_route_carries_the_prepared_batch_mid_turn_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: MidTurnMode,
+) -> None:
+    """A remote responder sees the batch's merged Queue/Steer mode, not just its last message's mode."""
+    config = _two_agent_config(tmp_path)
+    room = _room_with_members(config, ROUTER_AGENT_NAME, "general", "research")
+    steward = _build_harness(config, tmp_path / "steward", agent_name=ROUTER_AGENT_NAME)
+    monkeypatch.setattr(
+        "mindroom.router.relay.suggest_responder_for_message",
+        AsyncMock(return_value=ResponderSelection("general")),
+    )
+    first = _text_event("Check this", event_id="$first:localhost", thread_id=_THREAD_ROOT)
+    last = _text_event("and that", event_id="$last:localhost", thread_id=_THREAD_ROOT, origin_server_ts=1_000_001)
+    first.source["content"][constants.MID_TURN_MODE_KEY] = mode.value
+    last.source["content"][constants.MID_TURN_MODE_KEY] = MidTurnMode.QUEUE.value
+    turn = build_prepared_turn(
+        requester_coalescing_key(room.room_id, _THREAD_ROOT, _SENDER),
+        [make_pending_event(event, room, source_kind=MESSAGE_SOURCE_KIND) for event in (first, last)],
+        queues_other_run=nothing_else_queued,
+    )
+    await steward.dispatcher.handle_prepared_turn(turn)
+    [content] = steward.gateway.routes
+    assert content[constants.ROUTE_EVENT_TYPE]["event_ids"] == [first.event_id, last.event_id]
+    expected_marker = mode.value if mode is not MidTurnMode.AUTO else None
+    assert content.get(constants.MID_TURN_MODE_KEY) == expected_marker
+    route = _route_as_delivered(config, content, steward=ROUTER_AGENT_NAME)
+    assert route.source["content"].get(constants.MID_TURN_MODE_KEY) == expected_marker
+
+    responder = _build_harness(config, tmp_path / "responder")
+    await responder.deliver(room, route)
+    [request] = responder.runner.requests
+    assert request.mid_turn_mode is mode
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("msgtype", ["m.image", "m.file"])
 async def test_an_upload_with_a_long_caption_is_routed_and_answered_whole(
     tmp_path: Path,
@@ -9599,3 +9722,166 @@ async def test_voice_ingress_forwards_submission_id_to_lane_slot(
     assert slot.delivery.submission_id == expected_submission_id
     release.set()
     await harness.gate.drain_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("local_owner", [True, False], ids=["local", "relayed"])
+@pytest.mark.parametrize("team", [True, False], ids=["team", "solo"])
+async def test_steward_routes_only_participants_and_answers_or_relays_with_exact_owner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    local_owner: bool,
+    team: bool,
+) -> None:
+    """A solo or team route answers once, under its chosen owner and with the expected durable scope."""
+    config = bind_runtime_paths(
+        Config(agents={name: AgentConfig(display_name=name) for name in ("ops", "fin", "maya")}),
+        test_runtime_paths(tmp_path / "runtime"),
+    )
+    names = ("ops", "fin")
+    owner = "fin"
+    steward = owner if local_owner else ROUTER_AGENT_NAME
+    event = _text_event("What do you recommend?", thread_id=_THREAD_ROOT)
+    history = thread_history_result(
+        [
+            make_visible_message(sender=_SENDER, body="Compare the sketches", event_id=_THREAD_ROOT),
+            make_visible_message(sender=_entity_user_id(config, "ops"), body="Sketch one is simpler"),
+            make_visible_message(sender=_entity_user_id(config, "fin"), body="Sketch two will cost less"),
+            make_visible_message(sender=_SENDER, body=event.body, event_id=event.event_id),
+        ],
+        is_full_history=True,
+    )
+    room = _room_with_members(config, steward, *names, "maya")
+    harness = _build_harness(config, tmp_path, agent_name=steward, thread_history=history)
+    assert isinstance(harness.runtime.orchestrator, ReadyRuntime)
+    harness.runtime.orchestrator.steward = steward
+    harness.runner.answers = not (local_owner and team)
+    judge = AsyncMock(return_value=ResponderSelection(team_members=names) if team else ResponderSelection(owner))
+    monkeypatch.setattr("mindroom.router.relay.judge_thread_responder", judge)
+    monkeypatch.setattr("mindroom.turns.dispatch.select_ad_hoc_team_mode", AsyncMock(return_value=TeamMode.COLLABORATE))
+    await harness.deliver(room, event)
+    judge.assert_awaited_once()
+    assert judge.await_args.args[:3] == (event.body, list(names), "fin")
+    assert judge.await_args.kwargs["thread_id"] == _THREAD_ROOT
+    assert all(msg.event_id != event.event_id for msg in judge.await_args.args[5])
+    if local_owner:
+        assert harness.gateway.routes == []
+        responder = harness
+        turn_id = event.event_id
+    else:
+        [content] = harness.gateway.routes
+        route = content[constants.ROUTE_EVENT_TYPE]
+        assert route["entity"] == _entity_user_id(config, owner)
+        assert route.get("entities") == ([_entity_user_id(config, name) for name in names] if team else None)
+        routed = _route_as_delivered(config, content, steward=steward)
+        mentions, _, _ = check_agent_mentioned(routed.source, None, config, runtime_paths_for(config), room=room)
+        assert [member.full_id for member in mentions] == [
+            _entity_user_id(config, name) for name in (names if team else (owner,))
+        ]
+        responder = _build_harness(config, tmp_path, agent_name=owner, thread_history=history)
+        await responder.deliver(room, routed)
+        other = _build_harness(config, tmp_path, agent_name="ops", thread_history=history)
+        await other.deliver(room, routed)
+        assert await other.turn_store.get_turn_record(routed.event_id) is None
+        turn_id = routed.event_id
+    record = await responder.turn_store.get_turn_record(turn_id)
+    assert record is not None
+    assert record.history_scope is not None
+    assert record.history_scope.kind == ("team" if team else "agent")
+    if local_owner and team:
+        # The recording runner leaves the turn pending; its persisted scope is the only decision a replay needs.
+        assert not record.completed
+        resumed = await execute_router_relay(
+            harness.dispatcher.deps,
+            room,
+            event,
+            (),
+            _THREAD_ROOT,
+            requester_user_id=_SENDER,
+        )
+        assert resumed is not None
+        assert resumed.kind == "team"
+        assert resumed.form_team is not None
+        assert set(resumed.form_team.eligible_member_names) == set(names)
+        judge.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_steward_relay_keeps_the_thread_with_its_only_available_participant(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If one participant drops out, the relay keeps the turn with the other, not a room bystander."""
+    config = bind_runtime_paths(
+        Config(agents={name: AgentConfig(display_name=name) for name in ("general", "research", "bystander")}),
+        test_runtime_paths(tmp_path / "runtime"),
+    )
+    harness = _build_harness(config, tmp_path, agent_name=ROUTER_AGENT_NAME)
+    assert isinstance(harness.runtime.orchestrator, ReadyRuntime)
+    harness.runtime.orchestrator.unavailable.add("research")
+    room = _room_with_members(config, ROUTER_AGENT_NAME, "general", "research", "bystander")
+    history = [
+        make_visible_message(body="Compare the sketches", event_id=_THREAD_ROOT),
+        make_visible_message(sender=_entity_user_id(config, "general"), body="Sketch one is simpler"),
+        make_visible_message(sender=_entity_user_id(config, "research"), body="Sketch two will cost less"),
+    ]
+    monkeypatch.setattr(
+        "mindroom.router.relay.suggest_responder_for_message",
+        AsyncMock(return_value=ResponderSelection("bystander")),
+    )
+
+    await execute_router_relay(
+        harness.dispatcher.deps,
+        room,
+        _text_event("Why?", thread_id=_THREAD_ROOT),
+        history,
+        _THREAD_ROOT,
+        requester_user_id=_SENDER,
+    )
+
+    [content] = harness.gateway.routes
+    assert content[constants.ROUTE_EVENT_TYPE]["entity"] == _entity_user_id(config, "general")
+
+
+@pytest.mark.asyncio
+async def test_ordinary_explicit_team_keeps_coordinate_fallback_despite_route_owner_marker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ordinary message cannot opt in to the routed team's collaboration fallback."""
+    config = _two_agent_config(tmp_path)
+    config.router.judgment = LLMJudgmentConfig(provider="llm", model="default")
+    install_model_providers(monkeypatch, {"default": ScriptedModel([answer('{"choice":null}')])})
+    harness = _build_harness(config, tmp_path)
+    room = _room_with_members(config, "general", "research")
+    general_id = _entity_user_id(config, "general")
+    event = _text_event("Review these sketches together")
+    event.source["content"]["m.mentions"] = {"user_ids": [general_id, _entity_user_id(config, "research")]}
+    event.source[constants.ROUTE_TEAM_OWNER_KEY] = general_id
+    team_response = AsyncMock(wraps=harness.runner.generate_team_response_helper)
+    monkeypatch.setattr(harness.runner, "generate_team_response_helper", team_response)
+
+    await harness.deliver(room, event)
+
+    [response] = team_response.await_args_list
+    assert response.kwargs["team_mode"] == "coordinate"
+
+
+@pytest.mark.parametrize(
+    "members",
+    [
+        None,
+        [""],
+        ["@ops:localhost", 123],
+        ["@ops:localhost"] * 2,
+        ["@ops:localhost", "bad"],
+        ["@ops:localhost", "@fin:localhost"],
+    ],
+)
+def test_team_route_rejects_malformed_members(config: Config, members: object) -> None:
+    """Malformed team mentions never normalize to a valid hidden route."""
+    content = _route_content(config)
+    content[constants.ROUTE_EVENT_TYPE]["entities"] = members
+    with pytest.raises(TypeError, match="distinct Matrix user IDs"):
+        _route_as_delivered(config, content, steward=ROUTER_AGENT_NAME)

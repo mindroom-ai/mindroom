@@ -10,7 +10,23 @@ import mindroom.thread_utils
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.matrix import MindRoomUserConfig
-from mindroom.thread_utils import check_agent_mentioned, has_multiple_non_agent_users_in_thread
+from mindroom.constants import (
+    NON_TURN_META_NOTICE_CONTENT_KEYS,
+    SOURCE_KIND_KEY,
+    TEAM_MEMBERS_CONTENT_KEY,
+    THREAD_SUMMARY_CONTENT_KEY,
+    TODO_POKE_CONTENT_KEY,
+    VISIBLE_ROUTER_VOICE_ECHO_KEY,
+    VOICE_TRANSCRIPT_KEY,
+)
+from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+from mindroom.entity_resolution import entity_identity_registry
+from mindroom.thread_utils import (
+    check_agent_mentioned,
+    get_agents_in_thread,
+    get_last_thread_responder,
+    has_multiple_non_agent_users_in_thread,
+)
 from tests.conftest import (
     bind_runtime_paths,
     create_mock_room,
@@ -184,3 +200,45 @@ def test_mention_check_builds_registry_once_and_caps_mentioned_ids(
 
     assert builds == 1
     assert mentioned_agents == []
+
+
+def test_participation_and_last_responder_use_only_real_managed_replies(tmp_path: Path) -> None:
+    """Notices, relays and forged provenance never create participants or displace the last real answer."""
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(
+        Config(agents={name: AgentConfig(display_name=name) for name in ("ops", "fin", "maya")}),
+        paths,
+    )
+    ids = entity_identity_registry(config, paths).current_ids
+    history = [
+        make_visible_message(sender="@alice:localhost", content={TEAM_MEMBERS_CONTENT_KEY: ["maya"]}),
+        make_visible_message(sender=ids["ops"].full_id, body="Sketch one"),
+        make_visible_message(
+            sender=ids["ops"].full_id,
+            content={
+                "msgtype": "m.notice",
+                "body": "Joint feedback",
+                TEAM_MEMBERS_CONTENT_KEY: ["ops", "fin", "fin", "missing"],
+            },
+        ),
+        *(
+            make_visible_message(sender=ids["maya"].full_id, content={"body": "not a reply", **metadata})
+            for metadata in (
+                {SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND},
+                *(
+                    {key: True}
+                    for key in (
+                        THREAD_SUMMARY_CONTENT_KEY,
+                        *NON_TURN_META_NOTICE_CONTENT_KEYS,
+                        VOICE_TRANSCRIPT_KEY,
+                        VISIBLE_ROUTER_VOICE_ECHO_KEY,
+                        TODO_POKE_CONTENT_KEY,
+                    )
+                ),
+            )
+        ),
+    ]
+    assert get_agents_in_thread(history, config, paths) == [ids["ops"], ids["fin"]]
+    assert get_last_thread_responder(history, config, paths) == ("ops", "fin")
+    assert get_last_thread_responder(history, config, paths, eligible_agent_names={"fin"}) == "fin"
+    assert get_last_thread_responder(history, config, paths, eligible_agent_names={"maya"}) is None

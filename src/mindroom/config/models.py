@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator,
 
 from mindroom.config.access import InviteAcceptancePolicy, ResponderAccessConfig  # noqa: TC001
 from mindroom.config.automations import AutomationList  # noqa: TC001
-from mindroom.config.judgment import ProbabilityJudgmentConfig  # noqa: TC001
+from mindroom.config.judgment import JudgmentConfig  # noqa: TC001
 from mindroom.config.legacy_fields import (
     RETIRED_DEFAULTS_FIELDS,
     drop_retired_fields,
@@ -1232,9 +1232,9 @@ class RouterConfig(BaseModel):
         description="Model to use for routing decisions",
         json_schema_extra=dashboard_hint(reference="model"),
     )
-    judgment: ProbabilityJudgmentConfig | None = Field(
+    judgment: JudgmentConfig | None = Field(
         default=None,
-        description="Optional System One or OpenAI Decisions responder selection before the LLM router",
+        description="Optional System One, OpenAI Decisions, or tool-free LLM judgment for responder and team-mode selection",
     )
     # LEGACY_COMPAT: `router.accept_invites` in a config file.
     # Legacy format: `accept_invites: true|false|[patterns]` under `router:`, which chose the invites the router took.

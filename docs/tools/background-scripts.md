@@ -199,7 +199,7 @@ export MINDROOM_SCRIPT_GATEWAY_ISOLATED=true
 
 Setting `MINDROOM_SANDBOX_EXECUTION_MODE` to `off`, `local`, or `disabled` runs scripts in local execution mode instead of a worker.
 Local execution is marked unsafe, runs under the primary host account, inherits the primary process environment, and provides no secret isolation.
-It requires Linux and fails on other platforms with `Background scripts require Linux process-group containment.`
+Local execution is supported on Linux and macOS.
 Use local execution only for trusted development scripts.
 
 ## Lifecycle And Failure Semantics

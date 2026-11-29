@@ -68,6 +68,8 @@ def run_source(sdk: ModuleType, tmp_path: Path) -> Callable[[str], None]:
         ("now", ()),
         ("random", ()),
         ("ask_user", ("Ready?",)),
+        ("sleep", (0,)),
+        ("sleep_until", ("2026-01-01T00:00:00Z",)),
         ("send", ("peer", "hi")),
         ("inbox", ()),
         ("state.get", ("key",)),
@@ -92,6 +94,16 @@ def test_plain_script_refuses_durable_helpers(
         match=r"only available inside durable workflows \(use the workflow tool\)",
     ):
         helper(*arguments)
+
+
+@pytest.mark.parametrize(("name", "value"), [("sleep", 0), ("sleep_until", "2026-01-01T00:00:00Z")])
+def test_inline_cli_refuses_timers(monkeypatch: pytest.MonkeyPatch, name: str, value: object) -> None:
+    """Both timers are SDK exports, but an inline token does not make a workflow durable."""
+    monkeypatch.delenv(RUN_ID_ENV, raising=False)
+    monkeypatch.setenv("MINDROOM_AGENT_CLI_TOKEN", "unused")
+    assert name in workflow_sdk.__all__
+    with pytest.raises(workflow_sdk.WorkflowError, match=rf"{name}\(\) is only available inside durable workflows"):
+        getattr(workflow_sdk, name)(value)
 
 
 @pytest.mark.parametrize(

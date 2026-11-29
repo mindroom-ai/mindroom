@@ -114,6 +114,29 @@ async def test_card_has_exactly_the_pinned_content_and_a_text_for_other_clients(
 
 
 @pytest.mark.asyncio
+async def test_sleep_does_not_show_as_a_human_wait_on_the_card_or_graph(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Chat gets an active run and a non-actionable timer until there is a real question to answer."""
+    queued = _frames(stack, monkeypatch)
+    await stack.submit("@0", "sleep", {"seconds": 3600})
+
+    assert stack.store.get_run(stack.run_id).state is WorkflowRunState.WAITING
+    card = await _shown(stack)
+    assert card["status"] == "running"
+    assert (card["counts"]["running"], card["counts"]["waiting"]) == (1, 0)
+    *_, meta, graph = queued[-1]
+    assert meta["status"] == "running"
+    assert [(row["status"], row["waiting_on"]) for row in graph.nodes] == [("running", "timer")]
+
+    await stack.submit("@1", "ask", {"question": "Ready?"})
+    card = await _shown(stack)
+    assert card["status"] == "waiting"
+    assert (card["counts"]["running"], card["counts"]["waiting"]) == (1, 1)
+
+
+@pytest.mark.asyncio
 async def test_live_test_captures_the_card_as_each_post_and_edit_said_it(
     stack: WorkflowStack,
     tmp_path: Path,
@@ -639,7 +662,9 @@ async def test_run_inside_a_run_gets_no_card_and_shows_as_a_group(
     stack.run_id = outer
     await stack.engine.nest(inner)
     await stack.engine.launch(inner.run_id, stack.context)
-    set_run(stack.store, inner.run_id, state=WorkflowRunState.RUNNING)
+    stack.run_id = inner.run_id
+    assert (await stack.submit("@0", "sleep", {"seconds": 3600})).state == "waiting"
+    stack.run_id = outer
     published = _frames(stack, monkeypatch)
     await stack.views.show(inner.run_id)
     await stack.views.show(outer)
@@ -647,7 +672,8 @@ async def test_run_inside_a_run_gets_no_card_and_shows_as_a_group(
     assert [card["run"] for card in _cards(stack)] == [outer]
     assert [args[2] for args in published] == [outer]
     (group,) = published[0][4].groups
-    assert (group["kind"], group["parent"], group["total"]) == ("workflow", "n1", 0)
+    assert (group["kind"], group["parent"]) == ("workflow", "n1")
+    assert (group["total"], group["done"], group["failed"]) == (1, 0, 0)
 
 
 @pytest.mark.asyncio

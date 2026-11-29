@@ -26,6 +26,7 @@ import nio
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
     AUTOMATION_ORIGIN_KEY,
+    MID_TURN_MODE_KEY,
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
@@ -33,6 +34,7 @@ from mindroom.constants import (
     ROUTE_PROMPT_FILE_KEY,
     ROUTE_PROMPT_STRUCTURED_KEY,
     ROUTE_REVISION_KEY,
+    ROUTE_TEAM_OWNER_KEY,
     ROUTE_TOO_LARGE_KEY,
     ROUTE_VOICE_TRANSCRIPTS_KEY,
     SCHEDULED_HISTORY_LIMIT_KEY,
@@ -52,6 +54,7 @@ from mindroom.event_journal import (
     SemanticConsumer,
 )
 from mindroom.logging_config import get_logger
+from mindroom.matrix.identity import try_parse_historical_matrix_user_id
 from mindroom.matrix.journal_ingress import (
     TEXTUAL_MESSAGE_EVENT_TYPE,
     JournalCorruptionError,
@@ -516,6 +519,7 @@ _ROUTE_CONTEXT_KEYS = (
     ROUTE_PROMPT_STRUCTURED_KEY,
     ROUTE_REVISION_KEY,
     ROUTE_TOO_LARGE_KEY,
+    MID_TURN_MODE_KEY,
 )
 
 
@@ -570,12 +574,23 @@ def _route_as_message(event: nio.UnknownEvent) -> nio.RoomMessageFormatted:
     entity, event_ids, thread_id = route.get("entity"), route.get("event_ids"), route.get("thread_id")
     if (
         not isinstance(entity, str)
+        or not entity
         or not isinstance(event_ids, list)
         or not event_ids
         or not all(isinstance(event_id, str) for event_id in event_ids)
         or not isinstance(thread_id, str | None)
     ):
         msg = "Route does not name its responder, the person's events and its thread"
+        raise TypeError(msg)
+    entities = route.get("entities", [entity])
+    if "entities" in route and (
+        not isinstance(entities, list)
+        or len(entities) < 2
+        or not all(isinstance(member, str) and try_parse_historical_matrix_user_id(member) for member in entities)
+        or len(set(entities)) != len(entities)
+        or entity not in entities
+    ):
+        msg = "Route team members must be distinct Matrix user IDs and include its responder"
         raise TypeError(msg)
     voice_transcripts = content.get(ROUTE_VOICE_TRANSCRIPTS_KEY, {})
     if not isinstance(voice_transcripts, dict) or not all(
@@ -590,7 +605,7 @@ def _route_as_message(event: nio.UnknownEvent) -> nio.RoomMessageFormatted:
             # A route carries its steward's prompt for the turn: all of it, or a preview beside its long-text file,
             # which the responder reads as the route's own and no reader of a message's text resolves.
             body if isinstance(body, str) else "",
-            mentioned_user_ids=[entity],
+            mentioned_user_ids=entities,
             thread_event_id=thread_id,
             reply_to_event_id=event_ids[-1],
             extra_content={key: content[key] for key in _ROUTE_CONTEXT_KEYS if key in content}
@@ -600,6 +615,8 @@ def _route_as_message(event: nio.UnknownEvent) -> nio.RoomMessageFormatted:
     # What makes a message a route stands outside its content, which any message could carry: only this dispatch
     # of a route event writes it.
     message.source[ROUTE_EVENT_TYPE] = event_ids
+    if "entities" in route:
+        message.source[ROUTE_TEAM_OWNER_KEY] = entity
     return message
 
 

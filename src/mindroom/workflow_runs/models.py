@@ -50,6 +50,8 @@ class WorkflowNodeState(StrEnum):
 
 UNSETTLED_NODE_STATES = frozenset({WorkflowNodeState.QUEUED, WorkflowNodeState.RUNNING})
 LIVE_NODE_STATES = UNSETTLED_NODE_STATES | {WorkflowNodeState.WAITING}
+# Waiting calls without dispatch handles that survive an attempt, but not the run.
+ATTEMPT_DURABLE_WAITS = frozenset({"ask", "sleep"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,20 +176,20 @@ class WorkflowNode:
     """Set when the result was too large for the row: the file's path relative to the store's directory."""
     error: dict[str, object] | None = None
     links: dict[str, str] = field(default_factory=dict)
-    """IDs of what the node made: `delegation_id`, `subagent_id`, `job_id`, `event_id`, `child_run_id`."""
+    """IDs of what the node made (`job_id`, `event_id`, etc.) or a sleep node's UTC `wake_at`."""
 
 
 def display_run_status(run: WorkflowRun, nodes: Iterable[WorkflowNode]) -> str:
-    """Show the calls still working or waiting while a run starts its next attempt."""
-    status = run.state
-    if status is not WorkflowRunState.STARTING:
-        return status.value
+    """Show live work across restarts, reserving `waiting` for runs that need a person."""
+    if run.state not in (WorkflowRunState.STARTING, WorkflowRunState.WAITING):
+        return run.state.value
+    status = WorkflowRunState.STARTING if run.state is WorkflowRunState.STARTING else WorkflowRunState.RUNNING
     for node in nodes:
         if node.stale or node.kind == "group":
             continue
-        if node.state is WorkflowNodeState.RUNNING:
+        if run.state is WorkflowRunState.STARTING and node.state is WorkflowNodeState.RUNNING:
             return WorkflowRunState.RUNNING.value
-        if node.state is WorkflowNodeState.WAITING and node.waiting_on != "peer":
+        if node.state is WorkflowNodeState.WAITING and node.waiting_on not in ("peer", "timer"):
             status = WorkflowRunState.WAITING
     return status.value
 

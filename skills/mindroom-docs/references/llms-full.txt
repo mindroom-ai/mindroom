@@ -3194,16 +3194,18 @@ Private agents, and agents that can reach a private agent through `delegate_to`,
 MindRoom forms a team without any `teams:` entry when:
 
 1. **Several agents are tagged in one message**, for example `@code @research analyze this`.
-2. **An untagged follow-up in a thread** where several agents were mentioned earlier or several agents have replied.
+2. **An untagged follow-up in a single-person thread** where multiple eligible agents have participated, if the room steward selects a team rather than one responder.
 3. **An untagged message in the main timeline of a DM room** that contains several agents.
 
 Tagging exactly one agent gets a reply from that agent alone.
+Earlier mentions alone do not count as participation, and the steward can choose to continue the last ad hoc team without adding other participants.
 Threads where two or more people have posted never form a team from earlier thread context; tag the agents again in the current message (see [Multi-Human Thread Protection](https://docs.mindroom.chat/configuration/threads/#multi-human-thread-protection)).
 
 If any tagged agent cannot take part, for example because it is not in the room or not available to you, MindRoom replies with the reason instead of forming a partial team, such as `Team request includes agent 'code' that is not available to you in this room.`
-For teams formed from thread context or a DM room, unavailable agents are left out, and if only one remains it answers alone.
+For untagged messages in a thread or a DM room, unavailable agents are left out, and if only one eligible participant remains it answers alone.
 
-The `default` model picks the mode for each ad hoc team from the request: `coordinate` when the agents have different subtasks, `collaborate` for opinions or brainstorming, and `collaborate` when the choice fails.
+The configured router judgment, or `router.model` if no judgment is configured, tries to pick `coordinate` for distinct subtasks and `collaborate` for shared work or multiple perspectives.
+If it cannot decide, explicit tags fall back to `coordinate`, while steward-selected thread teams and DM teams fall back to `collaborate`.
 Ad hoc teams take their history and compaction settings from `defaults`; see [Team History and Compaction](https://docs.mindroom.chat/configuration/history/#team-history-and-compaction).
 
 # Routing
@@ -3253,14 +3255,19 @@ Then:
 
 1. If the room's [reply mode](https://docs.mindroom.chat/configuration/threads/#reply-mode) is `mentions`, nobody answers unless the message is in a thread an agent or team already replied in or is still answering.
 2. If the thread requires explicit targeting, nothing is routed; eligible individual agents already in the thread may still use opt-in [adaptive participation](https://docs.mindroom.chat/configuration/threads/#adaptive-participation).
-3. If exactly one eligible responder remains, it answers directly without an AI routing call.
+3. If exactly one eligible responder has replied in the thread, or only one candidate remains in the room, it answers directly without an AI routing call.
 4. If several remain, routing reads the message and up to three previous thread messages (each cut to 100 characters) and picks the best match from the candidates' roles, tools, and instructions.
 5. The chosen agent or team answers the message: the account doing the routing answers itself when it is chosen, and tells any other choice with a hidden event.
    No routing message appears in the room.
 
 One MindRoom account per room does the routing: the one with the highest power level there, the lowest Matrix ID breaking a tie.
 In the rooms MindRoom creates from `config.yaml` that is usually the MindRoom owner account, and elsewhere usually an agent or team, but the same rule decides in every room; an agent or team that routes answers itself when it is the best match.
-If the routing call fails, for example because of a model error or an invalid choice, the candidate with the lowest Matrix ID answers.
+If ordinary room routing fails, for example because of a model error or an invalid choice, the candidate with the lowest Matrix ID answers.
+
+In a thread with one human and at least two eligible responders that have already replied, the steward judges among those participants only.
+A short follow-up usually stays with the last responder; a joint reply is reserved for requests for multiple perspectives or work across domains.
+If judgment fails or abstains, the most recent eligible responder (including a team) answers, or the last candidate in participation order when there is no prior responder.
+Tag an agent to choose it directly, or tag multiple agents to explicitly form a team.
 If no candidate fits the message, nobody answers; mention an agent or team to get an answer.
 Mentioning an agent or team with `@name` always bypasses routing, but the entity still answers only if it is in the room, listed for that room in its `rooms` when the room is configured, and allowed by its `access`.
 An entity invited into a configured room that does not list it posts a note when it joins, and repeats that note instead of answering when it alone is mentioned there: the room's agents are managed in the MindRoom configuration, so talk to the entity in a new room it is invited to.
@@ -3276,9 +3283,11 @@ Mention a specific agent or team to get an answer, or several agents for an ad-h
 
 ## Responder Selection Judgments
 
-Set `router.judgment` to let System One (TypeSafe) or the OpenAI Decisions API choose among the eligible agents and teams before ordinary LLM routing.
-It is off by default, even when the backend's API key is set.
-Explicit mentions, thread participation rules, access control, and the single-candidate shortcut work the same way with or without it.
+Set `router.judgment` to let System One (TypeSafe), the OpenAI Decisions API, or a tool-free LLM choose among eligible responders before ordinary LLM routing.
+The same setting chooses the responder in multi-agent threads and refines ad hoc team mode.
+When it is unset, multi-agent thread selection uses `router.model` with any applicable room or thread model override, and team-mode refinement uses `router.model` directly.
+Both have a five-second deadline.
+Explicit mentions still choose who can answer, and access control and the single-candidate shortcut are unchanged.
 
 Set `TYPESAFE_API_KEY` in the process environment or the `.env` next to `config.yaml`, then enable it:
 
@@ -3292,16 +3301,18 @@ router:
 ```
 
 For the OpenAI Decisions API, set `provider: openai_decisions`; it uses the OpenAI API key described in [Judgment Backends](https://docs.mindroom.chat/configuration/threads/#judgment-backends).
+For a tool-free model, set `provider: llm` and `model` to an alias defined in `models`.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `provider` | string | Required | `typesafe` or `openai_decisions` |
-| `threshold` | float | `0.8` | From `0` to `1`; both the chosen option's probability and the backend's confidence must reach it |
-| `timeout_seconds` | float | `1.5` | Positive deadline of at most `30` seconds |
+| `provider` | string | Required | `typesafe`, `openai_decisions`, or `llm` |
+| `model` | string | Required for `llm` | Configured model alias; not available for the decision APIs |
+| `threshold` | float | `0.8` | From `0` to `1`; both the chosen option's probability and the backend's confidence must reach it; decision APIs only |
+| `timeout_seconds` | float | `1.5` (decision APIs) or `5` (`llm`) | Positive deadline of at most `30` seconds |
 
 Unknown fields are rejected.
 
-The backend receives each candidate's role, tools, delegation targets, and brief instructions, the current message, and the last three visible messages with senders replaced by aliases.
+For ordinary room routing, the backend receives each candidate's role, tools, delegation targets, and brief instructions, the current message, and the last three visible messages with senders replaced by aliases.
 Tool calls in those messages appear as `<tool>` tags with the same short input and output previews the chat shows.
 It does not receive system prompts, full tool output, attachment contents, or the rest of the conversation.
 It runs only with 2 to 253 candidates and a request of at most 16,000 bytes.
@@ -3314,7 +3325,8 @@ Long recent messages are shortened to their start and end, and the oldest drop o
 | `multiple` | Ordinary LLM routing picks one responder; several agents are never launched |
 | Tie, low confidence, abstention, missing key, full judgment limit, timeout, or error | Ordinary LLM routing with `router.model` |
 
-Routing prompt overrides apply only to LLM routing, not to the judgment backend.
+The multi-agent thread judge instead reads up to six recent conversation messages labeled by participant, excluding relay messages and runtime notices.
+Routing prompt overrides apply only to ordinary LLM routing, not to the judgment backend.
 Routing judgments share the process-wide limit and logging described in [Judgment Backends](https://docs.mindroom.chat/configuration/threads/#judgment-backends), with at most one routing judgment at a time.
 
 ## Welcome Messages
@@ -3462,7 +3474,7 @@ The rules are:
 
 1. **Mentioned eligible agents or teams respond**: an explicit `@agent` or `@team` bypasses AI routing, but room configuration and reply permissions still apply.
 2. **Non-thread messages**: a single eligible agent or team can auto-respond, regardless of how many humans are present.
-3. **Threads with one human**: normal auto-response behavior applies, so the agent or team continues the conversation.
+3. **Threads with one human**: a single eligible participant continues directly. If several eligible responders have replied, the [room steward chooses](https://docs.mindroom.chat/configuration/router/#how-routing-works) who should answer the follow-up.
 4. **Threads with two or more humans**: explicit targeting is required, except for agents using adaptive participation.
 5. **Mentioning another joined room participant**: if a message tags only joined users who are neither agents, teams, nor configured bot accounts, agents and teams stay silent.
 
@@ -9658,7 +9670,7 @@ Use them for agents with many optional tools.
 | `initial` | bool | `false` | Send a deferred tool as an ordinary tool on every request; requires `defer: true`. |
 
 A tool with neither flag is eager and appears in every request.
-The starter Mind agent from `mindroom config init` keeps `shell`, `filesystem`, `memory`, `scheduler`, `update_awareness`, and `matrix_message` eager and defers its other tools.
+The starter Mind agent from `mindroom config init` keeps `shell`, `coding`, `memory`, `scheduler`, `update_awareness`, and `matrix_message` eager and defers the rest of its tool list.
 
 ```yaml
 agents:
@@ -10194,7 +10206,7 @@ export MINDROOM_SCRIPT_GATEWAY_ISOLATED=true
 
 Setting `MINDROOM_SANDBOX_EXECUTION_MODE` to `off`, `local`, or `disabled` runs scripts in local execution mode instead of a worker.
 Local execution is marked unsafe, runs under the primary host account, inherits the primary process environment, and provides no secret isolation.
-It requires Linux and fails on other platforms with `Background scripts require Linux process-group containment.`
+Local execution is supported on Linux and macOS.
 Use local execution only for trusted development scripts.
 
 ## Lifecycle And Failure Semantics
@@ -10256,7 +10268,10 @@ Everything workflow agents say or send each other is visible to the room, so run
 
 ## Enable The Tool
 
-Add `workflow` to the agent, together with the toolkits its scripts call.
+The `mindroom config init` starter gives Mind the `workflow` tool with `defer: true`.
+Local execution without a worker requires Linux; on macOS, use a dedicated worker.
+Hosted instances do not support `workflow` because it cannot run on their shared `static_runner` sidecar.
+Add `workflow` to other agents, together with the toolkits their scripts call.
 
 ```yaml
 agents:
@@ -14264,7 +14279,7 @@ To close out finished threads, find candidates with `thread_tags(action="list", 
 ## [`thread_snooze`]
 
 `thread_snooze` lets an agent snooze threads in the current room until a set time.
-The `mindroom config init` starter gives it to Mind, without an approval rule.
+The `mindroom config init` starter and new hosted instances give it to Mind as a deferred tool, without an approval rule.
 It is not in default tool sets, so other agents cannot snooze threads unless an operator grants it or an agent with [`self_config`](https://docs.mindroom.chat/tools/agent-orchestration/#self_config) adds it to its own tools.
 
 `thread_snooze(action="snooze", until=..., note=None, thread_id=None)` adds the `snoozed` state, and `thread_snooze(action="unsnooze", thread_id=None)` removes it.
@@ -17139,7 +17154,8 @@ Rename `dynamic_workflow` to `workflow` in `config.yaml` and write Python workfl
 ## [`report_publishing`]
 
 `report_publishing` lets an agent publish a completed [`workflow`](https://docs.mindroom.chat/tools/workflows/) run result or a workspace static site through a revocable public link.
-Add it to the agent's `tools:`; it is often enabled next to `workflow`.
+The `mindroom config init` starter and new hosted instances give it to Mind as a deferred tool.
+Add it to other agents that need to publish reports or sites.
 
 ```yaml
 agents:
@@ -17156,7 +17172,8 @@ The tool exposes `publish_report(source_type, source, confirm_public)` and `revo
 `confirm_public=True` is required, so an accidental call publishes nothing.
 A successful publish returns a `slug` and the public path `/reports/public/<slug>`, plus an absolute `public_url` when `MINDROOM_PUBLIC_URL` is set.
 Anyone with the link can open it without signing in until it is revoked, unless the deployment sets [`MINDROOM_PUBLISHED_REPORTS_ACCESS`](https://docs.mindroom.chat/connections-portal/#published-reports) to `signed_in`; the result's `who_can_open` names who can.
-To have a person approve each publication, add a [tool approval](https://docs.mindroom.chat/tool-approval/) rule for `publish_report`.
+The starter config and hosted seed require approval for `publish_report`.
+Custom configs can add a [tool approval](https://docs.mindroom.chat/tool-approval/) rule for `publish_report`.
 Only the user who requested the source run or published the link can revoke it.
 The tool never accepts arbitrary filesystem paths; it publishes only these sources, and only when the current requester may read them:
 
@@ -22707,7 +22724,9 @@ Agent workers and sandbox runners do not receive the control state path.
 
 ## Configuration
 
-Add `triggers` (or its alias `external_trigger_manager`) to agents that may create and manage triggers. You can defer it with `{defer: true}` to keep its schema out of context until needed.
+The `mindroom config init` starter and new hosted instances give Mind the `triggers` tool with `defer: true`.
+The shared `static_runner` used by hosted instances cannot run `watch_script`, but other trigger actions work.
+Add `triggers` (or its alias `external_trigger_manager`) to other agents that may create and manage triggers.
 
 ```yaml
 agents:

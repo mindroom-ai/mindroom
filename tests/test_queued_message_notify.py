@@ -2309,7 +2309,7 @@ async def test_reserved_follow_up_cleanup_when_route_returns_before_response(tmp
             patch(
                 "mindroom.turns.dispatch.execute_router_relay",
                 new_callable=AsyncMock,
-                return_value=False,
+                return_value=None,
             ) as mock_route,
         ):
             await dispatch_test_turn(
@@ -3531,7 +3531,7 @@ async def _run_pre_lock_exit_case(
     if exit_kind == "route_other":
         with (
             patch.object(TurnPolicy, "plan_turn", new=AsyncMock(return_value=DispatchPlan(kind="route"))),
-            patch.object(TurnDispatcher, "_execute_route_plan", new=AsyncMock(return_value=False)),
+            patch.object(TurnDispatcher, "_execute_route_plan", new=AsyncMock(return_value=None)),
         ):
             await bot._turn_dispatcher.handle_prepared_turn(turn)
         return

@@ -29,7 +29,7 @@ from mindroom.logging_config import get_logger, setup_logging
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.response_sources import ResponseSources
-from mindroom.thread_utils import get_all_mentioned_agents_in_thread, should_skip_mentions
+from mindroom.thread_utils import history_mentioned_user_ids, should_skip_mentions
 from tests.bot_helpers import make_test_agent_bot
 from tests.conftest import (
     TEST_PASSWORD,
@@ -37,7 +37,6 @@ from tests.conftest import (
     delivered_matrix_side_effect,
     ignore_final_delivery_handoff,
     make_outbox_mock,
-    make_visible_message,
     message_origin,
     runtime_paths_for,
     sync_bot_runtime_state,
@@ -88,13 +87,10 @@ def test_skip_marked_message_does_not_count_its_agents_as_mentioned_earlier(tmp_
     runtime_paths = runtime_paths_for(config)
     ids = entity_ids(config, runtime_paths)
     body = "❌ Scheduled task failed: @general and @research compare notes"
-    marked = make_visible_message(sender=ids["router"].full_id, content={"body": body, SKIP_MENTIONS_KEY: True})
-    unmarked = make_visible_message(sender="@user:localhost", content={"body": body})
-
-    assert get_all_mentioned_agents_in_thread([marked], config, runtime_paths) == []
-    assert get_all_mentioned_agents_in_thread([marked, unmarked], config, runtime_paths) == [
-        ids["general"],
-        ids["research"],
+    assert history_mentioned_user_ids({"body": body, SKIP_MENTIONS_KEY: True}, config, runtime_paths) == []
+    assert history_mentioned_user_ids({"body": body}, config, runtime_paths) == [
+        ids["general"].full_id,
+        ids["research"].full_id,
     ]
 
 

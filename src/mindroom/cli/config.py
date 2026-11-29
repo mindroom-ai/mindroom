@@ -1386,6 +1386,8 @@ agents:
         defer: true
       - name: compact_context
         defer: true
+      - name: triggers
+        defer: true
       - name: callback_manager
         defer: true
       - name: chat_ui
@@ -1395,6 +1397,10 @@ agents:
       - name: usage_stats
         defer: true
       - name: script
+        defer: true
+      - name: workflow
+        defer: true
+      - name: report_publishing
         defer: true
       - name: mcp_matrix_mcp
         defer: true
@@ -1472,6 +1478,9 @@ tool_approval:
       action: require_approval
     # Ask before acting as the user on Matrix when the optional matrix_user toolkit is enabled.
     - match: matrix_user_write
+      action: require_approval
+    # Ask before publishing a workspace report or static site to a public link.
+    - match: publish_report
       action: require_approval
 
 defaults:

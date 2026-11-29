@@ -15,7 +15,10 @@ Everything workflow agents say or send each other is visible to the room, so run
 
 ## Enable The Tool
 
-Add `workflow` to the agent, together with the toolkits its scripts call.
+The `mindroom config init` starter gives Mind the `workflow` tool with `defer: true`.
+Local execution without a worker requires Linux; on macOS, use a dedicated worker.
+Hosted instances do not support `workflow` because it cannot run on their shared `static_runner` sidecar.
+Add `workflow` to other agents, together with the toolkits their scripts call.
 
 ```yaml
 agents:

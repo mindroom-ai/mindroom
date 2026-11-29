@@ -14,7 +14,7 @@ from mindroom.config.models import DefaultsConfig
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.teams.formation import TeamOutcome, decide_team_formation
 from mindroom.teams.spec import TeamMode
-from mindroom.thread_utils import check_agent_mentioned, get_agents_in_thread, get_all_mentioned_agents_in_thread
+from mindroom.thread_utils import check_agent_mentioned, get_agents_in_thread
 from tests.conftest import bind_runtime_paths, make_visible_message, runtime_paths_for, test_runtime_paths
 from tests.identity_helpers import actual_entity_usernames, entity_ids, entity_name_for_id, persist_entity_accounts
 
@@ -149,87 +149,10 @@ class TestAgentOrderPreservation:
         assert agent_names == ["email", "phone"]
         assert ROUTER_AGENT_NAME not in agent_names
 
-    def test_get_all_mentioned_agents_preserves_order(self, mock_config: Config) -> None:
-        """Test that get_all_mentioned_agents_in_thread preserves order of first mention."""
-        runtime_paths = runtime_paths_for(mock_config)
-        ids = _entity_user_ids(mock_config)
-        thread_history = [
-            make_visible_message(
-                body="First message",
-                content={
-                    "body": "First message",
-                    "m.mentions": {"user_ids": [ids["phone"], ids["email"]]},
-                },
-            ),
-            make_visible_message(
-                body="Second message",
-                content={
-                    "body": "Second message",
-                    "m.mentions": {"user_ids": [ids["research"], ids["phone"]]},
-                },
-            ),
-            make_visible_message(
-                body="Third message",
-                content={
-                    "body": "Third message",
-                    "m.mentions": {"user_ids": [ids["analyst"], ids["email"]]},
-                },
-            ),
-        ]
-
-        agents = get_all_mentioned_agents_in_thread(thread_history, mock_config, runtime_paths)
-
-        # Order should be: phone, email, research, analyst (in order of first mention)
-        # Convert MatrixID objects to agent names for comparison
-        agent_names = [entity_name_for_id(mid, mock_config, runtime_paths) for mid in agents]
-        assert agent_names == ["phone", "email", "research", "analyst"]
-
-    def test_no_duplicates_in_mentioned_agents(self, mock_config: Config) -> None:
-        """Test that duplicates are removed while preserving order."""
-        runtime_paths = runtime_paths_for(mock_config)
-        ids = _entity_user_ids(mock_config)
-        thread_history = [
-            make_visible_message(
-                body="Message 1",
-                content={
-                    "body": "Message 1",
-                    "m.mentions": {
-                        "user_ids": [
-                            ids["email"],
-                            ids["phone"],
-                            ids["email"],
-                        ],
-                    },
-                },
-            ),
-            make_visible_message(
-                body="Message 2",
-                content={
-                    "body": "Message 2",
-                    "m.mentions": {
-                        "user_ids": [
-                            ids["phone"],
-                            ids["research"],
-                            ids["email"],
-                        ],
-                    },
-                },
-            ),
-        ]
-
-        agents = get_all_mentioned_agents_in_thread(thread_history, mock_config, runtime_paths)
-
-        # Should have no duplicates, order preserved from first mention
-        # Convert MatrixID objects to agent names for comparison
-        agent_names = [entity_name_for_id(mid, mock_config, runtime_paths) for mid in agents]
-        assert agent_names == ["email", "phone", "research"]
-        assert len(agent_names) == len(set(agent_names))  # No duplicates
-
     def test_empty_thread_returns_empty_list(self, mock_config: Config) -> None:
         """Test that empty thread returns empty list."""
         runtime_paths = runtime_paths_for(mock_config)
         assert get_agents_in_thread([], mock_config, runtime_paths) == []
-        assert get_all_mentioned_agents_in_thread([], mock_config, runtime_paths) == []
 
     def test_order_matters_for_coordinate_mode(self, mock_config: Config) -> None:
         """Test that order preservation is important for sequential execution."""
@@ -289,8 +212,6 @@ class TestIntegrationWithTeamFormation:
 
         result = decide_team_formation(
             tagged_agents=tagged_agents,
-            agents_in_thread=[],
-            all_mentioned_in_thread=[],
             runtime_paths=runtime_paths,
             config=mock_config,
             is_dm_room=False,

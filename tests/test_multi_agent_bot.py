@@ -54,11 +54,9 @@ from tests.bot_helpers import (
 from tests.conftest import (
     TEST_PASSWORD,
     drain_coalescing,
-    install_model_providers,
     runtime_paths_for,
     wrap_extracted_collaborators,
 )
-from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import entity_ids, persist_entity_accounts
 from tests.journal_helpers import membership_position
 from tests.matrix_state_helpers import save_matrix_state
@@ -1252,7 +1250,6 @@ class TestAgentBot(AgentBotTestBase):
         enable_streaming: bool,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Test agent bot thread response behavior based on agent participation."""
         # Use the helper method to create mock config
@@ -1260,12 +1257,6 @@ class TestAgentBot(AgentBotTestBase):
         config.defaults.enable_streaming = enable_streaming
 
         mock_resolve_agent_knowledge_access.return_value = _KnowledgeResolution(knowledge=None)
-        # Every model builds as one scripted model: it chooses the team mode, then answers as the team's leader on
-        # its own; the members are never asked.
-        team_model = ScriptedModel(
-            [answer('{"mode": "collaborate", "reasoning": "Both weigh in"}'), answer("Team response")],
-        )
-        install_model_providers(monkeypatch, {"default": team_model})
 
         bot = make_test_agent_bot(
             mock_agent_user,
@@ -1349,7 +1340,7 @@ class TestAgentBot(AgentBotTestBase):
         mock_stream_agent_response.reset_mock()
         bot.client.room_send.reset_mock()
 
-        # Test 2: Thread with multiple agents - should NOT respond without mention
+        # Test 2: This participant is not the room steward, so it leaves an unmentioned multi-agent turn alone.
         test2_history = [
             _visible_message(sender="@user:localhost", body="Previous message", timestamp=123, event_id="prev1"),
             _visible_message(sender=mock_agent_user.user_id, body="My response", timestamp=124, event_id="prev2"),
@@ -1387,12 +1378,8 @@ class TestAgentBot(AgentBotTestBase):
         await bot._on_message(mock_room, mock_event_2)
         await drain_coalescing(bot)
 
-        # Should form team and send a structured streaming team response
         mock_stream_agent_response.assert_not_called()
-        # The team mode was chosen once, then the team formed once.
-        assert [request.output_schema is not None for request in team_model.requests] == [True, False]
-        # Structured streaming sends an initial message and one or more edits
-        assert bot.client.room_send.call_count >= 1
+        bot.client.room_send.assert_not_called()
 
         # Reset mocks
         mock_stream_agent_response.reset_mock()

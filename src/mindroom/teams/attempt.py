@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.ai_run_metadata import build_ai_run_metadata_content
 from mindroom.budgets.pricing import model_prices
+from mindroom.constants import TEAM_MEMBERS_CONTENT_KEY
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.llm.events import TextDelta, ToolCompleted, ToolStarted
 from mindroom.llm.runs import RunStatus, TeamRunRecord, run_tool_executions
@@ -60,6 +61,7 @@ class TeamAttempt:
     team: TeamSpec
     presentation: TeamStreamPresentation
     team_name: str
+    configured_team_name: str | None
     runtime_model_name: str
     # The history preparation of a new run; a resume prepares none.
     prepared_history: PreparedHistoryState | None
@@ -178,7 +180,7 @@ class TeamAttempt:
         leader's last request's, since each member's requests held a context of their own.
         """
         record = self.terminal_record()
-        return build_ai_run_metadata_content(
+        content = build_ai_run_metadata_content(
             config=config,
             prices=model_prices(config),
             model_name=self.runtime_model_name,
@@ -195,6 +197,9 @@ class TeamAttempt:
             prepared_history=self.prepared_history,
             error_info=error_info,
         )
+        if self.configured_team_name is None:
+            content[TEAM_MEMBERS_CONTENT_KEY] = list(self.members.requested_agent_names)
+        return content
 
 
 __all__ = ["TeamAttempt"]

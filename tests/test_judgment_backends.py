@@ -16,11 +16,12 @@ from google.oauth2.credentials import Credentials
 from mindroom.config.judgment import LLMJudgmentConfig, TypeSafeJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
+from mindroom.judgment.answers import ChoiceDecision
 from mindroom.judgment.client import JudgmentClient
 from mindroom.judgment.evaluator import create_choice_evaluator
 from mindroom.judgment.execution import SHARED_CAPACITY
-from mindroom.judgment.llm import judge_with_llm
-from mindroom.judgment.state import JudgmentMessage, JudgmentQuestion, build_judgment_request
+from mindroom.judgment.llm import _MAX_RESPONSE_BYTES, judge_choice_with_llm, judge_with_llm
+from mindroom.judgment.state import ChoiceQuestion, JudgmentMessage, JudgmentQuestion, build_judgment_request
 from mindroom.judgment.typesafe import _PINNED_MODEL, SYSTEM_ONE
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.usage import MessageMetrics
@@ -429,6 +430,73 @@ def test_typesafe_reads_its_key_as_provider_keys_are_read(
     runtime_paths = replace(test_runtime_paths(tmp_path), process_env=process_env, env_file_values=env_file_values)
     settings = TypeSafeJudgmentConfig(provider="typesafe")
 
-    evaluator = create_choice_evaluator(settings, runtime_paths, owner="router", question_id="responder")
+    evaluator = create_choice_evaluator(settings, Config(), runtime_paths, owner="router", question_id="responder")
 
     assert (evaluator is not None) is has_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "tool_call_added", "key", "failure"),
+    [
+        ('{"choice":"candidate_0"}', False, "candidate_0", None),
+        (' ```json\n{"choice":"candidate_1"}\n``` ', False, "candidate_1", None),
+        ('```\n{"choice":"candidate_1"}\n```', False, "candidate_1", None),
+        ('{"choice":null}', False, None, None),
+        ('{"choice":"candidate_2"}', False, None, "invalid_response"),
+        ('{"choice":"Maya"}', False, None, "invalid_response"),
+        ('{"choice":true}', False, None, "invalid_response"),
+        ('{"choice":null,"choice":"candidate_0"}', False, None, "invalid_response"),
+        ('{"choice":"candidate_0","confidence":1}', False, None, "invalid_response"),
+        ('{"choice":"candidate_0"}', True, None, "invalid_response"),
+        (" " * (_MAX_RESPONSE_BYTES + 1), False, None, "response_too_large"),
+    ],
+    ids=[
+        "json",
+        "json-fenced",
+        "fenced",
+        "abstain",
+        "unknown",
+        "display-name",
+        "boolean",
+        "duplicate",
+        "extra",
+        "tool",
+        "oversized",
+    ],
+)
+async def test_llm_choice_accepts_only_allowlisted_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    content: str,
+    *,
+    tool_call_added: bool,
+    key: str | None,
+    failure: str | None,
+) -> None:
+    """Tool-free choice judgment accepts a key, not any other model output that resembles a choice."""
+    turn = (
+        calls(tool_call("noop", "call"), content=content)
+        if tool_call_added
+        else _decision(content, input_tokens=25, output_tokens=3)
+    )
+    judge = _judge(monkeypatch, *turn)
+    request = build_judgment_request(
+        ChoiceQuestion("pick", "Who should answer?", (("candidate_0", "Maya"), ("candidate_1", "Fin"))),
+        (JudgmentMessage("user", "Compare the sketches"),),
+        instructions="Choose only one option.",
+    )
+    result = await judge_choice_with_llm(
+        request,
+        LLMJudgmentConfig(provider="llm", model="cheap"),
+        Config(),
+        test_runtime_paths(tmp_path),
+        owner="router",
+    )
+    assert result.decision == (ChoiceDecision(key, 1.0, ((key, 1.0),)) if key is not None else None)
+    assert (result.probability, result.failure) == (None, failure)
+    if failure is None:
+        assert (result.input_tokens, result.output_tokens) == (25, 3)
+    [sent] = judge.requests
+    assert sent.tool_choice == "none"
+    assert sent.messages[0].get_content_string().endswith('Allowed option keys: ["candidate_0", "candidate_1"]')

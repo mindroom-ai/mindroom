@@ -590,6 +590,43 @@ async def test_workflows_command_shows_running_node_during_startup(stack: Workfl
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "args", "status"),
+    [("sleep", {"seconds": 3600}, "running"), ("ask", {"question": "Ready?"}, "waiting")],
+)
+async def test_workflow_listings_distinguish_timers_from_questions(
+    tool_stack: WorkflowStack,
+    kind: str,
+    args: dict[str, object],
+    status: str,
+) -> None:
+    """Both listings show a human wait only for an open question, not a timer."""
+    tool_stack.show()
+    run = await tool_stack.start()
+    assert (await tool_stack.submit("@0", kind, args)).state == "waiting"
+    assert tool_stack.store.get_run(run.run_id).state is WorkflowRunState.WAITING
+
+    async def candidates(_room: object, _requester: str) -> list[object]:
+        return []
+
+    ctx = SimpleNamespace(workflow_engine=tool_stack.engine, responder_candidates_for_room=candidates)
+    room = SimpleNamespace(room_id=run.room_id)
+    reply = await _workflows_command(
+        ctx,  # type: ignore[arg-type]
+        room,  # type: ignore[arg-type]
+        run.owner_user_id,
+        run.thread_root_event_id,
+    )
+    [listed] = json.loads(await tool_stack.call("workflow_read", action="list"))["runs"]
+
+    assert (reply, listed["run_id"], listed["status"]) == (
+        f"Workflow runs:\n- {run.agent_name}: `{run.run_id}` ({status}, attempt 1)",
+        run.run_id,
+        status,
+    )
+
+
+@pytest.mark.asyncio
 async def test_workflows_command_lists_owner_runs_and_room_saved_workflows(tool_stack: WorkflowStack) -> None:
     """`!workflows` prints the requester's runs here and saved workflows of workflow-enabled room agents."""
     workspace = tool_stack.context.agent_workspace_root(create=True)

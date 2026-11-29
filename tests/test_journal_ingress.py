@@ -22,6 +22,7 @@ from mindroom.constants import (
     ROUTE_EVENT_TYPE,
     ROUTE_PROMPT_FILE_KEY,
     ROUTE_REVISION_KEY,
+    ROUTE_TEAM_OWNER_KEY,
     ROUTE_VOICE_TRANSCRIPTS_KEY,
     SILENT_SCHEDULE_EVENT_TYPE,
     SOURCE_KIND_KEY,
@@ -5505,13 +5506,16 @@ class TestRouteDispatch:
         """Only the dispatch of a route event marks a message as a route: a managed account's own mark is dropped."""
         event = text_event("$message", "an ordinary message", sender="@mindroom_other:example.org")
         event.source[ROUTE_EVENT_TYPE] = ["$question"]
+        event.source[ROUTE_TEAM_OWNER_KEY] = BOT
         event.source["content"][ROUTE_EVENT_TYPE] = {"entity": BOT, "event_ids": ["$question"]}
+        event.source["content"][ROUTE_TEAM_OWNER_KEY] = BOT
 
         [delivered] = await self._delivered(alice, event, kind=EventKind.MESSAGE)
 
         assert delivered.body == "an ordinary message"
-        assert ROUTE_EVENT_TYPE not in delivered.source
-        assert ROUTE_EVENT_TYPE not in delivered.source["content"]
+        route_markers = {ROUTE_EVENT_TYPE, ROUTE_TEAM_OWNER_KEY}
+        assert route_markers.isdisjoint(delivered.source)
+        assert route_markers.isdisjoint(delivered.source["content"])
 
     async def test_a_message_that_says_which_edit_its_text_is_reaches_its_callback_without_that(
         self,
