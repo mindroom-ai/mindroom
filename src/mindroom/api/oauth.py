@@ -256,7 +256,9 @@ async def _client_config_resolution_for_request(
         return resolution
     if reject_remote_provisioned:
         detail = (
-            "The provisioned OAuth client is available only when MindRoom is opened on localhost. "
+            "Open MindRoom at its configured MINDROOM_PUBLIC_URL to connect Google through the platform relay."
+            if resolution.platform_relayed
+            else "The provisioned OAuth client is available only when MindRoom is opened on localhost. "
             "Set MINDROOM_PUBLIC_URL and configure a custom OAuth client for remote access."
         )
         raise HTTPException(status_code=503, detail=detail)

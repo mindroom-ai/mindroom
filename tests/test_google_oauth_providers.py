@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hmac
 import threading
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -16,6 +17,7 @@ import httpx2
 import jwt
 import pytest
 from authlib.integrations.httpx_client import AsyncOAuth2Client
+from httpx import AsyncClient
 
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials import manager as credentials_module
@@ -36,6 +38,7 @@ from mindroom.oauth.providers import (
     OAuthConnectionRequired,
     OAuthConsentGroup,
     OAuthProviderError,
+    OAuthRefreshRejectedError,
     OAuthTokenEndpointChangedError,
     is_terminal_oauth_refresh_error_code,
     oauth_connection_required_payload,
@@ -1117,16 +1120,19 @@ async def test_invalid_relay_configuration_never_uses_paired_client(
         "google_oauth_client",
         {"client_id": "desktop", "client_secret": "desktop-secret", RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY: True},
     )
-    assert await google_oauth_provider("google_calendar").client_config_resolution_async(changed) is None
+    provider = google_oauth_provider("google_calendar")
+    assert provider.client_config_resolution(changed) is None
+    with pytest.raises(OAuthProviderError, match="relay configuration"):
+        await provider.runtime_endpoints(changed)
     assert not requests
 
 
 @pytest.mark.asyncio
-async def test_disabled_relay_does_not_turn_missing_client_into_an_error(
+async def test_relay_503_without_cached_client_is_retryable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An optional, disabled platform Web app leaves tenants able to configure their own clients."""
+    """An unavailable relay without cached metadata must not use direct Google or write anything to the cache."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env=_RELAY_ENV)
     factory = httpx.AsyncClient
     transport = httpx.MockTransport(lambda _request: httpx.Response(503))
@@ -1134,8 +1140,80 @@ async def test_disabled_relay_does_not_turn_missing_client_into_an_error(
         "mindroom.oauth.google.httpx.AsyncClient",
         lambda **kwargs: factory(transport=transport, **kwargs),
     )
-    assert await google_oauth_provider("google_calendar").client_config_resolution_async(paths) is None
+    with pytest.raises(OAuthProviderError, match="platform relay") as exc:
+        await google_oauth_provider("google_calendar").runtime_endpoints(paths)
+    assert not isinstance(exc.value, OAuthRefreshRejectedError)
     assert get_runtime_credentials_manager(paths).load_credentials("google_oauth_client") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("network_error", [False, True])
+async def test_stale_relay_cache_survives_outage_during_refresh(
+    platform_google_client: tuple[RuntimePaths, list[httpx.Request]],
+    monkeypatch: pytest.MonkeyPatch,
+    network_error: bool,
+) -> None:
+    """An expired metadata cache is still bound to the relay when its client endpoint is temporarily down."""
+    paths, _ = platform_google_client
+    provider = google_oauth_provider("google_calendar")
+    resolution = await provider.client_config_resolution_async(paths)
+    assert resolution is not None
+    manager = get_runtime_credentials_manager(paths)
+    cached = manager.load_credentials("google_oauth_client")
+    assert cached is not None
+    manager.save_credentials(
+        "google_oauth_client",
+        {
+            **cached,
+            _GOOGLE_PROVISIONED_CLIENT_FETCHED_AT_KEY: time.time() - _GOOGLE_PROVISIONED_CLIENT_TTL_SECONDS - 1,
+        },
+    )
+
+    def unavailable(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == f"{_RELAY}/client"
+        if network_error:
+            msg = "relay unavailable"
+            raise httpx.ConnectError(msg, request=request)
+        return httpx.Response(503)
+
+    monkeypatch.setattr(
+        "mindroom.oauth.google.httpx.AsyncClient",
+        lambda **kwargs: AsyncClient(
+            transport=httpx.MockTransport(unavailable),
+            **kwargs,
+        ),
+    )
+    token_url = f"{_RELAY}/token"
+    assert (await provider.runtime_endpoints(paths)).token_url == token_url
+
+    def refresh(request: httpx2.Request) -> httpx2.Response:
+        assert request.url == token_url
+        assert parse_qs(request.content.decode())["client_secret"] == [resolution.config.client_secret]
+        return httpx2.Response(200, json={"access_token": "new-access", "expires_in": 3600})
+
+    monkeypatch.setattr(
+        "authlib.integrations.httpx_client.AsyncOAuth2Client",
+        lambda **kwargs: AsyncOAuth2Client(
+            transport=httpx2.MockTransport(refresh),
+            **kwargs,
+        ),
+    )
+    updated = await provider.refresh_token_data(
+        {
+            "token": "old-access",
+            "refresh_token": "mr1r.sealed",
+            "token_uri": token_url,
+            "client_id": PROVISIONED_CLIENT_ID,
+            "expires_at": 1.0,
+            "scopes": list(provider.scopes),
+            "_oauth_claims": {"sub": "google-account"},
+            "_oauth_claims_verified": True,
+        },
+        paths,
+    )
+    assert updated is not None
+    assert updated["token_uri"] == token_url
+    assert updated["token"] != "old-access"  # noqa: S105
 
 
 @pytest.mark.asyncio

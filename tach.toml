@@ -2125,6 +2125,7 @@ path = "mindroom.oauth.google"
 depends_on = [
     "mindroom.credentials.manager",
     "mindroom.matrix.provisioning_env",
+    "mindroom.oauth.google_platform_relay",
     "mindroom.oauth.providers",
     "mindroom.background_tasks",
     "mindroom.logging_config",
@@ -2155,6 +2156,15 @@ expose = [
     "google_service_scopes",
     "with_google_account_picker",
 ]
+
+[[modules]]
+path = "mindroom.oauth.google_platform_relay"
+depends_on = ["mindroom.oauth.providers"]
+visibility = ["mindroom.oauth.google"]
+
+[[interfaces]]
+from = ["mindroom.oauth.google_platform_relay"]
+expose = ["PLATFORM_RELAY_MARKER", "PlatformGoogleOAuthRelay"]
 
 [[modules]]
 path = "mindroom.oauth.legacy_spotify_credentials"
@@ -2213,6 +2223,7 @@ visibility = [
     "mindroom.oauth.discovery",
     "mindroom.oauth.github",
     "mindroom.oauth.google",
+    "mindroom.oauth.google_platform_relay",
     "mindroom.oauth.legacy_spotify_credentials",
     "mindroom.oauth.microsoft",
     "mindroom.oauth.reset_execution",

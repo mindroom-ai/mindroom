@@ -21,6 +21,16 @@ _CALENDAR = "https://www.googleapis.com/auth/calendar.events"
 _PROVIDERS = ["google_calendar", "google_docs", "google_sheets", "google_tasks"]
 
 
+def _active_instances():
+    return FakeSupabase({"instances": [{"instance_id": iid, "status": "running"} for iid in (12, 34, 101, 102)]})
+
+
+def _assert_oauth_error(response, status, code):
+    assert response.status_code == status
+    assert response.json()["error"] == code
+    assert response.headers["cache-control"] == "no-store"
+
+
 def _relay_key(iid):
     digest = hmac.digest(
         provisioner_service.instance_platform_sso_secret(iid).encode(),
@@ -55,7 +65,7 @@ def relay(monkeypatch):
 
     monkeypatch.setattr(google_oauth, "GOOGLE_OAUTH_CLIENT_ID", _CLIENT_ID)
     monkeypatch.setattr(google_oauth, "GOOGLE_OAUTH_CLIENT_SECRET", "platform-only")
-    monkeypatch.setattr(google_oauth, "supabase", None)
+    monkeypatch.setattr(google_oauth, "supabase", _active_instances())
     monkeypatch.setattr(google_oauth, "PLATFORM_DOMAIN", "example.test")
     monkeypatch.setattr(google_oauth, "INSTANCE_BASE_DOMAIN", "tenants.example.test")
     monkeypatch.setattr(provisioner_service, "INSTANCE_CREDENTIALS_ENCRYPTION_SECRET", "test-platform-root")
@@ -160,7 +170,7 @@ def test_callback_seals_code_or_forwards_error(relay, google_error):
 def test_exchange_and_refresh_round_trip_without_audit_writes(relay, google, monkeypatch):
     client, route = relay
     upstream, transport = google
-    sb = FakeSupabase({"instances": [{"instance_id": 12, "status": "running"}]})
+    sb = _active_instances()
     monkeypatch.setattr(route, "supabase", sb)
     audit = MagicMock(wraps=sb)
     monkeypatch.setattr("backend.middleware.audit_logging.supabase", audit)
@@ -173,7 +183,7 @@ def test_exchange_and_refresh_round_trip_without_audit_writes(relay, google, mon
         },
     )
     code = _code(client)
-    assert _token(client, code, iid="34").status_code in {400, 403}
+    _assert_oauth_error(_token(client, code, iid="34"), 400, "invalid_grant")
     response = _token(client, code, code_verifier="pkce", redirect_uri="https://ignored.test")
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
@@ -191,8 +201,7 @@ def test_exchange_and_refresh_round_trip_without_audit_writes(relay, google, mon
         },
     )
     assert transport.call_args.kwargs["follow_redirects"] is False
-    monkeypatch.setattr(route, "supabase", None)
-    assert _token(client, handle, iid="34", field="refresh_token").status_code == 400
+    _assert_oauth_error(_token(client, handle, iid="34", field="refresh_token"), 400, "invalid_grant")
     upstream.return_value = httpx.Response(200, json={"access_token": "next", "refresh_token": "rotated"})
     response = _token(client, handle, field="refresh_token", scope="ignored")
     assert response.status_code == 200
@@ -209,7 +218,7 @@ def test_exchange_and_refresh_round_trip_without_audit_writes(relay, google, mon
     )
     assert not audit.table.called
     monkeypatch.setattr(route, "GOOGLE_OAUTH_ALLOWED_PROVIDERS", ("google_docs",))
-    assert _token(client, rotated, field="refresh_token").status_code == 403
+    _assert_oauth_error(_token(client, rotated, field="refresh_token"), 400, "invalid_grant")
     assert upstream.await_count == 2
 
 
@@ -217,7 +226,7 @@ def test_exchange_and_refresh_round_trip_without_audit_writes(relay, google, mon
 def test_token_rejects_raw_handles_and_conflicting_auth(relay, google, field):
     client, _ = relay
     upstream, _ = google
-    assert _token(client, "raw-google-credential", field=field).status_code == 400
+    _assert_oauth_error(_token(client, "raw-google-credential", field=field), 400, "invalid_grant")
     form = f"client_id={_CLIENT_ID}&client_secret={_secret('12')}&grant_type=authorization_code&code=raw"
     for extra, headers in [
         ("&client_secret=duplicated", {}),
@@ -230,7 +239,8 @@ def test_token_rejects_raw_handles_and_conflicting_auth(relay, google, field):
             headers={"Content-Type": "application/x-www-form-urlencoded", **headers},
         )
         assert response.status_code in {400, 401}
-    assert _token(client, "raw", client_secret=f"mr1.12.{_relay_key('34')}").status_code == 401
+    _assert_oauth_error(_token(client, "raw", client_secret=f"mr1.12.{_relay_key('34')}"), 401, "invalid_client")
+    _assert_oauth_error(_token(client, "raw", client_id="different-client"), 401, "invalid_client")
     assert not upstream.called
 
 
@@ -246,27 +256,52 @@ def test_google_scope_is_checked_before_releasing_tokens(relay, google, scope):
     upstream.return_value = httpx.Response(
         200, json={"access_token": "secret", "refresh_token": "secret", "scope": scope}
     )
-    for response in (_token(client, code), _token(client, handle, field="refresh_token")):
-        assert response.status_code == 403
-        assert "secret" not in response.text
+    exchange = _token(client, code)
+    refreshed = _token(client, handle, field="refresh_token")
+    _assert_oauth_error(exchange, 403, "invalid_scope")
+    _assert_oauth_error(refreshed, 400, "invalid_grant")
+    assert "secret" not in exchange.text and "secret" not in refreshed.text
 
 
-def test_token_checks_instance_lifecycle_and_preserves_upstream_errors(relay, google, monkeypatch):
+@pytest.mark.parametrize("status", ["deprovisioned", None])
+def test_token_permanently_rejects_deprovisioned_or_missing_instance(relay, google, monkeypatch, status):
     client, route = relay
     upstream, _ = google
     code = _code(client)
-    monkeypatch.setattr(
-        route, "supabase", FakeSupabase({"instances": [{"instance_id": 12, "status": "deprovisioned"}]})
-    )
-    assert _token(client, code).status_code == 403
+    rows = [{"instance_id": 12, "status": status}] if status else []
+    monkeypatch.setattr(route, "supabase", FakeSupabase({"instances": rows}))
+    _assert_oauth_error(_token(client, code), 400, "invalid_grant")
     assert not upstream.called
-    monkeypatch.setattr(route, "supabase", None)
-    for status, body in [(400, {"error": "invalid_grant"}), (503, {"error": "temporarily_unavailable"})]:
-        upstream.return_value = httpx.Response(status, json=body)
-        response = _token(client, code)
-        assert response.status_code == status
-        assert response.json() == body
-        assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("unconfigured", [False, True])
+def test_token_fails_closed_when_instance_status_unavailable(relay, google, monkeypatch, unconfigured):
+    client, route = relay
+    upstream, _ = google
+    code = _code(client)
+    if unconfigured:
+        monkeypatch.setattr(route, "supabase", None)
+    else:
+        monkeypatch.setattr(route.instances_data, "get_instance", MagicMock(side_effect=httpx.ConnectError("offline")))
+    response = _token(client, code)
+    _assert_oauth_error(response, 503, "temporarily_unavailable")
+    assert response.json()["error_description"] == "Instance status check unavailable"
+    assert not upstream.called
+
+
+def test_token_keeps_upstream_outages_distinct_from_invalid_grant(relay, google, monkeypatch):
+    client, route = relay
+    upstream, _ = google
+    code = _code(client)
+    upstream.return_value = httpx.Response(400, json={"error": "invalid_grant"})
+    _assert_oauth_error(_token(client, code), 400, "invalid_grant")
+    # A 5xx is never terminal, even if an intermediary sends an OAuth-looking error body.
+    upstream.return_value = httpx.Response(503, json={"error": "invalid_grant"})
+    _assert_oauth_error(_token(client, code), 503, "temporarily_unavailable")
+    upstream.side_effect = httpx.ConnectError("offline")
+    _assert_oauth_error(_token(client, code), 502, "temporarily_unavailable")
+    monkeypatch.setattr(route, "GOOGLE_OAUTH_CLIENT_SECRET", "")
+    _assert_oauth_error(_token(client, code), 503, "temporarily_unavailable")
 
 
 def test_grants_are_bound_to_client_id_and_codes_expire(relay, google, monkeypatch):
@@ -274,11 +309,11 @@ def test_grants_are_bound_to_client_id_and_codes_expire(relay, google, monkeypat
     upstream, _ = google
     code = _code(client)
     monkeypatch.setattr(route, "GOOGLE_OAUTH_CLIENT_ID", "replacement-client")
-    assert _token(client, code, client_id="replacement-client").status_code == 400
+    _assert_oauth_error(_token(client, code, client_id="replacement-client"), 400, "invalid_grant")
     monkeypatch.setattr(route, "GOOGLE_OAUTH_CLIENT_ID", _CLIENT_ID)
     later = time.time() + 301
     monkeypatch.setattr(route.time, "time", lambda: later)
-    assert _token(client, code).status_code == 400
+    _assert_oauth_error(_token(client, code), 400, "invalid_grant")
     assert not upstream.called
 
 

@@ -1,10 +1,31 @@
 # Google Services OAuth
 
 This page covers the Google OAuth providers behind the Google Drive, Docs, Calendar, Sheets, Tasks, Gmail, and Google Cloud tools: which scopes each requests and why, how to set up your own Google Cloud OAuth client, and how to restrict which Google accounts may connect.
-Paired local installations need no Google Cloud setup and use MindRoom's provisioned client; see [Google Services OAuth For Local Installs](https://docs.mindroom.chat/deployment/google-services-user-oauth/).
-Use a custom client when MindRoom is opened on any address other than a local loopback address such as `localhost` or `127.0.0.1`, when the installation is not paired, or when you need organization-specific Google policies or your own consent-screen branding.
-The provisioned client works only on a loopback address; other addresses get `The provisioned OAuth client is available only when MindRoom is opened on localhost. Set MINDROOM_PUBLIC_URL and configure a custom OAuth client for remote access.`
+Hosted MindRoom SaaS instances can use the [platform relay](#hosted-saas-platform-relay).
+Paired local installations can use MindRoom's provisioned desktop client without Google Cloud setup; see [Google Services OAuth For Local Installs](https://docs.mindroom.chat/deployment/google-services-user-oauth/).
+The desktop client only works on a loopback address such as `localhost` or `127.0.0.1`.
+Use a custom client for other deployments, additional providers, organization-specific policies, or your own consent-screen branding.
 How connections are made, stored per credential scope, disconnected, and reset is covered in the [OAuth Integration Framework](https://docs.mindroom.chat/oauth-framework/).
+
+## Hosted SaaS Platform Relay
+
+Hosted users connect on their own instance's public MindRoom URL.
+The platform's shared Google Web app uses exactly one Google callback, `https://api.<platform-domain>/oauth/google/callback`.
+The relay redirects the browser back to the requesting instance with a tenant-bound authorization code, then exchanges or refreshes grants on that instance's behalf.
+The Web app's Google client secret stays in `platform-backend`; tenants cache only non-secret client metadata and derive a per-instance relay credential in memory.
+The relay does not store codes or tokens or read Google Workspace data. The tenant stores access tokens and sealed refresh handles in its credential store.
+A saved custom OAuth client takes precedence; grants from custom and relayed clients are not interchangeable, so reconnect after changing the client or token endpoint.
+
+For platform operators:
+
+1. In the Google Cloud project, enable the selected Workspace APIs and create a **Web application** OAuth client with the single callback above (no wildcard or per-tenant Google redirect URIs).
+2. Set `googleOAuth.clientId` in the platform Helm chart and put `google_oauth_client_secret` in the backend's `platform-secrets` Secret. If Helm creates the Secret, its value comes from `googleOAuth.clientSecret`.
+3. The hosted instance chart sets `MINDROOM_PLATFORM_GOOGLE_OAUTH_URL` and reuses the instance's existing platform SSO key. Keep the platform's root secret stable: rotating it invalidates outstanding codes and sealed refresh handles.
+4. Limit `googleOAuth.allowedProviders` to providers approved for the shared app. The defaults are Calendar, Docs, Sheets, and Tasks. These are the free-to-verify path (sensitive scopes may still need review, but this path omits restricted Gmail and Drive scopes). Google Cloud is also excluded by default.
+5. Submit the branding and required scope justifications with an end-to-end demo. The hosted homepage's [privacy link](https://app.mindroom.chat/privacy) includes the Google Limited Use disclosure. Verify test-user consent and **Connect all** before enabling access for general users.
+
+Use a separate **Desktop app** OAuth client in the same Google Cloud project for paired local installs; never give the local provisioning service the SaaS Web client's secret.
+Set `MINDROOM_GOOGLE_OAUTH_ALLOWED_PROVIDERS` in that service to a comma-separated list (or `googleOAuthAllowedProviders` in its NixOS module) to restrict the desktop client to the same providers. When unset, the provisioning response omits the list and local installs retain their previous behavior.
 
 ## Providers
 

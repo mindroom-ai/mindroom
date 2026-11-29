@@ -4208,3 +4208,32 @@ def test_hosted_instance_uses_platform_api_for_google_oauth() -> None:
     assert names["MINDROOM_PLATFORM_GOOGLE_OAUTH_URL"]["value"] == "https://api.platform.example.org/oauth/google"
     assert names["MINDROOM_PLATFORM_SSO_SECRET"]["valueFrom"]["secretKeyRef"]["key"] == "platform_sso_secret"
     assert "google_oauth_client_secret" not in str(chart)
+
+
+def test_platform_rejects_google_client_id_without_managed_secret() -> None:
+    """A Helm-managed platform Secret must contain a configured Web client's secret."""
+    result = _run_helm_template(Path("cluster/k8s/platform"), "googleOAuth.clientId=fixture-client")
+    assert result.returncode != 0
+    assert "googleOAuth.clientSecret is required when googleOAuth.clientId is set" in result.stderr
+    external = _render_chart(
+        Path("cluster/k8s/platform"),
+        "googleOAuth.clientId=fixture-client",
+        "platformSecrets.create=false",
+    )
+    deployment = _resource(external, "Deployment", "platform-backend")
+    assert "GOOGLE_OAUTH_CLIENT_SECRET_FILE" in _env_by_name(_container(deployment, "app"))
+
+
+def test_platform_google_client_and_allowlist_roll_backend_pods() -> None:
+    """ConfigMap environment values are only read at process start, so a Helm change must roll the pod."""
+    args = ("googleOAuth.clientSecret=fixture-secret", "googleOAuth.clientId=fixture-client")
+
+    def checksum(*overrides: str) -> str:
+        manifests = _render_chart(Path("cluster/k8s/platform"), *args, *overrides)
+        deployment = _resource(manifests, "Deployment", "platform-backend")
+        return deployment["spec"]["template"]["metadata"]["annotations"]["checksum/platform-config"]
+
+    original = checksum()
+    assert original == checksum()
+    assert original != checksum("googleOAuth.clientId=other-client")
+    assert original != checksum("googleOAuth.allowedProviders[0]=google_tasks")

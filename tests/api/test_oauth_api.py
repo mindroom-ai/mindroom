@@ -7195,5 +7195,7 @@ def test_relay_connect_admits_only_the_configured_public_host(
         login_with_api_key(client)
         response = client.get("/api/oauth/google_drive/authorize?agent_name=general", follow_redirects=False)
     assert response.status_code == expected, response.text
+    if expected == 503:
+        assert "Open MindRoom at its configured MINDROOM_PUBLIC_URL" in _error_detail(response)
     if expected == 307:
         assert parse_qs(urlparse(response.headers["location"]).query)["redirect_uri"] == [f"{relay}/callback"]

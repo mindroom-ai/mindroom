@@ -53,6 +53,16 @@ _TENANT_LIMITER = FixedWindowRateLimiter(MemoryStorage())
 _TENANT_LIMIT = parse("120/minute")
 
 
+class _TokenError(HTTPException):
+    def __init__(self, status: int, error: str, description: str) -> None:
+        super().__init__(status, {"error": error, "error_description": description}, headers=NO_STORE)
+
+
+def _limit_instance(iid: str, endpoint: str) -> None:
+    if not _TENANT_LIMITER.hit(_TENANT_LIMIT, endpoint, iid):
+        raise HTTPException(429, "Google OAuth relay rate limit exceeded", headers=NO_STORE)
+
+
 def _allowed_providers() -> tuple[str, ...]:
     providers = tuple(pid for pid in GOOGLE_OAUTH_ALLOWED_PROVIDERS if pid in _PROVIDER_SCOPES)
     if not (GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET and providers):
@@ -74,13 +84,14 @@ def _authenticate(secret: str) -> str:
 
 
 @router.get("/client", response_model=None)
-@limiter.limit("120/minute")
+@limiter.limit("1200/minute")
 async def client_metadata(request: Request) -> JSONResponse:
     """Return the public client settings for an authenticated instance."""
     providers = _allowed_providers()
     auth = request.headers.getlist("authorization")
     bearer, _, secret = auth[0].partition(" ") if len(auth) == 1 else ("", "", "")
-    _authenticate(secret if bearer.lower() == "bearer" else "")
+    iid = _authenticate(secret if bearer.lower() == "bearer" else "")
+    _limit_instance(iid, "client")
     return JSONResponse(
         {
             "client_id": GOOGLE_OAUTH_CLIENT_ID,
@@ -135,7 +146,7 @@ def _unseal(handle: str, prefix: str, iid: str, kind: str) -> dict[str, Any]:
             claims = {}
         if claims.get("iid") == iid and claims.get("cid") == GOOGLE_OAUTH_CLIENT_ID and claims.get("typ") == kind:
             return claims
-    raise HTTPException(400, "Invalid relay grant", headers=NO_STORE)
+    raise _TokenError(400, "invalid_grant", "Invalid relay grant")
 
 
 @router.get("/callback", response_model=None)
@@ -182,10 +193,13 @@ async def _token_form(request: Request) -> dict[str, str]:
     return form
 
 
-def _checked_scopes(scopes: list[str], allowed: set[str]) -> list[str]:
-    if not scopes or not set(scopes) <= allowed:
-        raise HTTPException(403, "Google OAuth scopes are missing or not allowed", headers=NO_STORE)
-    return scopes
+def _check_scopes(scopes: list[str], allowed: set[str], *, refreshing: bool) -> None:
+    if scopes and set(scopes) <= allowed:
+        return
+    description = "Google OAuth scopes are missing or not allowed"
+    if refreshing:
+        raise _TokenError(400, "invalid_grant", description)
+    raise _TokenError(403, "invalid_scope", description)
 
 
 def _google_grant(form: dict[str, str], iid: str, allowed: set[str]) -> tuple[dict[str, str], list[str]]:
@@ -193,45 +207,76 @@ def _google_grant(form: dict[str, str], iid: str, allowed: set[str]) -> tuple[di
     if grant == "authorization_code":
         claims = _unseal(form.get("code", ""), "mr1c.", iid, "code")
         if claims["exp"] <= time.time():
-            raise HTTPException(400, "Expired relay code", headers=NO_STORE)
+            raise _TokenError(400, "invalid_grant", "Expired relay code")
         data = {"code": claims["code"], "redirect_uri": _url("callback")}
         if verifier := form.get("code_verifier"):
             data["code_verifier"] = verifier
         return data, []
     if grant == "refresh_token":
         claims = _unseal(form.get("refresh_token", ""), "mr1r.", iid, "refresh")
-        return {"refresh_token": claims["rt"]}, _checked_scopes(claims["scopes"], allowed)
-    raise HTTPException(400, "Unsupported OAuth grant type", headers=NO_STORE)
+        scopes = claims["scopes"]
+        _check_scopes(scopes, allowed, refreshing=True)
+        return {"refresh_token": claims["rt"]}, scopes
+    raise _TokenError(400, "unsupported_grant_type", "Unsupported OAuth grant type")
+
+
+async def _require_active_instance(iid: str) -> None:
+    unavailable = "Instance status check unavailable"
+    if supabase is None:
+        raise _TokenError(503, "temporarily_unavailable", unavailable)
+    try:
+        instance = await run_in_threadpool(instances_data.get_instance, supabase, iid, "status")
+    except Exception:  # A DB/transport failure cannot authorize this grant, but it must not revoke it either.
+        raise _TokenError(503, "temporarily_unavailable", unavailable) from None
+    if instance is None or instance.get("status") == "deprovisioned":
+        raise _TokenError(400, "invalid_grant", "Instance no longer available")
+    if not instance.get("status"):
+        raise _TokenError(503, "temporarily_unavailable", unavailable)
 
 
 async def _google_token(data: dict[str, str]) -> tuple[int, dict[str, Any]]:
+    unavailable = "Google token endpoint unavailable"
     try:
         async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
             response = await client.post(_GOOGLE_TOKEN_URL, data=data)
+        status = response.status_code
+        if status >= 500:
+            raise _TokenError(503 if status == 503 else 502, "temporarily_unavailable", unavailable)
         payload = response.json()
     except (ValueError, httpx.HTTPError):
-        raise HTTPException(502, "Google token endpoint unavailable", headers=NO_STORE) from None
-    status = response.status_code
-    if not isinstance(payload, dict) or not (status == 200 or 400 <= status <= 599):
-        raise HTTPException(502, "Invalid Google token response", headers=NO_STORE)
+        raise _TokenError(502, "temporarily_unavailable", unavailable) from None
+    if not isinstance(payload, dict) or not (status == 200 or 400 <= status < 500):
+        raise _TokenError(502, "temporarily_unavailable", "Invalid Google token response")
     return status, payload
 
 
 @router.post("/token", response_model=None)
-@limiter.limit("600/minute")
+@limiter.limit("3000/minute")
 async def token(request: Request) -> JSONResponse:
-    """Redeem a tenant-bound grant with Google and return tenant-bound refresh handles."""
+    """Redeem a tenant-bound grant with Google and return OAuth2 errors to token clients."""
+    try:
+        return await _redeem_grant(request)
+    except _TokenError as exc:
+        return JSONResponse(exc.detail, status_code=exc.status_code, headers=NO_STORE)
+    except HTTPException as exc:
+        status = 503 if exc.status_code >= 500 else exc.status_code
+        error = {401: "invalid_client", 429: "temporarily_unavailable", 503: "temporarily_unavailable"}
+        description = "Google OAuth relay unavailable" if status == 503 else exc.detail
+        return JSONResponse(
+            {"error": error.get(status, "invalid_request"), "error_description": description},
+            status_code=status,
+            headers=NO_STORE,
+        )
+
+
+async def _redeem_grant(request: Request) -> JSONResponse:
     providers = _allowed_providers()
     form = await _token_form(request)
     if form.get("client_id") != GOOGLE_OAUTH_CLIENT_ID:
         raise HTTPException(401, "Invalid relay credentials", headers=NO_STORE)
     iid = _authenticate(form.get("client_secret", ""))
-    if not _TENANT_LIMITER.hit(_TENANT_LIMIT, iid):
-        raise HTTPException(429, "Google OAuth relay rate limit exceeded", headers=NO_STORE)
-    if supabase is not None:
-        instance = await run_in_threadpool(instances_data.get_instance, supabase, iid, "status")
-        if not instance or instance.get("status") == "deprovisioned":
-            raise HTTPException(403, "Instance unavailable", headers=NO_STORE)
+    _limit_instance(iid, "token")
+    await _require_active_instance(iid)
     allowed = _IDENTITY_SCOPES | {f"{_SCOPE_PREFIX}{scope}" for pid in providers for scope in _PROVIDER_SCOPES[pid]}
     data, stored_scopes = _google_grant(form, iid, allowed)
     status, payload = await _google_token(
@@ -255,7 +300,8 @@ async def token(request: Request) -> JSONResponse:
         )
     # Google may omit scope on refresh. In that case only the checked, sealed original grant applies.
     scope = payload.get("scope", " ".join(stored_scopes))
-    granted = _checked_scopes(scope.split() if isinstance(scope, str) else [], allowed)
+    granted = scope.split() if isinstance(scope, str) else []
+    _check_scopes(granted, allowed, refreshing=form["grant_type"] == "refresh_token")
     payload["scope"] = " ".join(granted)
     if isinstance(refresh := payload.pop("refresh_token", None), str) and refresh:
         payload["refresh_token"] = _seal("mr1r.", iid, typ="refresh", rt=refresh, scopes=granted)
