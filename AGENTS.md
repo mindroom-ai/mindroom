@@ -217,20 +217,22 @@ Coding model training data often lags recent releases, so never trust memorized 
 | OpenAI Codex ChatGPT login | Fast via Codex CLI | GPT-6.1 Terra | `gpt-6.1-terra` |
 | OpenAI Codex ChatGPT login | Cheap / high-volume via Codex CLI | GPT-6 Luna | `gpt-6-luna` |
 | DeepSeek (OpenRouter) | Fast / cheap | DeepSeek V4.1 Flash | `deepseek/deepseek-v4.1-flash-1017` |
-| Z.ai (OpenRouter) | Flagship | GLM-5.3 | `z-ai/glm-5.3` |
+| Z.ai (GLM Coding Plan) | Flagship | GLM-5.4 | `glm-5.4` |
 | OpenAI | Image generation / editing | GPT Image 2.6 Sunburst | `gpt-image-2.6-sunburst` |
 | OpenAI | File transcription | GPT Transcribe | `gpt-transcribe` |
 | OpenAI | Full-duplex voice calls | GPT-Live-1.1 | `gpt-live-1.1` |
 | Google (Vertex AI) | Video generation | Veo 3.1 | `veo-3.1-generate-001` |
 | Qwen | Local 27B | Qwen3.8-27B | `qwen3.8:27b` (Ollama), `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` (llama.cpp) |
 | Moonshot Kimi Code login | Frontier via Kimi Code CLI | Kimi K3.1 Pro | `k3.1-pro` |
-| Google (Gemini API) | Max intelligence | Gemini 4 Carbon | `gemini-4-carbon` |
-| Google (Gemini API) | Interactive frontier coding | Gemini 4 Neon | `gemini-4-neon` |
+| Google (Gemini API) | Flagship / top intelligence | Gemini 4 Neon | `gemini-4-neon` |
+| Google (Gemini API) | Long-horizon deep verification | Gemini 4 Carbon | `gemini-4-carbon` |
 | Google (Gemini API) | Standard text / coding | Gemini 4 Hydrogen | `gemini-4-hydrogen` |
 | Google (Gemini API) | Image generation / editing | Nano Banana 2.1 | `gemini-nano-banana-2.1` |
 | Google (Gemini API) | Embeddings for `google` | Gemini Embedding 2 | `gemini-embedding-2` |
 
-Model IDs were checked against the provider and Codex model catalogs on November 23, 2026.
+Model IDs were checked against the provider and Codex model catalogs on November 28, 2026.
+`glm-5.4` is available on the GLM Coding Plan endpoint (`https://api.z.ai/api/coding/paas/v4`), while OpenRouter (`z-ai/glm-5.3`) and the general Z.ai Model API (`glm-5.3`) do not serve GLM-5.4 yet.
+OpenAI has not released GPT-6.1 Luna or GPT-6.2 Luna, so `gpt-6-luna` remains its cheap / high-volume tier.
 OpenRouter uses `anthropic/claude-fable-5.2`, and the direct Anthropic and Vertex APIs use `claude-fable-5-2`.
 `bedrock_claude` (bedrock-mantle) uses `anthropic.claude-fable-5-1`: Bedrock serves Fable 5.2 only on `bedrock-runtime`.
 Likewise, OpenRouter uses `anthropic/claude-opus-5.5` and `anthropic/claude-sonnet-5.5`, and Bedrock uses `anthropic.claude-opus-5-5` and `anthropic.claude-sonnet-5-5`.
@@ -241,7 +243,7 @@ For `anthropic`, prefer `claude-sonnet-5-5`, `claude-opus-5-5`, and `claude-haik
 For `vertexai_claude`, use the current Vertex AI request name from the provider docs instead of assuming the Anthropic API ID carries over unchanged.
 Current Google Cloud docs list bare Vertex IDs for `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, and `claude-haiku-5-5`.
 Do not assume `@default` or dated `@...` suffixes are universally required for Vertex AI Claude.
-For Gemini API work, prefer `gemini-4-hydrogen` for everyday text and coding, `gemini-4-neon` for complex interactive coding, and `gemini-4-carbon` for long-horizon deep verification.
+For Gemini API work, prefer `gemini-4-neon` as the top frontier model (it beats `gemini-4-carbon` on intelligence and coding benchmarks at lower latency and cost), `gemini-4-hydrogen` for fast everyday text and coding, and `gemini-4-carbon` only for long-horizon deep verification.
 The Google rows above are for the Gemini API / AI Studio `google` provider, not for Vertex AI.
 For `vertexai`, verify the current Vertex AI docs instead of assuming Gemini API names or defaults carry over unchanged.
 Current [Vertex AI image docs](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/capabilities/image-generation) document `gemini-nano-banana-2.1`, `gemini-3-pro-image`, `gemini-3.1-flash-image`, and `gemini-3.1-flash-lite-image`; `gemini-nano-banana-2.1` serves only the `global` location.
