@@ -167,10 +167,12 @@ def desktop_settle_ms(
 
 def desktop_wait_state(value: object = "present") -> DesktopWaitState:
     """Validate the condition polarity for wait_for."""
-    if not isinstance(value, str) or value not in {"present", "absent"}:
-        msg = "Desktop wait_for state must be present or absent."
-        raise DesktopProtocolError(msg)
-    return cast("DesktopWaitState", value)
+    if value == "present":
+        return "present"
+    if value == "absent":
+        return "absent"
+    msg = "Desktop wait_for state must be present or absent."
+    raise DesktopProtocolError(msg)
 
 
 def desktop_wait_for_timeout_ms(value: object = None, *, supplied: bool = False) -> int:
