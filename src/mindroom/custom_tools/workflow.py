@@ -321,8 +321,8 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             ],
             "nodes": [
                 _public_node(node) | ({"usage": used[node.key]} if node.key in used else {})
-                for node in calls
-                if node.state in shown
+                for node in listed
+                if (node.kind != "group" or "child_run_id" in node.links) and node.state in shown
             ],
         }
         if messages:

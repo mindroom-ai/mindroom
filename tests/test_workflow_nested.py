@@ -129,14 +129,20 @@ async def test_agent_starts_a_nested_run_inline_and_gets_its_report(stack: Workf
     )
     assert group.handle is not None
     assert (group.handle.kind, group.handle.ref) == ("run", child.run_id)
+    active = json.loads(await stack.call("workflow_read", action="get", run_id=parent, nodes="active"))
+    assert [node["links"]["child_run_id"] for node in active["nodes"] if node["kind"] == "group"] == [child.run_id]
     await _report(stack, child.run_id, None if error else "the nested report", error=error)
     assert (await _settled(stack, receipt)).result == "done"
     assert (error or "the nested report") in str(model.requests[1].messages[-1].content)
     assert _group(stack, child).state is (WorkflowNodeState.FAILED if error else _COMPLETED)
     await stack.finish_attempt("the outer report")
     assert await stack.engine.delivery(stack.store.get_run(parent)) == "the outer report"
-    status = json.loads(await stack.call("workflow_read", action="get", run_id=parent, nodes="failed"))
-    assert status["failed"] == status["nodes"] == []
+    ended = json.loads(await stack.call("workflow_read", action="get", run_id=parent, nodes="all"))
+    assert ended["counts"] == {"completed": 1}
+    assert [node["links"]["child_run_id"] for node in ended["nodes"] if node["kind"] == "group"] == [child.run_id]
+    failed = json.loads(await stack.call("workflow_read", action="get", run_id=parent, nodes="failed"))
+    assert failed["failed"] == []
+    assert [node["id"] for node in failed["nodes"]] == ([f"n{group.seq}"] if error else [])
 
 
 _OWN_RUN = "A call of a run cannot cancel that run or one it is inside. Return from main() or raise to end the script."

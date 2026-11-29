@@ -187,7 +187,7 @@ def display_run_status(run: WorkflowRun, nodes: Iterable[WorkflowNode]) -> str:
             continue
         if node.state is WorkflowNodeState.RUNNING:
             return WorkflowRunState.RUNNING.value
-        if node.state is WorkflowNodeState.WAITING:
+        if node.state is WorkflowNodeState.WAITING and node.waiting_on != "peer":
             status = WorkflowRunState.WAITING
     return status.value
 

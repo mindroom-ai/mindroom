@@ -435,12 +435,13 @@ def test_stale_nodes_are_not_in_the_graph() -> None:
     assert meta["counts"]["failed"] == 0
 
 
-def test_starting_display_status_ignores_stale_calls_and_group_nodes() -> None:
-    """Neither an obsolete running call nor an active nested group changes the displayed status."""
+def test_starting_display_status_ignores_stale_calls_groups_and_peer_waits() -> None:
+    """Stale calls, group nodes, and peer waits do not change the displayed status."""
     run = replace(_RUN, state=WorkflowRunState.STARTING)
     nodes = (
         _node(1, state=WorkflowNodeState.RUNNING, stale=True),
         _node(2, kind="group", state=WorkflowNodeState.WAITING),
+        _node(3, state=WorkflowNodeState.WAITING, waiting_on="peer"),
     )
     assert display_run_status(run, iter(nodes)) == "starting"
 
