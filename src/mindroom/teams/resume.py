@@ -586,5 +586,6 @@ __all__ = [
     "continue_paused_team_run",
     "continued_team_pause",
     "drive_team_delegations",
+    "hydrate_team_member_runs",
     "settle_quiet_team_answer",
 ]
