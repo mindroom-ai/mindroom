@@ -365,3 +365,39 @@ def test_previous_state_skips_filtered_and_checks_newest_base_include_bounds() -
     cache.remember(full_without_bounds, COMMAND, include_bounds=False)
     assert cache.previous_state("com.example.Editor", command=COMMAND) == full_without_bounds
     assert cache.previous_state("com.example.Editor", command=COMMAND, include_bounds=True) is None
+
+
+def test_previous_state_isolates_windows_pinning_and_filtered_reads() -> None:
+    """previous_state separates window IDs and pinning intent while preserving bases across filtered reads."""
+    cache = DesktopObservations()
+    win_a_unpinned = replace(STATE, state_id="a-unpinned", window_id=101, window_title="Window A")
+    win_a_pinned = replace(STATE, state_id="a-pinned", window_id=101, window_title="Window A")
+    win_b_pinned = replace(STATE, state_id="b-pinned", window_id=202, window_title="Window B")
+    win_a_filtered = replace(STATE, state_id="a-filtered", window_id=101, window_title="Window A", filtered=True)
+
+    cache.remember(win_a_unpinned, COMMAND, pinned_window_id=None)
+    assert cache.previous_state("com.example.Editor", command=COMMAND, window_id=101) == win_a_unpinned
+    # Switching to another active window or explicitly pinning must not reuse the mismatched base.
+    assert cache.previous_state("com.example.Editor", command=COMMAND, window_id=202) is None
+    assert cache.previous_state("com.example.Editor", command=COMMAND, window_id=101, pinned_window_id=101) is None
+
+    cache.remember(win_a_pinned, COMMAND, pinned_window_id=101)
+    cache.remember(win_b_pinned, COMMAND, pinned_window_id=202)
+    cache.remember(win_a_filtered, COMMAND, pinned_window_id=101)
+
+    # Reading Window B or a filtered view of Window A never clobbers Window A's pinned base.
+    assert (
+        cache.previous_state("com.example.Editor", command=COMMAND, window_id=101, pinned_window_id=101) == win_a_pinned
+    )
+    assert (
+        cache.previous_state("com.example.Editor", command=COMMAND, window_id=202, pinned_window_id=202) == win_b_pinned
+    )
+    assert cache.previous_state("com.example.Editor", command=COMMAND, window_id=101) == win_a_unpinned
+
+    # Even when state.window_id is None, distinct pinned_window_id values remain isolated.
+    no_wid_101 = replace(STATE, state_id="no-wid-101", window_id=None)
+    cache.remember(no_wid_101, COMMAND, pinned_window_id=101)
+    assert (
+        cache.previous_state("com.example.Editor", command=COMMAND, window_id=None, pinned_window_id=101) == no_wid_101
+    )
+    assert cache.previous_state("com.example.Editor", command=COMMAND, window_id=None, pinned_window_id=202) is None

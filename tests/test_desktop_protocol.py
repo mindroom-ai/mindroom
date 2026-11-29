@@ -38,6 +38,7 @@ from mindroom.desktop.protocol import (
     desktop_observation_mode,
     desktop_pairing_verification,
     desktop_settle_ms,
+    desktop_window_id,
 )
 
 
@@ -461,6 +462,27 @@ def test_observation_mode_and_settle_ms_validation() -> None:
     ):
         with pytest.raises(DesktopProtocolError, match=pattern):
             desktop_settle_ms(action, value, supplied=supplied, mode=mode)
+
+
+def test_window_id_protocol_validation() -> None:
+    """window_id is accepted only as a positive 32-bit integer on get_app_state and screenshot."""
+    assert desktop_window_id("get_app_state", None, supplied=False) is None
+    assert desktop_window_id("get_app_state", 1, supplied=True) == 1
+    assert desktop_window_id("screenshot", 0xFFFFFFFF, supplied=True) == 0xFFFFFFFF
+
+    for action, value, supplied, pattern in (
+        ("get_app_state", None, True, "positive integer"),
+        ("get_app_state", 0, True, "positive integer"),
+        ("get_app_state", -5, True, "positive integer"),
+        ("get_app_state", True, True, "positive integer"),
+        ("get_app_state", 0x100000000, True, "positive integer"),
+        ("get_app_state", "42", True, "positive integer"),
+        ("click", 42, True, "only supported for get_app_state and screenshot"),
+        ("status", 42, True, "only supported for get_app_state and screenshot"),
+        ("list_folders", 42, True, "only supported for get_app_state and screenshot"),
+    ):
+        with pytest.raises(DesktopProtocolError, match=pattern):
+            desktop_window_id(action, value, supplied=supplied)
 
 
 def test_app_state_filter_options_validation() -> None:

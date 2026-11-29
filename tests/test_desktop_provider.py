@@ -143,11 +143,14 @@ class FakeAccessibilityBackend:
     window: DesktopRect = field(default_factory=lambda: DesktopRect(100, 50, 800, 600))
     process_id: int | None = 42
     window_id: int | None = 3
+    attached_sheet_rects: tuple[DesktopRect, ...] = ()
+    allow_xpc_panel: bool = False
     element_bounds: DesktopRect | None = None
     calls: list[tuple[str, object]] = field(default_factory=list)
     keyboard_focus_checks_left: int | None = None
     fallback_window_flags: list[tuple[str, bool]] = field(default_factory=list)
     include_elements_calls: list[bool] = field(default_factory=list)
+    window_id_calls: list[int | None] = field(default_factory=list)
 
     def launch_app(self, app_id: str) -> None:
         """Record one allowlisted application launch."""
@@ -158,22 +161,39 @@ class FakeAccessibilityBackend:
         app_id: str,
         *,
         include_elements: bool = True,
+        window_id: int | None = None,
         interactive_only: bool = False,
         query: str | None = None,
         root_state_id: str | None = None,
         root_element_index: int | None = None,
     ) -> AccessibilityState:
-        """Record state capture and include_elements flag."""
+        """Record state capture and include_elements/window_id arguments."""
         del interactive_only, query, root_state_id, root_element_index
         self.calls.append(("get_app_state", app_id))
         self.include_elements_calls.append(include_elements)
-        return AccessibilityState("state-1", app_id, "Editor", self.window, (), False)
+        self.window_id_calls.append(window_id)
+        return AccessibilityState("state-1", app_id, "Editor", self.window, (), False, window_id=window_id)
 
     def prepare_capture(self, app_id: str, state_id: str) -> AccessibilityCapture:
         """Record capture validation and return the current app window."""
         self.calls.append(("prepare_capture", (app_id, state_id)))
-        state = AccessibilityState(state_id, app_id, "Editor", self.window, (), False)
-        return AccessibilityCapture(state, self.process_id, window_id=self.window_id)
+        state = AccessibilityState(
+            state_id,
+            app_id,
+            "Editor",
+            self.window,
+            (),
+            False,
+            window_id=self.window_id,
+            has_attached_sheet=bool(self.attached_sheet_rects),
+        )
+        return AccessibilityCapture(
+            state,
+            self.process_id,
+            window_id=self.window_id,
+            attached_sheet_rects=self.attached_sheet_rects,
+            allow_xpc_panel=self.allow_xpc_panel,
+        )
 
     def prepare_fallback(
         self,
@@ -253,7 +273,9 @@ def _provider() -> tuple[PyAutoGuiDesktopProvider, FakePyAutoGui, FakeAccessibil
     provider = object.__new__(PyAutoGuiDesktopProvider)
     provider._pyautogui = pyautogui
     provider._capture_screen = pyautogui.screenshot
-    provider._capture_app_window = lambda _pid, region, _wid=None: FakeImage((region.width * 2, region.height * 2))
+    provider._capture_app_window = lambda _pid, region, _wid=None, **_kw: FakeImage(
+        (region.width * 2, region.height * 2),
+    )
     provider._max_screenshot_width = 1600
     provider._jpeg_quality = 80
     provider._accessibility = accessibility
@@ -266,7 +288,12 @@ def test_app_capture_uses_window_bound_pixels() -> None:
     provider, _, _ = _provider()
     calls: list[tuple[int, DesktopRect, int | None]] = []
 
-    def capture_window(process_id: int, region: DesktopRect, window_id: int | None = None) -> FakeImage:
+    def capture_window(
+        process_id: int,
+        region: DesktopRect,
+        window_id: int | None = None,
+        **_kwargs: object,
+    ) -> FakeImage:
         calls.append((process_id, region, window_id))
         return FakeImage((1600, 1200))
 
@@ -497,7 +524,7 @@ def test_macos_window_capture_binds_process_and_exact_bounds(monkeypatch: pytest
     expected = FakeImage((800, 600))
     monkeypatch.setattr(
         "mindroom.desktop.provider.macos_capture.capture_window",
-        lambda window_id, _pid, _region: captured_window_ids.append(window_id) or "cg-image",
+        lambda window_id, _pid, _region, **_kwargs: captured_window_ids.append(window_id) or "cg-image",
     )
     monkeypatch.setitem(sys.modules, "Quartz", quartz)
     monkeypatch.setattr("mindroom.desktop.provider._pillow_image_from_macos_capture", lambda _image: expected)
@@ -939,7 +966,7 @@ def test_capture_rejects_display_replacement_during_capture() -> None:
     display = DisplayGeometry("before", DesktopRect(0, 0, 1512, 982), 1512, 982)
     provider._display_geometry = lambda: (display,)
 
-    def capture(_process_id: int, region: DesktopRect, _window_id: int | None = None) -> FakeImage:
+    def capture(_process_id: int, region: DesktopRect, _window_id: int | None = None, **_kw: object) -> FakeImage:
         nonlocal display
         display = DisplayGeometry("after", DesktopRect(0, 0, 1512, 982), 1512, 982)
         return FakeImage((region.width, region.height))
@@ -985,7 +1012,10 @@ def test_window_replacement_during_screenshot_discards_pixels(monkeypatch: pytes
     monkeypatch.setitem(sys.modules, "Quartz", SimpleNamespace(CGPreflightScreenCaptureAccess=lambda: True))
     ids = iter((3, 4))
     monkeypatch.setattr("mindroom.desktop.provider._macos_window_id", lambda _pid, _region, **_kw: next(ids))
-    monkeypatch.setattr("mindroom.desktop.provider.macos_capture.capture_window", lambda *_args: "image")
+    monkeypatch.setattr(
+        "mindroom.desktop.provider.macos_capture.capture_window",
+        lambda *_args, **_kwargs: "image",
+    )
     monkeypatch.setattr(
         "mindroom.desktop.provider._pillow_image_from_macos_capture",
         lambda _image: FakeImage((800, 600)),
@@ -1131,6 +1161,101 @@ def test_provider_forwards_include_elements_and_allow_window_fallback() -> None:
         ("keyboard", True),
         ("keyboard", True),
     ]
+
+
+def test_provider_forwards_window_id_and_attached_sheet_capture_flags() -> None:
+    """Provider forwards optional window_id to accessibility and sheet/XPC flags to window capture."""
+    provider, _, accessibility = _provider()
+    state = provider.get_app_state("com.example.Editor", include_elements=False, window_id=202)
+    assert state.window_id == 202
+    assert accessibility.window_id_calls == [202]
+
+    sheet_rect = DesktopRect(150, 80, 500, 400)
+    accessibility.attached_sheet_rects = (sheet_rect,)
+    accessibility.allow_xpc_panel = True
+    capture_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def capture_window(*args: object, **kwargs: object) -> FakeImage:
+        capture_calls.append((args, kwargs))
+        return FakeImage((1600, 1200))
+
+    provider._capture_app_window = capture_window
+    provider.screenshot(app_id="com.example.Editor", state_id="state-1")
+    assert capture_calls == [
+        ((42, DesktopRect(100, 50, 800, 600), 3), {"attached_sheet_rects": (sheet_rect,), "allow_xpc_panel": True}),
+    ]
+
+
+def test_macos_window_capture_handles_xpc_save_panel_safely(monkeypatch: pytest.MonkeyPatch) -> None:
+    """XPC openAndSavePanelService windows require exact window_id + bundleIdentifier match; spoofed owner names fail."""
+    panel_rect = DesktopRect(200, 120, 500, 350)
+
+    def bounds(rect: DesktopRect) -> SimpleNamespace:
+        return SimpleNamespace(
+            origin=SimpleNamespace(x=rect.x, y=rect.y),
+            size=SimpleNamespace(width=rect.width, height=rect.height),
+        )
+
+    infos = [
+        {"pid": 778, "layer": 3, "bounds": panel_rect, "number": 78},
+        {
+            "pid": 999,
+            "layer": 3,
+            "bounds": panel_rect,
+            "number": 99,
+            "owner_name": "com.apple.appkit.xpc.openAndSavePanelService",
+        },
+    ]
+    quartz = SimpleNamespace(
+        CGPreflightScreenCaptureAccess=lambda: True,
+        CGWindowListCopyWindowInfo=lambda _options, _window_id: infos,
+        CGRectMakeWithDictionaryRepresentation=lambda value, _result: (True, bounds(value)),
+        kCGWindowListOptionAll=0,
+        kCGWindowListExcludeDesktopElements=2,
+        kCGNullWindowID=0,
+        kCGWindowOwnerPID="pid",
+        kCGWindowOwnerName="owner_name",
+        kCGWindowLayer="layer",
+        kCGWindowBounds="bounds",
+        kCGWindowNumber="number",
+    )
+    appkit = SimpleNamespace(
+        NSRunningApplication=SimpleNamespace(
+            runningApplicationWithProcessIdentifier_=lambda pid: (
+                SimpleNamespace(bundleIdentifier=lambda: "com.apple.appkit.xpc.openAndSavePanelService")
+                if pid == 778
+                else SimpleNamespace(bundleIdentifier=lambda: "com.evil.ForeignApp")
+            ),
+        ),
+    )
+    captured_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    expected = FakeImage((500, 350))
+    monkeypatch.setitem(sys.modules, "Quartz", quartz)
+    monkeypatch.setitem(sys.modules, "AppKit", appkit)
+    monkeypatch.setattr(
+        "mindroom.desktop.provider.macos_capture.capture_window",
+        lambda *args, **kwargs: captured_calls.append((args, kwargs)) or "cg-image",
+    )
+    monkeypatch.setattr("mindroom.desktop.provider._pillow_image_from_macos_capture", lambda _image: expected)
+
+    # Without expected window_id or without allow_xpc_panel, XPC panels fail closed.
+    with pytest.raises(DesktopProviderError, match="one exact"):
+        _capture_macos_window(42, panel_rect, allow_xpc_panel=True)
+    with pytest.raises(DesktopProviderError, match="one exact"):
+        _capture_macos_window(42, panel_rect, window_id=78)
+
+    # Exact AX-derived window_id + allow_xpc_panel + verified NSRunningApplication bundleIdentifier succeeds.
+    assert (
+        _capture_macos_window(42, panel_rect, window_id=78, attached_sheet_rects=(panel_rect,), allow_xpc_panel=True)
+        is expected
+    )
+    assert captured_calls == [
+        ((78, 42, panel_rect), {"attached_sheet_rects": (panel_rect,), "allow_xpc_panel": True}),
+    ]
+
+    # Foreign PID with spoofed owner_name but non-XPC bundleIdentifier is rejected even with allow_xpc_panel=True.
+    with pytest.raises(DesktopProviderError, match="one exact"):
+        _capture_macos_window(42, panel_rect, window_id=99, allow_xpc_panel=True)
 
 
 def test_click_element_center_click_fallback_uses_background_pid_pipeline(

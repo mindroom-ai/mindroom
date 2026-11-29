@@ -32,6 +32,7 @@ _PAIRING_V1_VERSION = 1
 _MIN_PAIRING_NONCE_CHARS = 16
 MAX_COMMAND_TTL_MS = 120_000
 MAX_SETTLE_MS = 2_000
+MAX_WINDOW_ID = 0xFFFFFFFF
 MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024
 MAX_SHELL_OUTPUT_BYTES = 10 * 1024 * 1024
 SHELL_OUTPUT_MIME_TYPE = "text/plain"
@@ -158,6 +159,27 @@ def desktop_settle_ms(
         if value > 0 and mode == "none":
             msg = "Desktop settle_ms cannot be positive when observation is none."
             raise DesktopProtocolError(msg)
+    return value
+
+
+def desktop_window_id(
+    action: str,
+    value: object = None,
+    *,
+    supplied: bool = False,
+) -> int | None:
+    """Validate optional macOS window_id targeting for get_app_state and screenshot."""
+    if value is None:
+        if supplied:
+            msg = "Desktop window_id must be a positive integer."
+            raise DesktopProtocolError(msg)
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_WINDOW_ID:
+        msg = "Desktop window_id must be a positive integer."
+        raise DesktopProtocolError(msg)
+    if action not in {"get_app_state", "screenshot"}:
+        msg = "Desktop window_id is only supported for get_app_state and screenshot."
+        raise DesktopProtocolError(msg)
     return value
 
 
@@ -886,6 +908,7 @@ __all__ = [
     "MAX_SCREENSHOT_BYTES",
     "MAX_SETTLE_MS",
     "MAX_SHELL_OUTPUT_BYTES",
+    "MAX_WINDOW_ID",
     "MEDIA_MAX_BYTES",
     "SHELL_OUTPUT_MIME_TYPE",
     "DesktopAction",
@@ -910,5 +933,6 @@ __all__ = [
     "desktop_observation_mode",
     "desktop_pairing_verification",
     "desktop_settle_ms",
+    "desktop_window_id",
     "event_content",
 ]

@@ -855,12 +855,12 @@ def test_desktop_exposes_folder_actions_and_separate_run_desktop_shell_tool() ->
     assert (control_fn.offer_background_after, control_fn.offer_output_path) == (False, False)
     assert read_fn.parameters["required"] == ["action"]
     assert control_fn.parameters["required"] == ["action", "app"]
-    assert len(properties) == 13
+    assert len(properties) == 14
+    assert (properties["window_id"]["type"], properties["window_id"]["minimum"]) == ("integer", 1)
     assert (properties["full_state"]["type"], properties["full_state"]["default"]) == ("boolean", False)
     assert len(control_properties) == 21
     assert {"interactive_only", "query", "root_ref", "include_bounds"} <= set(properties)
-    assert properties["interactive_only"]["type"] == "boolean"
-    assert properties["include_bounds"]["type"] == "boolean"
+    assert (properties["interactive_only"]["type"], properties["include_bounds"]["type"]) == ("boolean", "boolean")
     assert (properties["query"]["type"], properties["query"]["maxLength"]) == ("string", 256)
     assert (properties["root_ref"]["type"], properties["root_ref"]["maxLength"]) == ("string", 256)
     assert properties["observation"]["enum"] == ["tree", "screenshot", "both"]
@@ -1942,6 +1942,55 @@ async def test_observation_none_settle_ms_validation_wire_omission_and_legacy_co
 
 
 @pytest.mark.asyncio
+async def test_desktop_read_window_id_validation_wire_forwarding_and_legacy_compat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """window_id validates locally, forwards on get_app_state/screenshot, omits when absent, and translates legacy errors."""
+    ok_tree = {
+        "action": "get_app_state",
+        "observation": {"mode": "tree"},
+        "state": {"state_id": "s1", "window_id": 202, "elements": []},
+    }
+    request = _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse("r1", "s", True, result=ok_tree),
+        DesktopResponse("r2", "s", True, result=ok_tree),
+        DesktopResponse("r3", "s", False, error="Unexpected desktop parameters: window_id."),
+    )
+    tool = _configured_tool(monkeypatch)
+
+    for call in (
+        tool.desktop_read("get_app_state", app="com.example.Editor", window_id=0),
+        tool.desktop_read("get_app_state", app="com.example.Editor", window_id=-1),
+        tool.desktop_read("screenshot", app="com.example.Editor", window_id=True),
+        tool.desktop_read("status", window_id=202),
+        tool.desktop_read("list_apps", window_id=202),
+        tool.desktop_read("list_folders", window_id=202),
+    ):
+        assert json.loads((await call).content)["status"] == "error"
+    request.assert_not_awaited()
+
+    pinned = await tool.desktop_read("get_app_state", app="com.example.Editor", window_id=202, observation="tree")
+    assert json.loads(pinned.content)["status"] == "ok"
+    assert request.await_args_list[0].args[1].parameters == {
+        "app": "com.example.Editor",
+        "window_id": 202,
+        "observation": "tree",
+    }
+
+    unpinned = await tool.desktop_read("get_app_state", app="com.example.Editor", observation="tree")
+    assert json.loads(unpinned.content)["status"] == "ok"
+    assert "window_id" not in request.await_args_list[1].args[1].parameters
+
+    legacy = json.loads(
+        (await tool.desktop_read("get_app_state", app="com.example.Editor", window_id=202, observation="tree")).content,
+    )
+    assert legacy["status"] == "error"
+    assert "older version" in legacy["message"]
+    assert "window_id" in legacy["message"]
+
+
+@pytest.mark.asyncio
 async def test_desktop_read_get_app_state_filter_and_bounds_parameters(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2113,3 +2162,38 @@ async def test_screenshot_failure_preserves_state_id_for_empty_no_change_delta_o
     empty_payload = json.loads((await tool.desktop_read("get_app_state", app="com.example.Editor")).content)
     assert empty_payload["status"] == "partial"
     assert "state_id" not in empty_payload["result"]["state"]
+
+
+@pytest.mark.asyncio
+async def test_desktop_read_combines_window_id_with_full_state_and_filters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """window_id forwards alongside full_state and filter options on get_app_state."""
+    ok_tree = {
+        "action": "get_app_state",
+        "observation": {"mode": "tree"},
+        "state": {"state_id": "s1", "window_id": 202, "elements": []},
+    }
+    request = _route_desktop_requests(monkeypatch, DesktopResponse("r1", "s", True, result=ok_tree))
+    tool = _configured_tool(monkeypatch)
+
+    result = await tool.desktop_read(
+        "get_app_state",
+        app="com.example.Editor",
+        window_id=202,
+        observation="tree",
+        full_state=True,
+        interactive_only=True,
+        query="Save",
+        include_bounds=True,
+    )
+    assert json.loads(result.content)["status"] == "ok"
+    assert request.await_args_list[0].args[1].parameters == {
+        "app": "com.example.Editor",
+        "window_id": 202,
+        "full_state": True,
+        "interactive_only": True,
+        "query": "Save",
+        "include_bounds": True,
+        "observation": "tree",
+    }

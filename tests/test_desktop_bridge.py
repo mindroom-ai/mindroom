@@ -14,6 +14,7 @@ from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
 import nio
@@ -24,9 +25,11 @@ from mindroom.desktop.accessibility import (
     AccessibilityElement,
     AccessibilityError,
     AccessibilityState,
+    AccessibilityWindowChangedError,
     DesktopApp,
     DesktopRect,
     MacAccessibilityBackend,
+    filter_accessibility_state,
 )
 from mindroom.desktop.bridge import (
     DesktopBridge,
@@ -87,6 +90,9 @@ from tests.desktop_helpers import (
 from tests.desktop_helpers import selected_root as selected_root  # noqa: PLC0414
 from tests.test_desktop_accessibility import _fake_mac_backend
 from tests.test_olm_to_device import olm_transport
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # The Matrix spec sets no to-device or EDU size limit (matrix-org/matrix-doc#3121). Synapse 1.148 caps
 # request bodies at 200 * 65,536 bytes and Tuwunel at 24 MiB, and one federation transaction carries up to
@@ -3391,8 +3397,15 @@ async def test_wire_trimmed_screenshot_backed_click_succeeds_after_unrelated_ax_
         }
 
     class _MacBackedProvider(FakeProvider):
-        def get_app_state(self, app_id: str, *, include_elements: bool = True, **_kw: object) -> AccessibilityState:
-            return backend.get_app_state(app_id, include_elements=include_elements)
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            window_id: int | None = None,
+            **_kw: object,
+        ) -> AccessibilityState:
+            return backend.get_app_state(app_id, include_elements=include_elements, window_id=window_id)
 
         def click(
             self,
@@ -3607,9 +3620,16 @@ async def test_chained_observation_none_and_settle_ms_sequence(transport: AsyncM
     timeline: list[tuple[str, object]] = []
 
     class _TimelineProvider(FakeProvider):
-        def get_app_state(self, app_id: str, *, include_elements: bool = True, **_kw: object) -> AccessibilityState:
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            window_id: int | None = None,
+            **_kw: object,
+        ) -> AccessibilityState:
             timeline.append(("get_app_state", app_id))
-            return super().get_app_state(app_id, include_elements=include_elements)
+            return super().get_app_state(app_id, include_elements=include_elements, window_id=window_id)
 
         def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
             timeline.append(("screenshot", state_id))
@@ -3787,9 +3807,16 @@ async def test_launch_app_with_observation_none_invalidates_prior_state_id(
     _install_fake_appkit(monkeypatch)
 
     class _BackendBackedProvider(FakeProvider):
-        def get_app_state(self, app_id: str, *, include_elements: bool = True, **_kw: object) -> AccessibilityState:
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            window_id: int | None = None,
+            **_kw: object,
+        ) -> AccessibilityState:
             self.calls.append(("get_app_state", app_id))
-            return backend.get_app_state(app_id, include_elements=include_elements)
+            return backend.get_app_state(app_id, include_elements=include_elements, window_id=window_id)
 
         def launch_app(self, app_id: str) -> None:
             self.calls.append(("launch_app", app_id))
@@ -3817,6 +3844,208 @@ async def test_launch_app_with_observation_none_invalidates_prior_state_id(
     assert _response(transport).ok is False
     assert "request get_app_state" in (_response(transport).error or "")
     assert [name for name, _ in provider.calls] == ["get_app_state", "screenshot", "launch_app"]
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_follow_up_screenshot_retries_once_on_window_change_without_repeating_action(
+    transport: AsyncMock,
+) -> None:
+    """Post-action window/geometry change re-observes and screenshots once without repeating the action."""
+
+    class _RaceProvider(FakeProvider):
+        def __init__(self, fail_times: int) -> None:
+            super().__init__()
+            self.fail_times = fail_times
+            self.screenshot_attempts: list[str] = []
+
+        def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
+            self.screenshot_attempts.append(state_id)
+            if self.fail_times > 0:
+                self.fail_times -= 1
+                msg = "Accessibility target window changed; request get_app_state again before capture."
+                raise AccessibilityWindowChangedError(msg)
+            return super().screenshot(app_id=app_id, state_id=state_id)
+
+    # One transient window change recovers cleanly with fresh state_id + screenshot and never repeats click_element.
+    provider = _RaceProvider(fail_times=0)
+    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+    await _send(bridge, "get_app_state", 1, app=APP_ID)
+    s1 = _response(transport).result["state"]["state_id"]
+
+    provider.fail_times = 1
+    provider.screenshot_attempts.clear()
+    await _send(bridge, "click_element", 2, app=APP_ID, state_id=s1, element_index=0)
+    reply = _response(transport)
+    assert reply.ok is True
+    assert reply.screenshot is not None
+    assert "warning" not in reply.result
+    assert "follow_up_screenshot" not in reply.result
+    s3 = reply.result["state"]["state_id"]
+    assert s3 == "state-3"
+    assert provider.screenshot_attempts == ["state-2", "state-3"]
+    assert [name for name, _ in provider.calls].count("click_element") == 1
+
+    # Retried state_id is remembered by the bridge and usable for the next action.
+    await _send(bridge, "click_element", 3, app=APP_ID, state_id=s3, element_index=0, observation="none")
+    assert _response(transport).ok is True
+
+    # A second consecutive window change stops after one retry and returns partial warning without repeating action.
+    provider.fail_times = 2
+    provider.screenshot_attempts.clear()
+    await _send(bridge, "click_element", 4, app=APP_ID, state_id=s3, element_index=0)
+    partial = _response(transport)
+    assert partial.ok is True
+    assert partial.screenshot is None
+    assert partial.result["follow_up_screenshot"] == "failed"
+    assert provider.screenshot_attempts == ["state-4", "state-5"]
+    assert [name for name, _ in provider.calls].count("click_element") == 3
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_follow_up_retry_respects_ttl_error_type_action_kind_and_scope(
+    transport: AsyncMock,
+) -> None:
+    """Retry never fires when TTL expired, on non-window-change errors, during reads/action execution, or after revoke."""
+    now = [NOW_SECONDS]
+
+    class _ControlledProvider(FakeProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.next_screenshot_error: Exception | None = None
+            self.fail_click_error: Exception | None = None
+            self.on_screenshot: Callable[[], None] | None = None
+            self.screenshot_calls = 0
+
+        def click_element(self, *, app_id: str, state_id: str, element_index: int) -> None:
+            if self.fail_click_error is not None:
+                err = self.fail_click_error
+                self.fail_click_error = None
+                raise err
+            super().click_element(app_id=app_id, state_id=state_id, element_index=element_index)
+
+        def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
+            self.screenshot_calls += 1
+            if self.on_screenshot is not None:
+                self.on_screenshot()
+            if self.next_screenshot_error is not None:
+                err = self.next_screenshot_error
+                self.next_screenshot_error = None
+                raise err
+            return super().screenshot(app_id=app_id, state_id=state_id)
+
+    provider = _ControlledProvider()
+    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: now[0])
+    await _send(bridge, "get_app_state", 1, app=APP_ID)
+    s1 = _response(transport).result["state"]["state_id"]
+
+    # 1. Non-follow-up get_app_state never retries on AccessibilityWindowChangedError.
+    provider.screenshot_calls = 0
+    provider.next_screenshot_error = AccessibilityWindowChangedError("window changed")
+    await _send(bridge, "get_app_state", 2, app=APP_ID)
+    assert _response(transport).result["follow_up_screenshot"] == "failed"
+    assert provider.screenshot_calls == 1
+
+    # 2. Action execution failure never retries.
+    provider.fail_click_error = AccessibilityWindowChangedError("window changed")
+    await _send(bridge, "click_element", 3, app=APP_ID, state_id=s1, element_index=0)
+    assert _response(transport).ok is False
+    assert "window changed" in (_response(transport).error or "")
+
+    # 3. Non-window-change AccessibilityError during follow-up screenshot does not retry.
+    provider.screenshot_calls = 0
+    provider.next_screenshot_error = AccessibilityError("Screen Recording denied")
+    await _send(bridge, "click_element", 4, app=APP_ID, state_id=s1, element_index=0)
+    assert _response(transport).result["follow_up_screenshot"] == "failed"
+    assert provider.screenshot_calls == 1
+
+    # 4. Expired command TTL skips retry.
+    provider.screenshot_calls = 0
+    provider.next_screenshot_error = AccessibilityWindowChangedError("window changed")
+    provider.on_screenshot = lambda: now.__setitem__(0, NOW_SECONDS + 100.0)
+    await _send(bridge, "click_element", 5, app=APP_ID, state_id=s1, element_index=0)
+    assert _response(transport).result["follow_up_screenshot"] == "failed"
+    assert provider.screenshot_calls == 1
+
+    # 5. Revoked computer scope before retry refuses new observation without re-calling get_app_state.
+    now[0] = NOW_SECONDS
+    provider.on_screenshot = None
+    bridge.grant_local_control(computer=True)
+    await _send(bridge, "get_app_state", 6, app="com.other.App")
+    other_state = _response(transport).result["state"]["state_id"]
+    state_reads_before = provider.state_count
+    provider.screenshot_calls = 0
+    provider.next_screenshot_error = AccessibilityWindowChangedError("window changed")
+    provider.on_screenshot = lambda: bridge.revoke_local_control()
+    await _send(bridge, "click_element", 7, app="com.other.App", state_id=other_state, element_index=0)
+    revoked_reply = _response(transport)
+    assert "Access to this application ended" in str(revoked_reply.result.get("warning", ""))
+    assert provider.screenshot_calls == 1
+    assert provider.state_count == state_reads_before + 1
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_bridge_window_id_selection_pinning_and_fallback_when_closed(transport: AsyncMock) -> None:
+    """Bridge validates window_id, keeps pinned follow-ups on that window, and falls back if that window closes."""
+
+    class _PinningProvider(FakeProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.closed_window_ids: set[int] = set()
+
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            window_id: int | None = None,
+            **_kw: object,
+        ) -> AccessibilityState:
+            if window_id is not None and window_id in self.closed_window_ids:
+                msg = f"Allowed application has no accessible window with window_id {window_id}."
+                raise AccessibilityError(msg)
+            return super().get_app_state(app_id, include_elements=include_elements, window_id=window_id)
+
+    provider = _PinningProvider()
+    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+
+    # Invalid window_id or disallowed actions are rejected before touching the provider.
+    for seq, action, params in (
+        (1, "get_app_state", {"app": APP_ID, "window_id": 0}),
+        (2, "screenshot", {"app": APP_ID, "window_id": True}),
+        (3, "list_apps", {"window_id": 202}),
+    ):
+        await _send(bridge, action, seq, **params)
+        assert _response(transport).ok is False
+    assert provider.calls == []
+
+    # Explicit window_id=202 pins both initial observation and subsequent follow-ups.
+    await _send(bridge, "get_app_state", 4, app=APP_ID, window_id=202)
+    reply1 = _response(transport)
+    assert reply1.ok is True
+    assert reply1.result["state"]["window_id"] == 202
+    s1 = reply1.result["state"]["state_id"]
+
+    save_ref = reply1.result["state"]["elements"][0]["ref"]
+    await _send(bridge, "click_element", 5, app=APP_ID, state_id=s1, element_index=0)
+    reply2 = _response(transport)
+    assert reply2.ok is True
+    assert reply2.result["state"]["window_id"] == 202
+    assert reply2.result["state"]["diff"]["base_state_id"] == s1
+    s2 = reply2.result["state"]["state_id"]
+    assert bridge._observations.pinned_window_id(s2) == 202
+    assert provider.window_id_calls == [202, 202]
+
+    # When the pinned window closes after an action, follow-up falls back to the active window with a concise warning.
+    provider.closed_window_ids.add(202)
+    await _send(bridge, "click_element", 6, app=APP_ID, state_id=s1, element_ref=save_ref)
+    reply3 = _response(transport)
+    assert reply3.ok is True
+    assert "window_id" not in reply3.result["state"]
+    assert "Pinned window 202 closed" in str(reply3.result.get("warning", ""))
+    assert provider.window_id_calls == [202, 202, None]
     bridge.close()
 
 
@@ -3855,6 +4084,7 @@ async def test_bridge_scoped_and_filtered_get_app_state_end_to_end(
             app_id: str,
             *,
             include_elements: bool = True,
+            window_id: int | None = None,
             interactive_only: bool = False,
             query: str | None = None,
             root_state_id: str | None = None,
@@ -3863,6 +4093,7 @@ async def test_bridge_scoped_and_filtered_get_app_state_end_to_end(
             return backend.get_app_state(
                 app_id,
                 include_elements=include_elements,
+                window_id=window_id,
                 interactive_only=interactive_only,
                 query=query,
                 root_state_id=root_state_id,
@@ -4447,6 +4678,7 @@ async def test_bridge_diff_interaction_with_filtered_reads_delta_root_ref_and_in
             app_id: str,
             *,
             include_elements: bool = True,
+            window_id: int | None = None,
             interactive_only: bool = False,
             query: str | None = None,
             root_state_id: str | None = None,
@@ -4455,6 +4687,7 @@ async def test_bridge_diff_interaction_with_filtered_reads_delta_root_ref_and_in
             return backend.get_app_state(
                 app_id,
                 include_elements=include_elements,
+                window_id=window_id,
                 interactive_only=interactive_only,
                 query=query,
                 root_state_id=root_state_id,
@@ -4532,4 +4765,141 @@ async def test_bridge_diff_interaction_with_filtered_reads_delta_root_ref_and_in
     assert any(
         el.get("name") == "Status" and isinstance(el.get("bounds"), list) for el in reset_bounds_full["elements"]
     )
+
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_bridge_diff_cache_isolates_window_pinning_active_switches_title_drift_and_filters(
+    transport: AsyncMock,
+) -> None:
+    """Multi-window pinning, active-window switches, title drift, and filtered reads never falsely diff or clobber bases."""
+    win_el = AccessibilityElement(0, 0, None, "AXWindow", None, "Doc", None, True, False, WINDOW, ())
+    save_el = AccessibilityElement(
+        1,
+        1,
+        0,
+        "AXButton",
+        None,
+        "Save",
+        None,
+        True,
+        False,
+        DesktopRect(10, 10, 80, 30),
+        ("AXPress",),
+    )
+    status_v1 = AccessibilityElement(
+        2,
+        1,
+        0,
+        "AXStaticText",
+        None,
+        "Status",
+        "draft",
+        True,
+        False,
+        DesktopRect(10, 50, 200, 24),
+        (),
+    )
+
+    class _MultiWindowProvider(FakeProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.active_window_id = 101
+            self.window_titles: dict[int, str] = {101: "Doc A", 202: "Doc B"}
+            self.window_status: dict[int, str] = {101: "draft", 202: "draft"}
+
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            window_id: int | None = None,
+            interactive_only: bool = False,
+            query: str | None = None,
+            root_state_id: str | None = None,
+            root_element_index: int | None = None,
+        ) -> AccessibilityState:
+            del root_state_id
+            self.state_count += 1
+            resolved_wid = self.active_window_id if window_id is None else window_id
+            status_el = replace(status_v1, value=self.window_status[resolved_wid])
+            base = AccessibilityState(
+                state_id=f"mw-{self.state_count}",
+                app_id=app_id,
+                app_name="Editor",
+                window=WINDOW,
+                elements=(win_el, save_el, status_el) if include_elements else (),
+                truncated=False,
+                window_id=resolved_wid,
+                window_title=self.window_titles[resolved_wid],
+            )
+            return filter_accessibility_state(
+                base,
+                interactive_only=interactive_only,
+                query=query,
+                root_index=root_element_index,
+            )
+
+    provider = _MultiWindowProvider()
+    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+
+    async def read(seq: int, **kwargs: object) -> dict[str, object]:
+        await _send(bridge, "get_app_state", seq, app=APP_ID, observation="tree", **kwargs)
+        resp = _response(transport)
+        assert resp.ok is True
+        return resp.result["state"]
+
+    # 1. Pinned Window 101 -> full; pinned Window 202 (identical rect & elements!) -> full, never diffed against 101.
+    s_a1 = await read(1, window_id=101)
+    assert "diff" not in s_a1
+    assert s_a1["window_id"] == 101
+
+    s_b1 = await read(2, window_id=202)
+    assert "diff" not in s_b1
+    assert s_b1["window_id"] == 202
+
+    # 2. Filtered read of Window 101 bypasses diff and does not clobber Window 101's diff base.
+    s_a_filtered = await read(3, window_id=101, interactive_only=True)
+    assert s_a_filtered["filtered"] is True
+    assert "diff" not in s_a_filtered
+    assert [el["name"] for el in s_a_filtered["elements"]] == ["Save"]
+
+    # 3. Unfiltered reads of Window 101 and Window 202 each diff against their own pinned base.
+    provider.window_status[101] = "edited"
+    s_a2 = await read(4, window_id=101)
+    assert s_a2["diff"] == {"base_state_id": s_a1["state_id"], "added": 0, "changed": 1, "removed": 0, "unchanged": 2}
+    assert s_a2["elements"][0]["value"] == "edited"
+
+    provider.window_status[202] = "saved"
+    s_b2 = await read(5, window_id=202)
+    assert s_b2["diff"] == {"base_state_id": s_b1["state_id"], "added": 0, "changed": 1, "removed": 0, "unchanged": 2}
+    assert s_b2["elements"][0]["value"] == "saved"
+
+    # 4. Unpinned reads isolate active-window switches and title drift.
+    provider.active_window_id = 101
+    provider.window_status[101] = "same"
+    provider.window_status[202] = "same"
+    s_u1 = await read(6)
+    assert "diff" not in s_u1
+    assert s_u1["window_id"] == 101
+
+    provider.active_window_id = 202
+    s_u2 = await read(7)
+    assert "diff" not in s_u2
+    assert s_u2["window_id"] == 202
+
+    s_u2_again = await read(8)
+    assert s_u2_again["diff"] == {
+        "base_state_id": s_u2["state_id"],
+        "added": 0,
+        "changed": 0,
+        "removed": 0,
+        "unchanged": 3,
+    }
+
+    provider.window_titles[202] = "Doc B - Tab 2"
+    s_u3 = await read(9)
+    assert "diff" not in s_u3
+    assert s_u3["window_title"] == "Doc B - Tab 2"
     bridge.close()

@@ -200,6 +200,7 @@ class FakeProvider:
     state_error_after: int | None = None
     state_count: int = 0
     include_elements_calls: list[bool] = field(default_factory=list)
+    window_id_calls: list[int | None] = field(default_factory=list)
     window_fallback_calls: list[tuple[str, bool]] = field(default_factory=list)
 
     def status(self) -> dict[str, object]:
@@ -228,6 +229,7 @@ class FakeProvider:
         app_id: str,
         *,
         include_elements: bool = True,
+        window_id: int | None = None,
         interactive_only: bool = False,
         query: str | None = None,
         root_state_id: str | None = None,
@@ -237,6 +239,7 @@ class FakeProvider:
         del root_state_id
         self.calls.append(("get_app_state", app_id))
         self.include_elements_calls.append(include_elements)
+        self.window_id_calls.append(window_id)
         if self.state_error_after is not None and self.state_count >= self.state_error_after:
             msg = "App state failed."
             raise AccessibilityError(msg)
@@ -246,6 +249,7 @@ class FakeProvider:
             app_id=app_id,
             state_id=f"state-{self.state_count}",
             elements=STATE.elements if include_elements else (),
+            window_id=window_id,
         )
         return filter_accessibility_state(
             base,

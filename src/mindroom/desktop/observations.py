@@ -29,6 +29,7 @@ class _Observation:
     expires_at: float
     screenshot_captured: bool = False
     tree_captured: bool = True
+    pinned_window_id: int | None = None
     rendered_full: bool = True
     diff_base_eligible: bool = True
     include_bounds: bool = False
@@ -49,6 +50,7 @@ class DesktopObservations:
         controller_key: str = "",
         screenshot_captured: bool = False,
         tree_captured: bool = True,
+        pinned_window_id: int | None = None,
         rendered_full: bool = True,
         include_bounds: bool = False,
     ) -> None:
@@ -67,6 +69,7 @@ class DesktopObservations:
             self.clock() + STATE_TTL_SECONDS,
             screenshot_captured=screenshot_captured,
             tree_captured=tree_captured,
+            pinned_window_id=pinned_window_id,
             rendered_full=rendered_full,
             diff_base_eligible=(
                 rendered_full
@@ -157,8 +160,10 @@ class DesktopObservations:
         command: DesktopCommand | None = None,
         controller_key: str = "",
         include_bounds: bool = False,
+        window_id: int | None = None,
+        pinned_window_id: int | None = None,
     ) -> AccessibilityState | None:
-        """Return the newest eligible full-rendered, complete, unfiltered, stable retained state for ``app_id``."""
+        """Return the newest eligible full-rendered, complete, unfiltered, stable retained state for ``app_id`` and window."""
         self._prune()
         expected_scope = _scope(command, controller_key) if command is not None else None
         for observation in reversed(self._states.values()):
@@ -166,6 +171,8 @@ class DesktopObservations:
             if (
                 state.app_id == app_id
                 and (expected_scope is None or observation.scope == expected_scope)
+                and state.window_id == window_id
+                and observation.pinned_window_id == pinned_window_id
                 and observation.rendered_full
                 and observation.diff_base_eligible
                 and observation.tree_captured
@@ -187,6 +194,13 @@ class DesktopObservations:
             and observed.screenshot_captured
             and (not observed.tree_captured or observed.state.truncated or observed.state.stability != "stable")
         )
+
+    def pinned_window_id(self, state_id: object) -> int | None:
+        """Return the explicit window_id pinned to this retained observation, if any."""
+        if not isinstance(state_id, str):
+            return None
+        observed = self._states.get(state_id)
+        return None if observed is None else observed.pinned_window_id
 
     def _prune(self) -> None:
         now = self.clock()
