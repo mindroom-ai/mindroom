@@ -24,9 +24,7 @@ if TYPE_CHECKING:
     from typing import BinaryIO
 
     from mindroom.shell.output import ShellOutputBuffer
-    from mindroom.tool_system.output_files import ToolOutputFileRequest
 
-SANDBOX_OUTPUT_PATH_ERROR = "mindroom_output_path must stay inside the sandbox workspace and avoid protected paths."
 _SPILL_STDERR_HEADER = b"Stderr:\n"
 
 
@@ -40,26 +38,6 @@ class ShellOutputDestination:
     # Whether the agent's tools work in a workdir, so the receipt names the saved file by absolute path.
     tools_use_workdir: bool = False
 
-    blocked_paths: tuple[str, ...] = ()
-
-    def permits(self, request: ToolOutputFileRequest) -> bool:
-        """Check a sandbox writer's pinned workspace and target, without following a changed symlink."""
-        if not self.blocked_paths:
-            return True
-        if request.path is None:
-            return False
-        root, target = Path(self.workspace_root), request.path.absolute_path
-        try:
-            return (
-                target == root / request.path.relative_path
-                and target.is_relative_to(root)
-                and root.resolve(strict=True) == root
-                and target.resolve() == target
-                and not any(target.is_relative_to(path) for path in self.blocked_paths)
-            )
-        except (OSError, RuntimeError, ValueError):
-            return False
-
     @classmethod
     def from_payload(cls, payload: object) -> ShellOutputDestination | None:
         """Validate the optional serialized destination sent to the supervisor."""
@@ -71,26 +49,17 @@ class ShellOutputDestination:
         data = cast("dict[str, object]", payload)
         workspace_root, path, max_bytes = data.get("workspace_root"), data.get("path"), data.get("max_bytes")
         tools_use_workdir = data.get("tools_use_workdir")
-        blocked_paths = data.get("blocked_paths", ())
         if (
             not isinstance(workspace_root, str)
             or not isinstance(path, str)
             or not isinstance(max_bytes, int)
             or isinstance(max_bytes, bool)
             or max_bytes <= 0
-            or not isinstance(blocked_paths, tuple | list)
-            or any(not isinstance(item, str) or not Path(item).is_absolute() for item in blocked_paths)
             or not isinstance(tools_use_workdir, bool)
         ):
             msg = "Invalid shell output destination policy."
             raise ValueError(msg)
-        return cls(
-            workspace_root=workspace_root,
-            path=path,
-            max_bytes=max_bytes,
-            tools_use_workdir=tools_use_workdir,
-            blocked_paths=tuple(blocked_paths),
-        )
+        return cls(workspace_root=workspace_root, path=path, max_bytes=max_bytes, tools_use_workdir=tools_use_workdir)
 
 
 class ShellOutputCapture:
@@ -168,8 +137,6 @@ class ShellOutputCapture:
             )
             if isinstance(request, dict):
                 return cast("dict[str, dict[str, object]]", request)
-            if not self.destination.permits(request):
-                return {"mindroom_tool_output": {"status": "error", "error": SANDBOX_OUTPUT_PATH_ERROR}}
             output = (
                 selected.read()
                 if selected is not None

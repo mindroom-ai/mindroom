@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import inspect
 import os
@@ -28,9 +29,8 @@ from mindroom.shell.local_sandbox import (
     LocalSandboxNetwork,
     LocalSandboxPolicy,
     local_sandbox_launch_settings,
-    protected_output_paths,
 )
-from mindroom.shell.output_capture import SANDBOX_OUTPUT_PATH_ERROR, ShellOutputDestination, ShellSpillPolicy
+from mindroom.shell.output_capture import ShellOutputDestination, ShellSpillPolicy
 from mindroom.shell.policy import (
     default_run_timeout_seconds,
     normalize_shell_args,
@@ -222,24 +222,15 @@ def _shell_log_dirs_writable(root: Path) -> bool:
 def _shell_output_policies(
     *,
     allow_spill: bool,
-    local_policy: LocalSandboxPolicy | None = None,
+    workspace: Path | None = None,
 ) -> tuple[ShellOutputDestination | None, ShellSpillPolicy | None]:
     request = active_tool_output_file_request()
     if request is None:
         return None, None
     policy = request.policy
-    root = str(policy.workspace_root)
-    if request.path is not None:
-        destination = ShellOutputDestination(
-            str(local_policy.workspace) if local_policy is not None else root,
-            request.path.requested_path,
-            policy.max_bytes,
-            policy.tools_use_workdir,
-            blocked_paths=protected_output_paths(local_policy) if local_policy is not None else (),
-        )
-        if not destination.permits(request):
-            raise LocalSandboxError(SANDBOX_OUTPUT_PATH_ERROR)
-        return destination, None
+    root = str(workspace or policy.workspace_root)
+    if (path := request.path) is not None:
+        return ShellOutputDestination(root, path.requested_path, policy.max_bytes, policy.tools_use_workdir), None
     if allow_spill and not structured_result_requested():
         return None, ShellSpillPolicy(
             root,
@@ -669,13 +660,10 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 ),
             )
             read_only = self._local_sandbox_active and self._local_sandbox == "read_only"
-            request = active_tool_output_file_request()
-            owns_output = request is not None and (
-                read_only or (self._local_sandbox_active and request.path is not None)
-            )
+            request = active_tool_output_file_request() if self._local_sandbox_active else None
             if refusal is not None:
                 result = _not_started(refusal)
-                return ToolOutputFileHandled(result) if owns_output else result
+                return ToolOutputFileHandled(result) if request is not None else result
             if read_only and request is not None and request.path is not None:
                 return ToolOutputFileHandled(
                     _not_started("Error: mindroom_output_path is not available in read_only mode."),
@@ -683,7 +671,8 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             try:
                 policy = None
                 if self._local_sandbox_active:
-                    policy, subprocess_env = local_sandbox_launch_settings(
+                    policy, subprocess_env = await asyncio.to_thread(
+                        local_sandbox_launch_settings,
                         self._runtime_paths,
                         mode=self._local_sandbox,
                         network=self._local_sandbox_network,
@@ -697,8 +686,8 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 else:
                     subprocess_env = self._command_env(self._process_environ)
             except (OSError, LocalSandboxError) as exc:
-                refusal = _not_started(f"Error: {exc}")
-                return ToolOutputFileHandled(refusal) if owns_output else refusal
+                result = _not_started(f"Error: {exc}")
+                return ToolOutputFileHandled(result) if request is not None else result
             result = await self._run_command(
                 args,
                 tail,
@@ -711,7 +700,11 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 mount_read_only=bool(mount_read_only),
                 inline_only=False,
             )
-            if owns_output and not isinstance(result, ToolOutputFileHandled):
+            if (
+                request is not None
+                and not isinstance(result, ToolOutputFileHandled)
+                and (read_only or request.path is not None or isinstance(result, ToolOutcome))
+            ):
                 return ToolOutputFileHandled(result)
             return result
 
@@ -790,13 +783,10 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 or mount_read_only
                 or (log_root is not None and not _shell_directory_writable(log_root))
             )
-            try:
-                output_destination, spill_policy = _shell_output_policies(
-                    allow_spill=not read_only,
-                    local_policy=local_policy,
-                )
-            except (OSError, LocalSandboxError) as exc:
-                return ToolOutputFileHandled(_not_started(f"Error: {exc}"))
+            output_destination, spill_policy = _shell_output_policies(
+                allow_spill=not read_only,
+                workspace=local_policy.workspace if local_policy is not None else None,
+            )
             scope = None if inline_only or local_policy is not None else current_shell_background_scope()
             wait_limit = default_run_timeout_seconds()
             bg_scope = scope if scope is not None and (timeout is None or timeout > wait_limit) else None

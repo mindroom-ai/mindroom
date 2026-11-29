@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -146,8 +146,19 @@ def _canonical_paths(paths: Iterable[Path]) -> tuple[Path, ...]:
     return tuple(dict.fromkeys(path.resolve() for path in paths))
 
 
+def _path_is_within(child: Path, parent: Path) -> bool:
+    """Check canonical ancestry, including different spellings on a case-insensitive volume."""
+    if child.is_relative_to(parent):
+        return True
+    if parent.exists():
+        for candidate in (child, *child.parents):
+            with suppress(FileNotFoundError, NotADirectoryError):
+                if candidate.samefile(parent):
+                    return True
+    return False
+
+
 def _sensitive_paths(policy: LocalSandboxPolicy) -> tuple[Path, ...]:
-    workspace = policy.workspace
     return _canonical_paths(
         (
             *_host_secret_paths(policy.host_home),
@@ -171,17 +182,11 @@ def _sensitive_paths(policy: LocalSandboxPolicy) -> tuple[Path, ...]:
                 for directory in (policy.storage_root / "agents", policy.storage_root / "private_instances")
                 if directory.is_dir()
                 for path in directory.iterdir()
-                if not workspace.is_relative_to(path.resolve())
+                if not _path_is_within(policy.workspace, path.resolve())
             ),
             *policy.deny_paths,
         ),
     )
-
-
-def protected_output_paths(policy: LocalSandboxPolicy) -> tuple[str, ...]:
-    """Keep the host's output writer out of sandbox denies, except for the reopened workspace itself."""
-    hidden = (path for path in _canonical_paths(_reopenable_roots(policy)) if not policy.workspace.is_relative_to(path))
-    return tuple(map(str, (*hidden, *_sensitive_paths(policy))))
 
 
 def _runtime_secret_files(paths: RuntimePaths) -> tuple[Path, ...]:
@@ -234,6 +239,7 @@ def local_sandbox_launch_settings(
         deny_paths=deny,
         broker_env=broker_env if network != "off" else None,
     )
+    _granted_mounts(policy, _canonical_paths(_reopenable_roots(policy)), _sensitive_paths(policy))
     return policy, local_sandbox_environment(
         paths.process_env,
         policy=policy,
@@ -313,21 +319,32 @@ def probe_local_sandbox() -> None:
         raise LocalSandboxError(msg) from exc
 
 
-def _saved_output_mount(location: Path | None, workspace: Path, sensitive: tuple[Path, ...]) -> Path | None:
-    if location is None:
-        return None
-    try:
-        path = location.resolve(strict=True)
-    except (OSError, RuntimeError):
-        return None
-    if (
-        path != workspace
-        and path.is_relative_to(workspace)
-        and path.is_dir()
-        and not any(path.is_relative_to(blocked) for blocked in sensitive)
-    ):
-        return path
-    return None
+def _granted_mounts(
+    policy: LocalSandboxPolicy,
+    hidden: tuple[Path, ...],
+    sensitive: tuple[Path, ...],
+) -> dict[Path, bool]:
+    # Never depend on masking a secret inside a grant: the shell could move its containing directory.
+    writable = policy.mode == "workspace_write"
+    roots = [(policy.workspace, writable), *policy.shared_roots]
+    if policy.workdir_root is not None:
+        roots.append((policy.workdir_root, writable))
+    protected = (*hidden, *sensitive, Path("/"), policy.host_home.resolve())
+    mounts: dict[Path, bool] = {}
+    for root, write in roots:
+        path = root.resolve(strict=True)
+        if root in (policy.workspace, policy.workdir_root) and path != root:
+            msg = "An authorized local shell sandbox root changed after toolkit construction."
+            raise LocalSandboxError(msg)
+        if (
+            not path.is_dir()
+            or any(_path_is_within(p, path) for p in protected)
+            or any(_path_is_within(path, blocked) for blocked in sensitive)
+        ):
+            msg = f"Unsafe local shell sandbox root: {root}"
+            raise LocalSandboxError(msg)
+        mounts[path] = mounts.get(path, True) and write
+    return mounts
 
 
 def _mounts(
@@ -337,52 +354,30 @@ def _mounts(
     hidden: tuple[Path, ...],
     sensitive: tuple[Path, ...],
 ) -> tuple[Path, list[tuple[Path, bool]]]:
-    writable = policy.mode == "workspace_write"
+    mounts = _granted_mounts(policy, hidden, sensitive)
     workspace = policy.workspace
-    roots = [(workspace, writable), *policy.shared_roots]
-    if policy.workdir_root is not None:
-        roots.append((policy.workdir_root, writable))
-    protected = (*hidden, *_canonical_paths((Path("/"), policy.host_home, *_host_secret_paths(policy.host_home))))
-    mounts: dict[Path, bool] = {}
-    for root, write in roots:
-        path = root.resolve(strict=True)
-        if root in (workspace, policy.workdir_root) and path != root:
-            msg = "An authorized local shell sandbox root changed after toolkit construction."
-            raise LocalSandboxError(msg)
-        if (
-            not path.is_dir()
-            or any(p.is_relative_to(path) for p in protected)
-            or any(path.is_relative_to(blocked) for blocked in sensitive)
-        ):
-            msg = f"Unsafe local shell sandbox root: {root}"
-            raise LocalSandboxError(msg)
-        mounts[path] = mounts.get(path, True) and write
     workdir = Path(cwd or workspace).resolve(strict=True)
-    if (
-        not workdir.is_dir()
-        or not any(workdir.is_relative_to(root) for root in mounts)
-        or any(workdir.is_relative_to(path) for path in sensitive)
-    ):
+    if not workdir.is_dir() or not any(_path_is_within(workdir, root) for root in mounts):
         msg = "Local sandbox workdir must be inside the workspace, thread workdir, or a shared directory"
         raise LocalSandboxError(msg)
-    if (saved := _saved_output_mount(policy.saved_output_dir, workspace, sensitive)) is not None:
-        mounts[saved] = False
-    for root in (
-        Path(sys.prefix),
-        Path(sys.base_prefix),
-        *((Path(env["VIRTUAL_ENV"]),) if env.get("VIRTUAL_ENV") else ()),
-    ):
+    if policy.saved_output_dir is not None:
+        with suppress(OSError, RuntimeError):
+            saved = policy.saved_output_dir.resolve(strict=True)
+            if saved != workspace and saved.is_relative_to(workspace) and saved.is_dir():
+                mounts[saved] = False
+    prefixes = (sys.prefix, sys.base_prefix, env.get("VIRTUAL_ENV", ""))
+    for root in map(Path, filter(None, prefixes)):
         path = root.resolve()
         if (
             root.is_absolute()
             and path.is_dir()
-            and not any(path.is_relative_to(p) or p.is_relative_to(path) for p in (*hidden, *sensitive))
-            and not any(p.is_relative_to(path) for p in protected)
+            and not _path_is_within(policy.host_home.resolve(), path)
+            and not any(_path_is_within(path, p) or _path_is_within(p, path) for p in (*hidden, *sensitive))
         ):
             mounts[path] = False
     # An overlapping declaration must not upgrade a read-only mount.
     return workdir, [
-        (path, write and not any(path.is_relative_to(p) for p, w in mounts.items() if not w))
+        (path, write and not any(_path_is_within(path, p) for p, w in mounts.items() if not w))
         for path, write in sorted(mounts.items())
     ]
 
@@ -432,10 +427,10 @@ def prepare_local_sandbox(
     """Prepare the requested launcher and transfer cleanup only when setup succeeds."""
     with ExitStack() as resources:
         try:
-            launcher = _probe_backend()
             hidden = _canonical_paths(_reopenable_roots(policy))
             sensitive = _sensitive_paths(policy)
             cwd_path, mounts = _mounts(policy, cwd, env, hidden, sensitive)
+            launcher = _probe_backend()
             linux = sys.platform == "linux"
             stage = Path(
                 resources.enter_context(

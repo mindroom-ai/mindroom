@@ -309,6 +309,23 @@ def test_rejects_broad_roots_and_unconfined_cwd(
         local_sandbox.prepare_local_sandbox(policy, ["true"], {}, str(tmp_path) if unsafe_root == "outside" else None)
 
 
+@pytest.mark.parametrize("grant", ["workdir", "shared_ro", "shared_rw"])
+def test_prepare_refuses_other_grants_containing_a_credential(tmp_path: Path, grant: str) -> None:
+    """Direct runner calls must validate thread workdirs and shared roots, not just the workspace."""
+    policy = _policy(tmp_path)
+    root = tmp_path / grant
+    root.mkdir()
+    credential = root / "token"
+    credential.touch()
+    policy = replace(policy, deny_paths=(credential,))
+    if grant == "workdir":
+        policy = replace(policy, workdir_root=root)
+    else:
+        policy = replace(policy, shared_roots=((root, grant == "shared_rw"),))
+    with pytest.raises(LocalSandboxError, match="Unsafe local shell sandbox root"):
+        local_sandbox.prepare_local_sandbox(policy, ["true"], {}, None)
+
+
 @pytest.mark.asyncio
 async def test_sandbox_wraps_inside_managed_idle_launchers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The final execution order is systemd-run → chrt → ionice → sandbox → command."""

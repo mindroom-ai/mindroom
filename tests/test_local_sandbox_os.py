@@ -81,7 +81,7 @@ async def _run(policy: LocalSandboxPolicy, code: str, *args: str) -> ShellRunRes
 @pytest.mark.usefixtures("real_backend")
 @pytest.mark.parametrize("mode", ["read_only", "workspace_write"])
 async def test_filesystem(policy: LocalSandboxPolicy, mode: LocalSandboxMode, tmp_path: Path) -> None:
-    """RO/RW workspace, per-call temporary storage, RO/RW shares, and nested deny masks."""
+    """RO/RW workspace, per-call temporary storage, RO/RW shares, and runtime secrets outside the grants."""
     ro, rw = tmp_path / "shared-ro", tmp_path / "shared-rw"
     ro.mkdir()
     rw.mkdir()
@@ -91,8 +91,6 @@ async def test_filesystem(policy: LocalSandboxPolicy, mode: LocalSandboxMode, tm
         policy.host_home / ".config" / "account",
         policy.config_dir / ".env",
         policy.storage_root / "agents" / "sibling" / "workspace" / "private",
-        policy.workspace / "nested-private" / "secret",
-        policy.workspace / "denied-file",
     )
     for path in denied:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -102,7 +100,6 @@ async def test_filesystem(policy: LocalSandboxPolicy, mode: LocalSandboxMode, tm
         policy,
         mode=mode,
         shared_roots=((ro, False), (rw, True)),
-        deny_paths=(denied[-2].parent, denied[-1]),
     )
     result = await _run(
         policy,
@@ -653,16 +650,23 @@ async def test_sandbox_refuses_a_retargeted_authorized_root(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("real_backend")
-async def test_output_redirect_cannot_overwrite_a_sandboxed_credential(policy: LocalSandboxPolicy) -> None:
-    """The primary's writer must honor the same file-backed secret mask as the child."""
-    credential = policy.workspace / "test-token"
+@pytest.mark.parametrize("output_path", ["test-token", "subdir/test-token", "TEST-TOKEN"])
+async def test_sandbox_refuses_workspace_containing_a_credential(policy: LocalSandboxPolicy, output_path: str) -> None:
+    """Reject the mount before either the child or the primary output writer can touch the workspace."""
+    credential = policy.workspace / output_path.lower()
+    credential.parent.mkdir(exist_ok=True)
     credential.write_text("original")
-    alias = policy.workspace / "test-token-alias"
-    alias.symlink_to(credential.name)
+    configured_credential = credential
+    if output_path == "TEST-TOKEN":
+        if sys.platform != "darwin" or not (policy.workspace / output_path).exists():
+            pytest.skip("requires a case-insensitive macOS volume")
+        # Neither the configured credential's parent nor the output filename uses its original spelling.
+        configured_credential = policy.workspace.with_name("WORKSPACE") / credential.name
+        assert configured_credential.samefile(credential)
     paths = resolve_runtime_paths(
         config_path=policy.config_dir / "config.yaml",
         storage_path=policy.storage_root,
-        process_env={"MATRIX_APPSERVICE_TOKEN_FILE": str(credential)},
+        process_env={"MATRIX_APPSERVICE_TOKEN_FILE": str(configured_credential)},
     )
     toolkit = get_tool_by_name(
         "shell",
@@ -674,6 +678,7 @@ async def test_output_redirect_cannot_overwrite_a_sandboxed_credential(policy: L
         tool_config_overrides={"local_sandbox": "workspace_write"},
         tool_init_overrides={"base_dir": policy.workspace},
         tool_output_workspace_root=policy.workspace,
+        tool_output_auto_save_threshold_bytes=1,
     )
     function = toolkit_function(toolkit, "run_shell_command")
     assert function is not None
@@ -683,13 +688,16 @@ async def test_output_redirect_cannot_overwrite_a_sandboxed_credential(policy: L
         "-c",
         "import pathlib; pathlib.Path('started').touch(); print('ok')",
     ]
-    result = await function.entrypoint(args=argv, mindroom_output_path=credential.name)
-    assert isinstance(result, ToolOutcome)
-    assert "protected paths" in result.content
-    result = await function.entrypoint(args=argv, mindroom_output_path=alias.name)
-    assert result["mindroom_tool_output"]["status"] == "error"
+    for destination in (None, "ordinary.txt", output_path):
+        result = await function.entrypoint(args=argv, mindroom_output_path=destination)
+        assert isinstance(result, ToolOutcome)
+        assert result.is_error
+        assert "Unsafe local shell sandbox root" in result.content
     assert not (policy.workspace / "started").exists()
+    assert not (policy.workspace / "ordinary.txt").exists()
+    assert not (policy.workspace / "mindroom_tool_outputs").exists()
     assert credential.read_text() == "original"
-    assert alias.is_symlink()
+
+    credential.unlink()
     await function.entrypoint(args=argv, mindroom_output_path="ordinary.txt")
     assert (policy.workspace / "ordinary.txt").read_text() == "ok\n"

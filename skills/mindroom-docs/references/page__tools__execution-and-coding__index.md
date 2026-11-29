@@ -180,12 +180,13 @@ Local sandboxing requires standard mode, `defaults.allow_shell_without_worker: t
 It does not change worker-routed shells, and a missing or denied backend refuses execution rather than falling back to the host.
 For `broker_only`, enable the egress broker and give the agent `egress_credentials`.
 Sandboxed commands do not inherit the agent CLI grant, plugin environment changes, or temporary secrets; explicitly allowed `extra_env_passthrough` variables come from the exported process environment, not `.env`.
-`full` allows loopback connections, including to the local MindRoom API port, but the shell does not receive `MINDROOM_API_KEY`.
+`full` allows loopback connections, including to the local MindRoom API port: the shell does not receive `MINDROOM_API_KEY` but can still reach unauthenticated endpoints on an open-access deployment.
 On Linux, `full` shares the host network namespace.
 On macOS there is no kernel PID namespace, so detached children can outlive the command but remain inside Seatbelt.
 Local sandboxed commands stay in the foreground of their tool call; set `timeout` for long commands rather than detaching them.
 A Git worktree whose `.git` file points outside the sandbox's readable paths cannot use that external gitdir.
 Host files in read-only system paths such as `/etc` may still be readable if they are outside MindRoom's config and storage and are not referenced by its file-backed credential settings.
+If a sandbox root is refused because it contains a configured credential file, move the credential outside the workspace, thread workdir, and shared directories.
 When an exact command genuinely needs host access, `run_unsandboxed_shell_command` asks for separate approval with a justification, even during an auto-approve window.
 Review any executable inputs from a writable workspace, such as `.git/hooks`, before approving host execution.
 
