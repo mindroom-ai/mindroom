@@ -389,6 +389,87 @@ def test_secret_tool_prompt_gating(
     assert _secret_tool_hints(build) == ([PROMPT_DEFAULTS[prompt_name]] if prompt_name else [])
 
 
+@pytest.mark.parametrize(
+    ("outside_matrix", "room_id", "expected"),
+    [(True, "!lobby:localhost", False), (False, None, False), (False, "!lobby:localhost", True)],
+)
+def test_secret_tool_prompt_requires_matrix_room(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    outside_matrix: bool,
+    room_id: str | None,
+    expected: bool,
+) -> None:
+    """Do not advertise masked cards when the turn cannot post one to its Matrix room."""
+    identity = ToolExecutionIdentity("matrix", "assistant", "@alice:localhost", room_id, None, None, "sess-1")
+    build, _ = _build(
+        tmp_path,
+        monkeypatch,
+        agent_cfg={"tools": ["shell", *_SECRET_TOOLKITS]},
+        outside_matrix=outside_matrix,
+        execution_identity=identity,
+    )
+    assert _secret_tool_hints(build) == ([PROMPT_DEFAULTS["SECRET_TOOLS_PROMPT"]] if expected else [])
+
+
+@pytest.mark.parametrize("restriction", ["include-tools", "function-filter", "non-resumable"])
+@pytest.mark.parametrize("temporary_secrets", [False, True])
+def test_secret_tool_prompt_requires_request_function(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    restriction: str,
+    temporary_secrets: bool,
+) -> None:
+    """Listing Agent Keys is not enough to advertise a masked card to request a key."""
+    tools: list[Any] = ["shell", "egress_credentials"]
+    if restriction == "include-tools":
+        tools[-1] = {"egress_credentials": {"include_tools": ["list_egress_credentials"]}}
+    if temporary_secrets:
+        tools.append("temporary_secrets")
+    build, _ = _build(
+        tmp_path,
+        monkeypatch,
+        agent_cfg={"tools": tools},
+        tool_function_filter=(lambda fn: fn.name != "request_secret") if restriction == "function-filter" else None,
+        approval_matches=("request_secret",) if restriction == "non-resumable" else (),
+        supports_native_tool_approval=restriction != "non-resumable",
+    )
+    assert _secret_tool_hints(build) == ([PROMPT_DEFAULTS["TEMPORARY_SECRETS_PROMPT"]] if temporary_secrets else [])
+
+
+@pytest.mark.parametrize(
+    ("toolkits", "broker_port", "prompt_name"),
+    [
+        (("egress_credentials",), None, None),
+        (_SECRET_TOOLKITS, None, "TEMPORARY_SECRETS_PROMPT"),
+        (("egress_credentials",), "8765", "EGRESS_CREDENTIALS_PROMPT"),
+        (_SECRET_TOOLKITS, "8765", "SECRET_TOOLS_PROMPT"),
+    ],
+)
+def test_secret_tool_prompt_follows_broker_reachability_from_worker_shell(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    toolkits: tuple[str, ...],
+    broker_port: str | None,
+    prompt_name: str | None,
+) -> None:
+    """The default broker is primary-only, but worker commands still receive temporary secrets."""
+    process_env = {"MINDROOM_WORKER_BACKEND": "kubernetes", "MINDROOM_SANDBOX_PROXY_TOKEN": "test-token"}
+    if broker_port is not None:
+        process_env.update(
+            MINDROOM_EGRESS_BROKER_PORT=broker_port,
+            MINDROOM_EGRESS_BROKER_URL=f"http://broker.example.test:{broker_port}",
+        )
+    build, _ = _build(
+        tmp_path,
+        monkeypatch,
+        agent_cfg={"tools": ["shell", *toolkits], "worker_tools": ["shell"], "worker_scope": "user_agent"},
+        process_env=process_env,
+    )
+    assert "- Worker-routed tools: `shell`." in (build.prompt.role or "")
+    assert _secret_tool_hints(build) == ([PROMPT_DEFAULTS[prompt_name]] if prompt_name else [])
+
+
 @pytest.mark.parametrize(("toolkits", "prompt_name"), _SECRET_PROMPT_CASES)
 @pytest.mark.parametrize("override", ["Custom secret tool guidance.", "", " \n "])
 def test_secret_tool_prompt_overrides(

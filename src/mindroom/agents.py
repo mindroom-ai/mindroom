@@ -49,6 +49,7 @@ from mindroom.delegation.personas import (
 )
 from mindroom.delegation.state import is_delegate_toolkit_function, is_delegation_function
 from mindroom.desktop.credentials import has_ready_self_service_desktop
+from mindroom.egress_broker.env import egress_broker_serves_workers
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
 from mindroom.failure_text import failure_text
@@ -116,6 +117,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.declarations import ApprovalAlias
     from mindroom.tool_system.invocation import ToolCall, ToolMiddleware, ToolNext
+    from mindroom.tool_system.placement import ToolPlacement
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.skills import RefusedWorkspaceSkill, SkillsToolkit
@@ -1120,6 +1122,7 @@ def _prompt_tool_capabilities(
     *,
     agent_tools: AgentTools,
     runtime_paths: constants.RuntimePaths,
+    placement: ToolPlacement,
     worker_target: ResolvedWorkerTarget,
     portable_deferred_tools: bool,
     narrowed_tools: tuple[str, ...] | None,
@@ -1163,9 +1166,8 @@ def _prompt_tool_capabilities(
         )
 
     discoverable = _discoverable_functions(offered, portable_deferred_tools=portable_deferred_tools)
-    has_skill_manage = any(
-        function.registered_toolkit == "skill_manage" and function.name == "skill_manage" for function in discoverable
-    ) or (
+    function_keys = {(function.registered_toolkit, function.name) for function in discoverable}
+    has_skill_manage = ("skill_manage", "skill_manage") in function_keys or (
         (skill_manage_entry := deferred_configs.get("skill_manage")) is not None
         and deferred_entry_offers(skill_manage_entry, function_name="skill_manage")
     )
@@ -1175,14 +1177,17 @@ def _prompt_tool_capabilities(
     supports_output_redirect = any(_function_accepts_output_path(function) for function in discoverable) or any(
         name not in _NO_OUTPUT_REDIRECT_TOOLKITS for name in deferred_configs
     )
-    discoverable_toolkits = {function.registered_toolkit for function in discoverable}
     # The shell toolkit exposes only command functions, which receive both kinds of secrets.
-    has_shell = "shell" in discoverable_toolkits
+    has_shell = any(toolkit == "shell" for toolkit, _ in function_keys)
     return _PromptToolCapabilities(
         output_redirect=supports_output_redirect,
         skill_authoring=not has_skill_manage and has_workspace_skill_writer,
-        egress_credentials=has_shell and "egress_credentials" in discoverable_toolkits,
-        temporary_secrets=has_shell and "temporary_secrets" in discoverable_toolkits,
+        egress_credentials=(
+            has_shell
+            and ("egress_credentials", "request_secret") in function_keys
+            and (egress_broker_serves_workers(runtime_paths) or not agent_tools.runs_in_worker("shell", placement))
+        ),
+        temporary_secrets=has_shell and ("temporary_secrets", "request_temporary_secret") in function_keys,
     )
 
 
@@ -1613,6 +1618,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             deferred_configs,
             agent_tools=agent_tools,
             runtime_paths=runtime_paths,
+            placement=placement,
             worker_target=agent_runtime.execution.worker_target,
             portable_deferred_tools=portable_deferred_tools,
             narrowed_tools=narrowed_tools,
@@ -1819,9 +1825,13 @@ def _build_agent_instructions(
     portable_deferred_toolkits: Sequence[DeferredToolkit],
     prompt_tools: _PromptToolCapabilities,
     allow_skill_authoring: bool,
+    include_secret_cards: bool,
     agent_mode: AgentMode,
 ) -> list[str]:
-    """Accumulate the configured and runtime instruction blocks for one agent instance."""
+    """Accumulate the configured and runtime instruction blocks for one agent instance.
+
+    ``prompt_tools`` gates the output redirect, workspace skill authoring, and secret-card hints.
+    """
     instructions = [*configured_instructions, *skill_instructions]
     if native_deferred_tool_names:
         # Compact discovery guidance for provider-native deferred tools.
@@ -1847,7 +1857,7 @@ def _build_agent_instructions(
             if enabled and (prompt_text := config.get_prompt(name)).strip()
         )
 
-    if agent_mode == "standard" and not disable_runtime_capabilities:
+    if agent_mode == "standard" and not disable_runtime_capabilities and include_secret_cards:
         prompt_name = {
             (True, True): "SECRET_TOOLS_PROMPT",
             (True, False): "EGRESS_CREDENTIALS_PROMPT",
@@ -2391,6 +2401,7 @@ def create_agent(
         portable_deferred_toolkits=tool_assembly.deferred_toolkits if portable_deferred_tools else (),
         prompt_tools=tool_assembly.prompt_tools,
         allow_skill_authoring=persona is None and tool_names is None,
+        include_secret_cards=not outside_matrix and turn_keeps_room_tools(execution_identity),
         agent_mode=agent_mode,
     )
 
