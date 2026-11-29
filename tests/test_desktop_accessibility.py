@@ -22,7 +22,9 @@ from mindroom.desktop.accessibility import (
     AccessibilityElement,
     AccessibilityError,
     AccessibilityState,
+    AccessibilityWindowChangedError,
     DesktopRect,
+    DesktopWindowInfo,
     ElementActionTarget,
     KeyboardTarget,
     MacAccessibilityBackend,
@@ -171,12 +173,14 @@ class FakeMacServices:
     kAXValueAttribute = "value"
     kAXEnabledAttribute = "enabled"
     kAXChildrenAttribute = "children"
+    kAXSheetsAttribute = "sheets"
     kAXValueCGPointType = "point"
     kAXValueCGSizeType = "size_value"
     kAXPressAction = "AXPress"
 
     def __init__(self) -> None:
         self.window = "window-1"
+        self.windows: list[object] | None = None
         self.focused_element = None
         self.collection_count = 0
         self.collection_hook: Callable[[int], None] | None = None
@@ -240,7 +244,8 @@ class FakeMacServices:
                     self.collection_hook(self.collection_count)
                 return 0, self.window
             if attribute == self.kAXWindowsAttribute:
-                return 0, UserList([self.window])
+                windows = [self.window] if self.windows is None else self.windows
+                return 0, UserList(windows)
             if attribute == self.kAXFocusedUIElementAttribute:
                 return 0, self.focused_element
         value = self.attributes.get(reference, {}).get(attribute)
@@ -1402,3 +1407,218 @@ def test_mac_flatten_discounts_unnamed_wrappers_up_to_raw_depth_cap() -> None:
     semantic_state = backend.get_app_state("com.example.Editor")
     assert semantic_state.truncated is True
     assert max(el.depth for el in semantic_state.elements) == 12
+
+
+def test_mac_window_title_exposure_and_fallback_drift_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Window title is exposed, fallback fails closed on tab/title drift, untitled windows stay usable, and semantic actions survive noise."""
+    backend, services, _ = _fake_mac_backend()
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    services.attributes["window-1"]["title"] = "GCP Console - Brave"
+
+    state = backend.get_app_state("com.example.Editor", include_elements=False)
+    assert state.window_title == "GCP Console - Brave"
+    assert state.to_result(include_elements=False)["window_title"] == "GCP Console - Brave"
+
+    # Tab switch keeps PID, window ref, CGWindowID, and rect identical, but changes title -> fail closed!
+    services.attributes["window-1"]["title"] = "Inbox - Mail - Brave"
+    with pytest.raises(
+        AccessibilityWindowChangedError,
+        match=r"Accessibility target window title changed; request get_app_state again before acting\.",
+    ):
+        backend.prepare_fallback(state.app_id, state.state_id, allow_window_fallback=True)
+    assert state.state_id not in backend._states
+
+    # prepare_capture and prepare_keyboard also catch title drift.
+    state_cap = backend.get_app_state("com.example.Editor", include_elements=False)
+    services.attributes["window-1"]["title"] = "Billing - Brave"
+    with pytest.raises(AccessibilityWindowChangedError, match=r"window title changed.*before capture"):
+        backend.prepare_capture(state_cap.app_id, state_cap.state_id)
+
+    state_kb = backend.get_app_state("com.example.Editor", include_elements=False)
+    kb = backend.prepare_keyboard(state_kb.app_id, state_kb.state_id, allow_window_fallback=True)
+    services.attributes["window-1"]["title"] = "Other Tab - Brave"
+    with pytest.raises(AccessibilityError, match="nothing was typed") as refused:
+        kb()
+    assert type(refused.value) is AccessibilityError
+
+    # After chunk 1 has been typed, an editor dirty-title suffix does not abort mid-typing.
+    services.attributes["window-1"]["title"] = "Draft.txt"
+    state_edit = backend.get_app_state("com.example.Editor", include_elements=False)
+    kb_edit = backend.prepare_keyboard(state_edit.app_id, state_edit.state_id, allow_window_fallback=True)
+    kb_edit()
+    services.attributes["window-1"]["title"] = "Draft.txt — Edited"
+    kb_edit()
+
+    # Semantic element actions verify exact element identity and do not falsely break on minor window title noise.
+    services.attributes["window-1"]["title"] = "Inbox (3) - Mail"
+    semantic_state = backend.get_app_state("com.example.Editor")
+    save_button = next(el for el in semantic_state.elements if el.name == "Save")
+    services.attributes["window-1"]["title"] = "Inbox (4) - Mail"
+    backend.click_element(semantic_state.app_id, semantic_state.state_id, save_button.index)
+    assert services.performed_actions[-1] == ("button", "AXPress")
+
+    # Untitled windows omit window_title and skip title drift checks.
+    services.attributes["window-1"].pop("title", None)
+    untitled = backend.get_app_state("com.example.Editor", include_elements=False)
+    assert untitled.window_title is None
+    assert "window_title" not in untitled.to_result(include_elements=False)
+    services.attributes["window-1"]["title"] = "Loaded"
+    assert backend.prepare_fallback(untitled.app_id, untitled.state_id, allow_window_fallback=True).state == untitled
+
+
+def test_mac_attached_sheets_discovered_prioritized_actionable_and_tracked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Attached sheet subtrees are traversed first, deduplicated, actionable, and sheet transitions invalidate stale capture/fallback states."""
+    backend, services, _ = _fake_mac_backend()
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    window_ids = {"window-1": 101, "save-sheet": 202}
+    monkeypatch.setattr(
+        "mindroom.desktop.accessibility.macos_skylight.ax_window_id",
+        lambda ref: window_ids.get(ref),
+    )
+
+    # Large parent window (>128 background buttons) plus attached Save sheet (also listed in children to test dedup).
+    bg_buttons = [f"bg-{i}" for i in range(130)]
+    for name in bg_buttons:
+        services.attributes[name] = {"role": "AXButton", "title": name}
+    services.attributes["window-1"]["children"] = UserList(["save-sheet", *bg_buttons])
+    services.attributes["window-1"]["sheets"] = UserList(["save-sheet"])
+    services.attributes["save-sheet"] = {
+        "role": "AXSheet",
+        "title": "Save",
+        "position": SimpleNamespace(x=10, y=20),
+        "size": SimpleNamespace(width=900, height=650),
+        "children": UserList(["filename-field", "confirm-save"]),
+    }
+    services.attributes["filename-field"] = {
+        "role": "AXTextField",
+        "title": "Save As:",
+        "value": "untitled.txt",
+        "enabled": True,
+        "settable": True,
+    }
+    services.attributes["confirm-save"] = {
+        "role": "AXButton",
+        "title": "Confirm Save",
+        "enabled": True,
+        "position": SimpleNamespace(x=830, y=610),
+        "size": SimpleNamespace(width=60, height=30),
+    }
+    services.actions["confirm-save"] = UserList(["AXPress"])
+
+    state = backend.get_app_state("com.example.Editor")
+    assert state.has_attached_sheet is True
+    sheet_elements = [el for el in state.elements if el.role == "AXSheet"]
+    assert len(sheet_elements) == 1  # Deduplicated across kAXSheetsAttribute and kAXChildrenAttribute.
+    confirm_el = next(el for el in state.elements if el.name == "Confirm Save")
+    filename_el = next(el for el in state.elements if el.name == "Save As:")
+
+    # Capture reports attached sheet + XPC panel eligibility; element_for_action accepts sheet-bounded controls.
+    capture = backend.prepare_capture(state.app_id, state.state_id)
+    assert (capture.window_id, capture.has_attached_sheet, capture.allow_xpc_panel) == (101, True, True)
+    action_target = backend.element_for_action(state.app_id, state.state_id, confirm_el.index)
+    assert action_target.element.name == "Confirm Save"
+    assert action_target.allow_xpc_panel is True
+
+    backend.set_value(state.app_id, state.state_id, filename_el.index, "report.pdf")
+    assert services.attributes["filename-field"]["value"] == "report.pdf"
+    backend.click_element(state.app_id, state.state_id, confirm_el.index)
+    assert services.performed_actions[-1] == ("confirm-save", "AXPress")
+
+    # Dismissing the attached sheet invalidates capture/fallback with AccessibilityWindowChangedError.
+    services.attributes["window-1"]["sheets"] = UserList([])
+    with pytest.raises(AccessibilityWindowChangedError, match="window sheet changed"):
+        backend.prepare_capture(state.app_id, state.state_id)
+
+    # Focused standalone AXDialog/AXSheet also enables allow_xpc_panel when window_id resolves.
+    services.attributes["window-1"]["subrole"] = "AXDialog"
+    dialog_state = backend.get_app_state("com.example.Editor", include_elements=False)
+    dialog_capture = backend.prepare_capture(dialog_state.app_id, dialog_state.state_id)
+    assert (dialog_capture.has_attached_sheet, dialog_capture.allow_xpc_panel) == (False, True)
+
+
+def test_mac_multi_window_listing_selection_and_pinning(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Multi-window apps expose state.windows when >1 non-minimized window exists, allow window_id selection, and keep states pinned."""
+    backend, services, _ = _fake_mac_backend()
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    window_ids = {"window-1": 101, "window-2": 202, "window-3": 303}
+    monkeypatch.setattr(
+        "mindroom.desktop.accessibility.macos_skylight.ax_window_id",
+        lambda ref: window_ids.get(ref),
+    )
+
+    services.attributes["window-1"]["title"] = "Main Window"
+    services.attributes["window-2"]["title"] = "Preferences"
+    services.attributes["window-2"]["position"] = SimpleNamespace(x=100, y=100)
+    services.attributes["window-2"]["size"] = SimpleNamespace(width=500, height=400)
+    services.attributes["window-2"]["children"] = UserList(["pref-button"])
+    services.attributes["pref-button"] = {"role": "AXButton", "title": "Apply", "enabled": True}
+    services.actions["pref-button"] = UserList(["AXPress"])
+    services.attributes["window-3"] = {
+        "role": "AXWindow",
+        "title": "Hidden Window",
+        "minimized": True,
+        "position": SimpleNamespace(x=0, y=0),
+        "size": SimpleNamespace(width=400, height=300),
+    }
+
+    # Single non-minimized window omits "windows" from serialized result (minimized windows excluded).
+    services.window = "window-1"
+    services.windows = ["window-1", "window-3"]
+    single = backend.get_app_state("com.example.Editor")
+    single_result = single.to_result()
+    assert single_result["window_id"] == 101
+    assert "windows" not in single_result
+
+    # Two non-minimized windows expose compact "windows" list with focused marker.
+    services.windows = ["window-1", "window-2", "window-3"]
+    multi = backend.get_app_state("com.example.Editor")
+    assert multi.windows == (
+        DesktopWindowInfo(101, "Main Window", True),
+        DesktopWindowInfo(202, "Preferences", False),
+    )
+    assert multi.to_result()["windows"] == [
+        {"window_id": 101, "title": "Main Window", "focused": True},
+        {"window_id": 202, "title": "Preferences", "focused": False},
+    ]
+
+    # Explicit window_id selects secondary non-minimized window even while window-1 stays focused.
+    for include_elements in (False, True):
+        pinned = backend.get_app_state("com.example.Editor", include_elements=include_elements, window_id=202)
+        assert (pinned.window_id, pinned.window_title, pinned.window) == (
+            202,
+            "Preferences",
+            DesktopRect(100, 100, 500, 400),
+        )
+        assert backend.prepare_capture(pinned.app_id, pinned.state_id).window_id == 202
+
+    # Pinned state stays targeting window-2 across capture, fallback, keyboard, and semantic actions even if user focuses window-1.
+    pinned_state = backend.get_app_state("com.example.Editor", window_id=202)
+    apply_button = next(el for el in pinned_state.elements if el.name == "Apply")
+    services.window = "window-1"
+    assert backend.prepare_capture(pinned_state.app_id, pinned_state.state_id).window_id == 202
+    assert backend.prepare_fallback(pinned_state.app_id, pinned_state.state_id).window_id == 202
+    kb = backend.prepare_keyboard(pinned_state.app_id, pinned_state.state_id)
+    assert kb.window_id == 202
+    kb()
+    backend.click_element(pinned_state.app_id, pinned_state.state_id, apply_button.index)
+    assert services.performed_actions[-1] == ("pref-button", "AXPress")
+
+    # Closing the pinned window fails closed with AccessibilityWindowChangedError.
+    services.windows = ["window-1"]
+    with pytest.raises(AccessibilityWindowChangedError, match="window changed"):
+        backend.prepare_capture(pinned_state.app_id, pinned_state.state_id)
+
+    # Unknown/foreign, minimized, invalid, and primary-screen window_id requests fail closed.
+    services.windows = ["window-1", "window-2", "window-3"]
+    for bad_id, pattern in ((999, "window_id 999"), (303, "minimized"), (0, "positive integer")):
+        with pytest.raises(AccessibilityError, match=pattern):
+            backend.get_app_state("com.example.Editor", window_id=bad_id)
+    backend._allowed_app_ids = frozenset({"com.example.Editor", PRIMARY_SCREEN_APP_ID})
+    for target_backend in (
+        backend,
+        ScreenshotOnlyAccessibilityBackend(frozenset({PRIMARY_SCREEN_APP_ID}), lambda: (1920, 1080)),
+    ):
+        with pytest.raises(AccessibilityError, match="does not support window_id"):
+            target_backend.get_app_state(PRIMARY_SCREEN_APP_ID, window_id=101)

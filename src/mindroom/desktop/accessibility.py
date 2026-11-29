@@ -96,6 +96,9 @@ _CONTAINER_ROLES = frozenset(
 )
 _PRESENTATION_ONLY_ACTIONS = frozenset({"AXShowAlternateUI", "AXShowDefaultUI"})
 _PASSIVE_VOLATILE_ROLES = frozenset({"AXStaticText", "AXProgressIndicator", "AXBusyIndicator"})
+_MAX_LISTED_WINDOWS = 32
+_SHEET_HOST_ROLES = frozenset({"AXWindow", "AXSheet"})
+_XPC_PANEL_SUBROLES = frozenset({"AXDialog", "AXSystemDialog"})
 
 
 class _UnsetType:
@@ -107,6 +110,10 @@ _UNSET = _UnsetType()
 
 class AccessibilityError(RuntimeError):
     """An accessibility observation or validation failed safely."""
+
+
+class AccessibilityWindowChangedError(AccessibilityError):
+    """The observed accessibility target window identity, title, sheet, or geometry changed."""
 
 
 class AccessibilityActionOutcomeUnknownError(AccessibilityError):
@@ -168,6 +175,23 @@ class AccessibilityElement:
 
 
 @dataclass(frozen=True, slots=True)
+class DesktopWindowInfo:
+    """One live, non-minimized window owned by an allowlisted application."""
+
+    window_id: int
+    title: str | None
+    focused: bool
+
+    def to_result(self) -> dict[str, object]:
+        """Return compact JSON-safe window metadata for multi-window selection."""
+        return {
+            "window_id": self.window_id,
+            "title": self.title,
+            "focused": self.focused,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class AccessibilityState:
     """One retained observation with indexes and opaque refs scoped to its state ID."""
 
@@ -178,6 +202,10 @@ class AccessibilityState:
     elements: tuple[AccessibilityElement, ...]
     truncated: bool
     stability: Literal["stable", "unstable", "truncated"] = "stable"
+    window_id: int | None = None
+    window_title: str | None = None
+    windows: tuple[DesktopWindowInfo, ...] = ()
+    has_attached_sheet: bool = False
 
     def element_ref(self, index: int) -> str:
         """Return the opaque reference for an element in this exact snapshot."""
@@ -190,6 +218,12 @@ class AccessibilityState:
             "app": {"id": self.app_id, "name": self.app_name},
             "window": self.window.to_result(),
         }
+        if self.window_id is not None:
+            result["window_id"] = self.window_id
+        if self.window_title is not None:
+            result["window_title"] = self.window_title
+        if len(self.windows) > 1:
+            result["windows"] = [window.to_result() for window in self.windows]
         if include_elements:
             result["elements"] = [
                 {
@@ -210,6 +244,8 @@ class AccessibilityCapture:
     state: AccessibilityState
     process_id: int | None
     window_id: int | None = None
+    has_attached_sheet: bool = False
+    allow_xpc_panel: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,6 +256,7 @@ class KeyboardTarget:
     process_id: int | None = None
     window_id: int | None = None
     window: DesktopRect | None = None
+    allow_xpc_panel: bool = False
 
     def __call__(self) -> None:
         """Run the pre-input target guard."""
@@ -234,6 +271,7 @@ class ElementActionTarget:
     process_id: int | None
     window: DesktopRect
     window_id: int | None = None
+    allow_xpc_panel: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,7 +310,13 @@ class AccessibilityBackend(Protocol):
         """Launch or unhide one exact allowlisted application without stealing foreground focus."""
         ...
 
-    def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
+    def get_app_state(
+        self,
+        app_id: str,
+        *,
+        include_elements: bool = True,
+        window_id: int | None = None,
+    ) -> AccessibilityState:
         """Capture and cache one fresh semantic state."""
         ...
 
@@ -332,6 +376,31 @@ class _MacElementIdentity:
     content_fingerprint: str
 
 
+@dataclass(frozen=True, slots=True)
+class _AttachedSheet:
+    element: object
+    window_id: int | None
+    rect: DesktopRect | None
+
+
+@dataclass(frozen=True, slots=True)
+class _ResolvedWindow:
+    application: _RunningApplication
+    window_element: object
+    window: DesktopRect
+    window_id: int | None
+    window_title: str | None
+    raw_window_title: str | None
+    raw_title_attribute: object = None
+    windows: tuple[DesktopWindowInfo, ...] = ()
+    attached_sheets: tuple[_AttachedSheet, ...] = ()
+    allow_xpc_panel: bool = False
+
+    @property
+    def has_attached_sheet(self) -> bool:
+        return bool(self.attached_sheets)
+
+
 @dataclass(slots=True)
 class _StoredMacState:
     public: AccessibilityState
@@ -343,6 +412,9 @@ class _StoredMacState:
     created_at: float = field(default_factory=lambda: time.monotonic())
     tree_captured: bool = True
     window_id: int | None = None
+    raw_window_title: str | None = None
+    attached_sheets: tuple[_AttachedSheet, ...] = ()
+    allow_xpc_panel: bool = False
 
 
 class MacAccessibilityBackend:
@@ -413,38 +485,55 @@ class MacAccessibilityBackend:
             if stored.public.app_id == app_id:
                 del self._states[state_id]
 
-    def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
+    def get_app_state(
+        self,
+        app_id: str,
+        *,
+        include_elements: bool = True,
+        window_id: int | None = None,
+    ) -> AccessibilityState:
         """Retain bounded observations for 120 monotonic seconds after collection."""
         self._require_allowed(app_id)
         if app_id == PRIMARY_SCREEN_APP_ID:
+            if window_id is not None:
+                msg = "The primary-screen fallback does not support window_id selection."
+                raise AccessibilityError(msg)
             state = _primary_screen_state(self._screen_size(), state_id=uuid4().hex)
             self._remember_state(_StoredMacState(state, _state_fingerprint(state), (), None, None))
             return state
         state_id = uuid4().hex
         if not include_elements:
-            application, window_element, window, window_id = self._resolve_window(app_id)
+            resolved = self._resolve_window(app_id, window_id=window_id, include_windows=True)
             state = AccessibilityState(
                 state_id=state_id,
                 app_id=app_id,
-                app_name=_application_name(application, app_id),
-                window=window,
+                app_name=_application_name(resolved.application, app_id),
+                window=resolved.window,
                 elements=(),
                 truncated=False,
                 stability="stable",
+                window_id=resolved.window_id,
+                window_title=resolved.window_title,
+                windows=resolved.windows,
+                has_attached_sheet=resolved.has_attached_sheet,
             )
             self._remember_state(
                 _StoredMacState(
                     state,
                     _state_fingerprint(state),
                     (),
-                    application,
-                    window_element,
+                    resolved.application,
+                    resolved.window_element,
                     tree_captured=False,
-                    window_id=window_id,
+                    window_id=resolved.window_id,
+                    raw_window_title=resolved.raw_window_title,
+                    attached_sheets=resolved.attached_sheets,
+                    allow_xpc_panel=resolved.allow_xpc_panel,
                 ),
             )
             return state
-        candidate = self._collect_app_state(app_id, state_id=state_id)
+        candidate = self._collect_app_state(app_id, state_id=state_id, window_id=window_id, include_windows=True)
+        discovered_windows = candidate.public.windows
         if candidate.public.truncated:
             candidate.public = replace(candidate.public, stability="truncated")
             self._remember_state(candidate)
@@ -460,7 +549,9 @@ class MacAccessibilityBackend:
                 state_id=state_id,
                 expected_pid=application.processIdentifier(),
                 expected_window=candidate.window_reference,
+                expected_window_id=candidate.window_id,
             )
+            current.public = replace(current.public, windows=discovered_windows)
             if current.fingerprint == candidate.fingerprint:
                 matching_observations += 1
             else:
@@ -508,7 +599,13 @@ class MacAccessibilityBackend:
         revalidate = self._current_window_state if allow_window_fallback else self._fresh_state
         stored = revalidate(app_id, state_id)
         process_id = None if stored.application is None else int(stored.application.processIdentifier())
-        return AccessibilityCapture(stored.public, process_id, window_id=stored.window_id)
+        return AccessibilityCapture(
+            stored.public,
+            process_id,
+            window_id=stored.window_id,
+            has_attached_sheet=bool(stored.attached_sheets),
+            allow_xpc_panel=stored.allow_xpc_panel,
+        )
 
     def prepare_keyboard(
         self,
@@ -530,24 +627,46 @@ class MacAccessibilityBackend:
         expected_window = stored.window_reference
         expected_window_id = stored.window_id
         expected_rect = stored.public.window
+        expected_title = stored.raw_window_title
+        expected_sheets = _attached_sheet_signature(stored.attached_sheets)
         input_posted = False
 
         def guard() -> None:
             nonlocal input_posted
             try:
-                _app, _window_el, window, wid = self._resolve_window(
+                resolved = self._resolve_window(
                     app_id,
                     expected_pid=expected_pid,
                     expected_window=expected_window,
+                    expected_window_id=expected_window_id,
                 )
             except AccessibilityError as exc:
-                window = None
-                wid = None
+                resolved = None
                 cause: AccessibilityError | None = exc
             else:
                 cause = None
-            window_id_changed = expected_window_id is not None and wid is not None and wid != expected_window_id
-            if window != expected_rect or window_id_changed:
+            window_id_changed = (
+                resolved is not None
+                and expected_window_id is not None
+                and resolved.window_id is not None
+                and resolved.window_id != expected_window_id
+            )
+            title_changed = (
+                not input_posted
+                and resolved is not None
+                and expected_title is not None
+                and resolved.raw_window_title != expected_title
+            )
+            sheets_changed = (
+                resolved is not None and _attached_sheet_signature(resolved.attached_sheets) != expected_sheets
+            )
+            if (
+                resolved is None
+                or resolved.window != expected_rect
+                or window_id_changed
+                or title_changed
+                or sheets_changed
+            ):
                 if not input_posted:
                     msg = "The allowed application window changed before any input was sent; nothing was typed."
                     raise AccessibilityError(msg) from cause
@@ -560,13 +679,20 @@ class MacAccessibilityBackend:
             process_id=expected_pid,
             window_id=stored.window_id,
             window=expected_rect,
+            allow_xpc_panel=stored.allow_xpc_panel,
         )
 
     def prepare_capture(self, app_id: str, state_id: str) -> AccessibilityCapture:
         """Revalidate app identity and window geometry without raising the app."""
         current = self._current_capture_state(app_id, state_id)
         process_id = None if current.application is None else int(current.application.processIdentifier())
-        return AccessibilityCapture(current.public, process_id, window_id=current.window_id)
+        return AccessibilityCapture(
+            current.public,
+            process_id,
+            window_id=current.window_id,
+            has_attached_sheet=bool(current.attached_sheets),
+            allow_xpc_panel=current.allow_xpc_panel,
+        )
 
     def element_for_action(
         self,
@@ -578,11 +704,21 @@ class MacAccessibilityBackend:
         current, current_index = self._current_action_state(app_id, state_id, element_index)
         self._require_element_enabled(current, current_index)
         element = current.public.elements[current_index]
-        if element.bounds is not None and not _rect_center_inside(element.bounds, current.public.window):
+        if element.bounds is not None and not _element_inside_target_bounds(
+            element.bounds,
+            current.public.window,
+            current.attached_sheets,
+        ):
             msg = f"Accessibility element {element_index} is outside the allowed app window."
             raise AccessibilityError(msg)
         process_id = None if current.application is None else int(current.application.processIdentifier())
-        return ElementActionTarget(element, process_id, window_id=current.window_id, window=current.public.window)
+        return ElementActionTarget(
+            element,
+            process_id,
+            window_id=current.window_id,
+            window=current.public.window,
+            allow_xpc_panel=current.allow_xpc_panel,
+        )
 
     def click_element(self, app_id: str, state_id: str, element_index: int) -> None:
         """Perform AXPress only when the fresh element advertises it."""
@@ -612,6 +748,7 @@ class MacAccessibilityBackend:
             process_id=process_id,
             window_id=current.window_id,
             window=current.public.window,
+            allow_xpc_panel=current.allow_xpc_panel,
         )
 
     def _typing_target(self, stored: _StoredMacState, index: int) -> object:
@@ -642,6 +779,7 @@ class MacAccessibilityBackend:
             state_id=state_id,
             expected_pid=application.processIdentifier(),
             expected_window=observed.window_reference,
+            expected_window_id=observed.window_id,
         )
         indexes = [index for index, candidate in enumerate(current.references) if candidate == reference]
         if len(indexes) != 1:
@@ -714,6 +852,7 @@ class MacAccessibilityBackend:
                 state_id=state_id,
                 expected_pid=application.processIdentifier(),
                 expected_window=stored.window_reference,
+                expected_window_id=stored.window_id,
             )
         except AccessibilityError:
             self._states.pop(state_id, None)
@@ -722,7 +861,7 @@ class MacAccessibilityBackend:
             self._states.pop(state_id, None)
             msg = "Accessibility state changed; request get_app_state again before acting."
             raise AccessibilityError(msg)
-        return current
+        return replace(current, public=replace(current.public, windows=stored.public.windows))
 
     def _current_action_state(
         self,
@@ -741,6 +880,7 @@ class MacAccessibilityBackend:
                 state_id=state_id,
                 expected_pid=application.processIdentifier(),
                 expected_window=observed.window_reference,
+                expected_window_id=observed.window_id,
             )
         except AccessibilityError:
             self._states.pop(state_id, None)
@@ -772,24 +912,43 @@ class MacAccessibilityBackend:
             msg = "Accessibility target is stale; request get_app_state again before acting."
             raise AccessibilityError(msg)
         try:
-            current_application, _window_element, window, window_id = self._resolve_window(
+            resolved = self._resolve_window(
                 app_id,
                 expected_pid=application.processIdentifier(),
                 expected_window=observed.window_reference,
+                expected_window_id=observed.window_id,
             )
         except AccessibilityError:
             self._states.pop(state_id, None)
             raise
-        if observed.window_id is not None and window_id is not None and window_id != observed.window_id:
+        if (
+            observed.window_id is not None
+            and resolved.window_id is not None
+            and resolved.window_id != observed.window_id
+        ):
             self._states.pop(state_id, None)
             msg = f"Accessibility target window changed; request get_app_state again before {action}."
-            raise AccessibilityError(msg)
-        if window != observed.public.window:
+            raise AccessibilityWindowChangedError(msg)
+        if resolved.window != observed.public.window:
             self._states.pop(state_id, None)
             msg = f"Accessibility target window geometry changed; request get_app_state again before {action}."
-            raise AccessibilityError(msg)
-        resolved_window_id = window_id if window_id is not None else observed.window_id
-        return replace(observed, application=current_application, window_id=resolved_window_id)
+            raise AccessibilityWindowChangedError(msg)
+        if observed.raw_window_title is not None and resolved.raw_window_title != observed.raw_window_title:
+            self._states.pop(state_id, None)
+            msg = f"Accessibility target window title changed; request get_app_state again before {action}."
+            raise AccessibilityWindowChangedError(msg)
+        if _attached_sheet_signature(resolved.attached_sheets) != _attached_sheet_signature(observed.attached_sheets):
+            self._states.pop(state_id, None)
+            msg = f"Accessibility target window sheet changed; request get_app_state again before {action}."
+            raise AccessibilityWindowChangedError(msg)
+        resolved_window_id = resolved.window_id if resolved.window_id is not None else observed.window_id
+        return replace(
+            observed,
+            application=resolved.application,
+            window_id=resolved_window_id,
+            attached_sheets=resolved.attached_sheets,
+            allow_xpc_panel=resolved.allow_xpc_panel,
+        )
 
     def _resolve_window(
         self,
@@ -797,21 +956,77 @@ class MacAccessibilityBackend:
         *,
         expected_pid: int | None = None,
         expected_window: object | None = None,
-    ) -> tuple[_RunningApplication, object, DesktopRect, int | None]:
+        expected_window_id: int | None = None,
+        window_id: int | None = None,
+        include_windows: bool = False,
+    ) -> _ResolvedWindow:
         if not self._services.AXIsProcessTrusted():
             msg = "macOS Accessibility permission is required for semantic desktop state."
             raise AccessibilityError(msg)
         application = self._running_application(app_id, expected_pid=expected_pid)
-        app_element = self._services.AXUIElementCreateApplication(application.processIdentifier())
-        window_element = self._window_element(app_element)
-        if expected_window is not None and window_element != expected_window:
-            msg = "Accessibility target window changed; request get_app_state again before acting."
-            raise AccessibilityError(msg)
+        app_pid = int(application.processIdentifier())
+        app_element = self._services.AXUIElementCreateApplication(app_pid)
+        focused = self._copy_attribute(app_element, self._services.kAXFocusedWindowAttribute)
+        raw_windows: object = _UNSET
+        if expected_window is not None:
+            window_element, raw_windows = self._pinned_window_element(
+                app_element,
+                expected_window=expected_window,
+                focused=focused,
+            )
+        else:
+            window_element, raw_windows = self._window_element(
+                app_element,
+                window_id=window_id,
+                focused=focused,
+            )
         window = self._element_rect(window_element)
         if window is None:
             msg = f"Allowed application {app_id!r} has no readable window bounds."
             raise AccessibilityError(msg)
-        return application, window_element, window, macos_skylight.ax_window_id(window_element)
+        resolved_window_id = macos_skylight.ax_window_id(window_element)
+        if (
+            expected_window is not None
+            and expected_window_id is not None
+            and resolved_window_id is not None
+            and resolved_window_id != expected_window_id
+        ):
+            msg = "Accessibility target window changed; request get_app_state again before acting."
+            raise AccessibilityWindowChangedError(msg)
+        raw_title_attribute = self._copy_attribute(window_element, self._services.kAXTitleAttribute)
+        raw_window_title = _stripped_title(raw_title_attribute)
+        window_title = _bounded_text(raw_window_title)
+        attached_sheets = self._attached_sheet_info(window_element)
+        windows = (
+            self._enumerate_windows(
+                app_element,
+                focused=focused,
+                raw_windows=raw_windows,
+                known_window=window_element,
+                known_window_id=resolved_window_id,
+                known_window_title=window_title,
+            )
+            if include_windows
+            else ()
+        )
+        allow_xpc_panel = self._allow_xpc_panel(
+            window_element,
+            app_pid=app_pid,
+            window_id=resolved_window_id,
+            has_attached_sheet=bool(attached_sheets),
+        )
+        return _ResolvedWindow(
+            application=application,
+            window_element=window_element,
+            window=window,
+            window_id=resolved_window_id,
+            window_title=window_title,
+            raw_window_title=raw_window_title,
+            raw_title_attribute=raw_title_attribute,
+            windows=windows,
+            attached_sheets=attached_sheets,
+            allow_xpc_panel=allow_xpc_panel,
+        )
 
     def _ensure_app_ax_enabled(self, application: _RunningApplication, app_id: str) -> None:
         """Enable occluded AX trees once per (pid, launch_date) for Chromium/Electron apps."""
@@ -847,36 +1062,55 @@ class MacAccessibilityBackend:
         state_id: str,
         expected_pid: int | None = None,
         expected_window: object | None = None,
+        expected_window_id: int | None = None,
+        window_id: int | None = None,
+        include_windows: bool = False,
     ) -> _StoredMacState:
-        application, window_element, window, window_id = self._resolve_window(
+        resolved = self._resolve_window(
             app_id,
             expected_pid=expected_pid,
             expected_window=expected_window,
+            expected_window_id=expected_window_id,
+            window_id=window_id,
+            include_windows=include_windows,
         )
-        self._ensure_app_ax_enabled(application, app_id)
-        elements, references, identities, truncated = self._flatten_tree(window_element)
+        self._ensure_app_ax_enabled(resolved.application, app_id)
+        elements, references, identities, truncated = self._flatten_tree(
+            resolved.window_element,
+            root_title=resolved.raw_title_attribute,
+        )
         state = AccessibilityState(
             state_id=state_id,
             app_id=app_id,
-            app_name=_application_name(application, app_id),
-            window=window,
+            app_name=_application_name(resolved.application, app_id),
+            window=resolved.window,
             elements=elements,
             truncated=truncated,
+            window_id=resolved.window_id,
+            window_title=resolved.window_title,
+            windows=resolved.windows,
+            has_attached_sheet=resolved.has_attached_sheet,
         )
         return _StoredMacState(
             state,
             _state_fingerprint(state),
             references,
-            application,
-            window_element,
+            resolved.application,
+            resolved.window_element,
             identities,
-            window_id=window_id,
+            window_id=resolved.window_id,
+            raw_window_title=resolved.raw_window_title,
+            attached_sheets=resolved.attached_sheets,
+            allow_xpc_panel=resolved.allow_xpc_panel,
         )
 
     def _flatten_tree(
         self,
         root: object,
+        *,
+        root_title: object = _UNSET,
     ) -> tuple[tuple[AccessibilityElement, ...], tuple[object, ...], tuple[_MacElementIdentity, ...], bool]:
+        sheet_queue: deque[tuple[object, int, int, int | None, tuple[object, ...]]] = deque()
         queue: deque[tuple[object, int, int, int | None, tuple[object, ...]]] = deque([(root, 0, 0, None, ())])
         seen: set[object] = {root}
         elements: list[AccessibilityElement] = []
@@ -884,14 +1118,16 @@ class MacAccessibilityBackend:
         identities: list[_MacElementIdentity] = []
         visited = 0
         truncated = False
-        while queue and visited < _MAX_VISITED_ELEMENTS:
-            reference, depth, raw_depth, parent_index, ancestors = queue.popleft()
+        while (sheet_queue or queue) and visited < _MAX_VISITED_ELEMENTS:
+            from_sheet = bool(sheet_queue)
+            reference, depth, raw_depth, parent_index, ancestors = (sheet_queue if from_sheet else queue).popleft()
             visited += 1
             role = _bounded_text(self._copy_attribute(reference, self._services.kAXRoleAttribute)) or "AXUnknown"
             subrole = _bounded_text(self._copy_attribute(reference, self._services.kAXSubroleAttribute))
             raw_actions = self._raw_action_names(reference)
             actions = _public_action_names(raw_actions)
-            raw_labels = self._raw_labels(reference)
+            prefetched_title = root_title if raw_depth == 0 else _UNSET
+            raw_labels = self._raw_labels(reference, title=prefetched_title)
             name = _first_bounded_text(raw_labels)
             secure = role == "AXSecureTextField" or subrole == "AXSecureTextField"
             raw_value = None if secure else self._copy_attribute(reference, self._services.kAXValueAttribute)
@@ -943,23 +1179,20 @@ class MacAccessibilityBackend:
                     ),
                 )
                 current_parent = index
-            children = self._children(reference, role=role)
-            next_depth = depth + 1 if include else depth
-            next_raw_depth = raw_depth + 1
-            if next_depth > _MAX_ACCESSIBILITY_DEPTH or next_raw_depth > _MAX_RAW_ACCESSIBILITY_DEPTH:
-                truncated = truncated or bool(children)
-                continue
-            truncated |= _enqueue_children(
-                queue,
-                seen,
-                children,
-                depth=next_depth,
-                raw_depth=next_raw_depth,
+            truncated |= _enqueue_descendants(
+                sheet_queue=sheet_queue,
+                queue=queue,
+                seen=seen,
+                sheets=self._attached_sheets(reference) if role in _SHEET_HOST_ROLES else (),
+                children=self._children(reference, role=role),
+                from_sheet=from_sheet,
+                depth=depth + 1 if include else depth,
+                raw_depth=raw_depth + 1,
                 parent_index=current_parent,
                 ancestors=(*ancestors, reference),
-                remaining=_MAX_VISITED_ELEMENTS - visited - len(queue),
+                budget=_MAX_VISITED_ELEMENTS - visited,
             )
-        if queue or visited >= _MAX_VISITED_ELEMENTS:
+        if sheet_queue or queue or visited >= _MAX_VISITED_ELEMENTS:
             truncated = True
         return tuple(elements), tuple(references), tuple(identities), truncated
 
@@ -1033,24 +1266,170 @@ class MacAccessibilityBackend:
         msg = "Application launch was requested, but its outcome is unknown; request list_apps before trying again."
         raise AccessibilityActionOutcomeUnknownError(msg)
 
-    def _window_element(self, app_element: object) -> object:
-        focused = self._copy_attribute(app_element, self._services.kAXFocusedWindowAttribute)
-        if focused is not None:
-            window = focused
-        else:
-            windows = self._copy_attribute(app_element, self._services.kAXWindowsAttribute)
-            if not isinstance(windows, Sequence) or isinstance(windows, str) or not windows:
-                msg = "Allowed application has no accessible window."
-                raise AccessibilityError(msg)
-            window = windows[0]
+    def _require_not_minimized(self, window: object) -> None:
         if self._copy_attribute(window, self._services.kAXMinimizedAttribute) is True:
             msg = "Allowed application window is minimized; restore it locally before requesting state."
             raise AccessibilityError(msg)
-        return window
 
-    def _raw_labels(self, reference: object) -> tuple[object, object, object, object]:
+    def _pinned_window_element(
+        self,
+        app_element: object,
+        *,
+        expected_window: object,
+        focused: object | None,
+    ) -> tuple[object, object]:
+        if focused is not None and focused == expected_window:
+            self._require_not_minimized(focused)
+            return focused, _UNSET
+        raw_windows = self._copy_attribute(app_element, self._services.kAXWindowsAttribute)
+        if isinstance(raw_windows, Sequence) and not isinstance(raw_windows, str):
+            for candidate in raw_windows:
+                if candidate == expected_window:
+                    self._require_not_minimized(candidate)
+                    return candidate, raw_windows
+        msg = "Accessibility target window changed; request get_app_state again before acting."
+        raise AccessibilityWindowChangedError(msg)
+
+    def _window_element(
+        self,
+        app_element: object,
+        *,
+        window_id: int | None = None,
+        focused: object | None | _UnsetType = _UNSET,
+    ) -> tuple[object, object]:
+        resolved_focused = (
+            self._copy_attribute(app_element, self._services.kAXFocusedWindowAttribute)
+            if isinstance(focused, _UnsetType)
+            else focused
+        )
+        raw_windows: object = _UNSET
+        if window_id is not None:
+            if isinstance(window_id, bool) or not isinstance(window_id, int) or window_id <= 0:
+                msg = "Window ID must be a positive integer."
+                raise AccessibilityError(msg)
+            raw_windows = self._copy_attribute(app_element, self._services.kAXWindowsAttribute)
+            candidates = _unique_window_candidates(raw_windows, resolved_focused)
+            matches = [candidate for candidate in candidates if macos_skylight.ax_window_id(candidate) == window_id]
+            if len(matches) != 1:
+                msg = f"Allowed application has no accessible window with window_id {window_id}."
+                raise AccessibilityError(msg)
+            window = matches[0]
+        elif resolved_focused is not None:
+            window = resolved_focused
+        else:
+            raw_windows = self._copy_attribute(app_element, self._services.kAXWindowsAttribute)
+            if not isinstance(raw_windows, Sequence) or isinstance(raw_windows, str) or not raw_windows:
+                msg = "Allowed application has no accessible window."
+                raise AccessibilityError(msg)
+            window = raw_windows[0]
+        self._require_not_minimized(window)
+        return window, raw_windows
+
+    def _enumerate_windows(
+        self,
+        app_element: object,
+        *,
+        focused: object | None,
+        raw_windows: object = _UNSET,
+        known_window: object | None = None,
+        known_window_id: int | None = None,
+        known_window_title: str | None = None,
+    ) -> tuple[DesktopWindowInfo, ...]:
+        windows_value = (
+            self._copy_attribute(app_element, self._services.kAXWindowsAttribute)
+            if isinstance(raw_windows, _UnsetType)
+            else raw_windows
+        )
+        candidates = _unique_window_candidates(windows_value, focused)
+        focused_window_id = (
+            known_window_id
+            if focused is not None and known_window is not None and focused == known_window
+            else (macos_skylight.ax_window_id(focused) if focused is not None else None)
+        )
+        listed: list[DesktopWindowInfo] = []
+        seen_ids: set[int] = set()
+        for candidate in candidates:
+            if len(listed) >= _MAX_LISTED_WINDOWS:
+                break
+            is_known = known_window is not None and candidate == known_window
+            if not is_known and self._copy_attribute(candidate, self._services.kAXMinimizedAttribute) is True:
+                continue
+            candidate_id = known_window_id if is_known else macos_skylight.ax_window_id(candidate)
+            if candidate_id is None or candidate_id in seen_ids:
+                continue
+            seen_ids.add(candidate_id)
+            is_focused = focused is not None and (
+                candidate == focused or (focused_window_id is not None and candidate_id == focused_window_id)
+            )
+            title = (
+                known_window_title
+                if is_known
+                else _bounded_text(self._copy_attribute(candidate, self._services.kAXTitleAttribute))
+            )
+            listed.append(DesktopWindowInfo(window_id=candidate_id, title=title, focused=is_focused))
+        return tuple(listed)
+
+    def _attached_sheets(self, reference: object) -> tuple[object, ...]:
+        sheets_attr = getattr(self._services, "kAXSheetsAttribute", "AXSheets")
+        sheets = self._copy_attribute(reference, sheets_attr)
+        if not isinstance(sheets, Sequence) or isinstance(sheets, str):
+            return ()
+        return tuple(sheets)
+
+    def _attached_sheet_info(self, window_element: object) -> tuple[_AttachedSheet, ...]:
+        return tuple(
+            _AttachedSheet(
+                element=sheet,
+                window_id=macos_skylight.ax_window_id(sheet),
+                rect=self._element_rect(sheet),
+            )
+            for sheet in self._attached_sheets(window_element)
+        )
+
+    def _element_pid(self, reference: object) -> int | None:
+        get_pid = getattr(self._services, "AXUIElementGetPid", None)
+        if not callable(get_pid):
+            return None
+        result = get_pid(reference, None)
+        if not isinstance(result, tuple) or len(result) != 2:
+            return None
+        error, pid = result
+        if error != self._services.kAXErrorSuccess or isinstance(pid, bool) or not isinstance(pid, int):
+            return None
+        return pid
+
+    def _allow_xpc_panel(
+        self,
+        window_element: object,
+        *,
+        app_pid: int,
+        window_id: int | None,
+        has_attached_sheet: bool,
+    ) -> bool:
+        if window_id is None:
+            return False
+        if has_attached_sheet:
+            return True
+        role = _bounded_text(self._copy_attribute(window_element, self._services.kAXRoleAttribute))
+        subrole = _bounded_text(self._copy_attribute(window_element, self._services.kAXSubroleAttribute))
+        if role == "AXSheet" or subrole in _XPC_PANEL_SUBROLES:
+            return True
+        element_pid = self._element_pid(window_element)
+        return element_pid is not None and element_pid != app_pid
+
+    def _raw_labels(
+        self,
+        reference: object,
+        *,
+        title: object = _UNSET,
+    ) -> tuple[object, object, object, object]:
+        resolved_title = (
+            self._copy_attribute(reference, self._services.kAXTitleAttribute)
+            if isinstance(title, _UnsetType)
+            else title
+        )
         return (
-            self._copy_attribute(reference, self._services.kAXTitleAttribute),
+            resolved_title,
             self._copy_attribute(reference, self._services.kAXDescriptionAttribute),
             self._copy_attribute(reference, self._services.kAXHelpAttribute),
             self._copy_attribute(reference, self._services.kAXIdentifierAttribute),
@@ -1190,10 +1569,19 @@ class ScreenshotOnlyAccessibilityBackend:
         msg = "Application launch is currently available only on macOS."
         raise AccessibilityError(msg)
 
-    def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
+    def get_app_state(
+        self,
+        app_id: str,
+        *,
+        include_elements: bool = True,
+        window_id: int | None = None,
+    ) -> AccessibilityState:
         """Create an empty state bound to the current primary-screen geometry."""
         del include_elements
         self._require_primary(app_id)
+        if window_id is not None:
+            msg = "The primary-screen fallback does not support window_id selection."
+            raise AccessibilityError(msg)
         self._state = _primary_screen_state(self._screen_size(), state_id=uuid4().hex)
         return self._state
 
@@ -1229,7 +1617,7 @@ class ScreenshotOnlyAccessibilityBackend:
         if _state_fingerprint(current) != _state_fingerprint(self._state):
             self._state = None
             msg = "Desktop geometry changed; request get_app_state again before acting."
-            raise AccessibilityError(msg)
+            raise AccessibilityWindowChangedError(msg)
         return AccessibilityCapture(self._state, None)
 
     def element_for_action(
@@ -1368,6 +1756,9 @@ def _state_fingerprint(state: AccessibilityState) -> str:
     structural = {
         "app_id": state.app_id,
         "window": state.window.to_result(),
+        "window_id": state.window_id,
+        "window_title": state.window_title,
+        "has_attached_sheet": state.has_attached_sheet,
         "elements": [
             {
                 "depth": element.depth,
@@ -1416,6 +1807,85 @@ def _enqueue_children(
     return False
 
 
+def _enqueue_descendants(
+    *,
+    sheet_queue: deque[tuple[object, int, int, int | None, tuple[object, ...]]],
+    queue: deque[tuple[object, int, int, int | None, tuple[object, ...]]],
+    seen: set[object],
+    sheets: tuple[object, ...],
+    children: tuple[object, ...],
+    from_sheet: bool,
+    depth: int,
+    raw_depth: int,
+    parent_index: int | None,
+    ancestors: tuple[object, ...],
+    budget: int,
+) -> bool:
+    if depth > _MAX_ACCESSIBILITY_DEPTH or raw_depth > _MAX_RAW_ACCESSIBILITY_DEPTH:
+        return bool(sheets) or bool(children)
+    truncated = False
+    if sheets:
+        truncated |= _enqueue_priority_children(
+            sheet_queue,
+            queue,
+            seen,
+            sheets,
+            depth=depth,
+            raw_depth=raw_depth,
+            parent_index=parent_index,
+            ancestors=ancestors,
+            budget=budget,
+        )
+    if from_sheet:
+        return truncated | _enqueue_priority_children(
+            sheet_queue,
+            queue,
+            seen,
+            children,
+            depth=depth,
+            raw_depth=raw_depth,
+            parent_index=parent_index,
+            ancestors=ancestors,
+            budget=budget,
+        )
+    return truncated | _enqueue_children(
+        queue,
+        seen,
+        children,
+        depth=depth,
+        raw_depth=raw_depth,
+        parent_index=parent_index,
+        ancestors=ancestors,
+        remaining=budget - len(sheet_queue) - len(queue),
+    )
+
+
+def _enqueue_priority_children(
+    priority_queue: deque[tuple[object, int, int, int | None, tuple[object, ...]]],
+    background_queue: deque[tuple[object, int, int, int | None, tuple[object, ...]]],
+    seen: set[object],
+    children: tuple[object, ...],
+    *,
+    depth: int,
+    raw_depth: int,
+    parent_index: int | None,
+    ancestors: tuple[object, ...],
+    budget: int,
+) -> bool:
+    truncated = False
+    for child in children:
+        if child in seen:
+            continue
+        while len(priority_queue) + len(background_queue) >= budget and background_queue:
+            background_queue.pop()
+            truncated = True
+        if len(priority_queue) + len(background_queue) >= budget:
+            return True
+        seen.add(child)
+        priority_queue.append((child, depth, raw_depth, parent_index, ancestors))
+    return truncated
+
+
 def _first_bounded_text(values: tuple[object, ...]) -> str | None:
     for value in values:
         text = _bounded_text(value)
@@ -1433,6 +1903,13 @@ def _public_action_names(raw_actions: list[str] | None) -> tuple[str, ...]:
         if (name := _bounded_text(action)) is not None and name.startswith("AX") and name.isalnum()
     ]
     return tuple(sorted(names))[:8]
+
+
+def _stripped_title(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped or None
 
 
 def _bounded_text(value: object) -> str | None:
@@ -1465,6 +1942,33 @@ def _rect_center_inside(rect: DesktopRect, container: DesktopRect) -> bool:
     )
 
 
+def _element_inside_target_bounds(
+    rect: DesktopRect,
+    window: DesktopRect,
+    attached_sheets: tuple[_AttachedSheet, ...],
+) -> bool:
+    if _rect_center_inside(rect, window):
+        return True
+    return any(sheet.rect is not None and _rect_center_inside(rect, sheet.rect) for sheet in attached_sheets)
+
+
+def _attached_sheet_signature(
+    attached_sheets: tuple[_AttachedSheet, ...],
+) -> tuple[tuple[object, int | None, DesktopRect | None], ...]:
+    return tuple((sheet.element, sheet.window_id, sheet.rect) for sheet in attached_sheets)
+
+
+def _unique_window_candidates(raw_windows: object, focused: object | None) -> list[object]:
+    candidates: list[object] = []
+    if isinstance(raw_windows, Sequence) and not isinstance(raw_windows, str):
+        for candidate in raw_windows:
+            if not any(existing == candidate for existing in candidates):
+                candidates.append(candidate)
+    if focused is not None and not any(existing == focused for existing in candidates):
+        candidates.insert(0, focused)
+    return candidates
+
+
 __all__ = [
     "MAX_ACCESSIBILITY_ELEMENTS",
     "MAX_RETAINED_STATES",
@@ -1476,8 +1980,10 @@ __all__ = [
     "AccessibilityElement",
     "AccessibilityError",
     "AccessibilityState",
+    "AccessibilityWindowChangedError",
     "DesktopApp",
     "DesktopRect",
+    "DesktopWindowInfo",
     "ElementActionTarget",
     "KeyboardTarget",
     "MacAccessibilityBackend",
