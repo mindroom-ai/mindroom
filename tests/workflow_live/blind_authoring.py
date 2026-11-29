@@ -23,7 +23,6 @@ from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, TextDelta, TurnCompleted
 from mindroom.providers.registry import build_model_provider
-from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from tests.workflow_live.kill_after_write import Deployment, LiveError, add_send_options, say, until
 
@@ -76,7 +75,7 @@ TASKS: tuple[AuthoringTask, ...] = (
 
 _SYSTEM_PROMPT = (
     "You are authoring a Python workflow script for MindRoom's `workflow` tool. "
-    "You have ONLY the tool description below. Return ONLY valid Python code for the workflow file "
+    "You have ONLY the workflow SDK guide below. Return ONLY valid Python code for the workflow file "
     "(no prose outside a single ```python ... ``` block)."
 )
 
@@ -86,7 +85,7 @@ def _extract_python(text: str) -> str:
     return (match.group(1) if match else text).strip() + "\n"
 
 
-def _build_start_workflow_description(deployment: Deployment) -> tuple[Config, RuntimePaths, str]:
+async def _load_authoring_guide(deployment: Deployment) -> tuple[Config, RuntimePaths, str]:
     runtime_paths = resolve_runtime_paths(
         config_path=deployment.directory / "config.yaml",
         storage_path=deployment.directory / "storage",
@@ -95,22 +94,20 @@ def _build_start_workflow_description(deployment: Deployment) -> tuple[Config, R
     agent_name = "helper" if "helper" in config.agents else next(iter(config.agents))
     room_id = str(deployment.live["lobby"]["roomId"])
     toolkit = WorkflowTools(config, agent_name, room_id, runtime_paths)
-    functions = {function.name: function for function in adapt_toolkit(toolkit, key="workflow").functions}
-    description = functions["workflow_write"].description or ""
-    return config, runtime_paths, description
+    return config, runtime_paths, await toolkit.workflow_read(action="help")
 
 
 async def _author_script(
     config: Config,
     runtime_paths: RuntimePaths,
-    description: str,
+    guide: str,
     model_name: str,
     task: AuthoringTask,
 ) -> str:
     turn_model = resolve_turn_model(config, runtime_paths, ModelScope(entity=None, explicit=model_name), None)
     provider = build_model_provider(config, runtime_paths, turn_model.model_name)
     user_prompt = (
-        f"Tool description for `workflow`:\n\n{description}\n\n"
+        f"Workflow SDK guide:\n\n{guide}\n\n"
         f"Task:\n{task.prompt}\n\n"
         f"Your script will be called with args = {json.dumps(task.args)}."
     )
@@ -233,7 +230,7 @@ def main() -> int:
         backend.stop()
         backend.start()
 
-    config, runtime_paths, description = _build_start_workflow_description(deployment)
+    config, runtime_paths, guide = asyncio.run(_load_authoring_guide(deployment))
     models = args.models or [next(iter(config.models))]
 
     all_passed = True
@@ -242,7 +239,7 @@ def main() -> int:
             token = f"blind_{task.name}_{secrets.token_hex(4)}"
             say(f"authoring model={model_name} task={task.name}")
             try:
-                script = asyncio.run(_author_script(config, runtime_paths, description, model_name, task))
+                script = asyncio.run(_author_script(config, runtime_paths, guide, model_name, task))
                 run, nodes = _start_with_args(deployment, script, task.args, token, dev)
                 messages, state = _peer_activity(deployment, str(run["run_id"]))
                 passed, reason = _verify_task(task, run, nodes, messages, state)

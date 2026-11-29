@@ -785,6 +785,10 @@ async def test_another_requesters_run_id_reads_as_unknown(stack: WorkflowStack) 
     unknown = _UNKNOWN.format(handle["run_id"])
 
     assert await _refused(stack, "workflow_read", action="get", context=bob, run_id=handle["run_id"]) == unknown
+    assert (
+        await _refused(stack, "workflow_read", action="node", context=bob, run_id=handle["run_id"], node_id="n1")
+        == unknown
+    )
     assert await _refused(stack, "workflow_write", action="cancel", context=bob, run_id=handle["run_id"]) == unknown
     missing = "wf-" + "0" * 32
     assert await _refused(stack, "workflow_read", action="get", run_id=missing) == _UNKNOWN.format(missing)
@@ -799,6 +803,17 @@ async def test_another_agents_run_id_reads_as_unknown(stack: WorkflowStack) -> N
     unknown = _UNKNOWN.format(handle["run_id"])
 
     assert await _refused(stack, "workflow_read", action="get", context=other_agent, run_id=handle["run_id"]) == unknown
+    assert (
+        await _refused(
+            stack,
+            "workflow_read",
+            action="node",
+            context=other_agent,
+            run_id=handle["run_id"],
+            node_id="n1",
+        )
+        == unknown
+    )
     assert (
         await _refused(stack, "workflow_write", action="cancel", context=other_agent, run_id=handle["run_id"])
         == unknown
@@ -852,6 +867,54 @@ async def test_start_needs_exactly_one_source(stack: WorkflowStack) -> None:
     assert await _refused(stack, "workflow_write", action="start", source=SCRIPT, path="count.py") == one
     assert await _refused(stack, "workflow_write", action="start", depth=1, source=SCRIPT, path="count.py") == one
     assert stack.store.list_runs() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "error"),
+    [
+        ("# broken\nreturn 1\n", "SyntaxError on line 2: 'return' outside function"),
+        ("async def main(args):\n    return 1\n", "main(args) must be synchronous"),
+        (
+            "async def main(args):\n    return 1\n\ndef helper():\n    pass\nARGS: dict = {}\n",
+            "main(args) must be synchronous",
+        ),
+        ("def main():\n    return 1\n", "main must accept one positional argument"),
+        ("def main(a, /, b):\n    return 1\n", "main must accept one positional argument"),
+    ],
+)
+async def test_start_refuses_obvious_source_errors_before_reservation(
+    stack: WorkflowStack,
+    source: str,
+    error: str,
+) -> None:
+    """Bad syntax and obvious entry-point mistakes never reserve a workflow or launch its worker."""
+    assert error in await _refused(stack, "workflow_write", action="start", source=source)
+    assert stack.store.list_runs() == []
+    assert stack.scripts.launched == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from builtins import str as main\n",
+        "def adapt(fn):\n    return lambda args: fn()\n@adapt\ndef main():\n    return 'ok'\n",
+        "async def main(args):\n    return 1\nmain = str\nARGS = {}\n",
+        "def bind(fn):\n    global main\n    main = str\n    return fn\n"
+        "async def main(args):\n    return 1\n@bind\ndef helper():\n    pass\n",
+        "def main(*args, note='ok'):\n    return note\n",
+    ],
+    ids=["import", "decorator", "assignment", "decorated-helper", "varargs"],
+)
+async def test_start_allows_valid_entry_points_and_leaves_loading_to_the_worker(
+    stack: WorkflowStack,
+    source: str,
+) -> None:
+    """Preflight does not assume every entry point is an undecorated function with an explicit `args` parameter."""
+    handle = json.loads(await stack.call("workflow_write", action="start", source=source))
+    await stack.until(lambda: stack.scripts.launched)
+    assert stack.store.get_run(handle["run_id"]).source == source
 
 
 @pytest.mark.asyncio
@@ -1433,6 +1496,43 @@ async def test_resume_runs_an_edited_script_and_the_calls_rerun_names(stack: Wor
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "error"),
+    [
+        ("def main(args):\n    return )\n", "SyntaxError on line 2: unmatched ')'"),
+        (
+            'def main():\n    return "ok"\nARGS = {"topic": "Report topic"}\n',
+            "main must accept one positional argument",
+        ),
+        ("def main():\n    return 1\ndef helper():\n    pass\n", "main must accept one positional argument"),
+    ],
+    ids=["syntax", "trailing-args", "trailing-helper"],
+)
+async def test_preflight_of_an_edited_resume_leaves_the_run_unchanged(
+    stack: WorkflowStack,
+    source: str,
+    error: str,
+) -> None:
+    """Invalid edits cannot replace a completed run's source, report, or saved calls."""
+    handle = await _started(stack)
+    await stack.result("@0", "tool", tool_args("counter", "text", size=3))
+    await stack.finish_attempt(result="original report")
+    await _ended_job(stack, handle["job_id"])
+    old = stack.store.get_run(stack.run_id)
+    old_nodes = stack.store.nodes(stack.run_id)
+    assert old.result == "original report"
+    path = stack.context.agent_workspace_root(create=True) / "invalid.py"
+    path.write_text(source, encoding="utf-8")
+
+    refusal = await _refused(stack, "workflow_write", action="resume", run_id=old.run_id, path=path.name, rerun=["n1"])
+    assert error in refusal
+    assert stack.store.get_run(old.run_id) == old
+    assert stack.store.nodes(old.run_id) == old_nodes
+    assert [job.job_id for job in stack.jobs.retained_jobs()] == [handle["job_id"]]
+    assert len(stack.scripts.launched) == 1
+
+
+@pytest.mark.asyncio
 async def test_refused_admission_of_a_resume_leaves_the_run_as_it_ended(stack: WorkflowStack) -> None:
     """A resume whose job is not admitted starts no process, and the run can be resumed later."""
     handle = await _failed(stack)
@@ -1557,16 +1657,22 @@ async def test_a_start_waits_for_the_stores_writer_off_the_event_loop(stack: Wor
 @pytest.mark.asyncio
 async def test_get_workflow_reports_the_state_counts_failed_calls_and_nodes(stack: WorkflowStack) -> None:
     """One read tells the agent where the run stands and which calls failed, and `nodes` picks which calls it lists."""
-    handle = await _started(stack, title="Count things")
-    await stack.result("@0", "tool", tool_args("counter", "text", size=3))
+    handle = await _started(stack, title="Count things", max_cost_usd=2)
+    await stack.result("@0", "tool", tool_args("counter", "text", size=3), {"phase": "Count"})
     with pytest.raises(Exception, match="The counter failed"):
         await stack.result("@1", "tool", tool_args("counter", "fail"))
 
     status = json.loads(await stack.call("workflow_read", action="get", run_id=handle["run_id"]))
-    everything = json.loads(await stack.call("workflow_read", action="get", run_id=handle["run_id"], nodes="all"))
+    everything = json.loads(
+        await stack.call("workflow_read", action="get", run_id=handle["run_id"], nodes="all", include_source=True),
+    )
     failed = json.loads(await stack.call("workflow_read", action="get", run_id=handle["run_id"], nodes="failed"))
 
-    assert status.keys() == {"run_id", "title", "status", "attempt", "counts", "usage", "waiting", "failed", "nodes"}
+    run = stack.store.get_run(stack.run_id)
+    assert "source" not in status
+    assert status["logs"] == []
+    assert (status["started_at"], status["ended_at"]) == (run.created_at, None)
+    assert (status["max_cost_usd"], status["runtime_seconds_left"]) == (2, run.runtime_seconds_left)
     assert (status["title"], status["status"], status["attempt"]) == ("Count things", "running", 1)
     assert status["counts"] == {"completed": 1, "indeterminate": 1}
     assert status["waiting"] == []
@@ -1579,6 +1685,109 @@ async def test_get_workflow_reports_the_state_counts_failed_calls_and_nodes(stac
         ("n2", "tool", "indeterminate"),
     ]
     assert [node["id"] for node in failed["nodes"]] == ["n2"]
+    assert everything["source"] == SCRIPT
+    first = everything["nodes"][0]
+    assert (first["attempt"], first["generation"], first["cached"], first["phase"], first["preview"]) == (
+        1,
+        1,
+        False,
+        "Count",
+        "xxx",
+    )
+
+
+@pytest.mark.asyncio
+async def test_get_returns_only_the_current_attempts_log_tail(stack: WorkflowStack) -> None:
+    """Script log lines and engine warnings are readable, even on a resumed run with prior logs."""
+    handle = await _started(stack)
+    run = stack.store.get_run(stack.run_id)
+    stack.store.append_log(run.run_id, run.epoch, "First attempt")
+    await stack.result("@0", "tool", tool_args("counter", "text", size=3))
+    await stack.finish_attempt(result="done")
+    await _ended_job(stack, handle["job_id"])
+
+    resumed = json.loads(await stack.call("workflow_write", action="resume", run_id=run.run_id))
+    await stack.until(lambda: stack.store.get_run(run.run_id).attempt == 2)
+    run = stack.store.get_run(run.run_id)
+    status = json.loads(await stack.call("workflow_read", action="get", run_id=run.run_id))
+    assert status["logs"] == []
+    for index in range(24):
+        stack.store.append_log(run.run_id, run.epoch, f"Progress {index}")
+    await stack.result("@0", "tool", tool_args("counter", "text", size=4))
+    await stack.finish_attempt(result="done again")
+    await _ended_job(stack, resumed["job_id"])
+
+    status = json.loads(await stack.call("workflow_read", action="get", run_id=run.run_id))
+    assert status["logs"][:-1] == [f"Progress {index}" for index in range(5, 24)]
+    assert status["logs"][-1].startswith("Call n1 changed between attempts without a script edit.")
+    assert status["ended_at"] == stack.store.get_run(run.run_id).finished_at
+
+
+@pytest.mark.asyncio
+async def test_node_inspection_returns_request_result_and_error(stack: WorkflowStack) -> None:
+    """Inspect completed and indeterminate nodes by display ID, with a bounded result for long output."""
+    await _started(stack)
+    asked = tool_args("counter", "text", size=3)
+    await stack.result("@0", "tool", asked, {"phase": "Count"})
+    with pytest.raises(NodeFailed, match="The counter failed"):
+        await stack.result("@1", "tool", tool_args("counter", "fail"))
+    await stack.result("@2", "tool", tool_args("counter", "text", size=20_000, note="q" * 20_000))
+
+    node = partial(stack.call, "workflow_read", action="node", run_id=stack.run_id)
+    completed = json.loads(await node(node_id="n1"))
+    assert (completed["id"], completed["kind"], completed["state"], completed["phase"]) == (
+        "n1",
+        "tool",
+        "completed",
+        "Count",
+    )
+    assert (completed["attempt"], completed["generation"], completed["cached"]) == (1, 1, False)
+    assert (completed["request"], completed["result"], completed["links"]) == (asked, "xxx", {})
+    failed = json.loads(await node(node_id="n2"))
+    assert failed["state"] == failed["error"]["kind"] == "indeterminate"
+    assert "The counter failed" in failed["error"]["message"]
+    assert failed["request"] == tool_args("counter", "fail")
+    large = json.loads(await node(node_id="n3"))
+    assert large["result"].startswith("xxx")
+    assert large["request"].startswith('{"toolkit":"counter"')
+    for preview in (large["request"], large["result"]):
+        assert preview.endswith("... [truncated]")
+        assert len(preview) == 8_192
+    with pytest.raises(CallFailed, match="has no call n4"):
+        await node(node_id="n4")
+
+
+@pytest.mark.asyncio
+async def test_node_inspection_clips_long_error_messages_without_losing_the_kind(stack: WorkflowStack) -> None:
+    """The error kind survives while the owner's inspection gets a bounded message."""
+    await _started(stack)
+    receipt = await stack.submit("@0", "error", {"type": "ValueError", "message": "x" * 20_000})
+
+    result = json.loads(await stack.call("workflow_read", action="node", run_id=stack.run_id, node_id=receipt.id))
+
+    assert result["state"] == "failed"
+    error = result["error"]
+    assert error["kind"] == "error"
+    assert error["message"].startswith("ValueError: xxx")
+    assert error["message"].endswith("... [truncated]")
+    assert len(error["message"]) == 8_192
+
+
+@pytest.mark.asyncio
+async def test_node_inspection_preserves_null_when_there_is_no_inline_preview(stack: WorkflowStack) -> None:
+    """A file-backed result with no stored preview remains null, without opening the file."""
+    await _started(stack)
+    await stack.result("@0", "tool", tool_args("counter", "text", size=3))
+    with stack.store.write_transaction() as connection:
+        connection.execute(
+            "UPDATE workflow_nodes SET result_json = 'null', result_file = 'result.json' WHERE run_id = ? AND seq = 1",
+            (stack.run_id,),
+        )
+
+    text = await stack.call("workflow_read", action="node", run_id=stack.run_id, node_id="n1")
+
+    assert json.loads(text)["result"] is None
+    assert text.startswith('{\n  "id": "n1",')
 
 
 @pytest.mark.usefixtures("enforce_turn_authorization")
@@ -1611,59 +1820,11 @@ def test_a_workflow_job_is_granted_while_the_agent_has_the_toolkit_and_the_reque
     assert coordinator._grant(job) == "denied"
 
 
-_OFFERED_DESCRIPTION = """\
-Start, cancel, resume, or save durable background Python workflows (parallel agent/tool fan-out, verification loops, cost caps, resumable runs). Use `workflow_read(action="list"|"get")` to list runs/saved workflows or inspect run status.
-
-Actions (only pass parameters for the chosen action):
-- `start`: run a workflow. Pass exactly one of `source` (inline Python), `path` (workspace file), or `name` (saved `workflows/<name>.py`). Optional: `args` (JSON dict for `main(args)`), `title` (3-6 words), `max_concurrent` (default 16), `resource_profile`, `max_cost_usd`.
-- `cancel`: stop a run and its agents (`run_id`; finished calls stay saved for `resume`).
-- `resume`: continue a stopped/failed run or rerun a finished one (`run_id`; optional `source` or `path` to edit script, `rerun=["n4"]` to re-run saved/indeterminate calls, higher `max_cost_usd`).
-- `save`: save a run's script as `workflows/<name>.py` for `action="start", name=...` (`run_id`, `name` 1-64 lowercase `[a-z0-9_-]`; optional one-line `description`). Saved files self-document via docstring line 1 and optional `ARGS = {"arg": "meaning"}`.
-
-Script authoring (`action="start"`):
-Define `def main(args):` returning the final report (str or JSON); MindRoom calls `main`—do not call it yourself.
-
-    from mindroom.workflow import (agent, foreach, parallel, spawn, ask_user, shell, tool, phase, log,
-                                   run, send, inbox, state, now, random, PartialFailure)
-    def main(args):
-        phase("Research")
-        try: notes = foreach(args["topics"], lambda t: agent(f"Research {t}. Cite sources."))
-        except PartialFailure as e: notes = e.ok  # or leave uncaught to fail run
-        draft = agent("Write report:\\n\\n" + "\\n\\n".join(notes))
-        for _ in range(3):
-            chk = agent("List factual issues:\\n\\n" + draft, schema={"type": "object", "required": ["problems"],
-                        "properties": {"problems": {"type": "array", "items": {"type": "string"}}}})
-            if not chk["problems"]: break
-            draft = agent(f"Fix: {chk['problems']}\\n\\n{draft}")
-        return draft
-    # Multi-turn loop: dev, rev = spawn("dev"), spawn("rev", system="Review diffs. Reply APPROVE or list issues.")
-    #   tests, r = shell(cmd), rev.ask("Review `git diff main`."); dev.ask(f"Fix:\\n{tests.output}\\n{r}")
-    # Peers: parallel([lambda: agent("Propose API to 'fe' via send_peer_message; poll read_peer_messages(20) x4; set_shared_state('contract', d); send DONE.", name="be"),
-    #                  lambda: agent("Poll read_peer_messages(20) x4; reply via send_peer_message; stop on DONE.", name="fe")]); return state.get("contract")
-
-SDK:
-- agent(prompt, *, schema=None, name=None, agent=None, model=None, system=None, tools=None, skills=None, knowledge=None, profile=None, minimal=False, timeout=None, output_path=None, dedicated_worker=None, resource_profile=None, sandbox=None, mount_dir=None, mount_read_only=None): fresh copy of you (all tools, no conversation memory—include full context in prompt); returns text or parsed JSON if schema (JSON Schema dict; retries up to 5 turns, then AgentError kind "schema", or "indeterminate" if a turn used tools; mutually exclusive with output_path). agent="other" runs that configured agent; name is label/peer address only. model: from Models below. system: replaces prompt; tools/skills/knowledge: subset lists (require system). profile: subagents/<profile>.md. minimal=True: cheap single-shell copy. timeout: seconds before cancel. output_path: also writes returned answer to caller workspace file. dedicated_worker=True: isolated container; resource_profile: worker size. sandbox=True (or mount_dir with optional mount_read_only=True on self-copy): isolated K8s sandbox pod with only shell/filesystem (no credentials, memory, skills, knowledge, or peer mail). Failures raise AgentError.
-- foreach(items, fn) / parallel([fn1, fn2]): run in parallel (up to max_concurrent), returning ordered results (use foreach over items, not lambda lists; may nest). On any failure, waits for siblings then raises PartialFailure (.ok, .results, .errors; uncaught fails run).
-- s = spawn(name, **agent_opts): stateful session; s.ask(message, *, schema=None, timeout=None) continues it (concurrent asks on one session fail; run two sessions via parallel).
-- ask_user(question, options=None): asks user in thread (option buttons or free text); only this branch waits while parallel branches continue.
-- shell(command, *, timeout=3600, tail=2000, cached=True, worker=None, resource_profile=None, sandbox=None, mount_dir=None, mount_read_only=None) -> .ok, .exit_code, .output (last 50 KiB max; redirect to file for more; worker= reuses a run-scoped K8s pod, sandbox=True/mount_dir= without worker= runs an ephemeral sandbox pod). tool(toolkit, function, **arguments) calls any other tool of yours.
-- phase(title) groups calls; log(text) emits progress; run(name, args) runs a nested saved workflow.
-- Peers & shared state: every unsandboxed workflow agent automatically has send_peer_message(to, text), read_peer_messages(wait_seconds=0), list_peers(), get_shared_state(key=None), set_shared_state(key, value), ask_user(question, options=None). Address by name, "*" (all unfinished agents), or "script"; tell agents in prompts whom to message. Unread-only cursor: read_peer_messages/inbox return {messages: [{from, text, sent_at}], note?}; waiting frees slot until mail or timeout ("No message arrived within <N> s.")—prefer short bounded loops (10-30s x N rounds); mail to unstarted peers is queued. Script uses send(to, text), inbox(wait_seconds=0), state.get(key, default=None) (returns value directly), state.set(key, value). set_shared_state/state.set accept raw JSON values (don't json.dumps), last-write-wins (one writer/key); get_shared_state(key) returns {key, found, value} (or full dict if omitted).
-
-Durability & execution:
-- Every agent/tool/shell result is persisted; Python glue re-runs on resume—do all writes (files/git/HTTP) via shell(), tool(), or agent(), never plain Python. Use SDK now()/random() in prompts. Pass cached=False to shell()/tool() to re-run external checks on every resume.
-- `action="resume"` reuses saved calls up to the first change (and unchanged foreach/parallel items), rerunning changed calls and everything after. Only proven-unstarted calls auto-retry; calls that may have written (raised tool, agent with tool calls) end indeterminate—check effects, then pass in `rerun`.
-- `action="start"` returns `{run_id, job_id, status, title}` immediately (delivers full report on finish; top-level calls require `background_tool_jobs.enabled: true`, while nested calls wait inline; reports with failed calls note it on line 1). `workflow_read(action="get")` shows calls and `cost_usd`/`attempt_cost_usd`. Uncapped unless `max_cost_usd` is set (stops starting calls at limit, finishes running ones, ends interrupted—resume with higher `max_cost_usd`). Agents needing approval wait for user without failing.
-
-Models: haiku, opus (add an effort as in opus@high).
-Agents you can run with agent=: helper, roommate."""
-
-
-def test_description_teaches_what_this_release_runs_and_lists_the_configured_models(stack: WorkflowStack) -> None:
-    """The offered description names all actions, SDK calls, how the report arrives, the models, and the agents.
-
-    The agents are those the owner may delegate to and those configured for the room, without the owner itself.
-    """
+@pytest.mark.asyncio
+async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_and_scripts(
+    stack: WorkflowStack,
+) -> None:
+    """The manual and deployment inventory are on demand and do not appear in either offered schema."""
     config, room_id = stack.context.config, stack.context.room_id
     config.agents["watcher"].delegate_to = ["helper"]
     config.agents |= {
@@ -1681,15 +1842,53 @@ def test_description_teaches_what_this_release_runs_and_lists_the_configured_mod
     write_description = functions["workflow_write"].description or ""
     read_description = functions["workflow_read"].description or ""
 
-    assert write_description == _OFFERED_DESCRIPTION
-    assert "Agents you can run" not in WorkflowTools(config)._write_description
-    assert "Models:" not in read_description
-    assert "SDK:" not in read_description
+    workspace = stack.context.agent_workspace_root(create=True)
+    (workspace / "workflows").mkdir()
+    (workspace / "workflows" / "daily.py").write_text(
+        '"""Daily report."""\nARGS = {"topic": "Report topic"}\n' + SCRIPT,
+        encoding="utf-8",
+    )
+    guide = await stack.call("workflow_read", action="help")
+
+    assert 'workflow_read(action="help")' in write_description
+    assert all(action in write_description for action in ("`start`", "`resume`", "`cancel`", "`save`"))
+    assert "SDK:" not in write_description + read_description
+    assert "Models:" not in write_description + read_description
+    assert all(
+        f"{name}(" in guide
+        for name in (
+            "agent",
+            "spawn",
+            "foreach",
+            "parallel",
+            "ask_user",
+            "shell",
+            "tool",
+            "phase",
+            "log",
+            "run",
+            "send",
+            "inbox",
+            "state.get",
+            "state.set",
+            "now",
+            "random",
+        )
+    )
+    assert "workdir=None" in guide
+    assert "[a-z0-9][a-z0-9_-]{0,63}" in guide
+    assert "3-6 word" in guide
+    assert "Models: haiku, opus (add an effort as in opus@high)." in guide
+    assert "Agents you can run with agent=: helper, roommate." in guide
+    assert "elsewhere" not in guide
+    assert all(value in guide for value in ("daily", "Daily report.", "Report topic"))
     assert set(functions["workflow_read"].parameters["properties"]) == {
         "action",
         "run_id",
         "nodes",
         "messages",
+        "node_id",
+        "include_source",
     }
     assert functions["workflow_read"].parameters["required"] == ["action"]
     assert set(functions["workflow_write"].parameters["properties"]) == {
@@ -1715,14 +1914,15 @@ def test_offered_workflow_description_example_is_valid_python(stack: WorkflowSta
     functions = {function.name: function for function in adapt_toolkit(toolkit, key="workflow").functions}
     description = functions["workflow_write"].description or ""
     start = description.index("    from mindroom.workflow import ")
-    end = description.index("\n\nSDK:", start)
+    end = description.index("\n\nMindRoom calls `main(args)` synchronously and accepts a text or JSON report.", start)
     example = textwrap.dedent(description[start:end])
 
     tree = ast.parse(example)
     assert any(isinstance(node, ast.FunctionDef) and node.name == "main" for node in tree.body)
 
 
-def test_the_registered_toolkit_takes_its_limits_from_the_agents_tool_entry(stack: WorkflowStack) -> None:
+@pytest.mark.asyncio
+async def test_the_registered_toolkit_takes_its_limits_from_the_agents_tool_entry(stack: WorkflowStack) -> None:
     """An agent's `workflow` entry sets the limits, and `workflow_read` can write its answer to a workspace file."""
     context = stack.context
     toolkit = get_tool_by_name(
@@ -1738,7 +1938,7 @@ def test_the_registered_toolkit_takes_its_limits_from_the_agents_tool_entry(stac
 
     assert isinstance(toolkit, WorkflowTools)
     assert toolkit.limits == WorkflowLimits(max_concurrent_runs=2, max_runtime_hours=0)
-    assert "Models: default." in (functions["workflow_write"].description or "")
+    assert "Models: default." in await toolkit.workflow_read(action="help")
     assert "mindroom_output_path" in functions["workflow_read"].parameters["properties"]
     assert "mindroom_output_path" not in functions["workflow_write"].parameters["properties"]
     assert functions["workflow_read"].offer_background_after is False
@@ -1759,6 +1959,8 @@ def test_workflow_toolkit_offers_expected_functions(stack: WorkflowStack) -> Non
     ("fn_name", "kwargs", "expected_error"),
     [
         ("workflow_read", {"action": "get"}, "`run_id` is required for action='get'."),
+        ("workflow_read", {"action": "node", "run_id": "wf-1"}, "`node_id` is required for action='node'."),
+        ("workflow_read", {"action": "help", "include_source": True}, "cannot be used with action='help'."),
         ("workflow_write", {"action": "cancel"}, "`run_id` is required for action='cancel'."),
         ("workflow_write", {"action": "resume"}, "`run_id` is required for action='resume'."),
         ("workflow_write", {"action": "save", "run_id": "wf-1"}, "`name` is required for action='save'."),

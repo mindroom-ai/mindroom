@@ -1097,7 +1097,7 @@ async def test_blind_authoring_harness_smoke_without_live_models(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Astra blocker: blind_authoring loads real config, uses adapted workflow description, markers, ended_run, and checks peer exchange."""
+    """The harness gives authors the workflow help and checks their scripts for peer exchange."""
     slot_dir = tmp_path / "slot-9"
     storage_dir = slot_dir / "storage"
     (storage_dir / "agents" / "helper" / "workspace").mkdir(parents=True)
@@ -1132,15 +1132,15 @@ agents:
         directory=slot_dir,
     )
 
-    config, runtime_paths, description = blind_authoring._build_start_workflow_description(deployment)
-    assert "send(to, text)" in description
-    assert "read_peer_messages" in description
-    assert "Models: default." in description
-    assert "Agents you can run with agent=: deckhand." in description
+    config, runtime_paths, guide = await blind_authoring._load_authoring_guide(deployment)
+    assert "send(to, text)" in guide
+    assert "read_peer_messages" in guide
+    assert "Models: default." in guide
+    assert "Agents you can run with agent=: deckhand." in guide
 
     class _FakeProvider:
         async def stream(self, request: ModelRequest) -> AsyncIterator[TurnCompleted]:
-            assert "workflow" in str(request.messages[-1].content)
+            assert guide in str(request.messages[-1].content)
             yield TurnCompleted(
                 message=Message(
                     role="assistant",
@@ -1150,7 +1150,7 @@ agents:
 
     monkeypatch.setattr(blind_authoring, "build_model_provider", lambda *_a, **_kw: _FakeProvider())
     negotiate = next(t for t in blind_authoring.TASKS if t.name == "negotiate")
-    script = await blind_authoring._author_script(config, runtime_paths, description, "default", negotiate)
+    script = await blind_authoring._author_script(config, runtime_paths, guide, "default", negotiate)
     assert script.startswith("from mindroom.workflow import agent")
 
     # Exercise _start_with_args with a real SQLite store containing the marked source + peer messages + contract state.
