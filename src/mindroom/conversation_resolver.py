@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from mindroom.attachments.storage import parse_attachment_ids_from_event_source
-from mindroom.constants import AI_RUN_METADATA_KEY, SKIP_MENTIONS_KEY
+from mindroom.constants import SKIP_MENTIONS_KEY
 from mindroom.dispatch_source import (
     ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND,
     SILENT_SCHEDULE_SOURCE_KIND,
@@ -433,10 +432,7 @@ class ConversationResolver:
 
     async def projected_message_run_id(self, room_id: str, event_id: str) -> str | None:
         """Read a logical message's current run ID from this principal's projection only."""
-        content = await self.deps.conversation_reader.store.visible_message_content(room_id=room_id, event_id=event_id)
-        metadata = content.get(AI_RUN_METADATA_KEY) if isinstance(content, Mapping) else None
-        run_id = metadata.get("run_id") if isinstance(metadata, dict) else None
-        return run_id if isinstance(run_id, str) and run_id else None
+        return await self.deps.conversation_reader.store.visible_ai_run_id(room_id=room_id, event_id=event_id)
 
     def _thread_membership_access(
         self,

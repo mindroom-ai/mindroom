@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.matrix_identifiers import has_agent_username
 from mindroom.tool_system.events import tool_markers_in_text
 
@@ -27,8 +28,6 @@ from .models import (
 from .projection import decode_content
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from .backend import Row, Transaction
 
 _PAGE_COLUMNS = """
@@ -109,14 +108,14 @@ _ROOM_CURSOR_CLAUSE = " AND (created_ts, logical_event_id) > (?, ?)"
 _ROOM_UNTIL_CLAUSE = " AND created_ts <= ?"
 
 
-def visible_message_content(
+def visible_ai_run_id(
     transaction: Transaction,
     principal_id: str,
     *,
     room_id: str,
     event_id: str,
-) -> Mapping[str, object] | None:
-    """Read the current visible revision by logical event ID, omitting rows awaiting refetch."""
+) -> str | None:
+    """Read a run identifier from the current visible revision, not from a row awaiting refetch."""
     row = transaction.fetchone(
         """
         SELECT content_json FROM visible_messages
@@ -124,7 +123,9 @@ def visible_message_content(
         """,
         (principal_id, room_id, event_id),
     )
-    return None if row is None else decode_content(row["content_json"])
+    metadata = None if row is None else decode_content(row["content_json"]).get(AI_RUN_METADATA_KEY)
+    run_id = metadata.get("run_id") if isinstance(metadata, dict) else None
+    return run_id if isinstance(run_id, str) and run_id else None
 
 
 def read_conversation(

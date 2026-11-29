@@ -63,49 +63,41 @@ async def _admit(store: PrincipalStore, event: nio.Event, *, project: bool = Tru
     )
 
 
+_CONTENT = {"msgtype": "m.text", "body": "Reply", AI_RUN_METADATA_KEY: {"version": 1, "run_id": "initial-run"}}
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("sender", "state", "expected"),
-    [
-        pytest.param(_OWNER, "visible", "initial-run", id="own"),
-        pytest.param(_PEER, "visible", "initial-run", id="peer"),
-        pytest.param(_OWNER, "edited", "edited-run", id="current-edit"),
-        pytest.param(_PEER, "miss", None, id="other-principal-only"),
-        pytest.param(_OWNER, "redacted", None, id="redacted-message"),
-        pytest.param(_PEER, "edit-redacted", None, id="redacted-edit-awaits-refetch"),
-    ],
-)
+async def test_run_id_is_local_to_the_principal_and_current_revision(journal_store: EventJournalStore) -> None:
+    """A peer can project the message independently; an edit or redaction changes the read."""
+    owner = journal_store.principal(journal_principal_id("test", _OWNER))
+    peer = journal_store.principal(journal_principal_id("peer", _PEER))
+    target = {"room_id": _ROOM, "event_id": _TARGET}
+    original = _event(_TARGET, _OWNER, _CONTENT)
+    await _admit(owner, original)
+    await _admit(peer, original, project=False)
+    assert await owner.visible_ai_run_id(**target) == "initial-run"
+    assert await peer.visible_ai_run_id(**target) is None
+
+    edit = {
+        **_CONTENT,
+        "m.relates_to": {"rel_type": "m.replace", "event_id": _TARGET},
+        "m.new_content": {**_CONTENT, AI_RUN_METADATA_KEY: {"version": 1, "run_id": "edited-run"}},
+    }
+    await _admit(owner, _event("$edit", _OWNER, edit, origin_server_ts=2))
+    assert await owner.visible_ai_run_id(**target) == "edited-run"
+    for redacts in ("$edit", _TARGET):
+        await _admit(owner, _event(f"$redact-{redacts[1:]}", _OWNER, {}, type="m.room.redaction", redacts=redacts))
+        assert await owner.visible_ai_run_id(**target) is None
+
+
+@pytest.mark.asyncio
 async def test_reaction_hook_resolves_run_id_without_matrix_reads(
     journal_store: EventJournalStore,
     tmp_path: Path,
-    sender: str,
-    state: str,
-    expected: str | None,
 ) -> None:
-    """Read the current visible revision, not a journal payload, another principal, or a stale revision."""
+    """The dispatcher uses the local projection, even for another sender's message."""
     principal = journal_store.principal(journal_principal_id("test", _OWNER))
-    content = {
-        "msgtype": "m.text",
-        "body": "Reply",
-        "m.relates_to": {"rel_type": "m.thread", "event_id": _THREAD},
-        AI_RUN_METADATA_KEY: {"version": 1, "run_id": "initial-run"},
-    }
-    original = _event(_TARGET, sender, content)
-    # A journal admission alone does not make its content visible.
-    await _admit(principal, original, project=state != "miss")
-    if state == "miss":
-        await _admit(journal_store.principal(journal_principal_id("peer", _PEER)), original)
-    if state in {"edited", "edit-redacted"}:
-        edit = {
-            **content,
-            "m.relates_to": {"rel_type": "m.replace", "event_id": _TARGET},
-            "m.new_content": {**content, AI_RUN_METADATA_KEY: {"version": 1, "run_id": "edited-run"}},
-        }
-        await _admit(principal, _event("$edit", sender, edit, origin_server_ts=2))
-    if state in {"redacted", "edit-redacted"}:
-        redacts = "$edit" if state == "edit-redacted" else _TARGET
-        await _admit(principal, _event("$redaction", sender, {}, type="m.room.redaction", redacts=redacts))
-
+    await _admit(principal, _event(_TARGET, _PEER, _CONTENT))
     paths = test_runtime_paths(tmp_path)
     config = bind_runtime_paths(Config(agents={"test": AgentConfig(display_name="Test")}), paths)
     client = AsyncMock(spec=nio.AsyncClient, user_id=_OWNER)
@@ -154,5 +146,5 @@ async def test_reaction_hook_resolves_run_id_without_matrix_reads(
         return_value=_THREAD,
     ):
         await dispatcher._emit_reaction_hooks(_ROOM, reaction)
-    assert seen == [(_THREAD, expected)]
+    assert seen == [(_THREAD, "initial-run")]
     assert not client.mock_calls
