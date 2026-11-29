@@ -115,6 +115,7 @@ class EndRun:
 type RequestDecision = SendRequest | EndRun
 type BeforeRequestHook = Callable[[LoopState], Awaitable[RequestDecision]]
 type AfterTurnHook = Callable[[LoopState, ModelRequest, Message], Awaitable[None]]
+type ContinueAfterTextHook = Callable[[LoopState, bool], bool]
 type RewriteToolCalls = Callable[[list[dict[str, Any]], Mapping[str, ToolFunction]], list[dict[str, Any]]]
 type AnswerToolCalls = Callable[[Sequence[Message], StopReason | None], list[Message] | None]
 type BeforeDispatchHook = Callable[[LoopState, Sequence[PlannedCall]], Awaitable[None]]
@@ -133,6 +134,8 @@ class LoopHooks:
     - ``after_turn``: awaited in order with the loop state (whose messages end with the accepted assistant message),
       the request that produced it, and that message, immediately after each completed model turn is accepted and
       before tool calls or loop exit (native compaction observer hooks).
+    - ``continue_after_text``: called after a turn without tool calls with the state and whether another request
+      fits the cap; a hook returning true keeps the loop running.
     - ``answer_tool_calls``: sees the live messages, which end with an assistant message that requests tools,
       together with the turn's stop reason; when it returns result messages, one per call in call order, they answer
       the batch in place of running it, and each call is recorded and announced as a failed call (the output-limit
@@ -161,6 +164,7 @@ class LoopHooks:
 
     before_request: tuple[BeforeRequestHook, ...] = ()
     after_turn: tuple[AfterTurnHook, ...] = ()
+    continue_after_text: tuple[ContinueAfterTextHook, ...] = ()
     answer_tool_calls: AnswerToolCalls | None = None
     rewrite_tool_calls: RewriteToolCalls | None = None
     before_dispatch: BeforeDispatchHook | None = None
@@ -195,7 +199,7 @@ class _Progress:
     stopped: bool = False
 
 
-async def run_model_loop(
+async def run_model_loop(  # noqa: C901
     model: ModelProvider,
     messages: list[Message],
     tools: PreparedTools,
@@ -277,7 +281,10 @@ async def run_model_loop(
         _notify_usage_updated(hooks, state)
         await _after_turn(hooks, state, request, message)
         if not message.tool_calls:
-            break
+            can_request = max_requests is None or state.request_index < max_requests
+            if not any(hook(state, can_request) for hook in hooks.continue_after_text):
+                break
+            continue
         batch_events = _run_tool_batch(message, turn.stop_reason, state, progress, hooks, max_tool_calls_per_turn)
         # A batch yields while some of its calls still run, so a consumer that closes the run closes the batch too,
         # which stops those calls before the run stores its record.
@@ -797,6 +804,7 @@ __all__ = [
     "AnswerToolCalls",
     "BeforeDispatchHook",
     "BeforeRequestHook",
+    "ContinueAfterTextHook",
     "EndRun",
     "LoopEndHook",
     "LoopEnded",

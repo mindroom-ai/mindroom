@@ -220,6 +220,7 @@ Matrix sync callback
 | `event_journal/tool_jobs.py` | Background tool job snapshots and outcome payloads, written only by the runtime generation that owns them |
 | `tool_jobs/runtime.py` | Accepted execution ownership, what a job runs and how it is known, durable outcomes, scoped discovery, and result claims |
 | `delegation/background.py` | A subagent call's job: the child it is known by, its saved snapshot, its outcome, and its cleanup inside the generic execution owner |
+| `delegation/steering.py` | Parent-owned in-process mailbox for updates to a running managed subagent turn |
 | `delegation/job_approvals.py` | A child's approval requests, asked through the cards of the job that runs it |
 | `tool_jobs/instances.py` | One per-storage-root instance: startup-pinned setting and published runtime |
 | `tool_jobs/settings.py` | Startup-pinned feature and toolkit exclusion settings |

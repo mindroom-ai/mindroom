@@ -47,7 +47,7 @@ from mindroom.delegation.personas import (
     persona_tool_policy,
     require_built_persona_tools,
 )
-from mindroom.delegation.state import is_delegation_function
+from mindroom.delegation.state import is_delegate_toolkit_function, is_delegation_function
 from mindroom.desktop.credentials import has_ready_self_service_desktop
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
@@ -1045,7 +1045,7 @@ def _is_schedulable_gated_function(function: ToolFunction) -> bool:
     return (
         function.toolkit not in {None, "scheduler"}
         and function.registered_toolkit != "scheduler"
-        and not is_delegation_function(function)
+        and not is_delegate_toolkit_function(function)
         and not function.controls_run
         and not function.require_explicit_approval
         and function.gate is not None

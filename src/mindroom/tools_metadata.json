@@ -8108,14 +8108,15 @@
       "consumes_workspace_paths": false,
       "default_execution_target": "primary",
       "dependencies": [],
-      "description": "Start allowed subagents, continue their conversations, and return their results",
+      "description": "Start, steer, and continue allowed subagents",
       "display_name": "Subagents",
       "docs_url": "https://docs.mindroom.chat/tools/agent-orchestration/#delegate",
       "executes_code": false,
       "file_access": "none",
       "function_names": [
         "run_subagent",
-        "continue_subagent"
+        "continue_subagent",
+        "steer_subagent"
       ],
       "helper_text": null,
       "icon": "Users",
