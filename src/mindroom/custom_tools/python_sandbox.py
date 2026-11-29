@@ -10,6 +10,7 @@ import sys
 import sysconfig
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from importlib import metadata as importlib_metadata
 from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -52,8 +53,17 @@ def _sandbox_slots() -> asyncio.Semaphore:
     return slots
 
 
-def _resolve_monty_binary() -> Path:
-    name = "monty.exe" if sys.platform == "win32" else "monty"
+def _monty_binary_candidates(name: str) -> Iterator[Path]:
+    # The selected runtime distribution can live outside the worker's virtualenv.
+    try:
+        runtime = importlib_metadata.distribution("pydantic-monty-runtime")
+    except importlib_metadata.PackageNotFoundError:
+        pass
+    else:
+        for entry in runtime.files or ():
+            if entry.name == name:
+                yield Path(str(runtime.locate_file(entry))).absolute()
+
     directories: list[Path] = []
     if executable := sys.executable:
         directories.append(Path(executable).absolute().parent)
@@ -65,8 +75,12 @@ def _resolve_monty_binary() -> Path:
     # A symlinked base interpreter is only a fallback; prefer the active install's worker.
     if executable:
         directories.append(Path(executable).resolve().parent)
-    for directory in dict.fromkeys(directories):
-        candidate = directory / name
+    yield from (directory / name for directory in dict.fromkeys(directories))
+
+
+def _resolve_monty_binary() -> Path:
+    name = "monty.exe" if sys.platform == "win32" else "monty"
+    for candidate in _monty_binary_candidates(name):
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
     raise FileNotFoundError(_MISSING_BINARY_ERROR)
@@ -233,14 +247,18 @@ class PythonSandboxTools(Toolkit):
         try:
             import pydantic_monty as monty  # noqa: PLC0415 - optional extra
         except ImportError:
-            return self._error("Python Sandbox requires the python_sandbox optional extra.")
+            return self._error(
+                "Python Sandbox requires the python_sandbox optional extra.",
+                counts_as_tool_failure=True,
+            )
 
         collector = monty.CollectString(max_bytes=self.max_output_bytes)
+        counts_as_tool_failure = False
         try:
             try:
                 binary_path = _resolve_monty_binary()
             except FileNotFoundError:
-                return self._error(_MISSING_BINARY_ERROR)
+                return self._error(_MISSING_BINARY_ERROR, counts_as_tool_failure=True)
             async with (
                 asyncio.timeout(effective_timeout + 6.0),
                 _sandbox_slots(),
@@ -282,14 +300,16 @@ class PythonSandboxTools(Toolkit):
             )
         except monty.MontyCrashedError as exc:
             error = _TIMEOUT_ERROR if exc.timed_out else _WORKER_ERROR
+            counts_as_tool_failure = not exc.timed_out
         except TimeoutError:
             error = _TIMEOUT_ERROR
         except (monty.MontyError, OSError, RuntimeError, ValueError):
             # Pool startup and protocol errors may contain host executable or /proc paths.
             error = _WORKER_ERROR
+            counts_as_tool_failure = True
         else:
             return self._output(collector.output, value)
-        return self._error(error, collector.output)
+        return self._error(error, collector.output, counts_as_tool_failure=counts_as_tool_failure)
 
     def _output(self, stdout: str, value: object) -> str:
         if value is None:
@@ -300,9 +320,13 @@ class PythonSandboxTools(Toolkit):
         limit = min(self.max_output_bytes, len(prefix.encode("utf-8")) + _MAX_REPR_BYTES)
         return _bounded_text(chain((prefix,), _repr_parts(value)), limit)
 
-    def _error(self, message: str, stdout: str = "") -> ToolOutcome:
+    def _error(self, message: str, stdout: str = "", *, counts_as_tool_failure: bool = False) -> ToolOutcome:
         parts = (message,)
         if stdout:
             message = _bounded_text(parts, self.max_output_bytes // 2)
             parts = (message, "\n\nPartial output:\n", stdout)
-        return ToolOutcome(content=_bounded_text(parts, self.max_output_bytes), is_error=True)
+        return ToolOutcome(
+            content=_bounded_text(parts, self.max_output_bytes),
+            is_error=True,
+            counts_as_tool_failure=counts_as_tool_failure,
+        )

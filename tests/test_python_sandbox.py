@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 import sys
+from importlib import metadata as importlib_metadata
 from pathlib import Path
 
 import pytest
@@ -55,9 +56,10 @@ def monty() -> None:
     pytest.importorskip("pydantic_monty")
 
 
-def _error(result: str | ToolOutcome) -> str:
+def _error(result: str | ToolOutcome, *, counts_as_tool_failure: bool = False) -> str:
     assert isinstance(result, ToolOutcome)
     assert result.is_error
+    assert result.counts_as_tool_failure is counts_as_tool_failure
     assert isinstance(result.content, str)
     return result.content
 
@@ -190,13 +192,60 @@ async def test_environment_is_not_shared(monkeypatch: pytest.MonkeyPatch) -> Non
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("monty")
 async def test_monty_binary_lookup_ignores_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """A real call finds Monty beside Python, even if neither PATH nor MONTY_BIN can resolve it."""
+    """A real call finds the installed Monty even if neither PATH nor MONTY_BIN can resolve it."""
     monkeypatch.setenv("MONTY_BIN", str(tmp_path / "not-monty"))
     monkeypatch.setenv("PATH", str(tmp_path / "not-on-path"))
     assert await PythonSandboxTools().python_sandbox("6 * 7") == "42"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix virtualenv script layout and executable symlinks")
+def test_binary_lookup_finds_split_venv_runtime(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Use the installed runtime's RECORD whether or not the worker has its own Monty."""
+    runtime = tmp_path / "runtime-venv"
+    packages = runtime / "lib" / "python3.13" / "site-packages"
+    dist_info = packages / "pydantic_monty_runtime-1.7.0.dist-info"
+    dist_info.mkdir(parents=True)
+    (dist_info / "METADATA").write_text("Name: pydantic-monty-runtime\nVersion: 1.7.0\n", encoding="utf-8")
+    (dist_info / "RECORD").write_text("../../../bin/monty,,\n", encoding="utf-8")
+    binary = runtime / "bin" / "monty"
+    worker_bin = tmp_path / "worker-venv" / "bin"
+    worker_python = worker_bin / "python"
+    polluted = tmp_path / "ambient-bin" / "monty"
+    executable_target = Path(sys.executable).resolve()
+    for candidate in (binary, worker_python, polluted):
+        candidate.parent.mkdir(parents=True)
+        candidate.symlink_to(executable_target)
+
+    monkeypatch.syspath_prepend(str(packages))
+    monkeypatch.setenv("PATH", str(polluted.parent))
+    monkeypatch.setenv("MONTY_BIN", str(polluted))
+    monkeypatch.setattr(sys, "executable", str(worker_python))
+    monkeypatch.setattr(sandbox_module.sysconfig, "get_path", {"scripts": str(worker_bin)}.__getitem__)
+    monkeypatch.setattr(sandbox_module.site, "ENABLE_USER_SITE", False)
+    worker_monty = worker_bin / "monty"
+    for has_worker_monty in (False, True):
+        if has_worker_monty:
+            worker_monty.symlink_to(executable_target)
+        found = sandbox_module._resolve_monty_binary()
+        assert found.parent.resolve() / found.name == binary.parent.resolve() / binary.name
+
+    binary.unlink()
+    binary.touch(mode=0o600)
+    assert sandbox_module._resolve_monty_binary() == worker_monty
+
+
+@pytest.fixture
+def no_monty_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise fallback lookup independently of whatever Monty is installed for pytest."""
+
+    def missing(name: str) -> importlib_metadata.Distribution:
+        raise importlib_metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(importlib_metadata, "distribution", missing)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix virtualenv interpreter symlink layout")
+@pytest.mark.usefixtures("no_monty_runtime")
 def test_binary_lookup_prefers_active_installation_over_base(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """A base Python symlink target cannot shadow the active interpreter or scripts' Monty."""
     active, scripts, base = (tmp_path / name for name in ("active", "scripts", "base"))
@@ -216,6 +265,7 @@ def test_binary_lookup_prefers_active_installation_over_base(monkeypatch: pytest
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix executable symlinks")
+@pytest.mark.usefixtures("no_monty_runtime")
 @pytest.mark.parametrize(
     ("in_venv", "user_site"),
     [(False, True), (True, True), (False, False)],
@@ -271,9 +321,17 @@ async def test_worker_failure_does_not_expose_host_path(
         return broken_binary
 
     monkeypatch.setattr(sandbox_module, "_resolve_monty_binary", resolve_binary)
-    result = _error(await PythonSandboxTools().python_sandbox("1"))
+    result = _error(await PythonSandboxTools().python_sandbox("1"), counts_as_tool_failure=True)
     assert ("reinstall" if binary_missing else "worker") in result
     assert broken_binary.name not in result
+
+
+@pytest.mark.asyncio
+async def test_missing_optional_dependency_counts_as_tool_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing extra is a tool failure, not an error in the snippet."""
+    monkeypatch.setitem(sys.modules, "pydantic_monty", None)
+    result = _error(await PythonSandboxTools().python_sandbox("1"), counts_as_tool_failure=True)
+    assert "optional extra" in result
 
 
 @pytest.mark.asyncio
