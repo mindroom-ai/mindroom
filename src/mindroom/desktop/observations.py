@@ -8,12 +8,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from mindroom.desktop.accessibility import MAX_RETAINED_STATES, STATE_TTL_SECONDS, AccessibilityState
-from mindroom.desktop.protocol import (
-    DESKTOP_CONTROL_ACTIONS,
-    DesktopCommand,
-    DesktopProtocolError,
-    validate_batch_steps,
-)
+from mindroom.desktop.protocol import DESKTOP_CONTROL_ACTIONS, DesktopCommand, DesktopProtocolError
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -75,9 +70,6 @@ class DesktopObservations:
 
     def resolve(self, command: DesktopCommand, *, controller_key: str = "") -> DesktopCommand:
         """Validate caller scope and map an opaque ref to its original element index."""
-        if command.action == "batch":
-            resolved_command, _ = self.resolve_batch(command, controller_key=controller_key)
-            return resolved_command
         self._prune()
         observed = self._observed_state(command, command.parameters.get("state_id"), controller_key=controller_key)
         resolved_parameters = _resolve_target_parameters(observed, command.action, command.parameters)
@@ -88,45 +80,39 @@ class DesktopObservations:
     def resolve_batch(
         self,
         command: DesktopCommand,
+        steps: list[dict[str, object]],
         *,
         controller_key: str = "",
-    ) -> tuple[DesktopCommand, tuple[ResolvedBatchStep, ...]]:
-        """Validate and resolve every step in a batch command before step 0 executes."""
+    ) -> tuple[ResolvedBatchStep, ...]:
+        """Resolve every pre-validated step in a batch command before step 0 executes."""
         self._prune()
-        steps = validate_batch_steps(command.parameters.get("steps"))
         batch_state_id = command.parameters.get("state_id")
         if batch_state_id is not None:
             self._observed_state(command, batch_state_id, controller_key=controller_key)
         resolved_steps: list[ResolvedBatchStep] = []
-        resolved_payload_steps: list[dict[str, object]] = []
         has_non_wait_step = False
         for step in steps:
             step_action = str(step["action"])
             if step_action == "wait":
-                wait_params: dict[str, object] = {"ms": step["ms"]}
-                resolved_steps.append(ResolvedBatchStep(action="wait", parameters=wait_params))
-                resolved_payload_steps.append({"action": "wait", **wait_params})
+                resolved_steps.append(ResolvedBatchStep(action="wait", parameters={"ms": step["ms"]}))
                 continue
             has_non_wait_step = True
             step_state_id = step.get("state_id", batch_state_id)
             observed = self._observed_state(command, step_state_id, controller_key=controller_key)
             assert isinstance(step_state_id, str)
             step_body = {key: value for key, value in step.items() if key not in {"action", "state_id"}}
-            resolved_body = _resolve_target_parameters(observed, step_action, step_body)
             resolved_steps.append(
                 ResolvedBatchStep(
                     action=step_action,
-                    parameters=resolved_body,
+                    parameters=_resolve_target_parameters(observed, step_action, step_body),
                     state_id=step_state_id,
                     allow_window_fallback=self.allows_window_fallback(step_state_id),
                 ),
             )
-            resolved_payload_steps.append({"action": step_action, "state_id": step_state_id, **resolved_body})
         if batch_state_id is None and not has_non_wait_step:
             msg = "Desktop observation is missing or expired; request get_app_state before acting."
             raise DesktopProtocolError(msg)
-        resolved_command = replace(command, parameters={**command.parameters, "steps": resolved_payload_steps})
-        return resolved_command, tuple(resolved_steps)
+        return tuple(resolved_steps)
 
     def allows_window_fallback(self, state_id: object) -> bool:
         """Return whether this retained returned observation should use window-level screenshot fallback."""

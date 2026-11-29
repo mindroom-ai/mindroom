@@ -22,7 +22,6 @@ from mindroom.desktop.accessibility import (
 from mindroom.desktop.command_journal import DesktopCommandJournal, controller_journal_key
 from mindroom.desktop.command_parameters import (
     reject_unexpected_parameters,
-    required_object_list_parameter,
     required_object_parameter,
     required_str_parameter,
 )
@@ -52,6 +51,7 @@ from mindroom.desktop.protocol import (
     DesktopObservationMode,
     DesktopProtocolError,
     DesktopResponse,
+    batch_duration_ms,
     desktop_observation_mode,
     desktop_settle_ms,
     event_content,
@@ -765,23 +765,13 @@ class DesktopBridge:
                 command.parameters,
                 allowed=frozenset({"app", "state_id", "steps", "observation", "settle_ms"}),
             )
-            steps = required_object_list_parameter(
-                command.parameters,
-                "steps",
-                min_items=1,
-                max_items=MAX_BATCH_STEPS,
-            )
-            validated_steps = validate_batch_steps(steps, settle_ms=settle_ms)
-            total_wait_ms = sum(cast("int", step["ms"]) for step in validated_steps if step["action"] == "wait")
-            total_delay_ms = total_wait_ms + settle_ms
+            validated_steps = validate_batch_steps(command.parameters.get("steps"), settle_ms=settle_ms)
+            total_delay_ms = batch_duration_ms(validated_steps, settle_ms=settle_ms)
             if total_delay_ms > 0 and command.expires_at_ms - round(self.clock() * 1000) <= total_delay_ms:
-                msg = "Desktop batch wait and settle duration exceeds the remaining command lifetime."
+                msg = "Desktop batch wait/drag and settle duration exceeds the remaining command lifetime."
                 raise DesktopProtocolError(msg)
-            resolved, batch_steps = self._observations.resolve_batch(
-                replace(command, parameters={**command.parameters, "steps": validated_steps}),
-                controller_key=controller_key,
-            )
-            return _PreparedCommand(resolved, mode, settle_ms, batch_steps=batch_steps)
+            batch_steps = self._observations.resolve_batch(command, validated_steps, controller_key=controller_key)
+            return _PreparedCommand(command, mode, settle_ms, batch_steps=batch_steps)
         if "state_id" in command.parameters:
             resolved = self._observations.resolve(command, controller_key=controller_key)
             allow_window_fallback = self._observations.allows_window_fallback(resolved.parameters["state_id"])
@@ -927,16 +917,15 @@ class DesktopBridge:
         if refused is not None:
             return refused
         if round(self.clock() * 1000) >= command.expires_at_ms:
-            warning = _combine_warning(
-                execution.result.get("warning"),
-                (
+            warning = _follow_up_warning(
+                execution.result,
+                partial=(
                     "The command expired before a follow-up observation could be taken; "
                     "request get_app_state before deciding the next step."
-                    if execution.result.get("action_outcome") == "partial"
-                    else (
-                        "The desktop action completed, but the command expired before a follow-up observation could be "
-                        "taken; do not repeat the action automatically. Request get_app_state before deciding the next step."
-                    )
+                ),
+                completed=(
+                    "The desktop action completed, but the command expired before a follow-up observation could be "
+                    "taken; do not repeat the action automatically. Request get_app_state before deciding the next step."
                 ),
             )
             return self._finalize_app_response(
@@ -958,16 +947,15 @@ class DesktopBridge:
                 request_id=command.request_id,
                 action=command.action,
             )
-            warning = _combine_warning(
-                execution.result.get("warning"),
-                (
+            warning = _follow_up_warning(
+                execution.result,
+                partial=(
                     "Fresh app state could not be read after the failure; "
                     "request get_app_state before deciding the next step."
-                    if execution.result.get("action_outcome") == "partial"
-                    else (
-                        "The desktop action completed, but fresh app state could not be read; do not repeat the action "
-                        "automatically. Request get_app_state before deciding the next step."
-                    )
+                ),
+                completed=(
+                    "The desktop action completed, but fresh app state could not be read; do not repeat the action "
+                    "automatically. Request get_app_state before deciding the next step."
                 ),
             )
             return success_response(
@@ -1282,6 +1270,7 @@ class DesktopBridge:
                         command,
                         app_id=app_id,
                         completed_steps=completed_steps,
+                        had_side_effect=prior_mutated,
                         total_steps=total_steps,
                         failed_index=index,
                         failed_action=step.action,
@@ -1312,6 +1301,7 @@ class DesktopBridge:
                         command,
                         app_id=app_id,
                         completed_steps=completed_steps,
+                        had_side_effect=prior_mutated,
                         total_steps=total_steps,
                         failed_index=index,
                         failed_action=step.action,
@@ -1360,8 +1350,13 @@ class DesktopBridge:
         now_ms = round(self.clock() * 1000)
         if now_ms >= command.expires_at_ms:
             return "Desktop command expired before local execution."
-        if step.action == "wait" and now_ms + cast("int", step.parameters["ms"]) >= command.expires_at_ms:
-            return "Desktop command expired before batch wait could complete."
+        step_delay_ms = (
+            cast("int", step.parameters["ms"])
+            if step.action == "wait"
+            else (cast("int", step.parameters["duration_ms"]) if step.action == "drag" else 0)
+        )
+        if step_delay_ms > 0 and now_ms + step_delay_ms >= command.expires_at_ms:
+            return f"Desktop command expired before batch {step.action} could complete."
         return None
 
     def _batch_safe_failure(
@@ -1370,13 +1365,14 @@ class DesktopBridge:
         *,
         app_id: str,
         completed_steps: int,
+        had_side_effect: bool,
         total_steps: int,
         failed_index: int,
         failed_action: str,
         error: str,
     ) -> _Execution | DesktopResponse:
         error_text = self._with_shell_hint(error)
-        if completed_steps == 0:
+        if not had_side_effect:
             return self._error_response(command, error_text)
         if len(error_text) > _MAX_ERROR_CHARS:
             error_text = f"{error_text[: _MAX_ERROR_CHARS - 3]}..."
@@ -1700,9 +1696,10 @@ class DesktopBridge:
         """Return the receipt alone when the app left the live scope before a new observation of it began."""
         if app_targetable(app_id, self.policy.allowed_app_ids, all_apps=self._live_scope(controller_key)):
             return None
-        warning = _combine_warning(
-            execution.result.get("warning"),
-            "Access to this application ended before a new observation; none was taken.",
+        warning = _follow_up_warning(
+            execution.result,
+            partial="Access to this application ended before a new observation; none was taken.",
+            completed="Access to this application ended before a new observation; none was taken.",
         )
         return self._finalize_app_response(
             command,
@@ -1737,16 +1734,13 @@ class DesktopBridge:
             )
         if command.action not in DESKTOP_CONTROL_ACTIONS:
             return self._error_response(command, error)
-        warning = (
-            _combine_warning(
-                result.get("warning"),
-                f"Fresh app state was read, but its follow-up screenshot failed: {error}",
-            )
-            if result.get("action_outcome") == "partial"
-            else (
+        warning = _follow_up_warning(
+            result,
+            partial=f"Fresh app state was read, but its follow-up screenshot failed: {error}",
+            completed=(
                 f"The desktop action completed and fresh app state was read, but its follow-up screenshot failed: "
                 f"{error} do not repeat the action automatically. Request get_app_state before the next action."
-            )
+            ),
         )
         logger.warning(
             "desktop_control_follow_up_screenshot_failed",
@@ -1843,10 +1837,11 @@ class DesktopBridge:
         )
 
 
-def _combine_warning(existing: object, extra: str) -> str:
-    if isinstance(existing, str) and existing:
-        return f"{existing} {extra}"
-    return extra
+def _follow_up_warning(result: dict[str, object], *, partial: str, completed: str) -> str:
+    if result.get("action_outcome") == "partial":
+        existing = result.get("warning")
+        return f"{existing} {partial}" if isinstance(existing, str) and existing else partial
+    return completed
 
 
 def _command_fingerprint(command: DesktopCommand) -> str:

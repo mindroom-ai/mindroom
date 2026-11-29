@@ -39,6 +39,7 @@ from mindroom.desktop.protocol import (
     DesktopProtocolError,
     DesktopResponse,
     EncryptedDesktopMedia,
+    batch_duration_ms,
     desktop_observation_mode,
     desktop_settle_ms,
     validate_batch_steps,
@@ -225,7 +226,7 @@ _DESKTOP_CONTROL_PARAMETERS: dict[str, object] = {
             "maxItems": MAX_BATCH_STEPS,
             "description": (
                 f"Ordered list of 1-{MAX_BATCH_STEPS} steps for action='batch' "
-                f"(sum of wait ms + settle_ms <= {MAX_BATCH_TOTAL_WAIT_MS})."
+                f"(sum of wait/drag ms + settle_ms <= {MAX_BATCH_TOTAL_WAIT_MS})."
             ),
         },
         "observation": {
@@ -266,6 +267,7 @@ _DESKTOP_CONTROL_DESCRIPTION = (
     "over coordinate fallback (0-1000 in app window, not pixels) or untargeted keyboard. "
     "For multi-step UI sequences on one app (e.g., set_value + keypress or click_element + wait + type_text), "
     "use action='batch' with steps=[...] (up to 10 steps, one follow-up observation) instead of separate calls. "
+    "Coordinate steps (click, double_click, hover, drag, scroll) only work before the first step that changes the UI. "
     "Never issue multiple desktop_control calls in parallel in the same turn—concurrent calls to the same device "
     "are rejected. Use settle_ms (e.g., 500-1500) after state-changing actions instead of extra screenshot calls. "
     "Refs/indices expire with state_id—use fresh state. "
@@ -434,12 +436,6 @@ class DesktopTools(Toolkit):
         if validation_error is not None:
             return _error_result(action, validation_error)
         try:
-            if action in _LOCAL_ACTIONS:
-                _reject_supplied(action, app_arguments.supplied())
-                parameters = _local_action_parameters(action, local_arguments)
-            else:
-                _reject_supplied(action, local_arguments.supplied())
-                parameters = _action_parameters(action, app_arguments)
             transport_timeout = configuration.timeout_seconds
             mode, resolved_settle_ms = _resolve_observation_and_settle(
                 action,
@@ -447,12 +443,17 @@ class DesktopTools(Toolkit):
                 settle_ms=app_arguments.settle_ms,
                 timeout_seconds=transport_timeout,
             )
-            _validate_batch_timing(
-                action,
-                parameters,
-                settle_ms=resolved_settle_ms,
-                timeout_seconds=transport_timeout,
-            )
+            if action in _LOCAL_ACTIONS:
+                _reject_supplied(action, app_arguments.supplied())
+                parameters = _local_action_parameters(action, local_arguments)
+            else:
+                _reject_supplied(action, local_arguments.supplied())
+                parameters = _action_parameters(
+                    action,
+                    app_arguments,
+                    settle_ms=resolved_settle_ms,
+                    timeout_seconds=transport_timeout,
+                )
             if mode != "both":
                 parameters["observation"] = mode
             if resolved_settle_ms > 0:
@@ -878,26 +879,13 @@ def _bounded_integer(value: int, *, name: str, minimum: int, maximum: int | None
 _BATCH_TOP_LEVEL_ARGUMENTS = frozenset({"app", "state_id", "steps", "settle_ms"})
 
 
-def _validate_batch_timing(
+def _action_parameters(
     action: str,
-    parameters: dict[str, object],
+    arguments: _AppArguments,
     *,
-    settle_ms: int,
-    timeout_seconds: float,
-) -> None:
-    if action != "batch":
-        return
-    validated_steps = validate_batch_steps(parameters["steps"], settle_ms=settle_ms)
-    parameters["steps"] = validated_steps
-    total_wait_ms = sum(
-        step["ms"] for step in validated_steps if step["action"] == "wait" and isinstance(step["ms"], int)
-    )
-    if total_wait_ms + settle_ms >= round(timeout_seconds * 1000):
-        msg = "Desktop batch wait and settle duration must be shorter than the request timeout."
-        raise DesktopProtocolError(msg)
-
-
-def _action_parameters(action: str, arguments: _AppArguments) -> dict[str, object]:
+    settle_ms: int = 0,
+    timeout_seconds: float = 30.0,
+) -> dict[str, object]:
     if action != "batch" and arguments.steps is not None:
         _reject_supplied(action, ["steps"])
     if action in {"status", "list_apps"}:
@@ -908,7 +896,7 @@ def _action_parameters(action: str, arguments: _AppArguments) -> dict[str, objec
     if action in {"launch_app", "get_app_state", "screenshot"}:
         return {"app": app_id}
     if action == "batch":
-        return _batch_action_parameters(app_id, arguments)
+        return _batch_action_parameters(app_id, arguments, settle_ms=settle_ms, timeout_seconds=timeout_seconds)
     return _stateful_action_parameters(action, app_id, arguments)
 
 
@@ -955,10 +943,19 @@ def _stateful_action_parameters(action: str, app_id: str, arguments: _AppArgumen
     )
 
 
-def _batch_action_parameters(app_id: str, arguments: _AppArguments) -> dict[str, object]:
+def _batch_action_parameters(
+    app_id: str,
+    arguments: _AppArguments,
+    *,
+    settle_ms: int,
+    timeout_seconds: float,
+) -> dict[str, object]:
     unexpected = [name for name in arguments.supplied() if name not in _BATCH_TOP_LEVEL_ARGUMENTS]
     _reject_supplied("batch", unexpected)
-    validated_steps = validate_batch_steps(arguments.steps)
+    validated_steps = validate_batch_steps(arguments.steps, settle_ms=settle_ms)
+    if batch_duration_ms(validated_steps, settle_ms=settle_ms) >= round(timeout_seconds * 1000):
+        msg = "Desktop batch wait/drag and settle duration must be shorter than the request timeout."
+        raise DesktopProtocolError(msg)
     parameters: dict[str, object] = {"app": app_id, "steps": validated_steps}
     if arguments.state_id is not None:
         parameters["state_id"] = _required_argument(arguments.state_id, name="state_id")

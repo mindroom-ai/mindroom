@@ -879,6 +879,7 @@ def test_desktop_exposes_folder_actions_and_separate_run_desktop_shell_tool() ->
     control_desc = control_fn.description or ""
     assert "run_desktop_shell" in control_desc
     assert "action='batch'" in control_desc
+    assert "Coordinate steps" in control_desc
     assert "Never issue multiple desktop_control calls in parallel" in control_desc
     assert "check_shell" not in read_desc
     assert "kill_shell" not in read_desc
@@ -2044,7 +2045,7 @@ async def test_batch_and_element_targeted_keypress_validation_and_wire_payload(
                 "batch",
                 app="com.example.Editor",
                 state_id="s1",
-                steps=[{"action": "wait", "ms": 1_000}],
+                steps=[{"action": "drag", "start_x": 0, "start_y": 0, "end_x": 10, "end_y": 10, "duration_ms": 1_000}],
                 settle_ms=600,
             )
         ).content,

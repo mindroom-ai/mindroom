@@ -334,7 +334,7 @@ class AccessibilityBackend(Protocol):
 class _MacElementIdentity:
     ancestors: tuple[object, ...]
     content_fingerprint: str
-    metadata_fingerprint: str = ""
+    metadata_fingerprint: str
 
 
 @dataclass(slots=True)
@@ -595,27 +595,11 @@ class MacAccessibilityBackend:
 
     def prepare_typing(self, app_id: str, state_id: str, element_index: int) -> KeyboardTarget:
         """Focus one exact nonsecure text field without raising the app and return a per-chunk guard."""
-        return self._prepare_focused_element_keyboard(
-            app_id,
-            state_id,
-            element_index,
-            allow_value_change=False,
-            target_validator=self._typing_target,
-            focus_error_message="macOS did not confirm text-field focus; the action outcome is unknown.",
-            guard_error_message="The exact text-field focus or target changed; typing stopped and its outcome may be partial.",
-        )
+        return self._prepare_focused_element_keyboard(app_id, state_id, element_index, typing=True)
 
     def prepare_element_keypress(self, app_id: str, state_id: str, element_index: int) -> KeyboardTarget:
         """Focus one exact nonsecure element without raising the app, tolerating an updated value."""
-        return self._prepare_focused_element_keyboard(
-            app_id,
-            state_id,
-            element_index,
-            allow_value_change=True,
-            target_validator=self._keypress_target,
-            focus_error_message="macOS did not confirm element focus; the action outcome is unknown.",
-            guard_error_message="The exact element focus or target changed; keypress stopped and its outcome is unknown.",
-        )
+        return self._prepare_focused_element_keyboard(app_id, state_id, element_index, typing=False)
 
     def _prepare_focused_element_keyboard(
         self,
@@ -623,22 +607,16 @@ class MacAccessibilityBackend:
         state_id: str,
         element_index: int,
         *,
-        allow_value_change: bool,
-        target_validator: Callable[[_StoredMacState, int], object],
-        focus_error_message: str,
-        guard_error_message: str,
+        typing: bool,
     ) -> KeyboardTarget:
-        current, index = self._current_action_state(
-            app_id,
-            state_id,
-            element_index,
-            allow_value_change=allow_value_change,
-        )
-        reference = target_validator(current, index)
+        current, index = self._current_action_state(app_id, state_id, element_index, allow_value_change=not typing)
+        reference = self._focusable_keyboard_target(current, index, typing=typing)
         expected_metadata = current.identities[index].metadata_fingerprint
         error = self._services.AXUIElementSetAttributeValue(reference, self._services.kAXFocusedAttribute, True)
         if error != self._services.kAXErrorSuccess:
-            raise AccessibilityActionOutcomeUnknownError(focus_error_message)
+            target_kind = "text-field" if typing else "element"
+            msg = f"macOS did not confirm {target_kind} focus; the action outcome is unknown."
+            raise AccessibilityActionOutcomeUnknownError(msg)
 
         def guard() -> None:
             try:
@@ -648,10 +626,15 @@ class MacAccessibilityBackend:
                     element_index,
                     reference,
                     expected_metadata,
-                    target_validator=target_validator,
+                    typing=typing,
                 )
             except AccessibilityError as exc:
-                raise AccessibilityActionOutcomeUnknownError(guard_error_message) from exc
+                msg = (
+                    "The exact text-field focus or target changed; typing stopped and its outcome may be partial."
+                    if typing
+                    else "The exact element focus or target changed; keypress stopped and its outcome is unknown."
+                )
+                raise AccessibilityActionOutcomeUnknownError(msg) from exc
 
         guard()
         process_id = None if current.application is None else int(current.application.processIdentifier())
@@ -662,25 +645,22 @@ class MacAccessibilityBackend:
             window=current.public.window,
         )
 
-    def _typing_target(self, stored: _StoredMacState, index: int) -> object:
-        reference = self._writable_value_target(stored, index)
-        if stored.public.elements[index].role not in {"AXTextField", "AXTextArea", "AXComboBox"}:
-            msg = "Element-targeted typing requires an editable text field."
-            raise AccessibilityError(msg)
+    def _focusable_keyboard_target(self, stored: _StoredMacState, index: int, *, typing: bool) -> object:
+        if typing:
+            reference = self._writable_value_target(stored, index)
+            if stored.public.elements[index].role not in {"AXTextField", "AXTextArea", "AXComboBox"}:
+                msg = "Element-targeted typing requires an editable text field."
+                raise AccessibilityError(msg)
+        else:
+            reference = self._validate_element_index(stored, index)
+            self._require_element_enabled(stored, index)
+            element = stored.public.elements[index]
+            if element.role == "AXSecureTextField" or element.subrole == "AXSecureTextField":
+                msg = "Secure text fields cannot be read or changed through the desktop bridge."
+                raise AccessibilityError(msg)
         if not self._attribute_settable(reference, self._services.kAXFocusedAttribute):
-            msg = "The selected text field cannot be focused exactly."
-            raise AccessibilityError(msg)
-        return reference
-
-    def _keypress_target(self, stored: _StoredMacState, index: int) -> object:
-        reference = self._validate_element_index(stored, index)
-        self._require_element_enabled(stored, index)
-        element = stored.public.elements[index]
-        if element.role == "AXSecureTextField" or element.subrole == "AXSecureTextField":
-            msg = "Secure text fields cannot be read or changed through the desktop bridge."
-            raise AccessibilityError(msg)
-        if not self._attribute_settable(reference, self._services.kAXFocusedAttribute):
-            msg = "The selected element cannot be focused exactly."
+            kind = "text field" if typing else "element"
+            msg = f"The selected {kind} cannot be focused exactly."
             raise AccessibilityError(msg)
         return reference
 
@@ -692,7 +672,7 @@ class MacAccessibilityBackend:
         reference: object,
         expected_metadata: str,
         *,
-        target_validator: Callable[[_StoredMacState, int], object],
+        typing: bool,
     ) -> None:
         observed = self._stored_state(app_id, state_id)
         application = observed.application
@@ -722,7 +702,7 @@ class MacAccessibilityBackend:
         ):
             msg = "The exact element focus or identity changed."
             raise AccessibilityError(msg)
-        target_validator(current, index)
+        self._focusable_keyboard_target(current, index, typing=typing)
 
     def set_value(self, app_id: str, state_id: str, element_index: int, value: str) -> None:
         """Set a writable AXValue after refreshing the element reference without raising the app."""

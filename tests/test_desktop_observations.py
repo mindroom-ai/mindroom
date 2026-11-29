@@ -8,7 +8,7 @@ import pytest
 
 from mindroom.desktop.accessibility import AccessibilityElement, AccessibilityState, DesktopRect
 from mindroom.desktop.observations import DesktopObservations, ResolvedBatchStep
-from mindroom.desktop.protocol import DesktopCommand, DesktopProtocolError
+from mindroom.desktop.protocol import DesktopCommand, DesktopProtocolError, validate_batch_steps
 
 ELEMENT = AccessibilityElement(0, 0, None, "AXButton", None, "Save", None, True, False, None, ("AXPress",))
 STATE = AccessibilityState("snapshot-1", "com.example.Editor", "Editor", DesktopRect(0, 0, 800, 600), (ELEMENT,), False)
@@ -210,8 +210,7 @@ def test_batch_resolution_maps_refs_per_step_state_ids_and_window_fallback_flags
             ],
         },
     )
-    resolved_cmd, steps = cache.resolve_batch(batch_cmd)
-    assert cache.resolve(batch_cmd) == resolved_cmd
+    steps = cache.resolve_batch(batch_cmd, validate_batch_steps(batch_cmd.parameters["steps"]))
     assert steps == (
         ResolvedBatchStep(
             action="set_value",
@@ -298,9 +297,10 @@ def test_batch_resolution_fails_closed_when_any_step_has_bad_ref_scope_app_ttl_o
         ),
     ):
         with pytest.raises(DesktopProtocolError, match=pattern):
-            cache.resolve(cmd)
+            cache.resolve_batch(cmd, validate_batch_steps(cmd.parameters["steps"]))
 
     # Expired TTL rejects the batch.
     now = 120.0
+    expired_batch = make_batch([{"action": "click_element", "element_ref": ref_0}])
     with pytest.raises(DesktopProtocolError, match="expired"):
-        cache.resolve(make_batch([{"action": "click_element", "element_ref": ref_0}]))
+        cache.resolve_batch(expired_batch, validate_batch_steps(expired_batch.parameters["steps"]))

@@ -14,7 +14,7 @@ from mindroom.desktop.command_parameters import (
     required_str_parameter,
 )
 from mindroom.desktop.input import normalize_key_chord
-from mindroom.desktop.protocol import MAX_BATCH_STEP_WAIT_MS, DesktopProtocolError
+from mindroom.desktop.protocol import DesktopProtocolError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -217,16 +217,9 @@ async def execute_batch_step(
 ) -> None:
     """Run one pre-validated batch step: semantic action, fallback input, or bounded wait."""
     if step_action == "wait":
-        reject_unexpected_parameters(step_parameters, allowed=frozenset({"ms"}))
-        ms = required_int_parameter(step_parameters, "ms")
-        if not 1 <= ms <= MAX_BATCH_STEP_WAIT_MS:
-            msg = f"Desktop parameter ms must be between 1 and {MAX_BATCH_STEP_WAIT_MS}."
-            raise DesktopProtocolError(msg)
-        await sleep(ms / 1000)
+        await sleep(cast("int", step_parameters["ms"]) / 1000)
         return
-    if not isinstance(state_id, str) or not state_id:
-        msg = "Desktop parameter state_id must be a non-empty string."
-        raise DesktopProtocolError(msg)
+    assert state_id is not None
     step_command = replace(
         command,
         action=cast("DesktopAction", step_action),

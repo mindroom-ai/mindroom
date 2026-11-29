@@ -3941,7 +3941,9 @@ async def test_batch_fails_closed_before_step_zero_on_validation_resolution_or_t
             {
                 "app": APP_ID,
                 "state_id": s1,
-                "steps": [{"action": "wait", "ms": 700}],
+                "steps": [
+                    {"action": "drag", "start_x": 10, "start_y": 10, "end_x": 20, "end_y": 20, "duration_ms": 700},
+                ],
                 "settle_ms": 400,
             },
             "remaining command lifetime",
@@ -4135,7 +4137,7 @@ async def test_batch_rechecks_control_policy_app_scope_and_deadline_before_every
     s1 = state["state_id"]
     ref0 = state["elements"][0]["ref"]
 
-    # 1. Revoking control during step 0 (wait) halts before step 1 and refuses follow-up observation of OTHER_APP_ID.
+    # 1. Revoking control during a leading wait (zero side effects) returns standard ok=False.
     calls_before = len(provider.calls)
     on_sleep.append(bridge.revoke_local_control)
     await _send(
@@ -4146,30 +4148,54 @@ async def test_batch_rechecks_control_policy_app_scope_and_deadline_before_every
         state_id=s1,
         steps=[{"action": "wait", "ms": 50}, {"action": "click_element", "element_ref": ref0}],
     )
-    rev_resp = _response(transport)
-    assert (rev_resp.ok, rev_resp.result["action_outcome"], rev_resp.result["completed_steps"]) == (True, "partial", 1)
-    assert rev_resp.result["failed_step"]["index"] == 1
-    assert rev_resp.result["failed_step"]["action"] == "click_element"
-    assert rev_resp.screenshot is None
+    wait_only_resp = _response(transport)
+    assert wait_only_resp.ok is False
     assert provider.calls[calls_before:] == []
 
-    # 2. Expiring command deadline during step 0 (wait) halts before step 1.
+    # 2. Revoking control after a real mutation halts before step 2, returns partial, and refuses follow-up observation.
     bridge.grant_local_control(computer=True)
     calls_before = len(provider.calls)
-    on_sleep.append(lambda: now.__setitem__(0, NOW_SECONDS + 10.0))
+    on_sleep.append(bridge.revoke_local_control)
     await _send(
         bridge,
         "batch",
         3,
         app=OTHER_APP_ID,
         state_id=s1,
-        steps=[{"action": "wait", "ms": 50}, {"action": "click_element", "element_ref": ref0}],
+        steps=[
+            {"action": "click_element", "element_ref": ref0},
+            {"action": "wait", "ms": 50},
+            {"action": "click_element", "element_ref": ref0},
+        ],
+    )
+    rev_resp = _response(transport)
+    assert (rev_resp.ok, rev_resp.result["action_outcome"], rev_resp.result["completed_steps"]) == (True, "partial", 2)
+    assert rev_resp.result["failed_step"]["index"] == 2
+    assert rev_resp.result["failed_step"]["action"] == "click_element"
+    assert rev_resp.screenshot is None
+    assert provider.calls[calls_before:] == [("click_element", (OTHER_APP_ID, s1, 0))]
+
+    # 3. Expiring command deadline after a real mutation halts before step 2 with partial outcome and expired follow-up.
+    bridge.grant_local_control(computer=True)
+    calls_before = len(provider.calls)
+    on_sleep.append(lambda: now.__setitem__(0, NOW_SECONDS + 10.0))
+    await _send(
+        bridge,
+        "batch",
+        4,
+        app=OTHER_APP_ID,
+        state_id=s1,
+        steps=[
+            {"action": "click_element", "element_ref": ref0},
+            {"action": "wait", "ms": 50},
+            {"action": "click_element", "element_ref": ref0},
+        ],
     )
     exp_resp = _response(transport)
-    assert (exp_resp.ok, exp_resp.result["action_outcome"], exp_resp.result["completed_steps"]) == (True, "partial", 1)
+    assert (exp_resp.ok, exp_resp.result["action_outcome"], exp_resp.result["completed_steps"]) == (True, "partial", 2)
     assert "expired" in str(exp_resp.result["failed_step"]["error"]).lower()
     assert exp_resp.result["follow_up_state"] == "expired"
-    assert provider.calls[calls_before:] == []
+    assert provider.calls[calls_before:] == [("click_element", (OTHER_APP_ID, s1, 0))]
     bridge.close()
 
 

@@ -7,7 +7,6 @@ from dataclasses import replace
 
 import pytest
 
-from mindroom.desktop.command_parameters import required_object_list_parameter
 from mindroom.desktop.protocol import (
     BATCH_STEP_ACTIONS,
     DESKTOP_APP_ACTIONS,
@@ -552,25 +551,19 @@ def test_validate_batch_steps_normalizes_valid_steps_and_enforces_limits() -> No
             1_001,
             f"exceed {MAX_BATCH_TOTAL_WAIT_MS}ms",
         ),
+        (
+            [
+                {"action": "drag", "start_x": 0, "start_y": 0, "end_x": 10, "end_y": 10, "duration_ms": 2_000},
+                {"action": "drag", "start_x": 0, "start_y": 0, "end_x": 10, "end_y": 10, "duration_ms": 1_001},
+            ],
+            0,
+            f"exceed {MAX_BATCH_TOTAL_WAIT_MS}ms",
+        ),
+        (
+            [{"action": "drag", "start_x": 0, "start_y": 0, "end_x": 10, "end_y": 10}, {"action": "wait", "ms": 2_000}],
+            501,
+            f"exceed {MAX_BATCH_TOTAL_WAIT_MS}ms",
+        ),
     ):
         with pytest.raises(DesktopProtocolError, match=pattern):
             validate_batch_steps(bad_steps, settle_ms=settle_ms)
-
-
-def test_required_object_list_parameter_validates_bounds_and_item_shapes() -> None:
-    """required_object_list_parameter returns fresh string-keyed dicts within [min_items, max_items]."""
-    raw = [{"action": "wait", "ms": 50}]
-    parsed = required_object_list_parameter({"steps": raw}, "steps", min_items=1, max_items=MAX_BATCH_STEPS)
-    assert parsed == raw
-    assert parsed[0] is not raw[0]
-
-    for bad in (
-        {},
-        {"steps": "nope"},
-        {"steps": []},
-        {"steps": [{"a": 1}] * (MAX_BATCH_STEPS + 1)},
-        {"steps": ["not-an-object"]},
-        {"steps": [{1: "non-str-key"}]},
-    ):
-        with pytest.raises(DesktopProtocolError):
-            required_object_list_parameter(bad, "steps", min_items=1, max_items=MAX_BATCH_STEPS)

@@ -197,8 +197,19 @@ def desktop_settle_ms(
     return value
 
 
+def batch_duration_ms(steps: list[dict[str, object]], *, settle_ms: int = 0) -> int:
+    """Return total explicit wait and drag duration in milliseconds plus settle_ms."""
+    step_ms = sum(
+        cast("int", step["ms"])
+        if step["action"] == "wait"
+        else (cast("int", step.get("duration_ms", 500)) if step["action"] == "drag" else 0)
+        for step in steps
+    )
+    return step_ms + settle_ms
+
+
 def validate_batch_steps(steps: object, *, settle_ms: int = 0) -> list[dict[str, object]]:
-    """Validate declarative batch steps, their per-action parameters, and total wait budget."""
+    """Validate declarative batch steps, their per-action parameters, and total timing budget."""
     if isinstance(settle_ms, bool) or not isinstance(settle_ms, int) or not 0 <= settle_ms <= MAX_SETTLE_MS:
         msg = f"Desktop settle_ms must be an integer from 0 to {MAX_SETTLE_MS}."
         raise DesktopProtocolError(msg)
@@ -206,7 +217,6 @@ def validate_batch_steps(steps: object, *, settle_ms: int = 0) -> list[dict[str,
         msg = f"Desktop batch steps must be a list of 1 to {MAX_BATCH_STEPS} step objects."
         raise DesktopProtocolError(msg)
     normalized_steps: list[dict[str, object]] = []
-    total_wait_ms = 0
     for index, raw_step in enumerate(steps):
         step = _object_mapping(raw_step, f"batch step {index}")
         action = step.get("action")
@@ -219,13 +229,13 @@ def validate_batch_steps(steps: object, *, settle_ms: int = 0) -> list[dict[str,
             raise DesktopProtocolError(msg)
         if action == "wait":
             ms = _batch_int(step, "ms", index, minimum=1, maximum=MAX_BATCH_STEP_WAIT_MS)
-            total_wait_ms += ms
             normalized_steps.append({"action": "wait", "ms": ms})
             continue
         normalized_steps.append(_validate_batch_action_step(action, step, index))
-    if total_wait_ms + settle_ms > MAX_BATCH_TOTAL_WAIT_MS:
+    total_duration_ms = batch_duration_ms(normalized_steps, settle_ms=settle_ms)
+    if total_duration_ms > MAX_BATCH_TOTAL_WAIT_MS:
         msg = (
-            f"Desktop batch total wait ({total_wait_ms}ms) plus settle_ms ({settle_ms}ms) "
+            f"Desktop batch total wait/drag duration plus settle_ms ({total_duration_ms}ms) "
             f"must not exceed {MAX_BATCH_TOTAL_WAIT_MS}ms."
         )
         raise DesktopProtocolError(msg)
@@ -1046,6 +1056,7 @@ __all__ = [
     "DesktopSetupOffer",
     "DesktopSetupRequest",
     "EncryptedDesktopMedia",
+    "batch_duration_ms",
     "desktop_observation_mode",
     "desktop_pairing_verification",
     "desktop_settle_ms",
