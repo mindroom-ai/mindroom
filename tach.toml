@@ -2736,6 +2736,7 @@ depends_on = [
 path = "mindroom.external_triggers.executor"
 depends_on = [
     "mindroom.constants",
+    "mindroom.external_triggers.models",
     "mindroom.hooks.sender",
     "mindroom.matrix.mentions",
     "mindroom.matrix.message_builder",
@@ -2745,6 +2746,24 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.requester_identity",
 ]
+
+[[interfaces]]
+from = ["mindroom.external_triggers.executor"]
+expose = [
+    "execute_external_trigger",
+    "is_external_trigger_owner_joined_target_room",
+    "post_external_trigger_notice",
+]
+
+[[modules]]
+path = "mindroom.external_triggers.heartbeat"
+depends_on = [
+    "mindroom.authorization",
+    "mindroom.background_tasks",
+    "mindroom.external_triggers.executor",
+    "mindroom.external_triggers.store",
+]
+visibility = ["mindroom.orchestrator"]
 
 [[modules]]
 path = "mindroom.api.report_headers"
@@ -5333,6 +5352,7 @@ depends_on = [
     "mindroom.memory.legacy_team_memory",
     "mindroom.orchestration.config_lifecycle",
     "mindroom.orchestration.external_trigger_runtime",
+    "mindroom.external_triggers.heartbeat",
     "mindroom.orchestration.rooms",
     "mindroom.orchestration.runtime",
     "mindroom.orchestration.script_runtime",
@@ -7891,6 +7911,7 @@ depends_on = [
     "mindroom.cli.config",
     "mindroom.constants",
     "mindroom.external_triggers.auth",
+    "mindroom.external_triggers.models",
     "mindroom.external_triggers.store",
 ]
 visibility = ["mindroom.cli.main"]

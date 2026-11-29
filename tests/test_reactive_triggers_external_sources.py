@@ -41,6 +41,7 @@ from mindroom.reactive_triggers import (
     TriggerEvent,
     TriggerTargetSpec,
     check_external_event_source_access,
+    event_source_replay_store,
     fan_out_external_event,
     is_source_subscriber_allowed,
     validate_subscription_against_source,
@@ -783,6 +784,41 @@ def test_ed25519_event_verification_replay_and_kind_allowlist(tmp_path: Path) ->
             replay_store=replay_store,
             now=now,
         )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b'{"kind":"trigger.heartbeat"}', b'{"kind":"trigger.heartbeat","message":""}'],
+    ids=["missing-message", "empty-message"],
+)
+def test_ed25519_event_source_requires_message_for_allowed_heartbeat(tmp_path: Path, body: bytes) -> None:
+    """The direct heartbeat exception does not relax shared event source validation."""
+    private_key = Ed25519PrivateKey.generate()
+    source = _ed25519_source(private_key, allowed_kinds=["trigger.heartbeat"])
+    replay_store = event_source_replay_store(_runtime_paths(tmp_path))
+    now = 1_700_001_000
+    path = "/api/event-sources/ci"
+    headers = sign_trigger_request(
+        method="POST",
+        path=path,
+        body=body,
+        key_id=source.key_id,
+        timestamp=str(now),
+        nonce="heartbeat-nonce",
+        private_key=private_key,
+    )
+
+    with pytest.raises(ExternalSourceBadRequestError, match=r"^Invalid event source payload$") as error:
+        verify_and_normalize_ed25519_event(
+            source_id="ci",
+            source=source,
+            path=path,
+            headers=headers,
+            body=body,
+            replay_store=replay_store,
+            now=now,
+        )
+    assert error.value.status_code == 422
 
 
 # ---------------------------------------------------------------------------

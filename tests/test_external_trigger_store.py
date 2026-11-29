@@ -28,6 +28,8 @@ from mindroom.external_triggers.store import (
     ExternalTriggerStoreError,
     ExternalTriggerTarget,
     external_trigger_replay_store,
+    heartbeat_activity_anchor,
+    last_heartbeat_or_delivery_at,
     public_key_fingerprint,
 )
 from mindroom.matrix.identity import managed_account_key
@@ -82,7 +84,13 @@ def _target(room_id: str = "lobby", agent: str = "watcher") -> ExternalTriggerTa
     return ExternalTriggerTarget(room_id=room_id, agent=agent)
 
 
-def _create(store: ExternalTriggerStore, config: Config, trigger_id: str = "campground") -> ExternalTriggerRecord:
+def _create(
+    store: ExternalTriggerStore,
+    config: Config,
+    trigger_id: str = "campground",
+    *,
+    heartbeat_interval_seconds: int | None = None,
+) -> ExternalTriggerRecord:
     return store.create_record(
         trigger_id=trigger_id,
         owner_user_id=_OWNER,
@@ -94,6 +102,7 @@ def _create(store: ExternalTriggerStore, config: Config, trigger_id: str = "camp
         key_id="default",
         description="campground watcher",
         allowed_kinds=["campground.availability"],
+        heartbeat_interval_seconds=heartbeat_interval_seconds,
         config=config,
     )
 
@@ -861,18 +870,22 @@ def test_an_administrator_owner_rotates_their_trigger_for_a_personal_agent_throu
     assert rotated.key_id == "bridge"
 
 
-def test_old_trigger_record_without_last_fired_at_loads_as_none_and_records_fired(tmp_path: Path) -> None:
-    """Legacy records lacking last_fired_at load with None, and record_fired updates live records only."""
+def test_legacy_record_without_activity_fields_loads(tmp_path: Path) -> None:
+    """Records without activity fields remain unarmed and still accept deliveries."""
     runtime_paths = _runtime_paths(tmp_path)
     store = ExternalTriggerStore(runtime_paths)
     record = _create(store, _config(), trigger_id="deploy")
     raw = json.loads(store.store_path.read_text(encoding="utf-8"))
-    raw["triggers"]["deploy"].pop("last_fired_at", None)
+    for field in ("last_fired_at", "heartbeat_interval_seconds", "last_heartbeat_at", "heartbeat_alerted_at"):
+        raw["triggers"]["deploy"].pop(field)
     store.store_path.write_text(json.dumps(raw), encoding="utf-8")
 
     loaded = store.get_record("deploy")
     assert loaded is not None
-    assert loaded.last_fired_at is None
+    assert loaded.heartbeat_interval_seconds is None
+    assert loaded.heartbeat_alerted_at is None
+    assert last_heartbeat_or_delivery_at(loaded) is None
+    assert heartbeat_activity_anchor(loaded) == loaded.updated_at
 
     store.record_fired("deploy", expected_uid="stale-uid", fired_at=1_764_000_000)
     still_unset = store.get_record("deploy")
@@ -883,3 +896,103 @@ def test_old_trigger_record_without_last_fired_at_loads_as_none_and_records_fire
     updated = store.get_record("deploy")
     assert updated is not None
     assert updated.last_fired_at == 1_764_000_100
+
+
+def test_heartbeat_activity_clears_alert_and_invalidates_stale_anchors(tmp_path: Path) -> None:
+    """A stale scan cannot mark current activity as quiet; either activity type resets the alert."""
+    store = ExternalTriggerStore(_runtime_paths(tmp_path))
+    record = _create(store, _config(), heartbeat_interval_seconds=60)
+    trigger_id, uid, anchor = record.trigger_id, record.uid, record.updated_at
+
+    assert not store.mark_heartbeat_alerted(
+        trigger_id,
+        expected_uid="stale",
+        expected_anchor=anchor,
+        alerted_at=anchor + 90,
+    )
+    assert store.mark_heartbeat_alerted(trigger_id, expected_uid=uid, expected_anchor=anchor, alerted_at=anchor + 90)
+    assert not store.mark_heartbeat_alerted(
+        trigger_id,
+        expected_uid=uid,
+        expected_anchor=anchor,
+        alerted_at=anchor + 91,
+    )
+    assert not store.record_heartbeat(trigger_id, expected_uid="stale", heartbeat_at=anchor + 100)
+    assert store.record_heartbeat(trigger_id, expected_uid=uid, heartbeat_at=anchor + 100)
+    assert not store.mark_heartbeat_alerted(
+        trigger_id,
+        expected_uid=uid,
+        expected_anchor=anchor,
+        alerted_at=anchor + 101,
+    )
+    assert store.get_record(trigger_id) == record.model_copy(update={"last_heartbeat_at": anchor + 100})
+
+    assert store.mark_heartbeat_alerted(
+        trigger_id,
+        expected_uid=uid,
+        expected_anchor=anchor + 100,
+        alerted_at=anchor + 190,
+    )
+    assert store.record_fired(trigger_id, expected_uid=uid, fired_at=anchor + 200)
+    updated = store.get_record(trigger_id)
+    assert updated == record.model_copy(update={"last_heartbeat_at": anchor + 100, "last_fired_at": anchor + 200})
+    assert updated is not None
+    assert last_heartbeat_or_delivery_at(updated) == anchor + 200
+
+
+def test_heartbeat_management_resets_alert(tmp_path: Path) -> None:
+    """Only disabling the trigger or removing its heartbeat interval resets the alert."""
+    store = ExternalTriggerStore(_runtime_paths(tmp_path))
+    alias = "@bridge-owner:example.org"
+    config = _config(authorization_aliases={_OWNER: [alias]}, administrators=[])
+    record = _create(store, config, heartbeat_interval_seconds=60)
+    trigger_id, uid = record.trigger_id, record.uid
+
+    def mark(current: ExternalTriggerRecord) -> int:
+        anchor = heartbeat_activity_anchor(current)
+        alerted_at = anchor + 150
+        assert store.mark_heartbeat_alerted(trigger_id, expected_uid=uid, expected_anchor=anchor, alerted_at=alerted_at)
+        return alerted_at
+
+    alerted_at = mark(record)
+    rotated = store.rotate_key(trigger_id, public_key=_PUBLIC_KEY, key_id="next", actor_user_id=_OWNER, config=config)
+    assert rotated.heartbeat_alerted_at == alerted_at
+    still_enabled = store.set_enabled(trigger_id, enabled=True, actor_user_id=_OWNER, config=config)
+    assert still_enabled.heartbeat_alerted_at == alerted_at
+    assert still_enabled.version == rotated.version + 1
+    reapplied = store.update_heartbeat(trigger_id, heartbeat_interval_seconds=60, actor_user_id=alias, config=config)
+    assert reapplied.heartbeat_alerted_at == alerted_at
+    assert reapplied.version == still_enabled.version + 1
+    updated = store.update_heartbeat(trigger_id, heartbeat_interval_seconds=120, actor_user_id=alias, config=config)
+    assert updated.heartbeat_alerted_at == alerted_at
+    assert updated.heartbeat_interval_seconds == 120
+    assert updated.version == reapplied.version + 1
+
+    disabled = store.set_enabled(trigger_id, enabled=False, actor_user_id=_OWNER, config=config)
+    assert disabled.heartbeat_alerted_at is None
+    assert not store.record_heartbeat(trigger_id, expected_uid=uid, heartbeat_at=disabled.updated_at + 1)
+    assert store.get_record(trigger_id) == disabled
+
+    enabled = store.set_enabled(trigger_id, enabled=True, actor_user_id=_OWNER, config=config)
+    assert enabled.heartbeat_alerted_at is None
+    mark(enabled)
+    disarmed = store.update_heartbeat(trigger_id, heartbeat_interval_seconds=None, actor_user_id=alias, config=config)
+    assert disarmed.heartbeat_interval_seconds is None
+    assert disarmed.heartbeat_alerted_at is None
+    assert store.get_record(trigger_id) == disarmed
+
+
+@pytest.mark.parametrize("interval", [False, 60.0, 29, 604801])
+def test_store_validates_heartbeat_interval_on_update(tmp_path: Path, interval: int) -> None:
+    """Updates validate instead of accepting Pydantic's unvalidated model copy."""
+    store = ExternalTriggerStore(_runtime_paths(tmp_path))
+    config = _config()
+    record = _create(store, config)
+    with pytest.raises(ValidationError, match="heartbeat_interval_seconds"):
+        store.update_heartbeat(
+            record.trigger_id,
+            heartbeat_interval_seconds=interval,
+            actor_user_id=_OWNER,
+            config=config,
+        )
+    assert store.get_record(record.trigger_id) == record
