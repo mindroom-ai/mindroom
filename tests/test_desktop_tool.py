@@ -863,6 +863,9 @@ def test_desktop_exposes_folder_actions_and_separate_run_desktop_shell_tool() ->
     assert control_properties["settle_ms"]["type"] == "integer"
     assert (control_properties["settle_ms"]["minimum"], control_properties["settle_ms"]["maximum"]) == (0, 2000)
     assert "default" not in control_properties["settle_ms"]
+    control_description = toolkit_offers(DesktopTools(), "desktop_control").description or ""
+    assert "CAPTCHAs" in control_description
+    assert "irreversible UI actions" in control_description
     assert {"list_folders", "list_directory", "read_file"} <= set(properties["action"]["enum"])
     assert not ({"run_shell", "check_shell", "kill_shell"} & set(properties["action"]["enum"]))
     assert not ({"command", "cwd", "timeout_seconds", "handle", "force"} & set(properties))
