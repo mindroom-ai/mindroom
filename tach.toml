@@ -2159,7 +2159,7 @@ expose = [
 
 [[modules]]
 path = "mindroom.oauth.google_platform_relay"
-depends_on = ["mindroom.logging_config", "mindroom.oauth.providers"]
+depends_on = ["mindroom.logging_config", "mindroom.oauth.providers", "mindroom.tool_system.worker_routing"]
 visibility = ["mindroom.oauth.google"]
 
 [[interfaces]]
@@ -10761,6 +10761,11 @@ expose = [
 visibility = ["mindroom.credentials.manager"]
 exclusive = true
 
+
+[[interfaces]]
+from = ["mindroom.tool_system.worker_routing"]
+expose = ["runtime_tenant_id"]
+visibility = ["mindroom.oauth.google_platform_relay"]
 
 [[interfaces]]
 from = ["mindroom.tool_system.worker_routing"]

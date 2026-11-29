@@ -21,6 +21,7 @@ from mindroom.oauth.providers import (
     OAuthRuntimeEndpoints,
     is_oauth_loopback_hostname,
 )
+from mindroom.tool_system.worker_routing import runtime_tenant_id
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
@@ -74,7 +75,7 @@ class PlatformGoogleOAuthRelay:
             or not (url.scheme == "https" or (url.scheme == "http" and is_oauth_loopback_hostname(url.host)))
         ):
             return None
-        iid = runtime_paths.env_value("CUSTOMER_ID") or ""
+        iid = runtime_tenant_id(runtime_paths) or ""
         secret = runtime_paths.env_value("MINDROOM_PLATFORM_SSO_SECRET")
         if not secret or not re.fullmatch(r"[1-9][0-9]*", iid):
             return cls(base, iid, None)
