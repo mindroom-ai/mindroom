@@ -5950,7 +5950,7 @@
         {
           "authored_override": true,
           "default": "off",
-          "description": "Limit a primary-local shell with bubblewrap on Linux or Seatbelt on macOS; worker shells are unchanged.",
+          "description": "Run host shell commands inside bubblewrap (Linux) or Seatbelt (macOS). Ignored when this agent runs in a worker.",
           "env": [],
           "label": "Local OS Sandbox",
           "name": "local_sandbox",
@@ -5976,7 +5976,7 @@
         {
           "authored_override": true,
           "default": "off",
-          "description": "Network access for the local OS sandbox. Broker-only requires egress_credentials and a running broker.",
+          "description": "Network access inside the local OS sandbox. Ignored when this agent runs in a worker; broker-only needs egress_credentials and a running broker.",
           "env": [],
           "label": "Local Sandbox Network",
           "name": "local_sandbox_network",
@@ -6032,7 +6032,7 @@
         {
           "authored_override": true,
           "default": "off",
-          "description": "Limit a primary-local shell with bubblewrap on Linux or Seatbelt on macOS; worker shells are unchanged.",
+          "description": "Run host shell commands inside bubblewrap (Linux) or Seatbelt (macOS). Ignored when this agent runs in a worker.",
           "env": [],
           "label": "Local OS Sandbox",
           "name": "local_sandbox",
@@ -6058,7 +6058,7 @@
         {
           "authored_override": true,
           "default": "off",
-          "description": "Network access for the local OS sandbox. Broker-only requires egress_credentials and a running broker.",
+          "description": "Network access inside the local OS sandbox. Ignored when this agent runs in a worker; broker-only needs egress_credentials and a running broker.",
           "env": [],
           "label": "Local Sandbox Network",
           "name": "local_sandbox_network",

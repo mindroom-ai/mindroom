@@ -15204,7 +15204,6 @@ depends_on = [
     "mindroom.shell._bwrap",
     "mindroom.shell._seatbelt",
     "mindroom.shell.environment",
-    "mindroom.vendor_telemetry",
 ]
 visibility = ["mindroom.shell.runner", "mindroom.tools.shell"]
 

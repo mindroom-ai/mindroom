@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -15,9 +16,11 @@ import yaml
 from mindroom.constants import resolve_runtime_paths
 from mindroom.shell import _bwrap, _seatbelt, local_sandbox, process, runner
 from mindroom.shell.background_scope import shell_background_scope
-from mindroom.shell.local_sandbox import LocalSandboxError, LocalSandboxPolicy, local_sandbox_environment
+from mindroom.shell.environment import sandbox_command_environment
+from mindroom.shell.local_sandbox import LocalSandboxError, LocalSandboxPolicy
 from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_system.declarations import ConfigField, ToolValidationInfo
+from mindroom.tool_system.progress import structured_tool_result
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.settings import (
     ToolConfigOverrideError,
@@ -296,7 +299,7 @@ def test_rejects_broad_roots_and_unconfined_cwd(
 ) -> None:
     """Allow the normal workspace below storage, but reject mounting a containing root or using an external cwd."""
     policy = _policy(tmp_path)
-    monkeypatch.setattr(local_sandbox, "_probe_backend", lambda: ("/bin/bwrap", True))
+    monkeypatch.setattr(local_sandbox, "_probe_local_sandbox", lambda: ("/bin/bwrap", True))
     roots = {
         "root": Path("/"),
         "host_home": policy.host_home,
@@ -370,6 +373,7 @@ async def test_sandbox_wraps_inside_managed_idle_launchers(tmp_path: Path, monke
         launch_failure_exits=True,
     )
     assert response.execution_error
+    assert response.not_started
     assert response.return_code is None
     assert cleanup == [True]
     assert spawned[0][0] == "/idle/systemd-run"
@@ -379,10 +383,12 @@ async def test_sandbox_wraps_inside_managed_idle_launchers(tmp_path: Path, monke
 def test_broker_only_cannot_use_ambient_proxy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Only the broker ContextVar can grant access; no plug-in may point the host relay elsewhere."""
     policy = replace(_policy(tmp_path), network="broker_only")
-    monkeypatch.setattr(local_sandbox, "_probe_backend", lambda: ("/bin/bwrap", True))
-    child = local_sandbox_environment(
+    monkeypatch.setattr(local_sandbox, "_probe_local_sandbox", lambda: ("/bin/bwrap", True))
+    child = sandbox_command_environment(
         {"HTTPS_PROXY": "http://127.0.0.1:1234"},
-        policy=policy,
+        workspace=policy.workspace,
+        workspace_writable=True,
+        full_network=False,
         extra_env_passthrough="*",
         path_prepend=(),
     )
@@ -390,6 +396,44 @@ def test_broker_only_cannot_use_ambient_proxy(tmp_path: Path, monkeypatch: pytes
         with pytest.raises(LocalSandboxError, match="egress_credentials") as exc:
             local_sandbox.prepare_local_sandbox(replace(policy, broker_env=env), ["true"], child, None)
         assert "fabricated-secret" not in str(exc.value)
+
+
+def test_sandbox_path_falls_back_after_filtering_relative_entries(tmp_path: Path) -> None:
+    """A relative-only exported PATH cannot select workspace commands or leave PATH empty."""
+    child = sandbox_command_environment(
+        {"PATH": "bin"},
+        workspace=tmp_path,
+        workspace_writable=True,
+        full_network=False,
+        extra_env_passthrough=None,
+        path_prepend=(),
+    )
+    assert child["PATH"] == os.defpath
+
+
+@pytest.mark.asyncio
+async def test_shell_reports_sandbox_setup_failure_as_not_started(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Structured callers can distinguish a setup refusal from an interrupted command."""
+    policy = _policy(tmp_path)
+    paths = resolve_runtime_paths(config_path=policy.config_dir / "config.yaml", storage_path=policy.storage_root)
+    toolkit = shell.shell_tools()(
+        runtime_paths=paths,
+        base_dir=policy.workspace,
+        local_sandbox="workspace_write",
+        allow_without_worker=True,
+    )
+    function = toolkit_function(toolkit, "run_shell_command")
+    assert function is not None
+    run = AsyncMock(return_value=runner.ShellRunResult("Sandbox unavailable", execution_error=True, not_started=True))
+    monkeypatch.setattr(shell, "run_foreground", run)
+    with structured_tool_result() as metadata:
+        result = await function.entrypoint(args="true")
+    assert isinstance(result, ToolOutcome)
+    assert result.is_error
+    assert metadata == {"not_started": True}
 
 
 @pytest.mark.parametrize("options", [None, []])

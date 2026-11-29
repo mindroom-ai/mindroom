@@ -210,6 +210,12 @@ def command(
     return [*args, "--chdir", str(cwd), "--", *argv]
 
 
+class _ThreadingUnixServer(socketserver.ThreadingUnixStreamServer):
+    """A private broker listener whose connection threads do not block shutdown."""
+
+    daemon_threads = True
+
+
 def broker_relay(path: Path, endpoint: tuple[str, int]) -> Callable[[], None]:  # noqa: C901 - one listener owns its sockets.
     """Forward only to the broker; shutdown wakes either side without waiting for I/O or joining workers."""
     stopping = threading.Event()
@@ -247,8 +253,7 @@ def broker_relay(path: Path, endpoint: tuple[str, int]) -> Callable[[], None]:  
                     active.discard(self.request)
                 slots.release()
 
-    server = socketserver.ThreadingUnixStreamServer(str(path), Handler)
-    server.daemon_threads = True
+    server = _ThreadingUnixServer(str(path), Handler)
     server.timeout = 0.05
 
     def serve() -> None:

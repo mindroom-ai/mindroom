@@ -2,6 +2,8 @@
 
 let
   linuxPackages = pkgs.lib.optionals pkgs.stdenv.isLinux (with pkgs; [
+    bubblewrap # bwrap for opt-in local OS shell sandboxing
+
     # Chromium for Puppeteer
     chromium
 

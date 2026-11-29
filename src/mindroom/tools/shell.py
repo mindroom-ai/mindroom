@@ -138,7 +138,10 @@ _LOCAL_SANDBOX_FIELDS = (
                 ("workspace_write", "Workspace write"),
             )
         ],
-        description="Limit a primary-local shell with bubblewrap on Linux or Seatbelt on macOS; worker shells are unchanged.",
+        description=(
+            "Run host shell commands inside bubblewrap (Linux) or Seatbelt (macOS). "
+            "Ignored when this agent runs in a worker."
+        ),
     ),
     ConfigField(
         name="local_sandbox_network",
@@ -154,7 +157,10 @@ _LOCAL_SANDBOX_FIELDS = (
                 ("full", "Full"),
             )
         ],
-        description="Network access for the local OS sandbox. Broker-only requires egress_credentials and a running broker.",
+        description=(
+            "Network access inside the local OS sandbox. Ignored when this agent runs in a worker; "
+            "broker-only needs egress_credentials and a running broker."
+        ),
     ),
 )
 
@@ -695,7 +701,6 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 workdir,
                 subprocess_env,
                 local_policy=policy,
-                no_workspace_writes=read_only,
                 named_worker=worker is not None,
                 mount_read_only=bool(mount_read_only),
                 inline_only=False,
@@ -744,7 +749,6 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 workdir,
                 self._command_env(self._process_environ),
                 local_policy=None,
-                no_workspace_writes=False,
                 named_worker=False,
                 mount_read_only=False,
                 inline_only=True,
@@ -759,7 +763,6 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             subprocess_env: dict[str, str],
             *,
             local_policy: LocalSandboxPolicy | None,
-            no_workspace_writes: bool,
             named_worker: bool,
             mount_read_only: bool,
             inline_only: bool,
@@ -779,7 +782,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             argv = shell_subprocess_args(command_args, subprocess_env)
             log_root = self._resolved_workspace_dir or self._resolved_base_dir
             read_only = (
-                no_workspace_writes
+                (local_policy is not None and local_policy.mode == "read_only")
                 or mount_read_only
                 or (log_root is not None and not _shell_directory_writable(log_root))
             )
@@ -821,7 +824,9 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             )
             if bg_scope is not None and result.handle is not None:
                 bg_scope.had_backgrounded = True
-            if result.return_code is not None:
+            if result.not_started:
+                report_tool_metadata(not_started=True)
+            elif result.return_code is not None:
                 report_tool_metadata(exit_code=result.return_code)
             if named_worker and result.execution_error:
                 raise ValueError(result.message)

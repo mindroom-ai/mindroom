@@ -19,14 +19,14 @@ import pytest
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths, resolve_session_state_root
 from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
-from mindroom.shell import _bwrap, _seatbelt, local_sandbox
+from mindroom.shell import _bwrap, _seatbelt
+from mindroom.shell.environment import sandbox_command_environment
 from mindroom.shell.local_sandbox import (
     LocalSandboxError,
     LocalSandboxMode,
     LocalSandboxNetwork,
     LocalSandboxPolicy,
-    local_sandbox_environment,
-    probe_local_sandbox,
+    _probe_local_sandbox,
 )
 from mindroom.shell.runner import run_foreground
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -45,7 +45,7 @@ pytestmark = pytest.mark.skipif(sys.platform not in {"linux", "darwin"}, reason=
 def real_backend() -> None:
     """Run on hosts with a working backend; CI without user namespaces can still run the policy tests."""
     try:
-        probe_local_sandbox()
+        _probe_local_sandbox()
     except LocalSandboxError as exc:
         if os.environ.get("MINDROOM_TEST_REQUIRE_LOCAL_SANDBOX") == "1":
             pytest.fail(str(exc))
@@ -72,7 +72,14 @@ def policy(tmp_path: Path) -> LocalSandboxPolicy:
 async def _run(policy: LocalSandboxPolicy, code: str, *args: str) -> ShellRunResult:
     return await run_foreground(
         argv=[str(Path(sys.executable).resolve()), "-I", "-c", code, *args],
-        env=local_sandbox_environment(os.environ, policy=policy, extra_env_passthrough=None, path_prepend=()),
+        env=sandbox_command_environment(
+            os.environ,
+            workspace=policy.workspace,
+            workspace_writable=policy.mode == "workspace_write",
+            full_network=policy.network == "full",
+            extra_env_passthrough=None,
+            path_prepend=(),
+        ),
         sandbox=policy,
         cwd=None,
         tail=100,
@@ -250,7 +257,9 @@ async def test_process_lifecycle_removes_private_stage(policy: LocalSandboxPolic
 import os, pathlib, subprocess, sys, time
 if sys.argv[1] != 'natural':
     subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'])
-pathlib.Path('ready').write_text(os.environ['TMPDIR'])
+tmp_ready = pathlib.Path('ready.tmp')
+tmp_ready.write_text(os.environ['TMPDIR'])
+tmp_ready.replace('ready')
 if sys.argv[1] != 'natural':
     time.sleep(20)
 """
@@ -261,7 +270,14 @@ if sys.argv[1] != 'natural':
                 await asyncio.sleep(0.01)
 
     argv = [str(Path(sys.executable).resolve()), "-I", "-c", code, stop]
-    child = local_sandbox_environment(os.environ, policy=policy, extra_env_passthrough=None, path_prepend=())
+    child = sandbox_command_environment(
+        os.environ,
+        workspace=policy.workspace,
+        workspace_writable=True,
+        full_network=False,
+        extra_env_passthrough=None,
+        path_prepend=(),
+    )
     async with asyncio.TaskGroup() as group:
         task = group.create_task(
             run_foreground(
@@ -296,10 +312,11 @@ async def test_backend_unavailable_never_runs_unsandboxed(
     def unavailable() -> tuple[str, bool]:
         raise failure
 
-    monkeypatch.setattr(local_sandbox, "_probe_backend", unavailable)
+    monkeypatch.setattr(_bwrap if sys.platform == "linux" else _seatbelt, "probe", unavailable)
     marker = policy.workspace / "must-not-run"
     result = await _run(policy, "import pathlib, sys; pathlib.Path(sys.argv[1]).touch()", str(marker))
     assert result.execution_error
+    assert result.not_started
     assert result.return_code is None
     assert not marker.exists()
 
@@ -658,6 +675,9 @@ async def test_sandbox_refuses_a_retargeted_authorized_root(
     assert function is not None
     argv = [str(Path(sys.executable).resolve()), "-I", "-c", "print('started')"]
     assert "started" in await function.entrypoint(args=argv)
+    if workdir is None:
+        await function.entrypoint(args=argv, mindroom_output_path="ordinary.txt")
+        assert (policy.workspace / "ordinary.txt").read_text() == "started\n"
     base_dir.rename(base_dir.with_name(base_dir.name + "-original"))
     base_dir.symlink_to(sibling, target_is_directory=True)
     result = await function.entrypoint(args=argv)
@@ -720,6 +740,10 @@ async def test_sandbox_refuses_workspace_containing_a_credential(policy: LocalSa
     assert credential.is_symlink() == (target != credential)
     assert credential.read_text() == target.read_text() == "original"
 
+    # The configured path remains protected before the credential exists too.
     credential.unlink()
-    await function.entrypoint(args=argv, mindroom_output_path="ordinary.txt")
-    assert (policy.workspace / "ordinary.txt").read_text() == "ok\n"
+    result = await function.entrypoint(args=argv, mindroom_output_path="ordinary.txt")
+    assert isinstance(result, ToolOutcome)
+    assert "Unsafe local shell sandbox root" in result.content
+    assert not (policy.workspace / "started").exists()
+    assert not (policy.workspace / "ordinary.txt").exists()

@@ -11830,6 +11830,14 @@ If a sandbox root is refused because it contains a configured credential file, m
 When an exact command genuinely needs host access, `run_unsandboxed_shell_command` asks for separate approval with a justification, even during an auto-approve window.
 Review any executable inputs from a writable workspace, such as `.git/hooks`, before approving host execution.
 
+### Workers vs. Local OS Sandbox
+
+| Choose | When to use it | What it isolates |
+| --- | --- | --- |
+| [Docker or Kubernetes workers](https://docs.mindroom.chat/deployment/sandbox-proxy/) | Multi-user deployments or untrusted workloads. | Worker-routed tools and terminals run in containers, away from the MindRoom runtime. |
+| Local OS Sandbox | A trusted, single-user Mac or Linux host without Docker or Kubernetes. | Only `shell` commands are sandboxed; an exact host command can run once after you approve its card. |
+| Off | A trusted local development or power-user agent that needs host access. | No local OS sandbox; an allowed local shell runs with MindRoom's host permissions. |
+
 ### Example
 
 ```yaml
@@ -18851,6 +18859,7 @@ MindRoom therefore never filters the paths, commands, or imports of code-executi
 An agent whose code-execution tools run in the primary process is trusted with everything that process can reach, so restricting its other tools protects nothing.
 The `shell` tool refuses commands in the primary process unless [`defaults.allow_shell_without_worker`](https://docs.mindroom.chat/configuration/agents/#defaults) records that trust; other code-execution tools have no such setting.
 Operators who trust an agent to run locally can opt its shell into OS-level defense in depth through [`local_sandbox`](https://docs.mindroom.chat/tools/execution-and-coding/#shell); this does not isolate the agent's other tools or replace worker isolation.
+See [Workers vs. Local OS Sandbox](https://docs.mindroom.chat/tools/execution-and-coding/#workers-vs-local-os-sandbox) to choose among container isolation, local shell sandboxing, and trusted host execution.
 Treat configured writable roots, their contents, and passed-through values as intentional grants; on Linux a filesystem Unix socket in a mounted directory can still reach its host peer even without IP networking.
 Linux `full` shares the host network namespace; on both platforms `full` permits local IP connections such as the MindRoom API port without giving the command `MINDROOM_API_KEY`.
 The sandbox hides MindRoom's config, storage, and configured file-backed secrets, but separately managed operator files may remain readable under read-only system mounts such as `/etc`.

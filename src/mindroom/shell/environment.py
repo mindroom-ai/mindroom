@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.constants import (
     WORKSPACE_HOME_CONTRACT_ENV_NAMES,
+    shell_extra_env_values,
     subprocess_path_with_prepends,
     workspace_home_identity_env,
 )
@@ -55,6 +56,114 @@ _LOCAL_SHELL_PASSTHROUGH_ENV_KEYS = frozenset(
         "no_proxy",
     },
 )
+
+
+SANDBOX_LOADER_ENV = ("LD_LIBRARY_PATH", "NIX_LD", "NIX_LD_LIBRARY_PATH")
+_SYSTEM_ENV = frozenset(
+    [
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "SHELL",
+        "USER",
+        "VIRTUAL_ENV",
+        "PYTHONPATH",
+        *SANDBOX_LOADER_ENV,
+    ],
+)
+SANDBOX_CA_FILE_ENV = frozenset(
+    ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS"],
+)
+_CA_ENV = SANDBOX_CA_FILE_ENV | {"SSL_CERT_DIR"}
+_RESERVED_ENV = (
+    _SYSTEM_ENV
+    | _CA_ENV
+    | SHELL_NON_INTERACTIVE_ENV_DEFAULTS.keys()
+    | {
+        "HOME",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "PIP_CACHE_DIR",
+        "UV_CACHE_DIR",
+        "PYTHONPYCACHEPREFIX",
+        "BASH_ENV",
+        "ENV",
+        "NODE_USE_ENV_PROXY",
+        "GLIBC_TUNABLES",
+        "GCONV_PATH",
+        "LOCPATH",
+        "NLSPATH",
+    }
+)
+
+
+_BROKER_ENV = SANDBOX_CA_FILE_ENV | {
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "NODE_USE_ENV_PROXY",
+}
+
+
+def _extra_env_allowed(name: str) -> bool:
+    name = name.upper()
+    return (
+        name not in _RESERVED_ENV
+        and not name.endswith("_PROXY")
+        and not name.startswith(("MINDROOM_", "XDG_", "GIT_CONFIG", "LD_", "DYLD_"))
+    )
+
+
+def sandbox_command_environment(
+    process_env: Mapping[str, str],
+    *,
+    workspace: Path,
+    workspace_writable: bool,
+    full_network: bool,
+    extra_env_passthrough: str | None,
+    path_prepend: tuple[str, ...],
+) -> dict[str, str]:
+    """Start from an allowlist, never from runtime .env, plugin, CLI grant, or temporary-secret values."""
+    allowed = _SYSTEM_ENV | _CA_ENV if full_network else _SYSTEM_ENV
+    values = {name: value for name, value in process_env.items() if name in allowed}
+    passed = shell_extra_env_values(extra_env_passthrough=extra_env_passthrough, process_env=process_env)
+    values.update({name: value for name, value in passed.items() if _extra_env_allowed(name)})
+    path = subprocess_path_with_prepends(values.get("PATH", os.defpath), prepend_entries=path_prepend) or os.defpath
+    values["PATH"] = (
+        os.pathsep.join(str(Path(entry).resolve()) for entry in path.split(os.pathsep) if Path(entry).is_absolute())
+        or os.defpath
+    )
+    if workspace_writable:
+        values.update(sandbox_home_environment(workspace))
+    values["MINDROOM_AGENT_WORKSPACE"] = str(workspace)
+    return {**values, **SHELL_NON_INTERACTIVE_ENV_DEFAULTS, **vendor_telemetry_env_values()}
+
+
+def sandbox_home_environment(home: Path) -> dict[str, str]:
+    """Keep sandbox cache paths under the selected private home."""
+    cache = home / ".cache"
+    return {
+        **workspace_home_identity_env(home),
+        "XDG_CACHE_HOME": str(cache),
+        "PIP_CACHE_DIR": str(cache / "pip"),
+        "UV_CACHE_DIR": str(cache / "uv"),
+        "PYTHONPYCACHEPREFIX": str(cache / "pycache"),
+    }
+
+
+def sandbox_broker_environment(broker_env: Mapping[str, str]) -> dict[str, str]:
+    """Keep the network and Git settings supplied by the trusted local broker."""
+    return {
+        name: value
+        for name, value in broker_env.items()
+        if name in _BROKER_ENV or name.startswith("GIT_CONFIG_") or _extra_env_allowed(name)
+    }
 
 
 def shell_path_prepend_entries(shell_path_prepend: str | None) -> tuple[str, ...]:

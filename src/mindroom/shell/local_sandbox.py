@@ -13,17 +13,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
-from mindroom.constants import (
-    runtime_env_path,
-    secret_path_env_names,
-    shell_extra_env_values,
-    subprocess_path_with_prepends,
-    workspace_home_identity_env,
-)
-from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV, SHELL_NON_INTERACTIVE_ENV_DEFAULTS
+from mindroom.constants import runtime_env_path, secret_path_env_names
+from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
 from mindroom.shell import _bwrap, _seatbelt
-from mindroom.shell.environment import shell_path_prepend_entries
-from mindroom.vendor_telemetry import vendor_telemetry_env_values
+from mindroom.shell.environment import (
+    SANDBOX_CA_FILE_ENV,
+    SANDBOX_LOADER_ENV,
+    sandbox_broker_environment,
+    sandbox_command_environment,
+    sandbox_home_environment,
+    shell_path_prepend_entries,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
@@ -33,49 +33,6 @@ if TYPE_CHECKING:
 
 LocalSandboxMode = Literal["off", "read_only", "workspace_write"]
 LocalSandboxNetwork = Literal["off", "broker_only", "full"]
-
-_SYSTEM_ENV = frozenset(
-    [
-        "PATH",
-        "LANG",
-        "LC_ALL",
-        "LC_CTYPE",
-        "TZ",
-        "SHELL",
-        "USER",
-        "VIRTUAL_ENV",
-        "PYTHONPATH",
-        "LD_LIBRARY_PATH",
-        "NIX_LD",
-        "NIX_LD_LIBRARY_PATH",
-    ],
-)
-_LOADER_ENV = ("LD_LIBRARY_PATH", "NIX_LD", "NIX_LD_LIBRARY_PATH")
-_CA_FILE_ENV = frozenset(
-    ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS"],
-)
-_CA_ENV = _CA_FILE_ENV | {"SSL_CERT_DIR"}
-_RESERVED_ENV = (
-    _SYSTEM_ENV
-    | _CA_ENV
-    | SHELL_NON_INTERACTIVE_ENV_DEFAULTS.keys()
-    | {
-        "HOME",
-        "TMPDIR",
-        "TMP",
-        "TEMP",
-        "PIP_CACHE_DIR",
-        "UV_CACHE_DIR",
-        "PYTHONPYCACHEPREFIX",
-        "BASH_ENV",
-        "ENV",
-        "NODE_USE_ENV_PROXY",
-        "GLIBC_TUNABLES",
-        "GCONV_PATH",
-        "LOCPATH",
-        "NLSPATH",
-    }
-)
 
 
 class LocalSandboxError(RuntimeError):
@@ -191,13 +148,13 @@ def _sensitive_paths(policy: LocalSandboxPolicy) -> tuple[Path, ...]:
 
 def _runtime_secret_files(paths: RuntimePaths) -> tuple[Path, ...]:
     # Protect both runtime layers, even when one shadows the other, but leave public trust bundles alone.
-    names = sorted(secret_path_env_names(paths) - _CA_FILE_ENV - {"NIX_SSL_CERT_FILE"})
+    names = sorted(secret_path_env_names(paths) - SANDBOX_CA_FILE_ENV - {"NIX_SSL_CERT_FILE"})
     files: list[Path] = []
     for layer in (replace(paths, env_file_values={}), replace(paths, process_env={})):
         for name in names:
             if (value := layer.env_value(name)) is not None:
                 path = paths.config_dir / Path(value).expanduser()
-                if (target := path.resolve()).is_file():
+                if not (target := path.resolve()).is_dir():
                     files.extend((Path(os.path.normpath(path)), path.parent.resolve() / path.name, target))
     return tuple(dict.fromkeys(files))
 
@@ -251,83 +208,28 @@ def local_sandbox_launch_settings(
     ):
         policy = replace(policy, deny_paths=(*deny, session_root))
     _granted_mounts(policy, hidden, _sensitive_paths(policy))
-    return policy, local_sandbox_environment(
+    return policy, sandbox_command_environment(
         paths.process_env,
-        policy=policy,
+        workspace=workspace,
+        workspace_writable=mode == "workspace_write",
+        full_network=network == "full",
         extra_env_passthrough=extra_env_passthrough,
         path_prepend=shell_path_prepend_entries(shell_path_prepend),
     )
 
 
-_BROKER_ENV = _CA_FILE_ENV | {
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "NO_PROXY",
-    "no_proxy",
-    "NODE_USE_ENV_PROXY",
-}
-
-
-def _extra_env_allowed(name: str) -> bool:
-    name = name.upper()
-    return (
-        name not in _RESERVED_ENV
-        and not name.endswith("_PROXY")
-        and not name.startswith(("MINDROOM_", "XDG_", "GIT_CONFIG", "LD_", "DYLD_"))
-    )
-
-
-def local_sandbox_environment(
-    process_env: Mapping[str, str],
-    *,
-    policy: LocalSandboxPolicy,
-    extra_env_passthrough: str | None,
-    path_prepend: tuple[str, ...],
-) -> dict[str, str]:
-    """Start from an allowlist, never from runtime .env, plugin, CLI grant, or temporary-secret values."""
-    allowed = _SYSTEM_ENV | _CA_ENV if policy.network == "full" else _SYSTEM_ENV
-    values = {name: value for name, value in process_env.items() if name in allowed}
-    passed = shell_extra_env_values(extra_env_passthrough=extra_env_passthrough, process_env=process_env)
-    values.update({name: value for name, value in passed.items() if _extra_env_allowed(name)})
-    path = subprocess_path_with_prepends(values.get("PATH", os.defpath), prepend_entries=path_prepend) or os.defpath
-    values["PATH"] = os.pathsep.join(
-        str(Path(entry).resolve()) for entry in path.split(os.pathsep) if Path(entry).is_absolute()
-    )
-    if policy.mode == "workspace_write":
-        values.update(_home_environment(policy.workspace))
-    values["MINDROOM_AGENT_WORKSPACE"] = str(policy.workspace)
-    return {**values, **SHELL_NON_INTERACTIVE_ENV_DEFAULTS, **vendor_telemetry_env_values()}
-
-
-def _home_environment(home: Path) -> dict[str, str]:
-    cache = home / ".cache"
-    return {
-        **workspace_home_identity_env(home),
-        "XDG_CACHE_HOME": str(cache),
-        "PIP_CACHE_DIR": str(cache / "pip"),
-        "UV_CACHE_DIR": str(cache / "uv"),
-        "PYTHONPYCACHEPREFIX": str(cache / "pycache"),
-    }
-
-
-def _probe_backend() -> tuple[str, bool]:
-    if sys.platform == "linux":
-        return _bwrap.probe()
-    if sys.platform == "darwin":
-        return _seatbelt.probe(), False
-    msg = f"unsupported platform {sys.platform!r}"
-    raise RuntimeError(msg)
-
-
-def probe_local_sandbox() -> None:
-    """Fail closed if the local sandbox cannot establish isolation on this host."""
+def _probe_local_sandbox() -> tuple[str, bool]:
+    """Return a launcher only if it can establish isolation on this host."""
     try:
-        _probe_backend()
+        if sys.platform == "linux":
+            return _bwrap.probe()
+        if sys.platform == "darwin":
+            return _seatbelt.probe(), False
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         msg = f"Local shell sandbox unavailable: {exc}"
         raise LocalSandboxError(msg) from exc
+    msg = f"Local shell sandbox unavailable: unsupported platform {sys.platform!r}"
+    raise LocalSandboxError(msg)
 
 
 def _granted_mounts(
@@ -418,7 +320,7 @@ def _broker_endpoint(env: Mapping[str, str]) -> tuple[str, int]:
 def _stage_certs(policy: LocalSandboxPolicy, stage: Path, env: dict[str, str]) -> tuple[Path, ...]:
     primary_ca = policy.storage_root.resolve() / "egress_broker" / "primary_ca"
     copied: dict[Path, Path] = {}
-    for name in sorted(_CA_FILE_ENV & (policy.broker_env or {}).keys()):
+    for name in sorted(SANDBOX_CA_FILE_ENV & (policy.broker_env or {}).keys()):
         path = Path(env[name]).resolve(strict=True)
         if path.parent != primary_ca or not path.is_file():
             msg = "Local shell sandbox broker CA must be a public file in egress_broker/primary_ca"
@@ -442,7 +344,7 @@ def prepare_local_sandbox(
             hidden = _canonical_paths(_reopenable_roots(policy))
             sensitive = _sensitive_paths(policy)
             cwd_path, mounts = _mounts(policy, cwd, env, hidden, sensitive)
-            launcher = _probe_backend()
+            launcher = _probe_local_sandbox()
             linux = sys.platform == "linux"
             stage = Path(
                 resources.enter_context(
@@ -457,7 +359,7 @@ def prepare_local_sandbox(
                 raise LocalSandboxError(msg)  # noqa: TRY301 - ExitStack cleans the overlapping stage.
             temp = stage / "tmp"
             env = dict(env)
-            env.update(_home_environment(policy.workspace if policy.mode == "workspace_write" else temp))
+            env.update(sandbox_home_environment(policy.workspace if policy.mode == "workspace_write" else temp))
             env.update(
                 MINDROOM_AGENT_WORKSPACE=str(policy.workspace),
                 TMPDIR=str(temp),
@@ -466,13 +368,7 @@ def prepare_local_sandbox(
             )
             certs = ()
             if policy.network != "off" and policy.broker_env:
-                env.update(
-                    {
-                        name: value
-                        for name, value in policy.broker_env.items()
-                        if name in _BROKER_ENV or name.startswith("GIT_CONFIG_") or _extra_env_allowed(name)
-                    },
-                )
+                env.update(sandbox_broker_environment(policy.broker_env))
                 certs = _stage_certs(policy, stage, env)
             endpoint = _broker_endpoint(env if policy.broker_env else {}) if policy.network == "broker_only" else None
             if linux:
@@ -480,7 +376,7 @@ def prepare_local_sandbox(
                 if endpoint is not None:
                     broker_socket = stage / "broker.sock"
                     resources.callback(_bwrap.broker_relay(broker_socket, endpoint))
-                loader_env = {name: env.pop(name) for name in _LOADER_ENV if name in env}
+                loader_env = {name: env.pop(name) for name in SANDBOX_LOADER_ENV if name in env}
                 argv = _bwrap.command(
                     launcher,
                     argv,

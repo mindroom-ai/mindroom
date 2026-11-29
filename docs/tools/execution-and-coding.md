@@ -195,6 +195,14 @@ If a sandbox root is refused because it contains a configured credential file, m
 When an exact command genuinely needs host access, `run_unsandboxed_shell_command` asks for separate approval with a justification, even during an auto-approve window.
 Review any executable inputs from a writable workspace, such as `.git/hooks`, before approving host execution.
 
+### Workers vs. Local OS Sandbox
+
+| Choose | When to use it | What it isolates |
+| --- | --- | --- |
+| [Docker or Kubernetes workers](../deployment/sandbox-proxy.md) | Multi-user deployments or untrusted workloads. | Worker-routed tools and terminals run in containers, away from the MindRoom runtime. |
+| Local OS Sandbox | A trusted, single-user Mac or Linux host without Docker or Kubernetes. | Only `shell` commands are sandboxed; an exact host command can run once after you approve its card. |
+| Off | A trusted local development or power-user agent that needs host access. | No local OS sandbox; an allowed local shell runs with MindRoom's host permissions. |
+
 ### Example
 
 ```yaml

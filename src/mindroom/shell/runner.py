@@ -49,6 +49,7 @@ class ShellRunResult:
     """The exit status of a command that ended within the call; None when it did not start or still runs."""
     timed_out: bool = False
     background_rejected: bool = False
+    not_started: bool = False
 
     @property
     def failed(self) -> bool:
@@ -140,6 +141,7 @@ class ActiveCommand:
                     f"Error: {exc}",
                     output_file_handled=output_destination is not None,
                     execution_error=True,
+                    not_started=True,
                 )
             argv, env, cwd = prepared.argv, prepared.env, prepared.cwd
             kill_group_after_exit = True
@@ -153,7 +155,7 @@ class ActiveCommand:
                 prepared.cleanup()
             if capture is not None:
                 capture.close()
-            return ShellRunResult(f"Error: {exc}", execution_error=True)
+            return ShellRunResult(f"Error: {exc}", execution_error=True, not_started=prepared is not None)
 
         try:
             managed = await ManagedProcess.spawn(argv, env, cwd, stdin=stdin, stderr=stderr)
@@ -170,6 +172,7 @@ class ActiveCommand:
                         f"Error: {prefix}{exc}",
                         output_file_handled=prepared is not None and capture is not None,
                         execution_error=True,
+                        not_started=prepared is not None,
                     )
                 raise
             finally:
