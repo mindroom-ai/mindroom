@@ -1505,6 +1505,8 @@ depends_on = [
     "mindroom.approval.events",
     "mindroom.entity_resolution",
     "mindroom.constants",
+    "mindroom.contacts.parties",
+    "mindroom.matrix_identifiers",
     "mindroom.event_journal",
     "mindroom.event_journal.matrix_delivery",
     "mindroom.tool_system.tool_calls",

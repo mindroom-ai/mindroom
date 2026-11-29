@@ -148,7 +148,7 @@ def cross_signing_status_line(client: nio.AsyncClient) -> str:
     if identity is None:
         return "not bootstrapped (bot device shows as unverified)"
     if client.device_id in identity.signed_devices:
-        return f"active (master key `ed25519:{identity.master_public_key}`)"
+        return "active (this device is self-signed)"
     return "keys present, but this device is not yet self-signed"
 
 

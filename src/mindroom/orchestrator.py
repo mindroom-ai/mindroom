@@ -758,6 +758,7 @@ class _MultiAgentOrchestrator:
             transport=self._approval_transport,
             cards=self._approval_cards(),
             recovery=self._approval_recovery,
+            config_getter=lambda: self.config,
         )
 
     def _running_bots_for_entities(self, entity_names: Iterable[str]) -> list[AgentBot]:

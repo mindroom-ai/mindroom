@@ -170,7 +170,7 @@ def test_status_line_not_bootstrapped() -> None:
 
 
 def test_status_line_active_when_device_signed() -> None:
-    """The status line reports an active identity once the device is signed."""
+    """The status line reports the device's status, not its master key."""
     client = MagicMock(spec=nio.AsyncClient)
     client.device_id = "DEVICEID"
     identity = MagicMock()
@@ -179,8 +179,10 @@ def test_status_line_active_when_device_signed() -> None:
     client.cross_signing_identity = identity
 
     line = cross_signing_status_line(client)
-    assert "active" in line
-    assert "MASTERKEY" in line
+    assert line == "active (this device is self-signed)"
+    assert "ed25519:" not in line
+    assert "master key" not in line
+    assert identity.master_public_key not in line
 
 
 def test_status_line_keys_present_but_device_unsigned() -> None:
