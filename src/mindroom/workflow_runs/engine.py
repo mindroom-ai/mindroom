@@ -28,6 +28,7 @@ from mindroom.script_runs.manager import ScriptRunLimits, ScriptRuntimeNotReadyE
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunState, utc_timestamp
 from mindroom.script_runs.store import ScriptRunNotFoundError
 from mindroom.tool_jobs.resources import ExecutionResources
+from mindroom.tool_system.worker_routing import durable_conversation_scope
 from mindroom.workflow_runs import interactions, nodes
 from mindroom.workflow_runs.agent_nodes import AgentRuntime, node_prompt, works
 from mindroom.workflow_runs.limits import WorkflowLimits, budget_exceeded, ceiling, limit_reached, run_usage, usd
@@ -57,7 +58,7 @@ if TYPE_CHECKING:
     from mindroom.script_runs.broker import ScriptToolBroker
     from mindroom.script_runs.manager import ScriptResourceProfileName, ScriptRunManager
     from mindroom.script_runs.models import ScriptRunRecord, ScriptToolGrant
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
     from mindroom.workflow_runs.store import WorkflowRunStore
 
 logger = get_logger(__name__)
@@ -80,7 +81,7 @@ _CHARGE_SECONDS = 60.0
 
 # What the saved owner of a run has now in the run's conversation: its live context once access is confirmed,
 # "pending" while it cannot be checked yet, "revoked" when it is gone.
-type ResumeAccess = ToolRuntimeContext | Literal["pending", "revoked"]
+type ResumeAccess = ToolExecutionContext | Literal["pending", "revoked"]
 
 
 class _Unset(Enum):
@@ -175,7 +176,7 @@ class WorkflowEngine:
         # What the saved owner of a run may start an attempt with now; set by the runtime that knows the live bots.
         self.owner_access: Callable[[WorkflowRun], ResumeAccess] = lambda _run: "pending"
         # Live workflow limits for an authorized owner context; read only where limits are used.
-        self.owner_limits: Callable[[ToolRuntimeContext, str], WorkflowLimits] = lambda _ctx, _agent: WorkflowLimits()
+        self.owner_limits: Callable[[ToolExecutionContext, str], WorkflowLimits] = lambda _ctx, _agent: WorkflowLimits()
         # The bot that serves a run, which posts its cards and acts on the events people send to them: its agent's,
         # or the bot its agent answers through. None while that bot is not running; set by the same runtime.
         self.served_by: Callable[[WorkflowRun], str | None] = lambda run: run.agent_name
@@ -536,7 +537,7 @@ class WorkflowEngine:
             self.wake_node(n.run_id, f"n{n.seq}")
         return changed
 
-    def authorize(self, run: WorkflowRun, grant: ScriptToolGrant | None = None) -> ToolRuntimeContext | str | None:
+    def authorize(self, run: WorkflowRun, grant: ScriptToolGrant | None = None) -> ToolExecutionContext | str | None:
         """Say whether *run* may act now: its owner's live context, why not, or None while that cannot be said yet.
 
         The one check before an attempt starts and before any call of the run is made, a tool's, an agent's or
@@ -557,9 +558,9 @@ class WorkflowEngine:
     def admit(
         self,
         run: WorkflowRun,
-        caller: ToolRuntimeContext | None = None,
+        caller: ToolExecutionContext | None = None,
         limits: WorkflowLimits | None = None,
-    ) -> tuple[ToolRuntimeContext, WorkflowLimits] | str | None:
+    ) -> tuple[ToolExecutionContext, WorkflowLimits] | str | None:
         """Say what the next attempt of *run* starts with now, why it gets none, or None while that cannot be said yet.
 
         The one check of a start, a person's resume and a replay after an interruption: asked before a resume
@@ -578,8 +579,8 @@ class WorkflowEngine:
             and not replay
             and (run.room_id, run.thread_root_event_id)
             == (
-                caller.room_id,
-                caller.resolved_thread_id,
+                durable_conversation_scope(caller.execution_identity),
+                caller.execution_identity.resolved_thread_id,
             )
         ):
             context, resolved_limits = caller, limits or self.owner_limits(caller, run.agent_name)
@@ -594,7 +595,7 @@ class WorkflowEngine:
     async def launch(
         self,
         run_id: str,
-        caller: ToolRuntimeContext | None = None,
+        caller: ToolExecutionContext | None = None,
         limits: WorkflowLimits | None = None,
         *,
         owner: str | None = None,
@@ -625,7 +626,7 @@ class WorkflowEngine:
     async def _launch(
         self,
         run_id: str,
-        caller: ToolRuntimeContext | None,
+        caller: ToolExecutionContext | None,
         limits: WorkflowLimits | None,
         owner: str | None,
         epoch: int | None,

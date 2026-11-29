@@ -422,7 +422,6 @@ visibility = [
     "mindroom.agent_cli.minimal_agent",
     "mindroom.agent_cli.minimal_mode_preflight",
     "mindroom.delegation.targets",
-    "mindroom.headless",
     "mindroom.agent_cli.response_owner",
     "mindroom.agent_cli.turn",
     "mindroom.agent_cli.cli_approval_recovery",
@@ -430,6 +429,8 @@ visibility = [
     "mindroom.delegation.lifecycle",
     "mindroom.api.agent_cli",
     "mindroom.orchestrator",
+    "mindroom._headless_gateway",
+    "mindroom._headless_workflow",
 ]
 
 [[interfaces]]
@@ -643,6 +644,7 @@ visibility = [
     "mindroom.matrix.durable_ingestion",
     "mindroom.matrix.durable_membership",
     "mindroom.final_delivery",
+    "mindroom._headless_workflow",
 ]
 
 [[modules]]
@@ -1822,6 +1824,7 @@ visibility = [
     "mindroom.custom_tools.terminal",
     "mindroom.scheduling.scheduled_tool_calls",
     "mindroom.script_runs.broker",
+    "mindroom._headless_workflow",
 ]
 
 [[modules]]
@@ -3061,10 +3064,10 @@ depends_on = [
 path = "mindroom.api.listener"
 depends_on = ["mindroom.background_tasks", "mindroom.logging_config"]
 visibility = [
-    "mindroom.headless",
     "mindroom.api.plugin_origins",
     "mindroom.api.script_gateway",
     "mindroom.api.tailnet_ssh_gateway",
+    "mindroom._headless_gateway",
 ]
 
 [[modules]]
@@ -3846,6 +3849,7 @@ depends_on = [
     "mindroom.workflow_runs.store",
     "mindroom.script_runs.models",
     "mindroom.script_runs.broker",
+    "mindroom.tool_system.runtime_context",
 ]
 
 [[interfaces]]
@@ -3923,6 +3927,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.script_runs.broker",
     "mindroom.script_runs.manager",
+    "mindroom.tool_system.worker_routing",
 ]
 
 [[interfaces]]
@@ -4008,7 +4013,6 @@ expose = ["RunViews"]
 path = "mindroom.orchestration.workflow_runtime"
 depends_on = [
     "mindroom.constants",
-    "mindroom.custom_tools.workflow",
     "mindroom.tool_jobs.runtime",
     "mindroom.workflow_runs.agent_nodes",
     "mindroom.workflow_runs.engine",
@@ -4017,6 +4021,7 @@ depends_on = [
     "mindroom.workflow_runs.view",
     "mindroom.script_runs.models",
     "mindroom.logging_config",
+    "mindroom.workflow_runs.start",
 ]
 visibility = ["mindroom.orchestrator"]
 
@@ -4024,7 +4029,6 @@ visibility = ["mindroom.orchestrator"]
 path = "mindroom.custom_tools.workflow"
 depends_on = [
     "mindroom.config.main",
-    "mindroom.config.resolution",
     "mindroom.constants",
     "mindroom.delegation.lifecycle",
     "mindroom.matrix.event_types",
@@ -4035,11 +4039,8 @@ depends_on = [
     "mindroom.tool_jobs.settings",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.invocation",
-    "mindroom.tool_system.plugins",
     "mindroom.tool_system.runtime_context",
-    "mindroom.tool_system.settings",
     "mindroom.tool_system.tool_hooks",
-    "mindroom.tool_system.worker_routing",
     "mindroom.tools.native_helpers",
     "mindroom.workflow_runs.answers",
     "mindroom.workflow_runs.limits",
@@ -4050,8 +4051,7 @@ depends_on = [
     "mindroom.workflow_runs.saved",
     "mindroom.workflow_runs.store",
     "mindroom.workers.models",
-    "mindroom.background_tasks",
-    "mindroom.script_runs.manager",
+    "mindroom.workflow_runs.start",
 ]
 
 [[modules]]
@@ -4069,7 +4069,7 @@ depends_on = [
 
 [[interfaces]]
 from = ["mindroom.custom_tools.workflow_peers"]
-expose = ["WorkflowPeerTools"]
+expose = ["WorkflowPeerTools", "workflow_peer_engine_scope"]
 
 [[modules]]
 path = "mindroom.api.schedules"
@@ -6369,6 +6369,7 @@ visibility = [
     "mindroom.orchestrator",
     "mindroom.tool_jobs.provenance",
     "mindroom.mcp.oauth",
+    "mindroom._headless_workflow",
 ]
 
 [[modules]]
@@ -10707,9 +10708,14 @@ expose = [
 from = ["mindroom.tool_system.runtime_context"]
 
 [[interfaces]]
+from = ["mindroom.tool_system.runtime_context"]
+expose = ["DetachedToolRuntime", "tool_execution_scope"]
+visibility = ["mindroom._headless_workflow", "mindroom.script_runs.broker", "mindroom.workflow_runs.agent_nodes"]
+
+[[interfaces]]
 expose = ["detached_authority_scope"]
 from = ["mindroom.tool_system.runtime_context"]
-visibility = ["mindroom.tool_system.agent_tool_calls"]
+visibility = ["mindroom.tool_system.agent_tool_calls", "mindroom.headless"]
 
 [[interfaces]]
 expose = ["register_tool_runtime_media_attachment"]
@@ -10805,6 +10811,17 @@ expose = [
 visibility = ["mindroom.credentials.manager"]
 exclusive = true
 
+
+[[interfaces]]
+from = ["mindroom.tool_system.worker_routing"]
+expose = ["durable_conversation_scope"]
+visibility = [
+    "mindroom._headless_workflow",
+    "mindroom.script_runs.broker",
+    "mindroom.script_runs.manager",
+    "mindroom.workflow_runs.engine",
+    "mindroom.workflow_runs.start",
+]
 
 [[interfaces]]
 from = ["mindroom.tool_system.worker_routing"]
@@ -12468,6 +12485,7 @@ visibility = [
     "mindroom.loop_hooks",
     "mindroom.workflow_runs.agent_nodes",
     "mindroom.headless",
+    "mindroom.workflow_runs.start",
 ]
 
 [[modules]]
@@ -13240,6 +13258,8 @@ visibility = [
     "mindroom.custom_tools.desktop_shell",
     "mindroom.orchestration.workflow_runtime",
     "mindroom.workflow_runs.agent_nodes",
+    "mindroom._headless_workflow",
+    "mindroom.headless",
 ]
 
 [[modules]]
@@ -18000,9 +18020,6 @@ depends_on = ["mindroom.constants"]
 path = "mindroom.headless"
 depends_on = [
     "mindroom.agent_cli.minimal_mode_preflight",
-    "mindroom.agent_cli.session",
-    "mindroom.api.agent_cli",
-    "mindroom.api.listener",
     "mindroom.agent_reply_membership",
     "mindroom.ai",
     "mindroom.config.runtime",
@@ -18025,6 +18042,12 @@ depends_on = [
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.worker_routing",
     "mindroom.turn_model",
+    "mindroom.background_tasks",
+    "mindroom._headless_gateway",
+    "mindroom._headless_workflow",
+    "mindroom.script_runs.manager",
+    "mindroom.tool_jobs.runtime",
+    "mindroom.workflow_runs.store",
 ]
 
 [[modules]]
@@ -18507,3 +18530,64 @@ depends_on = [
     "mindroom.session_storage.lanes",
     "mindroom.constants",
 ]
+
+[[modules]]
+path = "mindroom._headless_gateway"
+depends_on = [
+    "mindroom.agent_cli.minimal_mode_preflight",
+    "mindroom.agent_cli.session",
+    "mindroom.api.agent_cli",
+    "mindroom.api.listener",
+]
+visibility = ["mindroom._headless_workflow", "mindroom.headless"]
+
+[[modules]]
+path = "mindroom._headless_workflow"
+depends_on = [
+    "mindroom._headless_gateway",
+    "mindroom.agent_cli.session",
+    "mindroom.api.script_gateway",
+    "mindroom.api.workflow_gateway",
+    "mindroom.approval.tool_approval",
+    "mindroom.background_tasks",
+    "mindroom.custom_tools.workflow_peers",
+    "mindroom.event_journal",
+    "mindroom.file_locks",
+    "mindroom.mcp.toolkit",
+    "mindroom.path_confinement",
+    "mindroom.script_runs.broker",
+    "mindroom.script_runs.manager",
+    "mindroom.script_runs.store",
+    "mindroom.script_runs.worker_client",
+    "mindroom.shell.supervisor",
+    "mindroom.tool_jobs.runtime",
+    "mindroom.tool_system.agent_tools",
+    "mindroom.tool_system.output_files",
+    "mindroom.tool_system.plugins",
+    "mindroom.tool_system.runtime_context",
+    "mindroom.tool_system.worker_routing",
+    "mindroom.workflow_runs.agent_nodes",
+    "mindroom.workflow_runs.engine",
+    "mindroom.workflow_runs.limits",
+    "mindroom.workflow_runs.models",
+    "mindroom.workflow_runs.start",
+    "mindroom.workflow_runs.store",
+]
+visibility = ["mindroom.headless"]
+
+[[modules]]
+path = "mindroom.workflow_runs.start"
+depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.config.resolution",
+    "mindroom.delegation.lifecycle",
+    "mindroom.script_runs.manager",
+    "mindroom.tool_system.plugins",
+    "mindroom.tool_system.settings",
+    "mindroom.tool_system.worker_routing",
+    "mindroom.workflow_runs.limits",
+    "mindroom.workflow_runs.models",
+    "mindroom.workflow_runs.nodes",
+    "mindroom.workflow_runs.store",
+]
+visibility = ["mindroom._headless_workflow", "mindroom.custom_tools.workflow", "mindroom.orchestration.workflow_runtime"]

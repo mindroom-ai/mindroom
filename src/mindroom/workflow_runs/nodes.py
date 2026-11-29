@@ -104,7 +104,7 @@ if TYPE_CHECKING:
 
     from mindroom.delegation.state import DelegationChild
     from mindroom.script_runs.models import ScriptRunRecord
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.runtime_context import ToolExecutionContext
     from mindroom.workers.models import ScriptResourceProfileName, WorkerSandboxConfig
     from mindroom.workflow_runs.agent_nodes import AgentRuntime
     from mindroom.workflow_runs.engine import WorkflowEngine
@@ -237,7 +237,7 @@ async def run_info(engine: WorkflowEngine, attempt: ScriptRunRecord) -> dict[str
     return {"run_id": run.run_id, "attempt": run.attempt, "args": run.args}
 
 
-async def resolve_source(engine: WorkflowEngine, context: ToolRuntimeContext, arguments: Mapping[str, Any]) -> bytes:
+async def resolve_source(engine: WorkflowEngine, context: ToolExecutionContext, arguments: Mapping[str, Any]) -> bytes:
     """Return the script a start names: inline source, workspace file, or saved workflow."""
     source, path, name = arguments.get("source"), arguments.get("path"), arguments.get("name")
     if sum(value is not None for value in (source, path, name)) != 1:
@@ -448,7 +448,7 @@ def _prepare_shell_worker(
     engine: WorkflowEngine,
     run: WorkflowRun,
     node: WorkflowNode,
-    context: ToolRuntimeContext,
+    context: ToolExecutionContext,
     arguments: dict[str, object],
     *,
     commit: bool,
@@ -469,6 +469,9 @@ def _prepare_shell_worker(
             msg = "resource_profile requires worker, sandbox=True, or mount_dir."
             raise NamedWorkerError(msg)
         return _ShellExecutionPlan({k: v for k, v in arguments.items() if k not in ("sandbox", "mount_read_only")})
+    if context.execution_identity.channel == "headless":
+        msg = "Headless workflow shell calls cannot use workers or sandboxes."
+        raise WorkflowRunStoreError(msg)
 
     owner_scope, private_names = resolve_named_worker_scope(
         context.agent_name,
@@ -536,7 +539,7 @@ async def _new_call_error(
     turn_ctx: _TurnContext | None,
 ) -> dict[str, object] | None:
     """Return a terminal error dict if a new tool/agent/turn call is refused before dispatch, else None."""
-    authorized: ToolRuntimeContext | None = None
+    authorized: ToolExecutionContext | None = None
     if grant is not None:
         access = engine.authorize(run, grant)
         if access is None:
@@ -683,6 +686,9 @@ def _timer_node(node: WorkflowNode) -> WorkflowNode:
 
 async def _save_wait(engine: WorkflowEngine, run: WorkflowRun, epoch: int, node: WorkflowNode) -> NodeReceipt:
     if node.kind == "ask":
+        if run.execution_identity.get("channel") == "headless":
+            msg = "Headless workflows cannot use ask_user."
+            raise WorkflowRunStoreError(msg)
         validate_question_options(node.request.get("options"))
         node = replace(node, state=WorkflowNodeState.WAITING, waiting_on="user")
     else:
@@ -931,7 +937,7 @@ async def _dispatch_tool(
                     engine,
                     run,
                     node,
-                    cast("ToolRuntimeContext", access),
+                    cast("ToolExecutionContext", access),
                     tool_call[1],
                     commit=True,
                 )

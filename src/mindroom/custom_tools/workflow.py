@@ -2,25 +2,19 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import hashlib
 import json
-import math
 from collections import Counter
-from dataclasses import fields
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
-from mindroom.background_tasks import run_blocking_or_compensate
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
-from mindroom.config.resolution import authored_tool_entries
 from mindroom.constants import RuntimePaths  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.delegation.lifecycle import running_child_id, running_child_run
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_EVENT_TYPE
 from mindroom.matrix.state import resolve_room_aliases
-from mindroom.script_runs.manager import workflow_placement
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
 from mindroom.tool_jobs.runtime import (
@@ -34,11 +28,8 @@ from mindroom.tool_jobs.runtime import (
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled, toolkit_is_background_excluded
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.invocation import current_tool_call
-from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
-from mindroom.tool_system.settings import resolve_tool_settings
+from mindroom.tool_system.runtime_context import ToolRuntimeContext, get_tool_runtime_context, tool_runtime_context
 from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
-from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.tools.native_helpers import validate_action_params
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 from mindroom.workflow_runs.answers import handle_workflow_answer
@@ -50,12 +41,12 @@ from mindroom.workflow_runs.models import (
     WorkflowRun,
     WorkflowRunState,
     display_run_status,
-    new_workflow_run_id,
 )
 from mindroom.workflow_runs.nodes import resolve_source
 from mindroom.workflow_runs.peers import all_messages, all_state
 from mindroom.workflow_runs.replay import calling_node, nested_key, result_digest
 from mindroom.workflow_runs.saved import list_saved, save_source
+from mindroom.workflow_runs.start import preflight_source, reserve_workflow, validate_max_cost_usd, workflow_limits
 from mindroom.workflow_runs.store import WorkflowRunNotFoundError, WorkflowRunStoreError, owned_run
 
 if TYPE_CHECKING:
@@ -64,7 +55,6 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import WorkflowNode
 
@@ -292,7 +282,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         if stopped is not None and outer is not None:
             op = partial(self._continue_child, engine, context, origin, outer, stopped, arguments)
         else:
-            op = partial(self._reserve, engine, context, origin, arguments, outer=outer, source=text)
+            op = partial(reserve_workflow, self.limits, engine, context, origin, arguments, outer=outer, source=text)
         return await engine.delivery(await engine.attend(origin, op, context, self.limits))
 
     async def _help(self) -> str:
@@ -506,90 +496,13 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             after = partial(hooks, before=False)
             if action == "resume":
                 return await _resume_job(engine, context, arguments, self.limits, job_id, runtime, after=after)
-            run = await self._reserve(engine, context, job_id, arguments, job_id=job_id)
+            run = await reserve_workflow(self.limits, engine, context, job_id, arguments, job_id=job_id)
 
             async def refused() -> bool:
                 return await asyncio.to_thread(engine.store.delete_intent, run.run_id, job_id, run.epoch)
         except ValueError as exc:
             return str(exc)
         return _run_job(engine, run, job_id, context, self.limits, after=after, refused=refused)
-
-    async def _reserve(
-        self,
-        engine: WorkflowEngine,
-        context: ToolRuntimeContext,
-        origin: str,
-        arguments: Mapping[str, Any],
-        job_id: str | None = None,
-        outer: tuple[str, str, int] | None = None,
-        source: bytes | None = None,
-    ) -> WorkflowRun:
-        """Check one start and write its intent, or return the run *origin* reserved before; a refusal raises.
-
-        *job_id* names the job the run is reserved for, which no call that waits for its run itself has. *outer* is
-        the call of a run that this start is made in: the new run is a run inside that one, under that call, and
-        *source* is its script as its key was made from.
-        """
-        title = arguments.get("title")
-        raw_max_concurrent = arguments.get("max_concurrent")
-        max_concurrent = 16 if raw_max_concurrent is None else raw_max_concurrent
-        if isinstance(max_concurrent, bool) or not isinstance(max_concurrent, int) or max_concurrent < 1:
-            msg = "max_concurrent must be a whole number of at least 1."
-            raise WorkflowRunStoreError(msg)
-        max_cost = _validated_max_cost_usd(arguments.get("max_cost_usd"))
-        # The operator's ceiling is the most a start may ask for.
-        max_concurrent = min(max_concurrent, self.limits.max_concurrent_agents or max_concurrent)
-        placement = workflow_placement(context.config, context.runtime_paths)
-        if placement not in ("worker", "local"):
-            raise WorkflowRunStoreError(placement)
-        raw = await resolve_source(engine, context, arguments) if source is None else source
-        text = _preflight(raw)
-        hours = self.limits.max_runtime_hours
-        intent = WorkflowRun(
-            run_id=new_workflow_run_id(),
-            agent_name=context.agent_name,
-            owner_user_id=context.requester_id,
-            room_id=context.room_id,
-            thread_root_event_id=context.resolved_thread_id,
-            execution_identity=serialize_tool_execution_identity(context.execution_identity),
-            # The tools a narrowed agent was left with are the run's, whatever its agent has, and a run inside a
-            # run has no more than that run.
-            persona=ceiling(context, engine.store.get_run(outer[0]).persona if outer else None),
-            # Kept whole: a frame that shows it shortens it.
-            title=str(title) if title else None,
-            source=text,
-            source_digest=hashlib.sha256(text.encode()).hexdigest(),
-            args=arguments.get("args"),
-            max_concurrent=max_concurrent,
-            max_cost_usd=max_cost,
-            resource_profile=arguments.get("resource_profile"),
-            runtime_seconds_left=hours * 3600 if hours else None,
-            origin_job_id=origin,
-            owner=origin,
-            job_id=job_id,
-            parent_run_id=outer[0] if outer else None,
-            parent_node_key=outer[1] if outer else None,
-            # The agents the run runs are subagents of the one that starts it, one level below it. A script that
-            # starts a run is no agent: its run's agents are as deep as its own.
-            depth=child.child.depth
-            if (child := running_child_run()) is not None
-            else engine.store.get_run(outer[0]).depth
-            if outer
-            else 0,
-        )
-        store = engine.store
-
-        def take_back(reserved: tuple[WorkflowRun, bool]) -> None:
-            if reserved[1]:
-                store.delete_intent(reserved[0].run_id, origin, 0)
-
-        # On a thread, where it waits for the store's writer. A call cancelled meanwhile takes back the intent it
-        # wrote; the engine keeps an inline caller's cancellation away from here and ends the run itself.
-        reserve = partial(store.reserve_run, intent, max_active=self.limits.max_concurrent_runs)
-        run, created = await run_blocking_or_compensate(reserve, take_back)
-        if outer is not None and created:
-            await engine.nest(run)
-        return run
 
     async def _continue_child(
         self,
@@ -604,7 +517,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         reopened = await engine.reopen(
             child.run_id,
             context,
-            max_cost_usd=_validated_max_cost_usd(arguments.get("max_cost_usd")),
+            max_cost_usd=validate_max_cost_usd(arguments.get("max_cost_usd")),
             limits=self.limits,
             owner=origin,
             epoch=child.epoch,
@@ -669,7 +582,7 @@ async def _resumption(
     call, took it before, and the write that takes a run refuses it a second time.
     """
     source, path, rerun = arguments.get("source"), arguments.get("path"), arguments.get("rerun") or ()
-    max_cost = _validated_max_cost_usd(arguments.get("max_cost_usd"))
+    max_cost = validate_max_cost_usd(arguments.get("max_cost_usd"))
     if source is not None and path is not None:
         raise WorkflowRunStoreError(_AT_MOST_ONE_SOURCE)
     run = _owned(engine, context, str(arguments.get("run_id")))
@@ -682,7 +595,7 @@ async def _resumption(
         raise WorkflowRunStoreError(msg)
     text = None
     if source is not None or path is not None:
-        text = _preflight(await engine.scripts.resolve_source(context, source=source, path=path))
+        text = preflight_source(await engine.scripts.resolve_source(context, source=source, path=path))
     # What the resume may hand on: the turn's persona, and no more than the run its call is made in keeps.
     outer = _outer_call()
     persona = ceiling(context, engine.store.get_run(outer[0]).persona if outer else None)
@@ -690,50 +603,6 @@ async def _resumption(
     if max_cost is not None:
         request["max_cost_usd"] = max_cost
     return run, request
-
-
-def _preflight(raw: bytes) -> str:
-    """Compile without executing and validate a plain entry point before trailing declarations."""
-    filename = "<workflow>"
-    try:
-        tree = ast.parse(raw, filename=filename)
-        compile(tree, filename, "exec")
-    except SyntaxError as exc:
-        location = f" on line {exc.lineno}" if exc.lineno is not None else ""
-        msg = f"SyntaxError{location}: {exc.msg}"
-        raise WorkflowRunStoreError(msg) from exc
-    # Look past declarations such as ARGS and helpers; leave dynamic cases to the worker.
-    for main in reversed(tree.body):
-        if isinstance(main, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            if main.name != "main" and not main.decorator_list:
-                continue
-        elif isinstance(main, (ast.Assign, ast.AnnAssign)):
-            targets = main.targets if isinstance(main, ast.Assign) else [main.target]
-            if all(isinstance(target, ast.Name) and target.id != "main" for target in targets):
-                continue
-        break
-    else:
-        return raw.decode()
-    if isinstance(main, (ast.FunctionDef, ast.AsyncFunctionDef)) and main.name == "main" and not main.decorator_list:
-        if isinstance(main, ast.AsyncFunctionDef):
-            msg = f"Line {main.lineno}: main(args) must be synchronous; use def main(args)."
-            raise WorkflowRunStoreError(msg)
-        args = main.args
-        positional = len(args.posonlyargs) + len(args.args)
-        if (positional == 0 and args.vararg is None) or positional - len(args.defaults) > 1 or None in args.kw_defaults:
-            msg = f"Line {main.lineno}: main must accept one positional argument; use def main(args)."
-            raise WorkflowRunStoreError(msg)
-    return raw.decode()
-
-
-def _validated_max_cost_usd(value: object) -> float | None:
-    """Return *value* as a positive finite USD amount, None when omitted, or raise."""
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value < math.inf:
-        msg = "max_cost_usd must be a positive amount in USD."
-        raise WorkflowRunStoreError(msg)
-    return float(value)
 
 
 async def handle_workflow_event(
@@ -774,8 +643,7 @@ async def _handle_workflow_control(
             return False
         context = workflows.authorize(run)
         if (
-            context is None
-            or isinstance(context, str)
+            not isinstance(context, ToolRuntimeContext)
             or (jobs := get_background_runtime(context.runtime_paths)) is None
         ):
             return False
@@ -894,25 +762,6 @@ async def continued_workflow_job(job: BackgroundJob) -> JobSpec | BackgroundOutc
         return await _workflow_job_outcome(engine, run)
     limits = workflow_limits(context, run.agent_name)
     return _run_job(engine, run, job.job_id, context, limits, resume=job.adapter.get("resume"))
-
-
-def workflow_limits(context: ToolRuntimeContext, agent_name: str) -> WorkflowLimits:
-    """Return the limits the agent's `workflow` entry sets now, for a run that goes on with no call of the toolkit."""
-    entries = authored_tool_entries(context.config, agent_name)
-    overrides = next((entry.tool_config_overrides for entry in entries if entry.name == "workflow"), None)
-    target = context.resolve_worker_target()
-    allowed = context.config.get_worker_grantable_credentials() if target.worker_scope is not None else None
-    settings = resolve_tool_settings(
-        "workflow",
-        context.runtime_paths,
-        tools=config_plugins(context.config, context.runtime_paths).tools,
-        worker_target=target,
-        allowed_shared_services=allowed,
-        tool_config_overrides=overrides,
-    )
-    names = {limit.name for limit in fields(WorkflowLimits)}
-    limits: dict[str, Any] = {name: value for name, value in settings.values.items() if name in names}
-    return WorkflowLimits(**limits)
 
 
 async def _workflow_job_outcome(engine: WorkflowEngine, run: WorkflowRun) -> BackgroundOutcome:
