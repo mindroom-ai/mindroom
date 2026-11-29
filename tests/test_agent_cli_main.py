@@ -1121,5 +1121,8 @@ def test_python_help_is_available_inside_a_background_script(flag, capsys, monke
     monkeypatch.setenv(RUN_ID_ENV, "example-run")
     assert main(["python", flag]) == 0
     output = capsys.readouterr()
-    assert "usage: mindroom-agent python [-c CODE | - | FILE] [ARG ...]" in output.out
+    assert output.out.splitlines()[0] == "usage: mindroom-agent python [-c CODE | - | FILE] [ARG ...]"
+    assert "tool(" in output.out
+    assert "list_tools" in output.out
+    assert "describe_tool" in output.out
     assert output.err == ""
