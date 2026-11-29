@@ -1402,3 +1402,95 @@ def test_mac_flatten_discounts_unnamed_wrappers_up_to_raw_depth_cap() -> None:
     semantic_state = backend.get_app_state("com.example.Editor")
     assert semantic_state.truncated is True
     assert max(el.depth for el in semantic_state.elements) == 12
+
+
+def test_prepare_element_keypress_tolerates_value_update_and_pins_exact_element_identity() -> None:
+    """Element-targeted keypress works after set_value updates AXValue while pinning reference, focus, and metadata."""
+    backend, services, workspace = _fake_mac_backend()
+    services.attributes["button"].update(role="AXSearchField", settable=True, value="")
+    state = backend.get_app_state("com.example.Editor")
+
+    # Earlier set_value mutates AXValue (and would break _fresh_state), yet prepare_element_keypress still binds exact target.
+    backend.set_value(state.app_id, state.state_id, 1, "mindroom query")
+    target = backend.prepare_element_keypress(state.app_id, state.state_id, 1)
+    assert services.focused_element == "button"
+    assert (target.process_id, target.window) == (42, state.window)
+    assert workspace.applications[0].activation_options == []
+    target()
+
+    # Focus drift after focusing raises AccessibilityActionOutcomeUnknownError.
+    services.focused_element = "password"
+    with pytest.raises(AccessibilityActionOutcomeUnknownError, match="focus"):
+        target()
+
+
+@pytest.mark.parametrize("change", ["identifier", "title", "reference", "ancestor", "actions", "disabled", "secure"])
+def test_prepare_element_keypress_rejects_identity_disabled_and_secure_changes(change: str) -> None:
+    """Element-targeted keypress rejects replaced, relabeled, disabled, secure, or unfocusable targets before focus."""
+    backend, services, _ = _fake_mac_backend()
+    services.attributes["button"].update(
+        role="AXTextField",
+        settable=True,
+        identifier="field-A",
+        title="x" * 160 + "old",
+        value="before",
+    )
+    services.attributes["wrapper"] = {"role": "AXGroup", "children": ["button"]}
+    services.attributes["window-1"]["children"] = ["wrapper", "password"]
+    services.actions["button"] = [*(f"AXAction{index}" for index in range(8)), "AXZOld"]
+    state = backend.get_app_state("com.example.Editor")
+    button_index = next(
+        el.index for el in state.elements if el.role == "AXTextField" and el.subrole != "AXSecureTextField"
+    )
+    secure_index = next(el.index for el in state.elements if el.subrole == "AXSecureTextField")
+
+    if change == "secure":
+        with pytest.raises(AccessibilityError, match="Secure"):
+            backend.prepare_element_keypress(state.app_id, state.state_id, secure_index)
+        assert services.focused_element is None
+        return
+
+    if change == "identifier":
+        services.attributes["button"]["identifier"] = "field-B"
+    elif change == "title":
+        services.attributes["button"]["title"] = "x" * 160 + "new"
+    elif change == "reference":
+        services.attributes["replacement"] = dict(services.attributes["button"])
+        services.actions["replacement"] = services.actions["button"]
+        services.attributes["wrapper"]["children"] = ["replacement"]
+    elif change == "ancestor":
+        services.attributes["replacement-wrapper"] = dict(services.attributes["wrapper"])
+        services.attributes["window-1"]["children"] = ["replacement-wrapper", "password"]
+    elif change == "actions":
+        services.actions["button"][-1] = "AXZNew"
+    else:
+        services.attributes["button"]["enabled"] = False
+
+    with pytest.raises(AccessibilityError):
+        backend.prepare_element_keypress(state.app_id, state.state_id, button_index)
+    assert services.focused_element is None
+
+
+def test_prepare_element_keypress_revalidates_after_focus_and_rejects_on_screenshot_only_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Post-focus target replacement is indeterminate; screenshot-only backend rejects element keypress cleanly."""
+    backend, services, _ = _fake_mac_backend()
+    services.attributes["button"].update(role="AXTextField", settable=True)
+    state = backend.get_app_state("com.example.Editor")
+    original = services.AXUIElementSetAttributeValue
+
+    def focus_replaces_target(reference: object, attribute: str, value: object) -> int:
+        result = original(reference, attribute, value)
+        services.attributes["replacement"] = dict(services.attributes["button"])
+        services.attributes["window-1"]["children"] = ["replacement", "password"]
+        return result
+
+    monkeypatch.setattr(services, "AXUIElementSetAttributeValue", focus_replaces_target)
+    with pytest.raises(AccessibilityActionOutcomeUnknownError):
+        backend.prepare_element_keypress(state.app_id, state.state_id, 1)
+
+    shot_backend = ScreenshotOnlyAccessibilityBackend(frozenset({PRIMARY_SCREEN_APP_ID}), lambda: (1920, 1080))
+    shot_state = shot_backend.get_app_state(PRIMARY_SCREEN_APP_ID)
+    with pytest.raises(AccessibilityError, match="Element-targeted keypress requires macOS accessibility"):
+        shot_backend.prepare_element_keypress(PRIMARY_SCREEN_APP_ID, shot_state.state_id, 0)

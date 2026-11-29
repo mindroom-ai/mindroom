@@ -22,6 +22,8 @@ from mindroom.desktop.accessibility import (
     KeyboardTarget,
 )
 from mindroom.desktop.displays import DisplayGeometry, DisplayMappingError
+from mindroom.desktop.gui_actions import execute_batch_step
+from mindroom.desktop.protocol import DesktopCommand
 from mindroom.desktop.provider import (
     DesktopProviderError,
     PyAutoGuiDesktopProvider,
@@ -218,6 +220,20 @@ class FakeAccessibilityBackend:
                     msg = "The allowed application lost keyboard focus."
                     raise AccessibilityActionOutcomeUnknownError(msg)
                 self.keyboard_focus_checks_left -= 1
+
+        return KeyboardTarget(
+            guard=guard,
+            process_id=self.process_id,
+            window_id=self.window_id,
+            window=self.window,
+        )
+
+    def prepare_element_keypress(self, app_id: str, state_id: str, element_index: int) -> KeyboardTarget:
+        """Record element-targeted keypress preparation and return a focus-checked KeyboardTarget."""
+        self.calls.append(("prepare_element_keypress", (app_id, state_id, element_index)))
+
+        def guard() -> None:
+            self.calls.append(("element_keypress_focus", (app_id, element_index)))
 
         return KeyboardTarget(
             guard=guard,
@@ -1115,3 +1131,137 @@ def test_provider_forwards_include_elements_and_allow_window_fallback() -> None:
         ("keyboard", True),
         ("keyboard", True),
     ]
+
+
+def test_provider_element_targeted_keypress_uses_element_preparation_and_validates_before_focus(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Element-targeted keypress validates chord/index before focusing and routes through prepare_element_keypress."""
+    provider, pyautogui, accessibility = _provider()
+    monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "linux")
+
+    provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["Return"], element_index=2)
+    assert accessibility.calls == [
+        ("prepare_element_keypress", ("com.example.Editor", "state-1", 2)),
+        ("element_keypress_focus", ("com.example.Editor", 2)),
+    ]
+    assert pyautogui.calls == [("press", "return")]
+
+    accessibility.calls.clear()
+    with pytest.raises(DesktopProviderError, match="not allowed"):
+        provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["command", "q"], element_index=2)
+    with pytest.raises(DesktopProviderError, match="nonnegative integer"):
+        provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["return"], element_index=-1)
+    with pytest.raises(DesktopProviderError, match="nonnegative integer"):
+        provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["return"], element_index=True)
+    assert accessibility.calls == []
+
+
+@pytest.mark.asyncio
+async def test_execute_batch_step_relaxes_only_untargeted_keyboard_after_prior_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only untargeted keypress/type_text relax _fresh_state when prior_mutated=True; coordinate steps never relax."""
+    provider, _, accessibility = _provider()
+    monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "linux")
+    command = DesktopCommand(
+        request_id="req-1",
+        session_id="sess-1",
+        sequence=1,
+        issued_at_ms=1_000,
+        expires_at_ms=31_000,
+        action="batch",
+        requester_id="@alice:example.org",
+        agent_name="computer",
+        parameters={},
+    )
+    slept: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    # wait sleeps and does not touch provider.
+    await execute_batch_step(
+        provider,
+        command,
+        app_id="com.example.Editor",
+        step_action="wait",
+        step_parameters={"ms": 250},
+        sleep=fake_sleep,
+    )
+    assert slept == [0.25]
+
+    # Without prior mutation, untargeted keypress keeps allow_window_fallback=False.
+    await execute_batch_step(
+        provider,
+        command,
+        app_id="com.example.Editor",
+        step_action="keypress",
+        step_parameters={"keys": ["return"]},
+        state_id="state-1",
+        allow_window_fallback=False,
+        prior_mutated=False,
+    )
+    # With prior mutation, untargeted keypress and untargeted type_text use allow_window_fallback=True.
+    await execute_batch_step(
+        provider,
+        command,
+        app_id="com.example.Editor",
+        step_action="keypress",
+        step_parameters={"keys": ["return"]},
+        state_id="state-1",
+        allow_window_fallback=False,
+        prior_mutated=True,
+    )
+    await execute_batch_step(
+        provider,
+        command,
+        app_id="com.example.Editor",
+        step_action="type_text",
+        step_parameters={"text": "hello"},
+        state_id="state-1",
+        allow_window_fallback=False,
+        prior_mutated=True,
+    )
+    # Element-targeted keypress uses prepare_element_keypress (no window fallback).
+    await execute_batch_step(
+        provider,
+        command,
+        app_id="com.example.Editor",
+        step_action="keypress",
+        step_parameters={"keys": ["return"], "element_index": 1},
+        state_id="state-1",
+        allow_window_fallback=False,
+        prior_mutated=True,
+    )
+    # Coordinate steps NEVER relax allow_window_fallback even when prior_mutated=True.
+    for action, params in (
+        ("click", {"x": 100, "y": 100, "button": "left"}),
+        ("double_click", {"x": 100, "y": 100, "button": "left"}),
+        ("hover", {"x": 100, "y": 100}),
+        ("scroll", {"direction": "down", "pages": 1}),
+        ("drag", {"start_x": 10, "start_y": 20, "end_x": 30, "end_y": 40, "duration_ms": 500}),
+    ):
+        await execute_batch_step(
+            provider,
+            command,
+            app_id="com.example.Editor",
+            step_action=action,
+            step_parameters=params,
+            state_id="state-1",
+            allow_window_fallback=False,
+            prior_mutated=True,
+        )
+
+    assert accessibility.fallback_window_flags == [
+        ("keyboard", False),
+        ("keyboard", True),
+        ("keyboard", True),
+        ("fallback", False),
+        ("fallback", False),
+        ("fallback", False),
+        ("fallback", False),
+        ("fallback", False),
+        ("fallback", False),
+    ]
+    assert ("prepare_element_keypress", ("com.example.Editor", "state-1", 1)) in accessibility.calls

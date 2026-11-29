@@ -231,8 +231,16 @@ class DesktopProvider(Protocol):
         """Scroll at normalized app coordinates after revalidating state."""
         ...
 
-    def keypress(self, *, app_id: str, state_id: str, keys: list[str], allow_window_fallback: bool = False) -> None:
-        """Press a short key combination after revalidating and focusing the app."""
+    def keypress(
+        self,
+        *,
+        app_id: str,
+        state_id: str,
+        keys: list[str],
+        element_index: int | None = None,
+        allow_window_fallback: bool = False,
+    ) -> None:
+        """Press a short key combination after revalidating the app or exact target element."""
         ...
 
 
@@ -517,13 +525,31 @@ class PyAutoGuiDesktopProvider:
             window_rect=window,
         )
 
-    def keypress(self, *, app_id: str, state_id: str, keys: list[str], allow_window_fallback: bool = False) -> None:
+    def keypress(
+        self,
+        *,
+        app_id: str,
+        state_id: str,
+        keys: list[str],
+        element_index: int | None = None,
+        allow_window_fallback: bool = False,
+    ) -> None:
         """Press only an explicitly allowed application editing/navigation chord."""
         try:
             normalized = normalize_key_chord(keys)
         except ValueError as exc:
             raise DesktopProviderError(str(exc)) from exc
-        target = self._accessibility.prepare_keyboard(app_id, state_id, allow_window_fallback=allow_window_fallback)
+        if element_index is None:
+            target = self._accessibility.prepare_keyboard(
+                app_id,
+                state_id,
+                allow_window_fallback=allow_window_fallback,
+            )
+        else:
+            if type(element_index) is not int or element_index < 0:
+                msg = "element_index must be a nonnegative integer."
+                raise DesktopProviderError(msg)
+            target = self._accessibility.prepare_element_keypress(app_id, state_id, element_index)
         target()
         if sys.platform == "darwin" and isinstance(target, KeyboardTarget) and target.process_id is not None:
             if target.window is None:
