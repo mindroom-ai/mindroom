@@ -291,6 +291,35 @@ async def test_lookup_pages_and_searches_single_line_json(store: ConversationSto
 
 
 @pytest.mark.asyncio
+async def test_lookup_pages_stored_lone_surrogates(store: ConversationStore) -> None:
+    """Lone surrogates read as one character each, without breaking UTF-8 paging."""
+    repeats = 2_000
+    content = "é\ud800🙂\udfff" * repeats
+    session = _seed(store, _run("a", _result("surrogates", content)), marks={"surrogates": 2})
+    [function] = team_tool_output_toolkit().functions
+    reader = bind_tool_output_reader(RunStorage(store, session, _SCOPE))
+    ctx = RunContext(run_id="run", session=session, tool_output_reader=reader).call_context("read")
+    args = {"tool_call_id": "call-surrogates", "limit": 16_000}
+
+    first = await run_tool_call(function, args, ctx, middleware=())
+    assert first.succeeded
+    assert isinstance(first.value, str)
+    header, body, hint = first.value.splitlines()
+    offset = len(body)
+    assert 0 < offset < len(content)
+    assert header.endswith(f"chars=0-{offset}/{len(content)}]")
+    assert f"offset={offset})" in hint
+
+    second = await run_tool_call(function, {**args, "offset": offset}, ctx, middleware=())
+    assert second.succeeded
+    assert isinstance(second.value, str)
+    header, remainder = second.value.splitlines()
+    assert header.endswith(f"chars={offset}-{len(content)}/{len(content)}]")
+    assert body + remainder == "é\ufffd🙂\ufffd" * repeats
+    assert max(len(first.value.encode()), len(second.value.encode())) <= 14_000
+
+
+@pytest.mark.asyncio
 async def test_lookup_validates_before_access(store: ConversationStore) -> None:
     """Model arguments do not coerce invalid values or provide an alternative lookup context."""
 
