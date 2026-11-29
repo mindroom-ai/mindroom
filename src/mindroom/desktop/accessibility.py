@@ -1179,18 +1179,15 @@ class MacAccessibilityBackend:
                     ),
                 )
                 current_parent = index
-            truncated |= _enqueue_descendants(
-                sheet_queue=sheet_queue,
-                queue=queue,
-                seen=seen,
-                sheets=self._attached_sheets(reference) if role in _SHEET_HOST_ROLES else (),
-                children=self._children(reference, role=role),
+            truncated |= _enqueue_level(
+                sheet_queue,
+                queue,
+                seen,
+                self._attached_sheets(reference) if role in _SHEET_HOST_ROLES else (),
+                self._children(reference, role=role),
+                (depth + 1 if include else depth, raw_depth + 1, current_parent, (*ancestors, reference)),
+                _MAX_VISITED_ELEMENTS - visited,
                 from_sheet=from_sheet,
-                depth=depth + 1 if include else depth,
-                raw_depth=raw_depth + 1,
-                parent_index=current_parent,
-                ancestors=(*ancestors, reference),
-                budget=_MAX_VISITED_ELEMENTS - visited,
             )
         if sheet_queue or queue or visited >= _MAX_VISITED_ELEMENTS:
             truncated = True
@@ -1785,104 +1782,47 @@ def _state_fingerprint(state: AccessibilityState) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _enqueue_children(
-    queue: deque[tuple[object, int, int, int | None, tuple[object, ...]]],
-    seen: set[object],
-    children: tuple[object, ...],
-    *,
-    depth: int,
-    raw_depth: int,
-    parent_index: int | None,
-    ancestors: tuple[object, ...],
-    remaining: int,
-) -> bool:
-    for child in children:
-        if child in seen:
-            continue
-        if remaining <= 0:
-            return True
-        seen.add(child)
-        queue.append((child, depth, raw_depth, parent_index, ancestors))
-        remaining -= 1
-    return False
-
-
-def _enqueue_descendants(
-    *,
+def _enqueue_level(
     sheet_queue: deque[tuple[object, int, int, int | None, tuple[object, ...]]],
     queue: deque[tuple[object, int, int, int | None, tuple[object, ...]]],
     seen: set[object],
     sheets: tuple[object, ...],
     children: tuple[object, ...],
-    from_sheet: bool,
-    depth: int,
-    raw_depth: int,
-    parent_index: int | None,
-    ancestors: tuple[object, ...],
+    item_meta: tuple[int, int, int | None, tuple[object, ...]],
     budget: int,
+    *,
+    from_sheet: bool,
 ) -> bool:
-    if depth > _MAX_ACCESSIBILITY_DEPTH or raw_depth > _MAX_RAW_ACCESSIBILITY_DEPTH:
+    if item_meta[0] > _MAX_ACCESSIBILITY_DEPTH or item_meta[1] > _MAX_RAW_ACCESSIBILITY_DEPTH:
         return bool(sheets) or bool(children)
-    truncated = False
-    if sheets:
-        truncated |= _enqueue_priority_children(
-            sheet_queue,
-            queue,
-            seen,
-            sheets,
-            depth=depth,
-            raw_depth=raw_depth,
-            parent_index=parent_index,
-            ancestors=ancestors,
-            budget=budget,
-        )
+    truncated = _enqueue_children(sheet_queue, seen, sheets, item_meta, budget, evict_from=queue) if sheets else False
     if from_sheet:
-        return truncated | _enqueue_priority_children(
-            sheet_queue,
-            queue,
-            seen,
-            children,
-            depth=depth,
-            raw_depth=raw_depth,
-            parent_index=parent_index,
-            ancestors=ancestors,
-            budget=budget,
-        )
-    return truncated | _enqueue_children(
-        queue,
-        seen,
-        children,
-        depth=depth,
-        raw_depth=raw_depth,
-        parent_index=parent_index,
-        ancestors=ancestors,
-        remaining=budget - len(sheet_queue) - len(queue),
-    )
+        return truncated | _enqueue_children(sheet_queue, seen, children, item_meta, budget, evict_from=queue)
+    return truncated | _enqueue_children(queue, seen, children, item_meta, budget - len(sheet_queue))
 
 
-def _enqueue_priority_children(
-    priority_queue: deque[tuple[object, int, int, int | None, tuple[object, ...]]],
-    background_queue: deque[tuple[object, int, int, int | None, tuple[object, ...]]],
+def _enqueue_children(
+    queue: deque[tuple[object, int, int, int | None, tuple[object, ...]]],
     seen: set[object],
     children: tuple[object, ...],
-    *,
-    depth: int,
-    raw_depth: int,
-    parent_index: int | None,
-    ancestors: tuple[object, ...],
+    item_meta: tuple[int, int, int | None, tuple[object, ...]],
     budget: int,
+    *,
+    evict_from: deque[tuple[object, int, int, int | None, tuple[object, ...]]] | None = None,
 ) -> bool:
+    depth, raw_depth, parent_index, ancestors = item_meta
     truncated = False
     for child in children:
         if child in seen:
             continue
-        while len(priority_queue) + len(background_queue) >= budget and background_queue:
-            background_queue.pop()
+        while evict_from is not None and len(queue) + len(evict_from) >= budget and evict_from:
+            evict_from.pop()
             truncated = True
-        if len(priority_queue) + len(background_queue) >= budget:
+        queued = len(queue) + (len(evict_from) if evict_from is not None else 0)
+        if queued >= budget:
             return True
         seen.add(child)
-        priority_queue.append((child, depth, raw_depth, parent_index, ancestors))
+        queue.append((child, depth, raw_depth, parent_index, ancestors))
     return truncated
 
 
