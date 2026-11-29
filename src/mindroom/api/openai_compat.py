@@ -93,6 +93,7 @@ from mindroom.tool_system.context_bound_streams import closing_async_stream, con
 from mindroom.tool_system.events import FailedReply
 from mindroom.tool_system.runtime_context import (
     DetachedRequesterContext,
+    detached_judgment_observation,
     detached_requester_context,
     detached_tool_scope,
 )
@@ -517,7 +518,8 @@ async def _resolve_auto_route(
             error_type="server_error",
         )
 
-    selection = await suggest_responder(prompt, available, config, runtime_paths, thread_history)
+    with detached_judgment_observation(config, runtime_paths):
+        selection = await suggest_responder(prompt, available, config, runtime_paths, thread_history)
     if selection is None:
         routed = available[0]
         logger.warning("Auto-routing failed, falling back", agent=routed)

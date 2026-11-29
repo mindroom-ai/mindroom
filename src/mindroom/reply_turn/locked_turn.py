@@ -73,8 +73,8 @@ if TYPE_CHECKING:
     from mindroom.conversation_state_writer import ConversationStateWriter, ReplySession
     from mindroom.delivery_gateway import DeliveryGateway
     from mindroom.event_journal.approval_store import ApprovalStore
+    from mindroom.final_delivery import TurnEnd
     from mindroom.history.types import HistoryScope
-    from mindroom.hooks import TurnOutcome
     from mindroom.judgment.state import JudgmentMessage
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.knowledge.utils import KnowledgeAccessSupport
@@ -85,6 +85,7 @@ if TYPE_CHECKING:
     from mindroom.reply_scope import ReplyRuntime, SpanHandle
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_payload_preparation import ResponsePayloadPreparer
+    from mindroom.run_telemetry import TurnTelemetry
     from mindroom.tool_system.runtime_context import ToolRuntimeSupport
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.turn_origin import TurnOrigin
@@ -158,15 +159,19 @@ class LockedTurns:
     deps: ReplyTurnDeps
     # Each turn whose run is inside its bracket here (None), or settled here leaving its end to its approval (how the
     # run ended). The approval's end takes the entry, so a run whose entry was taken while live ends nothing.
-    _turn_ends: dict[str, TurnOutcome | None] = field(default_factory=dict, init=False, repr=False)
+    _turn_ends: dict[str, TurnEnd | None] = field(default_factory=dict, init=False, repr=False)
 
-    def take_turn_end(self, turn_id: str) -> TurnOutcome | None:
+    def take_turn_end(self, turn_id: str) -> TurnEnd | None:
         """Take a turn's end for its ended approval; return how the turn's run ended if it settled here.
 
         Leaving a room ends an approval while its run may still be live; taking the end keeps that run from ending the
         turn again.
         """
         return self._turn_ends.pop(turn_id, None)
+
+    def pending_turn_end(self, turn_id: str) -> TurnEnd | None:
+        """Read an approval's pending end without taking it from its owner."""
+        return self._turn_ends.get(turn_id)
 
     def client(self) -> nio.AsyncClient:
         """Return the current Matrix client required for response coordination."""
@@ -577,7 +582,7 @@ class LockedTurns:
             if turn_id in self._turn_ends and self._turn_ends[turn_id] is None:
                 del self._turn_ends[turn_id]
 
-    async def _approval_owns_turn(self, request: ResponseRequest, end: TurnOutcome) -> bool:
+    async def _approval_owns_turn(self, request: ResponseRequest, end: TurnEnd) -> bool:
         """Return whether an approval of this turn, paused, resumed, or waited for in place, owns the turn's end.
 
         A run starts only once no approval owns its source, or resumes the approval that does, so any approval of its
@@ -623,7 +628,13 @@ class LockedTurns:
                 )
                 return outcome if noted is None else noted
 
-    def build_lifecycle(self, request: ResponseRequest, *, response_kind: str) -> ResponseLifecycle:
+    def build_lifecycle(
+        self,
+        request: ResponseRequest,
+        *,
+        response_kind: str,
+        telemetry: TurnTelemetry | None = None,
+    ) -> ResponseLifecycle:
         """Build one request's response lifecycle, with the identity its hooks and delivery carry."""
         return ResponseLifecycle(
             ResponseLifecycleDeps(
@@ -641,6 +652,7 @@ class LockedTurns:
                 contact_turn=request.contact is not None,
             ),
             pipeline_timing=request.pipeline_timing,
+            telemetry=telemetry,
         )
 
     async def run_stoppable[T](

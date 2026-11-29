@@ -23,6 +23,7 @@ from mindroom.final_delivery import (
     Owed,
     Suppressed,
     Suppression,
+    TurnEnd,
     hook_failure_reason,
     outcome_label,
 )
@@ -73,6 +74,7 @@ if TYPE_CHECKING:
     from mindroom.message_target import MessageTarget
     from mindroom.mid_turn import MidTurnGate
     from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome
+    from mindroom.run_telemetry import RunTelemetry, TurnTelemetry
     from mindroom.timing import DispatchPipelineTiming
     from mindroom.tool_system.events import ToolTraceEntry
 
@@ -834,6 +836,7 @@ class ResponseHookService:
         response_text: str,
         response_event_id: str,
         delivery_kind: Literal["sent", "edited"],
+        run: RunTelemetry | None = None,
     ) -> None:
         if identity.response_kind == "ai" and self.reply_mirror is not None:
             try:
@@ -864,6 +867,7 @@ class ResponseHookService:
                 response_kind=identity.response_kind,
                 envelope=identity.response_envelope,
             ),
+            run=run,
         )
         await emit(
             self.hook_context.registry,
@@ -879,6 +883,7 @@ class ResponseHookService:
         identity: ResponseIdentity,
         visible_response_event_id: str | None = None,
         failure_reason: str | None = None,
+        run: RunTelemetry | None = None,
     ) -> None:
         if not self.hook_context.registry.has_hooks(EVENT_MESSAGE_CANCELLED):
             return
@@ -891,6 +896,7 @@ class ResponseHookService:
                 response_kind=identity.response_kind,
                 failure_reason=failure_reason,
             ),
+            run=run,
         )
         await emit(self.hook_context.registry, EVENT_MESSAGE_CANCELLED, context)
 
@@ -899,6 +905,8 @@ class ResponseHookService:
         event_name: str,
         identity: ResponseIdentity,
         outcome: TurnOutcome | None = None,
+        *,
+        run: RunTelemetry | None = None,
     ) -> None:
         """Run one turn lifecycle event's hooks for the turn ``identity`` names."""
         if not self.hook_context.registry.has_hooks(event_name):
@@ -908,6 +916,7 @@ class ResponseHookService:
             turn_id=identity.turn_id,
             envelope=identity.response_envelope,
             outcome=outcome,
+            run=run,
         )
         # How the turn settled is decided: one cancelled observer of its pause or end does not keep the rest from it.
         await emit(
@@ -988,12 +997,14 @@ class ResponseLifecycle:
         *,
         identity: ResponseIdentity,
         pipeline_timing: DispatchPipelineTiming | None,
+        telemetry: TurnTelemetry | None = None,
     ) -> None:
         self.deps = deps
         self.identity = identity
         self.pipeline_timing = pipeline_timing
         # How the last finalization settled the turn; None until one ran.
         self._turn_end: TurnOutcome | Literal["paused"] | None = None
+        self._telemetry = telemetry
 
     async def start_turn(self, *, resumed: bool) -> None:
         """Emit ``turn:started``, or ``turn:resumed`` when the turn's approval resumes it."""
@@ -1003,7 +1014,7 @@ class ResponseLifecycle:
         )
 
     @asynccontextmanager
-    async def turn(self, *, approval_owns_end: Callable[[TurnOutcome], Awaitable[bool]]) -> AsyncIterator[None]:
+    async def turn(self, *, approval_owns_end: Callable[[TurnEnd], Awaitable[bool]]) -> AsyncIterator[None]:
         """Run one settlement of the turn, then emit its ``turn:paused``, or its ``turn:ended`` unless an approval owns it.
 
         How the block's finalization settled the turn decides the event; a block that raised before any finalization
@@ -1022,12 +1033,14 @@ class ResponseLifecycle:
             if end == "paused":
                 await hooks._emit_turn_event(EVENT_TURN_PAUSED, self.identity)
             # With no turn:ended hook there is no end to emit, so no journal read decides who owns it.
-            elif hooks.hook_context.registry.has_hooks(EVENT_TURN_ENDED) and not await approval_owns_end(end):
-                await self.end_turn(end)
+            elif hooks.hook_context.registry.has_hooks(EVENT_TURN_ENDED):
+                settled = TurnEnd(end, self._telemetry.run if self._telemetry is not None else None)
+                if not await approval_owns_end(settled):
+                    await self.end_turn(settled)
 
-    async def end_turn(self, outcome: TurnOutcome) -> None:
+    async def end_turn(self, end: TurnEnd) -> None:
         """Emit the turn's ``turn:ended``."""
-        await self.deps.response_hooks._emit_turn_event(EVENT_TURN_ENDED, self.identity, outcome)
+        await self.deps.response_hooks._emit_turn_event(EVENT_TURN_ENDED, self.identity, end.outcome, run=end.run)
 
     def _raise_if_process_shutdown(self) -> None:
         """Stop best-effort lifecycle work once orderly process shutdown owns cancellation."""
@@ -1055,9 +1068,12 @@ class ResponseLifecycle:
         *,
         build_post_response_outcome: Callable[[FinalDeliveryOutcome], ResponseOutcome],
         post_response_deps: Callable[[], PostResponseEffectsDeps],
+        run: RunTelemetry | None = None,
     ) -> FinalDeliveryOutcome:
         """Run outer lifecycle finalization and return the canonical terminal outcome."""
         post_response_outcome = build_post_response_outcome(final_delivery_outcome)
+        if run is None and self._telemetry is not None:
+            run = self._telemetry.run
         self._turn_end = _turn_end_for(final_delivery_outcome.ending, run_succeeded=post_response_outcome.run_succeeded)
         if isinstance(final_delivery_outcome.ending, AwaitingApproval | Owed):
             await self._finalize_suspended(
@@ -1080,12 +1096,14 @@ class ResponseLifecycle:
                         response_text=final_delivery_outcome.final_visible_body,
                         response_event_id=response_event_id,
                         delivery_kind=final_delivery_outcome.delivery_kind,
+                        run=run,
                     )
             elif (failure_reason := hook_failure_reason(final_delivery_outcome.ending)) is not None:
                 await self.deps.response_hooks._emit_cancelled_response(
                     identity=self.identity,
                     visible_response_event_id=response_event_id,
                     failure_reason=failure_reason,
+                    run=run,
                 )
             self._raise_if_process_shutdown()
         await self._apply_effects_safely(
