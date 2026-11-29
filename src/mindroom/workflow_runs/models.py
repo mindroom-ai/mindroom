@@ -6,10 +6,13 @@ import json
 import re
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from mindroom.script_runs.models import utc_timestamp
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 
 class WorkflowRunState(StrEnum):
@@ -172,6 +175,21 @@ class WorkflowNode:
     error: dict[str, object] | None = None
     links: dict[str, str] = field(default_factory=dict)
     """IDs of what the node made: `delegation_id`, `subagent_id`, `job_id`, `event_id`, `child_run_id`."""
+
+
+def display_run_status(run: WorkflowRun, nodes: Iterable[WorkflowNode]) -> str:
+    """Show the calls still working or waiting while a run starts its next attempt."""
+    status = run.state
+    if status is not WorkflowRunState.STARTING:
+        return status.value
+    for node in nodes:
+        if node.stale or node.kind == "group":
+            continue
+        if node.state is WorkflowNodeState.RUNNING:
+            return WorkflowRunState.RUNNING.value
+        if node.state is WorkflowNodeState.WAITING:
+            status = WorkflowRunState.WAITING
+    return status.value
 
 
 @dataclass(frozen=True, slots=True)

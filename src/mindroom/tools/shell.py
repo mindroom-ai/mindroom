@@ -25,6 +25,7 @@ from mindroom.path_confinement import MAX_READ_BYTES, resolve_path_within_root
 from mindroom.runtime_env_policy import (
     SANDBOX_RUNTIME_ENV_BY_KEY,
     SHELL_NON_INTERACTIVE_ENV_DEFAULTS,
+    sandbox_runner_runtime_state_env,
     strip_authenticated_proxy_env,
 )
 from mindroom.shell.background_log import BackgroundLogPolicy
@@ -206,6 +207,7 @@ def _shell_subprocess_env(
     process_environ: Mapping[str, str] | None = None,
     interactive: bool = False,
     in_sandbox_request: bool = False,
+    sandbox: bool = False,
 ) -> dict[str, str]:
     """Build the env passed to shell subprocesses.
 
@@ -247,6 +249,10 @@ def _shell_subprocess_env(
     else:
         env["PATH"] = path_value
     env.update(vendor_telemetry_env_values())
+    if sandbox:
+        # Keep the runner's state in RuntimePaths for validation, not in the command's environment.
+        runner_state = sandbox_runner_runtime_state_env(env)
+        return {name: value for name, value in env.items() if name not in runner_state}
     return env
 
 
@@ -459,6 +465,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             allow_without_worker: bool = False,
             named_workers: bool = False,
             in_sandbox_request: bool = False,
+            sandbox: bool = False,
         ) -> None:
             self.base_dir: Path | None = Path(base_dir) if isinstance(base_dir, str) else base_dir
             # Beside a workdir, ``base_dir`` is the workdir; ``$MINDROOM_AGENT_WORKSPACE`` stays the workspace.
@@ -475,6 +482,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             self._named_workers = named_workers
             self._in_worker = runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
             self._in_sandbox_request = in_sandbox_request
+            self._sandbox = sandbox
 
             tools: list[Callable[..., object]] = []
             if all or enable_run_shell_command:
@@ -544,6 +552,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 process_environ=process_environ,
                 interactive=interactive,
                 in_sandbox_request=self._in_sandbox_request,
+                sandbox=self._sandbox,
             )
 
         def _resolve_workdir(self, workdir: str | None, env: Mapping[str, str]) -> str | None:

@@ -6,6 +6,7 @@ Level: engine harness (`WorkflowStack`) with the real broker, the real job runti
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 from contextlib import closing
 from dataclasses import asdict
@@ -78,11 +79,11 @@ async def _nested(stack: WorkflowStack, parent: str) -> WorkflowRun:
     return stack.store.child_runs(parent)[0]
 
 
-async def _report(stack: WorkflowStack, run_id: str, result: object) -> None:
-    """Let the script of the run *run_id* return *result*, and leave the stack on the run it was on."""
+async def _report(stack: WorkflowStack, run_id: str, result: object, *, error: str | None = None) -> None:
+    """Let the script report or raise, and leave the stack on the run it was on."""
     parent, stack.run_id = stack.run_id, run_id
     try:
-        await stack.finish_attempt(result=result)
+        await stack.finish_attempt(result=result, error=error)
     finally:
         stack.run_id = parent
 
@@ -101,7 +102,8 @@ def _group(stack: WorkflowStack, child: WorkflowRun) -> WorkflowNode:
 
 
 @pytest.mark.asyncio
-async def test_agent_starts_a_nested_run_inline_and_gets_its_report(stack: WorkflowStack) -> None:
+@pytest.mark.parametrize("error", [None, "The nested script raised."], ids=["completed", "failed"])
+async def test_agent_starts_a_nested_run_inline_and_gets_its_report(stack: WorkflowStack, error: str | None) -> None:
     """An agent's `workflow(action="start", ...)` waits for a run of its own inside the agent's run, and returns that run's report.
 
     The nested run has its own limit, so a parent that works on one call at a time does not wait for itself, and it
@@ -127,10 +129,14 @@ async def test_agent_starts_a_nested_run_inline_and_gets_its_report(stack: Workf
     )
     assert group.handle is not None
     assert (group.handle.kind, group.handle.ref) == ("run", child.run_id)
-    await _report(stack, child.run_id, "the nested report")
+    await _report(stack, child.run_id, None if error else "the nested report", error=error)
     assert (await _settled(stack, receipt)).result == "done"
-    assert "the nested report" in str(model.requests[1].messages[-1].content)
-    assert _group(stack, child).state is _COMPLETED
+    assert (error or "the nested report") in str(model.requests[1].messages[-1].content)
+    assert _group(stack, child).state is (WorkflowNodeState.FAILED if error else _COMPLETED)
+    await stack.finish_attempt("the outer report")
+    assert await stack.engine.delivery(stack.store.get_run(parent)) == "the outer report"
+    status = json.loads(await stack.call("workflow_read", action="get", run_id=parent, nodes="failed"))
+    assert status["failed"] == status["nodes"] == []
 
 
 _OWN_RUN = "A call of a run cannot cancel that run or one it is inside. Return from main() or raise to end the script."

@@ -1331,6 +1331,31 @@ def _enable_sandbox_on_stack(stack: WorkflowStack, *, user_scope: bool = False) 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["agent", "spawn"])
+async def test_workflow_refuses_sandbox_dispatch_with_dedicated_worker_false(tmp_path: Path, entry: str) -> None:
+    """Neither an agent call nor a spawned session's first turn can dispatch with contradictory options."""
+    options = {"dedicated_worker": False, "sandbox": True}
+    with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack:
+        _enable_sandbox_on_stack(stack)
+        await stack.open_jobs()
+        try:
+            await stack.start()
+            args: dict[str, object]
+            if entry == "spawn":
+                # spawn records a session; its first ask is what would launch a worker.
+                await stack.result("@0", "session", {"name": "reviewer", **options})
+                kind, args = "turn", {"session": "@0", "turn": 1, "message": "Check the draft."}
+            else:
+                kind, args = "agent", {"prompt": "Check the draft.", **options}
+            with pytest.raises(NodeFailed, match="sandbox requires dedicated_worker=true") as refused:
+                await stack.result("@1", kind, args)
+            assert refused.value.kind == "refused"
+            assert not stack.jobs.retained_jobs()
+        finally:
+            await stack.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("entry", "preserves_inodes"),
     [("delegate", False), ("delegate", True), ("agent", True), ("spawn", True)],

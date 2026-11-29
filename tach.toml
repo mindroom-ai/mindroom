@@ -3556,6 +3556,7 @@ expose = [
     "WorkflowNodeState",
     "WorkflowRun",
     "WorkflowRunState",
+    "display_run_status",
     "new_workflow_run_id",
     "validated_workflow_run_id",
 ]

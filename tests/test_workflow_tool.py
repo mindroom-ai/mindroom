@@ -574,7 +574,9 @@ async def test_a_narrowed_childs_run_calls_the_tools_its_persona_keeps_and_no_ot
         assert stack.counting_tool.calls == 1
         await stack.finish_attempt(result="the report")
         # The refused call is a failure the run completed in spite of, which the report's first line names.
-        failed = '1 call failed (n2); workflow_read(action="get", run_id=..., nodes="failed") shows them.'
+        failed = (
+            '1 call failed, handled by script (n2); workflow_read(action="get", run_id=..., nodes="failed") shows them.'
+        )
         assert await asyncio.wait_for(call, SETTLE_TIMEOUT_SECONDS) == f"{failed}\n\nthe report"
         await stack.engine.close()
 
