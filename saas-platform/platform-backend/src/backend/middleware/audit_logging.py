@@ -8,15 +8,13 @@ from typing import TYPE_CHECKING, Any, ClassVar
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from fastapi import Request, Response
-
     from backend.utils.audit import AuditActor
-
-from starlette.middleware.base import BaseHTTPMiddleware
+    from fastapi import Request, Response
 
 from backend.config import logger, supabase
 from backend.deps import client_ip_from_request
 from backend.utils.audit import redact_audit_details
+from starlette.middleware.base import BaseHTTPMiddleware
 
 
 class AuditLoggingMiddleware(BaseHTTPMiddleware):

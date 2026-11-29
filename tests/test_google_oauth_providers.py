@@ -38,7 +38,6 @@ from mindroom.oauth.providers import (
     OAuthConnectionRequired,
     OAuthConsentGroup,
     OAuthProviderError,
-    OAuthRefreshRejectedError,
     OAuthTokenEndpointChangedError,
     is_terminal_oauth_refresh_error_code,
     oauth_connection_required_payload,
@@ -1122,13 +1121,16 @@ async def test_invalid_relay_configuration_never_uses_paired_client(
     )
     provider = google_oauth_provider("google_calendar")
     assert provider.client_config_resolution(changed) is None
-    with pytest.raises(OAuthProviderError, match="relay configuration"):
-        await provider.runtime_endpoints(changed)
+    if key == "MINDROOM_PLATFORM_GOOGLE_OAUTH_URL":
+        with pytest.raises(OAuthProviderError, match="relay configuration"):
+            await provider.runtime_endpoints(changed)
+    else:
+        assert (await provider.runtime_endpoints(changed)).token_url == f"{_RELAY}/token"
     assert not requests
 
 
 @pytest.mark.asyncio
-async def test_relay_503_without_cached_client_is_retryable(
+async def test_relay_503_without_cached_client_keeps_relay_endpoint(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1140,9 +1142,9 @@ async def test_relay_503_without_cached_client_is_retryable(
         "mindroom.oauth.google.httpx.AsyncClient",
         lambda **kwargs: factory(transport=transport, **kwargs),
     )
-    with pytest.raises(OAuthProviderError, match="platform relay") as exc:
-        await google_oauth_provider("google_calendar").runtime_endpoints(paths)
-    assert not isinstance(exc.value, OAuthRefreshRejectedError)
+    provider = google_oauth_provider("google_calendar")
+    assert (await provider.runtime_endpoints(paths)).token_url == f"{_RELAY}/token"
+    assert provider.client_config_resolution(paths) is None
     assert get_runtime_credentials_manager(paths).load_credentials("google_oauth_client") is None
 
 

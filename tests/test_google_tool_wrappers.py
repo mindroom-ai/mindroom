@@ -748,6 +748,7 @@ def test_google_refresh_request_bounds_provider_io(monkeypatch: pytest.MonkeyPat
     request(url="https://oauth2.googleapis.com/token", method="POST")
 
     assert captured["timeout"] == 20.0
+    assert captured["allow_redirects"] is False
 
 
 def test_google_authorized_http_lazy_refresh_uses_bounded_provider_request(

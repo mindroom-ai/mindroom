@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from mindroom.logging_config import get_logger
 from mindroom.oauth.providers import (
     OAuthClientConfig,
     OAuthClientConfigResolution,
@@ -24,6 +25,9 @@ from mindroom.oauth.providers import (
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
+logger = get_logger(__name__)
+
+GOOGLE_SHARED_OAUTH_CLIENT_SERVICE = "google_oauth_client"
 PLATFORM_RELAY_MARKER = "_oauth_platform_relay"
 _RELAY_URL_ENV = "MINDROOM_PLATFORM_GOOGLE_OAUTH_URL"
 
@@ -46,7 +50,7 @@ class PlatformGoogleOAuthRelay:
 
     url: str
     iid: str
-    key: str = field(repr=False)
+    key: str | None = field(repr=False)
 
     @staticmethod
     def configured(runtime_paths: RuntimePaths) -> bool:
@@ -57,10 +61,6 @@ class PlatformGoogleOAuthRelay:
     def from_runtime(cls, runtime_paths: RuntimePaths) -> PlatformGoogleOAuthRelay | None:
         """Load valid relay settings without consulting cached endpoints or secrets."""
         base = (runtime_paths.env_value(_RELAY_URL_ENV) or "").strip().rstrip("/")
-        iid = runtime_paths.env_value("CUSTOMER_ID") or ""
-        secret = runtime_paths.env_value("MINDROOM_PLATFORM_SSO_SECRET")
-        if not base or not secret or not re.fullmatch(r"[1-9][0-9]*", iid):
-            return None
         try:
             url = httpx.URL(base)
         except httpx.InvalidURL:
@@ -74,6 +74,10 @@ class PlatformGoogleOAuthRelay:
             or not (url.scheme == "https" or (url.scheme == "http" and is_oauth_loopback_hostname(url.host)))
         ):
             return None
+        iid = runtime_paths.env_value("CUSTOMER_ID") or ""
+        secret = runtime_paths.env_value("MINDROOM_PLATFORM_SSO_SECRET")
+        if not secret or not re.fullmatch(r"[1-9][0-9]*", iid):
+            return cls(base, iid, None)
         digest = hmac.digest(secret.encode(), b"mindroom.platform_google_oauth_relay.v1", "sha256")
         return cls(base, iid, base64.urlsafe_b64encode(digest).decode("ascii").rstrip("="))
 
@@ -84,13 +88,13 @@ class PlatformGoogleOAuthRelay:
             return None
         relay = cls.from_runtime(runtime_paths)
         if relay is None:
-            msg = "Google OAuth relay configuration is invalid or incomplete."
+            msg = "Google OAuth relay configuration has an invalid URL."
             raise OAuthProviderError(msg)
         return relay
 
     @property
-    def _client_secret(self) -> str:
-        return f"mr1.{self.iid}.{self.key}"
+    def _client_secret(self) -> str | None:
+        return f"mr1.{self.iid}.{self.key}" if self.key is not None else None
 
     @property
     def _token_url(self) -> str:
@@ -110,7 +114,7 @@ class PlatformGoogleOAuthRelay:
 
     def matches_cache(self, credentials: Mapping[str, object]) -> bool:
         """Check that the cache contains usable metadata for this relay and tenant, irrespective of its age."""
-        return self._cached_metadata(credentials) is not None
+        return self.key is not None and self._cached_metadata(credentials) is not None
 
     def client_resolution(
         self,
@@ -119,11 +123,12 @@ class PlatformGoogleOAuthRelay:
         credentials: Mapping[str, object],
     ) -> OAuthClientConfigResolution | None:
         """Resolve an allowlisted provider using the configured endpoints and a tenant credential."""
+        secret = self._client_secret
         metadata = self._cached_metadata(credentials)
-        if metadata is None or provider_id not in metadata["allowed_providers"]:
+        if secret is None or metadata is None or provider_id not in metadata["allowed_providers"]:
             return None
         return OAuthClientConfigResolution(
-            config=OAuthClientConfig(metadata["client_id"], self._client_secret, f"{self.url}/callback"),
+            config=OAuthClientConfig(metadata["client_id"], secret, f"{self.url}/callback"),
             service=service,
             custom=False,
             platform_relayed=True,
@@ -136,11 +141,13 @@ class PlatformGoogleOAuthRelay:
             authorization_url=authorization_url,
             token_url=self._token_url,
             token_endpoint_auth_method="client_secret_post",  # noqa: S106
-            prepare_authorization_state=partial(self._wrap_state, provider_id),
+            prepare_authorization_state=partial(self._wrap_state, self.key, provider_id)
+            if self.key is not None
+            else None,
             extra_auth_params_overrides={"include_granted_scopes": None},
         )
 
-    def _wrap_state(self, provider_id: str, state: str) -> str:
+    def _wrap_state(self, key: str, provider_id: str, state: str) -> str:
         import jwt  # noqa: PLC0415 - Only needed for hosted authorization.
 
         now = int(time.time())
@@ -154,22 +161,31 @@ class PlatformGoogleOAuthRelay:
                 "exp": now + 900,
                 "st": state,
             },
-            self.key,
+            key,
             algorithm="HS256",
             headers={"kid": self.iid},
         )
 
-    async def fetch_client_metadata(self) -> dict[str, Any]:
-        """Fetch cache-safe metadata; failed bootstrap is never an endpoint change."""
+    async def fetch_client_metadata(self) -> dict[str, Any] | None:
+        """Fetch cache-safe metadata, or leave the cache alone if bootstrap is temporarily unavailable."""
+        secret = self._client_secret
+        if secret is None:
+            logger.warning("google_oauth_relay_credentials_unavailable")
+            return None
         try:
             async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
                 response = await client.get(
                     f"{self.url}/client",
-                    headers={"Authorization": f"Bearer {self._client_secret}"},
+                    headers={"Authorization": f"Bearer {secret}"},
                 )
             response.raise_for_status()
             metadata = _client_metadata(response.json())
         except (httpx.HTTPError, ValueError) as exc:
+            if isinstance(exc, httpx.RequestError) or (
+                isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 503
+            ):
+                logger.warning("google_oauth_relay_metadata_unavailable", error_type=type(exc).__name__)
+                return None
             msg = "Could not fetch the Google OAuth client configuration from the platform relay."
             raise OAuthProviderError(msg) from exc
         if metadata is None:

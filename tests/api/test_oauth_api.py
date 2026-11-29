@@ -7199,3 +7199,51 @@ def test_relay_connect_admits_only_the_configured_public_host(
         assert "Open MindRoom at its configured MINDROOM_PUBLIC_URL" in _error_detail(response)
     if expected == 307:
         assert parse_qs(urlparse(response.headers["location"]).query)["redirect_uri"] == [f"{relay}/callback"]
+
+
+@pytest.mark.parametrize("problem", ["disabled", "network", "missing_sso_secret", "missing_customer_id"])
+def test_relay_status_offers_client_setup_when_bootstrap_is_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    problem: str,
+) -> None:
+    """An optional relay must not hide client setup on hosted instances with an empty cache."""
+    origin = "https://12.mindroom.chat"
+    relay = "https://api.mindroom.chat/oauth/google"
+    runtime_paths = _runtime_paths(
+        tmp_path,
+        {
+            constants.OWNER_MATRIX_USER_ID_ENV: "@alice:example.org",
+            "MINDROOM_PUBLIC_URL": origin,
+            "MINDROOM_PLATFORM_GOOGLE_OAUTH_URL": relay,
+            **({"CUSTOMER_ID": "12"} if problem != "missing_customer_id" else {}),
+            **({"MINDROOM_PLATFORM_SSO_SECRET": "test-sso-secret"} if problem != "missing_sso_secret" else {}),
+        },
+    )
+    payload = _config_payload()
+    payload["agents"]["general"]["tools"] = ["google_calendar"]
+    api_app = _make_test_app(runtime_paths, payload)
+    requests: list[Request] = []
+
+    def metadata_unavailable(request: Request) -> Response:
+        requests.append(request)
+        assert str(request.url) == f"{relay}/client"
+        if problem == "network":
+            msg = "relay unavailable"
+            raise ConnectError(msg, request=request)
+        return Response(503)
+
+    transport = MockTransport(metadata_unavailable)
+    monkeypatch.setattr(
+        "mindroom.oauth.google_platform_relay.httpx.AsyncClient",
+        lambda **kw: AsyncClient(transport=transport, **kw),
+    )
+    with TestClient(api_app, base_url=origin) as client:
+        login_with_api_key(client)
+        response = client.get("/api/oauth/google_calendar/status")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["has_client_config"] is False
+    assert response.json()["client_config_service"] == "google_oauth_client"
+    assert get_runtime_credentials_manager(runtime_paths).load_credentials("google_oauth_client") is None
+    assert len(requests) == (0 if problem.startswith("missing_") else 1)

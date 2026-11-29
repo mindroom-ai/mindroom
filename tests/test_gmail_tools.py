@@ -244,7 +244,7 @@ class TestGmailTools:
         bounded_request = refresh.call_args.args[0]
         assert isinstance(bounded_request, partial)
         assert bounded_request.func is mock_request
-        assert bounded_request.keywords == {"timeout": 20.0}
+        assert bounded_request.keywords == {"timeout": 20.0, "allow_redirects": False}
         saved_creds = load_oauth_credentials_snapshot_sync(
             gmail_tools._oauth_credential_context(),
         ).credentials
