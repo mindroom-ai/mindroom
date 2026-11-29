@@ -160,7 +160,7 @@ async def _list_trigger_rows(
     if room_id is None:
         joined_rooms = await _joined_trigger_rooms(request, matched)
         matched = {rid: matched[rid] for rid in joined_rooms}
-        joined_targets = set(joined_rooms)
+        joined_targets = matched.keys()
     else:
         watch_targets = dict.fromkeys(
             item.target_room_id
@@ -236,10 +236,8 @@ def _load_trigger_matches(
         ):
             continue
         for related_room, item in _match_trigger_rooms(record, runtime_paths):
-            if room_id is None or related_room == room_id:
+            if room_id in (None, related_room):
                 matched.setdefault(related_room, []).append(item)
-                if room_id is not None:
-                    break
     for items in matched.values():
         items.sort(key=lambda item: (item.relation != "target", float(item.record.created_at), item.record.trigger_id))
     return reactive_store, matched
@@ -462,7 +460,7 @@ def _build_trigger_row(
     matched: _MatchedTrigger,
     *,
     can_manage: bool,
-    joined_target_rooms: set[str],
+    joined_target_rooms: Collection[str],
     checkpoint: ScriptCheckCheckpoint | None = None,
     paused_reason: str | None = None,
 ) -> TriggerRow:
