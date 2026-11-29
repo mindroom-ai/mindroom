@@ -372,7 +372,7 @@ async def test_a_minimal_checkpoint_recovers_as_a_turn_with_every_bash_call_answ
     toolkits = [_toolkit("shell", run_shell_command), _function(act, requires_confirmation=True)]
     catalog = await _catalog(tmp_path, toolkits)
     catalog.store = create_agent_state_storage("helper", tmp_path)
-    catalog.runtime_context = replace(catalog.runtime_context, cli_approval_handler=pause)
+    catalog.authority = replace(catalog.runtime_context, cli_approval_handler=pause)
     owner = live_turn_tools_for_test(
         CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
         catalog=catalog,

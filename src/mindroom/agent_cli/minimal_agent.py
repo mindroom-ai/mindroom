@@ -13,6 +13,7 @@ from mindroom.agent_cli.bash import minimal_bash_toolkit
 from mindroom.agent_cli.context import minimal_system_message
 from mindroom.agent_cli.lifetime import current_cli_lifetime
 from mindroom.agent_cli.response_owner import bind_response_owner, tool_catalog
+from mindroom.agent_cli.session import headless_agent_cli_endpoint
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.prompt import join_sections
@@ -21,7 +22,12 @@ from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_fa
 from mindroom.failure_text import failure_text
 from mindroom.hooks import render_enrichment_block, render_system_enrichment_block, render_transient_context
 from mindroom.llm.messages import Message, system_text
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.agent_tool_calls import HeadlessToolAuthority
+from mindroom.tool_system.runtime_context import (
+    current_execution_identity,
+    get_detached_requester_context,
+    get_tool_runtime_context,
+)
 from mindroom.tool_system.tool_access import ToolKey
 
 if TYPE_CHECKING:
@@ -222,11 +228,21 @@ async def prepare_minimal_catalog(
     offered.
     """
     runtime = get_tool_runtime_context()
-    if runtime is None or run.user_id != runtime.requester_id:
+    if runtime is not None and run.user_id == runtime.requester_id:
+        authority = runtime
+    elif (
+        runtime is None
+        and (detached := get_detached_requester_context()) is not None
+        and (identity := current_execution_identity()) is not None
+        and run.user_id == detached.requester_id == identity.requester_id
+        and headless_agent_cli_endpoint(identity) is not None
+    ):
+        authority = HeadlessToolAuthority(detached, identity)
+    else:
         raise MinimalModeUnavailableError(
             _failure(build, delegation_depth, "Minimal catalog requires its authenticated requester"),
         )
-    catalog = tool_catalog(build, run=run, runtime=runtime, storage=storage, record=record)
+    catalog = tool_catalog(build, run=run, authority=authority, storage=storage, record=record)
     try:
         await catalog.prepare(build.spec.toolkits)
         await catalog.connect(build.spec.toolkits)
@@ -258,8 +274,7 @@ def bind_minimal_owner(
     """Bind the real managed turn to ``catalog``: its owner and grant on the first attempt, its catalog afterwards."""
     sandbox_only = build.surface.worker_sandbox is not None
     lifetime = current_cli_lifetime()
-    runtime = catalog.runtime_context
-    if lifetime is None or (not sandbox_only and runtime.orchestrator is None):
+    if lifetime is None:
         msg = "Minimal Bash requires an active managed response owner"
         raise RuntimeError(msg)
     return bind_response_owner(
@@ -295,9 +310,8 @@ async def minimal_attempt(
     makes through the CLI and any direct lookup, not around Bash itself.
     """
     sandbox_only = build.surface.worker_sandbox is not None
-    lifetime = current_cli_lifetime()
     runtime = get_tool_runtime_context()
-    if lifetime is None or runtime is None or (not sandbox_only and runtime.orchestrator is None):
+    if current_cli_lifetime() is None or (runtime is not None and not sandbox_only and runtime.orchestrator is None):
         raise MinimalModeUnavailableError(
             _failure(build, delegation_depth, "Minimal Bash requires an active managed response owner"),
         )

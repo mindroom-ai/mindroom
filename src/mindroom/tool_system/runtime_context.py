@@ -24,7 +24,7 @@ from mindroom.tool_system.context_bound_streams import context_bound_async_strea
 from mindroom.tool_system.context_scope import (
     current_budget_monitor,  # noqa: F401
     current_requester_id,  # noqa: F401
-    detached_requester_context,  # noqa: F401
+    detached_requester_context,
     get_detached_requester_context,  # noqa: F401
     get_tool_runtime_context,
     tool_runtime_context,
@@ -728,6 +728,16 @@ async def emit_custom_event(
 def detached_tool_scope(identity: ToolExecutionIdentity | None) -> Iterator[None]:
     """Run as ``identity`` outside any Matrix conversation, clearing the context of one that encloses this scope."""
     with tool_runtime_context(None), bind_detached_execution_identity(identity):
+        yield
+
+
+@contextmanager
+def detached_authority_scope(
+    context: DetachedRequesterContext,
+    execution_identity: ToolExecutionIdentity,
+) -> Iterator[None]:
+    """Rebind a detached requester's authority for its prepared tools without inheriting an enclosing room."""
+    with detached_requester_context(context), detached_tool_scope(execution_identity):
         yield
 
 

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.approval.tool_approval import approval_policy_names, effective_tool_approval_policy
-from mindroom.authorization import is_sender_allowed_for_entity_replies_in_room
+from mindroom.authorization import is_sender_allowed_for_entity_replies_in_room, is_sender_allowed_for_responder
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.desktop.credentials import has_ready_self_service_desktop
 from mindroom.mcp.toolkit import require_mcp_server_manager
@@ -23,9 +23,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal import ApprovalCall
     from mindroom.llm.runs import RunRequirement
-    from mindroom.tool_system.agent_tool_calls import PreparedAgentToolBinding
+    from mindroom.tool_system.agent_tool_calls import PreparedAgentToolBinding, PreparedAgentToolCatalog
     from mindroom.tool_system.registry import ToolRegistry
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_access import ToolKey
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 
@@ -286,11 +285,19 @@ def _call_approval_authority(
     )
 
 
-def check_prepared_catalog_authority(context: ToolRuntimeContext, *, key: ToolKey | str) -> None:
-    """Refuse a prepared CLI catalog if a reload changed its authority, removed a room, or changed the key's approval."""
+def check_prepared_catalog_authority(catalog: PreparedAgentToolCatalog, *, key: ToolKey | str) -> Config:
+    """Return the current config if it still permits the prepared catalog and key."""
+    context = catalog.runtime_context
+    if context is None:
+        detached = catalog.detached_authority
+        assert detached is not None
+        if detached.context.config_provider() is not detached.context.config:
+            msg = "Current configuration no longer permits this prepared CLI call"
+            raise PermissionError(msg)
+        return detached.context.config
     current = context.current_config
     if current is context.config:
-        return
+        return current
     old_agent = context.config.agents.get(context.agent_name)
     current_agent = current.agents.get(context.agent_name)
     if (
@@ -313,6 +320,31 @@ def check_prepared_catalog_authority(context: ToolRuntimeContext, *, key: ToolKe
     ):
         msg = "Current configuration no longer permits this prepared CLI call"
         raise PermissionError(msg)
+    return current
+
+
+def _prepared_requester_allowed(catalog: PreparedAgentToolCatalog, config: Config) -> bool:
+    context = catalog.runtime_context
+    if context is not None:
+        return is_sender_allowed_for_entity_replies_in_room(
+            context.requester_id,
+            (context.agent_name,),
+            config,
+            context.room_id,
+            context.runtime_paths,
+            context.require_agent_reply_memberships(),
+            require_resolved_membership=True,
+        )
+    detached = catalog.detached_authority
+    assert detached is not None
+    return is_sender_allowed_for_responder(
+        detached.context.requester_id,
+        catalog.agent_name,
+        None,
+        config,
+        detached.context.runtime_paths,
+        detached.context.agent_reply_memberships,
+    )
 
 
 async def authorize_prepared_tool_call(
@@ -328,19 +360,18 @@ async def authorize_prepared_tool_call(
     """
     catalog = binding.catalog
     context = catalog.runtime_context
-    check_prepared_catalog_authority(context, key=binding.key)
-    config = context.current_config
+    config = check_prepared_catalog_authority(catalog, key=binding.key)
     # The reserved namespace is assigned only to functions generated for this agent's
     # build. Never accept a binding the catalog does not own or use the namespace to
     # bypass current config/membership/worker checks.
     if binding.key.toolkit == "agent" and (
         not catalog.owns(binding)
         or binding.function.name != binding.key.function
-        or context.agent_name not in config.agents
+        or catalog.agent_name not in config.agents
     ):
         msg = "Generated CLI function no longer belongs to its prepared Agent"
         raise PermissionError(msg)
-    current_worker_target = context.resolve_worker_target()
+    current_worker_target = catalog.worker_target()
     sandbox_placement_changed = (
         (expected_worker_target.placement is not None and expected_worker_target.placement.sandbox is not None)
         or (current_worker_target.placement is not None and current_worker_target.placement.sandbox is not None)
@@ -348,16 +379,12 @@ async def authorize_prepared_tool_call(
     if (
         current_worker_target != expected_worker_target
         or sandbox_placement_changed
-        or not is_sender_allowed_for_entity_replies_in_room(
-            context.requester_id,
-            (context.agent_name,),
-            config,
-            context.room_id,
-            context.runtime_paths,
-            context.require_agent_reply_memberships(),
-            require_resolved_membership=True,
+        or not _prepared_requester_allowed(catalog, config)
+        or (
+            context is not None
+            and context.tool_function_filter is not None
+            and not context.tool_function_filter(binding.function)
         )
-        or (context.tool_function_filter is not None and not context.tool_function_filter(binding.function))
     ):
         msg = "Current authorization no longer permits this prepared CLI call"
         raise PermissionError(msg)

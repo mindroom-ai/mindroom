@@ -6,7 +6,8 @@ import asyncio
 import functools
 import ipaddress
 import re
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -20,13 +21,11 @@ from mindroom.server_fetch_httpx2 import ServerFetchAsyncHTTPX2Transport
 from mindroom.server_fetch_url import validate_server_fetch_url
 
 _ENV_REFERENCE_PATTERN = re.compile(r"\$\{([^}]+)\}")
-# Tool results may exceed the SDK's default 1 MiB per-event cap, which 1.x did not have; `sse_client` has no option for it.
-# ty rejects the partial because it changes the parameter default.
-_unbounded_sse_within_origin = functools.partial(mcp_sse_client.sse_within_origin, max_event_size=None)
-mcp_sse_client.sse_within_origin = _unbounded_sse_within_origin  # ty: ignore[invalid-assignment]
+_UNBOUNDED_SSE_EVENTS: ContextVar[bool] = ContextVar("mindroom_unbounded_sse_events", default=False)
+_installed_sse_opener: Callable[..., AbstractAsyncContextManager[httpx2.EventSource]] | None = None
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Mapping
+    from collections.abc import AsyncIterator, Callable, Iterator, Mapping
     from contextlib import AbstractAsyncContextManager
     from typing import Any
 
@@ -184,6 +183,33 @@ async def _streamable_http_client(
         yield streams
 
 
+@contextmanager
+def _unbounded_sse_events() -> Iterator[None]:
+    """Allow larger MindRoom results without changing any other client's SSE limit."""
+    global _installed_sse_opener
+    original = mcp_sse_client.sse_within_origin
+    if original is not _installed_sse_opener:
+        # sse_client doesn't expose the limit. Install this adapter only when MindRoom opens an SSE connection.
+        @asynccontextmanager
+        async def scoped(
+            client: httpx2.AsyncClient,
+            url: httpx2.URL | str,
+            **kwargs: Any,  # noqa: ANN401 - Forward the SDK's keyword arguments without narrowing them.
+        ) -> AsyncIterator[httpx2.EventSource]:
+            if _UNBOUNDED_SSE_EVENTS.get():
+                kwargs.setdefault("max_event_size", None)
+            async with original(client, url, **kwargs) as source:
+                yield source
+
+        functools.update_wrapper(scoped, original)
+        mcp_sse_client.sse_within_origin = _installed_sse_opener = scoped
+    token = _UNBOUNDED_SSE_EVENTS.set(True)
+    try:
+        yield
+    finally:
+        _UNBOUNDED_SSE_EVENTS.reset(token)
+
+
 @asynccontextmanager
 async def _open_remote_transport(
     server_config: MCPServerConfig,
@@ -203,13 +229,18 @@ async def _open_remote_transport(
         **_interpolate_mcp_headers(server_config.headers, runtime_paths),
         **(dict(extra_headers) if extra_headers is not None else {}),
     }
-    async with client(
-        url,
-        headers=headers,
-        timeout=server_config.startup_timeout_seconds,
-        sse_read_timeout=server_config.call_timeout_seconds,
-        httpx_client_factory=httpx_client_factory,
-    ) as streams:
+    async with AsyncExitStack() as sessions:
+        # Limit the override to the SDK's open, not code that runs in the caller while the transport is in use.
+        with _unbounded_sse_events() if transport == "sse" else nullcontext():
+            streams = await sessions.enter_async_context(
+                client(
+                    url,
+                    headers=headers,
+                    timeout=server_config.startup_timeout_seconds,
+                    sse_read_timeout=server_config.call_timeout_seconds,
+                    httpx_client_factory=httpx_client_factory,
+                ),
+            )
         yield streams
 
 

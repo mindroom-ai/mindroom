@@ -12,6 +12,7 @@ from uuid import uuid4
 import pytest
 
 from mindroom import agents, ai
+from mindroom.agent_cli import minimal_agent
 from mindroom.agent_cli.bash import minimal_bash_toolkit
 from mindroom.agent_cli.context import minimal_system_message
 from mindroom.agent_cli.lifetime import response_cli_lifetime
@@ -368,8 +369,13 @@ def test_minimal_context_file_list_is_bounded() -> None:
 
 
 @pytest.mark.asyncio
-async def test_minimal_attempt_requires_managed_owner(tmp_path: Path) -> None:
-    """Bash is offered only inside a response that owns its CLI lifetime and an orchestrator registry."""
+async def test_minimal_attempt_requires_managed_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Refuse missing Matrix ownership before preparing any toolkit."""
+
+    def unexpected_preparation(*_args, **_kwargs):
+        pytest.fail("Matrix ownership must be checked before preparing its tool catalog")
+
+    monkeypatch.setattr(minimal_agent, "prepare_minimal_catalog", unexpected_preparation)
     runtime = _runtime_context(tmp_path)
     runtime.config.agents["helper"] = AgentConfig(display_name="Helper", tools=["shell"], memory_backend="file")
     build = agents.create_agent(
