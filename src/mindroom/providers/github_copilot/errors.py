@@ -33,19 +33,27 @@ def classify_copilot_error(
     status_code: int | None = None,
     code: str | None = None,
     error_type: str | None = None,
+    provider_code: str | None = None,
+    provider_error_type: str | None = None,
     dlp_block: bool = False,
 ) -> ProviderError:
     """Classify an RPC failure or streamed error; diagnostic text and codes are only inputs."""
-    code = code.casefold() if code else None
-    error_type = error_type.casefold() if error_type else None
-    diagnostic = " ".join(filter(None, (code, error_type, message)))
-    detail = diagnostic.casefold().replace("_", " ")
-    if dlp_block or re.search(r"\b(?:dlp[ -]block(?:ed)?|inline[ -]restricted|data loss prevention)\b", detail):
+    codes = tuple(value.casefold() for value in (provider_code, code) if value)
+    error_types = tuple(value.casefold() for value in (provider_error_type, error_type) if value)
+    refusal_detail = " ".join((*codes, *error_types, message)).casefold().replace("_", " ")
+    if dlp_block or re.search(r"\b(?:dlp[ -]block(?:ed)?|inline[ -]restricted|data loss prevention)\b", refusal_detail):
         hint = "GitHub Copilot blocked the request under its data loss prevention policy. Remove restricted content."
         return ProviderError(hint, provider=provider, status_code=status_code, code=SAFEGUARD_REFUSAL)
-    if error_type == "policy" or code == "safety" or re.search(r"policy_violation|content_filter", code or ""):
+    if "policy" in error_types or any(
+        re.search(r"(?:policy_violation|cyber_policy|content_filter|safety)", value) for value in codes
+    ):
         hint = "GitHub Copilot rejected the request under its policy."
         return ProviderError(hint, provider=provider, status_code=status_code, code=SAFEGUARD_REFUSAL)
+
+    code = codes[0] if codes else None
+    error_type = error_types[0] if error_types else None
+    diagnostic = " ".join(filter(None, (code, error_type, message)))
+    detail = diagnostic.casefold().replace("_", " ")
     if status_code == 402 or re.search(r"\b(?:402|quota)\b", detail):
         status_code = 402
     elif status_code == 403 or re.search(r"\b(?:403|forbidden|entitlements?)\b", detail):

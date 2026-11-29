@@ -14,6 +14,7 @@ from copilot.session_events import SessionErrorData, SessionEvent
 from mindroom.error_handling import describe_reply_error
 from mindroom.llm.errors import (
     QUOTA_EXHAUSTED,
+    SAFEGUARD_REFUSAL,
     AuthenticationFailed,
     ContextWindowExceeded,
     InvalidRequest,
@@ -83,6 +84,24 @@ async def test_external_request_cannot_replace_announced_arguments() -> None:
 async def test_repeated_unoffered_batches_fail_without_waiting_for_idle() -> None:
     with pytest.raises(ProviderError, match="did not offer"):
         await _handoff(*[_assistant(_call("unknown")) for _ in range(3)])
+
+
+@pytest.mark.asyncio
+async def test_runtime_policy_code_is_not_masked_by_upstream_code() -> None:
+    event = _event(
+        "session.error",
+        errorType="query",
+        errorCode="misalignment_policy_violation",
+        providerErrorCode="invalid_request",
+        statusCode=403,
+        message="Rejected by the runtime.",
+    )
+
+    with pytest.raises(ProviderError, match="under its policy") as raised:
+        await _handoff(event)
+
+    assert raised.value.code == SAFEGUARD_REFUSAL
+    assert fails_over(raised.value) is False
 
 
 @pytest.mark.asyncio

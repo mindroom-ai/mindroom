@@ -156,8 +156,10 @@ class _Turn:
                     data.message,
                     provider=self.provider,
                     status_code=data.status_code,
-                    code=data.provider_error_code or data.error_code,
-                    error_type=data.provider_error_type or data.error_type,
+                    code=data.error_code,
+                    error_type=data.error_type,
+                    provider_code=data.provider_error_code,
+                    provider_error_type=data.provider_error_type,
                     dlp_block=data.dlp_block is not None,
                 )
             case AssistantUsageData():

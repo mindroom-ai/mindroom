@@ -37,10 +37,11 @@ from mindroom.llm.provider import (
     complete,
 )
 from mindroom.llm.usage import TokenCounts
+from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.media import media_fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.fakes.scripted_model import tool_call
+from tests.fakes.scripted_model import ScriptedModel, answer, tool_call
 from tests.providers.bare_adapter import completed, drain, drain_into
 from tests.providers.github_copilot.fake_copilot import MODEL_ID
 from tests.providers.github_copilot.support import fake_cli
@@ -324,6 +325,11 @@ async def test_runtime_crash_interrupts_the_stream_without_idle_or_a_false_compl
             id="policy",
         ),
         pytest.param({"errorType": "policy"}, "under its policy", id="policy-type-only"),
+        pytest.param(
+            {"errorType": "policy", "providerErrorType": "invalid_request_error"},
+            "under its policy",
+            id="policy-with-upstream-type",
+        ),
         pytest.param({"errorCode": "misalignment_policy_violation"}, "under its policy", id="policy-code-only"),
         pytest.param({"errorCode": "content_filter"}, "under its policy", id="content-filter"),
         pytest.param({"errorCode": "safety"}, "under its policy", id="safety"),
@@ -349,6 +355,36 @@ async def test_session_refusals_do_not_retry_without_the_image(
     assert fails_over(raised.value) is False
     [sent] = cli.rpc("session.send")
     assert sent["attachments"][0]["data"] == _PNG
+
+
+async def test_cyber_policy_refusal_does_not_call_fallback_model(tmp_path: Path) -> None:
+    error = {
+        "errorType": "query",
+        "providerErrorType": "invalid_request_error",
+        "errorCode": "cyber_policy",
+        "providerErrorCode": "cyber_policy",
+        "statusCode": 403,
+        "message": "Rejected by the runtime.",
+    }
+    cli = fake_cli(tmp_path, {"session_error": error})
+    fallback = ScriptedModel([answer("Fallback answered.")])
+    provider = WrappedProvider(
+        cli.provider(),
+        partial(
+            fallback_stream,
+            model_name="copilot",
+            cooldown_key="copilot-cyber-policy",
+            chain=(ChainModel("fallback", None, lambda: fallback, "copilot-cyber-policy-fallback"),),
+        ),
+    )
+
+    async with asyncio.timeout(10):
+        with pytest.raises(ProviderError, match="under its policy") as raised:
+            await complete(provider, ModelRequest(messages=[_user("Hello")]))
+
+    assert raised.value.code == SAFEGUARD_REFUSAL
+    assert fails_over(raised.value) is False
+    assert fallback.requests == []
 
 
 @pytest.mark.parametrize(

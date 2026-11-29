@@ -36,7 +36,7 @@ __all__ = ["SESSIONS", "LiveSession"]
 
 logger = get_logger(__name__)
 _READY_SECONDS = 30.0
-_DELETE_SECONDS = 5.0
+_DISCONNECT_SECONDS = 5.0
 _STOP_SECONDS = 15.0
 # fmt: off
 _COMMON_ENV = frozenset((
@@ -112,7 +112,7 @@ class _Runtime:
         try:
             if self.session is not None:
                 with suppress(Exception):
-                    async with asyncio.timeout(_DELETE_SECONDS):
+                    async with asyncio.timeout(_DISCONNECT_SECONDS):
                         await self.session.disconnect()
         finally:
             try:
