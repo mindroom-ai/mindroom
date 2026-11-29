@@ -72,8 +72,6 @@ _SYSTEM_ENV = frozenset(
         "TZ",
         "SHELL",
         "USER",
-        "VIRTUAL_ENV",
-        "PYTHONPATH",
         *SANDBOX_LOADER_ENV,
     ],
 )
@@ -93,6 +91,8 @@ _RESERVED_ENV = (
         "PIP_CACHE_DIR",
         "UV_CACHE_DIR",
         "PYTHONPYCACHEPREFIX",
+        "VIRTUAL_ENV",
+        "PYTHONPATH",
         "BASH_ENV",
         "ENV",
         "NODE_USE_ENV_PROXY",

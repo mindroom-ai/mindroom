@@ -411,6 +411,21 @@ def test_sandbox_path_falls_back_after_filtering_relative_entries(tmp_path: Path
     assert child["PATH"] == os.defpath
 
 
+@pytest.mark.parametrize("extra_env_passthrough", [None, "*"])
+def test_sandbox_drops_host_python_environment(tmp_path: Path, extra_env_passthrough: str | None) -> None:
+    """Host Python configuration is reserved even when wildcard passthrough is enabled."""
+    host = {"VIRTUAL_ENV": "/host/.mindroom-chat/.venv", "PYTHONPATH": "/host/python"}
+    child = sandbox_command_environment(
+        host,
+        workspace=tmp_path,
+        workspace_writable=True,
+        full_network=False,
+        extra_env_passthrough=extra_env_passthrough,
+        path_prepend=(),
+    )
+    assert not child.keys() & host.keys()
+
+
 @pytest.mark.asyncio
 async def test_shell_reports_sandbox_setup_failure_as_not_started(
     tmp_path: Path,

@@ -89,6 +89,34 @@ async def _run(policy: LocalSandboxPolicy, code: str, *args: str) -> ShellRunRes
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("real_backend")
+async def test_shell_runs_python_without_host_python_environment(
+    policy: LocalSandboxPolicy,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sandboxed shell can start Python normally without inheriting the host Python settings."""
+    monkeypatch.setenv("VIRTUAL_ENV", str(policy.host_home / ".mindroom-chat" / ".venv"))
+    monkeypatch.setenv("PYTHONPATH", str(policy.host_home / "python"))
+    code = "import os; assert 'VIRTUAL_ENV' not in os.environ; assert 'PYTHONPATH' not in os.environ"
+    result = await run_foreground(
+        argv=["/bin/sh", "-c", 'exec "$@"', "sh", str(Path(sys.executable).resolve()), "-c", code],
+        env=sandbox_command_environment(
+            os.environ,
+            workspace=policy.workspace,
+            workspace_writable=True,
+            full_network=False,
+            extra_env_passthrough="VIRTUAL_*, PYTHONPATH*",
+            path_prepend=(),
+        ),
+        sandbox=policy,
+        cwd=None,
+        tail=100,
+        timeout=10,
+    )
+    assert not result.failed, result.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_backend")
 @pytest.mark.parametrize("mode", ["read_only", "workspace_write"])
 async def test_filesystem(policy: LocalSandboxPolicy, mode: LocalSandboxMode, tmp_path: Path) -> None:
     """RO/RW workspace, per-call temporary storage, RO/RW shares, and runtime secrets outside the grants."""
