@@ -441,7 +441,6 @@ _.discord_manage  # Toolkit function its @tool mark offers (src/mindroom/tools/d
 _.discord_read  # Toolkit function its @tool mark offers (src/mindroom/tools/discord.py)
 _.discord_send  # Toolkit function its @tool mark offers (src/mindroom/tools/discord.py)
 _.smtp_send_email  # Toolkit function its @tool mark offers (src/mindroom/tools/email.py)
-_.steer_subagent  # Toolkit function its @tool mark offers (src/mindroom/custom_tools/delegate.py)
 _.telegram_manage  # Toolkit function its @tool mark offers (src/mindroom/tools/telegram.py)
 _.telegram_read  # Toolkit function its @tool mark offers (src/mindroom/tools/telegram.py)
 _.telegram_send  # Toolkit function its @tool mark offers (src/mindroom/tools/telegram.py)

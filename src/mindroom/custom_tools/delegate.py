@@ -36,7 +36,7 @@ from mindroom.delegation.workers import (
     validate_sandbox_target,
 )
 from mindroom.tool_jobs.runtime import ManagedJobToolkit, get_background_runtime
-from mindroom.tool_system.authoring import Toolkit, tool
+from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.invocation import current_tool_call
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import (
@@ -122,17 +122,20 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         super().__init__(
             name="delegate",
             instructions=self._build_instructions(),
-            tools=[self.run_subagent, self.continue_subagent],
+            tools=[
+                self.run_subagent,
+                self.continue_subagent,
+                *([self.steer_subagent] if self._background_jobs_available() else ()),
+            ],
         )
-        # Toolkit discovers @tool methods independently of the explicit tools list.
-        if not self._background_jobs_available():
-            del self.functions[STEER_SUBAGENT]
 
     def _offers_minimal(self) -> bool:
         return bool(self._minimal_targets or self._minimal_sandbox)
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
-        """Describe ``run_subagent`` with this caller's targets, offering no option the caller cannot use."""
+        """Describe this caller's available run options and keep steering a plain immediate call."""
+        if function.name == STEER_SUBAGENT:
+            return replace(function, offer_background_after=False, offer_output_path=False)
         if function.name != RUN_SUBAGENT:
             return function
         hidden = {
@@ -351,7 +354,6 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         """
         return await self._run_direct(CONTINUE_SUBAGENT, {"subagent_id": subagent_id, "message": message})
 
-    @tool(offer_background_after=False, offer_output_path=False)
     async def steer_subagent(self, subagent_id: str, message: str) -> str:
         """Queue context or redirection for a running subagent's next model step without cancelling or losing progress.
 

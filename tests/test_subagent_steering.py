@@ -294,6 +294,33 @@ async def test_steer_waits_for_child_approval(tmp_path: Path, monkeypatch: pytes
 
 
 @pytest.mark.asyncio
+async def test_steer_reports_a_jobs_human_decision_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A human decision outside the child's model approval loop still appears in the steering receipt."""
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def hold() -> None:
+        started.set()
+        await release.wait()
+
+    conversation = _Conversation(tmp_path, monkeypatch, config=delegating_config())
+    await conversation.open([Await(hold), *answer("Draft")], answer("Steered"))
+    try:
+        job_id, subagent_id = await _start(conversation)
+        await asyncio.wait_for(started.wait(), JOB_TEST_TIMEOUT)
+        async with conversation.runtime.human_decision_wait(job_id):
+            receipt = json.loads(await _steer(conversation, subagent_id, "Wait for the decision"))
+            assert receipt["child_status"] == "awaiting_approval"
+            assert "resumes after approval" in receipt["note"]
+        receipt = json.loads(await _steer(conversation, subagent_id, "Decision received"))
+        assert receipt["child_status"] == "running"
+        release.set()
+        await wait_for_status(conversation.runtime, job_id, "completed")
+    finally:
+        release.set()
+        await conversation.close()
+
+
+@pytest.mark.asyncio
 async def test_steering_scope_live_grant_and_native_schema(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Only the same caller in the same conversation can steer, and only while delegation remains authorized."""
     release = asyncio.Event()

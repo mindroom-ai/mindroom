@@ -14,7 +14,7 @@ from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Callable, Iterator, Sequence
     from pathlib import Path
 
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -24,6 +24,8 @@ MAX_PENDING_STEERS = 5
 MAX_TOTAL_STEERS_PER_TURN = 20
 STEERING_UNAVAILABLE = "Subagent ID is not available in this conversation."
 STEERING_ID_PATTERN = re.compile(r"[a-f0-9]{8,32}")
+
+type _ChildStatus = Literal["running", "awaiting_approval"]
 
 
 def _canonical_steering_owner(identity: ToolExecutionIdentity) -> dict[str, object]:
@@ -48,7 +50,7 @@ class SteeringReceipt:
     subagent_id: str
     seq: int
     pending_count: int
-    child_status: Literal["running", "awaiting_approval"]
+    child_status: _ChildStatus
 
 
 @dataclass(slots=True)
@@ -61,9 +63,9 @@ class SteeringChannel:
     owner: dict[str, object]
     depth: int
     storage_bindings: dict[str, dict[str, object]]
+    status_provider: Callable[[], _ChildStatus] | None = None
     _pending: deque[SteeringNote] = field(default_factory=deque, init=False)
     _next_seq: int = field(default=1, init=False)
-    _awaiting_approval: bool = field(default=False, init=False)
     _closed: bool = field(default=False, init=False)
     _lock: Lock = field(default_factory=Lock, init=False)
 
@@ -110,15 +112,10 @@ class SteeringChannel:
             self._pending.clear()
             return notes
 
-    def set_awaiting_approval(self, awaiting: bool) -> None:
-        """Publish whether the child must wait for approval before reading its mail."""
-        with self._lock:
-            self._awaiting_approval = awaiting
-
     @property
-    def child_status(self) -> Literal["running", "awaiting_approval"]:
-        """Return the child's status for an enqueue receipt."""
-        return "awaiting_approval" if self._awaiting_approval else "running"
+    def child_status(self) -> _ChildStatus:
+        """Read the owning job's current status for an enqueue receipt."""
+        return self.status_provider() if self.status_provider is not None else "running"
 
 
 _channels: dict[tuple[Path, str], SteeringChannel] = {}
@@ -135,6 +132,7 @@ def steering_channel(
     owner: ToolExecutionIdentity,
     caller_depth: int,
     storage_bindings: dict[str, dict[str, object]],
+    status_provider: Callable[[], _ChildStatus] | None = None,
 ) -> Iterator[SteeringChannel]:
     """Expose the mailbox for precisely the lifetime of its managed child job."""
     key = (storage_root.resolve(), subagent_id)
@@ -145,6 +143,7 @@ def steering_channel(
         _canonical_steering_owner(owner),
         caller_depth,
         storage_bindings,
+        status_provider,
     )
     with _registry_lock:
         _channels[key] = channel

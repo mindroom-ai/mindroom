@@ -1547,11 +1547,11 @@ async def test_the_hooks_of_a_reply_are_installed_in_their_documented_order(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Without a job actor, participation decides first, the receipt joins next, and compaction sizes the result.
+    """Participation, the approval receipt, image pruning, and child steering all precede compaction sizing.
 
-    The checkpoint then saves what is sent, and saves again before a tool batch runs. The rest of the hooks are
-    wired. A reply with a job actor projects its job definitions before participation. Before them all stands the
-    hook that publishes a delegated child's usage, which does nothing in a reply.
+    The checkpoint then saves what is sent, and saves again before a tool batch runs. A reply with a job actor
+    projects its job definitions before participation. The delegated-child usage hook comes first and does
+    nothing in a top-level reply, as does the child steering hook at its own stage.
     """
     reply = _reply(tmp_path, monkeypatch, [answer('{"action":"respond","reason":"Yes."}'), answer("ok")])
     captured: dict[str, Any] = {}
@@ -1571,6 +1571,7 @@ async def test_the_hooks_of_a_reply_are_installed_in_their_documented_order(
         "participation_hook",
         "approval_receipt_hook",
         "_prune_in_turn_tool_images_hook",
+        "child_steering_before_request_hook",
         "mid_turn_compaction_hook",
         "checkpoint_hooks",
     ]

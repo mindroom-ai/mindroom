@@ -724,8 +724,18 @@ async def _run_job_child(  # noqa: C901
     )
     # Settlement stays inside this claim, so recovery cannot take a child that failed before its terminal state.
     async with subagent_liveness(child, runtime_paths), AsyncExitStack() as stack:
-        steering = None
+        steering: SteeringChannel | None = None
         primary_error: str | None = None
+
+        async def audit_unread_steering() -> None:
+            if steering is not None:
+                await record_undelivered_child_steering(
+                    child,
+                    steering.close(),
+                    config=config,
+                    runtime_paths=runtime_paths,
+                )
+
         try:
             if paused is None:
                 await start_child_turn(
@@ -750,6 +760,11 @@ async def _run_job_child(  # noqa: C901
                         owner=owner,
                         caller_depth=child.depth - 1,
                         storage_bindings=child.storage_bindings,
+                        status_provider=lambda: (
+                            "awaiting_approval"
+                            if (job := runtime.retained_job(job_id)) is not None and job.status == "awaiting_approval"
+                            else "running"
+                        ),
                     ),
                 )
             outcome = paused or await run(
@@ -761,22 +776,16 @@ async def _run_job_child(  # noqa: C901
                 steering=steering,
             )
             while outcome.response.status == RunStatus.paused:
-                if steering is not None:
-                    steering.set_awaiting_approval(True)
-                try:
-                    calls = await request_child_approvals(
-                        child,
-                        outcome.response,
-                        outcome.toolkit_owners,
-                        runtime=runtime,
-                        job_id=job_id,
-                        owner=owner,
-                        config=config,
-                        runtime_paths=runtime_paths,
-                    )
-                finally:
-                    if steering is not None:
-                        steering.set_awaiting_approval(False)
+                calls = await request_child_approvals(
+                    child,
+                    outcome.response,
+                    outcome.toolkit_owners,
+                    runtime=runtime,
+                    job_id=job_id,
+                    owner=owner,
+                    config=config,
+                    runtime_paths=runtime_paths,
+                )
                 outcome = await run(
                     # A child resumes long after it started: it rebuilds under the policy current now, as its
                     # approvals did, so a rule a reload added gates its later calls too.
@@ -785,17 +794,14 @@ async def _run_job_child(  # noqa: C901
                     fresh=False,
                     steering=steering,
                 )
-        except (Exception, asyncio.CancelledError) as error:
-            if steering is not None:
-                await record_undelivered_child_steering(
-                    child,
-                    steering.close(),
-                    config=config,
-                    runtime_paths=runtime_paths,
-                )
-            if isinstance(error, asyncio.CancelledError):
+        except asyncio.CancelledError:
+            try:
+                await audit_unread_steering()
+            finally:
                 await interrupt_stopped_child(child, config=config, runtime_paths=runtime_paths)
-                raise
+            raise
+        except Exception as error:
+            await audit_unread_steering()
             # What the failed child hands its caller, credentials redacted, however its cleanup ends.
             primary_error = redact_sensitive_text(failure_text(error))
             try:
