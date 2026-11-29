@@ -35,7 +35,7 @@ class ToolMark:
     parameters: Mapping[str, Any] | None = None
     offer_background_after: bool | None = None
     offer_output_path: bool | None = None
-    read_only: bool | None = None
+    read_only: bool = False
 
 
 def _marking[F](mark: ToolMark) -> Callable[[F], F]:
@@ -57,7 +57,7 @@ def tool[F](
     description: str | None = None,
     offer_background_after: bool | None = None,
     offer_output_path: bool | None = None,
-    read_only: bool | None = None,
+    read_only: bool = False,
 ) -> Callable[[F], F]: ...
 
 
@@ -69,13 +69,13 @@ def tool[F](
     description: str | None = None,
     offer_background_after: bool | None = None,
     offer_output_path: bool | None = None,
-    read_only: bool | None = None,
+    read_only: bool = False,
 ) -> F | Callable[[F], F]:
     """Mark a method as one of its toolkit's functions and return it unchanged, so it stays directly callable.
 
     ``name`` replaces the function's own name for the model, and ``description`` its docstring's summary and body.
     ``offer_background_after`` and ``offer_output_path`` override the toolkit's defaults for advertising those reserved
-    parameters in the schema. ``read_only`` overrides whether the function is safe to replay after it started.
+    parameters in the schema. ``read_only=True`` promises the function can be replayed after it started.
     A static or class method may be marked before or after it becomes one.
     """
     mark: Callable[[F], F] = _marking(
@@ -171,7 +171,6 @@ class Toolkit:
     requires_connect: bool = False
     offer_background_after: bool = True
     offer_output_path: bool = True
-    read_only: bool = False
     # Unlike offer_output_path, this disables both explicit and automatic output file handling.
     allow_output_files: bool = True
     # MindRoom-owned metadata set during toolkit configuration/construction; plugin subclasses should not redefine.

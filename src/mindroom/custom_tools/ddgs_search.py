@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal, get_args
 from ddgs import DDGS
 
 from mindroom.logging_config import get_logger
-from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tools.native_helpers import require_enabled_action, restrict_actions
 
 if TYPE_CHECKING:
@@ -27,7 +27,6 @@ class _DDGSSearchTools(Toolkit):
     """Shared DDGS web and news search toolkit parameterized by backend."""
 
     name = "websearch"
-    read_only = True
 
     def __init__(
         self,
@@ -61,7 +60,9 @@ class _DDGSSearchTools(Toolkit):
         self._enabled_actions: tuple[_SearchAction, ...] = tuple(
             action for action in _ALL_SEARCH_ACTIONS if toggles[action]
         )
-        super().__init__(name="websearch", tools=(search_fn,) if self._enabled_actions else ())
+        super().__init__(name="websearch", tools=[search_fn])
+        if not self._enabled_actions:
+            self.functions.clear()
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
         """Narrow the search action schema to enabled actions."""
@@ -143,6 +144,7 @@ class DuckDuckGoTools(_DDGSSearchTools):
             region=region,
         )
 
+    @tool(read_only=True)
     def duckduckgo_search(
         self,
         query: str,
@@ -186,6 +188,7 @@ class GoogleSearchTools(_DDGSSearchTools):
             region=region,
         )
 
+    @tool(read_only=True)
     def google_search(
         self,
         query: str,

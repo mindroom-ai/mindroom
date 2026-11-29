@@ -122,6 +122,7 @@ class WorkflowRuntimeLifecycle:
         if self.views is not None:
             await self.views.close()
         await self.engine.close()
+        await asyncio.to_thread(self.engine.store.close)
 
 
 def build_workflow_runtime(script_runtime: ScriptRuntimeLifecycle) -> WorkflowRuntimeLifecycle:

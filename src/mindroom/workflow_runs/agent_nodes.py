@@ -842,14 +842,7 @@ async def _settle_turn(
         (kind, text), usage, claim = ("indeterminate", str(exc)), [], None
     # A further turn keeps whether an earlier one made a potentially mutating call.
     turn = int(node.links.get("turn", 1))
-    # LEGACY_COMPAT: Usage entries before replay proof have only the total tool count.
-    # Legacy format: `tool_calls` without `mutating_tool_calls`.
-    # Last legacy release: v2026.11.739; its successor tracks both counts.
-    # Handling: without the finer count, treat every tool call as potentially mutating.
-    # Coverage: tests/test_workflow_engine.py::test_agent_replay_requires_proof_its_tools_did_not_write
-    made = bool(node.links.get("made")) or any(
-        used.get("mutating_tool_calls", used.get("tool_calls")) for _, _, used in usage
-    )
+    made = bool(node.links.get("made")) or any(used.get("mutating_tool_calls") for _, _, used in usage)
     further = None
     settled = False
     try:

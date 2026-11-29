@@ -152,8 +152,6 @@ class SkillsToolkit(Toolkit):
     its use for the skill learner's inactivity clock; configured skills are read by path and record nothing.
     """
 
-    read_only = True
-
     def __init__(
         self,
         skills: Mapping[str, Skill],

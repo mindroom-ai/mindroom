@@ -204,7 +204,6 @@ class PythonSandboxTools(Toolkit):
     """An isolated Python interpreter for bounded, in-memory computations."""
 
     name = "python_sandbox"
-    read_only = True
     offer_background_after = False
     offer_output_path = False
     allow_output_files = False
@@ -231,7 +230,7 @@ class PythonSandboxTools(Toolkit):
         self.max_output_bytes = int(max_output_bytes)
         super().__init__(name=self.name, tools=(self.python_sandbox,))
 
-    @tool
+    @tool(read_only=True)
     async def python_sandbox(self, code: str, timeout: StrictFloat | None = None) -> str | ToolOutcome:  # noqa: ASYNC109
         """Run a Python 3.14 subset in an isolated Monty sandbox.
 

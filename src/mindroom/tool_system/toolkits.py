@@ -211,7 +211,6 @@ def _adapt_function(
     description = None if mark is None else mark.description
     offer_background_after = None if mark is None else mark.offer_background_after
     offer_output_path = None if mark is None else mark.offer_output_path
-    read_only = None if mark is None else mark.read_only
     offered = toolkit.offered_function(
         ToolFunction(
             name=name,
@@ -223,7 +222,7 @@ def _adapt_function(
             else offer_background_after,
             offer_output_path=toolkit.offer_output_path if offer_output_path is None else offer_output_path,
             allow_output_files=toolkit.allow_output_files,
-            read_only=toolkit.read_only if read_only is None else read_only,
+            read_only=mark is not None and mark.read_only,
             entrypoint=validated_entrypoint(function) if derived else function,
         ),
     )

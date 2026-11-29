@@ -147,12 +147,10 @@ def call_outcome(node: WorkflowNode, call: ScriptCallRecord, *, read_only: bool 
     # With the stamp the tool was invoked: whatever failed then, the tool, a check of its result or the way back,
     # the call may have had its effect, unless the call's own word says it never left for its tool.
     started = call.effect_started_at is not None and not details.get("not_started")
-    if started and read_only:
-        if not failed:
-            safe = {"kind": "interrupted", "message": details.get("message") or "The read-only call was interrupted."}
-        return WorkflowNodeState.FAILED, None, safe
+    if started and read_only and not failed:
+        safe = {"kind": "interrupted", "message": details.get("message") or "The read-only call was interrupted."}
     said = details.get("message") if failed else None
-    return unless_proven(node, started, (WorkflowNodeState.FAILED, None, safe), said)
+    return unless_proven(node, started and not read_only, (WorkflowNodeState.FAILED, None, safe), said)
 
 
 def receipt(node: WorkflowNode) -> NodeReceipt:

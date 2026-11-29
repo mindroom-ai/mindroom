@@ -21,6 +21,13 @@ if TYPE_CHECKING:
 type ToolkitClose = Callable[[], Awaitable[None]]
 type ToolkitConnect = Callable[[], Awaitable[ToolkitClose | None]]
 
+OUTPUT_PATH_ARGUMENT = "mindroom_output_path"
+
+
+def normalize_output_path_argument(raw_path: object) -> object | None:
+    """Return the canonical runtime value for the reserved output-path argument."""
+    return None if isinstance(raw_path, str) and not raw_path.strip() else raw_path
+
 
 class ToolGate(StrEnum):
     """Why a call of a function waits before it runs; a function without a gate runs each call at once."""
@@ -121,7 +128,8 @@ class ToolFunction:
             tool_call_id=call_id,
             tool_name=self.name,
             tool_args=arguments,
-            read_only=self.read_only and not (arguments or {}).get("mindroom_output_path"),
+            read_only=self.read_only
+            and normalize_output_path_argument((arguments or {}).get(OUTPUT_PATH_ARGUMENT)) is None,
         )
         if self.gate in CONFIRMATION_GATES:
             execution.requires_confirmation = True

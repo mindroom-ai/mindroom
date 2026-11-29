@@ -63,8 +63,6 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
-    from mindroom.llm.runs import RunRecord
-    from mindroom.llm.usage import RunMetrics
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.workflow_runs.models import WorkflowRun
 
@@ -95,34 +93,15 @@ async def agent_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncI
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("failure", "read_only", "legacy_usage"),
-    [
-        ("provider", True, False),
-        ("provider", False, False),
-        ("schema", True, False),
-        ("schema", False, False),
-        ("schema", True, True),
-    ],
-)
+@pytest.mark.parametrize("failure", ["provider", "schema"])
+@pytest.mark.parametrize("read_only", [True, False])
 async def test_agent_replay_requires_proof_its_tools_did_not_write(
     agent_stack: WorkflowStack,
     failure: str,
     read_only: bool,
-    legacy_usage: bool,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A saved read is replayable; a write or usage without proof still needs an explicit rerun."""
+    """A saved read is replayable; a write still needs an explicit rerun."""
     stack = agent_stack
-    if legacy_usage:
-        spent = agent_nodes._spent
-
-        def without_proof(run: RunRecord, used: RunMetrics | None, cost: float | None) -> dict[str, object]:
-            recorded = spent(run, used, cost)
-            recorded.pop("mutating_tool_calls")
-            return recorded
-
-        monkeypatch.setattr(agent_nodes, "_spent", without_proof)
     request: dict[str, object] = {"prompt": "Report what happened."}
     call = tool_call("read_file", "call", path="notes.txt") if read_only else tool_call("append", "call", line="a")
     if failure == "schema":
@@ -134,7 +113,7 @@ async def test_agent_replay_requires_proof_its_tools_did_not_write(
     with pytest.raises(NodeFailed) as failed:
         await stack.result("@0", "agent", request)
 
-    if read_only and not legacy_usage:
+    if read_only:
         assert failed.value.receipt.state is WorkflowNodeState.FAILED
         await stack.end_attempt(ScriptRunState.FAILED)
         await stack.resume(stack.run_id)
@@ -887,6 +866,8 @@ async def test_maintenance_pass_ends_every_run_it_can_and_prunes_expired_runs(
         await script_runtime.after_reconcile()
         left = [run.run_id for run in stack.store.list_runs()]
         await lifecycle.shutdown()
+        with pytest.raises(WorkflowRunStoreError, match="closed"):
+            stack.store.list_runs()
     assert states[orphan.run_id] == (WorkflowRunState.INTERRUPTED, "The record of the run's attempt is gone.")
     assert states[reported.run_id] == (WorkflowRunState.COMPLETED, None)
     assert states[broken.run_id] == (WorkflowRunState.RUNNING, None)
