@@ -1,6 +1,7 @@
 'use client'
 
-import { Suspense, useEffect } from 'react'
+import { Suspense, useEffect, useState } from 'react'
+import Link from 'next/link'
 import { useSearchParams } from 'next/navigation'
 import { setSsoCookie } from '@/lib/api'
 import { sanitizePostAuthRedirect } from '@/lib/auth/redirect'
@@ -10,30 +11,45 @@ export const dynamic = 'force-dynamic'
 
 function CompleteInner() {
   const search = useSearchParams()
-  const next = sanitizePostAuthRedirect(search.get('next'), getRuntimeConfig().platformDomain)
+  const { platformDomain } = getRuntimeConfig()
+  const next = sanitizePostAuthRedirect(search.get('next'), platformDomain)
+  const requiresSsoCookie = next.startsWith('https://') &&
+    new URL(next).hostname === `api.${platformDomain.trim().toLowerCase()}`
+  const [failed, setFailed] = useState(false)
 
   useEffect(() => {
     let canceled = false
     const go = async () => {
+      let cookieSet = false
       try {
-        await setSsoCookie()
+        cookieSet = (await setSsoCookie()).ok
       } catch {
-        // ignore; user may still be able to proceed
-      } finally {
-        if (!canceled) {
-          window.location.href = next
-        }
+        // Treat a rejected request like an unsuccessful response.
       }
+      if (canceled) return
+      if (requiresSsoCookie && !cookieSet) {
+        // Without the cookie, the API redirects back to sign-in.
+        setFailed(true)
+        return
+      }
+      window.location.href = next
     }
     void go()
     return () => {
       canceled = true
     }
-  }, [next])
+  }, [next, requiresSsoCookie])
 
   return (
     <div className="min-h-screen flex items-center justify-center">
-      <div className="text-center text-gray-600">Completing sign in...</div>
+      <div className="text-center text-gray-600">
+        {failed ? (
+          <>
+            <p role="alert">Could not complete sign-in for this service.</p>
+            <Link href="/dashboard" className="mt-3 inline-block underline">Go to dashboard</Link>
+          </>
+        ) : 'Completing sign in...'}
+      </div>
     </div>
   )
 }
