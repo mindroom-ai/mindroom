@@ -7,6 +7,7 @@ import json
 import linecache
 import sys
 import traceback
+import types
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -53,7 +54,10 @@ def _execute(code: str) -> None:
     from mindroom import workflow  # noqa: PLC0415 - bootstrap the trusted package path first.
 
     sys.path.append(str(Path.cwd()))
-    namespace = {name: getattr(workflow, name) for name in _HELPERS} | {"__name__": "__main__"}
+    snippet_module = types.ModuleType("__main__")
+    sys.modules["__main__"] = snippet_module
+    namespace = snippet_module.__dict__
+    namespace.update({name: getattr(workflow, name) for name in _HELPERS})
     tree = ast.parse(code, filename=_FILENAME, mode="exec")
     last = tree.body[-1] if tree.body else None
     if not isinstance(last, ast.Expr):
@@ -82,7 +86,7 @@ def _execute(code: str) -> None:
 def main() -> int:
     """Execute the literal --code argument (including strings starting with a dash)."""
     if len(sys.argv) != 3 or sys.argv[1] != "--code":
-        sys.stderr.write("Usage: python -P ptc_runner.py --code CODE\n")
+        sys.stderr.write("Usage: python -u -P ptc_runner.py --code CODE\n")
         return 2
     code = sys.argv[2]
     linecache.cache[_FILENAME] = (len(code), None, code.splitlines(keepends=True), _FILENAME)

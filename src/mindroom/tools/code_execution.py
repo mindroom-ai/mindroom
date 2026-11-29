@@ -125,7 +125,7 @@ class _CodeExecutionTools(ShellExecutionToolkit):
             return _not_started(f"Error: {exc}")
         destination, spill = self._output_policies(mount_read_only)
         result = await self._command_runner(bg_scope=None, timeout=None, log_root=None)(
-            argv=[sys.executable, "-P", _PTC_RUNNER, "--code", code],
+            argv=[sys.executable, "-u", "-P", _PTC_RUNNER, "--code", code],
             env=subprocess_env,
             cwd=cwd,
             tail=tail,

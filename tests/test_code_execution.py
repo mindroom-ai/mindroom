@@ -97,6 +97,41 @@ print("stdout", end="")
 
 
 @pytest.mark.asyncio
+async def test_run_code_keeps_stdout_written_before_timeout(tmp_path: Path) -> None:
+    """The timeout result captures stdout without relying on a normal interpreter exit to flush it."""
+    toolkit = code_execution_tools()(tmp_path, runtime_paths=test_runtime_paths(tmp_path), allow_without_worker=True)
+    result = await toolkit.run_code('from time import sleep\nprint("before timeout")\nsleep(30)', timeout=1)
+    assert isinstance(result, ToolOutcome)
+    assert result.is_error
+    assert "Stopped after 1s" in result.content
+    assert "before timeout" in result.content
+
+
+@pytest.mark.asyncio
+async def test_run_code_can_pickle_snippet_defined_dataclasses(tmp_path: Path) -> None:
+    """Pickle and type hints resolve snippet class names in the real __main__ module."""
+    toolkit = code_execution_tools()(tmp_path, runtime_paths=test_runtime_paths(tmp_path), allow_without_worker=True)
+    code = """\
+from __future__ import annotations
+from dataclasses import dataclass
+from pickle import dumps, loads
+from typing import get_type_hints
+
+@dataclass
+class Item:
+    name: str
+    parent: Item | None = None
+
+item = Item("child", Item("parent"))
+assert get_type_hints(Item)["parent"] == (Item | None)
+restored = loads(dumps(item))
+assert restored == item
+[restored.name, restored.parent.name]
+"""
+    assert await toolkit.run_code(code) == '["child", "parent"]'
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("real_shell_refusal")
 async def test_run_code_validates_limits_and_refuses_local_execution_by_default(tmp_path: Path) -> None:
     """Refuse commands without authorization, malformed snippets, and out-of-budget arguments."""

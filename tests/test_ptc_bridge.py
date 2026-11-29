@@ -17,33 +17,26 @@ import pytest
 
 from mindroom import agents
 from mindroom.agent_cli import turn as cli_turn
-from mindroom.agent_cli.cli_shell_agent import bind_standard_cli
 from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE
 from mindroom.agent_cli.client import AgentCliClient, AgentCliRefusedError
 from mindroom.agent_cli.events import stream_cli_events
-from mindroom.agent_cli.lifetime import response_cli_lifetime
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.session import CliTurnOwner
 from mindroom.agent_cli.shell_contract import AGENT_CLI_WINDOW_HEADER, AgentCliShellEnv
 from mindroom.agent_cli.workflow_bridge import CliBackend
+from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import ToolConfigEntry
-from mindroom.custom_tools.job import JobTools
 from mindroom.llm.events import ToolCompleted
-from mindroom.run_storage import RunStorage
 from mindroom.runtime_state import get_api_server_address
-from mindroom.tool_system.agent_tool_calls import DeferredAgentToolkit
 from mindroom.tool_system.output_files import ToolOutputFilePolicy, with_output_files
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
+from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tools.code_execution import code_execution_tools
 from mindroom.tools.shell import shell_tools
 from mindroom.workflow import ToolError
 from tests.conftest import live_turn_tools_for_test, test_runtime_paths
 from tests.minimal_agent_fixtures import ScriptedProvider
-from tests.test_agent_cli_authority import _catalog as catalog_for_runtime
-from tests.test_agent_cli_authority import _turn_context
 from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
 from tests.test_agent_cli_standard_mode import _helper_runtime, _respond, _tool_output
 from tests.test_agent_tool_calls import _catalog, _toolkit
@@ -66,6 +59,7 @@ def _build(runtime: ToolRuntimeContext, *, enable_cli: bool = True) -> agents.Ag
         runtime.runtime_paths,
         runtime.execution_identity,
         agent_cli_in_shell=enable_cli,
+        supports_native_tool_approval=True,
         knowledge=None,
         model=turn_model(runtime.config, runtime.runtime_paths, "helper"),
         plugins=config_plugins(runtime.config, runtime.runtime_paths),
@@ -80,15 +74,22 @@ async def test_standard_python_only_calls_deferred_calculator(
     running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
     defer_code: bool,
 ) -> None:
-    """Call real worker-independent tools and discovery from an eager or deferred Python snippet."""
+    """Wire-deferred tools are callable from Python unless the standard build gates them."""
     runtime = _helper_runtime(tmp_path, running_api)
     runtime.config.agents["helper"].tools = [
         ToolConfigEntry(name="code_execution", defer=defer_code),
         ToolConfigEntry(name="calculator", defer=True),
+        ToolConfigEntry(name="sleep", defer=True),
         "dynamic_tools",
     ]
+    runtime.config.tool_approval = ToolApprovalConfig(
+        rules=[ApprovalRuleConfig(match="sleep", action="require_approval")],
+    )
     build = _build(runtime)
     assert build.surface.cli_shell
+    assert not build.surface.deferred
+    assert {"calculate", "sleep"} <= build.request_template.deferred_tools.names
+    assert build.spec.functions["sleep"].gate is not None
     assert STANDARD_CLI_NOTE not in build.prompt.instructions
     assert build.prompt == _build(runtime, enable_cli=False).prompt
     if defer_code:
@@ -108,7 +109,7 @@ for discover in (lambda: search_tools(""), lambda: list_tools(limit=0), lambda: 
         raise AssertionError("invalid discovery was accepted")
 assert search_tools("calculate", toolkit="calculator")[0]["function"] == "calculate"
 assert describe_tool("calculator", "calculate")["input_schema"]["properties"]["action"]
-assert not any(item.get("function") == "run_code" for item in list_tools())
+assert all(item.get("function") not in {"run_code", "sleep"} for item in list_tools())
 print("squares", end="")
 rows = foreach(range(5), lambda v: [v, json.loads(tool("calculator", "calculate", action="multiply", a=v, b=v))["result"]])
 [row for row in rows if row[1] > 4]
@@ -133,92 +134,6 @@ def test_standard_prompt_unchanged_when_no_execution_tool(
     build = _build(runtime)
     assert not build.surface.cli_shell
     assert build.prompt == _build(runtime, enable_cli=False).prompt
-
-
-@pytest.mark.asyncio
-async def test_standard_deferred_bind_filters_before_dispatch(
-    tmp_path: Path,
-    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
-) -> None:
-    """A truly lazy toolkit is filtered too, not just functions already prepared in the provider's surface."""
-    runtime = _helper_runtime(tmp_path, running_api)
-    runtime.config.agents["helper"].tools = ["code_execution", "calculator"]
-    build = _build(runtime)
-    catalog = catalog_for_runtime(runtime)
-
-    def calculate() -> list[int]:
-        return [1, 2, 3]
-
-    def must_not_run() -> str:
-        pytest.fail("a blocked function was invoked")
-
-    base = _toolkit("calculator", calculate, must_not_run)
-    allowed, blocked = base.functions
-    job = adapt_toolkit(JobTools(runtime.runtime_paths)).functions[0]
-    deferred = replace(
-        base,
-        functions=(
-            allowed,
-            replace(blocked, name="confirm", gate=ToolGate.CONFIRM),
-            replace(blocked, name="control", stop_after_call=True),
-            replace(blocked, name="run_subagent", registered_toolkit="delegate"),
-            replace(blocked, name="run_code", registered_toolkit="code_execution"),
-            job,
-        ),
-    )
-    materialized = []
-
-    async def materialize() -> AdaptedToolkit:
-        materialized.append(True)
-        return deferred
-
-    build = replace(
-        build,
-        spec=replace(
-            build.spec,
-            toolkits=tuple(
-                toolkit
-                for toolkit in build.spec.toolkits
-                if not any(function.registered_toolkit == "calculator" for function in toolkit.functions)
-            ),
-        ),
-        surface=replace(build.surface, deferred=(DeferredAgentToolkit("calculator", "lazy", materialize),)),
-    )
-    async with response_cli_lifetime() as lifetime:
-        with tool_runtime_context(runtime):
-            await bind_standard_cli(
-                build,
-                run=catalog.run,
-                storage=RunStorage(None, catalog.session, None),
-                response_context=_turn_context(),
-                delegation_depth=0,
-                refresh_scheduler=None,
-            )
-        owner = lifetime.owner
-        assert owner is not None
-        assert owner.code_execution_env is not None
-        assert materialized == []
-        result = await owner.run_native_shell(
-            lambda: _python(
-                tmp_path,
-                """\
-assert tool("calculator", "calculate") == [1, 2, 3]
-for name in ("confirm", "control", "run_subagent", "run_code", "job"):
-    try:
-        tool("calculator", name)
-    except ToolError as exc:
-        assert exc.kind == "failed", (name, exc)
-    else:
-        raise AssertionError(f"{name} was callable")
-[entry["function"] for entry in list_tools() if entry["toolkit"] == "calculator"]
-""",
-            ),
-            cancel_on_exit=True,
-            shell_env=owner.code_execution_env,
-        )
-        assert isinstance(result, str), result
-        assert '["calculate"]' in result
-        assert materialized == [True]
 
 
 async def _python(tmp_path: Path, code: str, *, seconds: int = 10) -> object:

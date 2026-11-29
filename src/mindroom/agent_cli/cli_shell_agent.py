@@ -60,10 +60,6 @@ async def bind_standard_cli(
     catalog = tool_catalog(build, run=run, runtime=runtime, storage=storage)
     try:
         await catalog.prepare(build.spec.toolkits, include=_cli_callable)
-        loaded = {function.registered_toolkit for toolkit in build.spec.toolkits for function in toolkit.functions}
-        for deferred in build.surface.deferred:
-            if deferred.name not in loaded:
-                catalog.add_deferred(deferred)
         bind_response_owner(
             catalog,
             lifetime=lifetime,

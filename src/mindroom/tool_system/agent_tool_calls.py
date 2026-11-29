@@ -149,7 +149,6 @@ class PreparedAgentToolCatalog:
     record: RunRecord | None = None
     _bindings: dict[ToolKey, PreparedAgentToolBinding] = field(default_factory=dict, init=False)
     _deferred: dict[str, DeferredAgentToolkit] = field(default_factory=dict, init=False)
-    _include: Callable[[ToolFunction], bool] | None = field(default=None, init=False)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     _call_count: int = field(default=0, init=False)
     _active_calls: int = field(default=0, init=False)
@@ -244,9 +243,11 @@ class PreparedAgentToolCatalog:
         """
         async with self._lock:
             self._check_open()
-            self._include = include
             for toolkit in toolkits:
-                self._prepare(toolkit)
+                self._prepare(
+                    toolkit,
+                    [function for function in toolkit.functions if include is None or include(function)],
+                )
 
     async def connect(self, toolkits: Sequence[AdaptedToolkit]) -> None:
         """Connect the toolkits among ``toolkits`` that hold a connection for one run, until the catalog closes.
@@ -260,14 +261,13 @@ class PreparedAgentToolCatalog:
     def _prepare(
         self,
         toolkit: AdaptedToolkit,
+        functions: Sequence[ToolFunction],
         namespace: str | None = None,
     ) -> None:
         """Bind ``functions`` of ``toolkit`` under ``namespace``, or each under its registered tool, ``agent`` for none."""
         bindings: dict[ToolKey, PreparedAgentToolBinding] = {}
         instructions = (toolkit.guidance,) if toolkit.guidance else ()
-        for function in toolkit.functions:
-            if self._include is not None and not self._include(function):
-                continue
+        for function in functions:
             if namespace is None and function.registered_toolkit == "agent":
                 msg = "The agent toolkit namespace is reserved for generated functions"
                 raise ValueError(msg)
@@ -350,7 +350,7 @@ class PreparedAgentToolCatalog:
                 await connect_toolkits((toolkit,), self._closes)
                 # A deferred toolkit's functions are reached under the name it was listed under, which an agent's
                 # build gives as the registered tool they come from.
-                self._prepare(toolkit, deferred.name)
+                self._prepare(toolkit, toolkit.functions, deferred.name)
                 del self._deferred[toolkit_name]
             return self._lookup_binding(key)
 
