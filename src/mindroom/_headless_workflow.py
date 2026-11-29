@@ -4,19 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import json
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+import os
+import re
+from contextlib import AsyncExitStack, contextmanager, suppress
 from dataclasses import dataclass, replace
 from sys import float_info
+from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 from fastapi import FastAPI
 
-from mindroom.agent_cli.minimal_mode_preflight import minimal_mode_problems
-from mindroom.agent_cli.session import ScopedAgentCliEndpoint, TurnToolRegistry, scoped_agent_cli_endpoint
-from mindroom.api.agent_cli import bind_agent_cli_registry
-from mindroom.api.agent_cli import router as agent_cli_router
-from mindroom.api.listener import serve_listener
+from mindroom._headless_gateway import cli_reachable, headless_listener, include_agent_cli
+from mindroom.agent_cli.session import ScopedAgentCliEndpoint, scoped_agent_cli_endpoint
 from mindroom.api.script_gateway import bind_script_tool_broker
 from mindroom.api.script_gateway import router as script_router
 from mindroom.api.workflow_gateway import bind_workflow_engine
@@ -25,7 +25,9 @@ from mindroom.approval.tool_approval import ToolApprovalDecision
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.custom_tools.workflow_peers import workflow_peer_engine_scope
 from mindroom.event_journal import EventJournalStore
+from mindroom.file_locks import wait_for_exclusive_lock
 from mindroom.mcp.toolkit import mcp_server_manager_scope
+from mindroom.path_confinement import open_directory_within_root, open_regular_file_at
 from mindroom.script_runs.broker import ScriptRuntimeWorkerAuthority, ScriptToolBroker, drain_script_tool_cleanup
 from mindroom.script_runs.manager import ScriptRunManager, workflow_placement
 from mindroom.script_runs.store import ScriptRunStore
@@ -47,15 +49,20 @@ from mindroom.workflow_runs.start import (
     validate_max_cost_usd,
     workflow_limits,
 )
-from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError
+from mindroom.workflow_runs.store import (
+    SupersededAttemptError,
+    WorkflowRunNotFoundError,
+    WorkflowRunStore,
+    WorkflowRunStoreError,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator, Mapping
-    from contextlib import AbstractAsyncContextManager, AbstractContextManager
+    from collections.abc import Callable, Iterator, Mapping
+    from contextlib import AbstractContextManager
     from pathlib import Path
 
     from pydantic import JsonValue
-    from starlette.types import ASGIApp, Receive, Scope, Send
+    from starlette.types import Receive, Scope, Send
 
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
     from mindroom.config.main import Config
@@ -172,73 +179,6 @@ def _project_result(run: WorkflowRun, store: WorkflowRunStore) -> HeadlessWorkfl
     )
 
 
-def _listen(app: ASGIApp, name: str) -> AbstractAsyncContextManager[int]:
-    return serve_listener(
-        app,
-        name=name,
-        host="127.0.0.1",
-        port=0,
-        log_level="WARNING",
-        ws="none",
-        access_log=False,
-        configure_logging=False,
-    )
-
-
-def _include_agent_cli(app: FastAPI) -> TurnToolRegistry:
-    registry = TurnToolRegistry()
-    app.include_router(agent_cli_router)
-    bind_agent_cli_registry(app, registry)
-    return registry
-
-
-def _cli_reachable(
-    config: Config,
-    runtime_paths: RuntimePaths,
-    identity: ToolExecutionIdentity,
-    *,
-    include_self: bool = False,
-) -> bool:
-    delegatees = {
-        child
-        for name in config.get_agent_delegation_closure(identity.agent_name)
-        for child in config.agents[name].delegate_to
-    }
-    return any(
-        not minimal_mode_problems(
-            config,
-            runtime_paths,
-            child,
-            replace(identity, agent_name=child),
-            require_api_server=False,
-        )
-        for child in (delegatees | {identity.agent_name} if include_self else delegatees)
-    )
-
-
-@asynccontextmanager
-async def agent_cli_scope(
-    config: Config,
-    paths: RuntimePaths,
-    identity: ToolExecutionIdentity,
-    *,
-    minimal: bool,
-) -> AsyncIterator[None]:
-    """Serve the CLI only when a standalone headless turn or a reachable child can use it."""
-    if not minimal and not _cli_reachable(config, paths, identity):
-        with scoped_agent_cli_endpoint(None):
-            yield
-        return
-    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
-    registry = _include_agent_cli(app)
-    async with _listen(app, "headless_agent_cli") as port:
-        try:
-            with scoped_agent_cli_endpoint(ScopedAgentCliEndpoint(registry, f"http://127.0.0.1:{port}")):
-                yield
-        finally:
-            registry.close()
-
-
 @dataclass(slots=True)
 class _Owner:
     """Authenticate only this host's root and its current local script attempt."""
@@ -327,6 +267,61 @@ async def _no_retained_cleanup(_job: BackgroundJob) -> None:
     """Leave empty-journal recovery alone; live specs carry their own cancellation cleanup."""
 
 
+_ACTIVE_OWNERS: set[str] = set()
+
+
+@contextmanager
+def _owner_lock(directory: int, owner_id: str, *, create: bool = False) -> Iterator[bool]:
+    """Hold an invocation's non-inherited lock, or claim a stale owner that predates locks."""
+    name = f"{owner_id}.lock"
+    try:
+        fd = open_regular_file_at(directory, name, os.O_RDWR | (os.O_CREAT | os.O_EXCL if create else 0))
+    except FileNotFoundError:
+        if create:
+            raise
+        fd = None
+    try:
+        if fd is not None and not wait_for_exclusive_lock(fd, timeout_seconds=0):
+            yield False
+            return
+        _ACTIVE_OWNERS.add(owner_id)
+        try:
+            yield True
+        finally:
+            _ACTIVE_OWNERS.discard(owner_id)
+            if fd is not None:
+                with suppress(FileNotFoundError):
+                    os.unlink(name, dir_fd=directory)
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+async def _recover_abandoned(engine: WorkflowEngine, locks: int) -> None:
+    for run in engine.store.list_runs(include_finished=False):
+        owner = run.owner
+        if (
+            owner is None
+            or owner in _ACTIVE_OWNERS
+            or not run.room_id.startswith("headless:")
+            or not re.fullmatch(r"inline:[0-9a-f]{32}", owner)
+        ):
+            continue
+        with _owner_lock(locks, owner) as acquired:
+            if not acquired:
+                continue
+            # This terminates an attempt on our supervisor; a dead caller's own supervisor reaps its children.
+            with suppress(SupersededAttemptError, WorkflowRunNotFoundError):
+                await run_coroutine_until_complete(
+                    engine.cancel(
+                        run.run_id,
+                        owner=owner,
+                        state=WorkflowRunState.INTERRUPTED,
+                        reason="Headless workflow caller exited unexpectedly.",
+                    ),
+                )
+
+
 async def _reconcile(engine: WorkflowEngine, owned: WorkflowRun) -> WorkflowRun:
     run_id = owned.run_id
     condition = engine.condition(run_id)
@@ -347,21 +342,23 @@ async def _reconcile(engine: WorkflowEngine, owned: WorkflowRun) -> WorkflowRun:
                 await engine.wait_for_change(condition)
 
 
-async def _run(engine: WorkflowEngine, run: WorkflowRun, wall_seconds: float | None) -> WorkflowRun:
-    deadline = asyncio.timeout(wall_seconds)
-    try:
-        async with deadline:
-            await engine.launch(run.run_id, owner=run.owner, epoch=run.epoch)
-            return await _reconcile(engine, run)
-    except TimeoutError:
-        if not deadline.expired():
-            raise
-        return await engine.cancel(
-            run.run_id,
-            owner=run.owner,
-            state=WorkflowRunState.INTERRUPTED,
-            reason="Headless workflow exceeded max_wall_seconds.",
-        )
+async def _run(engine: WorkflowEngine, run: WorkflowRun, wall_deadline: float | None) -> WorkflowRun:
+    remaining = None if wall_deadline is None else wall_deadline - monotonic()
+    if remaining is None or remaining > 0:
+        deadline = asyncio.timeout(remaining)
+        try:
+            async with deadline:
+                await engine.launch(run.run_id, owner=run.owner, epoch=run.epoch)
+                return await _reconcile(engine, run)
+        except TimeoutError:
+            if not deadline.expired():
+                raise
+    return await engine.cancel(
+        run.run_id,
+        owner=run.owner,
+        state=WorkflowRunState.INTERRUPTED,
+        reason="Headless workflow exceeded max_wall_seconds.",
+    )
 
 
 async def execute_workflow(
@@ -372,7 +369,7 @@ async def execute_workflow(
     workdir: Path | None,
     mcp: MCPServerManager | None,
     headers: Callable[[WorkflowRun | None, WorkflowNode | None], AbstractContextManager[None]],
-    wall_seconds: float | None,
+    wall_deadline: float | None,
 ) -> HeadlessWorkflowResult:
     """Reserve, launch and settle an inline root, returning its durable report and ledger."""
     paths = authority.runtime_paths
@@ -390,14 +387,18 @@ async def execute_workflow(
         engine = WorkflowEngine(store, scripts, broker)
         engine.owner_access = owner.authorize
         engine.owner_limits = workflow_limits
+        locks = stack.enter_context(open_directory_within_root(directory, "locks", create=True, mode=0o700))
+        owner_id = f"inline:{uuid4().hex}"
+        if not stack.enter_context(_owner_lock(locks, owner_id, create=True)):
+            msg = "Could not acquire the new headless workflow owner's lock."
+            raise WorkflowRunStoreError(msg)
+        await _recover_abandoned(engine, locks)
         app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
         app.include_router(script_router)
         app.include_router(workflow_router)
         bind_script_tool_broker(app, broker)
         bind_workflow_engine(app, engine)
-        registry = (
-            _include_agent_cli(app) if _cli_reachable(context.config, paths, identity, include_self=True) else None
-        )
+        registry = include_agent_cli(app) if cli_reachable(context.config, paths, identity, include_self=True) else None
         if registry is not None:
             stack.callback(registry.close)
         endpoint: ScopedAgentCliEndpoint | None = None
@@ -420,7 +421,7 @@ async def execute_workflow(
             with bind():
                 await app(scope, receive, send)
 
-        port = await stack.enter_async_context(_listen(bound_app, "headless_workflow_gateway"))
+        port = await stack.enter_async_context(headless_listener(bound_app, "headless_workflow_gateway"))
         origin = f"http://127.0.0.1:{port}"
         scripts.gateway_url = f"{origin}/api/script-gateway"
         if registry is not None:
@@ -429,11 +430,11 @@ async def execute_workflow(
             workflow_limits(context, context.agent_name),
             engine,
             context,
-            f"inline:{uuid4().hex}",
+            owner_id,
             arguments,
         )
         owner.run_id = run.run_id
-        return await _run_root(stack, owner, engine, run, directory, bind, wall_seconds)
+        return await _run_root(stack, owner, engine, run, directory, bind, wall_deadline)
     finally:
         await run_coroutine_until_complete(stack.aclose())
 
@@ -445,7 +446,7 @@ async def _run_root(
     run: WorkflowRun,
     directory: Path,
     bind: Callable[[WorkflowRun | None, WorkflowNode | None], AbstractContextManager[None]],
-    wall_seconds: float | None,
+    wall_deadline: float | None,
 ) -> HeadlessWorkflowResult:
     async def stop() -> None:
         with bind(None, None):
@@ -476,6 +477,6 @@ async def _run_root(
         engine.agents = lambda: AgentRuntime(jobs, context.config, context.runtime_paths, bind)
         engine.broker.open_call_admission()
         with bind(None, None):
-            return _project_result(await _run(engine, run, wall_seconds), engine.store)
+            return _project_result(await _run(engine, run, wall_deadline), engine.store)
     finally:
         stack.push_async_callback(stop)

@@ -89,7 +89,7 @@ print(result.state, result.result)
 
 `HeadlessWorkflowResult` contains `run_id`, terminal `state`, the script's JSON `result` or `error`, current `nodes` in sequence order, and `usage`. Each `HeadlessWorkflowNode` has its display `id`, SDK `key`, `kind`, `label`, `name`, `state`, `generation`, and `cached` flag. `HeadlessWorkflowUsage` reports input and output tokens, tool calls recorded in agent turns (not Python `tool()` nodes), total and attempt costs, and `cost_unknown` when the recorded cost is only a lower bound.
 
-`max_concurrent` respects the configured workflow ceilings. `max_cost_usd` controls admission based on recorded usage: in-flight calls may overshoot, and some calls may not have a known price. `max_wall_seconds` interrupts an unfinished run and returns its durable outcome; cleanup can take longer than the deadline. Caller cancellation instead stops the script and agent jobs, closes the listener, and re-raises `CancelledError`. Durable records remain in `storage`; this API does not resume runs across library calls or process restarts.
+`max_concurrent` respects the configured workflow ceilings. `max_cost_usd` controls admission based on recorded usage: in-flight calls may overshoot, and some calls may not have a known price. `max_wall_seconds` includes setup. If the budget runs out before launch, the script does not start; otherwise an unfinished run is interrupted. Cleanup can take longer than the deadline. Caller cancellation instead stops the script and agent jobs, closes the listener, and re-raises `CancelledError`. Durable records remain in `storage`. If a caller crashes, the next invocation using that storage marks its abandoned run interrupted without replaying the script.
 
 ## Request headers
 

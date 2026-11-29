@@ -7,14 +7,15 @@ from collections import Counter
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from functools import partial
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from mindroom._headless_gateway import agent_cli_scope
 from mindroom._headless_workflow import (
     HeadlessWorkflowNode,
     HeadlessWorkflowResult,
     HeadlessWorkflowUsage,
-    agent_cli_scope,
     execute_workflow,
     workflow_arguments,
     workflow_problems,
@@ -458,8 +459,10 @@ async def run_workflow(
     changes the file and shell tools' base directory, not the script workspace. Cancellation stops the owned
     process and agent jobs before propagating; a wall deadline instead returns an interrupted result.
     """
+    started = monotonic()
     try:
         arguments = workflow_arguments(source, name, args, max_concurrent, max_cost_usd, max_wall_seconds)
+        wall_deadline = None if max_wall_seconds is None else started + max_wall_seconds
         validated, paths, workdir, identity = _validated(
             config,
             agent=agent,
@@ -479,7 +482,7 @@ async def run_workflow(
                     workdir=workdir,
                     mcp=mcp,
                     headers=partial(_headers_scope, agent, request_headers),
-                    wall_seconds=max_wall_seconds,
+                    wall_deadline=wall_deadline,
                 )
     except (ScriptRunManagerError, WorkflowRunStoreError) as exc:
         raise HeadlessConfigError([str(exc)]) from exc

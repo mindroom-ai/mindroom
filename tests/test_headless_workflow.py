@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
+from contextlib import asynccontextmanager, closing
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -12,7 +14,7 @@ import httpx
 import nio
 import pytest
 
-from mindroom import logging_config
+from mindroom import headless, logging_config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.headless import HeadlessConfigError, HeadlessRun, HeadlessWorkflowResult, run_workflow, validate_config
 from mindroom.providers import model_http_client
@@ -35,7 +37,7 @@ from tests.test_headless_mcp_minimal import (  # noqa: F401
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
     import httpx2
@@ -319,6 +321,12 @@ async def _assert_isolated_capabilities(
             assert (await client.get(foreign, headers={"Authorization": f"Bearer {other['token']}"})).status_code == 404
 
 
+def _config_with_one_workflow() -> dict[str, Any]:
+    config = _config()
+    config["agents"]["coder"]["tools"] = [{"name": "workflow", "overrides": {"max_concurrent_runs": 1}}]
+    return config
+
+
 @pytest.mark.asyncio
 async def test_shared_storage_isolates_jobs_headers_workdirs_and_mcp(
     tmp_path: Path,
@@ -376,10 +384,13 @@ def main(args):
     async with wire.client, httpx.AsyncClient() as client, asyncio.TaskGroup() as tasks:
         left_run = tasks.create_task(execute(left))
         await _wait_for_file(left / "job-ready")
-        limited = _config()
-        limited["agents"]["coder"]["tools"] = [{"name": "workflow", "overrides": {"max_concurrent_runs": 1}}]
         with pytest.raises(HeadlessConfigError, match="1 workflow runs in progress"):
-            await run_workflow(limited, agent="coder", storage=storage, source="def main(args): return 1")
+            await run_workflow(
+                _config_with_one_workflow(),
+                agent="coder",
+                storage=storage,
+                source="def main(args): return 1",
+            )
         right_run = tasks.create_task(execute(right))
         await _wait_for_file(right / "job-ready")
         li, ri = (json.loads((workdir / "ready.json").read_text()) for workdir in (left, right))
@@ -574,3 +585,87 @@ async def test_reconciliation_error_is_reported_directly(
             source="import time\ndef main(args): time.sleep(60)",
             max_wall_seconds=10,
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_lock", [False, True], ids=["unlocked", "missing-lock"])
+async def test_workflow_slot_is_recovered_after_caller_is_killed(tmp_path: Path, *, missing_lock: bool) -> None:
+    """A separate live caller owns its slot; killing it frees the lock without replaying its script."""
+    storage, ready = tmp_path / "storage", tmp_path / "ready.json"
+    directory = storage / "control_state" / "workflow_runs"
+    config = _config_with_one_workflow()
+    caller = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        """
+import asyncio
+import json
+import sys
+from pathlib import Path
+from mindroom.headless import run_workflow
+
+config, storage, source, ready = sys.argv[1:]
+asyncio.run(run_workflow(json.loads(config), agent="coder", storage=Path(storage), source=source, args={"ready": ready}))
+""",
+        json.dumps(config),
+        str(storage),
+        _READY_SOURCE + "import time\ndef main(args):\n    ready(args['ready'])\n    time.sleep(60)\n",
+        str(ready),
+    )
+    try:
+        await _wait_for_file(ready)
+        with closing(WorkflowRunStore(directory / "workflow_runs.sqlite3")) as store:
+            (live,) = store.list_runs(include_finished=False)
+            assert live.state is WorkflowRunState.RUNNING
+            with pytest.raises(HeadlessConfigError, match="1 workflow runs in progress"):
+                await run_workflow(config, agent="coder", storage=storage, source="def main(args): return 'new'")
+            assert store.get_run(live.run_id).state is WorkflowRunState.RUNNING
+    finally:
+        if caller.returncode is None:
+            caller.kill()
+        await caller.wait()
+
+    lock = directory / "locks" / f"{live.owner}.lock"
+    assert lock.is_file()
+    if missing_lock:
+        lock.unlink()
+    result = await run_workflow(config, agent="coder", storage=storage, source="def main(args): return 'new'")
+    assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "new")
+    with closing(WorkflowRunStore(directory / "workflow_runs.sqlite3")) as store:
+        recovered = store.get_run(live.run_id)
+        assert recovered.state is WorkflowRunState.INTERRUPTED
+        assert recovered.error == "Headless workflow caller exited unexpectedly."
+        assert recovered.attempt == live.attempt
+    assert not list((directory / "locks").glob("*.lock"))
+    info = json.loads(ready.read_text())
+    await _closed_socket_and_dead_process(info)
+    assert _assert_stopped(storage, info["attempt"]) is WorkflowRunState.INTERRUPTED
+
+
+@pytest.mark.asyncio
+async def test_workflow_never_launches_after_startup_exhausts_deadline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MCP setup consumes the wall budget, leaving a durable interruption with no attempt."""
+
+    @asynccontextmanager
+    async def slow_mcp_scope(*_: object) -> AsyncIterator[None]:
+        await asyncio.sleep(0.03)
+        yield
+
+    monkeypatch.setattr(headless, "_headless_mcp_scope", slow_mcp_scope)
+    marker = tmp_path / "launched"
+    result = await run_workflow(
+        _config("workflow"),
+        agent="coder",
+        storage=tmp_path,
+        source="from pathlib import Path\ndef main(args): Path(args['marker']).touch()",
+        args={"marker": str(marker)},
+        max_wall_seconds=0.01,
+    )
+    assert result.state is WorkflowRunState.INTERRUPTED
+    assert "max_wall_seconds" in (result.error or "")
+    assert not marker.exists()
+    with closing(WorkflowRunStore(tmp_path / "control_state" / "workflow_runs" / "workflow_runs.sqlite3")) as store:
+        assert store.get_run(result.run_id).script_run_id is None
