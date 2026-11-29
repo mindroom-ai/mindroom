@@ -264,7 +264,6 @@ def _granted_mounts(
 def _mounts(
     policy: LocalSandboxPolicy,
     cwd: str | None,
-    env: Mapping[str, str],
     hidden: tuple[Path, ...],
     sensitive: tuple[Path, ...],
 ) -> tuple[Path, list[tuple[Path, bool]]]:
@@ -279,8 +278,9 @@ def _mounts(
             saved = policy.saved_output_dir.resolve(strict=True)
             if saved != workspace and saved.is_relative_to(workspace) and saved.is_dir():
                 mounts[saved] = False
-    prefixes = (sys.prefix, sys.base_prefix, env.get("VIRTUAL_ENV", ""))
-    for root in map(Path, filter(None, prefixes)):
+    # Keep the runtime interpreter available for the Linux broker relay.
+    prefixes = (sys.prefix, sys.base_prefix)
+    for root in map(Path, prefixes):
         path = root.resolve()
         if (
             root.is_absolute()
@@ -343,7 +343,7 @@ def prepare_local_sandbox(
         try:
             hidden = _canonical_paths(_reopenable_roots(policy))
             sensitive = _sensitive_paths(policy)
-            cwd_path, mounts = _mounts(policy, cwd, env, hidden, sensitive)
+            cwd_path, mounts = _mounts(policy, cwd, hidden, sensitive)
             launcher = _probe_local_sandbox()
             linux = sys.platform == "linux"
             stage = Path(
