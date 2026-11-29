@@ -758,8 +758,8 @@ def search_tools(query: str, *, toolkit: str | None = None, limit: int = 20) -> 
     return _inline_backend(discovery=True).search_tools(query, toolkit=toolkit, limit=limit)
 
 
-def describe_tool(toolkit: str, function: str) -> dict[str, object]:
-    """Read a tool's description and exact argument schema from the inline/CLI catalog."""
+def describe_tool(toolkit: str, function: str | None = None) -> dict[str, object]:
+    """Read a tool's description and schema; omit function for a single-function toolkit."""
     return _inline_backend(discovery=True).describe_tool(toolkit, function)
 
 

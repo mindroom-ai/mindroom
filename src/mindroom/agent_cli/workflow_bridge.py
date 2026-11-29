@@ -86,9 +86,12 @@ class CliBackend:
         page = self._operation({"operation": "tools.search", "query": query, "toolkit": toolkit, "limit": limit})
         return cast("list[dict[str, object]]", page["items"])
 
-    def describe_tool(self, toolkit: str, function: str) -> dict[str, object]:
-        """Read a tool's description and exact argument schema from the inline/CLI catalog."""
-        descriptor = self._operation({"operation": "tools.describe", "toolkit": toolkit, "function": function})
+    def describe_tool(self, toolkit: str, function: str | None = None) -> dict[str, object]:
+        """Read a tool's description and schema; omit function for a single-function toolkit."""
+        payload: dict[str, object] = {"operation": "tools.describe", "toolkit": toolkit}
+        if function is not None:
+            payload["function"] = function
+        descriptor = self._operation(payload)
         context = descriptor.get("context")
         if not isinstance(context, dict):
             return descriptor

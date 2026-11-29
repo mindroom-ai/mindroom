@@ -20,17 +20,20 @@ import pytest
 
 from mindroom import ai, workflow
 from mindroom.agent_cli.client import AgentCliClient, AgentCliRefusedError
+from mindroom.agent_cli.json_io import MAX_RAW_RESULT_BYTES
 from mindroom.agent_cli.session import CliTurnOwner
 from mindroom.agent_cli.shell_contract import AGENT_CLI_TOKEN_ENV, AGENT_CLI_WINDOW_HEADER
 from mindroom.agent_cli.workflow_bridge import CliBackend
 from mindroom.config.models import ToolConfigEntry
 from mindroom.llm.events import TextDelta, ToolCompleted
+from mindroom.llm.media import File
 from mindroom.runtime_state import get_api_server_address
 from mindroom.script_runs.launch_contract import RUN_ID_ENV
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.tool_function import ToolValue
 from tests.conftest import live_turn_tools_for_test
 from tests.delegation_helpers import ScriptedAgents
 from tests.identity_helpers import persist_entity_accounts
@@ -103,7 +106,9 @@ assert imported_tool is tool
 assert "calculate" in {{item["function"] for item in list_tools()}}
 assert len(list_tools(limit=1)) == 1
 assert search_tools("calculate", toolkit="calculator")[0]["function"] == "calculate"
-assert describe_tool("calculator", "calculate")["input_schema"]["properties"]["action"]
+calculator = describe_tool("calculator")
+assert calculator["function"] == "calculate"
+assert calculator["input_schema"]["properties"]["action"]
 schema = describe_tool("filesystem", "read_rows")["input_schema"]
 assert all(f"property_{{i}}" in schema["properties"] for i in range(100))
 assert schema["properties"]["property_99"]["description"] == {description!r}
@@ -278,6 +283,18 @@ async def _receipt(client: httpx.AsyncClient, route: str, *, window: str) -> dic
                 return receipt
 
 
+def test_sdk_describes_a_toolkit_without_sending_a_function(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The SDK sends a toolkit-only selector when callers omit the function."""
+    monkeypatch.setenv(AGENT_CLI_TOKEN_ENV, "test-grant")
+    client = Mock(spec=AgentCliClient)
+    descriptor = {"toolkit": "calculator", "function": "calculate"}
+    client.operation.return_value = descriptor
+    monkeypatch.setattr("mindroom.agent_cli.workflow_bridge.AgentCliClient", Mock(return_value=client))
+
+    assert workflow.describe_tool("calculator") == descriptor
+    client.operation.assert_called_once_with({"operation": "tools.describe", "toolkit": "calculator"})
+
+
 def _assert_result_unavailable(receipt: dict[str, object], detail: str) -> None:
     assert receipt["status"] == "completed"
     assert receipt["error_kind"] == "result_unavailable"
@@ -324,6 +341,8 @@ async def test_raw_receipts_are_strict_json_and_private_to_their_window(
             assert raw.status_code == 200
             assert raw.json() == "✓" * (32 * 1024)
             assert raw.headers["cache-control"] == "no-store"
+            assert (await client.get(f"{large}/result", headers=first)).content == raw.content
+            assert (await client.get(f"{small}/result", headers=first)).status_code == 401
             for route in (small, large, f"{large}/result"):
                 assert (await client.get(route, headers=second)).status_code == 401
             assert (await client.post(f"{small}/cancel", headers=second)).status_code == 401
@@ -333,13 +352,39 @@ async def test_raw_receipts_are_strict_json_and_private_to_their_window(
 
         for route in (small, large, f"{large}/result"):
             assert (await client.get(route, headers=first)).status_code == 401
-        assert not owner._raw_results
+        assert all(call.raw_bytes is None for call in owner._calls.values())
         # Baseline JSON calls retain their normal receipt, even when their caller did not wait before leaving.
         response = await client.get(ordinary)
         response.raise_for_status()
         receipt = response.json()
         assert receipt["status"] == "completed"
         assert receipt["outcome"] == "✓"
+
+
+@pytest.mark.asyncio
+async def test_unavailable_raw_result_retains_registered_attachments(
+    tmp_path: Path,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """A completed call can deliver an attachment even when its text exceeds the result budget."""
+
+    async def export_report() -> ToolValue:
+        return ToolValue(
+            content="x" * MAX_RAW_RESULT_BYTES,
+            files=(File(content=b"report", filename="report.txt"),),
+        )
+
+    async with _live_bridge(tmp_path, running_api, _toolkit("data", export_report)) as (owner, client):
+        owner.catalog.runtime_context = replace(owner.catalog.runtime_context, storage_path=tmp_path / "storage")
+        async with owner._window("first"):
+            route = await _submit(client, "export_report", window="first")
+            receipt = await _receipt(client, route, window="first")
+            _assert_result_unavailable(receipt, "per-call limit")
+            attachments = receipt["attachments"]
+            attachment_ids = owner.catalog.runtime_context.runtime_attachment_ids
+            assert len(attachment_ids) == 1
+            assert isinstance(attachments, list)
+            assert [item["attachment_id"] for item in attachments] == attachment_ids
 
 
 @pytest.mark.asyncio
@@ -367,7 +412,6 @@ async def test_raw_byte_budget_is_per_call_and_shared_across_live_windows(
                     assert receipt["status"] == "completed"
                     assert receipt["result_ref"] is True
                 _assert_result_unavailable(await call(1, "second"), "live turn limit")
-            assert not owner._raw_results
             receipt = await call(1, "second")
             assert receipt["status"] == "completed"
             assert receipt["outcome"] == "é"

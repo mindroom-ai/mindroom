@@ -80,7 +80,6 @@ if TYPE_CHECKING:
 # Bound one response's orchestrator-side CLI state against runaway Bash loops.
 # The catalog separately refuses calls past the agent's per-turn tool-call budget.
 _MAX_CALL_RECEIPTS = 1024
-_MAX_RAW_RESULT_BYTES = MAX_RAW_RESULT_BYTES
 _MAX_TURN_RAW_RESULT_BYTES = 32 * 1024 * 1024
 _MAX_ACTIVE_OPERATIONS = 64
 _MAX_LONG_POLL_SECONDS = 25.0
@@ -122,6 +121,7 @@ class _Call:
     arguments_json: str
     receipt: ToolCallReceipt
     raw_result: bool = False
+    raw_bytes: bytes | None = None
     raw_size: int = 0
     task: asyncio.Task[None] | None = None
     cancel_requested: bool = False
@@ -235,7 +235,6 @@ class LiveTurnTools(TurnToolBridge):
         self._delegation = asyncio.Lock()
         self._admission = asyncio.Lock()
         self._calls: dict[str, _Call] = {}
-        self._raw_results: dict[str, tuple[str, bytes]] = {}
         self._long_poll_waiters = 0
         self._schema_documents: dict[ToolKey, str] = {}
         # Each admitted task belongs to the Bash window whose command made the call.
@@ -450,11 +449,13 @@ class LiveTurnTools(TurnToolBridge):
     def get_call_result(self, call_id: str, *, window: str | None) -> bytes:
         """Return the buffered result only to its still-open command window."""
         self._check_live()
-        entry = self._raw_results.get(call_id)
-        if entry is None or window is None or entry[0] != window or window not in self._windows:
-            msg = "Agent CLI authority is unavailable"
-            raise CliAuthenticationError(msg)
-        return entry[1]
+        call = self._calls.get(call_id)
+        if call is not None:
+            self._check_result_window(call, window)
+            if call.raw_bytes is not None:
+                return call.raw_bytes
+        msg = "Agent CLI authority is unavailable"
+        raise CliAuthenticationError(msg)
 
     async def cancel_call(self, call_id: str, *, window: str | None = None) -> dict[str, object]:
         """Idempotently cancel one owned call without cancelling siblings or needing capacity."""
@@ -627,9 +628,9 @@ class LiveTurnTools(TurnToolBridge):
     def _close_window(self, window: str) -> None:
         """Refuse later operations and drop the window's retained result data immediately."""
         self._windows.pop(window, None)
-        for call_id, call in self._calls.items():
-            if (call.raw_size or call.raw_result) and call.receipt.parent_bash_call_id == window:
-                self._raw_results.pop(call_id, None)
+        for call in self._calls.values():
+            if call.raw_result and call.receipt.parent_bash_call_id == window:
+                call.raw_bytes = None
                 call.raw_size = 0
                 call.receipt = call.receipt.model_copy(update={"outcome": None})
 
@@ -1191,41 +1192,30 @@ class LiveTurnTools(TurnToolBridge):
         value: object,
     ) -> ToolCallReceipt:
         if window not in self._windows:
-            return call.receipt.model_copy(
-                update={
-                    "status": "completed",
-                    "error_kind": "result_unavailable",
-                    "outcome": "Command window closed before the tool result was delivered",
-                },
-            )
-        try:
-            normalized = to_json_compatible(value)
-            raw = json.dumps(normalized, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode()
-        except (TypeError, ValueError, RecursionError):
-            error = "Tool result must be strict JSON"
+            error = "Command window closed before the tool result was delivered"
         else:
-            if len(raw) > _MAX_RAW_RESULT_BYTES:
-                error = f"Tool result exceeded the {_MAX_RAW_RESULT_BYTES:,}-byte per-call limit"
-            elif len(raw) + sum(entry.raw_size for entry in self._calls.values()) > _MAX_TURN_RAW_RESULT_BYTES:
-                error = f"Tool result exceeded the {_MAX_TURN_RAW_RESULT_BYTES:,}-byte live turn limit"
+            try:
+                normalized = to_json_compatible(value)
+                raw = json.dumps(normalized, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode()
+            except (TypeError, ValueError, RecursionError):
+                error = "Tool result must be strict JSON"
             else:
-                inline = (
-                    len(raw) <= MAX_ENVELOPE_BYTES // 2
-                    and len(canonical_json({**data, "call_id": call_id}).encode()) + len(raw) <= MAX_ENVELOPE_BYTES // 2
-                )
-                receipt = ToolCallReceipt.model_validate(
-                    data
-                    | {
-                        "outcome": read_json(raw) if inline else None,
-                        "result_ref": not inline,
-                    },
-                )
-                call.raw_size = len(raw)
-                if not inline:
-                    self._raw_results[call_id] = (window, raw)
-                return receipt
-        return call.receipt.model_copy(
-            update={"status": "completed", "error_kind": "result_unavailable", "outcome": error},
+                if len(raw) > MAX_RAW_RESULT_BYTES:
+                    error = f"Tool result exceeded the {MAX_RAW_RESULT_BYTES:,}-byte per-call limit"
+                elif len(raw) + sum(entry.raw_size for entry in self._calls.values()) > _MAX_TURN_RAW_RESULT_BYTES:
+                    error = f"Tool result exceeded the {_MAX_TURN_RAW_RESULT_BYTES:,}-byte live turn limit"
+                else:
+                    inline = (
+                        len(canonical_json({**data, "call_id": call_id}).encode()) + len(raw) <= MAX_ENVELOPE_BYTES // 2
+                    )
+                    receipt = ToolCallReceipt.model_validate(
+                        data | {"outcome": read_json(raw) if inline else None, "result_ref": not inline},
+                    )
+                    call.raw_size = len(raw)
+                    call.raw_bytes = None if inline else raw
+                    return receipt
+        return ToolCallReceipt.model_validate(
+            data | {"status": "completed", "error_kind": "result_unavailable", "outcome": error, "result_ref": False},
         )
 
     def end_run_for_reload(self) -> None:
@@ -1283,9 +1273,9 @@ class LiveTurnTools(TurnToolBridge):
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         for call in self._calls.values():
+            call.raw_bytes = None
             call.notify()
         self._calls.clear()
-        self._raw_results.clear()
         for catalog in (*self._retired_catalogs, self.catalog):
             await catalog.close()
         self._retired_catalogs.clear()

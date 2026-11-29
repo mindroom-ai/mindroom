@@ -157,6 +157,7 @@ Run `mindroom-agent python --help` for usage.
 [Background scripts](https://docs.mindroom.chat/tools/background-scripts/#calling-agent-tools-from-a-script) already run Python; they use `MindRoomTools` for tool calls. [Durable workflows](https://docs.mindroom.chat/tools/workflows/) import `mindroom.workflow` directly.
 
 The runner pre-binds `mindroom.workflow` helpers: `tool`, `shell`, `foreach`, `parallel`, `list_tools`, `search_tools`, and `describe_tool`, plus their result and error types.
+`describe_tool(toolkit, function=None)` returns the tool’s description and input schema; omit `function` for single-function toolkits, including deferred ones.
 `tool` returns structured data for Python to filter without sending the full result to the model. `shell` also returns the command’s exit code, including non-zero exits.
 Raw results are limited to 8 MiB per call and 32 MiB retained per turn. They are readable only by the shell window that requested them and are discarded when that window closes.
 If a tool runs but its result cannot be delivered, the SDK reports an indeterminate result with the call ID. Do not retry blindly.
