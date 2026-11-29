@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from mindroom.desktop.protocol import DesktopProtocolError
+from mindroom.desktop.protocol import MAX_BATCH_STEPS, DesktopProtocolError
 
 _MAX_PARAMETER_IDENTIFIER_LENGTH = 256
 _MAX_PARAMETER_LENGTHS = {"text": 2_000, "value": 2_000, "path": 4_096, "cwd": 4_096, "command": 8_192}
@@ -75,3 +75,27 @@ def optional_str_parameter(parameters: dict[str, object], key: str, *, default: 
     if key not in parameters:
         return default
     return required_str_parameter(parameters, key)
+
+
+def required_object_list_parameter(
+    parameters: dict[str, object],
+    key: str,
+    *,
+    min_items: int = 1,
+    max_items: int = MAX_BATCH_STEPS,
+) -> list[dict[str, object]]:
+    """Return a bounded list of object parameters with string keys."""
+    value = parameters.get(key)
+    if not isinstance(value, list):
+        msg = f"Desktop parameter {key} must be a list of {min_items} to {max_items} objects with string keys."
+        raise DesktopProtocolError(msg)
+    if not min_items <= len(value) <= max_items:
+        msg = f"Desktop parameter {key} must contain between {min_items} and {max_items} items."
+        raise DesktopProtocolError(msg)
+    result: list[dict[str, object]] = []
+    for item in value:
+        if not isinstance(item, dict) or any(not isinstance(item_key, str) for item_key in item):
+            msg = f"Desktop parameter {key} must contain only objects with string keys."
+            raise DesktopProtocolError(msg)
+        result.append(dict(item))
+    return result

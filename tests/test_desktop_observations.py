@@ -7,7 +7,7 @@ from dataclasses import replace
 import pytest
 
 from mindroom.desktop.accessibility import AccessibilityElement, AccessibilityState, DesktopRect
-from mindroom.desktop.observations import DesktopObservations
+from mindroom.desktop.observations import DesktopObservations, ResolvedBatchStep
 from mindroom.desktop.protocol import DesktopCommand, DesktopProtocolError
 
 ELEMENT = AccessibilityElement(0, 0, None, "AXButton", None, "Save", None, True, False, None, ("AXPress",))
@@ -184,3 +184,123 @@ def test_screenshot_backed_observation_allows_fallback_while_screenshotless_reje
     complete = replace(STATE, state_id="snapshot-complete", truncated=False, stability="stable")
     cache.remember(complete, COMMAND, screenshot_captured=True, tree_captured=True)
     assert cache.allows_window_fallback("snapshot-complete") is False
+
+
+def test_batch_resolution_maps_refs_per_step_state_ids_and_window_fallback_flags() -> None:
+    """Batch resolution resolves refs across default and per-step states and carries per-step fallback flags."""
+    cache = DesktopObservations()
+    cache.remember(STATE, COMMAND, screenshot_captured=False, tree_captured=True)
+    truncated = replace(STATE, state_id="snapshot-2", truncated=True, stability="truncated")
+    cache.remember(truncated, COMMAND, screenshot_captured=True, tree_captured=True)
+    ref_1 = STATE.element_ref(0)
+    ref_2 = truncated.element_ref(0)
+
+    batch_cmd = replace(
+        COMMAND,
+        action="batch",
+        parameters={
+            "app": "com.example.Editor",
+            "state_id": "snapshot-1",
+            "steps": [
+                {"action": "set_value", "element_ref": ref_1, "value": "hello"},
+                {"action": "wait", "ms": 200},
+                {"action": "keypress", "element_ref": ref_1, "keys": ["Return"]},
+                {"action": "click", "state_id": "snapshot-2", "x": 100, "y": 200},
+                {"action": "click_element", "state_id": "snapshot-2", "element_ref": ref_2},
+            ],
+        },
+    )
+    resolved_cmd, steps = cache.resolve_batch(batch_cmd)
+    assert cache.resolve(batch_cmd) == resolved_cmd
+    assert steps == (
+        ResolvedBatchStep(
+            action="set_value",
+            parameters={"element_index": 0, "value": "hello"},
+            state_id="snapshot-1",
+            allow_window_fallback=False,
+        ),
+        ResolvedBatchStep(action="wait", parameters={"ms": 200}, state_id=None, allow_window_fallback=False),
+        ResolvedBatchStep(
+            action="keypress",
+            parameters={"element_index": 0, "keys": ["return"]},
+            state_id="snapshot-1",
+            allow_window_fallback=False,
+        ),
+        ResolvedBatchStep(
+            action="click",
+            parameters={"x": 100, "y": 200, "button": "left"},
+            state_id="snapshot-2",
+            allow_window_fallback=True,
+        ),
+        ResolvedBatchStep(
+            action="click_element",
+            parameters={"element_index": 0},
+            state_id="snapshot-2",
+            allow_window_fallback=True,
+        ),
+    )
+
+
+def test_batch_resolution_fails_closed_when_any_step_has_bad_ref_scope_app_ttl_or_stability() -> None:
+    """Any invalid step in a batch fails resolution before step 0 runs."""
+    now = 0.0
+    cache = DesktopObservations(clock=lambda: now)
+    cache.remember(STATE, COMMAND, screenshot_captured=False, tree_captured=True)
+    other_app = replace(STATE, state_id="other-app", app_id="com.example.Other")
+    cache.remember(other_app, replace(COMMAND, parameters={"app": "com.example.Other"}))
+    other_caller = replace(STATE, state_id="other-caller")
+    cache.remember(other_caller, replace(COMMAND, requester_id="@bob:example.org"))
+    no_shot_truncated = replace(STATE, state_id="truncated-no-shot", truncated=True, stability="truncated")
+    cache.remember(no_shot_truncated, COMMAND, screenshot_captured=False, tree_captured=True)
+    ref_0 = STATE.element_ref(0)
+
+    def make_batch(steps: list[dict[str, object]], *, state_id: str | None = "snapshot-1") -> DesktopCommand:
+        params: dict[str, object] = {"app": "com.example.Editor", "steps": steps}
+        if state_id is not None:
+            params["state_id"] = state_id
+        return replace(COMMAND, action="batch", parameters=params)
+
+    for cmd, pattern in (
+        (
+            make_batch(
+                [{"action": "click_element", "element_ref": ref_0}, {"action": "click_element", "element_ref": "bad"}],
+            ),
+            "reference",
+        ),
+        (
+            make_batch([{"action": "click_element", "element_ref": ref_0, "element_index": 1}]),
+            "disagree",
+        ),
+        (
+            make_batch(
+                [
+                    {"action": "click_element", "element_ref": ref_0},
+                    {"action": "click_element", "state_id": "other-app", "element_index": 0},
+                ],
+            ),
+            "scope",
+        ),
+        (
+            make_batch([{"action": "click_element", "state_id": "other-caller", "element_index": 0}]),
+            "scope",
+        ),
+        (
+            make_batch([{"action": "click", "state_id": "truncated-no-shot", "x": 10, "y": 20}]),
+            "stable complete observation",
+        ),
+        (
+            make_batch([{"action": "wait", "ms": 100}], state_id=None),
+            "missing or expired",
+        ),
+        (
+            make_batch([{"action": "click_element", "element_ref": ref_0}], state_id="missing"),
+            "missing or expired",
+        ),
+    ):
+        with pytest.raises(DesktopProtocolError, match=pattern):
+            cache.resolve(cmd)
+
+    # Expired TTL rejects the batch.
+    now = 120.0
+    with pytest.raises(DesktopProtocolError, match="expired"):
+        cache.resolve(make_batch([{"action": "click_element", "element_ref": ref_0}]))

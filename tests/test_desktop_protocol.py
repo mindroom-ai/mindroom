@@ -7,14 +7,21 @@ from dataclasses import replace
 
 import pytest
 
+from mindroom.desktop.command_parameters import required_object_list_parameter
 from mindroom.desktop.protocol import (
+    BATCH_STEP_ACTIONS,
+    DESKTOP_APP_ACTIONS,
     DESKTOP_APP_CONTROL_ACTIONS,
+    DESKTOP_CONTROL_ACTIONS,
     DESKTOP_DISCONNECT_CONFIRMED_EVENT_TYPE,
     DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE,
     DESKTOP_PAIRING_CONFIRM_EVENT_TYPE,
     DESKTOP_PAIRING_CONFIRMED_EVENT_TYPE,
     DESKTOP_SETUP_OFFER_EVENT_TYPE,
     DESKTOP_SETUP_REQUEST_EVENT_TYPE,
+    MAX_BATCH_STEP_WAIT_MS,
+    MAX_BATCH_STEPS,
+    MAX_BATCH_TOTAL_WAIT_MS,
     MAX_COMMAND_TTL_MS,
     MAX_SETTLE_MS,
     MAX_SHELL_OUTPUT_BYTES,
@@ -35,6 +42,7 @@ from mindroom.desktop.protocol import (
     desktop_observation_mode,
     desktop_pairing_verification,
     desktop_settle_ms,
+    validate_batch_steps,
 )
 
 
@@ -458,3 +466,111 @@ def test_observation_mode_and_settle_ms_validation() -> None:
     ):
         with pytest.raises(DesktopProtocolError, match=pattern):
             desktop_settle_ms(action, value, supplied=supplied, mode=mode)
+
+
+def test_batch_action_is_classified_as_app_control_and_parses_wire_commands() -> None:
+    """Batch commands inherit app control classification, observation modes, and settle_ms."""
+    assert "batch" in DESKTOP_CONTROL_ACTIONS
+    assert "batch" in DESKTOP_APP_CONTROL_ACTIONS
+    assert "batch" in DESKTOP_APP_ACTIONS
+    assert desktop_observation_mode("batch", "none") == "none"
+    assert desktop_settle_ms("batch", 500, supplied=True, mode="both") == 500
+    command = DesktopCommand(
+        request_id="req-batch",
+        session_id="sess-1",
+        sequence=1,
+        issued_at_ms=1_000,
+        expires_at_ms=31_000,
+        action="batch",
+        requester_id="@alice:example.org",
+        agent_name="computer",
+        parameters={"app": "com.example.Editor", "state_id": "s1", "steps": [{"action": "wait", "ms": 100}]},
+    )
+    assert DesktopCommand.from_content(command.to_content()) == command
+
+
+def test_validate_batch_steps_normalizes_valid_steps_and_enforces_limits() -> None:
+    """Every allowed batch step validates and defaults cleanly; disallowed actions, keys, and waits fail closed."""
+    assert "batch" not in BATCH_STEP_ACTIONS
+    assert "launch_app" not in BATCH_STEP_ACTIONS
+    normalized = validate_batch_steps(
+        [
+            {"action": "click_element", "element_ref": "ref-0"},
+            {"action": "set_value", "element_index": 1, "value": ""},
+            {"action": "scroll_element", "element_ref": "ref-1", "direction": "down"},
+            {"action": "perform_action", "element_index": 0, "action_name": "AXPress"},
+            {"action": "click", "x": 10, "y": 20},
+            {"action": "double_click", "x": 10, "y": 20, "button": "right"},
+            {"action": "hover", "x": 50, "y": 60},
+            {"action": "drag", "start_x": 1, "start_y": 2, "end_x": 3, "end_y": 4},
+            {"action": "type_text", "text": "hello"},
+            {"action": "keypress", "element_ref": "ref-1", "keys": ["Return"]},
+        ],
+        settle_ms=1_000,
+    )
+    assert len(normalized) == MAX_BATCH_STEPS
+    assert normalized[2]["pages"] == 1
+    assert normalized[4]["button"] == "left"
+    assert normalized[7]["duration_ms"] == 500
+    assert normalized[9] == {"action": "keypress", "element_ref": "ref-1", "keys": ["return"]}
+
+    with_waits = validate_batch_steps(
+        [
+            {"action": "wait", "ms": MAX_BATCH_STEP_WAIT_MS},
+            {"action": "scroll", "direction": "up", "x": 5, "y": 6},
+            {"action": "wait", "ms": 500},
+        ],
+        settle_ms=500,
+    )
+    assert with_waits[1] == {"action": "scroll", "direction": "up", "pages": 1, "x": 5, "y": 6}
+
+    for bad_steps, settle_ms, pattern in (
+        ([], 0, "1 to 10"),
+        ("not-a-list", 0, "1 to 10"),
+        ([{"action": "wait", "ms": 1}] * (MAX_BATCH_STEPS + 1), 0, "1 to 10"),
+        ([{"action": "batch", "steps": []}], 0, "Unsupported batch step 0"),
+        ([{"action": "launch_app"}], 0, "Unsupported batch step 0"),
+        ([{"action": "run_shell"}], 0, "Unsupported batch step 0"),
+        ([{"action": "browser_control"}], 0, "Unsupported batch step 0"),
+        ([{"action": "get_app_state"}], 0, "Unsupported batch step 0"),
+        ([{"action": "wait", "ms": 0}], 0, "between 1 and 2000"),
+        ([{"action": "wait", "ms": True}], 0, "between 1 and 2000"),
+        ([{"action": "wait", "ms": MAX_BATCH_STEP_WAIT_MS + 1}], 0, "between 1 and 2000"),
+        ([{"action": "wait", "ms": 100, "state_id": "s1"}], 0, "Unexpected parameters"),
+        ([{"action": "click_element", "element_index": 0, "app": "com.other"}], 0, "Unexpected parameters"),
+        ([{"action": "click_element"}], 0, "element_ref or element_index"),
+        ([{"action": "keypress", "keys": ["command", "q"]}], 0, "not allowed"),
+        ([{"action": "type_text", "text": "line1\nline2"}], 0, "control characters"),
+        ([{"action": "scroll", "direction": "down", "x": 10}], 0, "supplied together"),
+        (
+            [{"action": "wait", "ms": 2_000}, {"action": "wait", "ms": 1_001}],
+            0,
+            f"exceed {MAX_BATCH_TOTAL_WAIT_MS}ms",
+        ),
+        (
+            [{"action": "wait", "ms": 2_000}],
+            1_001,
+            f"exceed {MAX_BATCH_TOTAL_WAIT_MS}ms",
+        ),
+    ):
+        with pytest.raises(DesktopProtocolError, match=pattern):
+            validate_batch_steps(bad_steps, settle_ms=settle_ms)
+
+
+def test_required_object_list_parameter_validates_bounds_and_item_shapes() -> None:
+    """required_object_list_parameter returns fresh string-keyed dicts within [min_items, max_items]."""
+    raw = [{"action": "wait", "ms": 50}]
+    parsed = required_object_list_parameter({"steps": raw}, "steps", min_items=1, max_items=MAX_BATCH_STEPS)
+    assert parsed == raw
+    assert parsed[0] is not raw[0]
+
+    for bad in (
+        {},
+        {"steps": "nope"},
+        {"steps": []},
+        {"steps": [{"a": 1}] * (MAX_BATCH_STEPS + 1)},
+        {"steps": ["not-an-object"]},
+        {"steps": [{1: "non-str-key"}]},
+    ):
+        with pytest.raises(DesktopProtocolError):
+            required_object_list_parameter(bad, "steps", min_items=1, max_items=MAX_BATCH_STEPS)
