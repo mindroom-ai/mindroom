@@ -19,6 +19,7 @@ from mindroom.hooks import EVENT_CONTACT_BEFORE_SEND, ContactBeforeSendContext, 
 from mindroom.judgment.evaluator import create_judgment_evaluator
 from mindroom.judgment.state import JudgmentMessage, JudgmentQuestion, build_judgment_request
 from mindroom.matrix.conversation_reads import consecutive_agent_messages
+from mindroom.matrix.guarded_rooms import guarded_room
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
 
 if TYPE_CHECKING:
@@ -241,7 +242,10 @@ async def _judge_refusal(
         context.resolved_thread_id,
     )
     with (
-        nullcontext() if same_scope else context.judgment_observation(agent_name=sender.id, target=(room_id, thread_id))
+        guarded_room(room_id),
+        nullcontext()
+        if same_scope
+        else context.judgment_observation(agent_name=sender.id, target=(room_id, thread_id)),
     ):
         result = await evaluate(request)
     if result.failure is not None or result.decision is None:

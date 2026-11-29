@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from mindroom.ai_run_metadata import prior_usage_by_run
 from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.cancellation import request_task_cancel
@@ -34,11 +35,13 @@ from mindroom.hooks import (
     validate_event_name,
 )
 from mindroom.llm.provider import TextDelta
+from mindroom.llm.runs import provider_calls_from_dicts
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.plugin_api import TurnOutcome
 from mindroom.post_response_effects import ResponseOutcome
 from mindroom.reply_lifecycle import ReplyState
 from mindroom.response_turn import CompletedApprovalRun
+from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from tests.approval_continuation_helpers import approval_continuation, dispatch_approval
 from tests.bot_helpers import _hook_plugin
@@ -52,7 +55,7 @@ from tests.conftest import (
     test_runtime_paths,
     unwrap_extracted_collaborator,
 )
-from tests.fakes.scripted_model import Await, ScriptStep, answer, calls, tool_call
+from tests.fakes.scripted_model import Await, ScriptStep, answer, calls, tool_call, usage
 from tests.journal_membership_helpers import admit_room_membership
 from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _noop_typing, _plain_request, _target
@@ -80,6 +83,7 @@ from tests.test_reply_records_approvals import (
     _run_approval_wakes,
 )
 from tests.test_reply_records_turns import _model_stream, _stop
+from tests.usage_helpers import usage_rows
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -455,13 +459,13 @@ async def test_a_stop_on_a_paused_reply_ends_its_turn_cancelled(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A Stop before resume ends the original turn with its stored pre-pause provider calls."""
+    """A Stop before resume reports both the paused run and its usage-only empty retry."""
     turn = await _turn(
         tmp_path,
         monkeypatch,
         streaming=False,
         tools=[_ECHO_TOOL],
-        scripts={"default": [calls(tool_call("echo", "waiting", text="hi"))]},
+        scripts={"default": [answer("", usage(3, 0)), calls(tool_call("echo", "waiting", text="hi"))]},
     )
     install_model_providers(monkeypatch, {"default": pipeline_provider(turn.models["default"])})
     _require_echo_approval(turn)
@@ -474,6 +478,10 @@ async def test_a_stop_on_a_paused_reply_ends_its_turn_cancelled(
         await turn.runner.generate_response(request)
         [persisted] = turn.agent_runs()
         [pre_pause] = persisted.provider_calls
+        [spent_id] = prior_usage_by_run(persisted.metadata)
+        storage = create_session_storage("general", turn.bot.config, turn.bot.runtime_paths, execution_identity=None)
+        [snapshot] = usage_rows(storage, spent_id)
+        [earlier] = provider_calls_from_dicts(snapshot["provider_calls"]) or ()
         with _journal_wakes(turn.bot) as wakes:
             assert await _stop_turn(turn)
         await _run_approval_wakes(turn.bot, wakes)
@@ -487,7 +495,7 @@ async def test_a_stop_on_a_paused_reply_ends_its_turn_cancelled(
     assert paused.run is None
     assert ended.run is not None
     assert ended.run.run_id == pre_pause.run_id == persisted.run_id
-    assert ended.run.provider_calls == (pre_pause,)
+    assert ended.run.provider_calls == (earlier, pre_pause)
     assert seen == [
         (EVENT_TURN_STARTED, request.turn_id, None),
         (EVENT_TURN_PAUSED, request.turn_id, None),

@@ -9,15 +9,18 @@ from typing import TYPE_CHECKING
 
 from mindroom.ai_run_metadata import prior_usage_by_run, turn_usage
 from mindroom.budgets.pricing import model_prices, run_cost_usd
+from mindroom.constants import LEGACY_COST_ID
 from mindroom.delegation.cost import received_subagent_cost_usd, stored_receipts
 from mindroom.llm.runs import TeamRunRecord, run_tool_executions
 from mindroom.llm.usage import team_run_usage
 from mindroom.logging_config import get_logger
+from mindroom.session_storage.lanes import run_session_storage_operation
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import ProviderCall, TokenCounts
+    from mindroom.session_storage.store import ConversationStore
 
 logger = get_logger(__name__)
 
@@ -42,6 +45,27 @@ class RunTelemetry:
     tool_count: int | None = None
     tool_error_count: int | None = None
     provider_calls: tuple[ProviderCall, ...] = ()
+
+
+async def prior_approval_provider_calls(record: AnyRunRecord, store: ConversationStore) -> tuple[ProviderCall, ...]:
+    """Recover a paused turn's spent attempts, not other turns' sends in the session."""
+    if record.parent_run_id is not None or (session_id := record.session_id) is None:
+        return ()
+    try:
+        run_ids = tuple(run_id for run_id in prior_usage_by_run(record.metadata) if run_id != LEGACY_COST_ID)
+        if not run_ids:
+            return ()
+        return await run_session_storage_operation(
+            lambda: store,
+            lambda opened: opened.run_provider_calls(
+                session_id,
+                run_ids,
+                include_members=isinstance(record, TeamRunRecord),
+            ),
+        )
+    except Exception:
+        logger.exception("approval_prior_provider_calls_unavailable", run_id=record.run_id)
+        return ()
 
 
 def project_run_telemetry(
@@ -107,7 +131,11 @@ class TurnTelemetry:
     budget_fallback_from: str | None
     run: RunTelemetry | None = field(default=None, init=False)
 
-    def observe(self, record: AnyRunRecord) -> None:
+    async def observe_approval_resume(self, record: AnyRunRecord, store: ConversationStore) -> None:
+        """Seed a resumed turn with the earlier attempts and the run that paused."""
+        self.observe(record, earlier_calls=await prior_approval_provider_calls(record, store))
+
+    def observe(self, record: AnyRunRecord, *, earlier_calls: tuple[ProviderCall, ...] = ()) -> None:
         """Observe a root snapshot, which already owns the team's member records."""
         if record.parent_run_id is not None:
             return
@@ -117,7 +145,7 @@ class TurnTelemetry:
                 self.config,
                 model_name=self.model_name,
                 budget_fallback_from=self.budget_fallback_from,
-                earlier_calls=self.run.provider_calls if self.run is not None else (),
+                earlier_calls=self.run.provider_calls if self.run is not None else earlier_calls,
                 subagents_usd=received_subagent_cost_usd(),
             )
         except Exception:

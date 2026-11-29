@@ -152,6 +152,13 @@ def _hook_in_scope(hook: RegisteredHook, context: HookContext, *, service: bool)
     if (hook.scope == "service" and hook.event_name == EVENT_BOT_READY) != service:
         return False
 
+    if (
+        isinstance(context, JudgmentCompletedContext)
+        and hook.scope is not None
+        and not ((hook.scope == "agent" and context.agent_name) or (hook.scope == "room" and context.room_id))
+    ):
+        return False
+
     if hook.agents is not None:
         agent_name = _scope_agent_name(context)
         if agent_name is None or agent_name not in hook.agents:

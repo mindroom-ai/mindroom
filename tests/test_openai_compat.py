@@ -3049,7 +3049,15 @@ class TestAutoRouting:
         async def collect(context: JudgmentCompletedContext) -> None:
             observations.append(context)
 
-        publish_hook_plugin(test_config, runtime_paths, "judgment-probe", [collect])
+        @hook(EVENT_JUDGMENT_COMPLETED, scope="room")
+        async def collect_room(context: JudgmentCompletedContext) -> None:
+            observations.append(context)
+
+        @hook(EVENT_JUDGMENT_COMPLETED, scope="agent")
+        async def collect_agent(context: JudgmentCompletedContext) -> None:
+            observations.append(context)
+
+        publish_hook_plugin(test_config, runtime_paths, "judgment-probe", [collect, collect_room, collect_agent])
         posted = []
 
         async def post(_self: JudgmentClient, body: bytes) -> bytes:

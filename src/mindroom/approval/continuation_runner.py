@@ -89,7 +89,13 @@ from mindroom.final_delivery import (
 from mindroom.history.session_context import create_scope_session_storage, resolve_bound_team_scope
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import EVENT_TURN_ENDED, MessageEnvelope, TurnOutcome
+from mindroom.hooks import (
+    EVENT_MESSAGE_AFTER_RESPONSE,
+    EVENT_MESSAGE_CANCELLED,
+    EVENT_TURN_ENDED,
+    MessageEnvelope,
+    TurnOutcome,
+)
 from mindroom.interactive import InteractiveMetadata
 from mindroom.llm.runs import RunRecord, TeamRunRecord
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -129,7 +135,7 @@ from mindroom.reply_turn.request import (
     response_typing_indicator,
 )
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, PausedAttempt
-from mindroom.run_telemetry import TurnTelemetry, project_run_telemetry
+from mindroom.run_telemetry import TurnTelemetry, prior_approval_provider_calls, project_run_telemetry
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.streaming import PROGRESS_PLACEHOLDER
 from mindroom.teams.resume import continue_paused_team_run, hydrate_team_member_runs
@@ -1140,7 +1146,11 @@ class ApprovalContinuationRunner:
         request = self.approval_response_request(continuation, target=target)
         lifecycle = self.locked.build_lifecycle(request, response_kind=continuation_response_kind(continuation))
         settled = self.locked.pending_turn_end(continuation.turn_id)
-        run = (settled.run if settled is not None else None) or await self._persisted_run_telemetry(continuation)
+        run = settled.run if settled is not None else None
+        registry = self.deps.delivery_gateway.deps.response_hooks.hook_context.registry
+        terminal_events = (EVENT_MESSAGE_AFTER_RESPONSE, EVENT_MESSAGE_CANCELLED, EVENT_TURN_ENDED)
+        if run is None and any(registry.has_hooks(event) for event in terminal_events):
+            run = await self._persisted_run_telemetry(continuation)
         await lifecycle.finalize(
             recovered_outcome,
             build_post_response_outcome=lambda final: self._approval_post_response_outcome(
@@ -1600,7 +1610,7 @@ class ApprovalContinuationRunner:
         return claimed
 
     async def _persisted_run_telemetry(self, continuation: ApprovalContinuation) -> RunTelemetry | None:
-        """Read only the continuation's own run and, for a team, its members in the same session."""
+        """Read the continuation's run and spent attempts in its own session."""
         config = self.deps.runtime.config
         scope = continuation.history_scope
         try:
@@ -1615,7 +1625,7 @@ class ApprovalContinuationRunner:
                         requester_user_id=continuation.execution_identity.requester_id,
                     )
                 )
-            record = await run_session_storage_operation(
+            store, record = await run_session_storage_operation(
                 partial(
                     create_scope_session_storage,
                     scope=scope,
@@ -1623,7 +1633,7 @@ class ApprovalContinuationRunner:
                     runtime_paths=self.deps.runtime_paths,
                     execution_identity=continuation.execution_identity,
                 ),
-                partial(_read_continuation_run, continuation),
+                lambda opened: (opened, _read_continuation_run(continuation, opened)),
             )
             if record is not None:
                 return project_run_telemetry(
@@ -1631,6 +1641,7 @@ class ApprovalContinuationRunner:
                     config,
                     model_name=continuation.runtime_model_name,
                     budget_fallback_from=continuation.budget_fallback_from,
+                    earlier_calls=await prior_approval_provider_calls(record, store),
                 )
         except Exception:
             self.deps.logger.exception("approval_run_telemetry_unavailable", approval_id=continuation.approval_id)

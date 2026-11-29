@@ -6470,6 +6470,7 @@ depends_on = [
 path = "mindroom.matrix.guarded_rooms"
 depends_on = []
 visibility = [
+    "mindroom.contacts.policy",
     "mindroom.hooks.execution",
     "mindroom.custom_tools.matrix_conversation_operations",
     "mindroom.ingress_validation",
@@ -14932,6 +14933,7 @@ depends_on = [
     "mindroom.judgment.state",
     "mindroom.matrix.conversation_reads",
     "mindroom.tool_system.runtime_context",
+    "mindroom.matrix.guarded_rooms",
 ]
 
 [[modules]]
@@ -18467,4 +18469,6 @@ depends_on = [
     "mindroom.delegation.cost",
     "mindroom.llm",
     "mindroom.logging_config",
+    "mindroom.session_storage.lanes",
+    "mindroom.constants",
 ]

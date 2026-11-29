@@ -69,7 +69,7 @@ BUILTIN_EVENT_NAMES = frozenset(
         EVENT_TURN_ENDED,
     },
 )
-type HookScope = Literal["agent", "room", "service"]
+type HookScope = Literal["agent", "room", "service"] | None
 # The events one process emits once for itself, where a hook may take the service scope.
 SERVICE_SCOPE_EVENTS = frozenset({EVENT_BOT_READY, EVENT_CONFIG_RELOADED})
 _RESERVED_EVENT_NAMESPACES = frozenset(

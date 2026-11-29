@@ -227,6 +227,7 @@ async def run_model_loop(  # noqa: C901
     identity = model.identity
     metrics = record.metrics
     assert metrics is not None
+    workflow_run_id = (record.metadata or {}).get("workflow_run_id")
     state = LoopState(
         messages=messages,
         offered=tools,
@@ -240,6 +241,7 @@ async def run_model_loop(  # noqa: C901
                 record=record.provider_calls.append,
                 run_id=record.run_id,
                 parent_run_id=record.parent_run_id,
+                workflow_run_id=workflow_run_id if isinstance(workflow_run_id, str) else None,
             ),
         ),
     )

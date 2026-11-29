@@ -79,7 +79,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 
-def _stored_paused_team_run(
+async def _stored_paused_team_run(
     scope: ScopeSessionContext,
     run_id: str,
     *,
@@ -98,7 +98,7 @@ def _stored_paused_team_run(
     record, ended_ids = hydrate_team_member_runs(persisted, runs)
     if telemetry is not None:
         telemetry.model_name = model_name
-        telemetry.observe(record)
+        await telemetry.observe_approval_resume(record, scope.storage)
     return record, ended_ids
 
 
@@ -401,7 +401,7 @@ async def continue_paused_team_run(
     )
     try:
         set_consumption_storage(scope.storage_factory)
-        persisted, pre_pause_finished_ids = _stored_paused_team_run(
+        persisted, pre_pause_finished_ids = await _stored_paused_team_run(
             scope,
             run_id,
             telemetry=telemetry,

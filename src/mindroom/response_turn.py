@@ -408,6 +408,8 @@ class ResponseTurnContext:
     agent_cli_in_shell: bool = True
     tool_function_filter: Callable[[ToolFunction], bool] | None = None
     delegation_depth: int = 0
+    # Set for a workflow's delegated agent turn, for internal run attribution only.
+    workflow_run_id: str | None = None
     # Send deferred toolkits as ordinary tools; models with native tool search keep native deferral.
     eager_deferred_tools: bool = False
     supports_native_tool_approval: bool = False

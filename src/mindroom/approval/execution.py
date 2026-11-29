@@ -540,7 +540,7 @@ class AgentApprovalExecution:
         telemetry = turn_recorder.telemetry if turn_recorder is not None else None
         if telemetry is not None:
             telemetry.model_name = model.model_name
-            telemetry.observe(persisted)
+            await telemetry.observe_approval_resume(persisted, store)
         build = await asyncio.to_thread(
             create_agent,
             continuation.entity_name,

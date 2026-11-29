@@ -39,7 +39,7 @@ from mindroom.constants import (
 from mindroom.delegation.cost import receipts_metadata, stored_receipts, subagent_cost_metadata
 from mindroom.history.types import HistoryScope, ScopeSummary, history_scope_state_from_metadata, owner_scope
 from mindroom.llm.messages import Message, ModelProvenance
-from mindroom.llm.runs import RunStatus, TeamRunRecord, ToolExecution
+from mindroom.llm.runs import RunStatus, TeamRunRecord, ToolExecution, provider_calls_from_dicts
 from mindroom.llm.usage import HelperUsage, RequestUsage, RunMetrics
 from mindroom.session_storage.codec import RunColumns, decode_json, run_columns, run_kind, run_record
 from mindroom.session_storage.lanes import run_session_storage_operation
@@ -449,6 +449,35 @@ class ConversationStore:
         """Return one stored run, in whatever session, in its replay view; a paused team run comes with its members."""
         with self.transaction(write=False) as connection:
             return next(iter(_read_runs(connection, self.names, "run.run_id = ?", (run_id,))), None)
+
+    def run_provider_calls(
+        self,
+        session_id: str,
+        run_ids: Sequence[str],
+        *,
+        include_members: bool,
+    ) -> tuple[ProviderCall, ...]:
+        """Read the named runs' attempts in run order, even if only their usage snapshots survive."""
+        by_run: dict[str, list[ProviderCall]] = {run_id: [] for run_id in run_ids}
+        # A team member's usage is stored separately, naming its root in its snapshot.
+        owner = (
+            "CASE WHEN json_valid(usage_data) THEN COALESCE(json_extract(usage_data, '$.parent_run_id'), run_id) END"
+            if include_members
+            else "run_id"
+        )
+        with self.transaction(write=False) as connection:
+            rows = connection.execute(
+                f"SELECT {owner}, usage_data FROM {quote_identifier(self.names.usage)} WHERE session_id = ? "  # noqa: S608
+                f"AND {owner} IN (SELECT value FROM json_each(?)) ORDER BY id",
+                (session_id, json.dumps(run_ids)),
+            )
+            for run_id, raw in rows:
+                if calls := provider_calls_from_dicts((decoded_mapping(raw) or {}).get("provider_calls")):
+                    by_run[run_id].extend(calls)
+        if include_members:
+            for calls in by_run.values():
+                calls.sort(key=lambda call: call.started_at)
+        return tuple(call for calls in by_run.values() for call in calls)
 
     def list_runs(self, session_id: str) -> list[AnyRunRecord]:
         """Return every stored run of the session, member runs included, in ``seq`` order, each in its replay view."""
