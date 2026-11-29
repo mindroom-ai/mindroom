@@ -13,6 +13,7 @@ from nio import AuthenticatedToDeviceEvent
 from mindroom.desktop.bridge import DesktopBridge, DesktopBridgePolicy, DesktopControllerPolicy
 from mindroom.desktop.command_journal import controller_journal_key, desktop_journal_path
 from mindroom.desktop.filesystem import DesktopFilesystem
+from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
 from mindroom.desktop.native_config import require_supported_local_access
 from mindroom.desktop.playwright_mcp import PlaywrightMCPBrowserProvider
 from mindroom.desktop.provider import PyAutoGuiDesktopProvider
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.desktop.native_config import NativeDesktopConfig
+    from mindroom.desktop.playwright_mcp import BrowserProvider
     from mindroom.desktop.session import DesktopMatrixSession, DesktopOwnedSession
     from mindroom.matrix.device_identity import PinnedMatrixDevice
 
@@ -84,7 +86,7 @@ class DesktopBridgeSession:
     """One started Desktop run; its caller supervises `workers`, and `close` stops and releases the run."""
 
     bridge: DesktopBridge
-    browser: PlaywrightMCPBrowserProvider | None
+    browser: BrowserProvider | None
     workers: tuple[asyncio.Task[None], ...]
     _resources: AsyncExitStack = field(repr=False)
     _deps: DesktopBridgeSessionDeps = field(default_factory=DesktopBridgeSessionDeps, repr=False)
@@ -195,7 +197,7 @@ async def _build_bridge(
     runtime_paths: RuntimePaths,
     resources: AsyncExitStack,
     control_lease_expires_at_ms: int | None,
-) -> tuple[DesktopBridge, PlaywrightMCPBrowserProvider | None]:
+) -> tuple[DesktopBridge, BrowserProvider | None]:
     """Build the saved capabilities and their bridge, registering each provider's release on `resources`.
 
     Only selected apps construct the GUI provider, so folder and shell runs need no GUI runtime; browser control needs it.
@@ -203,15 +205,26 @@ async def _build_bridge(
     Stopping the bridge closes its shell and closing it closes its folders; their own releases cover a build that failed first.
     """
     require_supported_local_access(config)
-    browser = None
+    browser: BrowserProvider | None = None
     if config.browser.enabled:
-        browser = PlaywrightMCPBrowserProvider(
-            output_dir=runtime_paths.storage_root / "desktop-browser",
-            executable_path=config.browser.executable_path,
-            user_data_dir=config.browser.user_data_dir,
-            call_timeout_seconds=config.browser.timeout_seconds,
-            extension_token=runtime_paths.env_value("PLAYWRIGHT_MCP_EXTENSION_TOKEN"),
-        )
+        if config.browser.mode == "extension":
+            browser = PlaywrightMCPBrowserProvider(
+                output_dir=runtime_paths.storage_root / "desktop-browser",
+                executable_path=config.browser.executable_path,
+                user_data_dir=config.browser.user_data_dir,
+                call_timeout_seconds=config.browser.timeout_seconds,
+                extension_token=runtime_paths.env_value("PLAYWRIGHT_MCP_EXTENSION_TOKEN"),
+            )
+        else:
+            browser = LocalPlaywrightDesktopBrowser(
+                mode=config.browser.mode,
+                output_dir=runtime_paths.storage_root / "desktop-browser",
+                profile_dir=config.browser.profile_dir,
+                executable_path=config.browser.executable_path,
+                cdp_url=config.browser.cdp_url,
+                call_timeout_seconds=config.browser.timeout_seconds,
+                allow_private_networks=config.browser.allow_private_networks,
+            )
         resources.push_async_callback(browser.close)
     provider = (
         PyAutoGuiDesktopProvider(
@@ -226,6 +239,8 @@ async def _build_bridge(
     if config.files.roots:
         filesystem = DesktopFilesystem(config.files.roots)
         resources.callback(filesystem.close)
+        if isinstance(browser, LocalPlaywrightDesktopBrowser):
+            browser.set_filesystem(filesystem)
     shell = None
     if config.shell.enabled:
         # Login-shell capture needs pwd, so only runs that passed the POSIX check import it.

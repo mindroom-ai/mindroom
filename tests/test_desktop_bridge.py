@@ -3812,3 +3812,165 @@ async def test_launch_app_with_observation_none_invalidates_prior_state_id(
     assert "request get_app_state" in (_response(transport).error or "")
     assert [name for name, _ in provider.calls] == ["get_app_state", "screenshot", "launch_app"]
     bridge.close()
+
+
+class _FakeStableBrowserProvider(FakeBrowserProvider):
+    def __init__(self, *, mode: str = "profile") -> None:
+        super().__init__(
+            BrowserProviderResult(
+                {
+                    "action": "ok",
+                    "mode": mode,
+                    "provider": f"local_playwright_{mode}",
+                    "running": True,
+                    "stable_targeting": True,
+                    "status": "ok",
+                },
+            ),
+        )
+        self.mode = mode
+        self.stable_targeting = True
+        self.running = True
+
+    def capabilities(self) -> dict[str, object]:
+        return {
+            "mode": self.mode,
+            "stable_targeting": True,
+            "supported_control_actions": [
+                "start",
+                "stop",
+                "open",
+                "focus",
+                "close",
+                "navigate",
+                "pdf",
+                "upload",
+                "dialog",
+                "act",
+            ],
+            "running": self.running,
+        }
+
+
+@pytest.mark.asyncio
+async def test_status_advertises_stable_browser_capabilities_and_chromium_hint(transport: AsyncMock) -> None:
+    """Bridge status exposes stable_targeting/mode/supported_control_actions and Chromium AX actions include a non-blocking hint."""
+    chrome_id = "com.google.Chrome"
+
+    class _PerAppStateProvider(FakeProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self._counter = 0
+
+        def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
+            self._counter += 1
+            base = super().get_app_state(app_id, include_elements=include_elements)
+            return replace(base, app_id=app_id, state_id=f"state-{self._counter}")
+
+    provider = _PerAppStateProvider()
+    browser = _FakeStableBrowserProvider(mode="profile")
+    policy = DesktopBridgePolicy(
+        controller=CONTROLLER,
+        allowed_requester_ids=frozenset({"@alice:example.org"}),
+        allowed_agent_names=frozenset({"computer"}),
+        allowed_app_ids=frozenset({APP_ID, chrome_id}),
+        allow_control=True,
+        control_lease_expires_at_ms=(NOW_SECONDS + 10) * 1000,
+        browser_enabled=True,
+    )
+    bridge = DesktopBridge(
+        client=object(),
+        provider=provider,
+        policy=policy,
+        browser_provider=browser,
+        clock=lambda: NOW_SECONDS,
+    )
+
+    await _handle(bridge, _event(_command("status", request_id="s1", sequence=1)))
+    status_bridge = _response(transport).result["bridge"]
+    assert status_bridge["browser"]["stable_targeting"] is True
+    assert status_bridge["browser"]["mode"] == "profile"
+    assert "act" in status_bridge["browser"]["supported_control_actions"]
+    assert "browser_read/browser_control(target='desktop')" in str(status_bridge["browser"]["hint"])
+
+    # Calling get_app_state on Chrome succeeds (non-blocking) AND includes browser_hint.
+    transport.reset_mock()
+    await _handle(bridge, _event(_command("get_app_state", request_id="s2", sequence=2, parameters={"app": chrome_id})))
+    chrome_resp = _response(transport)
+    assert chrome_resp.ok is True
+    assert "browser_read/browser_control(target='desktop')" in str(chrome_resp.result.get("browser_hint"))
+
+    # Native AX actions on Chrome (e.g. OS dialogs) continue to work with a non-blocking hint.
+    chrome_state_id = chrome_resp.result["state"]["state_id"]
+    transport.reset_mock()
+    click_event = _event(
+        _command(
+            "click_element",
+            request_id="s3",
+            sequence=3,
+            parameters={"app": chrome_id, "state_id": chrome_state_id, "element_index": 0},
+        ),
+    )
+    await bridge.on_to_device_event(click_event)
+    await _execute(bridge)
+    await bridge.deliver_pending()
+    click_resp = _response(transport)
+    assert click_resp.ok is True
+    assert click_resp.result["action_completed"] is True
+    assert "browser_hint" in click_resp.result
+
+    # Non-Chromium apps do not receive browser_hint.
+    transport.reset_mock()
+    await _handle(bridge, _event(_command("get_app_state", request_id="s4", sequence=4, parameters={"app": APP_ID})))
+    editor_resp = _response(transport)
+    assert editor_resp.ok is True
+    assert "browser_hint" not in editor_resp.result
+    bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("browser_action", "browser_parameters"),
+    [
+        ("focus", {"targetId": "tab-1"}),
+        ("close", {"targetId": "tab-1"}),
+        ("navigate", {"targetId": "tab-1", "targetUrl": "https://example.org"}),
+        ("act", {"targetId": "tab-1", "request": {"kind": "click", "ref": "e1"}}),
+        ("dialog", {"targetId": "tab-1", "accept": True}),
+        ("pdf", {"targetId": "tab-1"}),
+        ("upload", {"targetId": "tab-1", "paths": ["/allowed/a.txt"], "ref": "e1"}),
+    ],
+)
+async def test_stable_browser_control_actions_enforce_control_lease(
+    transport: AsyncMock,
+    browser_action: str,
+    browser_parameters: dict[str, object],
+) -> None:
+    """Every mutating stable browser action requires an active desktop control lease."""
+    browser = _FakeStableBrowserProvider(mode="cdp")
+    observe_only = DesktopBridge(
+        client=object(),
+        provider=FakeProvider(),
+        policy=_policy(allow_control=False, browser_enabled=True),
+        browser_provider=browser,
+        clock=lambda: NOW_SECONDS,
+    )
+    command = _command(
+        "browser_control",
+        parameters={"browser_action": browser_action, "browser_parameters": browser_parameters},
+    )
+    await _handle(observe_only, _event(command))
+    assert _response(transport).error == "Desktop control is disabled; this bridge is observe-only."
+    assert browser.calls == []
+
+    transport.reset_mock()
+    controlled = DesktopBridge(
+        client=object(),
+        provider=FakeProvider(),
+        policy=_policy(allow_control=True, browser_enabled=True),
+        browser_provider=browser,
+        clock=lambda: NOW_SECONDS,
+    )
+    await _handle(controlled, _event(command))
+    assert _response(transport).ok is True
+    assert browser.calls == [(browser_action, browser_parameters)]

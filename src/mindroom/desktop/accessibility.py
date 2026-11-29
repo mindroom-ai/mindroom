@@ -62,7 +62,7 @@ _STATE_STABILIZATION_MATCHES = 3
 _VALUE_VERIFICATION_ATTEMPTS = 4
 _LAUNCH_ATTEMPTS = 100
 _FOCUS_BEFORE_SET_ROLES = frozenset({"AXComboBox", "AXSearchField", "AXTextField"})
-_CHROMIUM_APP_IDS = frozenset(
+CHROMIUM_APP_IDS = frozenset(
     {
         "com.google.Chrome",
         "com.google.Chrome.canary",
@@ -74,6 +74,7 @@ _CHROMIUM_APP_IDS = frozenset(
         "com.operasoftware.Opera",
     },
 )
+_CHROMIUM_APP_IDS = CHROMIUM_APP_IDS
 _VISIBLE_ROW_CONTAINER_ROLES = frozenset({"AXOutline", "AXTable"})
 _CONTAINER_ROLES = frozenset(
     {
@@ -1466,6 +1467,7 @@ def _rect_center_inside(rect: DesktopRect, container: DesktopRect) -> bool:
 
 
 __all__ = [
+    "CHROMIUM_APP_IDS",
     "MAX_ACCESSIBILITY_ELEMENTS",
     "MAX_RETAINED_STATES",
     "PRIMARY_SCREEN_APP_ID",

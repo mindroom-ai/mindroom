@@ -255,7 +255,8 @@ def _browser_control_description(*, offers_desktop: bool) -> str:
     host_target = '"target":"host",' if offers_desktop else ""
     target_note = (
         "target=host (worker browser; first call auto-shows Computer panel if chat_ui is present, "
-        "open_panel(panel='computer') only reopens it). target=desktop supports start, stop, open only."
+        "open_panel(panel='computer') only reopens it). "
+        "target=desktop supports full page control with stable targeting (profile/cdp) or start/stop/open in extension mode."
         if offers_desktop
         else "First call auto-shows the Computer panel if chat_ui is present "
         "(open_panel(panel='computer') only reopens it)."
@@ -293,21 +294,21 @@ _BROWSER_ACTION_TABLE: tuple[tuple[str, str], ...] = (
     ("stop", "Stop the selected browser profile."),
     ("profiles", "List known browser profiles."),
     ("tabs", "List tabs for the selected browser profile without launching it."),
-    ("open", "Open targetUrl, or one HTML file from paths, in a new tab."),
-    ("focus", "Host target only: focus targetId; desktop does not support focus."),
-    ("close", "Host target only: close targetId or the active host tab."),
+    ("open", "Open targetUrl, or one HTML file from paths (host only), in a new tab."),
+    ("focus", "Focus targetId (desktop requires stable targeting)."),
+    ("close", "Close targetId or the active tab (desktop requires stable targeting)."),
     ("snapshot", "Capture a model-friendly page snapshot and element refs."),
     ("screenshot", "Capture a screenshot; host retains it while desktop removes its transient scratch file."),
-    ("navigate", "Host target only: navigate targetId or the active tab to targetUrl."),
+    ("navigate", "Navigate targetId or the active tab to targetUrl (desktop requires stable targeting)."),
     ("console", "Read collected console entries."),
-    ("pdf", "Host target only: save the selected page as a PDF."),
+    ("pdf", "Save the selected page as a PDF (desktop requires stable targeting)."),
     (
         "upload",
-        "Host target only: upload browser artifacts, agent workspace files, or att_* context attachments "
-        "through a selector or ref.",
+        "Upload browser artifacts, agent workspace files, or att_* attachments (host), or files inside allowed "
+        "desktop folders (desktop with stable targeting), through a selector or ref.",
     ),
-    ("dialog", "Host target only: arm how the next browser dialog should be handled."),
-    ("act", "Host target only: run request.kind; desktop control requires upstream stable targeting."),
+    ("dialog", "Arm how the next browser dialog should be handled (desktop requires stable targeting)."),
+    ("act", "Run request.kind on targetId or the active tab (desktop requires stable targeting)."),
     ("help", "Return this browser action and request-kind table."),
     ("actions", "Alias for help."),
 )
@@ -441,36 +442,147 @@ async def _host_call_within_time_limit[T](action: str, call: Awaitable[T]) -> T:
         raise HostCallTimeLimitError(msg) from None
 
 
-def _desktop_browser_parameters(  # noqa: C901
+def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
     action: str,
     *,
+    stable_targeting: bool | None,
     target_url: str | None,
     target_id: str | None,
+    limit: int | None,
     max_chars: int | None,
+    mode: str | None,
+    snapshot_format: str | None,
+    refs: str | None,
+    interactive: bool | None,
+    compact: bool | None,
     selector: str | None,
     depth: int | None,
     full_page: bool | None,
     ref: str | None,
+    input_ref: str | None,
     element: str | None,
     image_type: str | None,
     level: str | None,
+    paths: list[str] | None,
+    timeout_ms: int | None,
+    accept: bool | None,
+    prompt_text: str | None,
+    request: dict[str, Any] | None,
     allow_private_networks: bool,
 ) -> dict[str, object]:
-    """Return the extension's parameters for one action it serves; status, start, stop, profiles, and tabs take none."""
-    if target_id is not None:
-        msg = (
-            "Browser target=desktop does not support targetId because Playwright MCP tab indices can change; "
-            "existing-page control requires upstream stable targeting. Observation, start, stop, and open remain available."
-        )
+    """Validate and normalize desktop browser parameters for stable-targeted or extension bridges."""
+    normalized_target_id = _clean_str(target_id)
+    if stable_targeting is False:
+        if action not in SUPPORTED_BROWSER_ACTIONS:
+            msg = (
+                f"Browser target=desktop does not support action={action}: existing-page control "
+                "requires stable targeting (profile or cdp mode). Supported extension actions: "
+                f"{', '.join(sorted(SUPPORTED_BROWSER_ACTIONS))}."
+            )
+            raise ValueError(msg)
+        if normalized_target_id is not None:
+            msg = (
+                "Browser target=desktop does not support targetId in extension mode because MCP tab indices can change; "
+                "enable stable targeting (profile or cdp mode) on the desktop bridge."
+            )
+            raise ValueError(msg)
+        ext_unsupported = {
+            "compact": compact,
+            "inputRef": input_ref,
+            "interactive": interactive,
+            "limit": limit,
+            "mode": mode,
+            "refs": refs,
+            "snapshotFormat": snapshot_format,
+            "timeoutMs": timeout_ms,
+        }
+        provided = sorted(name for name, value in ext_unsupported.items() if value is not None and value is not False)
+        if provided:
+            msg = f"Browser target=desktop does not support in extension mode: {', '.join(provided)}."
+            raise ValueError(msg)
+
+    if timeout_ms is not None and action not in {"upload", "dialog"}:
+        msg = "Browser target=desktop does not support: timeoutMs."
         raise ValueError(msg)
+    if timeout_ms is not None and (isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or timeout_ms <= 0):
+        msg = "timeoutMs must be a positive integer."
+        raise ValueError(msg)
+
     if action == "open":
         normalized_url = _clean_str(target_url)
         if normalized_url is None:
             msg = "targetUrl required for action=open"
             raise ValueError(msg)
         return {"targetUrl": validate_server_fetch_url(normalized_url, allow_private_networks=allow_private_networks)}
+    if action == "navigate":
+        normalized_url = _clean_str(target_url)
+        if normalized_url is None:
+            msg = "targetUrl required for action=navigate"
+            raise ValueError(msg)
+        parameters: dict[str, object] = {
+            "targetUrl": validate_server_fetch_url(normalized_url, allow_private_networks=allow_private_networks),
+        }
+        if normalized_target_id is not None:
+            parameters["targetId"] = normalized_target_id
+        return parameters
+    if action == "focus":
+        if normalized_target_id is None:
+            msg = "targetId required for action=focus"
+            raise ValueError(msg)
+        return {"targetId": normalized_target_id}
+    if action in {"close", "pdf"}:
+        return {"targetId": normalized_target_id} if normalized_target_id is not None else {}
+    if action == "dialog":
+        parameters = {"accept": bool(accept)}
+        normalized_prompt = _clean_str(prompt_text)
+        if normalized_prompt is not None:
+            parameters["promptText"] = normalized_prompt
+        if normalized_target_id is not None:
+            parameters["targetId"] = normalized_target_id
+        if timeout_ms is not None:
+            parameters["timeoutMs"] = timeout_ms
+        return parameters
+    if action == "upload":
+        if not paths or any(not isinstance(item, str) or not item.strip() for item in paths):
+            msg = "paths required for action=upload"
+            raise ValueError(msg)
+        normalized_ref = _clean_str(ref)
+        normalized_input_ref = _clean_str(input_ref)
+        normalized_element = _clean_str(element)
+        if normalized_ref is None and normalized_input_ref is None and normalized_element is None:
+            msg = "upload requires ref (snapshot ref or CSS selector)"
+            raise ValueError(msg)
+        parameters = {"paths": [item.strip() for item in paths]}
+        for key, value in (
+            ("ref", normalized_ref),
+            ("inputRef", normalized_input_ref),
+            ("element", normalized_element),
+            ("targetId", normalized_target_id),
+        ):
+            if value is not None:
+                parameters[key] = value
+        if timeout_ms is not None:
+            parameters["timeoutMs"] = timeout_ms
+        return parameters
+    if action == "act":
+        if not isinstance(request, dict):
+            msg = "request required for action=act"
+            raise ValueError(msg)
+        kind = _clean_str(request.get("kind"))
+        if kind is None:
+            msg = "request.kind required"
+            raise ValueError(msg)
+        if kind not in _ACT_REQUEST_KINDS:
+            msg = f"Unsupported act kind: {kind}"
+            raise ValueError(msg)
+        parameters = {"request": dict(request)}
+        if normalized_target_id is not None:
+            parameters["targetId"] = normalized_target_id
+        return parameters
     if action == "snapshot":
-        parameters: dict[str, object] = {}
+        parameters = {}
+        if normalized_target_id is not None:
+            parameters["targetId"] = normalized_target_id
         normalized_selector = _clean_str(selector)
         if normalized_selector is not None:
             parameters["selector"] = normalized_selector
@@ -478,10 +590,24 @@ def _desktop_browser_parameters(  # noqa: C901
             parameters["depth"] = depth
         if max_chars is not None and max_chars > 0:
             parameters["maxChars"] = max_chars
+        if limit is not None and limit > 0:
+            parameters["limit"] = limit
+        for key, value in (
+            ("snapshotFormat", _clean_str(snapshot_format)),
+            ("mode", _clean_str(mode)),
+            ("refs", _clean_str(refs)),
+        ):
+            if value is not None:
+                parameters[key] = value
+        if interactive is True or (stable_targeting is True and interactive is not None):
+            parameters["interactive"] = interactive
+        if compact is True or (stable_targeting is True and compact is not None):
+            parameters["compact"] = compact
         return parameters
     if action == "screenshot":
-        parameters: dict[str, object] = {"fullPage": bool(full_page)}
+        parameters = {"fullPage": bool(full_page)}
         for key, value in (
+            ("targetId", normalized_target_id),
             ("ref", _clean_str(ref)),
             ("element", _clean_str(element)),
             ("type", _clean_str(image_type)),
@@ -490,11 +616,16 @@ def _desktop_browser_parameters(  # noqa: C901
                 parameters[key] = value
         return parameters
     if action == "console":
-        parameters: dict[str, object] = {}
+        parameters = {}
+        if normalized_target_id is not None:
+            parameters["targetId"] = normalized_target_id
         normalized_level = _clean_str(level)
         if normalized_level is not None:
             parameters["level"] = normalized_level
         return parameters
+    if normalized_target_id is not None:
+        msg = f"Browser target=desktop does not support targetId for action={action}."
+        raise ValueError(msg)
     return {}
 
 
@@ -551,6 +682,7 @@ class BrowserTools(Toolkit):
         self._timeout_seconds = float(timeout_seconds)
         self._command_session_id = uuid4().hex
         self._command_sequences = count()
+        self._desktop_stable_targeting: dict[tuple[str, str, str], bool] = {}
         self._worker_display: str | None = None
         self._worker_workspace: Path | None = None
         self._worker_process_env: dict[str, str] | None = None
@@ -766,14 +898,14 @@ class BrowserTools(Toolkit):
             target: host (worker browser) or desktop (user's browser).
             node: Unsupported compatibility field.
             profile: Host-target profile (default mindroom).
-            targetId: Host tab ID (rejected by desktop; desktop observes active tab only; on host, omit for active tab or all-tab console).
-            limit: Host-target snapshot item limit.
+            targetId: Tab ID (defaults to active tab; omit for all-tab console; desktop requires stable targeting).
+            limit: Snapshot item limit (desktop requires stable targeting).
             maxChars: Snapshot text char limit (0: unlimited on host; desktop keeps its cap).
-            mode: Host-target snapshot mode.
-            snapshotFormat: Host-target snapshot format (ai/aria).
-            refs: Host-target snapshot refs mode.
-            interactive: Host-target interactive-only snapshot filter.
-            compact: Host-target compact snapshot output.
+            mode: Snapshot mode (desktop requires stable targeting).
+            snapshotFormat: Snapshot format (ai/aria; desktop requires stable targeting).
+            refs: Snapshot refs mode (desktop requires stable targeting).
+            interactive: Interactive-only snapshot filter (desktop requires stable targeting).
+            compact: Compact snapshot output (desktop requires stable targeting).
             depth: Snapshot depth.
             selector: Snapshot root CSS selector.
             frame: Host-target frame selector.
@@ -842,16 +974,16 @@ class BrowserTools(Toolkit):
 
         Args:
             action: Control action; page interactions use action='act' with request.kind.
-            target: host (worker browser) or desktop (user's browser: start, stop, open only; existing-page control requires upstream stable targeting and reconnecting does not enable it).
+            target: host (worker browser) or desktop (user's browser: full page control with stable targeting; start, stop, open only in extension mode).
             node: Unsupported compatibility field.
             profile: Host-target profile (default mindroom).
             targetUrl: URL for open/navigate (omit when using paths).
-            targetId: Host tab ID (rejected by desktop; required for focus).
-            paths: upload (requires ref): workspace/artifact paths or att_* IDs (./att_* for literal name). open: 1 local HTML file instead of targetUrl (no local files; relative links don't resolve).
+            targetId: Tab ID (required for focus; defaults to active tab; desktop requires stable targeting).
+            paths: upload (requires ref): workspace/artifact paths or att_* IDs on host (./att_* for literal name), or allowed desktop folder paths on desktop. open (host): 1 local HTML file instead of targetUrl (no local files; relative links don't resolve).
             ref: Element ref or CSS selector (required for upload).
-            inputRef: Host-target upload input selector/ref.
+            inputRef: Upload input selector/ref.
             element: CSS selector for element upload.
-            timeoutMs: Host-target upload/dialog timeout (ms).
+            timeoutMs: Upload/dialog timeout in ms (desktop requires stable targeting).
             accept: Accept next dialog.
             promptText: Dialog prompt text.
             request: Action payload for action='act'.
@@ -931,28 +1063,13 @@ class BrowserTools(Toolkit):
             if action == "open" and paths:
                 msg = "Opening a file requires target=host."
                 raise ValueError(msg)
-            if action not in SUPPORTED_BROWSER_ACTIONS:
-                msg = (
-                    f"Browser target=desktop does not support action={action}: existing-page control "
-                    "requires upstream stable targeting. Supported desktop actions: "
-                    f"{', '.join(sorted(SUPPORTED_BROWSER_ACTIONS))}."
-                )
-                raise ValueError(msg)
-            unsupported = {
-                "compact": compact,
+            always_unsupported = {
                 "frame": frame,
-                "inputRef": inputRef,
-                "interactive": interactive,
                 "labels": labels,
-                "limit": limit,
-                "mode": mode,
                 "profile": profile,
-                "refs": refs,
-                "snapshotFormat": snapshotFormat,
-                "timeoutMs": timeoutMs,
             }
             provided_unsupported = sorted(
-                name for name, value in unsupported.items() if value is not None and value is not False
+                name for name, value in always_unsupported.items() if value is not None and value is not False
             )
             if provided_unsupported:
                 msg = f"Browser target=desktop does not support: {', '.join(provided_unsupported)}."
@@ -961,15 +1078,27 @@ class BrowserTools(Toolkit):
                 action=action,
                 target_url=targetUrl,
                 target_id=targetId,
+                limit=limit,
                 max_chars=maxChars,
+                mode=mode,
+                snapshot_format=snapshotFormat,
+                refs=refs,
+                interactive=interactive,
+                compact=compact,
                 selector=selector,
                 depth=depth,
                 full_page=fullPage,
                 ref=ref,
+                input_ref=inputRef,
                 element=element,
                 image_type=type,
                 return_attachment=returnAttachment,
                 level=level,
+                paths=paths,
+                timeout_ms=timeoutMs,
+                accept=accept,
+                prompt_text=promptText,
+                request=request,
             )
         if returnAttachment:
             msg = "returnAttachment requires target=desktop."
@@ -1190,15 +1319,27 @@ class BrowserTools(Toolkit):
         action: str,
         target_url: str | None,
         target_id: str | None,
+        limit: int | None,
         max_chars: int | None,
+        mode: str | None,
+        snapshot_format: str | None,
+        refs: str | None,
+        interactive: bool | None,
+        compact: bool | None,
         selector: str | None,
         depth: int | None,
         full_page: bool | None,
         ref: str | None,
+        input_ref: str | None,
         element: str | None,
         image_type: str | None,
         return_attachment: bool,
         level: str | None,
+        paths: list[str] | None,
+        timeout_ms: int | None,
+        accept: bool | None,
+        prompt_text: str | None,
+        request: dict[str, Any] | None,
     ) -> str | ToolValue:
         if self._desktop_target is None and self._credentials_manager is None:
             msg = (
@@ -1214,20 +1355,35 @@ class BrowserTools(Toolkit):
         assert credential_scope is not None
         requester_id, agent_name = credential_scope
         target = self._resolve_desktop_target(credential_scope)
+        device_key = (target.user_id, target.device_id, target.ed25519)
+        known_stable = self._desktop_stable_targeting.get(device_key)
         # URL validation resolves requester-chosen hostnames, which must not block the event loop.
         parameters = await run_browser_tool_url_check(
             _desktop_browser_parameters,
             action,
+            stable_targeting=known_stable,
             target_url=target_url,
             target_id=target_id,
+            limit=limit,
             max_chars=max_chars,
+            mode=mode,
+            snapshot_format=snapshot_format,
+            refs=refs,
+            interactive=interactive,
+            compact=compact,
             selector=selector,
             depth=depth,
             full_page=full_page,
             ref=ref,
+            input_ref=input_ref,
             element=element,
             image_type=image_type,
             level=level,
+            paths=paths,
+            timeout_ms=timeout_ms,
+            accept=accept,
+            prompt_text=prompt_text,
+            request=request,
             allow_private_networks=self._allow_private_networks,
         )
         now_ms = round(time.time() * 1000)
@@ -1248,8 +1404,13 @@ class BrowserTools(Toolkit):
             timeout_seconds=self._timeout_seconds,
         )
         if not response.ok:
-            raise ValueError(response.error or "Desktop Playwright browser request failed.")
+            error_message = response.error or "Desktop Playwright browser request failed."
+            if "stable page identity is unavailable" in error_message:
+                self._desktop_stable_targeting[device_key] = False
+            raise ValueError(error_message)
         result_payload = dict(response.result)
+        if isinstance(result_payload.get("stable_targeting"), bool):
+            self._desktop_stable_targeting[device_key] = cast("bool", result_payload["stable_targeting"])
         if response.screenshot is None:
             return json.dumps(result_payload, sort_keys=True, ensure_ascii=False)
         if return_attachment:

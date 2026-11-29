@@ -14,6 +14,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, cast
 
 from mindroom.desktop.accessibility import (
+    CHROMIUM_APP_IDS,
     PRIMARY_SCREEN_APP_ID,
     AccessibilityActionOutcomeUnknownError,
     AccessibilityError,
@@ -36,6 +37,7 @@ from mindroom.desktop.playwright_mcp import (
     PlaywrightActionOutcomeUnknownError,
     PlaywrightBrowserError,
     browser_action_requires_control,
+    browser_provider_capabilities,
 )
 from mindroom.desktop.protocol import (
     DESKTOP_APP_ACTIONS,
@@ -90,6 +92,11 @@ _EFFECTFUL_SHELL_ACTIONS = frozenset({"run_shell", "kill_shell"})
 _STOP_DELIVERY_TIMEOUT_SECONDS = 2.0
 _MAX_ERROR_CHARS = 2_048
 _OMITTED_STATE_WARNING = "Desktop state exceeded the inline reply size limit and was omitted."
+_CHROMIUM_BROWSER_HINT = (
+    "Stable-targeted desktop browser control is enabled on this bridge; prefer "
+    "browser_read/browser_control(target='desktop') for web pages, forms, and navigation, "
+    "and reserve desktop AX actions for OS native dialogs."
+)
 
 
 async def _run_macos_application_events() -> None:
@@ -1127,18 +1134,19 @@ class DesktopBridge:
             app_id = required_str_parameter(parameters, "app")
             await asyncio.to_thread(provider.launch_app, app_id)
             return _Execution(
-                {"action": command.action, "action_completed": True},
+                self._with_chromium_browser_hint({"action": command.action, "action_completed": True}, app_id),
                 follow_up_app=app_id,
             )
         if command.action in {"get_app_state", "screenshot"}:
             reject_unexpected_parameters(parameters, allowed=frozenset({"app"}))
+            app_id = required_str_parameter(parameters, "app")
             state = await asyncio.to_thread(
                 provider.get_app_state,
-                required_str_parameter(parameters, "app"),
+                app_id,
                 include_elements=mode != "screenshot",
             )
             return _Execution(
-                {"action": command.action},
+                self._with_chromium_browser_hint({"action": command.action}, state.app_id),
                 observed_state=state,
                 capture_app=state.app_id,
                 capture_state_id=state.state_id,
@@ -1158,7 +1166,7 @@ class DesktopBridge:
                     allow_window_fallback=allow_window_fallback,
                 )
         return _Execution(
-            {"action": command.action, "action_completed": True},
+            self._with_chromium_browser_hint({"action": command.action, "action_completed": True}, app_id),
             follow_up_app=app_id,
         )
 
@@ -1269,9 +1277,26 @@ class DesktopBridge:
             expires_at_ms = grant.expires_at_ms if grant is not None else None
         else:
             _, expires_at_ms = self._top_level_lease_summary()
+        if self.policy.browser_enabled and self.browser_provider is not None:
+            browser_caps = browser_provider_capabilities(self.browser_provider)
+            if browser_caps.get("stable_targeting") is True:
+                browser_caps["hint"] = _CHROMIUM_BROWSER_HINT
+            status["browser"] = browser_caps
         if expires_at_ms is not None:
             status["control_lease_expires_at_ms"] = expires_at_ms
         return status
+
+    def _stable_browser_enabled(self) -> bool:
+        return bool(
+            self.policy.browser_enabled
+            and self.browser_provider is not None
+            and browser_provider_capabilities(self.browser_provider).get("stable_targeting") is True,
+        )
+
+    def _with_chromium_browser_hint(self, result: dict[str, object], app_id: str) -> dict[str, object]:
+        if self._stable_browser_enabled() and app_id in CHROMIUM_APP_IDS:
+            return {**result, "browser_hint": _CHROMIUM_BROWSER_HINT}
+        return result
 
     def _controller_local_status(self, controller_key: str) -> dict[str, object]:
         grant = self._control_grants.get(controller_key)

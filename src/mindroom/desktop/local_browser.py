@@ -194,6 +194,10 @@ class LocalPlaywrightDesktopBrowser:
         """Return the wire provider identifier for this mode."""
         return f"local_playwright_{self._mode}"
 
+    def set_filesystem(self, filesystem: DesktopFilesystem | None) -> None:
+        """Bind the desktop bridge's descriptor-confined filesystem for scoped uploads."""
+        self._filesystem = filesystem
+
     @property
     def running(self) -> bool:
         """Return whether the local browser session is currently live."""
