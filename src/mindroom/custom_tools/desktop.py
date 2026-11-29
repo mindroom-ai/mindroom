@@ -25,11 +25,13 @@ from mindroom.desktop.credentials import load_desktop_credentials
 from mindroom.desktop.input import DESKTOP_SCROLL_DIRECTIONS, normalize_key_chord
 from mindroom.desktop.media import DesktopMediaError, download_encrypted_media, download_encrypted_screenshot
 from mindroom.desktop.protocol import (
+    DEFAULT_WAIT_FOR_TIMEOUT_MS,
     DESKTOP_APP_CONTROL_ACTIONS,
     DESKTOP_CONTROL_ACTIONS,
     DESKTOP_FILE_ACTIONS,
     DESKTOP_SAFE_KEYS,
     MAX_SETTLE_MS,
+    MAX_WAIT_FOR_TIMEOUT_MS,
     DesktopCommand,
     DesktopObservationMode,
     DesktopProtocolError,
@@ -37,6 +39,8 @@ from mindroom.desktop.protocol import (
     EncryptedDesktopMedia,
     desktop_observation_mode,
     desktop_settle_ms,
+    desktop_wait_for_timeout_ms,
+    desktop_wait_state,
 )
 from mindroom.llm.media import Image
 from mindroom.matrix.olm_to_device import OlmToDeviceError
@@ -58,6 +62,7 @@ _READ_ACTIONS = [
     "request_status",
     "list_apps",
     "get_app_state",
+    "wait_for",
     "screenshot",
     "list_folders",
     "list_directory",
@@ -97,13 +102,39 @@ _DESKTOP_READ_PARAMETERS: dict[str, object] = {
             "enum": ["tree", "screenshot", "both"],
             "description": (
                 "App observation: tree, screenshot, or both (tree skips screenshot; "
-                "defaults to screenshot for action=screenshot, both for get_app_state)."
+                "defaults to screenshot for action=screenshot, both for get_app_state/wait_for)."
             ),
         },
         "return_attachment": {
             "type": "boolean",
             "default": False,
             "description": "screenshot only: return att_* handle for matrix_message (no plaintext saved).",
+        },
+        "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000,
+            "description": "wait_for: case-insensitive substring match against element name or value.",
+        },
+        "role": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "wait_for: exact AX role match (e.g. AXSheet, AXButton).",
+        },
+        "state": {
+            "type": "string",
+            "enum": ["present", "absent"],
+            "description": "wait_for: wait for match to be present (default) or absent.",
+        },
+        "timeout_ms": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": MAX_WAIT_FOR_TIMEOUT_MS,
+            "description": (
+                f"wait_for: max milliseconds to wait (1-{MAX_WAIT_FOR_TIMEOUT_MS}, "
+                f"default {DEFAULT_WAIT_FOR_TIMEOUT_MS}; bounded by request timeout)."
+            ),
         },
         "root_id": {"type": "string", "description": "Folder ID from list_folders."},
         "path": {
@@ -197,7 +228,7 @@ _DESKTOP_READ_DESCRIPTION = (
     "Status: status reports enabled capabilities (apps, folders, shell); gui_mode (observe_only/control) covers app "
     "control only. Use action='request_status' with request_id to recover unknown/timed-out desktop or shell outcomes "
     "without repeating the action.\n"
-    "Apps: list_apps -> get_app_state or screenshot. To share a screenshot, pass action='screenshot', "
+    "Apps: list_apps -> get_app_state, wait_for (poll until text/role is present or absent), or screenshot. To share a screenshot, pass action='screenshot', "
     "return_attachment=true and send the att_* handle via matrix_message(action='send', attachments=[...]) "
     "in the same turn.\n"
     "Folders (read-only, user-selected): list_folders -> root_id for list_directory/read_file with relative paths.\n"
@@ -259,6 +290,10 @@ class DesktopTools(Toolkit):
         app: str | None = None,
         observation: str | None = None,
         return_attachment: bool = False,
+        text: str | None = None,
+        role: str | None = None,
+        state: str | None = None,
+        timeout_ms: int | None = None,
         root_id: str | None = None,
         path: str | None = None,
         offset: int | None = None,
@@ -269,7 +304,14 @@ class DesktopTools(Toolkit):
             _READ_ACTION_SET,
             sibling=("desktop_control", _CONTROL_ACTION_SET),
             action=action,
-            app_arguments=_AppArguments(app=app, request_id=request_id),
+            app_arguments=_AppArguments(
+                app=app,
+                request_id=request_id,
+                text=text,
+                role=role,
+                state=state,
+                timeout_ms=timeout_ms,
+            ),
             local_arguments=_LocalArguments(root_id=root_id, path=path, offset=offset),
             observation=observation,
             return_attachment=return_attachment,
@@ -615,7 +657,7 @@ async def _tool_result_from_response(
         )
     except DesktopMediaError:
         partial_payload = _result_without_screenshot_dependent_state_id(response.result)
-        if action == "get_app_state":
+        if action in {"get_app_state", "wait_for"}:
             return _partial_result(
                 action,
                 result=partial_payload,
@@ -683,7 +725,7 @@ def _result_without_screenshot(
         and "warning" not in response.result
     ):
         return ToolValue(content=content)
-    if action == "get_app_state" and isinstance(response.result.get("warning"), str):
+    if action in {"get_app_state", "wait_for"} and isinstance(response.result.get("warning"), str):
         return _partial_result(action, result=response.result, message=_partial_warning(response.result))
     action_may_have_run = (
         response.result.get("action_completed") is True or response.result.get("action_outcome") == "unknown"
@@ -721,6 +763,9 @@ class _AppArguments:
     end_y: int | None = None
     duration_ms: int = 500
     settle_ms: int | None = None
+    role: str | None = None
+    state: str | None = None
+    timeout_ms: int | None = None
 
     def supplied(self) -> list[str]:
         """Name every argument that differs from its default."""
@@ -785,7 +830,21 @@ def _bounded_integer(value: int, *, name: str, minimum: int, maximum: int | None
     return value
 
 
+def _reject_unexpected_wait_arguments(action: str, arguments: _AppArguments) -> None:
+    if action == "wait_for":
+        return
+    checks: list[tuple[str, object]] = [
+        ("role", arguments.role),
+        ("state", arguments.state),
+        ("timeout_ms", arguments.timeout_ms),
+    ]
+    if action != "type_text":
+        checks.append(("text", arguments.text))
+    _reject_supplied(action, [name for name, value in checks if value is not None])
+
+
 def _action_parameters(action: str, arguments: _AppArguments) -> dict[str, object]:
+    _reject_unexpected_wait_arguments(action, arguments)
     if action in {"status", "list_apps"}:
         return {}
     if action == "request_status":
@@ -793,6 +852,18 @@ def _action_parameters(action: str, arguments: _AppArguments) -> dict[str, objec
     app_id = _required_argument(arguments.app, name="app")
     if action in {"launch_app", "get_app_state", "screenshot"}:
         return {"app": app_id}
+    if action == "wait_for":
+        return _wait_for_parameters(
+            app_id=app_id,
+            text=arguments.text,
+            role=arguments.role,
+            state=arguments.state,
+            timeout_ms=arguments.timeout_ms,
+        )
+    return _stateful_control_parameters(action, app_id=app_id, arguments=arguments)
+
+
+def _stateful_control_parameters(action: str, *, app_id: str, arguments: _AppArguments) -> dict[str, object]:
     current_state_id = _required_argument(arguments.state_id, name="state_id")
     common: dict[str, object] = {"app": app_id, "state_id": current_state_id}
     if action == "drag":
@@ -833,6 +904,29 @@ def _action_parameters(action: str, arguments: _AppArguments) -> dict[str, objec
         pages=arguments.pages,
         keys=arguments.keys,
     )
+
+
+def _wait_for_parameters(
+    *,
+    app_id: str,
+    text: str | None,
+    role: str | None,
+    state: str | None,
+    timeout_ms: int | None,
+) -> dict[str, object]:
+    parameters: dict[str, object] = {"app": app_id}
+    if text is not None:
+        parameters["text"] = _required_argument(text, name="text")
+    if role is not None:
+        parameters["role"] = _required_argument(role, name="role")
+    if "text" not in parameters and "role" not in parameters:
+        msg = "wait_for requires at least one of text or role."
+        raise ValueError(msg)
+    if state is not None:
+        parameters["state"] = desktop_wait_state(state)
+    if timeout_ms is not None:
+        parameters["timeout_ms"] = desktop_wait_for_timeout_ms(timeout_ms, supplied=True)
+    return parameters
 
 
 def _semantic_action_parameters(

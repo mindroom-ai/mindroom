@@ -4080,3 +4080,211 @@ async def test_change_aware_settle_ms_exits_early_with_mac_backend(
     assert ax_sleeps == [0.04, 0.08, 0.04]
     assert sum(ax_sleeps) < 0.25
     bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_observe_only_matches_and_remembers_actionable_refs(transport: AsyncMock) -> None:
+    """wait_for works without a control lease, polls until present/absent, and stores actionable refs."""
+    now = [100.0]
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(round(seconds, 4))
+        now[0] += seconds
+
+    spinner = AccessibilityElement(1, 1, 0, "AXProgressIndicator", None, "Loading", 50, True, False, None, ())
+    confirm = AccessibilityElement(1, 1, 0, "AXButton", None, "Confirm Export", None, True, False, WINDOW, ("AXPress",))
+    states = [
+        AccessibilityState("w-1", APP_ID, "Editor", WINDOW, (STATE.elements[0], spinner), False),
+        AccessibilityState("w-2", APP_ID, "Editor", WINDOW, (STATE.elements[0], spinner), False),
+        AccessibilityState("w-3", APP_ID, "Editor", WINDOW, (STATE.elements[0], confirm), False),
+    ]
+
+    class _SequenceProvider(FakeProvider):
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            previous_fingerprint: str | None = None,
+            wait_budget_ms: int = 0,
+            deadline_monotonic: float | None = None,
+        ) -> AccessibilityState:
+            self.calls.append(("get_app_state", app_id))
+            self.include_elements_calls.append(include_elements)
+            self.get_app_state_kwargs.append(
+                {
+                    "include_elements": include_elements,
+                    "previous_fingerprint": previous_fingerprint,
+                    "wait_budget_ms": wait_budget_ms,
+                    "deadline_monotonic": deadline_monotonic,
+                },
+            )
+            return states.pop(0) if len(states) > 1 else states[0]
+
+    provider = _SequenceProvider()
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=False),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=lambda: now[0],
+        sleep=fake_sleep,
+    )
+    expires = round((NOW_SECONDS + 10.0) * 1000)
+
+    # Disallowed app is rejected like get_app_state.
+    await _send(bridge, "wait_for", 1, expires_at_ms=expires, app=OTHER_APP_ID, text="Confirm")
+    assert _response(transport).ok is False
+    assert "allowlist" in (_response(transport).error or "")
+
+    # Matches on third poll in observe-only mode with observation="both" (default) -> includes screenshot & refs.
+    await _send(
+        bridge,
+        "wait_for",
+        2,
+        expires_at_ms=expires,
+        app=APP_ID,
+        text="confirm",
+        role="AXButton",
+        timeout_ms=2000,
+    )
+    resp = _response(transport)
+    assert resp.ok is True
+    assert resp.screenshot is not None
+    assert resp.result["matched"] is True
+    assert resp.result["elapsed_ms"] == 150
+    assert resp.result["observation"] == {"mode": "both"}
+    assert sleeps == [0.05, 0.1]
+    assert provider.include_elements_calls == [True, True, True]
+    confirm_el = next(el for el in resp.result["state"]["elements"] if el["name"] == "Confirm Export")
+    matched_state_id = resp.result["state"]["state_id"]
+
+    # State from wait_for is remembered in DesktopObservations so refs are immediately actionable once control is granted.
+    bridge.grant_local_control(600)
+    await _send(
+        bridge,
+        "click_element",
+        3,
+        expires_at_ms=expires,
+        app=APP_ID,
+        state_id=matched_state_id,
+        element_ref=confirm_el["ref"],
+        observation="none",
+    )
+    assert _response(transport).ok is True
+    assert ("click_element", (APP_ID, matched_state_id, 1)) in provider.calls
+
+    # state="absent" matches immediately once spinner is gone, with observation="tree" skipping screenshot.
+    sleeps.clear()
+    await _send(
+        bridge,
+        "wait_for",
+        4,
+        expires_at_ms=expires,
+        app=APP_ID,
+        role="AXProgressIndicator",
+        state="absent",
+        observation="tree",
+    )
+    absent_resp = _response(transport)
+    assert (absent_resp.ok, absent_resp.screenshot, absent_resp.result["matched"]) == (True, None, True)
+    assert absent_resp.result["observation"] == {"mode": "tree"}
+    assert sleeps == []
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_timeout_ttl_bound_screenshot_mode_and_validation(transport: AsyncMock) -> None:
+    """wait_for returns matched=False cleanly at timeout/TTL bound, supports screenshot mode, and validates params."""
+    now = [200.0]
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(round(seconds, 4))
+        now[0] += seconds
+
+    provider = FakeProvider()
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=False),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=lambda: now[0],
+        sleep=fake_sleep,
+    )
+
+    # Validation errors fail closed before polling.
+    for seq, params, expected in (
+        (1, {"app": APP_ID}, "at least one of text or role"),
+        (2, {"app": APP_ID, "text": "Save", "state": "gone"}, "present or absent"),
+        (3, {"app": APP_ID, "text": "Save", "timeout_ms": 0}, "integer from 1 to 10000"),
+        (4, {"app": APP_ID, "text": "Save", "observation": "none"}, "wait_for action requires an observation"),
+        (5, {"app": APP_ID, "text": "Save", "settle_ms": 100}, "requires an application control action"),
+        (6, {"app": APP_ID, "text": "Save", "bogus": 1}, "Unexpected desktop parameters: bogus."),
+    ):
+        await _send(bridge, "wait_for", seq, **params)
+        assert _response(transport).ok is False
+        assert expected in (_response(transport).error or "")
+    assert provider.calls == []
+
+    # Timeout capped strictly earlier than command.expires_at_ms even when timeout_ms=10_000 (1s TTL -> 0.75s ceiling).
+    short_expires = round((NOW_SECONDS + 1.0) * 1000)
+    await _send(
+        bridge,
+        "wait_for",
+        7,
+        expires_at_ms=short_expires,
+        app=APP_ID,
+        text="Never Appears",
+        timeout_ms=10_000,
+        observation="tree",
+    )
+    timeout_resp = _response(transport)
+    assert timeout_resp.ok is True
+    assert timeout_resp.result["matched"] is False
+    assert timeout_resp.result["elapsed_ms"] == 750
+    assert "state" in timeout_resp.result
+    assert round(sum(sleeps), 4) == 0.75
+    assert all(
+        isinstance(kw["deadline_monotonic"], float) and kw["deadline_monotonic"] < 200.0 + 1.0
+        for kw in provider.get_app_state_kwargs
+    )
+
+    # observation="screenshot" evaluates AX tree condition, attaches screenshot, and omits elements from state.
+    sleeps.clear()
+    long_expires = round((NOW_SECONDS + 10.0) * 1000)
+    await _send(
+        bridge,
+        "wait_for",
+        8,
+        expires_at_ms=long_expires,
+        app=APP_ID,
+        text="Save",
+        observation="screenshot",
+    )
+    shot_resp = _response(transport)
+    assert shot_resp.ok is True
+    assert shot_resp.screenshot is not None
+    assert shot_resp.result["matched"] is True
+    assert "elements" not in shot_resp.result["state"]
+
+    # Screenshot capture failure degrades cleanly with warning while keeping matched/elapsed_ms/state.
+    provider.screenshot_error = True
+    await _send(
+        bridge,
+        "wait_for",
+        9,
+        expires_at_ms=long_expires,
+        app=APP_ID,
+        text="Save",
+        observation="both",
+    )
+    degraded = _response(transport)
+    assert degraded.ok is True
+    assert degraded.screenshot is None
+    assert degraded.result["matched"] is True
+    assert degraded.result["follow_up_screenshot"] == "failed"
+    assert "warning" in degraded.result
+    assert "state" in degraded.result
+    bridge.close()

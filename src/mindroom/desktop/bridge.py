@@ -18,9 +18,11 @@ from mindroom.desktop.accessibility import (
     AccessibilityActionOutcomeUnknownError,
     AccessibilityError,
     app_targetable,
+    matches_wait_condition,
 )
 from mindroom.desktop.command_journal import DesktopCommandJournal, controller_journal_key
 from mindroom.desktop.command_parameters import (
+    optional_str_parameter,
     reject_unexpected_parameters,
     required_object_parameter,
     required_str_parameter,
@@ -52,6 +54,8 @@ from mindroom.desktop.protocol import (
     DesktopResponse,
     desktop_observation_mode,
     desktop_settle_ms,
+    desktop_wait_for_timeout_ms,
+    desktop_wait_state,
     event_content,
 )
 from mindroom.desktop.provider import (
@@ -94,6 +98,8 @@ _DEFAULT_FOLLOW_UP_WAIT_BUDGET_MS = 450
 _TREE_REPLY_HEADROOM_SECONDS = 0.5
 _SCREENSHOT_REPLY_HEADROOM_SECONDS = 1.0
 _MAX_HEADROOM_FRACTION = 0.25
+_WAIT_FOR_BACKOFF_SECONDS = (0.05, 0.1, 0.15, 0.25)
+_WAIT_FOR_DEADLINE_EPSILON_SECONDS = 1e-6
 
 
 async def _run_macos_application_events() -> None:
@@ -1150,6 +1156,9 @@ class DesktopBridge:
                 else (("Screen Recording",) if app_id == PRIMARY_SCREEN_APP_ID else ("Accessibility",))
             )
             required = [name for name in needed if name in missing]
+        elif command.action == "wait_for":
+            needed = ("Accessibility", "Screen Recording") if app_id == PRIMARY_SCREEN_APP_ID else ("Accessibility",)
+            required = [name for name in needed if name in missing]
         elif command.action in DESKTOP_CONTROL_ACTIONS and command.action != "launch_app":
             required = [name for name in ("Accessibility",) if name in missing]
         if not required:
@@ -1201,6 +1210,26 @@ class DesktopBridge:
 
             return _Execution(reply(leftmost_fitting(command, 0, len(listed), reply)))
         provider = self._gui_provider_for_action(command, mode=mode)
+        return await self._execute_gui_action(
+            provider,
+            command,
+            controller_key,
+            mode=mode,
+            allow_window_fallback=allow_window_fallback,
+            previous_fingerprint=previous_fingerprint,
+        )
+
+    async def _execute_gui_action(
+        self,
+        provider: DesktopProvider,
+        command: DesktopCommand,
+        controller_key: str,
+        *,
+        mode: DesktopObservationMode,
+        allow_window_fallback: bool = False,
+        previous_fingerprint: str | None = None,
+    ) -> _Execution:
+        parameters = command.parameters
         if command.action == "launch_app":
             reject_unexpected_parameters(parameters, allowed=frozenset({"app"}))
             app_id = required_str_parameter(parameters, "app")
@@ -1223,7 +1252,8 @@ class DesktopBridge:
                 capture_app=state.app_id,
                 capture_state_id=state.state_id,
             )
-
+        if command.action == "wait_for":
+            return await self._execute_wait_for(provider, command, controller_key, mode=mode)
         app_id = required_str_parameter(parameters, "app")
         state_id = required_str_parameter(parameters, "state_id")
         with self._agent_input():
@@ -1241,6 +1271,74 @@ class DesktopBridge:
             {"action": command.action, "action_completed": True},
             follow_up_app=app_id,
             previous_fingerprint=previous_fingerprint,
+        )
+
+    async def _execute_wait_for(
+        self,
+        provider: DesktopProvider,
+        command: DesktopCommand,
+        controller_key: str,
+        *,
+        mode: DesktopObservationMode,
+    ) -> _Execution:
+        parameters = command.parameters
+        reject_unexpected_parameters(
+            parameters,
+            allowed=frozenset({"app", "text", "role", "state", "timeout_ms"}),
+        )
+        app_id = required_str_parameter(parameters, "app")
+        text = optional_str_parameter(parameters, "text")
+        role = optional_str_parameter(parameters, "role")
+        if text is None and role is None:
+            msg = "wait_for requires at least one of text or role."
+            raise DesktopProtocolError(msg)
+        wait_state = desktop_wait_state(parameters.get("state", "present"))
+        timeout_ms = desktop_wait_for_timeout_ms(
+            parameters.get("timeout_ms"),
+            supplied="timeout_ms" in parameters,
+        )
+        absent = wait_state == "absent"
+        started_at = self.monotonic_clock()
+        timeout_seconds = timeout_ms / 1000.0
+        command_deadline = self._poll_deadline_monotonic(command, mode=mode)
+        wait_deadline = min(started_at + timeout_seconds, command_deadline)
+        effective_budget_seconds = min(timeout_seconds, max(0.0, command_deadline - started_at))
+        slept_seconds = 0.0
+        step = 0
+        matched = False
+        while True:
+            poll_deadline = min(wait_deadline, self._poll_deadline_monotonic(command, mode=mode))
+            last_state = await asyncio.to_thread(
+                provider.get_app_state,
+                app_id,
+                include_elements=True,
+                deadline_monotonic=poll_deadline,
+            )
+            if matches_wait_condition(last_state, text=text, role=role, absent=absent):
+                matched = True
+                break
+            if not app_targetable(app_id, self.policy.allowed_app_ids, all_apps=self._live_scope(controller_key)):
+                break
+            now = self.monotonic_clock()
+            remaining = min(
+                wait_deadline - now,
+                self._poll_deadline_monotonic(command, mode=mode) - now,
+                effective_budget_seconds - slept_seconds,
+            )
+            if remaining <= _WAIT_FOR_DEADLINE_EPSILON_SECONDS:
+                break
+            delay = min(_WAIT_FOR_BACKOFF_SECONDS[min(step, len(_WAIT_FOR_BACKOFF_SECONDS) - 1)], remaining)
+            await self.sleep(delay)
+            slept_seconds += delay
+            step += 1
+            if not app_targetable(app_id, self.policy.allowed_app_ids, all_apps=self._live_scope(controller_key)):
+                break
+        elapsed_ms = max(0, round((self.monotonic_clock() - started_at) * 1000))
+        return _Execution(
+            {"action": command.action, "matched": matched, "elapsed_ms": elapsed_ms},
+            observed_state=last_state,
+            capture_app=last_state.app_id,
+            capture_state_id=last_state.state_id,
         )
 
     def _agent_input(self) -> AbstractContextManager[None]:
@@ -1513,6 +1611,8 @@ class DesktopBridge:
                 "action",
                 "action_completed",
                 "action_outcome",
+                "matched",
+                "elapsed_ms",
                 "observation",
                 "follow_up_screenshot",
                 "follow_up_state",
@@ -1556,7 +1656,7 @@ class DesktopBridge:
         mode: DesktopObservationMode = "both",
         controller_key: str = "",
     ) -> DesktopResponse:
-        if command.action == "get_app_state":
+        if command.action in {"get_app_state", "wait_for"}:
             warning = (
                 f"Accessibility state was read, but its app-window screenshot failed: {error} "
                 "The state may now be stale; "

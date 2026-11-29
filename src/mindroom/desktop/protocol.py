@@ -32,6 +32,8 @@ _PAIRING_V1_VERSION = 1
 _MIN_PAIRING_NONCE_CHARS = 16
 MAX_COMMAND_TTL_MS = 120_000
 MAX_SETTLE_MS = 2_000
+DEFAULT_WAIT_FOR_TIMEOUT_MS = 3_000
+MAX_WAIT_FOR_TIMEOUT_MS = 10_000
 MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024
 MAX_SHELL_OUTPUT_BYTES = 10 * 1024 * 1024
 SHELL_OUTPUT_MIME_TYPE = "text/plain"
@@ -48,6 +50,7 @@ type DesktopAction = Literal[
     "list_apps",
     "launch_app",
     "get_app_state",
+    "wait_for",
     "screenshot",
     "click_element",
     "set_value",
@@ -91,7 +94,7 @@ DESKTOP_BROWSER_ACTIONS = frozenset({"browser_observe", "browser_control"})
 DESKTOP_APP_CONTROL_ACTIONS = DESKTOP_CONTROL_ACTIONS - DESKTOP_BROWSER_ACTIONS
 DESKTOP_FILE_ACTIONS = frozenset({"list_folders", "list_directory", "read_file"})
 DESKTOP_SHELL_ACTIONS = frozenset({"run_shell", "check_shell", "kill_shell"})
-DESKTOP_APP_ACTIONS = frozenset({"get_app_state", "screenshot", *DESKTOP_APP_CONTROL_ACTIONS})
+DESKTOP_APP_ACTIONS = frozenset({"get_app_state", "wait_for", "screenshot", *DESKTOP_APP_CONTROL_ACTIONS})
 _DESKTOP_ACTIONS = frozenset(
     {
         "status",
@@ -106,6 +109,7 @@ _DESKTOP_ACTIONS = frozenset(
 
 
 type DesktopObservationMode = Literal["none", "tree", "screenshot", "both"]
+type DesktopWaitState = Literal["present", "absent"]
 type DesktopMediaKind = Literal["screenshot", "output_attachment"]
 
 _MEDIA_MIME_TYPES: dict[DesktopMediaKind, frozenset[str]] = {
@@ -130,7 +134,7 @@ def desktop_observation_mode(action: str, value: object = "both") -> DesktopObse
         msg = "The screenshot action requires a screenshot observation."
         raise DesktopProtocolError(msg)
     if value == "none" and action not in DESKTOP_APP_CONTROL_ACTIONS:
-        msg = "The get_app_state action requires an observation."
+        msg = f"The {action} action requires an observation."
         raise DesktopProtocolError(msg)
     return value
 
@@ -158,6 +162,27 @@ def desktop_settle_ms(
         if value > 0 and mode == "none":
             msg = "Desktop settle_ms cannot be positive when observation is none."
             raise DesktopProtocolError(msg)
+    return value
+
+
+def desktop_wait_state(value: object = "present") -> DesktopWaitState:
+    """Validate the condition polarity for wait_for."""
+    if not isinstance(value, str) or value not in {"present", "absent"}:
+        msg = "Desktop wait_for state must be present or absent."
+        raise DesktopProtocolError(msg)
+    return cast("DesktopWaitState", value)
+
+
+def desktop_wait_for_timeout_ms(value: object = None, *, supplied: bool = False) -> int:
+    """Validate the bounded wait_for timeout in milliseconds."""
+    if value is None:
+        if supplied:
+            msg = f"Desktop timeout_ms must be an integer from 1 to {MAX_WAIT_FOR_TIMEOUT_MS}."
+            raise DesktopProtocolError(msg)
+        return DEFAULT_WAIT_FOR_TIMEOUT_MS
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_WAIT_FOR_TIMEOUT_MS:
+        msg = f"Desktop timeout_ms must be an integer from 1 to {MAX_WAIT_FOR_TIMEOUT_MS}."
+        raise DesktopProtocolError(msg)
     return value
 
 
@@ -783,6 +808,7 @@ def _pairing_status_fields(raw: object, label: str) -> tuple[str, str, bool, str
 
 
 __all__ = [
+    "DEFAULT_WAIT_FOR_TIMEOUT_MS",
     "DESKTOP_APP_ACTIONS",
     "DESKTOP_APP_CONTROL_ACTIONS",
     "DESKTOP_BROWSER_ACTIONS",
@@ -807,6 +833,7 @@ __all__ = [
     "MAX_SCREENSHOT_BYTES",
     "MAX_SETTLE_MS",
     "MAX_SHELL_OUTPUT_BYTES",
+    "MAX_WAIT_FOR_TIMEOUT_MS",
     "MEDIA_MAX_BYTES",
     "SHELL_OUTPUT_MIME_TYPE",
     "DesktopAction",
@@ -824,9 +851,12 @@ __all__ = [
     "DesktopSetupDescriptor",
     "DesktopSetupOffer",
     "DesktopSetupRequest",
+    "DesktopWaitState",
     "EncryptedDesktopMedia",
     "desktop_observation_mode",
     "desktop_pairing_verification",
     "desktop_settle_ms",
+    "desktop_wait_for_timeout_ms",
+    "desktop_wait_state",
     "event_content",
 ]
