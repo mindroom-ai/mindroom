@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import traceback
 from typing import TYPE_CHECKING
 
 import pytest
 
 from mindroom.agent_loop.tools import media_follow_up
-from mindroom.llm.errors import ProviderUnavailable
+from mindroom.llm.errors import QUOTA_EXHAUSTED, AuthenticationFailed, ProviderError, ProviderUnavailable, RateLimited
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message, ModelProvenance
 from mindroom.llm.provider import (
@@ -108,7 +109,11 @@ async def test_a_reply_streams_reasoning_and_text_once_and_preserves_inclusive_i
     assert sent["prompt"] == "Hi!"
 
 
-async def test_out_of_order_external_requests_yield_one_ordered_batch_and_resume_the_same_turn(tmp_path: Path) -> None:
+@pytest.mark.parametrize("scope", [_CONVERSATION, None], ids=["scoped", "unscoped"])
+async def test_out_of_order_external_requests_yield_one_ordered_batch_and_resume_the_same_turn(
+    tmp_path: Path,
+    scope: ToolExecutionIdentity | None,
+) -> None:
     cli = fake_cli(
         tmp_path,
         {
@@ -120,7 +125,7 @@ async def test_out_of_order_external_requests_yield_one_ordered_batch_and_resume
             "final_usage": {"inputTokens": 107, "outputTokens": 7, "cacheReadTokens": 95, "finishReason": "stop"},
         },
     )
-    provider = cli.provider(execution_identity=_CONVERSATION)
+    provider = cli.provider(execution_identity=scope)
     messages = [_SYSTEM, _user("Look up markers a and b.")]
 
     async with asyncio.timeout(10):
@@ -293,3 +298,32 @@ async def test_runtime_crash_interrupts_the_stream_without_idle_or_a_false_compl
     assert not any(isinstance(event, TurnCompleted) for event in events)
     assert len(cli.entries("crash")) == len(cli.entries("spawn")) == len(cli.entries("exit")) == 1
     assert not any(entry["type"] == "session.idle" for entry in cli.entries("event"))
+
+
+@pytest.mark.parametrize(
+    ("code", "diagnostic", "kind", "status", "marker"),
+    [
+        (401, "rejected credential", AuthenticationFailed, 401, None),
+        (-32603, "missing entitlement", AuthenticationFailed, 403, None),
+        (-32603, "rate_limit_error", RateLimited, 429, None),
+        (429, "account quota exceeded", ProviderError, 402, QUOTA_EXHAUSTED),
+        (-32603, "unrecognized RPC failure", ProviderError, None, None),
+    ],
+)
+async def test_rpc_failures_are_typed_without_exposing_cli_diagnostics(
+    tmp_path: Path,
+    code: int,
+    diagnostic: str,
+    kind: type[ProviderError],
+    status: int | None,
+    marker: str | None,
+) -> None:
+    private = "private-diagnostic /private/account/path"
+    cli = fake_cli(tmp_path, send_error={"code": code, "message": f"{diagnostic}: {private}"})
+    async with asyncio.timeout(10):
+        with pytest.raises(kind, match="GitHub Copilot") as raised:
+            await complete(cli.provider(), ModelRequest(messages=[_user("Hello")]))
+
+    assert type(raised.value) is kind
+    assert (raised.value.status_code, raised.value.code) == (status, marker)
+    assert private not in "".join(traceback.format_exception(raised.value))

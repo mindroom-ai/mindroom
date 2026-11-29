@@ -12370,11 +12370,10 @@ depends_on = [
     "mindroom.usage.limit_store",
     "mindroom.token_counting.families",
     "mindroom.token_counting.requests",
-    "mindroom.background_tasks",
     "mindroom.claude_sdk_process",
     "mindroom.logging_config",
     "mindroom.providers.prompt_cache_key",
-    "mindroom.runtime_shutdown",
+    "mindroom.providers.live_sessions",
 ]
 
 [[modules]]
@@ -12429,13 +12428,12 @@ visibility = ["mindroom.providers.github_copilot.adapter"]
 [[modules]]
 path = "mindroom.providers.github_copilot.session"
 depends_on = [
-    "mindroom.background_tasks",
     "mindroom.llm",
     "mindroom.logging_config",
     "mindroom.path_confinement",
     "mindroom.providers.github_copilot.options",
     "mindroom.providers.github_copilot.tool_naming",
-    "mindroom.runtime_shutdown",
+    "mindroom.providers.live_sessions",
 ]
 visibility = ["mindroom.providers.github_copilot.adapter"]
 
@@ -12458,6 +12456,11 @@ depends_on = [
     "mindroom.providers.session_prompt",
 ]
 visibility = ["mindroom.providers.github_copilot.adapter"]
+
+[[modules]]
+path = "mindroom.providers.live_sessions"
+depends_on = ["mindroom.background_tasks", "mindroom.llm", "mindroom.runtime_shutdown"]
+visibility = ["mindroom.providers.claude_code", "mindroom.providers.github_copilot.session"]
 
 [[modules]]
 path = "mindroom.providers.session_prompt"

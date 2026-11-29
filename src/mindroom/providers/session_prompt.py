@@ -6,13 +6,7 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from mindroom.llm.messages import (
-    MEDIA_FOLLOW_UP_TEXT,
-    is_media_follow_up,
-    stable_serialize,
-    system_text,
-    tool_result_view,
-)
+from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, stable_serialize, system_text, tool_result_view
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -166,7 +160,7 @@ def plan_continuation(answer: Answer, tail: Sequence[Message]) -> _Continuation 
     # describing omitted media in the history, rather than folding just the surviving images into the result.
     media = (
         rest[-1]
-        if len(call_ids) == 1 and rest and is_media_follow_up(rest[-1]) and rest[-1].content == MEDIA_FOLLOW_UP_TEXT
+        if len(call_ids) == 1 and rest and rest[-1].role == "user" and rest[-1].content == MEDIA_FOLLOW_UP_TEXT
         else None
     )
     results = rest[:-1] if media is not None else rest

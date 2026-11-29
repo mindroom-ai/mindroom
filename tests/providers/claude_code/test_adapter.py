@@ -637,11 +637,11 @@ async def test_a_process_past_its_time_to_live_is_closed(tmp_path: Path, monkeyp
     await complete(provider, ModelRequest(messages=[user("Hi")]))
     assert len(SESSIONS.resting) == 2
 
-    monkeypatch.setattr(session_module, "_IDLE_TTL_SECONDS", 0.0)
+    monkeypatch.setattr(SESSIONS, "idle_ttl_seconds", 0.0)
     await SESSIONS.close_expired()
     assert [key[2] for key in SESSIONS.resting] == [("toolu_a", "toolu_b")]
 
-    monkeypatch.setattr(session_module, "CLAUDE_CODE_PARKED_TTL_SECONDS", 0.0)
+    monkeypatch.setattr(SESSIONS, "parked_ttl_seconds", 0.0)
     await SESSIONS.close_expired()
     assert SESSIONS.resting == {}
     assert len(cli.events("exit")) == 2
@@ -651,7 +651,7 @@ async def test_a_new_process_past_the_limit_evicts_an_idle_one_before_a_parked_o
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(session_module, "_MAX_PROCESSES", 2)
+    monkeypatch.setattr(SESSIONS, "max_processes", 2)
     cli = fake_cli(tmp_path, {"turns": [_TWO_CALLS]}, {"turns": [text_turn("Idle.")]}, {"turns": [text_turn("New.")]})
     provider = cli.provider(execution_identity=CONVERSATION)
     await complete(provider, ModelRequest(messages=[user("Look up a and b.")], tools=[LOOKUP]))
@@ -663,14 +663,14 @@ async def test_a_new_process_past_the_limit_evicts_an_idle_one_before_a_parked_o
 
     resting = sorted(session.answer.text or "" for session in SESSIONS.resting.values() if session.answer)
     assert resting == ["Looking.", "New."]
-    assert (len(SESSIONS.live), SESSIONS.starting) == (2, 0)
+    assert (len(SESSIONS.live), SESSIONS._slots) == (2, 2)
 
 
 async def test_a_request_past_the_process_limit_fails_as_retryable_instead_of_starting_one_more(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(session_module, "_MAX_PROCESSES", 1)
+    monkeypatch.setattr(SESSIONS, "max_processes", 1)
     cli = fake_cli(tmp_path, {"turns": [text_turn("One.")]})
     provider = cli.provider()
 
@@ -685,7 +685,7 @@ async def test_a_request_past_the_process_limit_fails_as_retryable_instead_of_st
     assert len(refused) == 1
     assert "1 Claude Code processes" in str(refused[0])
     assert len(cli.events("spawn")) == 1
-    assert (SESSIONS.live, SESSIONS.starting) == (set(), 0)
+    assert (SESSIONS.live, SESSIONS._slots) == (set(), 0)
 
 
 async def test_a_system_prompt_is_private_to_the_user_and_gone_once_claude_code_started(tmp_path: Path) -> None:
@@ -789,10 +789,10 @@ async def test_a_request_cancelled_while_claude_code_starts_keeps_its_slot_until
         await request
 
     # The start goes on without the request, and holds its slot until its process is gone.
-    assert (SESSIONS.live, SESSIONS.starting) == (set(), 1)
+    assert (SESSIONS.live, SESSIONS._slots) == (set(), 1)
     released.set()
     await _closed()
-    assert (SESSIONS.live, SESSIONS.starting) == (set(), 0)
+    assert (SESSIONS.live, SESSIONS._slots) == (set(), 0)
     assert len(cli.events("spawn")) == len(cli.events("exit")) == 1
     assert cli.events("user") == []
     assert left_behind(cli) == []
@@ -802,7 +802,7 @@ async def test_a_slot_is_not_free_before_the_process_that_held_it_is_gone(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(session_module, "_MAX_PROCESSES", 1)
+    monkeypatch.setattr(SESSIONS, "max_processes", 1)
     gone = asyncio.Event()
     close = session_module.ClaudeProcess.close
 
@@ -828,7 +828,7 @@ async def test_a_slot_is_not_free_before_the_process_that_held_it_is_gone(
     assert len(cli.events("spawn")) == 1
     gone.set()
     await _closed()
-    assert (SESSIONS.live, SESSIONS.starting) == (set(), 0)
+    assert (SESSIONS.live, SESSIONS._slots) == (set(), 0)
     assert len(cli.events("spawn")) == len(cli.events("exit")) == 2
 
 
@@ -917,7 +917,7 @@ async def test_parent_sdk_settings_are_refused_by_name_before_taking_a_process_s
     name: str,
 ) -> None:
     monkeypatch.setenv(name, "secret-setting-value")
-    monkeypatch.setattr(session_module, "_MAX_PROCESSES", 0)
+    monkeypatch.setattr(SESSIONS, "max_processes", 0)
     cli = fake_cli(tmp_path, {})
 
     with pytest.raises(AuthenticationFailed, match=name) as raised:
@@ -1244,7 +1244,7 @@ async def test_a_process_that_starts_over_holds_the_slot_of_the_one_it_replaces_
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(session_module, "_MAX_PROCESSES", 1)
+    monkeypatch.setattr(SESSIONS, "max_processes", 1)
     turn = [{"tools": [{**call("toolu_a", "a"), "unused": True}]}, {"text": "An answer without the result."}]
     cli = fake_cli(tmp_path, {"turns": [turn]}, {"turns": [text_turn("Rebuilt.")]})
     provider = cli.provider()
@@ -1279,7 +1279,7 @@ async def test_a_process_that_is_gone_gives_its_slot_to_no_other(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(session_module, "_MAX_PROCESSES", 1)
+    monkeypatch.setattr(SESSIONS, "max_processes", 1)
     cli = fake_cli(tmp_path, {"turns": [text_turn("One.")]})
     provider = cli.provider(execution_identity=CONVERSATION)
     await complete(provider, ModelRequest(messages=[user("Hi")]))
@@ -1334,7 +1334,7 @@ async def test_an_answer_that_did_not_take_mindrooms_results_is_discarded_and_th
     how: str,
 ) -> None:
     # The process that starts over takes the slot of the one it replaces, so one slot is enough.
-    monkeypatch.setattr(session_module, "_MAX_PROCESSES", 1)
+    monkeypatch.setattr(SESSIONS, "max_processes", 1)
     gate = tmp_path / "gate"
     turn = [
         {"tools": [{**call("toolu_a", "a"), how: True}], "abandon": how == "abandon"},
@@ -1584,7 +1584,7 @@ async def test_a_conversation_that_starts_over_gives_the_slot_of_its_idle_proces
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(session_module, "_MAX_PROCESSES", 1)
+    monkeypatch.setattr(SESSIONS, "max_processes", 1)
     cli = fake_cli(tmp_path, {"turns": [text_turn("One.")]}, {"turns": [text_turn("Two.")]})
     provider = cli.provider(execution_identity=CONVERSATION)
     await complete(provider, ModelRequest(messages=[user("Hi")]))

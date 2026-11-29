@@ -473,7 +473,7 @@ models:
 Run `copilot login` as the user that runs MindRoom. Install the official SDK with `pip install 'mindroom[github_copilot]'`, or let MindRoom install it on first use if auto-install is enabled.
 MindRoom uses the SDK's cached or downloaded runtime unless `extra_kwargs.cli_path` or `COPILOT_CLI_PATH` points to a compatible executable (in that order).
 
-A model key saved in the dashboard or set as `api_key` or `extra_kwargs.api_key` takes precedence over `COPILOT_GITHUB_TOKEN` (including `_FILE` support), then the host's Copilot login. A signed-in `gh` may work if its token has Copilot access. MindRoom does not read `GH_TOKEN` or `GITHUB_TOKEN` unless configured explicitly, for example with `api_key: ${GH_TOKEN}`.
+A model key saved in the dashboard or set as `api_key` or `extra_kwargs.api_key` takes precedence over `COPILOT_GITHUB_TOKEN` (including `_FILE` support), then the host's Copilot login. A configured token or token file that supplies no usable token fails authentication instead of using the host's login. A signed-in `gh` may work if its token has Copilot access. MindRoom does not read `GH_TOKEN` or `GITHUB_TOKEN` unless configured explicitly, for example with `api_key: ${GH_TOKEN}`.
 
 The route sends text and images. Tools and approvals stay with MindRoom; Copilot's own tools are not available. All requests count against the selected Copilot account's plan.
 `extra_kwargs.reasoning_effort` defaults to the selected model's setting. You can set `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` when the model supports it.

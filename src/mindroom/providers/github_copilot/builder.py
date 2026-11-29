@@ -23,16 +23,32 @@ if TYPE_CHECKING:
 
 __all__ = ["build_provider"]
 
+_VALUE_ENV = "COPILOT_GITHUB_TOKEN"
+_FILE_ENV = f"{_VALUE_ENV}_FILE"
+
 
 def _cli_path(authored: str | None, runtime_paths: RuntimePaths) -> str | None:
-    configured = runtime_paths.first_env_value(("COPILOT_CLI_PATH",)) if not authored else None
-    path = authored or (configured[0] if configured is not None else None)
+    path = authored or runtime_paths.env_value("COPILOT_CLI_PATH")
     if path is None:
         return None
     # The child starts in an empty directory. Resolve relative paths before it changes cwd.
     if "/" not in path and "\\" not in path:
         return str(Path(found).absolute()) if (found := shutil.which(path)) else path
     return str(Path(path).expanduser().absolute())
+
+
+def _configured_token(runtime_paths: RuntimePaths) -> tuple[str | None, str | None]:
+    """Return the resolved token or the name of a configured source that couldn't supply one."""
+    try:
+        if (configured := runtime_paths.first_env_value((_VALUE_ENV,))) is not None:
+            return configured[0], None
+    except (OSError, RuntimeError, ValueError):
+        # Path expansion/resolution can fail before the runtime helper tries to read the file.
+        return None, _FILE_ENV
+    for name in (_FILE_ENV, _VALUE_ENV):
+        if name in runtime_paths.process_env or name in runtime_paths.env_file_values:
+            return None, name
+    return None, None
 
 
 def build_provider(
@@ -49,8 +65,9 @@ def build_provider(
         provider=model_config.provider,
     )
     api_key = own_api_key(model_config)
-    if not api_key and (configured := runtime_paths.first_env_value(("COPILOT_GITHUB_TOKEN",))) is not None:
-        api_key = configured[0]
+    invalid_token_source = None
+    if not api_key:
+        api_key, invalid_token_source = _configured_token(runtime_paths)
 
     ensure_optional_deps(["microsoft-copilot-sdk"], "github_copilot", runtime_paths, auto_install=auto_install)
     with optional_dependency_environment():
@@ -66,6 +83,7 @@ def build_provider(
             prompt_cache=None,
         ),
         settings=replace(settings, api_key=api_key),
+        invalid_token_source=invalid_token_source,
         storage_root=storage_root,
         cli_path=_cli_path(settings.cli_path, runtime_paths),
         scope=None

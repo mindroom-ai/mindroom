@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 
 import pytest
@@ -17,6 +18,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
 from mindroom.providers.credentials import missing_model_api_key_provider
 from mindroom.providers.github_copilot.adapter import GitHubCopilotProvider
+from mindroom.providers.github_copilot.builder import build_provider
 from mindroom.providers.registry import build_model_provider
 from tests.providers.bare_adapter import bare_adapter
 from tests.providers.github_copilot.fake_copilot import MODEL_ID, TOKEN
@@ -28,7 +30,10 @@ if TYPE_CHECKING:
 
 def test_explicit_auth_beats_copilot_env_and_the_login(tmp_path: Path) -> None:
     (tmp_path / ".env").write_text("GH_TOKEN=explicit-test-key\nCOPILOT_GITHUB_TOKEN=env-test-key\n")
-    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        process_env={"COPILOT_GITHUB_TOKEN_FILE": "does-not-exist"},
+    )
     config = Config(
         models={
             "target": ModelConfig(provider="copilot", id=MODEL_ID, extra_kwargs={"api_key": "${GH_TOKEN}"}),
@@ -87,6 +92,86 @@ async def test_missing_explicit_reference_fails_before_the_runtime_gets_a_reques
         await complete(provider, ModelRequest(messages=[Message(role="user", content="Hello")]))
 
     assert not cli.entries()
+
+
+@pytest.mark.parametrize("source", ["process", "dotenv"])
+@pytest.mark.parametrize("problem", ["missing", "unreadable", "empty", "blank", "blank-direct"])
+def test_configured_but_unusable_token_never_falls_back_to_host_login(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    source: str,
+    problem: str,
+) -> None:
+    cli = fake_cli(tmp_path)
+    token_file = tmp_path / "private-token-path"
+    source_name = "COPILOT_GITHUB_TOKEN_FILE"
+    value = token_file.name
+    if problem == "unreadable":
+        token_file.mkdir()  # Reading a directory fails regardless of the test runner's permissions.
+    elif problem in {"empty", "blank"}:
+        token_file.write_text("" if problem == "empty" else " \n\t")
+    elif problem == "blank-direct":
+        source_name, value = "COPILOT_GITHUB_TOKEN", " "
+    if source == "dotenv":
+        (tmp_path / ".env").write_text(f'{source_name}="{value}"\n')
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=cli.storage,
+        process_env={source_name: value} if source == "process" else {},
+    )
+    model = ModelConfig(provider="copilot", id=MODEL_ID, extra_kwargs={"cli_path": str(cli.root / "copilot")})
+    provider = build_provider(model, paths, execution_identity=None, auto_install=False)
+
+    async def check() -> None:
+        with pytest.raises(AuthenticationFailed, match=source_name):
+            await complete(provider, ModelRequest(messages=[Message(role="user", content="Hello")]))
+        with pytest.raises(AuthenticationFailed, match=source_name):
+            await provider.preflight()
+
+    asyncio.run(check())
+    assert _check_providers(Config(models={"target": model}), paths) == (0, 1, 0)
+    output = capsys.readouterr().out
+    assert "could not read a non-empty token" in output
+    assert source_name in output
+    assert token_file.name not in output
+    assert not cli.entries()
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "message"),
+    [
+        ("cli_path", 123, "cli_path must be a non-blank string"),
+        ("cli_path", " ", "cli_path must be a non-blank string"),
+        ("api_key", {"invalid": "private-key-detail"}, "api_key must be a string"),
+    ],
+)
+def test_malformed_settings_fail_validation_and_doctor(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    value: object,
+    message: str,
+) -> None:
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
+    # ModelConfig already rejects a non-string key; exercise the adapter's validation for unchecked copies too.
+    model = ModelConfig(provider="copilot", id=MODEL_ID).model_copy(update={"extra_kwargs": {name: value}})
+    with pytest.raises(ValueError, match=message):
+        build_provider(model, paths, execution_identity=None, auto_install=False)
+
+    assert _check_providers(Config(models={"target": model}), paths) == (0, 1, 0)
+    output = capsys.readouterr().out
+    assert message in output
+    assert "private-key-detail" not in output
+
+
+def test_cli_path_does_not_accept_a_file_indirection(tmp_path: Path) -> None:
+    (tmp_path / "cli-path").write_text("/should/not/be/used")
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        process_env={"COPILOT_CLI_PATH_FILE": "cli-path"},
+    )
+    model = ModelConfig(provider="copilot", id=MODEL_ID)
+    assert build_provider(model, paths, execution_identity=None, auto_install=False).cli_path is None
 
 
 def test_doctor_checks_model_access_with_the_dashboard_credential_and_without_prompts(

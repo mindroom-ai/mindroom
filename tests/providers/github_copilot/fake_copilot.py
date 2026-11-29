@@ -241,6 +241,9 @@ class Runtime:
             case "session.tools.getCurrentMetadata":
                 self.answer(request_id, result={"tools": self.scenario.get("inventory", self.default_inventory)})
             case "session.send":
+                if error := self.scenario.get("send_error"):
+                    self.answer(request_id, error=error["message"], code=error["code"])
+                    return
                 assert params["sessionId"] == self.session_id
                 self.answer(request_id, result={"messageId": str(uuid4())})
                 self.start_turn()

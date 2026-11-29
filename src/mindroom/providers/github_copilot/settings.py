@@ -21,7 +21,13 @@ class GitHubCopilotSettings:
     reasoning_effort: GitHubCopilotEffort | None = None
 
     def __post_init__(self) -> None:
-        """Reject efforts outside the SDK's supported vocabulary."""
+        """Reject malformed credentials, executable paths, and unsupported reasoning efforts."""
+        if self.cli_path is not None and (not isinstance(self.cli_path, str) or not self.cli_path.strip()):
+            msg = "cli_path must be a non-blank string"
+            raise ValueError(msg)
+        if self.api_key is not None and not isinstance(self.api_key, str):
+            msg = "api_key must be a string"
+            raise ValueError(msg)
         efforts = get_args(GitHubCopilotEffort)
         if self.reasoning_effort is not None and self.reasoning_effort not in efforts:
             msg = f"reasoning_effort must be one of {', '.join(efforts)}"

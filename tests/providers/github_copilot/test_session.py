@@ -13,6 +13,7 @@ from copilot._jsonrpc import JsonRpcClient
 
 from mindroom.llm.errors import AuthenticationFailed, ProviderError, ProviderUnavailable
 from mindroom.llm.provider import ToolSpec
+from mindroom.providers import live_sessions
 from mindroom.providers.github_copilot import session
 from mindroom.providers.github_copilot.session import SESSIONS
 
@@ -114,7 +115,7 @@ async def test_evicts_oldest_idle_before_parked_without_evicting_active(
     clients: _Clients,
 ) -> None:
     """Admission waits for the chosen idle predecessor to stop before launching another runtime."""
-    monkeypatch.setattr(session, "_MAX_PROCESSES", 4)
+    monkeypatch.setattr(SESSIONS, "max_processes", 4)
     parked, oldest_idle, newer_idle, active = [await _start(tmp_path) for _ in range(4)]
     with pytest.raises(ProviderUnavailable, match="limit of 4"):
         await _start(tmp_path)
@@ -138,7 +139,7 @@ async def test_idle_and_parked_sessions_have_distinct_expiry(
 ) -> None:
     """Pending tool calls outlive idle answers, but both eventually release their processes."""
     clock = 0.0
-    monkeypatch.setattr(session, "monotonic", lambda: clock)
+    monkeypatch.setattr(live_sessions, "monotonic", lambda: clock)
     idle, parked = await _start(tmp_path), await _start(tmp_path)
     idle_key, parked_key = ("room", "idle", ()), ("room", "parked", ("call",))
     SESSIONS.rest(idle_key, idle)

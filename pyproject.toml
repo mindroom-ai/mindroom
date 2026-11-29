@@ -219,7 +219,7 @@ github = [
   "pygithub>=2.10",
 ]
 github_copilot = [
-  "microsoft-copilot-sdk>=2.0.4,<3",
+  "microsoft-copilot-sdk~=2.0.4",
 ]
 gmail = [
   "google-api-python-client>=2.178",
