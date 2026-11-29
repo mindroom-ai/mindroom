@@ -27,7 +27,7 @@ from mindroom.history.conversation_text import own_thread_message
 from mindroom.history.interrupted_replay import render_stopped_attempt
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.hooks.enrichment import render_transient_context
-from mindroom.judgment.client import JudgmentClient
+from mindroom.judgment.observation import bind_judgment_observer
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.llm.media import File, Image
 from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message, MessageMeta
@@ -40,10 +40,13 @@ from tests.agent_loop.helpers import collect, context, spec
 from tests.conftest import install_model_providers, test_runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids, persist_entity_accounts
+from tests.judgment_helpers import install_judgment_post
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from mindroom.judgment.client import JudgmentClient
+    from mindroom.judgment.observation import JudgmentSummary
     from mindroom.llm.runs import RunRecord
     from tests.fakes.scripted_model import ScriptStep
 
@@ -139,7 +142,7 @@ async def test_typesafe_controls_real_gate_without_model_check(
         posted.append(json.loads(body))
         return _response(score)
 
-    monkeypatch.setattr(JudgmentClient, "_post", post)
+    install_judgment_post(monkeypatch, post)
     model = ScriptedModel([answer("Useful answer"), answer("Useful answer")])
     gate = _gate(tmp_path, key=" \ttest-secret\n")
     messages = [
@@ -152,10 +155,14 @@ async def test_typesafe_controls_real_gate_without_model_check(
         Message(role="user", content="Can anyone explain this?"),
     ]
 
-    for run_id in ("run-1", "run-2"):
-        record = await _reply(model, gate, messages, run_id=run_id)
-        assert (record.content or "") == ("Useful answer" if approved else "")
+    observed: list[JudgmentSummary] = []
+    with bind_judgment_observer(observed.append):
+        for run_id in ("run-1", "run-2"):
+            record = await asyncio.create_task(_reply(model, gate, messages, run_id=run_id))
+            assert (record.content or "") == ("Useful answer" if approved else "")
 
+    [summary] = observed
+    assert (summary.question_id, summary.decision) == ("participation", approved)
     assert gate.approved is approved
     assert len(posted) == 1
     assert posted[0]["questions"]["participation"]["type"] == "noul"
@@ -200,7 +207,7 @@ async def test_typesafe_failure_uses_existing_model_check(
             return _response(model="unexpected-version")
         return _response(0.0)
 
-    monkeypatch.setattr(JudgmentClient, "_post", post)
+    install_judgment_post(monkeypatch, post)
     gate = _gate(tmp_path, key="" if failure == "missing_key" else "test-secret", timeout=0.01)
     content = {
         "redacted": "api_key=secret-value",
@@ -225,7 +232,7 @@ async def test_typesafe_cancellation_does_not_fall_back(tmp_path: Path, monkeypa
     async def post(_self: JudgmentClient, _body: bytes) -> bytes:
         raise asyncio.CancelledError
 
-    monkeypatch.setattr(JudgmentClient, "_post", post)
+    install_judgment_post(monkeypatch, post)
     gate = _gate(tmp_path)
     model = ScriptedModel([answer("Should never be called")])
     with pytest.raises(asyncio.CancelledError):
@@ -246,7 +253,7 @@ async def test_typesafe_drops_prompt_metadata_and_preserves_speaker_identity(
         posted.append(json.loads(body))
         return _response(0.0)
 
-    monkeypatch.setattr(JudgmentClient, "_post", post)
+    install_judgment_post(monkeypatch, post)
     gate = _gate(tmp_path)
     model = ScriptedModel([answer("Should not run")])
     messages = [
@@ -287,7 +294,7 @@ async def test_typesafe_decides_before_any_provider_call(
     async def post(_self: JudgmentClient, _body: bytes) -> bytes:
         return _response(score)
 
-    monkeypatch.setattr(JudgmentClient, "_post", post)
+    install_judgment_post(monkeypatch, post)
     gate = _gate(tmp_path)
     model = ScriptedModel([answer("Useful answer")])
 
@@ -408,7 +415,7 @@ def _decisions(
         posted.append(json.loads(body))
         return _decisions_body(probability)
 
-    monkeypatch.setattr(JudgmentClient, "_post", post)
+    install_judgment_post(monkeypatch, post)
     participation = ParticipationConfig.model_validate(
         {"instructions": "Offer technical help.", "judgment": {"provider": "openai_decisions"}},
     )

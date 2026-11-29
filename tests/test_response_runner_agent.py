@@ -75,7 +75,6 @@ from mindroom.hooks import (
     hook,
 )
 from mindroom.inbound_turn_normalizer import DispatchPayload
-from mindroom.judgment.client import JudgmentClient
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.knowledge.utils import _KnowledgeResolution
 from mindroom.llm.events import ReportedCall, ToolCompleted, ToolStarted
@@ -136,6 +135,7 @@ from tests.conftest import (
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
 from tests.journal_membership_helpers import admit_room_membership
+from tests.judgment_helpers import install_judgment_post
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import (
     attempt_in_place,
@@ -154,6 +154,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
+    from mindroom.judgment.client import JudgmentClient
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.users import AgentMatrixUser
     from mindroom.post_response_effects import ResponseOutcome
@@ -3844,7 +3845,7 @@ class TestAdaptiveResponse(AgentBotTestBase):
                     },
                 ).encode()
 
-            monkeypatch.setattr(JudgmentClient, "_post", post)
+            install_judgment_post(monkeypatch, post)
         elif backend == "llm":
             install_model_providers(monkeypatch, {"judge": judge})
         monkeypatch.setattr("mindroom.response_runner.should_use_streaming", AsyncMock(return_value=streaming))

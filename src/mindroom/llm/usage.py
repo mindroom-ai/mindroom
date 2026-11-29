@@ -1,15 +1,16 @@
 # Adapted from Agno (https://github.com/agno-agi/agno), Copyright 2025-2026 Agno Inc., Apache License 2.0; modified by MindRoom.
 """Token usage and timing metrics, with the dict shapes stored in runs and usage rows.
 
-``to_dict`` omits None, zero integers, and empty containers: the stored shape that ``usage/storage.py`` and the budget
-code read.
+The aggregate metrics' ``to_dict`` omits None, zero integers, and empty containers: the stored shape that
+``usage/storage.py`` and the budget code read.
 """
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, fields, replace
+from sys import float_info
 from time import time
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Literal, Self
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -303,6 +304,70 @@ class RequestUsage:
     model: ModelProvenance | None = None
 
 
+type ProviderCallOutcome = Literal["completed", "failed", "interrupted"]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ProviderCall:
+    """One dispatched provider attempt, with no content or usage carried over from other attempts.
+
+    ``started_at`` is the dispatch time in Unix epoch seconds; durations are in milliseconds. An interrupted
+    attempt can report tokens even without completing; ``tokens=None`` means no usage was reported.
+    """
+
+    provider_attempt_id: str
+    provider: str
+    started_at: float
+    duration_ms: float
+    outcome: ProviderCallOutcome
+    model_name: str | None = None
+    model_id: str | None = None
+    run_id: str | None = None
+    parent_run_id: str | None = None
+    workflow_run_id: str | None = None
+    tokens: TokenCounts | None = None
+    time_to_first_token_ms: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the JSON shape, keeping zero timings and counters and omitting absent fields."""
+        return {key: value for key, value in asdict(self).items() if value is not None}
+
+    @classmethod
+    def from_dict(cls, data: object) -> Self | None:
+        """Read a stored attempt, ignoring unknown fields and skipping malformed attempts."""
+        if not isinstance(data, dict):
+            return None
+        values = _known_fields(cls, data)
+        if (
+            values.get("outcome") not in ("completed", "failed", "interrupted")
+            or any(
+                not isinstance(values.get(name), str) or not values[name]
+                for name in ("provider_attempt_id", "provider")
+            )
+            or any(
+                values.get(name) is not None and not isinstance(values[name], str)
+                for name in ("model_name", "model_id", "run_id", "parent_run_id", "workflow_run_id")
+            )
+        ):
+            return None
+        for name in ("started_at", "duration_ms", "time_to_first_token_ms"):
+            value = values.get(name)
+            if name == "time_to_first_token_ms" and value is None:
+                continue
+            minimum = -float_info.max if name == "started_at" else 0
+            if isinstance(value, bool) or not isinstance(value, int | float) or not minimum <= value <= float_info.max:
+                return None
+            values[name] = float(value)
+        if (tokens := values.get("tokens")) is not None:
+            if not isinstance(tokens, dict):
+                return None
+            counts = _known_fields(TokenCounts, tokens)
+            if any(type(count) is not int or count < 0 for count in counts.values()):
+                return None
+            values["tokens"] = TokenCounts(**counts)
+        return cls(**values)
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class VoiceDuration:
     """The billed duration of a live voice session so far, and whether the session has ended."""
@@ -320,7 +385,8 @@ class HelperUsage:
     ``ModelIdentity.provider``, while other writers store a label of their own, such as the name Mem0's usage is
     priced by (``"OpenAI"``). ``metrics`` sums its requests by model, and ``requests`` lists each request whose
     usage describes it alone: a retried request's usage sums its attempts, so ``metrics`` counts it but ``requests``
-    does not list it. ``voice`` is set for a live voice session, which is billed by duration and lists no requests.
+    does not list it. ``provider_calls`` lists dispatched attempts separately, including failed or interrupted ones.
+    ``voice`` is set for a live voice session, which is billed by duration and lists no requests.
     ``created_at`` defaults to when the value is built, which is when a helper prompt finished; Mem0 dates it by its
     first call, voice transcription by when its request was sent, a helper run by its start, a live voice or realtime
     call by its start, and a compaction summary by when it was stored.
@@ -331,6 +397,7 @@ class HelperUsage:
     provider: str | None
     metrics: RunMetrics
     requests: tuple[RequestUsage, ...] = ()
+    provider_calls: tuple[ProviderCall, ...] = ()
     voice: VoiceDuration | None = None
     created_at: float = field(default_factory=lambda: int(time()))
 
@@ -349,6 +416,8 @@ __all__ = [
     "HelperUsage",
     "MessageMetrics",
     "ModelMetrics",
+    "ProviderCall",
+    "ProviderCallOutcome",
     "RequestUsage",
     "RunMetrics",
     "TokenCounts",

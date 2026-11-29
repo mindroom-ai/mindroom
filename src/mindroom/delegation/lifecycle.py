@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -74,7 +74,7 @@ from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 from mindroom.workers.placements import dedicated_worker_placement
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
     from typing import TypeGuard
 
     import nio
@@ -155,6 +155,16 @@ _CHILD_RUN: ContextVar[ChildRunObservation | None] = ContextVar("delegation_chil
 def running_child_run() -> ChildRunObservation | None:
     """Return the child run running in this context, or None outside one."""
     return _CHILD_RUN.get()
+
+
+@contextmanager
+def detached_child_run_scope() -> Iterator[None]:
+    """Begin an independent library invocation without the caller's delegation ancestry."""
+    token = _CHILD_RUN.set(None)
+    try:
+        yield
+    finally:
+        _CHILD_RUN.reset(token)
 
 
 def running_child_id() -> str | None:

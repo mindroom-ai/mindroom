@@ -2432,19 +2432,21 @@ def create_agent(
     )
     if agent_mode == "minimal":
         # The roster names each toolkit by the registered tool the agent CLI reaches it under.
-        # A persona's or narrowed build's roster names the toolkits it actually built, deferred ones it named included.
-        roster = (
-            list(
-                dict.fromkeys(
-                    [
-                        *agent_tools.toolkit_names(agent_tools.candidates()),
-                        *tool_assembly.local_tool_names,
-                        *tool_assembly.worker_routed_tool_names,
-                    ],
-                ),
-            )
-            if persona is None and tool_names is None
-            else [*tool_assembly.local_tool_names, *tool_assembly.worker_routed_tool_names]
+        # Headless and narrowed builds list only the assembled toolkits, not configured room-only tools.
+        roster = list(
+            dict.fromkeys(
+                [
+                    *(
+                        agent_tools.toolkit_names(agent_tools.candidates())
+                        if persona is None
+                        and tool_names is None
+                        and (execution_identity is None or execution_identity.channel != "headless")
+                        else ()
+                    ),
+                    *tool_assembly.local_tool_names,
+                    *tool_assembly.worker_routed_tool_names,
+                ],
+            ),
         )
         if any(entry.is_tool_output_lookup for entry in tool_assembly.entries) and READ_TOOL_OUTPUT_NAME not in roster:
             roster.append(READ_TOOL_OUTPUT_NAME)

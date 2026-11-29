@@ -39,7 +39,7 @@ from mindroom.constants import (
 from mindroom.delegation.cost import receipts_metadata, stored_receipts, subagent_cost_metadata
 from mindroom.history.types import HistoryScope, ScopeSummary, history_scope_state_from_metadata, owner_scope
 from mindroom.llm.messages import Message, ModelProvenance
-from mindroom.llm.runs import RunStatus, TeamRunRecord, ToolExecution
+from mindroom.llm.runs import RunStatus, TeamRunRecord, ToolExecution, provider_calls_from_dicts
 from mindroom.llm.usage import HelperUsage, RequestUsage, RunMetrics
 from mindroom.session_storage.codec import RunColumns, decode_json, run_columns, run_kind, run_record
 from mindroom.session_storage.lanes import run_session_storage_operation
@@ -60,7 +60,7 @@ if TYPE_CHECKING:
 
     from mindroom.llm.provider import ModelIdentity
     from mindroom.llm.runs import AnyRunRecord, RunRecord
-    from mindroom.llm.usage import MessageMetrics
+    from mindroom.llm.usage import MessageMetrics, ProviderCall
     from mindroom.session_storage.types import SessionKind
     from mindroom.usage.storage import IndependentUsageKind
 
@@ -450,6 +450,35 @@ class ConversationStore:
         with self.transaction(write=False) as connection:
             return next(iter(_read_runs(connection, self.names, "run.run_id = ?", (run_id,))), None)
 
+    def run_provider_calls(
+        self,
+        session_id: str,
+        run_ids: Sequence[str],
+        *,
+        include_members: bool,
+    ) -> tuple[ProviderCall, ...]:
+        """Read the named runs' attempts in run order, even if only their usage snapshots survive."""
+        by_run: dict[str, list[ProviderCall]] = {run_id: [] for run_id in run_ids}
+        # A team member's usage is stored separately, naming its root in its snapshot.
+        owner = (
+            "CASE WHEN json_valid(usage_data) THEN COALESCE(json_extract(usage_data, '$.parent_run_id'), run_id) END"
+            if include_members
+            else "run_id"
+        )
+        with self.transaction(write=False) as connection:
+            rows = connection.execute(
+                f"SELECT {owner}, usage_data FROM {quote_identifier(self.names.usage)} WHERE session_id = ? "  # noqa: S608
+                f"AND {owner} IN (SELECT value FROM json_each(?)) ORDER BY id",
+                (session_id, json.dumps(run_ids)),
+            )
+            for run_id, raw in rows:
+                if calls := provider_calls_from_dicts((decoded_mapping(raw) or {}).get("provider_calls")):
+                    by_run[run_id].extend(calls)
+        if include_members:
+            for calls in by_run.values():
+                calls.sort(key=lambda call: call.started_at)
+        return tuple(call for calls in by_run.values() for call in calls)
+
     def list_runs(self, session_id: str) -> list[AnyRunRecord]:
         """Return every stored run of the session, member runs included, in ``seq`` order, each in its replay view."""
         with self.transaction(write=False) as connection:
@@ -568,8 +597,9 @@ def save_compaction_usage(
     model: ModelIdentity,
     usage: MessageMetrics,
     initial_session: ConversationSession | None,
+    provider_calls: tuple[ProviderCall, ...] = (),
 ) -> None:
-    """Persist one summary response's returned counters, with the model that answered it, apart from the conversation."""
+    """Persist one summary usage entry and its optional provider attempts, apart from the conversation."""
     created_at = time()
     summary = HelperUsage(
         run_id=str(uuid4()),
@@ -577,13 +607,12 @@ def save_compaction_usage(
         provider=model.provider,
         metrics=RunMetrics(tokens=usage.tokens),
         requests=(
-            RequestUsage(
-                created_at=created_at,
-                metrics=usage,
-                model=ModelProvenance(model_id=model.id, provider=model.provider),
-            ),
+            (RequestUsage(created_at=created_at, metrics=usage, model=ModelProvenance(model.id, model.provider)),)
+            if usage.reported
+            else ()
         ),
         created_at=created_at,
+        provider_calls=provider_calls,
     )
     store.save_independent_usage(
         session_id=session_id,
@@ -666,6 +695,7 @@ class _StoredRow(NamedTuple):
     seq: int
     created_at: int
     metadata: str | None
+    interrupted_record: str | None
 
 
 def _mirror(session: ConversationSession, saved: _Saved) -> None:
@@ -966,9 +996,9 @@ def _write_run(
     rows = {
         row[0]: _StoredRow(*row[1:])
         for row in connection.execute(
-            f"SELECT run_id, parent_run_id, status, seq, created_at, metadata FROM {quote_identifier(names.log_runs)} "  # noqa: S608
-            "WHERE session_id = ? AND run_id IN (?, ?)",
-            (session_id, run_id, parent_run_id),
+            "SELECT run_id, parent_run_id, status, seq, created_at, metadata, CASE WHEN ? THEN record END "  # noqa: S608
+            f"FROM {quote_identifier(names.log_runs)} WHERE session_id = ? AND run_id IN (?, ?)",
+            (interrupted, session_id, run_id, parent_run_id),
         )
     }
     stored, team_run = rows.get(run_id), rows.get(parent_run_id)
@@ -985,6 +1015,9 @@ def _write_run(
         # A top-level run saved visible over its paused, cancelled, or errored row finished after the turns it awaited.
         moved = parent_run_id is None and stored.status in _NON_VISIBLE and data["status"] not in _NON_VISIBLE
         created_at, seq = stored.created_at, _next_seq(connection, names) if moved else stored.seq
+        # An interrupted replay replaces the presentation, not the same run's provider attempts.
+        calls = (decoded_mapping(stored.interrupted_record) or {}).get("provider_calls")
+        data = {"provider_calls": calls, **data} if calls else data
     # Every save of a run stores what its turn's subagents cost so far: the record's, its stored row's, the context's.
     kept = decoded_mapping(stored.metadata) if stored is not None else None
     if cost := subagent_cost_metadata(data.get("metadata"), kept):

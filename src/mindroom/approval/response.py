@@ -248,6 +248,7 @@ async def _publish_cards(
             response_event_id=continuation.response_event_id,
             tool_call_id=call.tool_call_id,
             tool_name=call.tool_name,
+            toolkit_name=call.toolkit_name,
             arguments=deepcopy(dict(tool.tool_args or {})),
             room_id=target.room_id,
             requester_id=continuation.requester_id,

@@ -186,25 +186,56 @@ def test_a_model_choice_naming_no_configured_model_fails_the_config_load(
         validate_config_with_runtime({"models": {"default": {"provider": "openai", "id": "d"}}, **raw}, paths)
 
 
-def test_the_budget_swaps_the_model_a_turn_runs_and_keeps_the_one_it_asked_for(tmp_path: Path) -> None:
-    """An over-budget requester runs the fallback; the turn keeps its requested model for the next budget check."""
+@pytest.mark.parametrize(
+    ("monthly_limit_usd", "fallback_window", "model_name", "context_window"),
+    [
+        pytest.param(0, 500, "fb", 500, id="fallback-window"),
+        pytest.param(0, None, "fb", None, id="no-fallback-window"),
+        pytest.param(1, 500, "m1", 77, id="under-budget"),
+    ],
+)
+def test_the_budget_uses_the_running_models_window_when_swapped(
+    tmp_path: Path,
+    monthly_limit_usd: int,
+    fallback_window: int | None,
+    model_name: str,
+    context_window: int | None,
+) -> None:
+    """Only a budget swap replaces the planned window; the turn always keeps its requested model."""
     config = _config(tmp_path)
+    config.budgets = BudgetsConfig(fallback_model="fb", monthly_limit_usd=monthly_limit_usd)
+    config.models["fb"].context_window = fallback_window
     budget = TurnBudget(monitor=None, requester_id=_ALICE)
-    assert resolve_turn_model(config, runtime_paths_for(config), ModelScope(entity="a"), budget) == TurnModel(
-        model_name="fb",
+    scope = ModelScope(entity="a", explicit_context_window=77)
+    assert resolve_turn_model(config, runtime_paths_for(config), scope, budget) == TurnModel(
+        model_name=model_name,
         requested_model_name="m1",
-        context_window=None,
+        context_window=context_window,
         overridden=False,
     )
 
 
-def test_an_openai_team_turn_budgets_the_team_and_each_member_separately(tmp_path: Path) -> None:
-    """Without a room or thread the team and each member run their authored models under the requester's budget."""
+@pytest.mark.parametrize(
+    ("explicit", "expected", "fallback_from"),
+    [
+        pytest.param(None, TeamTurnModelSelection("mt", {"a": "fb", "b": "m2"}), None, id="member-only-swap"),
+        pytest.param("m1", TeamTurnModelSelection("fb", {"a": "fb", "b": "fb"}), "m1", id="team-swap"),
+    ],
+)
+def test_an_openai_team_turn_budgets_the_team_and_each_member_separately(
+    tmp_path: Path,
+    explicit: str | None,
+    expected: TeamTurnModelSelection,
+    fallback_from: str | None,
+) -> None:
+    """Team fallback metadata only records a swap of the team's own requested model."""
     config = _config(tmp_path)
-    assert resolve_team_turn_models(
+    selection = resolve_team_turn_models(
         config,
         runtime_paths_for(config),
-        ModelScope(entity="crew"),
+        ModelScope(entity="crew", explicit=explicit),
         ["a", "b"],
         TurnBudget(monitor=None, requester_id=_ALICE),
-    ) == TeamTurnModelSelection(team_model_name="mt", member_model_names={"a": "fb", "b": "m2"})
+    )
+    assert selection == expected
+    assert selection.budget_fallback_from == fallback_from

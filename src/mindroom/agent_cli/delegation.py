@@ -13,7 +13,6 @@ from mindroom.delegation.state import DELEGATION_FUNCTIONS
 from mindroom.event_journal import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.llm.runs import RunStatus
 from mindroom.response_turn import PausedAttempt, paused_attempt_from_response
-from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
 
 if TYPE_CHECKING:
@@ -79,10 +78,10 @@ async def advance_cli_delegation(
     ):
         msg = "CLI external call is not owned by the delegate toolkit"
         raise ValueError(msg)
-    config = context.current_config
+    config = context.current_config if context is not None else catalog.config
     state, previous, _parent_decisions = prepare_delegation_state(
         response,
-        agent_name=context.agent_name,
+        agent_name=catalog.agent_name,
         config=config,
         approval_calls=approval_calls,
     )
@@ -94,18 +93,18 @@ async def advance_cli_delegation(
 
     # Same mutation/authorization owner as ordinary prepared dispatch. The parent never resumes, and no hidden
     # requirement enters its provider history.
-    with tool_runtime_context(context):
+    with catalog.tool_scope():
         result = await advance_delegation_call(
             requirement,
             response=response,
             state=state,
             previous_state=previous,
             persist=persist,
-            agent_name=context.agent_name,
+            agent_name=catalog.agent_name,
             run_child=run_child,
             config=config,
-            runtime_paths=context.runtime_paths,
-            execution_identity=context.execution_identity,
+            runtime_paths=catalog.runtime_paths,
+            execution_identity=catalog.effective_execution_identity,
             delegation_depth=delegation_depth,
             refresh_scheduler=refresh_scheduler,
             approval_calls=approval_calls,
@@ -118,7 +117,7 @@ async def advance_cli_delegation(
     view.status = RunStatus.paused
     paused = paused_attempt_from_response(
         view,
-        toolkit_owners={(context.agent_name, binding.key.function): binding.approval_toolkit},
+        toolkit_owners={(catalog.agent_name, binding.key.function): binding.approval_toolkit},
     )
     if paused is None:
         msg = "Delegated child paused without supported exact approval requirements"

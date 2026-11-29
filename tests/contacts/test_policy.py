@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import MagicMock
 
 import pytest
@@ -20,14 +21,24 @@ from mindroom.contacts.policy import (
 )
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide
 from mindroom.entity_resolution import current_entity_id
-from mindroom.hooks import EVENT_CONTACT_BEFORE_SEND, ContactBeforeSendContext, HookBindings, HookRegistry, hook
-from mindroom.judgment.client import JudgmentClient
+from mindroom.hooks import (
+    EVENT_CONTACT_BEFORE_SEND,
+    EVENT_JUDGMENT_COMPLETED,
+    ContactBeforeSendContext,
+    HookBindings,
+    HookRegistry,
+    JudgmentCompletedContext,
+    build_hook_message_sender,
+    hook,
+)
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.message_target import MessageTarget
+from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     install_model_providers,
     make_conversation_reader_mock,
+    make_matrix_client_mock,
     make_relation_lookup,
     make_visible_message,
     serve_conversation_reader,
@@ -35,6 +46,7 @@ from tests.conftest import (
 )
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
+from tests.judgment_helpers import install_judgment_post
 from tests.test_tool_hooks import _plugin
 
 if TYPE_CHECKING:
@@ -42,6 +54,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.judgment.client import JudgmentClient
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 ALICE = "@alice:localhost"
@@ -445,6 +458,44 @@ async def test_judge_true_sends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["agent", "room"])
+async def test_cross_room_judgment_observer_cannot_send(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scope: Literal["agent", "room"],
+) -> None:
+    """A contact judgment uses the destination scope but cannot post there after refusing the original message."""
+    config, paths = _config(tmp_path, judgment=LLM_JUDGE)
+    _judge_model(monkeypatch, '{"decision": false}')
+    observed: asyncio.Queue[tuple[JudgmentCompletedContext, str | None]] = asyncio.Queue()
+
+    @hook(EVENT_JUDGMENT_COMPLETED, scope=scope, agents=["mind_alice"] if scope == "agent" else None, rooms=[ROOM])
+    async def collect(context: JudgmentCompletedContext) -> None:
+        assert context.room_id is not None
+        assert get_tool_runtime_context() is None
+        observed.put_nowait((context, await context.send_message(context.room_id, "Judgment observer notice")))
+
+    context = _tool_context(config, paths, collect)
+    client = make_matrix_client_mock()
+    sender = build_hook_message_sender(client, config, paths, conversation_reader=context.conversation_reader)
+    context = replace(
+        context,
+        client=client,
+        target=MessageTarget.resolve(room_id="!personal:localhost", thread_id=None, reply_to_event_id="$source"),
+        hooks=replace(context.hooks, message_sender=sender),
+    )
+    with tool_runtime_context(context):
+        verdict = await _check(context, text="The budget is 500.")
+
+    assert verdict.action == "revise"
+    completed, sent = await asyncio.wait_for(observed.get(), 1)
+    assert (completed.agent_name, completed.room_id, completed.thread_id) == ("mind_alice", ROOM, "$thread")
+    assert completed.summary.question_id == _CONTACT_RULES_QUESTION_ID
+    assert sent is None
+    client.room_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_judge_false_revises_with_rules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A text that may break a rule goes back to the agent with its owner's name and the rules."""
     config, paths = _config(tmp_path, judgment=LLM_JUDGE)
@@ -524,7 +575,7 @@ async def test_probability_judge_threshold_is_applied_once(
             },
         ).encode()
 
-    monkeypatch.setattr(JudgmentClient, "_post", post)
+    install_judgment_post(monkeypatch, post)
 
     verdict = await _check(_tool_context(config, paths))
 

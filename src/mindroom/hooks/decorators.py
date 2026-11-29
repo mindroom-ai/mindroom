@@ -6,7 +6,14 @@ import inspect
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
-from .types import EVENT_AGENT_STARTED, SERVICE_SCOPE_EVENTS, HookCallback, HookScope, validate_event_name
+from .types import (
+    EVENT_AGENT_STARTED,
+    EVENT_JUDGMENT_COMPLETED,
+    SERVICE_SCOPE_EVENTS,
+    HookCallback,
+    HookScope,
+    validate_event_name,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -39,10 +46,13 @@ def hook(
     agents: Iterable[str] | None = None,
     rooms: Iterable[str] | None = None,
     required: bool = False,
-    scope: HookScope = "agent",
+    scope: HookScope = None,
 ) -> Callable[[HookCallback], HookCallback]:
     """Annotate an async function as a MindRoom hook; ``scope`` is how often it runs, as docs/hooks.md says."""
     event_name = validate_event_name(event)
+    # Judgments can be emitted outside a room or agent; omitted scope observes those too.
+    if scope is None and event_name != EVENT_JUDGMENT_COMPLETED:
+        scope = "agent"
     if required and event_name != EVENT_AGENT_STARTED:
         msg = "required hooks are only supported for agent:started"
         raise ValueError(msg)
@@ -51,7 +61,7 @@ def hook(
     if scope == "service" and event_name not in SERVICE_SCOPE_EVENTS:
         msg = "scope='service' is only supported for bot:ready and config:reloaded"
         raise ValueError(msg)
-    if scope != "agent" and normalized_agents:
+    if scope not in (None, "agent") and normalized_agents:
         msg = f"scope={scope!r} hooks run once for all agents and cannot filter by agents"
         raise ValueError(msg)
 

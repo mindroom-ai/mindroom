@@ -8,6 +8,7 @@ from dataclasses import replace
 import pytest
 
 from mindroom.desktop.protocol import (
+    BATCH_STEP_ACTIONS,
     DEFAULT_WAIT_FOR_TIMEOUT_MS,
     DESKTOP_APP_ACTIONS,
     DESKTOP_APP_CONTROL_ACTIONS,
@@ -18,11 +19,15 @@ from mindroom.desktop.protocol import (
     DESKTOP_PAIRING_CONFIRMED_EVENT_TYPE,
     DESKTOP_SETUP_OFFER_EVENT_TYPE,
     DESKTOP_SETUP_REQUEST_EVENT_TYPE,
+    MAX_BATCH_STEP_WAIT_MS,
+    MAX_BATCH_STEPS,
+    MAX_BATCH_TOTAL_WAIT_MS,
     MAX_COMMAND_TTL_MS,
     MAX_SETTLE_MS,
     MAX_SHELL_OUTPUT_BYTES,
     MAX_WAIT_FOR_TIMEOUT_MS,
     SHELL_OUTPUT_MIME_TYPE,
+    DesktopAppStateOptions,
     DesktopCommand,
     DesktopDisconnectConfirmed,
     DesktopDisconnectRequest,
@@ -36,11 +41,15 @@ from mindroom.desktop.protocol import (
     DesktopSetupOffer,
     DesktopSetupRequest,
     EncryptedDesktopMedia,
+    desktop_app_state_options,
+    desktop_full_state,
     desktop_observation_mode,
     desktop_pairing_verification,
     desktop_settle_ms,
     desktop_wait_for_timeout_ms,
     desktop_wait_state,
+    desktop_window_id,
+    validate_batch_steps,
 )
 
 
@@ -505,3 +514,163 @@ def test_wait_for_protocol_classification_and_parameter_validators() -> None:
     for bad_timeout in (None, True, False, 0, -5, MAX_WAIT_FOR_TIMEOUT_MS + 1, "1000"):
         with pytest.raises(DesktopProtocolError, match=f"integer from 1 to {MAX_WAIT_FOR_TIMEOUT_MS}"):
             desktop_wait_for_timeout_ms(bad_timeout, supplied=True)
+
+
+def test_window_id_protocol_validation() -> None:
+    """window_id is accepted only as a positive 32-bit integer on get_app_state, wait_for, and screenshot."""
+    assert desktop_window_id("get_app_state", None, supplied=False) is None
+    assert desktop_window_id("get_app_state", 1, supplied=True) == 1
+    assert desktop_window_id("wait_for", 42, supplied=True) == 42
+    assert desktop_window_id("screenshot", 0xFFFFFFFF, supplied=True) == 0xFFFFFFFF
+
+    for action, value, supplied, pattern in (
+        ("get_app_state", None, True, "positive integer"),
+        ("get_app_state", 0, True, "positive integer"),
+        ("get_app_state", -5, True, "positive integer"),
+        ("get_app_state", True, True, "positive integer"),
+        ("get_app_state", 0x100000000, True, "positive integer"),
+        ("get_app_state", "42", True, "positive integer"),
+        ("wait_for", 0, True, "positive integer"),
+        ("click", 42, True, "only supported for get_app_state, wait_for, and screenshot"),
+        ("status", 42, True, "only supported for get_app_state, wait_for, and screenshot"),
+        ("list_folders", 42, True, "only supported for get_app_state, wait_for, and screenshot"),
+    ):
+        with pytest.raises(DesktopProtocolError, match=pattern):
+            desktop_window_id(action, value, supplied=supplied)
+
+
+def test_app_state_filter_options_validation() -> None:
+    """get_app_state filter options validate types, bounds, action scope, and tree observation mode."""
+    assert desktop_app_state_options("get_app_state", {}) == DesktopAppStateOptions()
+    options = desktop_app_state_options(
+        "get_app_state",
+        {"interactive_only": True, "query": "Save", "root_ref": "a1b2c3d4", "include_bounds": True},
+        mode="tree",
+    )
+    assert options == DesktopAppStateOptions(
+        interactive_only=True,
+        query="Save",
+        root_ref="a1b2c3d4",
+        include_bounds=True,
+    )
+    assert options.is_filtered is True
+    assert desktop_app_state_options("get_app_state", {"include_bounds": True}).is_filtered is False
+    assert desktop_app_state_options("screenshot", {}) == DesktopAppStateOptions()
+
+    for action, params, mode, pattern in (
+        ("screenshot", {"interactive_only": True}, "screenshot", "Unexpected desktop parameters"),
+        ("click_element", {"query": "Save"}, "both", "Unexpected desktop parameters"),
+        ("get_app_state", {"interactive_only": "yes"}, "both", "interactive_only must be a boolean"),
+        ("get_app_state", {"include_bounds": 1}, "both", "include_bounds must be a boolean"),
+        ("get_app_state", {"query": ""}, "both", "query must be a non-empty string"),
+        ("get_app_state", {"query": "   "}, "both", "query must be a non-empty string"),
+        ("get_app_state", {"query": "q" * 257}, "both", "query must not exceed 256"),
+        ("get_app_state", {"root_ref": ""}, "both", "root_ref must be a non-empty string"),
+        ("get_app_state", {"root_ref": 123}, "both", "root_ref must be a non-empty string"),
+        ("get_app_state", {"interactive_only": True}, "screenshot", "require a tree observation"),
+        ("get_app_state", {"query": "Save"}, "screenshot", "require a tree observation"),
+        ("get_app_state", {"root_ref": "a1b2c3d4"}, "screenshot", "require a tree observation"),
+        ("get_app_state", {"include_bounds": True}, "screenshot", "require a tree observation"),
+    ):
+        with pytest.raises(DesktopProtocolError, match=pattern):
+            desktop_app_state_options(action, params, mode=mode)
+
+
+def test_full_state_validation() -> None:
+    """full_state accepts booleans on get_app_state and rejects non-booleans or other actions."""
+    assert desktop_full_state("get_app_state", False, supplied=False) is False
+    assert desktop_full_state("get_app_state", False, supplied=True) is False
+    assert desktop_full_state("get_app_state", True, supplied=True) is True
+    assert desktop_full_state("screenshot", False, supplied=False) is False
+
+    for action, value, supplied, pattern in (
+        ("get_app_state", "true", True, "must be a boolean"),
+        ("get_app_state", 1, True, "must be a boolean"),
+        ("screenshot", True, True, "requires the get_app_state action"),
+        ("screenshot", False, True, "requires the get_app_state action"),
+        ("list_apps", True, True, "requires the get_app_state action"),
+        ("click", True, True, "requires the get_app_state action"),
+    ):
+        with pytest.raises(DesktopProtocolError, match=pattern):
+            desktop_full_state(action, value, supplied=supplied)
+
+
+def test_validate_batch_steps_normalizes_valid_steps_and_enforces_limits() -> None:
+    """Every allowed batch step validates and defaults cleanly; disallowed actions, keys, and waits fail closed."""
+    assert "batch" not in BATCH_STEP_ACTIONS
+    assert "launch_app" not in BATCH_STEP_ACTIONS
+    normalized = validate_batch_steps(
+        [
+            {"action": "click_element", "element_ref": "ref-0"},
+            {"action": "set_value", "element_index": 1, "value": ""},
+            {"action": "scroll_element", "element_ref": "ref-1", "direction": "down"},
+            {"action": "perform_action", "element_index": 0, "action_name": "AXPress"},
+            {"action": "click", "x": 10, "y": 20},
+            {"action": "double_click", "x": 10, "y": 20, "button": "right"},
+            {"action": "hover", "x": 50, "y": 60},
+            {"action": "drag", "start_x": 1, "start_y": 2, "end_x": 3, "end_y": 4},
+            {"action": "type_text", "text": "hello"},
+            {"action": "keypress", "element_ref": "ref-1", "keys": ["Return"]},
+        ],
+        settle_ms=1_000,
+    )
+    assert len(normalized) == MAX_BATCH_STEPS
+    assert normalized[2]["pages"] == 1
+    assert normalized[4]["button"] == "left"
+    assert normalized[7]["duration_ms"] == 500
+    assert normalized[9] == {"action": "keypress", "element_ref": "ref-1", "keys": ["return"]}
+
+    with_waits = validate_batch_steps(
+        [
+            {"action": "wait", "ms": MAX_BATCH_STEP_WAIT_MS},
+            {"action": "scroll", "direction": "up", "x": 5, "y": 6},
+            {"action": "wait", "ms": 500},
+        ],
+        settle_ms=500,
+    )
+    assert with_waits[1] == {"action": "scroll", "direction": "up", "pages": 1, "x": 5, "y": 6}
+
+    for bad_steps, settle_ms, pattern in (
+        ([], 0, "1 to 10"),
+        ("not-a-list", 0, "1 to 10"),
+        ([{"action": "wait", "ms": 1}] * (MAX_BATCH_STEPS + 1), 0, "1 to 10"),
+        ([{"action": "batch", "steps": []}], 0, "Unsupported batch step 0"),
+        ([{"action": "launch_app"}], 0, "Unsupported batch step 0"),
+        ([{"action": "run_shell"}], 0, "Unsupported batch step 0"),
+        ([{"action": "browser_control"}], 0, "Unsupported batch step 0"),
+        ([{"action": "get_app_state"}], 0, "Unsupported batch step 0"),
+        ([{"action": "wait", "ms": 0}], 0, "between 1 and 2000"),
+        ([{"action": "wait", "ms": True}], 0, "between 1 and 2000"),
+        ([{"action": "wait", "ms": MAX_BATCH_STEP_WAIT_MS + 1}], 0, "between 1 and 2000"),
+        ([{"action": "wait", "ms": 100, "state_id": "s1"}], 0, "Unexpected parameters"),
+        ([{"action": "click_element", "element_index": 0, "app": "com.other"}], 0, "Unexpected parameters"),
+        ([{"action": "click_element"}], 0, "element_ref or element_index"),
+        ([{"action": "keypress", "keys": ["command", "q"]}], 0, "not allowed"),
+        ([{"action": "type_text", "text": "line1\nline2"}], 0, "control characters"),
+        ([{"action": "scroll", "direction": "down", "x": 10}], 0, "supplied together"),
+        (
+            [{"action": "wait", "ms": 2_000}, {"action": "wait", "ms": 1_001}],
+            0,
+            f"exceed {MAX_BATCH_TOTAL_WAIT_MS}ms",
+        ),
+        (
+            [{"action": "wait", "ms": 2_000}],
+            1_001,
+            f"exceed {MAX_BATCH_TOTAL_WAIT_MS}ms",
+        ),
+        (
+            [
+                {"action": "drag", "start_x": 0, "start_y": 0, "end_x": 10, "end_y": 10, "duration_ms": 2_000},
+                {"action": "drag", "start_x": 0, "start_y": 0, "end_x": 10, "end_y": 10, "duration_ms": 1_001},
+            ],
+            0,
+            f"exceed {MAX_BATCH_TOTAL_WAIT_MS}ms",
+        ),
+        (
+            [{"action": "drag", "start_x": 0, "start_y": 0, "end_x": 10, "end_y": 10}, {"action": "wait", "ms": 2_000}],
+            501,
+            f"exceed {MAX_BATCH_TOTAL_WAIT_MS}ms",
+        ),
+    ):
+        with pytest.raises(DesktopProtocolError, match=pattern):
+            validate_batch_steps(bad_steps, settle_ms=settle_ms)

@@ -15,7 +15,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from mindroom.session_storage.schema import quote_identifier
-from mindroom.usage.stats_storage import UsageStorageSource, iter_usage_storage_rows
+from mindroom.usage.stats_storage import UsageRunNode, UsageStorageSource, iter_usage_storage_rows
 from mindroom.usage.storage import SYSTEM_USAGE_ENTITY
 from tests.storage_oracle.observe import observe
 
@@ -31,7 +31,11 @@ type _UsageScope = Literal["shared_agent", "team", "system"]
 
 def _plain(value: object) -> object:
     if is_dataclass(value) and not isinstance(value, type):
-        return {field.name: _plain(getattr(value, field.name)) for field in fields(value) if field.name != "source"}
+        excluded = {"source"}
+        # The release-era projection had no attempt detail when the ledger does not provide it.
+        if isinstance(value, UsageRunNode) and value.provider_calls is None:
+            excluded.add("provider_calls")
+        return {field.name: _plain(getattr(value, field.name)) for field in fields(value) if field.name not in excluded}
     if isinstance(value, dict | MappingProxyType):
         return {str(key): _plain(item) for key, item in value.items()}
     if isinstance(value, list | tuple):

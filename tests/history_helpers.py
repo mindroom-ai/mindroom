@@ -93,12 +93,13 @@ from tests.fakes.summary_model import summary_model
 from tests.fakes.token_counter import fake_token_counter, quarter_tokens
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Callable
 
     import pytest
 
     from mindroom.history.request_messages import TurnMessages
     from mindroom.history.session_runs import DueConversation
+    from mindroom.history.summary_call import SummaryUsageRecorder
     from mindroom.history.types import ScopeSummary
     from mindroom.llm.provider import ModelProvider
     from mindroom.llm.runs import AnyRunRecord
@@ -209,7 +210,7 @@ def _summarizer(
     timeout_seconds: float = DEFAULT_COMPACTION_TIMEOUT_SECONDS,
     session_id: str = "session-1",
     scope: HistoryScope | None = None,
-    on_usage: Callable[[ModelIdentity, MessageMetrics], Awaitable[None]] | None = None,
+    on_usage: SummaryUsageRecorder | None = None,
 ) -> Summarizer:
     """Return a summarizer for the test agent's scope, by default with the production summary prompt."""
     return Summarizer(
@@ -773,7 +774,7 @@ class SummaryCalls:
         summary_input: str,
         summary_prompt: str,  # noqa: ARG002
         timeout_seconds: float,  # noqa: ARG002
-        on_usage: Callable[[ModelIdentity, MessageMetrics], Any] | None = None,
+        on_usage: SummaryUsageRecorder | None = None,
         keep_thinking_setting: bool = False,  # noqa: ARG002
         allow_transient_fallback: bool = False,  # noqa: ARG002
     ) -> str:

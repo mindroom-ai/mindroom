@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.llm.provider import ModelIdentity
+    from mindroom.llm.usage import ProviderCall
 
 
 def _summary_model(*replies: Reply) -> ScriptedSummaryModel:
@@ -279,7 +280,7 @@ async def test_usage_storage_timeout_cannot_issue_another_paid_summary(tmp_path:
         session=_session("session", runs=[run]),
     )
 
-    async def locked_usage_storage(_model: object, _usage: MessageMetrics) -> None:
+    async def locked_usage_storage(_model: object, _usage: MessageMetrics, **_attempt_details: object) -> None:
         msg = "database is locked"
         raise sqlite3.OperationalError(msg)
 
@@ -326,7 +327,7 @@ async def test_safeguard_refusal_propagates_when_usage_save_fails() -> None:
         usage=MessageMetrics(tokens=TokenCounts(input_tokens=20, output_tokens=2, total_tokens=22)),
     )
 
-    async def locked_usage_storage(_identity: object, _usage: MessageMetrics) -> None:
+    async def locked_usage_storage(_identity: object, _usage: MessageMetrics, **_attempt_details: object) -> None:
         msg = "database is locked"
         raise sqlite3.OperationalError(msg)
 
@@ -399,10 +400,22 @@ async def test_summary_waits_for_locked_usage_storage_without_provider_timeout(
         ],
     )
 
-    async def record(identity: ModelIdentity, usage: MessageMetrics) -> None:
+    async def record(
+        identity: ModelIdentity,
+        usage: MessageMetrics,
+        *,
+        provider_calls: tuple[ProviderCall, ...] = (),
+    ) -> None:
         recording.set()
         try:
-            await record_summary_usage(identity, usage, storage=storage, session_id="session", requester_id=None)
+            await record_summary_usage(
+                identity,
+                usage,
+                storage=storage,
+                session_id="session",
+                requester_id=None,
+                provider_calls=provider_calls,
+            )
         finally:
             recorded.set()
 
@@ -457,8 +470,20 @@ async def test_late_summary_response_still_records_usage_after_timeout(tmp_path:
     )
     model = _summary_model([Await(ignore_cancellation), *summary_steps(late_summary)])
 
-    async def record(identity: ModelIdentity, usage: MessageMetrics) -> None:
-        await record_summary_usage(identity, usage, storage=storage, session_id="session", requester_id=None)
+    async def record(
+        identity: ModelIdentity,
+        usage: MessageMetrics,
+        *,
+        provider_calls: tuple[ProviderCall, ...] = (),
+    ) -> None:
+        await record_summary_usage(
+            identity,
+            usage,
+            storage=storage,
+            session_id="session",
+            requester_id=None,
+            provider_calls=provider_calls,
+        )
         recorded.set()
 
     with pytest.raises(_CompactionSummaryTimeoutError):

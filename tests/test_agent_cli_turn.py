@@ -279,7 +279,7 @@ async def _native_owner(
     extra_toolkits: tuple = (),
 ) -> LiveTurnTools:
     catalog = await _catalog(tmp_path, [_toolkit("calls", *tools), *extra_toolkits], middleware=middleware)
-    catalog.runtime_context = replace(
+    catalog.authority = replace(
         catalog.runtime_context,
         storage_path=tmp_path / "storage",
         hooks=hooks or catalog.runtime_context.hooks,
@@ -377,7 +377,7 @@ async def test_a_cli_call_approved_after_its_commands_timeout_still_runs(tmp_pat
         requirement.confirm()
         return (requirement,)
 
-    catalog.runtime_context = replace(catalog.runtime_context, cli_approval_handler=decide_later)
+    catalog.authority = replace(catalog.runtime_context, cli_approval_handler=decide_later)
     owner = live_turn_tools_for_test(
         CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
         catalog=catalog,
@@ -426,7 +426,7 @@ async def test_a_cli_approval_pause_records_its_run_and_that_run_s_model(tmp_pat
         return (requirement,)
 
     # The ambient model of the tool runtime is not the run's.
-    catalog.runtime_context = replace(
+    catalog.authority = replace(
         catalog.runtime_context,
         cli_approval_handler=approve,
         active_model_name="ambient-model",
@@ -1213,7 +1213,7 @@ async def test_real_cli_call_wait_completes_inside_outer_bash(
         return paused.requirements
 
     if approval:
-        catalog.runtime_context = replace(catalog.runtime_context, cli_approval_handler=pause)
+        catalog.authority = replace(catalog.runtime_context, cli_approval_handler=pause)
     catalog.store = create_agent_state_storage("helper", tmp_path)
 
     async def authorize(key, arguments) -> None:
@@ -2129,7 +2129,7 @@ async def test_bash_waits_for_exact_native_approval_without_holding_catalog(tmp_
             requirement.reject("Denied by requester")
         return (requirement,)
 
-    catalog.runtime_context = replace(catalog.runtime_context, cli_approval_handler=pause)
+    catalog.authority = replace(catalog.runtime_context, cli_approval_handler=pause)
 
     async def authorize(key, arguments):
         pass

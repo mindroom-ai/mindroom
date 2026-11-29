@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import time
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
+from itertools import count
 from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
+from mindroom.background_tasks import create_background_task
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_resolution import owner_matrix_id
+from mindroom.judgment.observation import bind_judgment_observer
 from mindroom.logging_config import get_logger
+from mindroom.matrix.guarded_rooms import detached_room_guard_context
 from mindroom.timing import elapsed_ms_since
 from mindroom.tool_system.tool_environment import ToolEnvironment
 
@@ -27,6 +31,7 @@ from .context import (
     FinalResponseDraft,
     FinalResponseTransformContext,
     HookContext,
+    JudgmentCompletedContext,
     MessageEnrichContext,
     MessageReceivedContext,
     ReactionReceivedContext,
@@ -45,6 +50,7 @@ from .context import (
 from .registry import HookRegistryLifetime
 from .types import (
     EVENT_BOT_READY,
+    EVENT_JUDGMENT_COMPLETED,
     EVENT_MESSAGE_RECEIVED,
     EVENT_TOOL_ENVIRONMENT,
     EVENT_TOOL_RESULT_TRANSFORM,
@@ -55,15 +61,23 @@ from .types import (
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+    from contextlib import AbstractContextManager
 
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
+    from mindroom.judgment.observation import JudgmentSummary
     from mindroom.runtime_protocols import OrchestratorRuntime
 
+    from .context import HookBindings, HookContextSupport
     from .registry import HookRegistry
 
 logger = get_logger(__name__)
 
 _COLLECT_CONCURRENCY_LIMIT = 10
 _MAX_EMIT_DEPTH = 3
+_MAX_PENDING_JUDGMENTS = 32
+_pending_judgments: set[asyncio.Task[None]] = set()
+_dropped_judgments = count(1)
 _EMIT_DEPTH: ContextVar[int] = ContextVar("mindroom_hook_emit_depth", default=0)
 
 type _TransformContext = BeforeResponseContext | FinalResponseTransformContext
@@ -78,7 +92,7 @@ class _HookInvocationResult:
 
 def _scope_agent_name(context: HookContext) -> str | None:
     agent_name: str | None = None
-    if isinstance(context, CallHookContext):
+    if isinstance(context, CallHookContext | JudgmentCompletedContext):
         agent_name = context.agent_name
     else:
         envelope = message_envelope_for_hook_context(context)
@@ -95,7 +109,7 @@ def _scope_agent_name(context: HookContext) -> str | None:
 
 
 def _scope_room_ids(context: HookContext) -> tuple[str, ...]:
-    if isinstance(context, CallHookContext):
+    if isinstance(context, CallHookContext | JudgmentCompletedContext):
         return (context.room_id,) if context.room_id else ()
     envelope = message_envelope_for_hook_context(context)
     if envelope is not None:
@@ -136,6 +150,13 @@ async def _emitter_runs_room_hooks(event_name: str, context: HookContext) -> boo
 def _hook_in_scope(hook: RegisteredHook, context: HookContext, *, service: bool) -> bool:
     # The runtime's own bot:ready runs the service-scoped hooks and no others, and a bot's own runs the others.
     if (hook.scope == "service" and hook.event_name == EVENT_BOT_READY) != service:
+        return False
+
+    if (
+        isinstance(context, JudgmentCompletedContext)
+        and hook.scope is not None
+        and not ((hook.scope == "agent" and context.agent_name) or (hook.scope == "room" and context.room_id))
+    ):
         return False
 
     if hook.agents is not None:
@@ -325,6 +346,85 @@ async def emit(
             _merge_observer_context_changes(context, hook_context)
     finally:
         _EMIT_DEPTH.reset(token)
+
+
+def judgment_observation(
+    bindings: HookBindings | None,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    owner: object | None = None,
+    correlation_id: str | None = None,
+    agent_name: str | None = None,
+    room_id: str | None = None,
+    thread_id: str | None = None,
+    turn_id: str | None = None,
+    parent_turn_id: str | None = None,
+) -> AbstractContextManager[None]:
+    """Observe judgments in this scope without waiting for plugin hooks or sharing request authority."""
+    event = EVENT_JUDGMENT_COMPLETED
+    if bindings is None or not bindings.registry.has_hooks(event):
+        return bind_judgment_observer(None)
+    registry = bindings.registry
+    base = bindings.context_kwargs(
+        event,
+        config=config,
+        runtime_paths=runtime_paths,
+        correlation_id=correlation_id or uuid4().hex,
+    )
+
+    def observe(summary: JudgmentSummary) -> None:
+        if len(_pending_judgments) >= _MAX_PENDING_JUDGMENTS:
+            dropped = next(_dropped_judgments)
+            if dropped & (dropped - 1) == 0:
+                logger.warning("Dropping judgment observations at capacity", dropped=dropped)
+            return
+        context = JudgmentCompletedContext(
+            **base,
+            summary=summary,
+            agent_name=agent_name,
+            room_id=room_id,
+            thread_id=thread_id,
+            turn_id=turn_id,
+            parent_turn_id=parent_turn_id,
+        )
+        # Carry restrictions only. emit owns the depth increment and cap.
+        detached = detached_room_guard_context()
+        detached.run(_EMIT_DEPTH.set, _EMIT_DEPTH.get())
+        task = create_background_task(
+            emit(registry, event, context),
+            name=event,
+            owner=owner,
+            context=detached,
+        )
+        _pending_judgments.add(task)
+        task.add_done_callback(_pending_judgments.discard, context=Context())
+
+    return bind_judgment_observer(observe)
+
+
+def bot_judgment_observation(
+    support: HookContextSupport,
+    *,
+    correlation_id: str,
+    room_id: str,
+    thread_id: str | None,
+    turn_id: str | None = None,
+) -> AbstractContextManager[None]:
+    """Observe a bot's judgments before it has installed a tool runtime context."""
+    if not support.registry.has_hooks(EVENT_JUDGMENT_COMPLETED):
+        return bind_judgment_observer(None)
+    return judgment_observation(
+        support.bindings(),
+        support.runtime.config,
+        support.runtime_paths,
+        owner=support.runtime,
+        correlation_id=correlation_id,
+        agent_name=support.agent_name,
+        room_id=room_id,
+        thread_id=thread_id,
+        turn_id=turn_id,
+    )
 
 
 def service_bot_ready_emission(orchestrator: OrchestratorRuntime) -> Callable[[], Awaitable[None]] | None:

@@ -129,5 +129,6 @@ def create_judgment_reranker(
         runtime_paths,
         owner=f"{runtime_paths.storage_root}:rerank",
         capacity=_RERANK_CAPACITY,
+        summary_question_id="knowledge_rerank",
     )
     return None if batch is None else _JudgmentReranker(batch)

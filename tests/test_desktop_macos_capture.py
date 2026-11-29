@@ -237,3 +237,44 @@ def test_off_space_window_falls_back_to_hw_capture_and_validates_geometry(
         )
         with pytest.raises(macos_capture.MacOSCaptureError, match="dimensions"):
             macos_capture.capture_window(3, 42, REGION)
+
+
+def test_window_capture_enables_child_windows_only_when_attached_sheet_fits_parent_bounds(
+    framework: SimpleNamespace,
+) -> None:
+    """Child windows are included only when every attached sheet fits inside the parent rect, keeping 0-1000 bounds exact."""
+    fitted_sheet = DesktopRect(-1750, 120, 600, 400)
+    assert macos_capture.capture_window(3, 42, REGION, attached_sheet_rects=(fitted_sheet,)) == "image"
+    framework.config.setIncludeChildWindows_.assert_called_once_with(True)
+
+    # An overhanging sheet keeps includeChildWindows=False so captured pixels match parent bounds without clipping/scaling.
+    framework.config.setIncludeChildWindows_.reset_mock()
+    overhanging_sheet = DesktopRect(-1820, 100, 850, 620)
+    assert macos_capture.capture_window(3, 42, REGION, attached_sheet_rects=(overhanging_sheet,)) == "image"
+    framework.config.setIncludeChildWindows_.assert_called_once_with(False)
+
+    framework.filter_object.contentRect = lambda: _frame(DesktopRect(-1800, 100, 820, 620))
+    with pytest.raises(macos_capture.MacOSCaptureError, match="bounds changed"):
+        macos_capture.capture_window(3, 42, REGION, attached_sheet_rects=(fitted_sheet,))
+
+
+def test_xpc_open_and_save_panel_owner_requires_bundle_id_opt_in_and_rejects_foreign_pids(
+    framework: SimpleNamespace,
+) -> None:
+    """Only verified openAndSavePanelService bundleIdentifier windows match allow_xpc_panel=True; spoofed names fail closed."""
+    framework.window.owningApplication = lambda: SimpleNamespace(
+        processID=lambda: 777,
+        bundleIdentifier=lambda: macos_capture.XPC_PANEL_SERVICE_BUNDLE_ID,
+    )
+    with pytest.raises(macos_capture.MacOSCaptureError, match="exact application window"):
+        macos_capture.capture_window(3, 42, REGION)
+    assert macos_capture.capture_window(3, 42, REGION, allow_xpc_panel=True) == "image"
+
+    # Spoofed applicationName without matching bundleIdentifier is rejected.
+    framework.window.owningApplication = lambda: SimpleNamespace(
+        processID=lambda: 888,
+        bundleIdentifier=lambda: "com.evil.ForeignApp",
+        applicationName=lambda: macos_capture.XPC_PANEL_SERVICE_BUNDLE_ID,
+    )
+    with pytest.raises(macos_capture.MacOSCaptureError, match="exact application window"):
+        macos_capture.capture_window(3, 42, REGION, allow_xpc_panel=True)
