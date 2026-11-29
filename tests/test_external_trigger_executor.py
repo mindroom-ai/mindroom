@@ -21,7 +21,11 @@ from mindroom.dispatch_source import (
     source_kind_from_content,
 )
 from mindroom.entity_resolution import MissingManagedEntityAccountError, current_entity_id, entity_identity_registry
-from mindroom.external_triggers.executor import _build_external_trigger_text, execute_external_trigger
+from mindroom.external_triggers.executor import (
+    _build_external_trigger_text,
+    execute_external_trigger,
+    post_external_trigger_notice,
+)
 from mindroom.external_triggers.models import ExternalTriggerPayload
 from mindroom.external_triggers.store import ExternalTriggerTarget, TriggerDeliverySnapshot
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
@@ -477,3 +481,41 @@ async def test_execute_external_trigger_reopen_on_fire_ordering_skips_and_resili
     with pytest.raises(asyncio.CancelledError):
         await run(_snapshot(thread_id="$thread-root", reopen_on_fire=True))
     assert events_order == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_thread", [False, True], ids=["fixed-thread", "per-fire"])
+async def test_heartbeat_notice_does_not_reopen_thread(monkeypatch: pytest.MonkeyPatch, new_thread: bool) -> None:
+    """Notices never generate tag transitions, even when normal deliveries reopen the thread."""
+    snapshot = _snapshot(
+        room_id="campground",
+        resolved_room_id="!fixed:localhost",
+        new_thread=new_thread,
+        thread_id=None if new_thread else "$thread-root",
+        reopen_on_fire=True,
+    )
+    client, reader = AsyncMock(), _conversation_reader()
+    reopen = AsyncMock()
+    send = AsyncMock(return_value=DeliveredMatrixEvent(event_id="$notice", content_sent={}))
+    monkeypatch.setattr("mindroom.external_triggers.executor.send_matrix_message", send)
+    monkeypatch.setattr("mindroom.external_triggers.executor.reopen_thread_if_resolved", reopen)
+
+    event_id = await post_external_trigger_notice(
+        client=client,
+        snapshot=snapshot,
+        text="Still waiting.",
+        conversation_reader=reader,
+        transaction_id="heartbeat-tx",
+    )
+    assert event_id == "$notice"
+    reopen.assert_not_awaited()
+    assert send.await_args is not None
+    assert send.await_args.args[:2] == (client, "!fixed:localhost")
+    assert send.await_args.kwargs == {"transaction_id": "heartbeat-tx"}
+    content = send.await_args.args[2]
+    assert PER_FIRE_THREAD_ROOT_KEY not in content
+    if new_thread:
+        reader.latest_thread_event_id.assert_not_awaited()
+        assert "m.relates_to" not in content
+    else:
+        assert content["m.relates_to"]["event_id"] == "$thread-root"

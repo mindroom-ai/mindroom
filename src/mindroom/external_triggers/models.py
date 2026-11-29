@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 from mindroom.config.validation import non_empty_stripped
+
+HEARTBEAT_TRIGGER_KIND = "trigger.heartbeat"
 
 # Event ids, thread keys, and signature nonces are retained in a shared JSON store
 # that escapes every non-ASCII character, so limit them by their stored size.
@@ -25,7 +27,7 @@ class ExternalTriggerPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     kind: str
-    message: str
+    message: str = Field(default="", validate_default=True)
     event_id: str | None = None
     title: str | None = None
     thread_key: str | None = None
@@ -39,8 +41,10 @@ class ExternalTriggerPayload(BaseModel):
 
     @field_validator("message")
     @classmethod
-    def validate_message(cls, value: str) -> str:
-        """Reject empty trigger messages."""
+    def validate_message(cls, value: str, info: ValidationInfo) -> str:
+        """Reject empty messages except for heartbeat deliveries."""
+        if (info.data or {}).get("kind") == HEARTBEAT_TRIGGER_KIND:
+            return value.strip()
         return non_empty_stripped(value, field_name="message")
 
     @field_validator("event_id")

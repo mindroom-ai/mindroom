@@ -23132,6 +23132,7 @@ For a dedicated single-target watcher that posts directly to `/api/triggers/<tri
 | `allowed_kinds` | any | Accepted `kind` values; others are rejected. |
 | `replay_window_seconds` | policy default | Maximum signature age, capped by policy. |
 | `max_body_bytes` | policy default | Request body limit, capped by policy. |
+| `heartbeat_interval_seconds` | off | Expected seconds (30–604800) between signed heartbeats or deliveries; reusable triggers only. |
 
 `target_thread_id` and `new_thread` are mutually exclusive.
 When `target_thread_id` is omitted and the target room is the current room, deliveries default to the current thread (or the room's main timeline when called outside a thread).
@@ -23149,6 +23150,7 @@ Triggers never create rooms or make agents join rooms.
 
 - `triggers_read(action="list", include_disabled=True)` lists the requester's direct and reactive triggers (or every trigger for administrators) along with `event_sources` metadata for configured sources the requester may subscribe to (never exposing secrets or keys).
 - `triggers_write(action="update", trigger_id=..., ...)` is **owner-only** and updates a reactive trigger in place (`prompt`, `description`, `pattern`, `senders`, `include_bots`, `match`, `poll_interval_seconds`, `triage_*`, `cooldown_seconds`, `max_fires_per_hour`, `expires_in_hours`, `reopen_on_fire`, `once`, `enabled`) while preserving `rule_uid`, `fire_count`, `last_fired_at`, room cursors, thread checkpoints, and thread-key bindings. For `script_check` triggers, `update` is metadata-only (delete and call `watch_script` to replace code) and bumps the checkpoint revision atomically when `poll_interval_seconds` changes. Administrators can use `set_enabled` or `delete`, not edit another owner's rule. Pass `pattern=""` or `triage_instructions=""` to clear them, `senders=[]` to clear sender filtering, or omit (`None`) to keep existing values.
+- On a direct trigger, its owner can use `triggers_write(action="update", trigger_id=..., heartbeat_interval_seconds=...)` to change the interval or pass `0` to turn off monitoring.
 - `triggers_write(action="set_enabled", trigger_id=..., enabled=False)` disables a direct or reactive trigger; pass `enabled=True` to re-enable it.
 - `triggers_write(action="delete", trigger_id=...)` removes a direct or reactive trigger.
 - `triggers_write(action="rotate_key", trigger_id=..., public_key=..., key_id="default")` replaces the signing key on a direct Ed25519 trigger.
@@ -23186,7 +23188,7 @@ mindroom trigger send campground \
 See [`mindroom trigger send`](https://docs.mindroom.chat/cli/#trigger-send) for every option.
 Use `--no-verify-tls` only for local development against a trusted endpoint.
 
-The JSON request body has a required non-empty `kind` and `message`, and optional `event_id`, `title`, `thread_key`, and `data` object; other fields are rejected.
+The JSON request body requires a non-empty `kind` and `message` (except `trigger.heartbeat` may omit `message`), and accepts optional `event_id`, `title`, `thread_key`, and `data` object; other fields are rejected.
 
 ### Signing requests without the CLI
 
@@ -23258,7 +23260,7 @@ An administrator's trigger for a private agent wakes the administrator's private
 
 ## Troubleshooting Responses
 
-For direct triggers (`POST /api/triggers/{trigger_id}`), a successful request returns `202` with `accepted: true`, the `event_id`, and the posted Matrix event ID, or `duplicate: true` when the `event_id` was already delivered.
+A successful non-heartbeat request to a direct trigger (`POST /api/triggers/{trigger_id}`) returns `202` with `accepted: true`, the `event_id`, and the posted Matrix event ID, or `duplicate: true` when the `event_id` was already delivered.
 
 | Status | Detail | Cause and fix |
 | --- | --- | --- |
@@ -23277,6 +23279,14 @@ For direct triggers (`POST /api/triggers/{trigger_id}`), a successful request re
 
 A polling watcher should store the last observed state and compare before sending.
 A webhook watcher should deduplicate webhook delivery IDs before calling MindRoom.
+Prefer `watch_script` for polling that can run inside MindRoom.
+Verify a direct trigger with a test delivery from the real watcher process, using the same unit and environment as production, not your shell.
+
+A healthy watcher should send one heartbeat per configured interval without a regular delivery, not one per poll.
+Run `mindroom trigger send <trigger_id> --key-file <key_file> --kind trigger.heartbeat` using the same URL and key ID as for regular deliveries.
+A heartbeat needs no `--message` and does not wake the target agent.
+MindRoom posts one alert if no heartbeat or event arrives within the interval plus a grace period (a quarter of the interval, from 30 seconds to 5 minutes).
+`triggers_read(action="list")` shows the last heartbeat, last regular delivery, and whether a quiet alert is active.
 
 ## Security Modes
 
@@ -29596,7 +29606,7 @@ Send one signed trigger request to MindRoom.
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Payload ──────────────────────────────────────────────────────────────────────────────╮
 │ *  --kind              TEXT  Trigger payload kind. [required]                          │
-│ *  --message           TEXT  Trigger payload message. [required]                       │
+│    --message           TEXT  Trigger payload message.                                  │
 │    --event-id          TEXT  Optional idempotency event id.                            │
 │    --title             TEXT  Optional trigger title.                                   │
 │    --thread-key        TEXT  Optional key; deliveries sharing it land in one Matrix    │

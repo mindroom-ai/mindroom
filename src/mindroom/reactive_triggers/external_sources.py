@@ -267,6 +267,11 @@ def verify_and_normalize_ed25519_event(
         msg = "Invalid event source payload"
         raise ExternalSourceBadRequestError(msg, status_code=422) from exc
 
+    # Only direct trigger heartbeats may omit the message.
+    if not payload.message:
+        msg = "Invalid event source payload"
+        raise ExternalSourceBadRequestError(msg, status_code=422)
+
     if source.allowed_kinds and payload.kind not in source.allowed_kinds:
         msg = "Event kind is not allowed for this event source"
         raise ExternalSourceBadRequestError(msg, status_code=422)

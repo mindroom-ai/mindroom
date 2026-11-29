@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
-from mindroom.constants import ORIGINAL_SENDER_KEY, PER_FIRE_THREAD_ROOT_KEY, SOURCE_KIND_KEY
+from mindroom.constants import ORIGINAL_SENDER_KEY, PER_FIRE_THREAD_ROOT_KEY, SKIP_MENTIONS_KEY, SOURCE_KIND_KEY
 from mindroom.dispatch_source import EXTERNAL_TRIGGER_SOURCE_KIND
+from mindroom.external_triggers.models import HEARTBEAT_TRIGGER_KIND
 from mindroom.hooks.sender import send_matrix_message
 from mindroom.logging_config import get_logger
 from mindroom.matrix.mentions import format_entity_mention
@@ -116,6 +117,39 @@ async def execute_external_trigger(
     if delivered is None:
         return None
     return delivered.event_id
+
+
+async def post_external_trigger_notice(
+    *,
+    client: nio.AsyncClient,
+    snapshot: TriggerDeliverySnapshot,
+    text: str,
+    conversation_reader: ConversationReader,
+    transaction_id: str | None = None,
+) -> str | None:
+    """Post a heartbeat status notice without dispatching a turn or mentioning an agent."""
+    room_id = snapshot.resolved_room_id
+    thread_event_id = None if snapshot.target.new_thread else snapshot.target.thread_id
+    latest_thread_event_id = (
+        await conversation_reader.latest_thread_event_id(room_id=room_id, thread_id=thread_event_id)
+        if thread_event_id is not None
+        else None
+    )
+    content = build_message_content(
+        body=text,
+        thread_event_id=thread_event_id,
+        latest_thread_event_id=latest_thread_event_id,
+        extra_content={
+            "msgtype": "m.notice",
+            SKIP_MENTIONS_KEY: True,
+            "m.mentions": {},
+            _EXTERNAL_TRIGGER_ID_KEY: snapshot.trigger_id,
+            _EXTERNAL_TRIGGER_KIND_KEY: HEARTBEAT_TRIGGER_KIND,
+        },
+    )
+    # Reopening would emit a tag transition that can wake an agent through a reactive trigger.
+    delivered = await send_matrix_message(client, room_id, content, transaction_id=transaction_id)
+    return delivered.event_id if delivered is not None else None
 
 
 async def is_external_trigger_owner_joined_target_room(
