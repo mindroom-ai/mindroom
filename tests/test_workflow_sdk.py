@@ -70,7 +70,6 @@ def run_source(sdk: ModuleType, tmp_path: Path) -> Callable[[str], None]:
         ("ask_user", ("Ready?",)),
         ("send", ("peer", "hi")),
         ("inbox", ()),
-        ("wait_inbox", (0,)),
         ("state.get", ("key",)),
         ("state.set", ("key", 1)),
         ("run", ("saved",)),

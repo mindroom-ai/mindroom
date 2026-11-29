@@ -66,7 +66,6 @@ __all__ = [
     "spawn",
     "state",
     "tool",
-    "wait_inbox",
 ]
 
 _CLI_TOKEN_ENV = "MINDROOM_AGENT_CLI_TOKEN"  # noqa: S105 - environment variable name
@@ -851,12 +850,6 @@ def inbox(wait_seconds: float = 0) -> dict[str, object]:
         msg = "wait_seconds must be a finite non-negative number."
         raise WorkflowError(msg)
     return cast("dict[str, object]", _call("inbox", {"wait_seconds": wait}))
-
-
-def wait_inbox(wait_seconds: float) -> dict[str, object]:
-    """Wait up to wait_seconds for unread workflow mail; see inbox()."""
-    _require_durable("wait_inbox")
-    return inbox(wait_seconds)
 
 
 class state:  # noqa: N801 - public SDK namespace matching the spec (`state.get` / `state.set`).
