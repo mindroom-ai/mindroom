@@ -4,22 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import partial
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock
 from uuid import UUID
 
 import httpx
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.background_tasks import drain_tasks
 from mindroom.config.judgment import OpenAIDecisionsJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.hooks import execution
 from mindroom.hooks.context import HookBindings, JudgmentCompletedContext
-from mindroom.hooks.execution import make_judgment_observer
+from mindroom.hooks.execution import judgment_observation
 from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.sender import build_hook_message_sender
 from mindroom.hooks.types import (
     EVENT_JUDGMENT_COMPLETED,
     RegisteredHook,
@@ -29,30 +30,37 @@ from mindroom.hooks.types import (
 from mindroom.judgment.client import JudgmentClient
 from mindroom.judgment.evaluator import BatchEvaluator, _logged_evaluator
 from mindroom.judgment.execution import JudgmentCapacity
-from mindroom.judgment.observation import bind_judgment_observer, current_judgment_observer
+from mindroom.judgment.observation import current_judgment_observer
 from mindroom.judgment.openai_decisions import OPENAI_DECISIONS
 from mindroom.judgment.rerank import _JudgmentReranker
 from mindroom.judgment.state import ChoiceQuestion, JudgmentMessage, JudgmentQuestion, build_judgment_request
+from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
+from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnGate, MidTurnOutcome, QueuedMessage
 from mindroom.model_defaults import OPENAI_DECISIONS_MODEL
-from mindroom.tool_system.context_scope import get_tool_runtime_context, tool_runtime_context
-from mindroom.tool_system.runtime_context import ToolRuntimeContext
-from tests.conftest import test_runtime_paths
+from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
+from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.conftest import (
+    make_conversation_reader_mock,
+    make_matrix_client_mock,
+    make_relation_lookup,
+    test_runtime_paths,
+)
 
 if TYPE_CHECKING:
+    from contextlib import AbstractContextManager
     from pathlib import Path
 
     from mindroom.hooks.types import HookCallback
     from mindroom.judgment.evaluator import _JudgmentEvaluator
-    from mindroom.judgment.observation import JudgmentObserver
     from mindroom.judgment.state import JudgmentRequest
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 _EVENT = EVENT_JUDGMENT_COMPLETED
 _SETTINGS = OpenAIDecisionsJudgmentConfig(provider="openai_decisions")
 _QUESTION = JudgmentQuestion(id="example", instructions="private rubric", when_true="approve", when_false="reject")
 _MESSAGES = (JudgmentMessage("user", "private prompt"),)
 _ROOM = "!room:localhost"
-_OWNER = object()
 
 
 def _bindings(callback: HookCallback) -> HookBindings:
@@ -60,19 +68,18 @@ def _bindings(callback: HookCallback) -> HookBindings:
     return HookBindings(registry=HookRegistry({_EVENT: (hook,)}))
 
 
-def _observer(
+def _observe(
     tmp_path: Path,
     bindings: HookBindings,
     *,
     agent: str = "agent",
     room: str = _ROOM,
     turn: str = "turn",
-) -> JudgmentObserver:
-    observer = make_judgment_observer(
+) -> AbstractContextManager[None]:
+    return judgment_observation(
         bindings,
-        config=Config(),
-        runtime_paths=test_runtime_paths(tmp_path),
-        owner=_OWNER,
+        Config(),
+        test_runtime_paths(tmp_path),
         correlation_id="corr",
         agent_name=agent,
         room_id=room,
@@ -80,8 +87,23 @@ def _observer(
         turn_id=turn,
         parent_turn_id="parent",
     )
-    assert observer is not None
-    return observer
+
+
+def _tool_context(tmp_path: Path, bindings: HookBindings) -> ToolRuntimeContext:
+    return make_test_tool_runtime_context(
+        agent_name="agent",
+        target=MessageTarget.resolve(room_id=_ROOM, thread_id="$thread", reply_to_event_id="$event"),
+        requester_id="@owner:localhost",
+        client=make_matrix_client_mock(),
+        config=Config(),
+        runtime_paths=test_runtime_paths(tmp_path),
+        hooks=bindings,
+        conversation_reader=make_conversation_reader_mock(),
+        relations=make_relation_lookup(),
+        correlation_id="corr",
+        turn_id="turn",
+        parent_turn_id="parent",
+    )
 
 
 @pytest.fixture
@@ -107,11 +129,17 @@ def _reply(*answers: dict[str, object], usage: object = None) -> httpx.Response:
     )
 
 
-def _boolean_evaluator(client: JudgmentClient, question_id: str = "example") -> _JudgmentEvaluator[bool]:
+def _boolean_evaluator(
+    client: JudgmentClient,
+    question_id: str = "example",
+    *,
+    summary_question_id: str | None = None,
+) -> _JudgmentEvaluator[bool]:
     return _logged_evaluator(
         partial(client.judge, owner="private owner", allow_network=True),
         _SETTINGS,
         question_id=question_id,
+        summary_question_id=summary_question_id,
     )
 
 
@@ -121,16 +149,8 @@ def test_judgment_namespace(tmp_path: Path) -> None:
     assert default_timeout_ms_for_event(_EVENT) == 500
     with pytest.raises(ValueError, match="reserved namespace"):
         validate_event_name("judgment:plugin_event")
-    assert (
-        make_judgment_observer(
-            HookBindings(),
-            config=Config(),
-            runtime_paths=test_runtime_paths(tmp_path),
-            owner=_OWNER,
-            correlation_id="corr",
-        )
-        is None
-    )
+    with _observe(tmp_path, HookBindings()):
+        assert current_judgment_observer() is None
 
 
 @pytest.mark.asyncio
@@ -150,8 +170,13 @@ async def test_boolean_summary(
         transport=httpx.MockTransport(lambda _: _reply(answer)),
     )
     request = build_judgment_request(_QUESTION, _MESSAGES, instructions="private guidance")
-    with bind_judgment_observer(_observer(tmp_path, bindings)):
-        result = await _boolean_evaluator(client, "reactive_trigger:private-trigger-id")(request)
+    with _observe(tmp_path, bindings):
+        evaluate = _boolean_evaluator(
+            client,
+            "reactive_trigger:private-trigger-id",
+            summary_question_id="reactive_trigger",
+        )
+        result = await evaluate(request)
     context = await asyncio.wait_for(events.get(), 1)
     summary = context.summary
     assert summary.decision is result.decision is decision
@@ -162,8 +187,7 @@ async def test_boolean_summary(
     assert summary.state_bytes == request.state_bytes
     assert (context.correlation_id, context.turn_id, context.parent_turn_id) == ("corr", "turn", "parent")
     [attempt] = summary.provider_calls
-    assert UUID(hex=summary.judgment_id).hex == summary.judgment_id
-    assert UUID(hex=attempt.provider_attempt_id).hex == attempt.provider_attempt_id != summary.judgment_id
+    assert UUID(hex=attempt.provider_attempt_id).hex == attempt.provider_attempt_id
     assert attempt.outcome == "completed"
     assert attempt.duration_ms >= 0
     assert attempt.tokens is not None
@@ -210,16 +234,18 @@ async def test_choice_and_cached_reranker(
             _SETTINGS,
             question_id="batch",
             kind="batch",
+            summary_question_id="knowledge_rerank",
         ),
         fits=client.batch_fits,
     )
     reranker = _JudgmentReranker(batch)
-    with bind_judgment_observer(_observer(tmp_path, bindings)):
+    with _observe(tmp_path, bindings):
         await choice(choice_request)
     selected = (await asyncio.wait_for(events.get(), 1)).summary
     assert (selected.kind, selected.decision, selected.probability) == ("choice", "a", 0.9)
+    tool_context = _tool_context(tmp_path, bindings)
     for turn in ("first", "second"):
-        with bind_judgment_observer(_observer(tmp_path, bindings, turn=turn)):
+        with tool_runtime_context(replace(tool_context, turn_id=turn)):
             assert await reranker.ascore("private query", ["private passage one", "private passage two"]) == [0.9, 0.0]
         context = await asyncio.wait_for(events.get(), 1)
         summary = context.summary
@@ -255,7 +281,7 @@ async def test_failed_attempt(
         transport=httpx.MockTransport(respond),
         timeout_seconds=0.05 if times_out else 1.5,
     )
-    with bind_judgment_observer(_observer(tmp_path, bindings)):
+    with _observe(tmp_path, bindings):
         await _boolean_evaluator(client)(build_judgment_request(_QUESTION, _MESSAGES, instructions=""))
     summary = (await asyncio.wait_for(events.get(), 1)).summary
     assert (summary.outcome, summary.failure) == ("failed", failure)
@@ -287,7 +313,7 @@ async def test_capacity_and_cancellation(
         capacity=capacity,
     )
     request = build_judgment_request(_QUESTION, _MESSAGES, instructions="")
-    with bind_judgment_observer(_observer(tmp_path, bindings)):
+    with _observe(tmp_path, bindings):
         evaluate = _boolean_evaluator(client)
         task = asyncio.create_task(evaluate(request))
         try:
@@ -307,9 +333,9 @@ async def test_capacity_and_cancellation(
 
 @pytest.mark.asyncio
 async def test_detached_scope_backpressure_and_recursion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A slow hook cannot block the gate; the hook cannot recursively observe that same gate's evaluator."""
+    """A delayed hook keeps the room restriction, not the tool scope or send exemption."""
     entered, release = asyncio.Event(), asyncio.Event()
-    observed: list[str] = []
+    sends: list[str | None] = []
     client = JudgmentClient(
         api_key="fake",
         wire=OPENAI_DECISIONS,
@@ -322,33 +348,46 @@ async def test_detached_scope_backpressure_and_recursion(tmp_path: Path, monkeyp
         assert current_judgment_observer() is None
         assert get_tool_runtime_context() is None
         assert (context.agent_name, context.room_id, context.thread_id) == ("agent", _ROOM, "$thread")
-        observed.append(context.summary.judgment_id)
+        sends.append(await context.send_message(_ROOM, "Must not reach the room"))
         entered.set()
         await release.wait()
-        await evaluate(request)
+        # Recursion still has a hard cap if the hook explicitly enters another observed scope.
+        with _observe(tmp_path, tool_context.hooks):
+            await evaluate(request)
 
     async def may_wait(request: JudgmentRequest) -> bool | None:
         return (await evaluate(request)).decision
 
     bindings = _bindings(callback)
-    with bind_judgment_observer(_observer(tmp_path, bindings)):
+    tool_context = _tool_context(tmp_path, bindings)
+    sender = build_hook_message_sender(
+        tool_context.client,
+        tool_context.config,
+        tool_context.runtime_paths,
+        conversation_reader=tool_context.conversation_reader,
+    )
+    tool_context = replace(tool_context, hooks=replace(bindings, message_sender=sender))
+    with _observe(tmp_path, bindings, turn="constructor"):
         evaluate = _boolean_evaluator(client)
         gate = MidTurnGate(active_text="active request", evaluate=may_wait)
-    monkeypatch.setattr(execution, "_MAX_PENDING_JUDGMENTS", 1)
-    with capture_logs() as logs, tool_runtime_context(MagicMock(spec=ToolRuntimeContext)):
-        pending = (QueuedMessage("$queued", "new question"),)
-        assert await asyncio.create_task(gate.decide(pending, current=lambda: True)) is MidTurnOutcome.WAIT
-        await asyncio.wait_for(entered.wait(), 1)
-        try:
+    await evaluate(request)
+    assert not execution._pending_judgments  # An evaluator does not keep its construction scope.
+
+    with capture_logs() as logs, tool_runtime_context(tool_context), guarded_room(_ROOM), allowed_send():
+        with monkeypatch.context() as limits:
+            limits.setattr(execution, "_MAX_PENDING_JUDGMENTS", 1)
+            pending = (QueuedMessage("$queued", "new question"),)
+            assert await asyncio.create_task(gate.decide(pending, current=lambda: True)) is MidTurnOutcome.WAIT
+            await asyncio.wait_for(entered.wait(), 1)
             await evaluate(request)  # Drop the newest observation while its predecessor waits.
-        finally:
-            release.set()
-            await asyncio.gather(*execution._pending_judgments)
-    assert len(observed) == 1
+        release.set()
+        await asyncio.wait_for(drain_tasks(execution._pending_judgments), 1)
+    assert sends == [None] * execution._MAX_EMIT_DEPTH
+    assert sum(record["event"] == "matrix_send_refused_in_guarded_room" for record in logs) == len(sends)
     assert any(record.get("dropped") is not None for record in logs)
     assert any("recursion limit" in record["event"] for record in logs)
     for agent, room in [("wrong-agent", _ROOM), ("agent", "!other:localhost")]:
-        with bind_judgment_observer(_observer(tmp_path, bindings, agent=agent, room=room)):
+        with _observe(tmp_path, bindings, agent=agent, room=room):
             await evaluate(request)
-        await asyncio.gather(*execution._pending_judgments)
-        assert len(observed) == 1
+        await asyncio.wait_for(drain_tasks(execution._pending_judgments), 1)
+        assert len(sends) == execution._MAX_EMIT_DEPTH

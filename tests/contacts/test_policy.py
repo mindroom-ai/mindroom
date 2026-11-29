@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -20,7 +21,15 @@ from mindroom.contacts.policy import (
 )
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide
 from mindroom.entity_resolution import current_entity_id
-from mindroom.hooks import EVENT_CONTACT_BEFORE_SEND, ContactBeforeSendContext, HookBindings, HookRegistry, hook
+from mindroom.hooks import (
+    EVENT_CONTACT_BEFORE_SEND,
+    EVENT_JUDGMENT_COMPLETED,
+    ContactBeforeSendContext,
+    HookBindings,
+    HookRegistry,
+    JudgmentCompletedContext,
+    hook,
+)
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.message_target import MessageTarget
 from tests.authorization_helpers import make_test_tool_runtime_context
@@ -439,10 +448,24 @@ async def test_judge_true_sends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     config, paths = _config(tmp_path, judgment=LLM_JUDGE)
     model = _judge_model(monkeypatch, '{"decision": true}')
 
-    verdict = await _check(_tool_context(config, paths))
+    observed: asyncio.Queue[JudgmentCompletedContext] = asyncio.Queue()
+
+    @hook(EVENT_JUDGMENT_COMPLETED, agents=["mind_alice"], rooms=[ROOM])
+    async def collect(context: JudgmentCompletedContext) -> None:
+        observed.put_nowait(context)
+
+    # Contact policy checks the destination even if no tool runtime is installed for this operation.
+    context = replace(
+        _tool_context(config, paths, collect),
+        target=MessageTarget.resolve(room_id="!source:localhost", thread_id=None, reply_to_event_id="$source"),
+    )
+    verdict = await _check(context)
 
     assert verdict == ContactVerdict("send", "Dinner at eight?")
     assert _judged(model) == {"guidance": RULES, "role": "user", "text": "Dinner at eight?"}
+    completed = await asyncio.wait_for(observed.get(), 1)
+    assert (completed.agent_name, completed.room_id, completed.thread_id) == ("mind_alice", ROOM, "$thread")
+    assert completed.summary.question_id == _CONTACT_RULES_QUESTION_ID
 
 
 @pytest.mark.asyncio

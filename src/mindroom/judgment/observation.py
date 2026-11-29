@@ -18,7 +18,6 @@ if TYPE_CHECKING:
 class JudgmentSummary:
     """The outcome and usage of one evaluation, without the evidence or rubric it read."""
 
-    judgment_id: str
     question_id: str
     kind: Literal["boolean", "choice", "batch"]
     backend: str

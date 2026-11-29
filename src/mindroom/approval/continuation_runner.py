@@ -86,9 +86,12 @@ from mindroom.final_delivery import (
     TurnProgress,
     approval_failure,
 )
+from mindroom.history.session_context import create_scope_session_storage, resolve_bound_team_scope
 from mindroom.history.turn_recorder import TurnRecorder
-from mindroom.hooks import MessageEnvelope, TurnOutcome
+from mindroom.history.types import HistoryScope
+from mindroom.hooks import EVENT_TURN_ENDED, MessageEnvelope, TurnOutcome
 from mindroom.interactive import InteractiveMetadata
+from mindroom.llm.runs import RunRecord, TeamRunRecord
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.presence import should_use_streaming
 from mindroom.matrix.thread_forks import fork_parent_scopes
@@ -126,9 +129,10 @@ from mindroom.reply_turn.request import (
     response_typing_indicator,
 )
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, PausedAttempt
-from mindroom.run_telemetry import project_run_telemetry
+from mindroom.run_telemetry import TurnTelemetry, project_run_telemetry
+from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.streaming import PROGRESS_PLACEHOLDER
-from mindroom.teams.resume import continue_paused_team_run
+from mindroom.teams.resume import continue_paused_team_run, hydrate_team_member_runs
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_system.events import body_without_tool_markers
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -140,13 +144,14 @@ if TYPE_CHECKING:
     from mindroom.active_runs import ActiveRunPublisher
     from mindroom.delivery_gateway import ResponseIdentity
     from mindroom.event_journal.approval_signals import EndedApproval
-    from mindroom.history.types import HistoryScope
-    from mindroom.llm.runs import RunRequirement
+    from mindroom.llm.runs import AnyRunRecord, RunRequirement
     from mindroom.message_target import MessageTarget
     from mindroom.post_response_effects import PostResponseEffectsDeps
     from mindroom.reply_turn.locked_turn import LockedTurns, ReplyTurnDeps
     from mindroom.reply_turn.request import PreparedResponseRuntime
     from mindroom.response_lifecycle import ResponseLifecycleCoordinator
+    from mindroom.run_telemetry import RunTelemetry
+    from mindroom.session_storage.store import ConversationStore
     from mindroom.streaming import ProgressPublisher
     from mindroom.tool_system.events import ToolTraceEntry
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -227,6 +232,16 @@ _TURN_OUTCOMES: dict[rl.ReplyState | None, TurnOutcome] = {
     rl.ReplyState.GONE: TurnOutcome.CANCELLED,
     rl.ReplyState.FAILED: TurnOutcome.FAILED,
 }
+
+
+def _read_continuation_run(continuation: ApprovalContinuation, store: ConversationStore) -> AnyRunRecord | None:
+    """Load the exact run in its session; rehydrate persisted team member rows for aggregate telemetry."""
+    record = store.get_run(continuation.run_id)
+    if record is None or record.session_id != continuation.session_id or record.parent_run_id is not None:
+        return None
+    if isinstance(record, TeamRunRecord) and continuation.entity_kind == "team":
+        return hydrate_team_member_runs(record, store.list_runs(continuation.session_id))[0]
+    return record if isinstance(record, RunRecord) and continuation.entity_kind == "agent" else None
 
 
 @dataclass
@@ -843,16 +858,16 @@ class ApprovalContinuationRunner:
         recorder: TurnRecorder | None = None,
     ) -> tuple[FinalDeliveryOutcome, ApprovalContinuation]:
         """Run and classify one claimed continuation for either lifecycle entry path."""
-        if recorder is None:
-            recorder = TurnRecorder()
+        deliver = partial(
+            self._deliver_claimed_approval,
+            claimed,
+            request=request,
+            target=target,
+            identity=identity,
+            recorder=recorder,
+        )
         if claimed.cli_call is None:
-            return await self._deliver_claimed_approval(
-                claimed,
-                request=request,
-                target=target,
-                identity=identity,
-                recorder=recorder,
-            )
+            return await deliver()
         progress = TurnProgress()
         async with self._cli_approval_handler_scope(
             request=request,
@@ -865,16 +880,9 @@ class ApprovalContinuationRunner:
             ),
             show_tool_calls=claimed.show_tool_calls,
             settle_terminal=False,
-            budget_fallback_from=recorder.budget_fallback_from,
+            budget_fallback_from=claimed.budget_fallback_from,
         ) as handler:
-            outcome, current = await self._deliver_claimed_approval(
-                claimed,
-                request=request,
-                target=target,
-                identity=identity,
-                recorder=recorder,
-                cli_approval_handler=handler,
-            )
+            outcome, current = await deliver(cli_approval_handler=handler)
             progress.ending = outcome.ending
             return outcome, current
 
@@ -885,7 +893,7 @@ class ApprovalContinuationRunner:
         request: ResponseRequest,
         target: MessageTarget,
         identity: ResponseIdentity,
-        recorder: TurnRecorder,
+        recorder: TurnRecorder | None,
         cli_approval_handler: Callable[[PausedAttempt], Awaitable[tuple[RunRequirement, ...]]] | None = None,
     ) -> tuple[FinalDeliveryOutcome, ApprovalContinuation]:
         """Deliver execution output against the latest native continuation generation."""
@@ -928,7 +936,6 @@ class ApprovalContinuationRunner:
             )
         current = await self.deps.approval_store.approval_continuation(claimed.approval_id) or claimed
         if isinstance(result, CompletedApprovalRun):
-            recorder.terminal_metadata.update(result.metadata_content)
             return (
                 await self.deps.delivery_gateway.deliver_final(
                     FinalDeliveryRequest(
@@ -998,8 +1005,17 @@ class ApprovalContinuationRunner:
             if isinstance(refreshed, FinalDeliveryOutcome):
                 await self._settle_claimed_resume_ending(claimed, refreshed.ending, target=target)
                 return refreshed.ending
-            lifecycle = self.locked.build_lifecycle(request, response_kind=continuation_response_kind(claimed))
-            recorder = TurnRecorder(collect_telemetry=True, budget_fallback_from=claimed.budget_fallback_from)
+            telemetry = TurnTelemetry(
+                self.deps.runtime.config,
+                claimed.runtime_model_name,
+                claimed.budget_fallback_from,
+            )
+            lifecycle = self.locked.build_lifecycle(
+                request,
+                response_kind=continuation_response_kind(claimed),
+                telemetry=telemetry,
+            )
+            recorder = TurnRecorder(telemetry=telemetry)
             post_effect_continuation = claimed
             # A FINAL the resume queued is owed: the approval finishes it once Matrix has it, so the turn has answered.
             owed = FinalDeliveryOutcome(ending=Owed())
@@ -1043,7 +1059,6 @@ class ApprovalContinuationRunner:
                     final=final,
                 ),
                 post_response_deps=lambda: self._approval_post_response_deps(claimed),
-                recorder=recorder,
             )
             ending = progress.ending
             assert ending is not None, "a settled resume has its ending"
@@ -1125,25 +1140,17 @@ class ApprovalContinuationRunner:
         request = self.approval_response_request(continuation, target=target)
         lifecycle = self.locked.build_lifecycle(request, response_kind=continuation_response_kind(continuation))
         settled = self.locked.pending_turn_end(continuation.turn_id)
-        run = (
-            settled.run
-            if settled is not None
-            else project_run_telemetry(
-                recovered_outcome.extra_content,
-                budget_fallback_from=continuation.budget_fallback_from,
-            )
-        )
+        run = (settled.run if settled is not None else None) or await self._persisted_run_telemetry(continuation)
         await lifecycle.finalize(
-            replace(recovered_outcome, run=run),
+            recovered_outcome,
             build_post_response_outcome=lambda final: self._approval_post_response_outcome(
                 continuation,
                 target=target,
                 final=final,
             ),
             post_response_deps=lambda: self._approval_post_response_deps(continuation),
+            run=run,
         )
-        if settled is None and run is not None:
-            self.locked.remember_turn_end(continuation.turn_id, TurnEnd(TurnOutcome.COMPLETED, run))
         if not await self.deps.replies.finish_approval(continuation.approval_id):
             msg = "Recovered approval final delivery lost its journal ownership"
             raise RuntimeError(msg)
@@ -1403,7 +1410,7 @@ class ApprovalContinuationRunner:
                             prior_presentation_state=paused_answer.team_state,
                             show_tool_calls=continuation.show_tool_calls,
                             tool_trace_collector=tool_trace_collector,
-                            turn_recorder=recorder,
+                            telemetry=recorder.telemetry if recorder is not None else None,
                             progress=progress,
                             system_enrichment_items=system_enrichment_items,
                             quiet=request.quiet,
@@ -1592,6 +1599,43 @@ class ApprovalContinuationRunner:
         slot.handle = handle
         return claimed
 
+    async def _persisted_run_telemetry(self, continuation: ApprovalContinuation) -> RunTelemetry | None:
+        """Read only the continuation's own run and, for a team, its members in the same session."""
+        config = self.deps.runtime.config
+        scope = continuation.history_scope
+        try:
+            if scope is None:
+                scope = (
+                    HistoryScope(kind="agent", scope_id=continuation.entity_name)
+                    if continuation.entity_kind == "agent"
+                    else resolve_bound_team_scope(
+                        member_names=continuation.team_member_names,
+                        config=config,
+                        team_name=continuation.entity_name,
+                        requester_user_id=continuation.execution_identity.requester_id,
+                    )
+                )
+            record = await run_session_storage_operation(
+                partial(
+                    create_scope_session_storage,
+                    scope=scope,
+                    config=config,
+                    runtime_paths=self.deps.runtime_paths,
+                    execution_identity=continuation.execution_identity,
+                ),
+                partial(_read_continuation_run, continuation),
+            )
+            if record is not None:
+                return project_run_telemetry(
+                    record,
+                    config,
+                    model_name=continuation.runtime_model_name,
+                    budget_fallback_from=continuation.budget_fallback_from,
+                )
+        except Exception:
+            self.deps.logger.exception("approval_run_telemetry_unavailable", approval_id=continuation.approval_id)
+        return None
+
     async def end_paused_turn(self, ended: EndedApproval) -> None:
         """End the turn of a paused reply whose approval ended, as the state its end left the reply in says.
 
@@ -1605,9 +1649,12 @@ class ApprovalContinuationRunner:
             return
         if outcome is TurnOutcome.COMPLETED and settled is not None:
             outcome = settled.outcome
+        if not self.deps.delivery_gateway.deps.response_hooks.hook_context.registry.has_hooks(EVENT_TURN_ENDED):
+            return
+        run = (settled.run if settled is not None else None) or await self._persisted_run_telemetry(continuation)
         request = self.approval_response_request(continuation, target=continuation_target(continuation))
         lifecycle = self.locked.build_lifecycle(request, response_kind=continuation_response_kind(continuation))
-        await lifecycle.end_turn(outcome, run=settled.run if settled is not None else None)
+        await lifecycle.end_turn(TurnEnd(outcome, run))
 
     async def recover_approval_final(self, approval_id: str) -> bool:
         """Finish one paused reply whose entity is gone through its final answer, under its original bot principal."""

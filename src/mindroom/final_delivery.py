@@ -172,7 +172,6 @@ class FinalDeliveryOutcome:
     tool_trace: tuple[ToolTraceEntry, ...] = ()
     extra_content: dict[str, Any] | None = None
     interactive_metadata: InteractiveMetadata | None = None
-    run: RunTelemetry | None = None
 
     def __post_init__(self) -> None:  # noqa: D105
         object.__setattr__(self, "tool_trace", tuple(self.tool_trace or ()))

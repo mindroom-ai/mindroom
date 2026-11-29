@@ -63,9 +63,8 @@ from mindroom.history.runtime import compact_scope_now
 from mindroom.history.session_context import load_scope_session, load_scrubbed_scope_session
 from mindroom.history.storage import has_queued_force_compaction, read_scope_state
 from mindroom.history.turn_recorder import TurnRecorder
-from mindroom.hooks.execution import make_judgment_observer
+from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_cache_model
-from mindroom.judgment.observation import bind_judgment_observer
 from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
 from mindroom.matrix.presence import should_use_streaming
 from mindroom.matrix.thread_forks import fork_parent_scopes
@@ -133,6 +132,7 @@ from mindroom.response_turn import (
 )
 from mindroom.room_activity.note import with_room_activity_note
 from mindroom.room_tree.note import with_room_tree
+from mindroom.run_telemetry import TurnTelemetry
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.scheduling.scheduled_run_records import record_silent_schedule_started_if_needed
 from mindroom.skill_learning.capture import SkillReviewCapture
@@ -645,20 +645,15 @@ class ResponseRunner:
             gate.response_identities.add(identity)
             self._in_flight_response_count += 1
             try:
-                observer = make_judgment_observer(
-                    self.deps.tool_runtime.hook_context.bindings(),
-                    config=self.deps.runtime.config,
-                    runtime_paths=self.deps.runtime_paths,
-                    owner=self.deps.runtime,
-                    correlation_id=correlation_id_for_request(request),
-                    agent_name=self.deps.agent_name,
-                    room_id=request.room_id,
-                    thread_id=request.thread_id,
-                    turn_id=request.turn_id,
-                )
                 # A contact turn reaches its contact room only through sends its message policy approved.
                 with (
-                    bind_judgment_observer(observer),
+                    bot_judgment_observation(
+                        self.deps.tool_runtime.hook_context,
+                        correlation_id=correlation_id_for_request(request),
+                        room_id=request.room_id,
+                        thread_id=request.thread_id,
+                        turn_id=request.turn_id,
+                    ),
                     guarded_room(request.room_id) if request.contact is not None else nullcontext(),
                 ):
                     async with self.deps.replies.span_scope():
@@ -2161,9 +2156,14 @@ class ResponseRunner:
                 used_streaming=use_streaming,
             )
         # The turn driver writes the turn's record; this runner reads how it ended.
-        recorder = TurnRecorder(collect_telemetry=True, budget_fallback_from=turn.runtime.budget_fallback_from)
+        telemetry = TurnTelemetry(
+            self.deps.runtime.config,
+            turn.runtime.active_model_name,
+            turn.runtime.budget_fallback_from,
+        )
+        recorder = TurnRecorder(telemetry=telemetry)
         progress = TurnProgress()
-        lifecycle = self.locked.build_lifecycle(request, response_kind=turn.response_kind)
+        lifecycle = self.locked.build_lifecycle(request, response_kind=turn.response_kind, telemetry=telemetry)
 
         # Set once the turn's generation returned a delivery; a turn cut short later, such as by a Stop during
         # message:before_response, has a completed record but did not deliver it.
@@ -2228,7 +2228,6 @@ class ResponseRunner:
                 ),
                 participation=dispatched.runtime.participation,
                 reply_session=ReplySession(dispatched.history_scope, dispatched.runtime.tool_context),
-                recorder=recorder,
             )
 
     @asynccontextmanager
@@ -2272,10 +2271,12 @@ class ResponseRunner:
             compactions=compactions,
         )
         # The caller-owned collectors stay live: the gateway snapshots the run metadata as the stream ends.
-        run_metadata_content = recorder.terminal_metadata
+        run_metadata_content: dict[str, Any] = {}
         tool_trace: list[ToolTraceEntry] = []
 
         def note_resolved_model(model_name: str) -> None:
+            if recorder.telemetry is not None:
+                recorder.telemetry.model_name = model_name
             handle.set_reply_model(model_payload(self.deps.runtime.config, model_name))
 
         sinks = TurnSinks(
@@ -2555,9 +2556,7 @@ class ResponseRunner:
             # so its tool hooks read its calls as hidden.
             tool_context=replace(tool_context, tool_calls_shown=show_tool_calls and not request.quiet),
             participation=participation,
-            budget_fallback_from=(
-                turn_model.requested_model_name if active_model_name != turn_model.requested_model_name else None
-            ),
+            budget_fallback_from=turn_model.budget_fallback_from,
         )
 
     async def generate_response(self, request: ResponseRequest) -> SourceFate:

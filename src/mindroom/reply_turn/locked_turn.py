@@ -35,7 +35,6 @@ from mindroom.final_delivery import (
     Owed,
     Suppressed,
     Suppression,
-    TurnEnd,
     TurnProgress,
 )
 from mindroom.judgment.conversation import conversation_context_before_sources
@@ -57,7 +56,6 @@ from mindroom.response_attempt import (
 )
 from mindroom.response_lifecycle import ResponseLifecycle, ResponseLifecycleDeps
 from mindroom.response_turn import ResponsePausedForApproval
-from mindroom.run_telemetry import project_run_telemetry
 from mindroom.streaming import PausePresentationError, StreamingDeliveryError
 from mindroom.thread_summary.schedule import thread_summary_message_count_hint
 from mindroom.turn_origin import TurnIntent
@@ -75,9 +73,8 @@ if TYPE_CHECKING:
     from mindroom.conversation_state_writer import ConversationStateWriter, ReplySession
     from mindroom.delivery_gateway import DeliveryGateway
     from mindroom.event_journal.approval_store import ApprovalStore
-    from mindroom.history.turn_recorder import TurnRecorder
+    from mindroom.final_delivery import TurnEnd
     from mindroom.history.types import HistoryScope
-    from mindroom.hooks import TurnOutcome
     from mindroom.judgment.state import JudgmentMessage
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.knowledge.utils import KnowledgeAccessSupport
@@ -88,6 +85,7 @@ if TYPE_CHECKING:
     from mindroom.reply_scope import ReplyRuntime, SpanHandle
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_payload_preparation import ResponsePayloadPreparer
+    from mindroom.run_telemetry import TurnTelemetry
     from mindroom.tool_system.runtime_context import ToolRuntimeSupport
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.turn_origin import TurnOrigin
@@ -170,10 +168,6 @@ class LockedTurns:
         turn again.
         """
         return self._turn_ends.pop(turn_id, None)
-
-    def remember_turn_end(self, turn_id: str, end: TurnEnd) -> None:
-        """Hand a settled run's terminal facts to its approval."""
-        self._turn_ends[turn_id] = end
 
     def pending_turn_end(self, turn_id: str) -> TurnEnd | None:
         """Read an approval's pending end without taking it from its owner."""
@@ -526,7 +520,6 @@ class LockedTurns:
         | None = None,
         participation: ParticipationGate | None = None,
         reply_session: ReplySession | None = None,
-        recorder: TurnRecorder | None = None,
     ) -> None:
         """Run generation and settle its terminal lifecycle exactly once: the one place a locked turn's ending is decided.
 
@@ -538,10 +531,7 @@ class LockedTurns:
         resumed = (claimed := current_span()) is not None and claimed.span.kind is rl.SpanKind.APPROVAL_RESUME
         async with (
             self._live_turn(request.turn_id),
-            lifecycle.turn(
-                approval_owns_end=partial(self._approval_owns_turn, request, lifecycle),
-                recorder=recorder,
-            ),
+            lifecycle.turn(approval_owns_end=partial(self._approval_owns_turn, request)),
         ):
             async with session_started_on_creation(
                 reply_session,
@@ -573,8 +563,6 @@ class LockedTurns:
                     contact_turn=request.contact is not None,
                 )
             progress.ending = outcome.ending
-            if recorder is not None and not isinstance(outcome.ending, AwaitingApproval):
-                outcome = replace(outcome, run=project_run_telemetry(outcome.extra_content, recorder=recorder))
             await self._finalize_locked_outcome(
                 lifecycle,
                 outcome,
@@ -594,12 +582,7 @@ class LockedTurns:
             if turn_id in self._turn_ends and self._turn_ends[turn_id] is None:
                 del self._turn_ends[turn_id]
 
-    async def _approval_owns_turn(
-        self,
-        request: ResponseRequest,
-        lifecycle: ResponseLifecycle,
-        end: TurnOutcome,
-    ) -> bool:
+    async def _approval_owns_turn(self, request: ResponseRequest, end: TurnEnd) -> bool:
         """Return whether an approval of this turn, paused, resumed, or waited for in place, owns the turn's end.
 
         A run starts only once no approval owns its source, or resumes the approval that does, so any approval of its
@@ -612,7 +595,7 @@ class LockedTurns:
         if request.turn_id not in self._turn_ends:
             return True
         if continuation is not None:
-            self.remember_turn_end(request.turn_id, TurnEnd(end, lifecycle.run))
+            self._turn_ends[request.turn_id] = end
         return continuation is not None
 
     async def _end_span_after_outcome(
@@ -645,7 +628,13 @@ class LockedTurns:
                 )
                 return outcome if noted is None else noted
 
-    def build_lifecycle(self, request: ResponseRequest, *, response_kind: str) -> ResponseLifecycle:
+    def build_lifecycle(
+        self,
+        request: ResponseRequest,
+        *,
+        response_kind: str,
+        telemetry: TurnTelemetry | None = None,
+    ) -> ResponseLifecycle:
         """Build one request's response lifecycle, with the identity its hooks and delivery carry."""
         return ResponseLifecycle(
             ResponseLifecycleDeps(
@@ -663,6 +652,7 @@ class LockedTurns:
                 contact_turn=request.contact is not None,
             ),
             pipeline_timing=request.pipeline_timing,
+            telemetry=telemetry,
         )
 
     async def run_stoppable[T](

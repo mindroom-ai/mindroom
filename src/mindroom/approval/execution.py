@@ -380,8 +380,14 @@ async def _stream_continuation_turn(
         run_id = str(uuid4())
         ctx = replace(ctx, run_id=run_id)
         add_approval_receipt_reader(run_id)
-    run_metadata: dict[str, Any] = turn_recorder.terminal_metadata if turn_recorder is not None else {}
+    run_metadata: dict[str, Any] = {}
     completed: list[CompletedAttempt] = []
+
+    def note_resolved_model(model_name: str) -> None:
+        if turn_recorder is not None and turn_recorder.telemetry is not None:
+            turn_recorder.telemetry.model_name = model_name
+        note_reply_model(config, model_name)
+
     stream = stream_agent_response(
         replace(
             ctx,
@@ -404,7 +410,7 @@ async def _stream_continuation_turn(
             turn_recorder=turn_recorder,
             run_metadata_collector=run_metadata,
             on_completed=completed.append,
-            on_model_resolved=partial(note_reply_model, config),
+            on_model_resolved=note_resolved_model,
             active_model=lambda: span_handle.reply_model if (span_handle := current_span()) is not None else None,
             subagent_cost=subagent_cost,
             response_event_id=current_reply_event_id,
@@ -531,6 +537,10 @@ class AgentApprovalExecution:
         model = continuation_model(config, self.runtime_paths, continuation)
         # A continuation stored without its model learns it here, before the resume shows any progress.
         note_reply_model(config, model.model_name)
+        telemetry = turn_recorder.telemetry if turn_recorder is not None else None
+        if telemetry is not None:
+            telemetry.model_name = model.model_name
+            telemetry.observe(persisted)
         build = await asyncio.to_thread(
             create_agent,
             continuation.entity_name,
@@ -563,10 +573,7 @@ class AgentApprovalExecution:
             session_id=continuation.session_id,
             storage_factory=storage_factory,
         )
-        storage = scope_run_storage(scope_context)
-        if turn_recorder is not None:
-            turn_recorder.observe_run(persisted)
-            storage = replace(storage, observe_run=turn_recorder.observe_run)
+        storage = scope_run_storage(scope_context, telemetry=telemetry)
         # The resumed turn goes on from what its subagents had cost before the pause.
         subagent_cost = SubagentCost(stored_receipts(persisted.metadata))
         delegation_depth = cli_call.delegation_depth if cli_call is not None else 0

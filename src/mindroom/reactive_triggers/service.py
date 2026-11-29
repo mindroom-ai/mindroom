@@ -9,7 +9,6 @@ import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Literal
-from uuid import uuid4
 
 import nio
 from pydantic import ValidationError
@@ -18,8 +17,7 @@ from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowe
 from mindroom.background_tasks import SupervisedLoop
 from mindroom.event_journal import ConversationCursor
 from mindroom.event_sources import EventSourceRegistry
-from mindroom.hooks.execution import make_judgment_observer
-from mindroom.judgment.observation import bind_judgment_observer
+from mindroom.hooks.execution import judgment_observation
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.conversation_reads import projected_visible_messages
@@ -1413,19 +1411,15 @@ class ReactiveTriggerService:
 
         triage_reason: str | None = None
         if rule.triage is not None:
-            observer = None
-            if self._hook_bindings is not None:
-                observer = make_judgment_observer(
-                    self._hook_bindings(),
-                    config=config,
-                    runtime_paths=self.runtime_paths,
-                    owner=self,
-                    correlation_id=uuid4().hex,
-                    agent_name=rule.target.agent,
-                    room_id=rule.target.room_id,
-                    thread_id=rule.target.thread_id,
-                )
-            with bind_judgment_observer(observer):
+            with judgment_observation(
+                self._hook_bindings() if self._hook_bindings is not None else None,
+                config,
+                self.runtime_paths,
+                owner=self,
+                agent_name=rule.target.agent,
+                room_id=rule.target.room_id,
+                thread_id=rule.target.thread_id,
+            ):
                 outcome = await evaluate_triage(
                     rule,
                     firing.event,

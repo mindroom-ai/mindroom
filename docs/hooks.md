@@ -279,11 +279,12 @@ Custom events default to 1000 ms.
   A turn paused for approval keeps its `turn_id` across a restart and ends when its approval does, also when its agent leaves the room (`cancelled`) or is removed from the config (`failed`).
 - **Terminal run telemetry**: `turn:ended`, `message:after_response`, and `message:cancelled` expose `ctx.run`, a frozen `RunTelemetry` when run facts are available. Nonterminal turn hooks leave it `None`.
   `fallback_from` is the model whose provider chain failed over; `budget_fallback_from` is the model requested before budget substitution. Unknown costs are `None`, not zero.
-  `run.provider_calls` lists dispatched provider attempts, including retries, failures, and interruptions. Each `ProviderCall` has an ID, a provider, timing, and that attempt's own reported `TokenCounts` when available. `run.provider_attempt_ids` gives just the IDs.
+  `run.provider_calls` lists dispatched provider attempts, including retries, failures, and interruptions. Each `ProviderCall` has an ID, a provider, timing, and that attempt's own reported `TokenCounts` when available.
   These observations do not change the Matrix run metadata format or the existing logical usage counters.
 - **`judgment:completed`**: `ctx.summary` describes one evaluation, including the static question ID, typed decision or failure, latency, and provider attempts. It never includes the prompt, rubric, candidate passages, document or trigger IDs, or raw exceptions.
-  `agents` and `rooms` match the evaluation scope when known. Subscribers do not delay the evaluation, and late observations may be dropped when the background queue is full.
-- **`reaction:received`**: `ctx.target_run_id` comes only from the current locally visible projection of the message being reacted to. It is `None` on a miss, redaction, or unavailable projection. The run ID lookup makes no Matrix request.
+  `agents` and `rooms` match the evaluation scope when known. Subscribers do not delay the evaluation, and observations may be dropped when the background queue is full.
+  OpenAI-compatible `model="auto"` routing has no Matrix room or turn, so its judgments match unscoped observers only.
+- **`reaction:received`**: `ctx.target_run_id` comes only from the current locally visible projection of the message being reacted to. It is `None` on a miss, redaction, or unavailable projection. The lookup reads projected `io.mindroom.ai_run` metadata without verifying the message sender, and makes no Matrix request.
 - Plugins requiring these observability fields or `judgment:completed` declare `"mindroom_plugin_api": "1.43"` in their manifest.
 - **`agent:started` with `required=True`**: use a short, separate required hook for initialization the bot must not run without, and keep optional work such as backfill or welcome messages in ordinary hooks.
   A failure or timeout stops the remaining startup hooks and fails that bot's startup like any other startup error.

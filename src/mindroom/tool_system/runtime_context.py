@@ -19,6 +19,7 @@ from mindroom.hooks import (
     emit,
     validate_event_name,
 )
+from mindroom.hooks.execution import judgment_observation
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.context_bound_streams import context_bound_async_stream
 from mindroom.tool_system.context_scope import (
@@ -39,6 +40,7 @@ from mindroom.workers.placements import placement_for_session
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
+    from contextlib import AbstractContextManager
     from pathlib import Path
 
     import nio
@@ -138,6 +140,27 @@ class ToolRuntimeContext:
     def current_config(self) -> Config:
         """Return the managed runtime's current config or this detached snapshot."""
         return self.config_provider() if self.config_provider is not None else self.config
+
+    def judgment_observation(
+        self,
+        *,
+        agent_name: str | None = None,
+        target: tuple[str, str | None] | None = None,
+    ) -> AbstractContextManager[None]:
+        """Observe judgments for this tool's agent and room, unless checking a different destination."""
+        room_id, thread_id = target if target is not None else (self.room_id, self.resolved_thread_id)
+        return judgment_observation(
+            self.hooks,
+            self.current_config,
+            self.runtime_paths,
+            owner=self.orchestrator,
+            correlation_id=self.correlation_id,
+            agent_name=agent_name or self.agent_name,
+            room_id=room_id,
+            thread_id=thread_id,
+            turn_id=self.turn_id,
+            parent_turn_id=self.parent_turn_id,
+        )
 
     @property
     def recipient(self) -> str:
@@ -722,6 +745,12 @@ async def emit_custom_event(
         message_received_depth=context.message_received_depth,
     )
     await emit(context.hooks.registry, event_name, hook_context)
+
+
+def detached_judgment_observation(config: Config, runtime_paths: RuntimePaths) -> AbstractContextManager[None]:
+    """Observe a detached judgment through configured plugins, without Matrix bindings or a turn."""
+    hooks = config_plugins(config, runtime_paths).hooks
+    return judgment_observation(HookBindings(registry=hooks), config, runtime_paths)
 
 
 @contextmanager

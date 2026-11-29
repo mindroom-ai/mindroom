@@ -4,18 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import math
-from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from time import perf_counter
 from typing import TYPE_CHECKING
 
-from mindroom.hooks.execution import tool_judgment_observer
 from mindroom.judgment.answers import JudgmentError
-from mindroom.judgment.observation import bind_judgment_observer
 from mindroom.logging_config import get_logger
 from mindroom.token_counting.counts import count
 from mindroom.token_counting.families import o200k_counter
-from mindroom.tool_system.context_scope import get_tool_runtime_context
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -85,12 +81,7 @@ async def retrieve[T](
         return _select(candidates, selection, reranked=False)
     started = perf_counter()
     try:
-        tool_context = get_tool_runtime_context()
-        observation = (
-            nullcontext() if tool_context is None else bind_judgment_observer(tool_judgment_observer(tool_context))
-        )
-        with observation:
-            scores = await asyncio.wait_for(reranker.ascore(query, [c.text for c in candidates]), deadline_seconds)
+        scores = await asyncio.wait_for(reranker.ascore(query, [c.text for c in candidates]), deadline_seconds)
         # A threshold reads the scores on the [0, 1] scale; an order alone reads any finite scale.
         unit_interval = selection.min_rerank_score is not None
         if len(scores) != len(candidates) or not all(_valid(score, unit_interval=unit_interval) for score in scores):

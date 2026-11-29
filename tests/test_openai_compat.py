@@ -19,7 +19,13 @@ from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from mindroom.tool_system.plugins import config_plugins
-from tests.conftest import completed_ai_response_mock, completing, install_model_providers
+from tests.conftest import (
+    completed_ai_response_mock,
+    completing,
+    install_model_providers,
+    publish_hook_plugin,
+    test_runtime_paths,
+)
 from tests.judgment_helpers import install_judgment_post
 
 if TYPE_CHECKING:
@@ -52,6 +58,7 @@ from mindroom.api import config_lifecycle, openai_compat
 from mindroom.api.main import initialize_api_app
 from mindroom.api.openai_request_parsing import ChatMessage, _extract_content_text, convert_messages, derive_session_id
 from mindroom.approval.tool_approval import shutdown_approval_runtime
+from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.budgets.monitor import BudgetMonitor
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
@@ -68,6 +75,7 @@ from mindroom.history.session_context import (
     load_bound_scope_session,
 )
 from mindroom.history.types import HistoryScope, PreparedHistoryState, ResolvedReplayPlan
+from mindroom.hooks import EVENT_JUDGMENT_COMPLETED, JudgmentCompletedContext, hook
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.search import AgentKnowledge
@@ -3024,15 +3032,24 @@ class TestAutoRouting:
     def test_auto_no_fit_does_not_fall_back_to_first_agent(
         self,
         test_config: Config,
+        tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         stream: bool,
     ) -> None:
         """An accepted no-fit returns an error before invoking any response agent."""
         test_config.router.judgment = TypeSafeJudgmentConfig(provider="typesafe")
-        runtime_paths = _runtime_paths_for_config(
-            test_config,
-            {"OPENAI_COMPAT_ALLOW_UNAUTHENTICATED": "true", "TYPESAFE_API_KEY": "synthetic"},
+        runtime_paths = replace(
+            test_runtime_paths(tmp_path),
+            process_env={"OPENAI_COMPAT_ALLOW_UNAUTHENTICATED": "true", "TYPESAFE_API_KEY": "synthetic"},
         )
+        persist_entity_accounts(test_config, runtime_paths)
+        observations: list[JudgmentCompletedContext] = []
+
+        @hook(EVENT_JUDGMENT_COMPLETED)
+        async def collect(context: JudgmentCompletedContext) -> None:
+            observations.append(context)
+
+        publish_hook_plugin(test_config, runtime_paths, "judgment-probe", [collect])
         posted = []
 
         async def post(_self: JudgmentClient, body: bytes) -> bytes:
@@ -3069,10 +3086,17 @@ class TestAutoRouting:
                     "stream": stream,
                 },
             )
+            assert app_client.portal is not None
+            assert app_client.portal.call(wait_for_background_tasks, 1)
         assert response.status_code == 400
         assert response.json()["error"]["code"] == "no_suitable_responder"
         assert len(posted) == 1
         response_agent.assert_not_called()
+        [observed] = observations
+        assert (observed.summary.question_id, observed.summary.decision) == ("responder_selection", "no_fit")
+        assert observed.correlation_id
+        assert observed.agent_name is observed.room_id is observed.thread_id is observed.turn_id is None
+        assert observed.parent_turn_id is observed.message_sender is None
 
     def test_auto_fallback_when_routing_fails(self, app_client: TestClient) -> None:
         """When suggest_responder returns None, falls back to first agent."""

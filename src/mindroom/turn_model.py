@@ -62,6 +62,11 @@ class TurnModel:
     # An explicit choice, a thread override, or the room's `model` setting chose the requested model.
     overridden: bool
 
+    @property
+    def budget_fallback_from(self) -> str | None:
+        """Return the requested model only when the budget replaced it."""
+        return self.requested_model_name if self.requested_model_name != self.model_name else None
+
 
 @dataclass(frozen=True)
 class TeamTurnModelSelection:

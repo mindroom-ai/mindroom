@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from dataclasses import dataclass, field
+from decimal import Decimal
 from math import isfinite
 from typing import TYPE_CHECKING
 
-from mindroom.constants import AI_RUN_METADATA_KEY
-from mindroom.llm.usage import TOKEN_FIELDS, TokenCounts
+from mindroom.ai_run_metadata import prior_usage_by_run, turn_usage
+from mindroom.budgets.pricing import model_prices, run_cost_usd
+from mindroom.delegation.cost import received_subagent_cost_usd, stored_receipts
+from mindroom.llm.runs import TeamRunRecord, run_tool_executions
+from mindroom.llm.usage import team_run_usage
+from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from mindroom.config.main import Config
+    from mindroom.llm.runs import AnyRunRecord
+    from mindroom.llm.usage import ProviderCall, TokenCounts
 
-    from mindroom.history.turn_recorder import TurnRecorder
-    from mindroom.llm.usage import ProviderCall
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -38,82 +43,82 @@ class RunTelemetry:
     tool_error_count: int | None = None
     provider_calls: tuple[ProviderCall, ...] = ()
 
-    @property
-    def provider_attempt_ids(self) -> tuple[str, ...]:
-        """Return the provider attempt IDs in observation order."""
-        return tuple(call.provider_attempt_id for call in self.provider_calls)
-
-
-def _section(content: Mapping[str, object], key: str) -> Mapping[str, object]:
-    value = content.get(key)
-    return value if isinstance(value, dict) else {}
-
-
-def _text(value: object) -> str | None:
-    return value if isinstance(value, str) and value else None
-
-
-def _cost(value: object) -> Decimal | None:
-    if not isinstance(value, str):
-        return None
-    try:
-        amount = Decimal(value)
-    except InvalidOperation:
-        return None
-    return amount if amount.is_finite() else None
-
-
-def _milliseconds(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, str | int | float):
-        return None
-    try:
-        milliseconds = float(value) * 1000
-    except (ValueError, OverflowError):
-        return None
-    return milliseconds if isfinite(milliseconds) else None
-
 
 def project_run_telemetry(
-    content: Mapping[str, object] | None,
+    record: AnyRunRecord,
+    config: Config,
     *,
-    recorder: TurnRecorder | None = None,
-    budget_fallback_from: str | None = None,
-) -> RunTelemetry | None:
-    """Project settled run facts once, using delivery metadata for aggregate turn usage and cost."""
-    payload = _section(content or {}, AI_RUN_METADATA_KEY)
-    if recorder is not None:
-        payload = {**payload, **_section(recorder.terminal_metadata, AI_RUN_METADATA_KEY)}
-    run_id = _text(payload.get("run_id"))
-    record = recorder.observed_runs.get(run_id or "") if recorder is not None else None
-    if record is None and recorder is not None:
-        record = next((run for run in reversed(recorder.observed_runs.values()) if run.parent_run_id is None), None)
-    if run_id is None and record is None:
-        return None
-    model = _section(payload, "model")
-    usage = _section(payload, "usage")
-    cost = _section(payload, "cost")
-    counters = {key: value for key in TOKEN_FIELDS if type(value := usage.get(key)) is int}
-    metrics = record.metrics if record is not None else None
-    tokens = metrics.tokens if metrics is not None and metrics.reported else None
-    tools = _section(payload, "tools").get("count")
-    known_tools = recorder.tools_for_run(record.run_id) if recorder is not None and record is not None else None
-    return RunTelemetry(
-        run_id=run_id or (record.run_id if record is not None else None),
-        parent_run_id=record.parent_run_id if record is not None else None,
-        workflow_run_id=_text((record.metadata or {}).get("workflow_run_id")) if record is not None else None,
-        model_name=_text(model.get("config")) or (record.model_name if record is not None else None),
-        model_id=_text(model.get("id")) or (record.model if record is not None else None),
-        provider=_text(model.get("provider")) or (record.model_provider if record is not None else None),
-        fallback_from=_text(model.get("fallback_from")),
-        budget_fallback_from=recorder.budget_fallback_from if recorder is not None else budget_fallback_from,
-        tokens=TokenCounts(**counters) if counters else tokens,
-        time_to_first_token_ms=_milliseconds(
-            usage.get("time_to_first_token", metrics.time_to_first_token if metrics is not None else None),
-        ),
-        duration_ms=_milliseconds(usage.get("duration", metrics.duration if metrics is not None else None)),
-        cost_usd=_cost(cost.get("usd")),
-        subagents_cost_usd=_cost(cost.get("subagents_usd")),
-        tool_count=tools if type(tools) is int else (len(known_tools) if known_tools is not None else None),
-        tool_error_count=sum(tool.is_error is True for tool in known_tools) if known_tools is not None else None,
-        provider_calls=tuple(recorder.provider_calls.values()) if recorder is not None else (),
+    model_name: str | None,
+    budget_fallback_from: str | None,
+    earlier_calls: tuple[ProviderCall, ...] = (),
+    subagents_usd: float | None = None,
+) -> RunTelemetry:
+    """Summarize a root run, including its team's members and any usage carried from spent attempts."""
+    members = record.ended_member_runs if isinstance(record, TeamRunRecord) else ()
+    metrics = turn_usage(
+        tuple(prior_usage_by_run(record.metadata).values()),
+        team_run_usage(record.metrics, (member.metrics for member in members)),
     )
+    resolved_name = record.model_name or model_name
+    configured = config.models.get(resolved_name) if resolved_name is not None else None
+    model_id = record.model or (configured.id if configured is not None else None)
+    cost = run_cost_usd(metrics, model_provider=record.model_provider, model_id=model_id, prices=model_prices(config))
+    if subagents_usd is None and (receipts := stored_receipts(record.metadata)):
+        subagents_usd = sum(receipts.values())
+    tools = run_tool_executions(record)
+    calls = {call.provider_attempt_id: call for call in earlier_calls}
+    for run in (*members, record):
+        calls.update((call.provider_attempt_id, call) for call in run.provider_calls)
+    workflow_run_id = (record.metadata or {}).get("workflow_run_id")
+    return RunTelemetry(
+        run_id=record.run_id,
+        parent_run_id=record.parent_run_id,
+        workflow_run_id=workflow_run_id if isinstance(workflow_run_id, str) else None,
+        model_name=resolved_name,
+        model_id=model_id,
+        provider=record.model_provider or (configured.provider if configured is not None else None),
+        fallback_from=model_name if resolved_name != model_name else None,
+        budget_fallback_from=budget_fallback_from,
+        tokens=metrics.tokens if metrics is not None and metrics.reported else None,
+        time_to_first_token_ms=_milliseconds(metrics.time_to_first_token) if metrics is not None else None,
+        duration_ms=_milliseconds(metrics.duration) if metrics is not None else None,
+        cost_usd=_usd(cost),
+        subagents_cost_usd=_usd(subagents_usd),
+        tool_count=len(tools),
+        tool_error_count=sum(tool.is_error is True for tool in tools),
+        provider_calls=tuple(calls.values()),
+    )
+
+
+def _milliseconds(seconds: float | None) -> float | None:
+    return seconds * 1000 if seconds is not None and isfinite(seconds * 1000) else None
+
+
+def _usd(amount: float | None) -> Decimal | None:
+    return Decimal(str(amount)) if amount is not None and isfinite(amount) else None
+
+
+@dataclass(slots=True)
+class TurnTelemetry:
+    """Collect content-free terminal facts; the latest root replaces everything except earlier provider calls."""
+
+    config: Config
+    model_name: str | None
+    budget_fallback_from: str | None
+    run: RunTelemetry | None = field(default=None, init=False)
+
+    def observe(self, record: AnyRunRecord) -> None:
+        """Observe a root snapshot, which already owns the team's member records."""
+        if record.parent_run_id is not None:
+            return
+        try:
+            self.run = project_run_telemetry(
+                record,
+                self.config,
+                model_name=self.model_name,
+                budget_fallback_from=self.budget_fallback_from,
+                earlier_calls=self.run.provider_calls if self.run is not None else (),
+                subagents_usd=received_subagent_cost_usd(),
+            )
+        except Exception:
+            logger.exception("run_telemetry_projection_failed", run_id=record.run_id)

@@ -63,7 +63,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal import ApprovalCall
     from mindroom.history.session_context import ScopeSessionContext
-    from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import HistoryScope, ResolvedReplayPlan
     from mindroom.hooks import EnrichmentItem
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
@@ -72,6 +71,7 @@ if TYPE_CHECKING:
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.response_turn import PausedAttempt
     from mindroom.run_storage import RunStorage, TerminalRecord
+    from mindroom.run_telemetry import TurnTelemetry
     from mindroom.streaming import ProgressPublisher
     from mindroom.teams.runtime import TeamCallKey, TeamRunEvent
     from mindroom.teams.spec import TeamMode, TeamSpec
@@ -79,7 +79,13 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 
-def _stored_paused_team_run(scope: ScopeSessionContext, run_id: str) -> tuple[TeamRunRecord, frozenset[str]]:
+def _stored_paused_team_run(
+    scope: ScopeSessionContext,
+    run_id: str,
+    *,
+    telemetry: TurnTelemetry | None,
+    model_name: str,
+) -> tuple[TeamRunRecord, frozenset[str]]:
     """Return the paused team run with pre-pause member runs hydrated, and the pre-pause finished member run IDs.
 
     A run of another session of the scope, or of a session with no stored row, is refused, as the agent path refuses it.
@@ -89,7 +95,11 @@ def _stored_paused_team_run(scope: ScopeSessionContext, run_id: str) -> tuple[Te
     if not isinstance(persisted, TeamRunRecord) or persisted.status is not RunStatus.paused:
         msg = f"Paused team run {run_id!r} is no longer available"
         raise RuntimeError(msg)
-    return _hydrate_paused_team_member_runs(persisted, runs)
+    record, ended_ids = hydrate_team_member_runs(persisted, runs)
+    if telemetry is not None:
+        telemetry.model_name = model_name
+        telemetry.observe(record)
+    return record, ended_ids
 
 
 def _route_decisions(
@@ -306,11 +316,11 @@ def _show_resumed_handovers(
         attempt.show_unshown_handover(run)
 
 
-def _hydrate_paused_team_member_runs(
+def hydrate_team_member_runs(
     persisted: TeamRunRecord,
     session_runs: Sequence[AnyRunRecord],
 ) -> tuple[TeamRunRecord, frozenset[str]]:
-    """Restore pre-pause member runs onto a reloaded paused team record, returning ``(hydrated, pre_pause_finished_ids)``.
+    """Restore member runs onto a reloaded team record; also return the IDs of members that did not pause.
 
     ``ended_member_runs`` is never stored on the team row itself, so a reloaded paused run starts without pre-pause
     member rows. Hydrating it once from the session's stored child rows gives both live progress and final
@@ -327,19 +337,6 @@ def _hydrate_paused_team_member_runs(
         by_id[member.run_id] = member
     pre_pause_finished_ids = frozenset(run_id for run_id in by_id if run_id not in paused_member_ids)
     return replace(persisted, ended_member_runs=list(by_id.values())), pre_pause_finished_ids
-
-
-def _resumed_team_storage(
-    scope: ScopeSessionContext,
-    record: TeamRunRecord,
-    recorder: TurnRecorder | None,
-) -> RunStorage:
-    storage = scope_run_storage(scope)
-    if recorder is None:
-        return storage
-    for run in (record, *record.ended_member_runs):
-        recorder.observe_run(run)
-    return replace(storage, observe_run=recorder.observe_run)
 
 
 @owned_tool_execution(
@@ -369,7 +366,7 @@ async def continue_paused_team_run(
     system_enrichment_items: tuple[EnrichmentItem, ...],
     quiet: bool,
     live_ai_run: ReplyAiRunProgress | None = None,
-    turn_recorder: TurnRecorder | None = None,
+    telemetry: TurnTelemetry | None = None,
 ) -> CompletedApprovalRun | PausedAttempt:
     """Rebuild a team and continue its exact persisted paused run.
 
@@ -404,7 +401,12 @@ async def continue_paused_team_run(
     )
     try:
         set_consumption_storage(scope.storage_factory)
-        persisted, pre_pause_finished_ids = _stored_paused_team_run(scope, run_id)
+        persisted, pre_pause_finished_ids = _stored_paused_team_run(
+            scope,
+            run_id,
+            telemetry=telemetry,
+            model_name=model_name,
+        )
         decided = approval_decisions(approval_calls)
         tools = current_plugins(config, runtime_paths).tools
         async with asyncio.TaskGroup() as recovery:
@@ -469,7 +471,7 @@ async def continue_paused_team_run(
             tool_trace=prior_tool_trace,
             preview_limits=config.defaults.tool_trace_preview.to_limits(),
         )
-        storage = _resumed_team_storage(scope, persisted, turn_recorder)
+        storage = scope_run_storage(scope, telemetry=telemetry)
         attempt = TeamAttempt(
             run_id=run_id,
             members=members,

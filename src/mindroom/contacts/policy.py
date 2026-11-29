@@ -8,6 +8,7 @@ Everything fails closed: a message that cannot be checked is never sent.
 from __future__ import annotations
 
 import re
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Literal
@@ -15,11 +16,10 @@ from uuid import uuid4
 
 from mindroom.contacts.parties import party_name, party_reference
 from mindroom.hooks import EVENT_CONTACT_BEFORE_SEND, ContactBeforeSendContext, emit_policy
-from mindroom.hooks.execution import make_judgment_observer
 from mindroom.judgment.evaluator import create_judgment_evaluator
-from mindroom.judgment.observation import bind_judgment_observer
 from mindroom.judgment.state import JudgmentMessage, JudgmentQuestion, build_judgment_request
 from mindroom.matrix.conversation_reads import consecutive_agent_messages
+from mindroom.tool_system.runtime_context import get_tool_runtime_context
 
 if TYPE_CHECKING:
     from mindroom.config.judgment import JudgmentConfig
@@ -225,28 +225,24 @@ async def _judge_refusal(
     request = build_judgment_request(question, (JudgmentMessage("user", text),), instructions=rules)
     if not request.complete:
         return "deny", f"The message cannot be checked ({request.incomplete_reason})."
-    observer = make_judgment_observer(
-        context.hooks,
-        config=config,
-        runtime_paths=runtime_paths,
-        owner=context.orchestrator,
-        correlation_id=context.correlation_id or uuid4().hex,
-        agent_name=sender.id,
-        room_id=room_id,
-        thread_id=thread_id,
-        turn_id=context.turn_id,
-        parent_turn_id=context.parent_turn_id,
+    evaluate = create_judgment_evaluator(
+        judge,
+        config,
+        runtime_paths,
+        owner=f"{runtime_paths.storage_root}:{sender.id}",
+        question_id=question.id,
     )
-    with bind_judgment_observer(observer):
-        evaluate = create_judgment_evaluator(
-            judge,
-            config,
-            runtime_paths,
-            owner=f"{runtime_paths.storage_root}:{sender.id}",
-            question_id=_CONTACT_RULES_QUESTION_ID,
-        )
-        if evaluate is None:
-            return "deny", _UNCHECKED
+    if evaluate is None:
+        return "deny", _UNCHECKED
+    # A Matrix operation can target a contact from a different conversation, or outside a tool scope.
+    same_scope = context is get_tool_runtime_context() and (sender.id, room_id, thread_id) == (
+        context.agent_name,
+        context.room_id,
+        context.resolved_thread_id,
+    )
+    with (
+        nullcontext() if same_scope else context.judgment_observation(agent_name=sender.id, target=(room_id, thread_id))
+    ):
         result = await evaluate(request)
     if result.failure is not None or result.decision is None:
         return "deny", _UNCHECKED

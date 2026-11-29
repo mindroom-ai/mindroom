@@ -48,8 +48,6 @@ from mindroom.external_triggers.store import (
     ExternalTriggerStoreError,
     ExternalTriggerTarget,
 )
-from mindroom.hooks.execution import tool_judgment_observer
-from mindroom.judgment.observation import bind_judgment_observer
 from mindroom.logging_config import get_logger
 from mindroom.matrix.room_reconciliation import read_room_state
 from mindroom.matrix.state import resolve_room_id
@@ -1754,13 +1752,7 @@ class TriggersTools(Toolkit):
         triage_decision: bool | None = None
         triage_reason: str | None = None
         if matched and rule.triage is not None:
-            with bind_judgment_observer(tool_judgment_observer(context)):
-                outcome = await evaluate_triage(
-                    rule,
-                    event,
-                    config=context.config,
-                    runtime_paths=context.runtime_paths,
-                )
+            outcome = await evaluate_triage(rule, event, config=context.config, runtime_paths=context.runtime_paths)
             triage_decision = outcome.act
             triage_reason = outcome.reason if outcome.act else (outcome.failure or outcome.reason)
 

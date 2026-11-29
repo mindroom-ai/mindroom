@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from functools import partial
 from time import perf_counter
 from typing import TYPE_CHECKING, Literal
-from uuid import uuid4
 
 from mindroom.config.judgment import LLMJudgmentConfig, OpenAIDecisionsJudgmentConfig
 from mindroom.credentials.environment import get_secret_from_env
@@ -49,6 +48,7 @@ def create_judgment_evaluator(
     *,
     owner: str,
     question_id: str,
+    summary_question_id: str | None = None,
 ) -> _JudgmentEvaluator[bool] | None:
     """Bind a boolean backend without starting an inference request."""
     if isinstance(settings, LLMJudgmentConfig):
@@ -58,7 +58,7 @@ def create_judgment_evaluator(
         if client is None:
             return None
         evaluate = partial(client.judge, owner=owner, allow_network=True)
-    return _logged_evaluator(evaluate, settings, question_id=question_id)
+    return _logged_evaluator(evaluate, settings, question_id=question_id, summary_question_id=summary_question_id)
 
 
 def create_choice_evaluator(
@@ -100,6 +100,7 @@ def create_batch_evaluator(
     *,
     owner: str,
     capacity: JudgmentCapacity,
+    summary_question_id: str,
 ) -> BatchEvaluator | None:
     """Bind a probability backend's batched predicates under their own capacity."""
     client = _probability_client(settings, runtime_paths, question_id=_BATCH, capacity=capacity)
@@ -111,6 +112,7 @@ def create_batch_evaluator(
             settings,
             question_id=_BATCH,
             kind="batch",
+            summary_question_id=summary_question_id,
         ),
         fits=client.batch_fits,
     )
@@ -187,13 +189,10 @@ def _logged_evaluator[T](
     *,
     question_id: str,
     kind: Literal["boolean", "choice", "batch"] = "boolean",
+    summary_question_id: str | None = None,
 ) -> _JudgmentEvaluator[T]:
-    bound_observer = current_judgment_observer()
     model_alias = settings.model if isinstance(settings, LLMJudgmentConfig) else None
     threshold = None if isinstance(settings, LLMJudgmentConfig) else settings.threshold
-    summary_question_id = "reactive_trigger" if question_id.startswith("reactive_trigger:") else question_id
-    if kind == "batch":
-        summary_question_id = "knowledge_rerank"
 
     def _emit(
         request: JudgmentRequest,
@@ -225,8 +224,7 @@ def _logged_evaluator[T](
             return
         choice, answered, refused, outcome = _summarize_decision(None if result is None else result.decision, failure)
         summary = JudgmentSummary(
-            judgment_id=uuid4().hex,
-            question_id=summary_question_id,
+            question_id=summary_question_id or question_id,
             kind=kind,
             backend=settings.provider,
             outcome=outcome,
@@ -250,7 +248,7 @@ def _logged_evaluator[T](
             logger.warning("Judgment observer failed")
 
     async def logged(request: JudgmentRequest) -> JudgmentResult[T]:
-        observer = current_judgment_observer() or bound_observer
+        observer = current_judgment_observer()
         started = perf_counter()
         result: JudgmentResult[T] | None = None
         failure: JudgmentFailure | Literal["cancelled"] | None = None

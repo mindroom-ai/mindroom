@@ -1742,6 +1742,10 @@ depends_on = [
     "mindroom.final_delivery",
     "mindroom.history.turn_recorder",
     "mindroom.run_telemetry",
+    "mindroom.history.session_context",
+    "mindroom.history.types",
+    "mindroom.session_storage.lanes",
+    "mindroom.llm",
 ]
 visibility = ["mindroom.bot"]
 
@@ -5034,6 +5038,8 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.timing",
     "mindroom.background_tasks",
+    "mindroom.judgment.observation",
+    "mindroom.matrix.guarded_rooms",
 ]
 
 [[modules]]
@@ -5503,7 +5509,6 @@ depends_on = [
     "mindroom.error_handling",
     "mindroom.final_delivery",
     "mindroom.turn_origin",
-    "mindroom.run_telemetry",
 ]
 visibility = [
     "mindroom.bot",
@@ -5602,7 +5607,7 @@ depends_on = [
     "mindroom.timing",
     "mindroom.turn_origin",
     "mindroom.hooks.execution",
-    "mindroom.judgment.observation",
+    "mindroom.run_telemetry",
 ]
 
 [[modules]]
@@ -5659,7 +5664,6 @@ depends_on = [
     "mindroom.final_delivery",
     "mindroom.logging_config",
     "mindroom.message_target",
-    "mindroom.run_telemetry",
 ]
 visibility = [
     "mindroom.bot",
@@ -6466,6 +6470,7 @@ depends_on = [
 path = "mindroom.matrix.guarded_rooms"
 depends_on = []
 visibility = [
+    "mindroom.hooks.execution",
     "mindroom.custom_tools.matrix_conversation_operations",
     "mindroom.ingress_validation",
     "mindroom.matrix.client_delivery",
@@ -8312,13 +8317,13 @@ depends_on = [
     "mindroom.attachments.ids",
     "mindroom.authorization",
     "mindroom.logging_config",
+    "mindroom.hooks.execution",
 ]
 
 [[modules]]
 path = "mindroom.tool_system.context_scope"
-depends_on = []
+depends_on = ["mindroom.judgment.observation"]
 visibility = [
-    "mindroom.knowledge.retrieval",
     "mindroom.providers.registry",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.invocation",
@@ -9542,7 +9547,6 @@ depends_on = [
     "mindroom.timing",
     "mindroom.turn_origin",
     "mindroom.hooks.execution",
-    "mindroom.judgment.observation",
 ]
 visibility = [
     "mindroom.bot",
@@ -10014,9 +10018,6 @@ depends_on = [
     "mindroom.token_counting.counts",
     "mindroom.token_counting.families",
     "mindroom.logging_config",
-    "mindroom.tool_system.context_scope",
-    "mindroom.judgment.observation",
-    "mindroom.hooks.execution",
 ]
 visibility = ["mindroom.knowledge.search", "mindroom.memory._file_backend"]
 
@@ -10097,6 +10098,7 @@ from = ["mindroom.routing"]
 
 [[interfaces]]
 expose = [
+    "resume.hydrate_team_member_runs",
     "envelope.prepare_materialized_team_execution",
     "envelope.run_prepared_team",
     "envelope.TeamTurnSpec",
@@ -10651,6 +10653,7 @@ from = ["mindroom.tool_system.dependencies"]
 
 [[interfaces]]
 expose = [
+    "detached_judgment_observation",
     "WorkerProgressEvent",
     "WorkerProgressPump",
     "ToolRuntimeContext",
@@ -12115,6 +12118,7 @@ depends_on = [
     "mindroom.background_tasks",
 ]
 visibility = [
+    "mindroom.approval.continuation_runner",
     "mindroom.response_runner",
     "mindroom.ai",
     "mindroom.api.openai_compat",
@@ -14927,8 +14931,7 @@ depends_on = [
     "mindroom.judgment.evaluator",
     "mindroom.judgment.state",
     "mindroom.matrix.conversation_reads",
-    "mindroom.hooks.execution",
-    "mindroom.judgment.observation",
+    "mindroom.tool_system.runtime_context",
 ]
 
 [[modules]]
@@ -15229,7 +15232,6 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.logging_config",
     "mindroom.requester_identity",
-    "mindroom.judgment.observation",
     "mindroom.hooks.execution",
 ]
 
@@ -15270,8 +15272,6 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.requester_identity",
     "mindroom.turn_origin",
-    "mindroom.judgment.observation",
-    "mindroom.hooks.execution",
 ]
 
 [[modules]]
@@ -18146,7 +18146,6 @@ depends_on = [
     "mindroom.routing",
     "mindroom.turn_origin",
     "mindroom.turn_record",
-    "mindroom.judgment.observation",
     "mindroom.hooks.execution",
 ]
 
@@ -18462,4 +18461,10 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.run_telemetry"
-depends_on = ["mindroom.constants", "mindroom.llm"]
+depends_on = [
+    "mindroom.ai_run_metadata",
+    "mindroom.budgets.pricing",
+    "mindroom.delegation.cost",
+    "mindroom.llm",
+    "mindroom.logging_config",
+]

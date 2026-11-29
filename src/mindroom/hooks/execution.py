@@ -15,7 +15,9 @@ from uuid import uuid4
 from mindroom.background_tasks import create_background_task
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_resolution import owner_matrix_id
+from mindroom.judgment.observation import bind_judgment_observer
 from mindroom.logging_config import get_logger
+from mindroom.matrix.guarded_rooms import detached_room_guard_context
 from mindroom.timing import elapsed_ms_since
 from mindroom.tool_system.tool_environment import ToolEnvironment
 
@@ -59,14 +61,14 @@ from .types import (
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+    from contextlib import AbstractContextManager
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.judgment.observation import JudgmentObserver, JudgmentSummary
+    from mindroom.judgment.observation import JudgmentSummary
     from mindroom.runtime_protocols import OrchestratorRuntime
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
-    from .context import HookBindings
+    from .context import HookBindings, HookContextSupport
     from .registry import HookRegistry
 
 logger = get_logger(__name__)
@@ -339,35 +341,32 @@ async def emit(
         _EMIT_DEPTH.reset(token)
 
 
-def make_judgment_observer(
-    bindings: HookBindings,
-    *,
+def judgment_observation(
+    bindings: HookBindings | None,
     config: Config,
     runtime_paths: RuntimePaths,
-    owner: object | None,
-    correlation_id: str,
+    *,
+    owner: object | None = None,
+    correlation_id: str | None = None,
     agent_name: str | None = None,
     room_id: str | None = None,
     thread_id: str | None = None,
     turn_id: str | None = None,
     parent_turn_id: str | None = None,
-) -> JudgmentObserver | None:
-    """Capture hook identity; enqueue observations without waiting on plugins or retaining tool context."""
+) -> AbstractContextManager[None]:
+    """Observe judgments in this scope without waiting for plugin hooks or sharing request authority."""
     event = EVENT_JUDGMENT_COMPLETED
-    if not bindings.registry.has_hooks(event):
-        return None
-    base = bindings.context_kwargs(event, config=config, runtime_paths=runtime_paths, correlation_id=correlation_id)
+    if bindings is None or not bindings.registry.has_hooks(event):
+        return bind_judgment_observer(None)
+    registry = bindings.registry
+    base = bindings.context_kwargs(
+        event,
+        config=config,
+        runtime_paths=runtime_paths,
+        correlation_id=correlation_id or uuid4().hex,
+    )
 
     def observe(summary: JudgmentSummary) -> None:
-        depth = _EMIT_DEPTH.get() + 1
-        if depth >= _MAX_EMIT_DEPTH:
-            logger.warning(
-                "Dropping nested hook emission after recursion limit",
-                event_name=event,
-                correlation_id=correlation_id,
-                max_depth=_MAX_EMIT_DEPTH,
-            )
-            return
         if len(_pending_judgments) >= _MAX_PENDING_JUDGMENTS:
             dropped = next(_dropped_judgments)
             if dropped & (dropped - 1) == 0:
@@ -382,11 +381,11 @@ def make_judgment_observer(
             turn_id=turn_id,
             parent_turn_id=parent_turn_id,
         )
-        # Propagate just the recursion guard, not the caller's observer, tool, or request authority.
-        detached = Context()
-        detached.run(_EMIT_DEPTH.set, depth)
+        # Carry restrictions only. emit owns the depth increment and cap.
+        detached = detached_room_guard_context()
+        detached.run(_EMIT_DEPTH.set, _EMIT_DEPTH.get())
         task = create_background_task(
-            emit(bindings.registry, event, context),
+            emit(registry, event, context),
             name=event,
             owner=owner,
             context=detached,
@@ -394,22 +393,30 @@ def make_judgment_observer(
         _pending_judgments.add(task)
         task.add_done_callback(_pending_judgments.discard, context=Context())
 
-    return observe
+    return bind_judgment_observer(observe)
 
 
-def tool_judgment_observer(context: ToolRuntimeContext) -> JudgmentObserver | None:
-    """Scope judgments a tool runs to its active agent, which may differ from the turn's transport."""
-    return make_judgment_observer(
-        context.hooks,
-        config=context.current_config,
-        runtime_paths=context.runtime_paths,
-        owner=context.orchestrator,
-        correlation_id=context.correlation_id or uuid4().hex,
-        agent_name=context.agent_name,
-        room_id=context.room_id,
-        thread_id=context.resolved_thread_id,
-        turn_id=context.turn_id,
-        parent_turn_id=context.parent_turn_id,
+def bot_judgment_observation(
+    support: HookContextSupport,
+    *,
+    correlation_id: str,
+    room_id: str,
+    thread_id: str | None,
+    turn_id: str | None = None,
+) -> AbstractContextManager[None]:
+    """Observe a bot's judgments before it has installed a tool runtime context."""
+    if not support.registry.has_hooks(EVENT_JUDGMENT_COMPLETED):
+        return bind_judgment_observer(None)
+    return judgment_observation(
+        support.bindings(),
+        support.runtime.config,
+        support.runtime_paths,
+        owner=support.runtime,
+        correlation_id=correlation_id,
+        agent_name=support.agent_name,
+        room_id=room_id,
+        thread_id=thread_id,
+        turn_id=turn_id,
     )
 
 

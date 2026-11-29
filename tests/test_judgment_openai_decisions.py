@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -444,6 +445,7 @@ async def test_batch_evaluator_logs_a_count_not_every_probability(
         paths,
         owner="root:rerank",
         capacity=JudgmentCapacity(max_concurrent=1, max_per_owner=1),
+        summary_question_id="knowledge_rerank",
     )
     assert batch is not None
     with capture_logs() as logs:
@@ -459,7 +461,15 @@ async def test_batch_evaluator_uses_its_own_capacity(tmp_path: Path, monkeypatch
     paths = test_runtime_paths(tmp_path)
     settings = OpenAIDecisionsJudgmentConfig(provider="openai_decisions", timeout_seconds=2)
     capacity = JudgmentCapacity(max_concurrent=2, max_per_owner=2)
-    assert create_batch_evaluator(settings, paths, owner="root:rerank", capacity=capacity) is None
+    create_batch = partial(
+        create_batch_evaluator,
+        settings,
+        paths,
+        owner="root:rerank",
+        capacity=capacity,
+        summary_question_id="knowledge_rerank",
+    )
+    assert create_batch() is None
 
     get_runtime_shared_credentials_manager(paths).save_credentials("openai", {"api_key": "stored-openai-key"})
     both_running = asyncio.Event()
@@ -475,7 +485,7 @@ async def test_batch_evaluator_uses_its_own_capacity(tmp_path: Path, monkeypatch
         return response
 
     install_judgment_post(monkeypatch, post)
-    batch = create_batch_evaluator(settings, paths, owner="root:rerank", capacity=capacity)
+    batch = create_batch()
     assert batch is not None
     assert batch.fits(_batch_request())
     results = await asyncio.gather(batch.evaluate(_batch_request()), batch.evaluate(_batch_request()))

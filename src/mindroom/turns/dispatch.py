@@ -42,8 +42,7 @@ from mindroom.dispatch_source import (
 )
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.hooks import MessageEnvelope, hook_ingress_policy
-from mindroom.hooks.execution import make_judgment_observer
-from mindroom.judgment.observation import bind_judgment_observer
+from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.logging_config import bound_log_context
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.media import is_matrix_media_msgtype
@@ -1169,18 +1168,13 @@ class TurnDispatcher:
                 assert action.form_team.mode is not None
                 target_member_names = action.form_team.eligible_member_names
                 if action.form_team.intent is not TeamIntent.CONFIGURED_TEAM and event.body:
-                    observer = make_judgment_observer(
-                        self.deps.ingress_hook_runner.hook_context.bindings(),
-                        config=self.deps.runtime.config,
-                        runtime_paths=self.deps.runtime_paths,
-                        owner=self.deps.runtime,
+                    with bot_judgment_observation(
+                        self.deps.ingress_hook_runner.hook_context,
                         correlation_id=dispatch.correlation_id,
-                        agent_name=self.deps.agent_name,
                         room_id=dispatch.target.room_id,
                         thread_id=dispatch.target.resolved_thread_id,
                         turn_id=turn_id,
-                    )
-                    with bind_judgment_observer(observer):
+                    ):
                         team_mode = await select_ad_hoc_team_mode(
                             event.body,
                             action.form_team.eligible_member_names,

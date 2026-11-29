@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from mindroom.history.types import HistoryScope
     from mindroom.llm.runs import AnyRunRecord, RunRecord
     from mindroom.response_turn import TurnRunState
+    from mindroom.run_telemetry import TurnTelemetry
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
     from mindroom.usage.storage import IndependentUsageKind
@@ -42,12 +43,17 @@ class RunStorage:
     scope: HistoryScope | None
     replays: Callable[[AnyRunRecord], bool] | None = None
     usage_kind: IndependentUsageKind | None = None
-    observe_run: Callable[[AnyRunRecord], None] | None = None
+    telemetry: TurnTelemetry | None = None
 
 
-def scope_run_storage(scope_context: ScopeSessionContext) -> RunStorage:
+def scope_run_storage(
+    scope_context: ScopeSessionContext,
+    *,
+    telemetry: TurnTelemetry | None = None,
+) -> RunStorage:
     """Return where a run in ``scope_context`` is stored, giving a scope without a stored session its first one."""
-    return RunStorage(scope_context.storage, scope_context.stored_or_first_session(), scope_context.scope)
+    session = scope_context.stored_or_first_session()
+    return RunStorage(scope_context.storage, session, scope_context.scope, telemetry=telemetry)
 
 
 def bind_turn_session(
@@ -65,15 +71,8 @@ def bind_turn_session(
     mid-turn fold stays in its own run instead of leaving a summary of what it read in the scope.
     """
     run.scope_context = run.scope.with_session()
-    storage = scope_run_storage(run.scope_context)
-    scope = storage.scope if usage_kind is None else None
-    return replace(
-        storage,
-        replays=replays,
-        usage_kind=usage_kind,
-        scope=scope,
-        observe_run=run.record.observe_run if run.record.collect_telemetry else None,
-    )
+    storage = scope_run_storage(run.scope_context, telemetry=run.record.telemetry)
+    return replace(storage, replays=replays, usage_kind=usage_kind, scope=storage.scope if usage_kind is None else None)
 
 
 @dataclass
@@ -149,8 +148,8 @@ def persist_into[R: AnyRunRecord](
     async def persist(record: AnyRunRecord) -> None:
         if terminal is not None:
             terminal.keep(record)
-        if storage is not None and storage.observe_run is not None:
-            storage.observe_run(record)
+        if storage is not None and storage.telemetry is not None:
+            storage.telemetry.observe(record)
         if store_persist is not None:
             await store_persist(record)
 

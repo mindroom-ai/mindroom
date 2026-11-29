@@ -8,7 +8,7 @@ Tasks a guarded context starts inherit the guard.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -39,6 +39,13 @@ def allowed_send() -> Iterator[None]:
         yield
     finally:
         _SEND_ALLOWED.reset(token)
+
+
+def detached_room_guard_context() -> Context:
+    """Retain the guarded room without carrying a caller's send exemption or any other context."""
+    context = Context()
+    context.run(_GUARDED_ROOM.set, _GUARDED_ROOM.get())
+    return context
 
 
 def send_refused(room_id: str) -> bool:

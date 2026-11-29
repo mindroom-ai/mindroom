@@ -7,7 +7,6 @@ from decimal import Decimal
 from functools import partial
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
-from uuid import UUID
 
 import pytest
 
@@ -61,23 +60,27 @@ def _observe(bot: AgentBot) -> list[tuple[str, RunTelemetry | None]]:
     """Record lifecycle and delivery notifications with the run each can see."""
     seen: list[tuple[str, RunTelemetry | None]] = []
 
-    @hook(EVENT_MESSAGE_AFTER_RESPONSE, name="observe_after")
-    async def after(ctx: AfterResponseContext) -> None:
-        seen.append((ctx.event_name, ctx.run))
-
-    @hook(EVENT_MESSAGE_CANCELLED, name="observe_cancelled")
-    async def cancelled(ctx: CancelledResponseContext) -> None:
-        seen.append((ctx.event_name, ctx.run))
-
-    def turn_event(event: str) -> object:
+    def record(event: str) -> object:
         @hook(event, name=event.replace(":", "_"))
-        async def turn(ctx: TurnLifecycleContext) -> None:
+        async def observe(ctx: AfterResponseContext | CancelledResponseContext | TurnLifecycleContext) -> None:
             seen.append((ctx.event_name, ctx.run))
 
-        return turn
+        return observe
 
-    events = (EVENT_TURN_STARTED, EVENT_TURN_PAUSED, EVENT_TURN_RESUMED, EVENT_TURN_ENDED)
-    _publish_hooks(bot, [after, cancelled, *(turn_event(event) for event in events)])
+    _publish_hooks(
+        bot,
+        [
+            record(event)
+            for event in (
+                EVENT_TURN_STARTED,
+                EVENT_TURN_PAUSED,
+                EVENT_TURN_RESUMED,
+                EVENT_TURN_ENDED,
+                EVENT_MESSAGE_AFTER_RESPONSE,
+                EVENT_MESSAGE_CANCELLED,
+            )
+        ],
+    )
     return seen
 
 
@@ -111,8 +114,8 @@ async def test_terminal_hooks_share_usage_and_recorded_tool_errors(
     assert run.cost_usd is None
     assert run.subagents_cost_usd is None
     assert (run.tool_count, run.tool_error_count) == (1, 1)
-    assert len(set(run.provider_attempt_ids)) == 2
-    assert all(UUID(attempt).hex == attempt for attempt in run.provider_attempt_ids)
+    attempt_ids = {call.provider_attempt_id for call in run.provider_calls}
+    assert len(run.provider_calls) == len(attempt_ids) == 2
     assert {call.run_id for call in run.provider_calls} == {run.run_id}
 
 
@@ -181,7 +184,7 @@ async def test_team_terminal_run_includes_its_members_provider_calls(
     event, run = seen[-1]
     assert event == EVENT_TURN_ENDED
     assert run is not None
-    assert len(set(run.provider_attempt_ids)) == 4
+    assert len({call.provider_attempt_id for call in run.provider_calls}) == 4
     assert sum(call.run_id == run.run_id for call in run.provider_calls) == 2
     assert sum(call.parent_run_id == run.run_id for call in run.provider_calls) == 2
 
@@ -217,26 +220,28 @@ async def test_cancelled_hook_observes_the_interrupted_provider_attempt(
 
 
 @pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize("team", [False, True], ids=["agent", "team"])
 async def test_pause_and_resume_do_not_expose_telemetry_until_the_original_turn_ends(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    team: bool,
 ) -> None:
     """The approval settles the original turn with provider calls from both legs."""
     first, second = usage(10, 2), usage(13, 4)
-    turn = await _turn(
-        tmp_path,
-        monkeypatch,
-        streaming=False,
-        tools=[_ECHO_TOOL],
-        scripts={"default": [calls(tool_call("echo", "call", text="hi"), metrics=first), answer("Approved.", second)]},
-    )
-    install_model_providers(monkeypatch, {"default": pipeline_provider(turn.models["default"])})
+    approved = [calls(tool_call("echo", "call", text="hi"), metrics=first), answer("Approved.", second)]
+    scripts = _team_scripts(consensus=answer("Consensus.")) if team else {"default": approved}
+    if team:
+        scripts["writer-model"] = approved
+    turn = await _turn(tmp_path, monkeypatch, streaming=False, tools=[] if team else [_ECHO_TOOL], scripts=scripts)
+    if team:
+        turn.bot.config.agents["writer"].tools = [_ECHO_TOOL]
+    install_model_providers(monkeypatch, {name: pipeline_provider(model) for name, model in turn.models.items()})
     seen = _observe(turn.bot)
     stop = turn.bot._journal_store.approval_signals.follow_ended_approvals(turn.bot.end_paused_turn)
     _require_echo_approval(turn)
     try:
         with patch("mindroom.approval.response.evaluate_tool_approval", AsyncMock(return_value=(False, 60.0))):
-            await turn.runner.generate_response(_plain_request(_target()))
+            await (_team_reply(turn) if team else turn.runner.generate_response(_plain_request(_target())))
         assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
     finally:
         stop()
@@ -248,6 +253,9 @@ async def test_pause_and_resume_do_not_expose_telemetry_until_the_original_turn_
     assert run is not None
     assert run is terminal
     assert run.tokens == first.tokens + second.tokens
-    assert (run.tool_count, run.tool_error_count) == (1, 0)
-    assert len(set(run.provider_attempt_ids)) == 2
-    assert {call.run_id for call in run.provider_calls} == {run.run_id}
+    assert (run.tool_count, run.tool_error_count) == (2 if team else 1, 0)
+    attempt_ids = {call.provider_attempt_id for call in run.provider_calls}
+    assert len(run.provider_calls) == len(attempt_ids) == (5 if team else 2)
+    assert all(run.run_id in {call.run_id, call.parent_run_id} for call in run.provider_calls)
+    stored = turn.team_runs() if team else turn.agent_runs()
+    assert {call for record in stored for call in record.provider_calls} == set(run.provider_calls)

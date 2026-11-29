@@ -276,7 +276,7 @@ _SIGNATURES = {
     "Image": "(*, id, url, filepath, content, format, mime_type, detail, original_prompt, revised_prompt, alt_text, metadata)",
     "JudgmentCompletedContext": f"({_HOOK}, *, {_HOOK_HELPERS}, summary, agent_name, room_id, thread_id)",
     "JudgmentSummary": (
-        "(*, judgment_id, question_id, kind, backend, outcome, latency_ms, state_bytes, model_name, model_id, "
+        "(*, question_id, kind, backend, outcome, latency_ms, state_bytes, model_name, model_id, "
         "decision, probability, threshold, failure, input_tokens, output_tokens, batch_answered, batch_abstained, "
         "provider_calls)"
     ),
@@ -501,7 +501,6 @@ _ENUM_MEMBERS = {
 # parameters written as `_SIGNATURES` writes them. `ScheduleFiredContext` overrides `send_message` with the same ones.
 _SEND_MESSAGE = "(self, room_id, text, *, thread_id, extra_content, trigger_dispatch, mentions, wake_mentioned)"
 _MEMBERS = {
-    "mindroom.plugin_api.RunTelemetry": {"provider_attempt_ids": "property"},
     "mindroom.plugin_api.HookContext": {
         "state_root": "property",
         "send_message": _SEND_MESSAGE,
@@ -759,7 +758,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 43), "7a09ae933afdc626b3a608a01d9d24787aa5ee281fd5c9afab201bb4d1f75bb0")
+_PINNED_VERSION = ((1, 43), "cb3daea33ee8f178161a93c7e73d42a439d138f45c89bdb352e7e319842c0e16")
 
 
 def _is_enum(obj: object) -> bool:
