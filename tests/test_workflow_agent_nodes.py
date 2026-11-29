@@ -510,7 +510,7 @@ async def test_a_stop_waits_for_all_its_agents_together_and_not_under_the_runs_l
     """One deadline for every agent of the run, not one each; meanwhile the run's lock is free and no call gets in."""
     agent_count, stop_seconds = 4, 1.0
     monkeypatch.setattr(engine_module, "_STOP_SECONDS", stop_seconds)
-    gate, all_started, all_asked = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    gate, all_started = asyncio.Event(), asyncio.Event()
     started = 0
 
     async def held() -> None:
@@ -526,24 +526,34 @@ async def test_a_stop_waits_for_all_its_agents_together_and_not_under_the_runs_l
     await asyncio.wait_for(all_started.wait(), 10)
 
     lock, clock = stack.engine.condition(stack.run_id), asyncio.get_running_loop().time
+    expected_jobs = {job.job_id for job in _node_jobs(stack)}
     asked: dict[str, float] = {}
+    polling = asyncio.Event()
+    polled_states: list[tuple[set[str], bool]] = []
+    works = engine_module.works
 
     async def ignored(job_id: str) -> None:
         asked.setdefault(job_id, clock())
-        if len(asked) == agent_count:
-            all_asked.set()
+
+    def observed_works(runtime: agent_nodes.AgentRuntime | None, job_id: str) -> bool:
+        polled_states.append((set(asked), lock.locked()))
+        polling.set()
+        return works(runtime, job_id)
 
     monkeypatch.setattr(stack.jobs, "request_cancel", ignored)
+    monkeypatch.setattr(engine_module, "works", observed_works)
     stop = asyncio.create_task(stack.engine.cancel(stack.run_id, reason="Stopped."))
-    await asyncio.wait_for(all_asked.wait(), 5)
-    assert asked.keys() == {job.job_id for job in _node_jobs(stack)}
+    await asyncio.wait_for(polling.wait(), 5)
+    assert polled_states
+    assert all(state == (expected_jobs, False) for state in polled_states), polled_states
     first_ask, *_, last_ask = asked.values()
-    assert last_ask - first_ask < stop_seconds
+    assert last_ask - first_ask < stop_seconds / 2
     assert not stop.done()
     with pytest.raises(SupersededAttemptError):
         await asyncio.wait_for(stack.submit("@4", "agent", _PROMPT), 5)
     assert (lock.locked(), stop.done()) == (False, False)
     ended = await asyncio.wait_for(stop, 5)
+    assert all(state == (expected_jobs, False) for state in polled_states), polled_states
 
     # Count only the time after cancellation reaches the agents. Four sequential waits take four seconds.
     assert clock() - first_ask < 3 * stop_seconds
