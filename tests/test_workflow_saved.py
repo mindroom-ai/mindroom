@@ -29,7 +29,7 @@ from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.workflow_runs import nodes as nodes_module
-from mindroom.workflow_runs.models import WorkflowRunState
+from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.saved import (
     SavedWorkflow,
     list_saved,
@@ -553,6 +553,40 @@ async def test_workflows_command_is_parsed_and_listed_in_help() -> None:
     )
     assert "Saved workflows:" in rendered
     assert "- watcher: `audit`: Audit a repo. (args: `base`)" in rendered
+
+
+@pytest.mark.asyncio
+async def test_workflows_command_shows_running_node_during_startup(stack: WorkflowStack) -> None:
+    """`!workflows` shows a still-running agent while the run itself is starting."""
+    run = stack.reserve(attempt=1)
+    stack.store.put_node(
+        WorkflowNode(
+            run_id=run.run_id,
+            key="@0",
+            kind="agent",
+            lane="",
+            idx=0,
+            digest="digest",
+            request={},
+            state=WorkflowNodeState.RUNNING,
+            attempt=run.attempt,
+        ),
+        run.epoch,
+    )
+
+    async def candidates(_room: object, _requester: str) -> list[object]:
+        return []
+
+    ctx = SimpleNamespace(workflow_engine=stack.engine, responder_candidates_for_room=candidates)
+    room = SimpleNamespace(room_id=stack.context.room_id)
+    reply = await _workflows_command(
+        ctx,  # type: ignore[arg-type]
+        room,  # type: ignore[arg-type]
+        stack.context.requester_id,
+        stack.context.resolved_thread_id,
+    )
+    assert reply == f"Workflow runs:\n- {run.agent_name}: `{run.run_id}` (running, attempt 1)"
+    assert stack.store.get_run(run.run_id).state is WorkflowRunState.STARTING
 
 
 @pytest.mark.asyncio

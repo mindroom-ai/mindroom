@@ -63,10 +63,11 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from mindroom.workflow_runs.answers import answer_command
 from mindroom.workflow_runs.graph import redacted_title
+from mindroom.workflow_runs.models import WorkflowRunState, display_run_status
 from mindroom.workflow_runs.saved import SavedWorkflow, list_saved
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Sequence
+    from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 
     import nio
     import structlog
@@ -135,12 +136,15 @@ async def _background_jobs_command(
 def _format_workflows_listing(
     runs: Sequence[WorkflowRun],
     saved: Sequence[tuple[str, SavedWorkflow]],
+    *,
+    statuses: Mapping[str, str] | None = None,
 ) -> str:
     """Format recent workflow runs and saved workflows for chat output (`!workflows`)."""
     sections: list[str] = []
     if runs:
+        statuses = statuses or {}
         lines = [
-            f"- {run.agent_name}: `{run.run_id}` ({run.state.value}, attempt {run.attempt})"
+            f"- {run.agent_name}: `{run.run_id}` ({statuses.get(run.run_id, run.state.value)}, attempt {run.attempt})"
             + (f": {title}" if (title := redacted_title(run.title)) else "")
             for run in runs
         ]
@@ -176,6 +180,11 @@ async def _workflows_command(
             top_level_only=True,
             limit=20,
         )
+        statuses = {
+            run.run_id: display_run_status(run, engine.store.nodes(run.run_id, light=True))
+            for run in runs
+            if run.state is WorkflowRunState.STARTING
+        }
         saved: list[tuple[str, SavedWorkflow]] = []
         if candidate_entities:
             registry = entity_identity_registry(context.config, context.runtime_paths)
@@ -201,7 +210,7 @@ async def _workflows_command(
                 workspace = storage.workspace(context.config, context.runtime_paths).root
                 with suppress(OSError, ValueError):
                     saved.extend((name, item) for item in list_saved(workspace))
-        return _format_workflows_listing(runs, saved)
+        return _format_workflows_listing(runs, saved, statuses=statuses)
 
     return await asyncio.to_thread(load_listing)
 
