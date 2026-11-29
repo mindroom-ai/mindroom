@@ -187,6 +187,7 @@ class AccessibilityState:
     def _can_diff_from(self, previous: AccessibilityState) -> bool:
         return (
             previous.app_id == self.app_id
+            and previous.window == self.window
             and not previous.truncated
             and previous.stability == "stable"
             and not self.truncated
@@ -201,10 +202,11 @@ class AccessibilityState:
         """Return the app state sent to the model.
 
         When ``include_elements`` is true and ``previous`` is a complete, stable observation
-        of the same app (and this state is not truncated), ``elements`` contains only added
-        and changed elements. Each diff element replaces ``parent_index`` with ``path``
-        (root-to-parent ``[role, name]`` pairs; ``[]`` for root elements), and ``removed``
-        descriptors carry each removed element's root-to-element ``path``.
+        of the same app and window geometry (and this state is not truncated), ``elements``
+        contains only added and changed elements addressed by ``ref`` (omitting ``index``
+        and replacing ``parent_index`` with root-to-parent ``path``; ``[]`` for root
+        elements), and ``removed`` descriptors carry each removed element's root-to-element
+        ``path``.
         """
         result: dict[str, object] = {
             "state_id": self.state_id,

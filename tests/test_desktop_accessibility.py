@@ -1534,10 +1534,10 @@ def test_accessibility_diff_classification_duplicates_moves_and_identical() -> N
     assert all("ref" not in item and "index" not in item for item in serialized["removed"])  # type: ignore[union-attr]
     elements = serialized["elements"]
     assert isinstance(elements, list)
-    assert [el["index"] for el in elements] == [2, 4, 6, 7]
+    assert [el["ref"] for el in elements] == [curr.element_ref(i) for i in (2, 4, 6, 7)]
     for el in elements:
+        assert "index" not in el
         assert "parent_index" not in el
-        assert el["ref"] == curr.element_ref(el["index"])
     assert elements[0]["path"] == [["AXWindow", "Editor"], ["AXGroup", "Toolbar"]]
     assert elements[1]["path"] == [["AXWindow", "Editor"], ["AXGroup", "Footer"]]
 
@@ -1562,7 +1562,7 @@ def test_accessibility_diff_classification_duplicates_moves_and_identical() -> N
 
 
 def test_accessibility_to_result_diff_guards_and_window_change() -> None:
-    """to_result falls back to full serialization when guards fail, and still diffs on window geometry change."""
+    """to_result falls back to full serialization when guards fail, including on window geometry change."""
     prev = _state(
         "s1",
         (
@@ -1598,7 +1598,7 @@ def test_accessibility_to_result_diff_guards_and_window_change() -> None:
         assert "removed" not in rendered
         assert len(rendered["elements"]) == 2  # type: ignore[arg-type]
 
-    # Window resize/move still diffs; shifted element bounds simply appear as changed.
+    # Window resize/move invalidates base refs in the backend, so to_result must emit a full render.
     moved_window = _state(
         "s3",
         (
@@ -1607,9 +1607,14 @@ def test_accessibility_to_result_diff_guards_and_window_change() -> None:
         ),
         window=DesktopRect(50, 50, 900, 600),
     )
-    diffed = moved_window.to_result(previous=prev)
-    assert diffed["diff"] == {"base_state_id": "s1", "added": 0, "changed": 1, "removed": 0, "unchanged": 1}
-    assert diffed["elements"][0]["path"] == []  # type: ignore[index]
+    full_after_move = moved_window.to_result(previous=prev)
+    assert "diff" not in full_after_move
+    assert "removed" not in full_after_move
+    assert len(full_after_move["elements"]) == 2  # type: ignore[arg-type]
+    assert [el["ref"] for el in full_after_move["elements"]] == [  # type: ignore[union-attr]
+        moved_window.element_ref(0),
+        moved_window.element_ref(1),
+    ]
 
 
 def test_accessibility_diff_locatability_survives_parent_index_shift() -> None:
@@ -1640,11 +1645,11 @@ def test_accessibility_diff_locatability_survives_parent_index_shift() -> None:
     assert rendered["diff"] == {"base_state_id": "s1", "added": 1, "changed": 1, "removed": 0, "unchanged": 3}
     elements = rendered["elements"]
     assert isinstance(elements, list)
-    assert [(el["name"], el["index"], el["path"]) for el in elements] == [
-        ("Dismiss Banner", 1, [["AXWindow", "Main"]]),
-        ("Filter", 4, [["AXWindow", "Main"], ["AXGroup", "Sidebar"]]),
+    assert [(el["name"], el["ref"], el["path"]) for el in elements] == [
+        ("Dismiss Banner", curr.element_ref(1), [["AXWindow", "Main"]]),
+        ("Filter", curr.element_ref(4), [["AXWindow", "Main"], ["AXGroup", "Sidebar"]]),
     ]
-    assert all("parent_index" not in el for el in elements)
+    assert all("index" not in el and "parent_index" not in el for el in elements)
 
 
 def test_accessibility_diff_reports_visible_passive_and_image_changes_and_disambiguates_removed() -> None:

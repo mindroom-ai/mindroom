@@ -188,8 +188,8 @@ async def _handle(bridge: DesktopBridge, event: AuthenticatedToDeviceEvent) -> N
                 replace(STATE, state_id=state_id),
                 command,
                 controller_key=controller_key,
-                rendered_full=False,
             )
+            bridge._observations.invalidate_diff_bases(STATE.app_id)
     await bridge.on_to_device_event(event)
     await _execute(bridge)
     await bridge.deliver_pending()
@@ -3934,51 +3934,42 @@ async def test_bridge_diffs_repeated_reads_and_after_action_tree_while_retaining
         },
     ]
     assert [el["name"] for el in second_state["elements"]] == ["Title", "Publish"]
-    assert all("parent_index" not in el and el["path"] == [["AXWindow", "Editor"]] for el in second_state["elements"])
+    assert all(
+        "index" not in el and "parent_index" not in el and el["path"] == [["AXWindow", "Editor"]]
+        for el in second_state["elements"]
+    )
     # Remembered state s2 must retain the full element list, not the diff-trimmed list.
     assert len(bridge._observations._states["s2"].state.elements) == 4
 
-    # 3. Acting with an unchanged ref from the full-rendered base (s1) still resolves,
-    #    and the after-action tree observation (s3) still diffs against s1 (the newest full render).
-    await _send(
-        bridge,
-        "click_element",
-        3,
-        app=APP_ID,
-        state_id="s1",
-        element_ref=save_ref_s1,
-        observation="tree",
-    )
-    acted = _response(transport)
-    assert acted.ok
-    assert ("click_element", (APP_ID, "s1", 1)) in provider.calls
-    acted_state = acted.result["state"]
-    assert acted_state["state_id"] == "s3"
-    assert acted_state["diff"] == {
-        "base_state_id": "s1",
-        "added": 1,
-        "changed": 1,
-        "removed": 1,
-        "unchanged": 2,
-    }
+    # 3a. Bare element_index against delta observation s2 is rejected; base s1 + base index still resolves.
+    await _send(bridge, "click_element", 3, app=APP_ID, state_id="s2", element_index=1, observation="tree")
+    err = _response(transport).error or ""
+    assert (not _response(transport).ok, "element_ref" in err, "full_state=True" in err) == (True, True, True)
+
+    await _send(bridge, "click_element", 4, app=APP_ID, state_id="s1", element_index=1, observation="none")
+    assert (_response(transport).ok, ("click_element", (APP_ID, "s1", 1)) in provider.calls) == (True, True)
+
+    # 3b. Unchanged ref from full-rendered base s1 resolves; follow-up s3 diffs against s1.
+    await _send(bridge, "click_element", 5, app=APP_ID, state_id="s1", element_ref=save_ref_s1, observation="tree")
+    acted_state = _response(transport).result["state"]
+    assert (_response(transport).ok, acted_state["state_id"]) == (True, "s3")
+    assert acted_state["diff"] == {"base_state_id": "s1", "added": 1, "changed": 1, "removed": 1, "unchanged": 2}
     assert [el["name"] for el in acted_state["elements"]] == ["Title", "Publish"]
 
-    # 4. full_state=True bypasses diffing and returns the full tree.
-    await _send(bridge, "get_app_state", 4, app=APP_ID, observation="tree", full_state=True)
-    full = _response(transport)
-    assert full.ok
-    assert full.result["state"]["state_id"] == "s4"
-    assert "diff" not in full.result["state"]
-    assert "removed" not in full.result["state"]
-    assert len(full.result["state"]["elements"]) == 4
-
-    # 5. Invalid full_state parameters fail closed before reaching the provider.
+    # 4. full_state=True returns the full tree; invalid full_state fails closed before provider access.
+    await _send(bridge, "get_app_state", 6, app=APP_ID, observation="tree", full_state=True)
+    full_state = _response(transport).result["state"]
+    assert (_response(transport).ok, full_state["state_id"], "diff" not in full_state, len(full_state["elements"])) == (
+        True,
+        "s4",
+        True,
+        4,
+    )
     calls_before = len(provider.calls)
-    await _send(bridge, "get_app_state", 5, app=APP_ID, observation="tree", full_state="yes")
+    await _send(bridge, "get_app_state", 7, app=APP_ID, observation="tree", full_state="yes")
     assert not _response(transport).ok
-    await _send(bridge, "screenshot", 6, app=APP_ID, observation="screenshot", full_state=True)
-    assert not _response(transport).ok
-    assert len(provider.calls) == calls_before
+    await _send(bridge, "screenshot", 8, app=APP_ID, observation="screenshot", full_state=True)
+    assert (not _response(transport).ok, len(provider.calls) == calls_before) == (True, True)
     bridge.close()
 
 
@@ -4046,7 +4037,7 @@ async def test_bridge_diff_isolates_callers_and_falls_back_when_over_budget(tran
     )
     assert fitted is not None
     fitted_state, candidate, rendered_full = fitted
-    assert rendered_full is False
+    assert rendered_full is True
     assert fitted_state.truncated is True
     assert "diff" not in candidate["state"]
     assert len(fitted_state.elements) < len(huge_elements)
@@ -4169,3 +4160,88 @@ def test_bridge_fit_prefers_full_render_when_delta_covers_every_element() -> Non
     assert rendered_full is True
     assert "diff" not in candidate["state"]
     assert len(candidate["state"]["elements"]) == 5
+
+
+@pytest.mark.asyncio
+async def test_bridge_window_geometry_change_forces_full_render_with_actionable_refs(
+    transport: AsyncMock,
+) -> None:
+    """Moving or resizing a window forces a full render so fresh refs stay actionable."""
+    moved_window = DesktopRect(200, 120, 900, 700)
+    win_a = AccessibilityElement(0, 0, None, "AXWindow", None, "Editor", None, True, False, WINDOW, ())
+    save_a = AccessibilityElement(
+        1,
+        1,
+        0,
+        "AXButton",
+        None,
+        "Save",
+        None,
+        True,
+        False,
+        DesktopRect(120, 80, 80, 30),
+        ("AXPress",),
+    )
+    win_b = AccessibilityElement(0, 0, None, "AXWindow", None, "Editor", None, True, False, moved_window, ())
+    save_b = AccessibilityElement(
+        1,
+        1,
+        0,
+        "AXButton",
+        None,
+        "Save",
+        None,
+        True,
+        False,
+        DesktopRect(220, 150, 80, 30),
+        ("AXPress",),
+    )
+
+    states = iter(
+        [
+            AccessibilityState("w1", APP_ID, "Editor", WINDOW, (win_a, save_a), False),
+            AccessibilityState("w2", APP_ID, "Editor", moved_window, (win_b, save_b), False),
+            AccessibilityState("w3", APP_ID, "Editor", moved_window, (win_b, save_b), False),
+        ],
+    )
+
+    class _WindowMoveProvider(FakeProvider):
+        def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
+            self.calls.append(("get_app_state", app_id))
+            self.include_elements_calls.append(include_elements)
+            return next(states)
+
+    provider = _WindowMoveProvider()
+    bridge = DesktopBridge(
+        client=object(),
+        provider=provider,
+        policy=_policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+    )
+
+    await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
+    assert "diff" not in _response(transport).result["state"]
+
+    # Window moved/resized -> full render with fresh refs, becoming the new diff base.
+    await _send(bridge, "get_app_state", 2, app=APP_ID, observation="tree")
+    moved = _response(transport).result["state"]
+    assert moved["state_id"] == "w2"
+    assert "diff" not in moved
+    assert len(moved["elements"]) == 2
+    fresh_save_ref = moved["elements"][1]["ref"]
+
+    # Fresh ref from w2 works, and the follow-up on the same moved window diffs against w2.
+    await _send(
+        bridge,
+        "click_element",
+        3,
+        app=APP_ID,
+        state_id="w2",
+        element_ref=fresh_save_ref,
+        observation="tree",
+    )
+    clicked = _response(transport)
+    assert clicked.ok
+    assert ("click_element", (APP_ID, "w2", 1)) in provider.calls
+    assert clicked.result["state"]["diff"]["base_state_id"] == "w2"
+    bridge.close()

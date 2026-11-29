@@ -58,7 +58,7 @@ class DesktopObservations:
             screenshot_captured=screenshot_captured,
             tree_captured=tree_captured,
             rendered_full=rendered_full,
-            diff_base_eligible=rendered_full,
+            diff_base_eligible=rendered_full and tree_captured and not state.truncated and state.stability == "stable",
         )
         while len(self._states) > MAX_RETAINED_STATES:
             self._states.popitem(last=False)
@@ -79,6 +79,12 @@ class DesktopObservations:
             raise DesktopProtocolError(msg)
         if "element_ref" not in command.parameters:
             if "element_index" in command.parameters:
+                if observed.tree_captured and not observed.rendered_full:
+                    msg = (
+                        "Delta observations do not accept bare element_index; pass element_ref "
+                        "or request desktop_read(action='get_app_state', full_state=True) for a complete tree."
+                    )
+                    raise DesktopProtocolError(msg)
                 element_index = command.parameters["element_index"]
                 if type(element_index) is not int or not any(
                     element.index == element_index for element in observed.state.elements

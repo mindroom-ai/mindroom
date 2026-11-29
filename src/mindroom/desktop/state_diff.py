@@ -112,7 +112,13 @@ def _diff_element_result(
     ref: str,
     parent_path: _ElementPathKey,
 ) -> dict[str, object]:
+    """Serialize one added or changed element for a delta reply.
+
+    Omits ``index`` (delta elements are addressed by ``ref``) and replaces ``parent_index``
+    with ``path``, which stops at the element's parent (``[]`` for root elements).
+    """
     payload = element.to_result()
+    payload.pop("index", None)
     payload.pop("parent_index", None)
     payload["path"] = [[role, name] for role, name in parent_path]
     payload["ref"] = ref
@@ -124,6 +130,12 @@ def _removed_element_descriptor(
     *,
     element_path: _ElementPathKey,
 ) -> dict[str, object]:
+    """Build a compact descriptor for one removed element.
+
+    Unlike added/changed elements whose ``path`` stops at their parent, a removed
+    descriptor's ``path`` includes the removed element itself as its final ``[role, name]``
+    entry so it uniquely identifies the removed element without stale refs or base indexes.
+    """
     descriptor: dict[str, object] = {
         "role": element.role,
         "path": [[role, name] for role, name in element_path],
@@ -134,7 +146,11 @@ def _removed_element_descriptor(
 
 
 def diff_result_fields(previous: AccessibilityState, current: AccessibilityState) -> dict[str, object]:
-    """Build the ``elements``, ``diff``, and ``removed`` fields for a delta state reply."""
+    """Build the ``elements``, ``diff``, and ``removed`` fields for a delta state reply.
+
+    Delta elements omit ``index`` (address by ``ref``) and carry a root-to-parent ``path``,
+    while removed descriptors carry a root-to-element ``path`` that includes the removed element.
+    """
     diff, prev_paths, curr_paths = _diff_states_with_paths(previous, current)
     delta_indexes = {element.index for element in (*diff.added, *diff.changed)}
     return {

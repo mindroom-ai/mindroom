@@ -969,6 +969,7 @@ class DesktopBridge:
                 controller_key=controller_key,
             )
             if isinstance(exc, AccessibilityError):
+                # Also mark the just-remembered capture-error state ineligible (conservative; next read sends full).
                 self._observations.invalidate_diff_bases(app_id)
             return response
         except Exception:
@@ -1447,7 +1448,7 @@ class DesktopBridge:
                 else None
             )
 
-        if previous is not None and not observed_state.truncated:
+        if previous is not None and not observed_state.truncated and previous.window == observed_state.window:
             diff_state = observed_state.to_result(previous=previous)
             diff_elements = diff_state.get("elements")
             if (
@@ -1482,7 +1483,7 @@ class DesktopBridge:
         dropped = leftmost_fitting(command, 1, total, build, screenshot=screenshot)
         fitted_state = state_with_dropped(dropped)
         candidate = {**result, "state": fitted_state.to_result()}
-        return (fitted_state, candidate, False) if fits_inline(command, candidate, screenshot=screenshot) else None
+        return (fitted_state, candidate, True) if fits_inline(command, candidate, screenshot=screenshot) else None
 
     @staticmethod
     def _bounded_fallback_response(

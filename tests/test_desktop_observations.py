@@ -217,10 +217,21 @@ def test_previous_state_returns_newest_complete_stable_observation() -> None:
     assert cache.previous_state("com.example.Editor", command=COMMAND) == s2
     assert cache.previous_state("com.example.Editor", command=COMMAND, controller_key="ctrl-b") is None
 
-    # Diff-rendered observations (rendered_full=False) are skipped as diff bases.
+    # Diff-rendered observations (rendered_full=False) are skipped as diff bases and reject bare element_index.
     diff_only = replace(STATE, state_id="s-diff")
     cache.remember(diff_only, COMMAND, rendered_full=False)
     assert cache.previous_state("com.example.Editor", command=COMMAND) == s2
+    with pytest.raises(DesktopProtocolError, match=r"element_ref.*full_state=True"):
+        cache.resolve(
+            replace(COMMAND, parameters={"app": "com.example.Editor", "state_id": "s-diff", "element_index": 0}),
+        )
+    resolved_ref = cache.resolve(
+        replace(
+            COMMAND,
+            parameters={"app": "com.example.Editor", "state_id": "s-diff", "element_ref": diff_only.element_ref(0)},
+        ),
+    )
+    assert resolved_ref.parameters["element_index"] == 0
 
     # Invalidating diff bases makes prior observations ineligible for diffing without breaking resolve().
     cache.invalidate_diff_bases("com.example.Editor")
