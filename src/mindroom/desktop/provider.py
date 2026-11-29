@@ -330,7 +330,13 @@ class PyAutoGuiDesktopProvider:
         root_element_index: int | None = None,
     ) -> AccessibilityState:
         """Capture a fresh semantic state for one allowed application."""
-        if interactive_only or query is not None or root_ref is not None or root_state_id is not None:
+        if (
+            interactive_only
+            or query is not None
+            or root_ref is not None
+            or root_state_id is not None
+            or root_element_index is not None
+        ):
             return self._accessibility.get_app_state(
                 app_id,
                 include_elements=include_elements,
