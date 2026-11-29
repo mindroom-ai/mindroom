@@ -8,7 +8,9 @@ from typing import Any
 
 from fastapi import HTTPException
 
-PAID_TIERS = frozenset({"byok", "hobby", "pro", "enterprise"})
+from backend.pricing import PRICING_CONFIG_MODEL
+
+PAID_TIERS = frozenset(PRICING_CONFIG_MODEL.plans.keys() - {"free"})
 # past_due keeps service running while Stripe retries the payment; Stripe then moves the
 # subscription to canceled or unpaid, which stops the instance.
 SERVICE_STATUSES = frozenset({"active", "past_due"})
@@ -94,8 +96,15 @@ def is_stripe_subscription_ended(subscription: dict[str, Any]) -> bool:
     return not subscription.get("stripe_subscription_id") or subscription.get("status") in _ENDED_DB_STATUSES
 
 
+def subscription_max_members(subscription: dict[str, Any]) -> int | None:
+    """Return the current plan's seat limit, defaulting unknown tiers to one seat."""
+    plan = PRICING_CONFIG_MODEL.plans.get(str(subscription.get("tier")))
+    return plan.max_members if plan else 1
+
+
 def decorate_subscription_for_response(subscription: dict[str, Any]) -> dict[str, Any]:
     """Add computed fields required by subscription API response models."""
+    subscription["max_members"] = subscription_max_members(subscription)
     subscription["can_run_instances"] = is_subscription_service_active(subscription)
     subscription["stripe_subscription_ended"] = is_stripe_subscription_ended(subscription)
     subscription["trial_days_remaining"] = trial_days_remaining(subscription)

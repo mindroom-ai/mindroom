@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
     import httpx
+    import nio
     from fastapi import FastAPI
 
     from mindroom.agent_cli.session import TurnToolRegistry
@@ -74,6 +75,7 @@ class EmbeddedRuntime:
     # A room as the agent answering calls in it reads it, with that agent's call there; None if no agent answers there.
     agent_call_room: Callable[[str], AgentCallRoom | None]
     reactive_triggers: ReactiveTriggerService
+    owner_client: Callable[[], nio.AsyncClient | None] | None = None
 
 
 @dataclass(frozen=True)

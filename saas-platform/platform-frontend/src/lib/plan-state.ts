@@ -1,5 +1,4 @@
 import type { Subscription } from '@/hooks/useSubscription'
-import type { PlanId } from '@/lib/pricing-config'
 
 /**
  * Where an account stands with hosted plans: it never chose one (`none`), Stripe ended its plan so choosing a plan
@@ -17,7 +16,7 @@ export function planState(subscription: PlanFields | null | undefined): PlanStat
 }
 
 /** The plan an account is still on, or null when it may choose any plan because it has none or Stripe ended it. */
-export function currentPlanTier(subscription: PlanFields | null | undefined): PlanId | null {
+export function currentPlanTier(subscription: PlanFields | null | undefined): Subscription['tier'] | null {
   const state = planState(subscription)
   return subscription && (state === 'active' || state === 'needs_billing') ? subscription.tier : null
 }

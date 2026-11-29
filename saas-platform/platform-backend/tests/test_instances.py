@@ -2,7 +2,7 @@
 
 import asyncio
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from backend.routes.instances import _background_sync_instance_status, _syncing_instances
@@ -358,7 +358,7 @@ class TestInstancesEndpoints:
         assert "started successfully" in data["message"]
 
         # Verify the provisioner service start function was called
-        mock_start_instance.assert_called_once_with(123)
+        mock_start_instance.assert_called_once_with(123, background_tasks=ANY)
 
     def test_start_user_instance_rejects_expired_trial(
         self,

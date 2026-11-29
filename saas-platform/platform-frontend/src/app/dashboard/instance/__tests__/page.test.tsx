@@ -9,6 +9,7 @@ import { cache, instanceCache } from '@/lib/cache'
 import { cacheInstance, getCachedInstance, loadInstance } from '@/lib/instance-resource'
 
 jest.mock('@/hooks/useAuth', () => ({ useAuth: jest.fn() }))
+jest.mock('@/components/dashboard/MembersCard', () => ({ MembersCard: () => <h2>Members</h2> }))
 jest.mock('@/hooks/useSubscription', () => ({ useSubscription: jest.fn() }))
 
 jest.mock('@/lib/api', () => ({
@@ -95,6 +96,7 @@ describe('InstancePage', () => {
     expect(await screen.findByRole('button', { name: 'Open billing' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Start Instance/ })).not.toBeInTheDocument()
     expect(screen.getByText('Instance is stopped. Add or restore billing to start it again.')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Members' })).toBeInTheDocument()
   })
 
   it('offers reprovisioning a deprovisioned instance while the plan runs', async () => {
@@ -105,6 +107,7 @@ describe('InstancePage', () => {
 
     expect(await screen.findByRole('button', { name: /Reprovision Instance/ })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Open billing' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Members' })).not.toBeInTheDocument()
   })
 
   it('asks an account without a plan to choose one', async () => {
@@ -182,6 +185,7 @@ describe('InstancePage', () => {
     await act(async () => { jest.advanceTimersByTime(1) })
     expect(listInstances).toHaveBeenCalledTimes(2)
     expect(screen.getByText('Instance is running and accessible')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Members' })).toBeInTheDocument()
     await act(async () => { jest.advanceTimersByTime(10000) })
     expect(listInstances).toHaveBeenCalledTimes(2)
   })

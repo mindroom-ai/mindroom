@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -31,16 +32,17 @@ SUPABASE_STANDINS = """
 DO $$ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon NOLOGIN; END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated NOLOGIN; END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role NOLOGIN; END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role NOLOGIN BYPASSRLS; END IF;
 END $$;
 CREATE SCHEMA auth;
-CREATE TABLE auth.users (id uuid PRIMARY KEY, email text, raw_user_meta_data jsonb DEFAULT '{}');
+CREATE TABLE auth.users (id uuid PRIMARY KEY, email text, email_confirmed_at timestamptz, raw_user_meta_data jsonb DEFAULT '{}');
 CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql AS $$ SELECT NULL::uuid $$;
 CREATE FUNCTION auth.jwt() RETURNS jsonb LANGUAGE sql AS $$ SELECT '{}'::jsonb $$;
 """
 
 ACCOUNT_A = "00000000-0000-0000-0000-00000000000a"
 ACCOUNT_B = "00000000-0000-0000-0000-00000000000b"
+ACCOUNT_C = "00000000-0000-0000-0000-00000000000c"
 
 DELETION_LIFECYCLE = f"""
 INSERT INTO auth.users (id, email) VALUES ('{ACCOUNT_A}', 'a@example.com'), ('{ACCOUNT_B}', 'b@example.com');
@@ -215,6 +217,156 @@ def test_every_incremental_migration_reruns_cleanly_on_the_baseline(postgres: Po
 
     assert applied.returncode == 0, applied.stderr
     assert postgres.run("rerun", DELETION_LIFECYCLE).returncode == 0
+
+
+def test_member_writes_enforce_seats_and_keep_rows_private(postgres: Postgres) -> None:
+    database = "members"
+    postgres.create_database(database)
+    applied = postgres.apply(database, BASELINE)
+    assert applied.returncode == 0, applied.stderr
+    setup = postgres.run(
+        database,
+        f"""
+        INSERT INTO auth.users (id, email) VALUES ('{ACCOUNT_A}', 'owner@example.com'), ('{ACCOUNT_B}', 'b@example.com');
+        UPDATE accounts SET tier = 'family' WHERE id = '{ACCOUNT_A}';
+        INSERT INTO subscriptions (id, account_id, tier, status)
+            VALUES ('10000000-0000-0000-0000-00000000000a', '{ACCOUNT_A}', 'family', 'active');
+        INSERT INTO instances (instance_id, account_id, subscription_id, multi_user_ready_at)
+            VALUES (42, '{ACCOUNT_A}', '10000000-0000-0000-0000-00000000000a', NOW());
+        INSERT INTO instance_members (instance_id, account_id, invited_email, matrix_localpart, role, status)
+            VALUES (42, '{ACCOUNT_A}', 'owner@example.com', 'owner', 'owner', 'active');
+        DO $$ BEGIN
+            ASSERT NOT has_table_privilege('anon', 'instance_members', 'SELECT');
+            ASSERT NOT has_table_privilege('authenticated', 'instance_members', 'INSERT');
+            ASSERT NOT has_function_privilege(
+                'authenticated', 'write_instance_member(integer,text,integer,jsonb,timestamptz)', 'EXECUTE'
+            );
+        END $$;
+    """,
+    )
+    assert setup.returncode == 0, setup.stderr
+
+    def invite(localpart: str) -> subprocess.CompletedProcess[str]:
+        return postgres.run(
+            database,
+            f"""
+            SET ROLE service_role;
+            SELECT id FROM write_instance_member(42, 'family', 2,
+                '{{"matrix_localpart":"{localpart}","invited_email":"{localpart}@example.com"}}');
+        """,
+        )
+
+    # Two requests competing for the one open seat cannot both reserve it.
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = list(workers.map(invite, ["first", "second"]))
+    assert sorted(result.returncode for result in results) == [0, 3], [result.stderr for result in results]
+    assert "seat limit" in next(result.stderr for result in results if result.returncode)
+
+    lifecycle = postgres.run(
+        database,
+        f"""
+        DO $$ DECLARE pending instance_members; frozen instance_members; claimed instance_members; BEGIN
+            SELECT * INTO STRICT pending FROM instance_members WHERE status = 'invited';
+            SELECT * INTO STRICT frozen FROM write_instance_member(
+                42, 'family', 2, jsonb_build_object('id', pending.id, 'account_id', '{ACCOUNT_B}',
+                    'invited_email', pending.invited_email), pending.invited_at
+            );
+            ASSERT frozen.status = 'active' AND frozen.joined_at IS NOT NULL;
+            UPDATE instance_members SET status = 'revoked', revoked_at = NOW() WHERE id = frozen.id;
+            BEGIN
+                PERFORM write_instance_member(42, 'family', 2, jsonb_build_object(
+                    'invited_email', frozen.invited_email, 'matrix_localpart', frozen.matrix_localpart));
+                RAISE EXCEPTION 'an invite cannot reuse a reserved Matrix localpart';
+            EXCEPTION WHEN unique_violation THEN NULL;
+            END;
+            SELECT * INTO STRICT pending FROM write_instance_member(42, 'family', 2, jsonb_build_object(
+                'invited_email', upper(frozen.invited_email), 'matrix_localpart', frozen.matrix_localpart || '_2'));
+            ASSERT pending.status = 'invited' AND pending.revoked_at IS NULL AND pending.joined_at IS NULL;
+            ASSERT pending.account_id IS NULL AND pending.id <> frozen.id;
+            INSERT INTO auth.users (id, email) VALUES ('{ACCOUNT_C}', pending.invited_email);
+            ASSERT NOT EXISTS (SELECT FROM write_instance_member(42, 'family', 2, jsonb_build_object(
+                'id', pending.id, 'account_id', '{ACCOUNT_C}', 'invited_email', 'wrong@example.com'), pending.invited_at));
+            SELECT * INTO STRICT claimed FROM write_instance_member(42, 'family', 2, jsonb_build_object(
+                'id', pending.id, 'account_id', '{ACCOUNT_C}', 'invited_email', pending.invited_email), pending.invited_at);
+            ASSERT claimed.id = pending.id AND claimed.status = 'active' AND claimed.account_id = '{ACCOUNT_C}';
+            ASSERT claimed.matrix_localpart = frozen.matrix_localpart || '_2';
+            ASSERT (SELECT status FROM instance_members WHERE id = frozen.id) = 'revoked';
+
+            UPDATE accounts SET email = 'renamed@example.com' WHERE id = '{ACCOUNT_B}';
+            SELECT * INTO STRICT pending FROM write_instance_member(42, 'family', 3,
+                '{{"invited_email":"renamed@example.com","matrix_localpart":"renamed"}}');
+            BEGIN
+                PERFORM write_instance_member(42, 'family', 2, jsonb_build_object(
+                    'id', pending.id, 'account_id', '{ACCOUNT_B}', 'invited_email', pending.invited_email), pending.invited_at);
+                RAISE EXCEPTION 'reclaiming a Matrix identity still requires a seat';
+            EXCEPTION WHEN SQLSTATE 'PT403' THEN NULL;
+            END;
+            ASSERT (SELECT status FROM instance_members WHERE id = pending.id) = 'invited';
+            SELECT * INTO STRICT claimed FROM write_instance_member(42, 'family', 3, jsonb_build_object(
+                'id', pending.id, 'account_id', '{ACCOUNT_B}', 'invited_email', pending.invited_email), pending.invited_at);
+            ASSERT claimed.id = frozen.id AND claimed.status = 'active' AND claimed.account_id = '{ACCOUNT_B}';
+            ASSERT claimed.matrix_localpart = frozen.matrix_localpart AND claimed.joined_at = frozen.joined_at;
+            ASSERT claimed.invited_email = 'renamed@example.com' AND claimed.revoked_at IS NULL;
+            ASSERT NOT EXISTS (SELECT FROM instance_members WHERE id = pending.id);
+            ASSERT (SELECT count(*) FROM instance_members WHERE status IN ('active', 'invited')) = 3;
+        END $$;
+    """,
+    )
+    assert lifecycle.returncode == 0, lifecycle.stderr
+
+
+@pytest.mark.parametrize("delete_auth_user", [True, False])
+def test_account_deletion_scrubs_joined_member_and_removes_unjoined_invite(
+    postgres: Postgres, *, delete_auth_user: bool
+) -> None:
+    database = f"member_deletion_{int(delete_auth_user)}"
+    delete_from = "auth.users" if delete_auth_user else "public.accounts"
+    postgres.create_database(database)
+    applied = postgres.apply(database, BASELINE)
+    assert applied.returncode == 0, applied.stderr
+    lifecycle = postgres.run(
+        database,
+        f"""
+        INSERT INTO auth.users (id, email) VALUES
+            ('{ACCOUNT_A}', 'owner@example.com'), ('{ACCOUNT_B}', 'lee@example.com'), ('{ACCOUNT_C}', 'signup@example.com');
+        UPDATE auth.users SET email = 'unjoined@example.com', email_confirmed_at = NOW() WHERE id = '{ACCOUNT_C}';
+        INSERT INTO subscriptions (id, account_id, tier, status)
+            VALUES ('10000000-0000-0000-0000-00000000000a', '{ACCOUNT_A}', 'family', 'active');
+        INSERT INTO instances (instance_id, account_id, subscription_id, multi_user_ready_at)
+            VALUES (42, '{ACCOUNT_A}', '10000000-0000-0000-0000-00000000000a', NOW());
+        INSERT INTO instance_members (instance_id, account_id, invited_email, matrix_localpart, role, status, joined_at)
+            VALUES (42, '{ACCOUNT_B}', 'lee@example.com', 'lee', 'member', 'active', NOW()),
+                   (42, '{ACCOUNT_C}', 'old@example.com', 'unjoined', 'member', 'invited', NULL),
+                   (42, NULL, 'Unjoined@EXAMPLE.COM', 'pending', 'member', 'invited', NULL),
+                   (42, NULL, 'signup@example.com', 'old_signup', 'member', 'invited', NULL),
+                   (42, '{ACCOUNT_A}', 'unjoined@example.com', 'other_bound', 'member', 'revoked', NULL),
+                   (42, NULL, 'unjoined@example.com', 'previously_joined', 'member', 'revoked', NOW());
+        DO $$ DECLARE frozen_id uuid; BEGIN
+            SELECT id INTO STRICT frozen_id FROM instance_members WHERE matrix_localpart = 'lee';
+            ASSERT NOT has_function_privilege('anon', 'scrub_deleted_account_instance_members()', 'EXECUTE');
+            ASSERT NOT has_function_privilege('authenticated', 'scrub_deleted_account_instance_members()', 'EXECUTE');
+            DELETE FROM {delete_from} WHERE id IN ('{ACCOUNT_B}', '{ACCOUNT_C}');
+            ASSERT NOT EXISTS (SELECT FROM instance_members WHERE matrix_localpart IN ('unjoined', 'pending'));
+            ASSERT EXISTS (SELECT FROM instance_members WHERE matrix_localpart = 'old_signup');
+            ASSERT EXISTS (SELECT FROM instance_members WHERE matrix_localpart = 'other_bound' AND account_id = '{ACCOUNT_A}');
+            ASSERT EXISTS (SELECT FROM instance_members WHERE matrix_localpart = 'previously_joined' AND joined_at IS NOT NULL);
+            ASSERT EXISTS (SELECT FROM instance_members WHERE id = frozen_id AND account_id IS NULL
+                AND invited_email = '' AND matrix_localpart = 'lee' AND status = 'revoked' AND revoked_at IS NOT NULL);
+            ASSERT NOT EXISTS (SELECT FROM write_instance_member(42, 'family', 2,
+                '{{"invited_email":"","matrix_localpart":"blank"}}'));
+            BEGIN
+                PERFORM write_instance_member(42, 'family', 2, '{{"invited_email":"lee@example.com","matrix_localpart":"lee"}}');
+                RAISE EXCEPTION 'the localpart must remain reserved';
+            EXCEPTION WHEN unique_violation THEN NULL;
+            END;
+            ASSERT EXISTS (SELECT FROM write_instance_member(42, 'family', 2,
+                '{{"invited_email":"lee@example.com","matrix_localpart":"lee_2"}}') WHERE id <> frozen_id AND status = 'invited');
+            DELETE FROM instances WHERE instance_id = 42;
+            ASSERT NOT EXISTS (SELECT FROM instance_members);
+        END $$;
+    """,
+    )
+    assert lifecycle.returncode == 0, lifecycle.stderr
 
 
 def test_first_run_of_005_restarts_old_deletion_grace_periods_once(postgres: Postgres) -> None:

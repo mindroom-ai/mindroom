@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, EmailStr
 
 from backend.pricing import BillingCycle, Discounts, Product, Trial
 
@@ -35,12 +35,74 @@ class InstancesResponse(BaseModel):
     instances: list[InstanceOut]
 
 
+class InviteMember(BaseModel):
+    """The platform email address to invite to a workspace."""
+
+    email: EmailStr
+
+
+class InstanceMemberOut(BaseModel):
+    """An identity on the workspace's Matrix homeserver, visible to its owner."""
+
+    id: str
+    account_id: str | None = None
+    role: Literal["owner", "member"]
+    status: Literal["invited", "active", "revoked"]
+    invited_email: str
+    matrix_localpart: str
+    matrix_user_id: str
+    chat_login_url: str
+    invited_at: str
+    joined_at: str | None = None
+    revoked_at: str | None = None
+
+
+class MembersOut(BaseModel):
+    """The owner roster and workspace seat limit."""
+
+    instance_id: int
+    max_members: int | None
+    seats_used: int
+    active_seats: int
+    multi_user_ready: bool
+    chat_login_url: str
+    members: list[InstanceMemberOut]
+
+
+class RemoveMemberOut(BaseModel):
+    """Result of removing an invite or revoking a member."""
+
+    success: bool
+    message: str
+    active_session_warning: str | None
+
+
+class SharedWorkspace(BaseModel):
+    """Only the Matrix entry point for a workspace shared with the caller."""
+
+    instance_id: int
+    name: str | None
+    status: str
+    matrix_server_url: str
+    matrix_localpart: str
+    matrix_user_id: str
+    role: Literal["member"]
+    membership_status: Literal["invited", "active"]
+
+
+class MembershipsOut(BaseModel):
+    """The caller's shared workspaces, excluding workspaces they own."""
+
+    memberships: list[SharedWorkspace]
+
+
 class SubscriptionOut(BaseModel):
     """Subscription information output model."""
 
     id: str
     account_id: str
-    tier: Literal["free", "byok", "hobby", "pro", "enterprise"]
+    tier: str
+    max_members: int | None = 1
     status: Literal[
         "active", "cancelled", "past_due", "trialing", "paused", "incomplete", "incomplete_expired", "unpaid"
     ]
@@ -186,6 +248,7 @@ class PublicPlan(BaseModel):
     included_ai_budget_usd: int
     requires_customer_provider_keys: bool
     resource_profile: Literal["small", "pro"]
+    max_members: int | None = 1
     stripe_price_id_monthly: str | None = None
     stripe_price_id_yearly: str | None = None
 
@@ -227,6 +290,7 @@ class GdprExportResponse(BaseModel):
     personal_data: GdprPersonalData
     subscriptions: list[dict[str, Any]]
     instances: list[dict[str, Any]]
+    memberships: list[dict[str, Any]]
     activity_history: list[dict[str, Any]]
     payments: list[dict[str, Any]]
     data_processing_purposes: list[str]

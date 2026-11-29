@@ -29,6 +29,7 @@ describe('InstanceCard', () => {
     id: 'sub-free',
     account_id: 'acc-123',
     tier: 'free' as const,
+    max_members: 1,
     status: 'active' as const,
     stripe_subscription_id: null,
     stripe_customer_id: null,
@@ -57,6 +58,7 @@ describe('InstanceCard', () => {
     ...freeSubscription,
     id: 'sub-active',
     tier: 'hobby' as const,
+    max_members: 5,
     can_run_instances: true,
   }
 
@@ -173,6 +175,7 @@ describe('InstanceCard', () => {
           subscription={{
             ...trialSubscription,
             tier: 'hobby',
+            max_members: 5,
             status: 'cancelled',
             can_run_instances: false,
             stripe_subscription_ended: true,

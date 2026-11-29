@@ -8,6 +8,7 @@ import jwt
 import pytest
 from fastapi import HTTPException
 from fastapi.routing import APIRoute
+from supabase import AuthApiError, AuthRetryableError
 
 from backend import auth_monitor
 from backend.deps import (
@@ -18,7 +19,6 @@ from backend.deps import (
     verify_user_allow_deleted,
 )
 from backend.metrics import get_admin_metric, get_auth_metric, reset_security_metrics
-from supabase import AuthApiError, AuthRetryableError
 from main import app
 
 
@@ -54,7 +54,10 @@ class TestDeps:
             yield mock
 
     @pytest.mark.asyncio
-    async def test_verify_user_success(self, mock_supabase: MagicMock, mock_auth_client: MagicMock, mock_time: Mock):
+    @pytest.mark.parametrize("email_confirmed_at", [None, "2026-11-28T00:00:00Z"])
+    async def test_verify_user_success(
+        self, mock_supabase: MagicMock, mock_auth_client: MagicMock, mock_time: Mock, email_confirmed_at
+    ):
         """Test successful user verification."""
         from backend.deps import verify_user
 
@@ -63,6 +66,7 @@ class TestDeps:
         mock_user.user.id = "user_123"
         mock_user.user.email = "test@example.com"
         mock_user.user.user_metadata = {"full_name": "Test User"}
+        mock_user.user.email_confirmed_at = email_confirmed_at
         mock_auth_client.auth.get_user.return_value = mock_user
 
         # Setup mock account
@@ -77,6 +81,7 @@ class TestDeps:
         assert result["user_id"] == "user_123"
         assert result["account_id"] == "user_123"
         assert result["email"] == "test@example.com"
+        assert result["email_confirmed"] is bool(email_confirmed_at)
 
     @pytest.mark.asyncio
     async def test_verify_user_invalid_token(self, mock_auth_client: MagicMock, mock_time: Mock):

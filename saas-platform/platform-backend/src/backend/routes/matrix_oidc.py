@@ -12,6 +12,13 @@ from typing import Any
 from urllib.parse import parse_qs, quote
 
 import jwt
+from cachetools import TTLCache
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, RSAPublicKey
+from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi.responses import RedirectResponse
+from jwt.algorithms import RSAAlgorithm
+
 from backend.config import (
     MATRIX_OIDC_CLIENT_ID,
     MATRIX_OIDC_CLIENT_SECRET,
@@ -21,20 +28,13 @@ from backend.config import (
     MATRIX_OIDC_PRIVATE_KEY,
     PLATFORM_DOMAIN,
 )
-from backend.deps import _extract_bearer_token, limiter
+from backend.deps import _extract_bearer_token, ensure_supabase, limiter
 from backend.routes.sso import (
-    assert_instance_login_allowed,
     parse_instance_url,
     platform_cookie_user,
     platform_login_redirect,
 )
-from backend.services.provisioner_service import matrix_localpart_from_email
-from cachetools import TTLCache
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, RSAPublicKey
-from fastapi import APIRouter, Header, HTTPException, Request
-from fastapi.responses import RedirectResponse
-from jwt.algorithms import RSAAlgorithm
+from backend.services.members_service import resolve_matrix_login_member
 
 router = APIRouter()
 
@@ -120,12 +120,12 @@ def _display_name_from_user(user: dict[str, Any]) -> str:
 def _email_from_user(user: dict[str, Any]) -> str:
     email = str(user.get("email") or "").strip()
     if not email:
-        raise HTTPException(status_code=403, detail="Matrix SSO requires a verified platform email")
+        raise HTTPException(status_code=403, detail="Matrix SSO requires a platform email")
     return email
 
 
 def _build_code_claims(
-    *, user: dict[str, Any], instance_id: str, redirect_uri: str, scope: str, nonce: str | None
+    *, user: dict[str, Any], member: dict[str, Any], instance_id: str, redirect_uri: str, scope: str, nonce: str | None
 ) -> dict[str, Any]:
     now = _now()
     email = _email_from_user(user)
@@ -143,9 +143,10 @@ def _build_code_claims(
         "scope": scope,
         "nonce": nonce,
         "email": email,
-        "email_verified": True,
-        # The tenant homeserver names the account after this, so it is the owner MXID the provisioner authorizes.
-        "preferred_username": matrix_localpart_from_email(email),
+        "email_verified": bool(user.get("email_confirmed")),
+        "user_email_confirmed": user.get("email_confirmed") is True,
+        "member_id": member["id"],
+        "member_invited_at": member["invited_at"],
         "name": _display_name_from_user(user),
     }
 
@@ -285,9 +286,16 @@ async def authorize(
     if user is None:
         return platform_login_redirect(_authorize_url(request))
 
-    assert_instance_login_allowed(instance_id, str(user["account_id"]))
+    member = resolve_matrix_login_member(ensure_supabase(), instance_id=instance_id, user=user, bind_if_invited=False)
     code = _sign_claims(
-        _build_code_claims(user=user, instance_id=instance_id, redirect_uri=redirect_uri, scope=scope, nonce=nonce)
+        _build_code_claims(
+            user=user,
+            member=member,
+            instance_id=instance_id,
+            redirect_uri=redirect_uri,
+            scope=scope,
+            nonce=nonce,
+        )
     )
     separator = "&" if "?" in redirect_uri else "?"
     return RedirectResponse(f"{redirect_uri}{separator}code={quote(code, safe='')}&state={quote(state, safe='')}")
@@ -305,6 +313,20 @@ async def token(request: Request, authorization: str | None = Header(default=Non
     code = params.get("code") or ""
     redirect_uri = params.get("redirect_uri") or ""
     code_claims = _consume_code(code, redirect_uri)
+    if not code_claims.get("member_id") or not code_claims.get("member_invited_at"):
+        raise HTTPException(status_code=403, detail="Sign in again to obtain a current authorization code")
+    member = resolve_matrix_login_member(
+        ensure_supabase(),
+        instance_id=code_claims["instance_id"],
+        bind_if_invited=True,
+        user={
+            "account_id": code_claims["account_id"],
+            "email": code_claims["email"],
+            "email_confirmed": code_claims.get("user_email_confirmed"),
+        },
+        expected_invite=(code_claims["member_id"], code_claims["member_invited_at"]),
+    )
+    code_claims["preferred_username"] = member["matrix_localpart"]
     access_token = _sign_claims(_build_access_token_claims(code_claims))
     id_token = _sign_claims(_build_id_token_claims(code_claims))
     return {

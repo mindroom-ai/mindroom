@@ -2,25 +2,26 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
-from copy import deepcopy
-from dataclasses import dataclass
-from hashlib import sha256
 import hmac
 import ipaddress
 import time
+from collections import OrderedDict
+from copy import deepcopy
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 
 import jwt
-from backend import auth_monitor
-from backend.metrics import record_admin_verification, record_auth_event
-from backend.config import TRUSTED_PROXY_NETWORKS, auth_client, logger, supabase
-from backend.utils.audit import AuditActor, record_audit_actor
 from fastapi import Header, HTTPException, Request
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 from supabase import AuthApiError
+
+from backend import auth_monitor
+from backend.config import TRUSTED_PROXY_NETWORKS, auth_client, logger, supabase
+from backend.metrics import record_admin_verification, record_auth_event
+from backend.utils.audit import AuditActor, record_audit_actor
 
 if TYPE_CHECKING:
     from supabase import Client
@@ -102,7 +103,8 @@ def invalidate_account_auth_cache(account_id: str) -> None:
         del _auth_cache[cache_key]
 
 
-def _account_is_active(account: dict[str, Any]) -> bool:
+def account_is_active(account: dict[str, Any]) -> bool:
+    """Whether the account may use hosted services."""
     return account.get("status") == ACTIVE_ACCOUNT_STATUS and account.get("deleted_at") is None
 
 
@@ -112,12 +114,12 @@ def _account_is_pending_deletion(account: dict[str, Any]) -> bool:
 
 def account_may_sign_in(account: dict[str, Any]) -> bool:
     """Whether some platform route admits the account, so its owner must still be able to sign in."""
-    return _account_is_active(account) or _account_is_pending_deletion(account)
+    return account_is_active(account) or _account_is_pending_deletion(account)
 
 
 def _require_account_access(account: dict[str, Any], *, allow_pending_deletion: bool) -> None:
     """Reject suspended, unverified, and deleted accounts; optionally admit accounts awaiting deletion."""
-    if _account_is_active(account) or (allow_pending_deletion and _account_is_pending_deletion(account)):
+    if account_is_active(account) or (allow_pending_deletion and _account_is_pending_deletion(account)):
         return
     raise HTTPException(status_code=403, detail="Account is not active")
 
@@ -294,11 +296,12 @@ async def _authenticate_user(  # noqa: C901, PLR0912
         user_data = {
             "user_id": user.user.id,
             "email": user.user.email,
+            "email_confirmed": bool(getattr(user.user, "email_confirmed_at", None)),
             "account_id": account_id,
             "account": account,
         }
 
-        if _account_is_active(account):
+        if account_is_active(account):
             _store_auth_cache(token, user_data, now)
 
         # Log the time taken for database auth
@@ -365,7 +368,7 @@ async def verify_admin(authorization: str = Header(None), request: Request = Non
             raise HTTPException(status_code=401, detail=msg)  # noqa: TRY301
 
         result = sb.table("accounts").select("is_admin,status,deleted_at").eq("id", user.user.id).single().execute()
-        if not result.data or not result.data.get("is_admin") or not _account_is_active(result.data):
+        if not result.data or not result.data.get("is_admin") or not account_is_active(result.data):
             msg = "Admin access required"
             record_admin_verification("forbidden")
             raise HTTPException(status_code=403, detail=msg)  # noqa: TRY301
