@@ -4507,7 +4507,7 @@ requires-dist = [
     { name = "pydantic", marker = "extra == 'config-manager'", specifier = ">=2" },
     { name = "pydantic", marker = "extra == 'jina'", specifier = ">=2" },
     { name = "pydantic", marker = "extra == 'self-config'", specifier = ">=2" },
-    { name = "pydantic-monty", marker = "extra == 'python-sandbox'", specifier = ">=1.7.0" },
+    { name = "pydantic-monty", marker = "extra == 'python-sandbox'", specifier = ">=1.7" },
     { name = "pydantic-settings", specifier = ">=2.10.1" },
     { name = "pygithub", marker = "extra == 'github'", specifier = ">=2.10" },
     { name = "pygments", specifier = ">=2.20" },
