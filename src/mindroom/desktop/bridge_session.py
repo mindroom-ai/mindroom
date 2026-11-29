@@ -13,7 +13,6 @@ from nio import AuthenticatedToDeviceEvent
 from mindroom.desktop.bridge import DesktopBridge, DesktopBridgePolicy, DesktopControllerPolicy
 from mindroom.desktop.command_journal import controller_journal_key, desktop_journal_path
 from mindroom.desktop.filesystem import DesktopFilesystem
-from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
 from mindroom.desktop.native_config import require_supported_local_access
 from mindroom.desktop.playwright_mcp import PlaywrightMCPBrowserProvider
 from mindroom.desktop.provider import PyAutoGuiDesktopProvider
@@ -205,26 +204,21 @@ async def _build_bridge(
     Stopping the bridge closes its shell and closing it closes its folders; their own releases cover a build that failed first.
     """
     require_supported_local_access(config)
+    filesystem = None
+    if config.files.roots:
+        filesystem = DesktopFilesystem(config.files.roots)
+        resources.callback(filesystem.close)
     browser: BrowserProvider | None = None
     if config.browser.enabled:
-        if config.browser.mode == "extension":
-            browser = PlaywrightMCPBrowserProvider(
-                output_dir=runtime_paths.storage_root / "desktop-browser",
-                executable_path=config.browser.executable_path,
-                user_data_dir=config.browser.user_data_dir,
-                call_timeout_seconds=config.browser.timeout_seconds,
-                extension_token=runtime_paths.env_value("PLAYWRIGHT_MCP_EXTENSION_TOKEN"),
-            )
-        else:
-            browser = LocalPlaywrightDesktopBrowser(
-                mode=config.browser.mode,
-                output_dir=runtime_paths.storage_root / "desktop-browser",
-                profile_dir=config.browser.profile_dir,
-                executable_path=config.browser.executable_path,
-                cdp_url=config.browser.cdp_url,
-                call_timeout_seconds=config.browser.timeout_seconds,
-                allow_private_networks=config.browser.allow_private_networks,
-            )
+        from mindroom.desktop.local_browser import build_desktop_browser_provider  # noqa: PLC0415
+
+        browser = build_desktop_browser_provider(
+            config.browser,
+            output_dir=runtime_paths.storage_root / "desktop-browser",
+            extension_token=runtime_paths.env_value("PLAYWRIGHT_MCP_EXTENSION_TOKEN"),
+            filesystem=filesystem,
+            extension_provider_cls=PlaywrightMCPBrowserProvider,
+        )
         resources.push_async_callback(browser.close)
     provider = (
         PyAutoGuiDesktopProvider(
@@ -235,12 +229,6 @@ async def _build_bridge(
         if config.allowed_app_ids
         else None
     )
-    filesystem = None
-    if config.files.roots:
-        filesystem = DesktopFilesystem(config.files.roots)
-        resources.callback(filesystem.close)
-        if isinstance(browser, LocalPlaywrightDesktopBrowser):
-            browser.set_filesystem(filesystem)
     shell = None
     if config.shell.enabled:
         # Login-shell capture needs pwd, so only runs that passed the POSIX check import it.

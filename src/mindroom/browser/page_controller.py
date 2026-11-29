@@ -5,12 +5,11 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, Protocol
 from uuid import uuid4
-
-from playwright.async_api import Error as PlaywrightError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
@@ -179,6 +178,32 @@ class PendingDialog:
     prompt_text: str | None
 
 
+_BACKGROUND_DIALOG_TASKS: set[asyncio.Task[None]] = set()
+
+
+def _spawn_dialog_task(tab: BrowserTabState, dialog: Dialog) -> None:
+    task = asyncio.create_task(handle_dialog(tab, dialog))
+    _BACKGROUND_DIALOG_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_DIALOG_TASKS.discard)
+
+
+def playwright_error_types() -> tuple[type[Exception], ...]:
+    """Return ``(playwright.async_api.Error,)`` lazily when Playwright is installed, else ``()``."""
+    if "playwright" in sys.modules and sys.modules["playwright"] is None:
+        return ()
+    try:
+        from playwright.async_api import Error as PlaywrightError  # noqa: PLC0415
+    except ImportError:
+        return ()
+    return (PlaywrightError,)
+
+
+def is_playwright_error(exc: BaseException) -> bool:
+    """Return whether ``exc`` is an instance of Playwright's runtime error class."""
+    error_types = playwright_error_types()
+    return bool(error_types) and isinstance(exc, error_types)
+
+
 @dataclass
 class BrowserTabState:
     """State for one browser tab bound to an immutable bridge/host target ID."""
@@ -190,6 +215,8 @@ class BrowserTabState:
     console: list[dict[str, Any]] = field(default_factory=list)
     upload_staging: list[TemporaryDirectory[str]] = field(default_factory=list)
     upload_staged_bytes: int = 0
+    dialog_listener_attached: bool = False
+    _armed_dialog_handler: Callable[[Dialog], Any] | None = field(default=None, repr=False, compare=False)
 
 
 class TabRegistryState(Protocol):
@@ -207,12 +234,14 @@ class BrowserTabRegistry:
     active_target_id: str | None = None
     fallback_active_on_close: bool = True
     fallback_to_any_tab: bool = True
+    retired_target_ids: set[str] = field(default_factory=set)
 
     def register(
         self,
         page: Page,
         *,
         on_download: Callable[[Download], Awaitable[None]] | None = None,
+        attach_dialog_handler: bool = True,
     ) -> str:
         """Register one page with an immutable target ID, returning the existing ID if already tracked."""
         return register_tab(
@@ -220,10 +249,14 @@ class BrowserTabRegistry:
             page,
             on_download=on_download,
             fallback_active_on_close=self.fallback_active_on_close,
+            attach_dialog_handler=attach_dialog_handler,
+            retired_target_ids=self.retired_target_ids,
         )
 
     def remove(self, target_id: str) -> None:
-        """Remove one tab and clean up any staged upload directories."""
+        """Remove one tab, retire its target ID, and clean up any staged upload directories."""
+        if target_id in self.tabs:
+            self.retired_target_ids.add(target_id)
         remove_tab(self, target_id, fallback_active=self.fallback_active_on_close)
 
     def find(
@@ -285,19 +318,26 @@ async def tab_title(page: Page, *, timeout_seconds: float = TAB_TITLE_TIMEOUT_SE
     """Return a tab's title, or None when its page cannot answer, such as one a script froze or whose renderer crashed."""
     try:
         return await within_seconds(timeout_seconds, page.title())
-    except (TimeoutError, PlaywrightError):
+    except TimeoutError:
         return None
+    except Exception as exc:
+        if is_playwright_error(exc):
+            return None
+        raise
 
 
 async def goto_page(page: Page, target_url: str, *, timeout_ms: int = DEFAULT_TIMEOUT_MS) -> None:
     """Load one URL, saying when the relay or egress proxy may have refused its destination."""
     try:
         await page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
-    except PlaywrightError as exc:
-        if "net::ERR_SOCKS_CONNECTION_FAILED" not in exc.message:
+    except Exception as exc:
+        if not is_playwright_error(exc):
+            raise
+        message = str(getattr(exc, "message", exc))
+        if "net::ERR_SOCKS_CONNECTION_FAILED" not in message:
             raise
         msg = (
-            f"{exc.message}\nThe browser's proxy could not connect to this destination; outbound access to its host "
+            f"{message}\nThe browser's proxy could not connect to this destination; outbound access to its host "
             "or port may not be allowed from this browser."
         )
         raise RuntimeError(msg) from exc
@@ -331,7 +371,7 @@ def _installed_playwright_chromium_revisions(cache_root: Path | None) -> list[st
     )
 
 
-def friendly_playwright_browser_error_message(exc: PlaywrightError) -> str | None:
+def friendly_playwright_browser_error_message(exc: Exception) -> str | None:
     """Translate Playwright's install banner into MindRoom-specific guidance."""
     raw_message = str(exc)
     expected_path: Path | None = None
@@ -361,24 +401,55 @@ def friendly_playwright_browser_error_message(exc: PlaywrightError) -> str | Non
     )
 
 
+def _next_target_id(existing: Mapping[str, object], retired: set[str] | None) -> str:
+    target_id = uuid4().hex[:12]
+    while target_id in existing or (retired is not None and target_id in retired):
+        target_id = uuid4().hex[:12]
+    return target_id
+
+
+def attach_dialog_listener(tab: BrowserTabState) -> None:
+    """Attach a persistent dialog handler to ``tab.page`` once (for bridge-owned pages)."""
+    if tab.dialog_listener_attached:
+        return
+    if tab._armed_dialog_handler is not None:
+        remover = getattr(tab.page, "remove_listener", None)
+        if callable(remover):
+            remover("dialog", tab._armed_dialog_handler)
+        tab._armed_dialog_handler = None
+    tab.page.on("dialog", lambda dialog: _spawn_dialog_task(tab, dialog))
+    tab.dialog_listener_attached = True
+
+
 def register_tab(
     state: TabRegistryState,
     page: Page,
     *,
     on_download: Callable[[Download], Awaitable[None]] | None = None,
     fallback_active_on_close: bool = True,
+    attach_dialog_handler: bool = True,
+    retired_target_ids: set[str] | None = None,
 ) -> str:
-    """Register one page with an immutable target ID, returning the existing ID if already tracked."""
+    """Register one page with an immutable collision-safe target ID, returning the existing ID if already tracked."""
     for tab in state.tabs.values():
         if tab.page is page:
+            if attach_dialog_handler and not tab.dialog_listener_attached:
+                attach_dialog_listener(tab)
             return tab.target_id
-    target_id = uuid4().hex[:8]
+    target_id = _next_target_id(state.tabs, retired_target_ids)
     tab = BrowserTabState(target_id=target_id, page=page)
     state.tabs[target_id] = tab
     page.on("console", lambda message: record_console(tab, message))
     page.on("pageerror", lambda error: record_page_error(tab, error))
-    page.on("dialog", lambda dialog: asyncio.create_task(handle_dialog(tab, dialog)))
-    page.on("close", lambda _: remove_tab(state, target_id, fallback_active=fallback_active_on_close))
+    if attach_dialog_handler:
+        attach_dialog_listener(tab)
+
+    def on_close(_: object) -> None:
+        if retired_target_ids is not None:
+            retired_target_ids.add(target_id)
+        remove_tab(state, target_id, fallback_active=fallback_active_on_close)
+
+    page.on("close", on_close)
     if on_download is not None:
         page.on("download", on_download)
     return target_id
@@ -472,11 +543,13 @@ def record_console(tab: BrowserTabState, message: ConsoleMessage) -> None:
     append_console(tab, entry)
 
 
-def record_page_error(tab: BrowserTabState, error: PlaywrightError) -> None:
+def record_page_error(tab: BrowserTabState, error: Exception) -> None:
     """Record an uncaught page error onto its tab's console log."""
+    name = getattr(error, "name", None) or "Error"
+    message = getattr(error, "message", None) or str(error)
     append_console(
         tab,
-        {"level": "error", "text": f"Uncaught {error.name or 'Error'}: {error.message}"},
+        {"level": "error", "text": f"Uncaught {name}: {message}"},
     )
 
 
@@ -500,9 +573,40 @@ async def handle_dialog(tab: BrowserTabState, dialog: Dialog) -> None:
     await dialog.dismiss()
 
 
-def arm_dialog(tab: BrowserTabState, *, accept: bool, prompt_text: str | None) -> None:
-    """Arm how the next browser dialog on one tab should be handled."""
+def arm_dialog(
+    tab: BrowserTabState,
+    *,
+    accept: bool,
+    prompt_text: str | None,
+    attach_once_if_unattached: bool = False,
+) -> None:
+    """Arm how the next browser dialog on one tab should be handled.
+
+    When ``attach_once_if_unattached`` is True (used for pre-existing CDP user tabs), a one-shot
+    listener is attached only for this armed dialog so unrelated user dialogs are never auto-dismissed.
+    """
     tab.pending_dialog = PendingDialog(accept=accept, prompt_text=prompt_text)
+    if not attach_once_if_unattached or tab.dialog_listener_attached:
+        return
+    if tab._armed_dialog_handler is not None:
+        remover = getattr(tab.page, "remove_listener", None)
+        if callable(remover):
+            remover("dialog", tab._armed_dialog_handler)
+        tab._armed_dialog_handler = None
+
+    def on_armed_dialog(dialog: Dialog) -> None:
+        tab._armed_dialog_handler = None
+        remover = getattr(tab.page, "remove_listener", None)
+        if callable(remover):
+            remover("dialog", on_armed_dialog)
+        _spawn_dialog_task(tab, dialog)
+
+    tab._armed_dialog_handler = on_armed_dialog
+    once = getattr(tab.page, "once", None)
+    if callable(once):
+        once("dialog", on_armed_dialog)
+    else:
+        tab.page.on("dialog", on_armed_dialog)
 
 
 def collect_console(
@@ -651,8 +755,8 @@ async def evaluate_script(tab: BrowserTabState, fn: str, selector: str | None) -
     """Evaluate a JS expression or arrow function on the page or one selected element."""
     try:
         return await tab.page.evaluate(fn) if selector is None else await tab.page.eval_on_selector(selector, fn)
-    except PlaywrightError as exc:
-        if "Illegal return statement" in str(exc):
+    except Exception as exc:
+        if is_playwright_error(exc) and "Illegal return statement" in str(exc):
             msg = (
                 "evaluate fn must be a JS expression (e.g. 'document.title') or arrow function "
                 "(e.g. '() => { return ... }'), not a bare return statement."
@@ -926,6 +1030,7 @@ __all__ = [
     "UploadSource",
     "append_console",
     "arm_dialog",
+    "attach_dialog_listener",
     "attach_staged_upload",
     "capture_pdf",
     "capture_screenshot",
@@ -940,8 +1045,10 @@ __all__ = [
     "give_chromium_a_short_tmpdir",
     "goto_page",
     "handle_dialog",
+    "is_playwright_error",
     "list_tabs",
     "navigate_tab",
+    "playwright_error_types",
     "record_console",
     "record_page_error",
     "register_tab",

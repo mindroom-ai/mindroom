@@ -21,115 +21,20 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 from uuid import uuid4
 
-from playwright.async_api import BrowserContext, ConsoleMessage, Dialog, Page, Playwright, async_playwright
+from playwright.async_api import BrowserContext, Dialog, Page, Playwright, async_playwright
 from playwright.async_api import Error as PlaywrightError
 
 from mindroom.atomic_file import atomic_write_bytes_at, atomic_write_file_at
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
+from mindroom.browser import page_controller as pc
 from mindroom.browser.call_limit import BROWSER_FUNCTION_NAMES, HOST_CALL_TIMEOUT_SECONDS, HostCallTimeLimitError
+from mindroom.browser.destination_proxy import (
+    PROXIED_WEBRTC_ONLY_ARG,
+    RELAY_ONLY_PROXY_BYPASS,
+    BrowserDestinationProxy,
+    browser_egress,
+)
 from mindroom.browser.fetch_guard import continue_or_abort_browser_fetch, run_browser_tool_url_check
-from mindroom.browser.page_controller import (
-    ACT_REQUEST_KINDS as _ACT_REQUEST_KINDS,
-)
-from mindroom.browser.page_controller import (
-    DEFAULT_AI_SNAPSHOT_MAX_CHARS,
-)
-from mindroom.browser.page_controller import (
-    DEFAULT_TIMEOUT_MS as _DEFAULT_TIMEOUT_MS,
-)
-from mindroom.browser.page_controller import (
-    MAX_STAGED_UPLOAD_BYTES as _MAX_STAGED_UPLOAD_BYTES,
-)
-from mindroom.browser.page_controller import (
-    TAB_TITLE_TIMEOUT_SECONDS as _TAB_TITLE_TIMEOUT_SECONDS,
-)
-from mindroom.browser.page_controller import (
-    VIEWPORT_HEIGHT as _VIEWPORT_HEIGHT,
-)
-from mindroom.browser.page_controller import (
-    VIEWPORT_WIDTH as _VIEWPORT_WIDTH,
-)
-from mindroom.browser.page_controller import (
-    BrowserTabState as _BrowserTabState,
-)
-from mindroom.browser.page_controller import (
-    append_console as _append_console,
-)
-from mindroom.browser.page_controller import (
-    arm_dialog as _arm_dialog,
-)
-from mindroom.browser.page_controller import (
-    attach_staged_upload as _attach_staged_upload,
-)
-from mindroom.browser.page_controller import (
-    capture_pdf as _capture_pdf,
-)
-from mindroom.browser.page_controller import (
-    capture_screenshot as _capture_screenshot,
-)
-from mindroom.browser.page_controller import (
-    capture_snapshot as _capture_snapshot,
-)
-from mindroom.browser.page_controller import (
-    clean_str as _clean_str,
-)
-from mindroom.browser.page_controller import (
-    collect_console as _collect_console,
-)
-from mindroom.browser.page_controller import (
-    copy_within_limit as _copy_within_limit,
-)
-from mindroom.browser.page_controller import (
-    evaluate_script as _evaluate_script,
-)
-from mindroom.browser.page_controller import (
-    execute_act as _execute_act,
-)
-from mindroom.browser.page_controller import (
-    find_existing_tab as _find_existing_tab,
-)
-from mindroom.browser.page_controller import (
-    friendly_playwright_browser_error_message as _friendly_playwright_browser_error_message,
-)
-from mindroom.browser.page_controller import (
-    give_chromium_a_short_tmpdir as _give_chromium_a_short_tmpdir,
-)
-from mindroom.browser.page_controller import (
-    goto_page as _goto,
-)
-from mindroom.browser.page_controller import (
-    handle_dialog as _handle_dialog,
-)
-from mindroom.browser.page_controller import (
-    list_tabs as _list_tabs,
-)
-from mindroom.browser.page_controller import (
-    navigate_tab as _navigate_tab,
-)
-from mindroom.browser.page_controller import (
-    record_console as _record_console,
-)
-from mindroom.browser.page_controller import (
-    record_page_error as _record_page_error,
-)
-from mindroom.browser.page_controller import (
-    register_tab as _register_tab,
-)
-from mindroom.browser.page_controller import (
-    remove_tab as _remove_tab,
-)
-from mindroom.browser.page_controller import (
-    resolve_selector as _resolve_selector,
-)
-from mindroom.browser.page_controller import (
-    resolve_snapshot_max_chars as _resolve_snapshot_max_chars,
-)
-from mindroom.browser.page_controller import (
-    stage_upload_files as _stage_upload_files,
-)
-from mindroom.browser.page_controller import (
-    within_seconds as _within_seconds,
-)
 from mindroom.browser.profile_locks import clear_stale_singleton_locks
 from mindroom.credentials.manager import CredentialsManager  # noqa: TC001 - runtime constructor reflection
 from mindroom.custom_tools.attachments import resolve_context_attachment_path
@@ -162,25 +67,25 @@ from mindroom.tool_system.tool_function import (
 )
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget  # noqa: TC001 - runtime constructor reflection
 from mindroom.worker_computer.browser_bundle import COMPUTER_BROWSER_EXECUTABLE
-from mindroom.worker_computer.browser_proxy import (
-    PROXIED_WEBRTC_ONLY_ARG,
-    RELAY_ONLY_PROXY_BYPASS,
-    BrowserDestinationProxy,
-    browser_egress,
-)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Mapping
 
     from playwright.async_api import Download
 
+    from mindroom.browser.destination_proxy import BrowserEgress
     from mindroom.config.models import FileAccess
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.tool_function import ToolFunction
-    from mindroom.worker_computer.browser_proxy import BrowserEgress
 
 _DEFAULT_PROFILE = "mindroom"
-_DEFAULT_AI_SNAPSHOT_MAX_CHARS = DEFAULT_AI_SNAPSHOT_MAX_CHARS
+_DEFAULT_AI_SNAPSHOT_MAX_CHARS = pc.DEFAULT_AI_SNAPSHOT_MAX_CHARS
+_TAB_TITLE_TIMEOUT_SECONDS = pc.TAB_TITLE_TIMEOUT_SECONDS
+_MAX_STAGED_UPLOAD_BYTES = pc.MAX_STAGED_UPLOAD_BYTES
+_BrowserTabState = pc.BrowserTabState
+_clean_str = pc.clean_str
+_goto = pc.goto_page
+_copy_within_limit = pc.copy_within_limit
 # A self-contained page an agent wrote, with embedded images; a larger file is not a page to check.
 _MAX_OPEN_FILE_BYTES = 16 * 1024 * 1024
 
@@ -397,7 +302,7 @@ def _persistent_launch_kwargs(
         # Revisit if PWA targets matter.
         "service_workers": "block",
         "user_data_dir": str(user_data_dir),
-        "viewport": {"height": _VIEWPORT_HEIGHT, "width": _VIEWPORT_WIDTH},
+        "viewport": {"height": pc.VIEWPORT_HEIGHT, "width": pc.VIEWPORT_WIDTH},
     }
     if executable:
         launch_kwargs["executable_path"] = executable
@@ -411,7 +316,7 @@ def _browser_help_payload(action: str) -> dict[str, Any]:
         "actions": list(_ALL_ACTIONS),
         "readActions": list(get_args(_BrowserReadAction)),
         "controlActions": list(get_args(_BrowserControlAction)),
-        "actKinds": list(_ACT_REQUEST_KINDS),
+        "actKinds": list(pc.ACT_REQUEST_KINDS),
         "actRequestDescription": _ACT_REQUEST_DESCRIPTION,
         "actionTable": [
             {
@@ -429,7 +334,7 @@ async def _host_call_within_time_limit[T](action: str, call: Awaitable[T]) -> T:
     """Stop a host call at its time limit, since the reply that started it, or started its job, may wait for it."""
     task = asyncio.ensure_future(call)
     try:
-        return await _within_seconds(HOST_CALL_TIMEOUT_SECONDS, task)
+        return await pc.within_seconds(HOST_CALL_TIMEOUT_SECONDS, task)
     except TimeoutError:
         if not task.cancelled():
             raise
@@ -572,7 +477,7 @@ def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
         if kind is None:
             msg = "request.kind required"
             raise ValueError(msg)
-        if kind not in _ACT_REQUEST_KINDS:
+        if kind not in pc.ACT_REQUEST_KINDS:
             msg = f"Unsupported act kind: {kind}"
             raise ValueError(msg)
         parameters = {"request": dict(request)}
@@ -635,7 +540,7 @@ def _stage_browser_upload_paths(
     max_bytes: int,
 ) -> tuple[list[str], int]:
     """Snapshot authorized descriptors to private paths that Playwright can reopen, and return their total size."""
-    return _stage_upload_files(sources, staging_dir, max_bytes, copy_fn=_copy_within_limit)
+    return pc.stage_upload_files(sources, staging_dir, max_bytes, copy_fn=_copy_within_limit)
 
 
 class BrowserTools(Toolkit):
@@ -1357,6 +1262,22 @@ class BrowserTools(Toolkit):
         target = self._resolve_desktop_target(credential_scope)
         device_key = (target.user_id, target.device_id, target.ed25519)
         known_stable = self._desktop_stable_targeting.get(device_key)
+        needs_stable = (
+            action not in SUPPORTED_BROWSER_ACTIONS
+            or _clean_str(target_id) is not None
+            or any(
+                value is not None and value is not False
+                for value in (compact, input_ref, interactive, limit, mode, refs, snapshot_format, timeout_ms)
+            )
+        )
+        if known_stable is False and needs_stable:
+            known_stable = await self._refresh_desktop_stable_targeting(
+                context_client=context.client,
+                target=target,
+                device_key=device_key,
+                requester_id=requester_id,
+                agent_name=agent_name,
+            )
         # URL validation resolves requester-chosen hostnames, which must not block the event loop.
         parameters = await run_browser_tool_url_check(
             _desktop_browser_parameters,
@@ -1428,6 +1349,37 @@ class BrowserTools(Toolkit):
         result = await asyncio.to_thread(image_result, image_bytes, metadata=result_payload)
         return await asyncio.to_thread(finalize_tool_media, result)
 
+    async def _refresh_desktop_stable_targeting(
+        self,
+        *,
+        context_client: Any,  # noqa: ANN401 - Matrix AsyncClient
+        target: PinnedMatrixDevice,
+        device_key: tuple[str, str, str],
+        requester_id: str,
+        agent_name: str,
+    ) -> bool:
+        """Re-probe desktop browser status once when stable_targeting was cached False, so mode switches take effect."""
+        now_ms = round(time.time() * 1000)
+        probe = DesktopCommand(
+            request_id=uuid4().hex,
+            session_id=self._command_session_id,
+            sequence=next(self._command_sequences),
+            issued_at_ms=now_ms,
+            expires_at_ms=now_ms + round(self._timeout_seconds * 1000),
+            action="browser_observe",
+            requester_id=requester_id,
+            agent_name=agent_name,
+            parameters={"browser_action": "status", "browser_parameters": {}},
+        )
+        response = await desktop_response_router(context_client).request(
+            target,
+            probe,
+            timeout_seconds=self._timeout_seconds,
+        )
+        stable = bool(response.ok and response.result.get("stable_targeting") is True)
+        self._desktop_stable_targeting[device_key] = stable
+        return stable
+
     async def _status_payload(self, profile_name: str) -> dict[str, Any]:
         session = self._session
         async with session.lock:
@@ -1462,7 +1414,7 @@ class BrowserTools(Toolkit):
         }
 
     async def _tab_list(self, state: _BrowserProfileState) -> list[dict[str, Any]]:
-        return await _list_tabs(state, title_timeout_seconds=_TAB_TITLE_TIMEOUT_SECONDS)
+        return await pc.list_tabs(state, title_timeout_seconds=_TAB_TITLE_TIMEOUT_SECONDS)
 
     async def _running_profile(self, profile_name: str, *, action_label: str) -> _BrowserProfileState | None:
         session = self._session
@@ -1516,7 +1468,7 @@ class BrowserTools(Toolkit):
         await self._activate_tab(state, target_id, page)
         if html is not None:
             # Content on about:blank, unlike a file:// page, cannot load or navigate to other local files.
-            await page.set_content(html, wait_until="domcontentloaded", timeout=_DEFAULT_TIMEOUT_MS)
+            await page.set_content(html, wait_until="domcontentloaded", timeout=pc.DEFAULT_TIMEOUT_MS)
         else:
             assert target_url is not None
             await _goto(page, target_url)
@@ -1545,7 +1497,7 @@ class BrowserTools(Toolkit):
         state = await self._ensure_profile(profile_name)
         resolved_target_id, tab = await self._resolve_tab(state, target_id)
         await tab.page.close()
-        self._remove_tab(state, resolved_target_id)
+        pc.remove_tab(state, resolved_target_id)
         return {
             "action": "close",
             "profile": profile_name,
@@ -1556,7 +1508,7 @@ class BrowserTools(Toolkit):
     async def _navigate(self, profile_name: str, target_url: str, target_id: str | None) -> dict[str, Any]:
         state = await self._ensure_profile(profile_name)
         resolved_target_id, tab = await self._resolve_tab(state, target_id)
-        title, url = await _navigate_tab(tab, target_url, timeout_ms=_DEFAULT_TIMEOUT_MS)
+        title, url = await pc.navigate_tab(tab, target_url, timeout_ms=pc.DEFAULT_TIMEOUT_MS)
         state.active_target_id = resolved_target_id
         return {
             "action": "navigate",
@@ -1573,9 +1525,9 @@ class BrowserTools(Toolkit):
             entries: list[dict[str, Any]] = []
         elif target_id is not None:
             _, tab = self._resolve_read_tab(state, target_id, profile_name=profile_name)
-            entries = _collect_console(state.tabs, target_id=target_id, level=level, selected_tab=tab)
+            entries = pc.collect_console(state.tabs, target_id=target_id, level=level, selected_tab=tab)
         else:
-            entries = _collect_console(state.tabs, level=level)
+            entries = pc.collect_console(state.tabs, level=level)
         return {
             "action": "console",
             "entries": entries,
@@ -1589,7 +1541,7 @@ class BrowserTools(Toolkit):
         state = await self._ensure_profile(profile_name)
         resolved_target_id, tab = await self._resolve_tab(state, target_id)
         output_path = self._next_output_path("pdf")
-        pdf_bytes = await _capture_pdf(tab)
+        pdf_bytes = await pc.capture_pdf(tab)
         await run_blocking_until_complete(self._publish_browser_artifact, output_path, pdf_bytes)
         return {
             "action": "pdf",
@@ -1636,7 +1588,7 @@ class BrowserTools(Toolkit):
             except BaseException:
                 staging.cleanup()
                 raise
-            await _attach_staged_upload(
+            await pc.attach_staged_upload(
                 tab,
                 selector=selector,
                 staged_paths=staged_paths,
@@ -1665,7 +1617,7 @@ class BrowserTools(Toolkit):
     ) -> dict[str, Any]:
         state = await self._ensure_profile(profile_name)
         resolved_target_id, tab = await self._resolve_tab(state, target_id)
-        _arm_dialog(tab, accept=accept, prompt_text=prompt_text)
+        pc.arm_dialog(tab, accept=accept, prompt_text=prompt_text)
         return {
             "accept": accept,
             "action": "dialog",
@@ -1704,7 +1656,7 @@ class BrowserTools(Toolkit):
             target_id,
             action_label="taking a screenshot",
         )
-        image_bytes, resolved_type, selector = await _capture_screenshot(
+        image_bytes, resolved_type, selector = await pc.capture_screenshot(
             tab,
             full_page=full_page,
             ref=ref,
@@ -1747,7 +1699,7 @@ class BrowserTools(Toolkit):
             target_id,
             action_label="taking a snapshot",
         )
-        payload = await _capture_snapshot(
+        payload = await pc.capture_snapshot(
             tab,
             snapshot_format=snapshot_format,
             limit=limit,
@@ -1763,7 +1715,7 @@ class BrowserTools(Toolkit):
 
     @staticmethod
     def _resolve_max_chars(*, max_chars: int | None, mode: str | None) -> int | None:
-        return _resolve_snapshot_max_chars(max_chars=max_chars, mode=mode)
+        return pc.resolve_snapshot_max_chars(max_chars=max_chars, mode=mode)
 
     async def _act(
         self,
@@ -1775,16 +1727,12 @@ class BrowserTools(Toolkit):
         state = await self._ensure_profile(profile_name)
         requested_target_id = _clean_str(request.get("targetId")) or fallback_target_id
         resolved_target_id, tab = await self._resolve_tab(state, requested_target_id)
-        kind, extra = await _execute_act(
+        kind, extra = await pc.execute_act(
             tab,
             request,
-            on_close=lambda: self._remove_tab(state, resolved_target_id),
+            on_close=lambda: pc.remove_tab(state, resolved_target_id),
         )
         return self._act_result(profile_name, resolved_target_id, kind, **extra)
-
-    @staticmethod
-    async def _evaluate_script(tab: _BrowserTabState, fn: str, selector: str | None) -> Any:  # noqa: ANN401 - JS value
-        return await _evaluate_script(tab, fn, selector)
 
     @staticmethod
     def _act_result(profile_name: str, target_id: str, kind: str, **extra: object) -> dict[str, Any]:
@@ -1869,7 +1817,7 @@ class BrowserTools(Toolkit):
                 )
                 await destination_proxy.start()
                 launch_kwargs["proxy"] = {"server": destination_proxy.endpoint, "bypass": RELAY_ONLY_PROXY_BYPASS}
-                _give_chromium_a_short_tmpdir(launch_kwargs)
+                pc.give_chromium_a_short_tmpdir(launch_kwargs)
                 clear_stale_singleton_locks(Path(launch_settings.options["user_data_dir"]))
                 context = await playwright.chromium.launch_persistent_context(**launch_kwargs)
                 await context.route(
@@ -1921,7 +1869,7 @@ class BrowserTools(Toolkit):
                 await asyncio.shield(cleanup)
                 session.startup_cleanup_tasks.discard(cleanup)
                 if isinstance(exc, PlaywrightError):
-                    friendly_message = _friendly_playwright_browser_error_message(exc)
+                    friendly_message = pc.friendly_playwright_browser_error_message(exc)
                     if friendly_message is not None:
                         raise RuntimeError(friendly_message) from exc
                 raise
@@ -1949,15 +1897,8 @@ class BrowserTools(Toolkit):
                         await state.destination_proxy.close()
                 finally:
                     for target_id in tuple(state.tabs):
-                        self._remove_tab(state, target_id)
+                        pc.remove_tab(state, target_id)
         del profiles[profile_name]
-
-    @staticmethod
-    def _find_existing_tab(
-        state: _BrowserProfileState,
-        target_id: str | None,
-    ) -> _BrowserTabState | None:
-        return _find_existing_tab(state, target_id)
 
     @staticmethod
     def _resolve_read_tab(
@@ -1966,7 +1907,7 @@ class BrowserTools(Toolkit):
         *,
         profile_name: str,
     ) -> tuple[str, _BrowserTabState]:
-        tab = BrowserTools._find_existing_tab(state, target_id)
+        tab = pc.find_existing_tab(state, target_id)
         if tab is None:
             msg = (
                 f"No open tab in browser profile {profile_name!r}. "
@@ -1980,7 +1921,7 @@ class BrowserTools(Toolkit):
         state: _BrowserProfileState,
         target_id: str | None,
     ) -> tuple[str, _BrowserTabState]:
-        tab = self._find_existing_tab(state, target_id)
+        tab = pc.find_existing_tab(state, target_id)
         if tab is None:
             tab = state.tabs[self._register_tab(state, await state.context.new_page())]
         await self._activate_tab(state, tab.target_id, tab.page)
@@ -1994,7 +1935,7 @@ class BrowserTools(Toolkit):
         state.active_target_id = target_id
 
     def _register_tab(self, state: _BrowserProfileState, page: Page) -> str:
-        return _register_tab(
+        return pc.register_tab(
             state,
             page,
             on_download=self._save_worker_download if self._worker_workspace is not None else None,
@@ -2029,24 +1970,12 @@ class BrowserTools(Toolkit):
                     shutil.copyfileobj(input_file, output_file)
 
     @staticmethod
-    def _record_console(tab: _BrowserTabState, message: ConsoleMessage) -> None:
-        _record_console(tab, message)
-
-    @staticmethod
-    def _record_page_error(tab: _BrowserTabState, error: PlaywrightError) -> None:
-        _record_page_error(tab, error)
-
-    @staticmethod
-    def _append_console(tab: _BrowserTabState, entry: dict[str, Any]) -> None:
-        _append_console(tab, entry)
-
-    @staticmethod
     async def _handle_dialog(tab: _BrowserTabState, dialog: Dialog) -> None:
-        await _handle_dialog(tab, dialog)
+        await pc.handle_dialog(tab, dialog)
 
     @staticmethod
     def _resolve_selector(tab: _BrowserTabState, ref_or_selector: str | None) -> str | None:
-        return _resolve_selector(tab, ref_or_selector)
+        return pc.resolve_selector(tab, ref_or_selector)
 
     def _next_output_path(self, extension: str) -> Path:
         return self._resolve_output_dir() / f"{uuid4().hex}.{extension}"
@@ -2136,7 +2065,3 @@ class BrowserTools(Toolkit):
         # Records store canonical paths, so walk every component without following links.
         anchor = Path(local_path.anchor)
         return AuthorizedFile(root=anchor, relative=local_path.relative_to(anchor), display_path=str(local_path))
-
-    @staticmethod
-    def _remove_tab(state: _BrowserProfileState, target_id: str) -> None:
-        _remove_tab(state, target_id)

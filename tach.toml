@@ -6932,6 +6932,7 @@ path = "mindroom.desktop.local_browser"
 depends_on = [
     "mindroom.atomic_file",
     "mindroom.background_tasks",
+    "mindroom.browser.destination_proxy",
     "mindroom.browser.fetch_guard",
     "mindroom.browser.page_controller",
     "mindroom.browser.profile_locks",
@@ -12930,6 +12931,7 @@ path = "mindroom.desktop.native_host"
 depends_on = [
     "mindroom.desktop.bridge_session",
     "mindroom.desktop.command_journal",
+    "mindroom.desktop.local_browser",
     "mindroom.desktop.local_dashboard",
     "mindroom.desktop.login_method",
     "mindroom.desktop.native_config",
@@ -12989,7 +12991,7 @@ depends_on = ["mindroom.browser.fetch_guard", "mindroom.server_fetch_url"]
 
 [[modules]]
 path = "mindroom.worker_computer.browser_proxy"
-depends_on = ["mindroom.browser.fetch_guard", "mindroom.logging_config", "mindroom.server_fetch_url"]
+depends_on = ["mindroom.browser.destination_proxy"]
 visibility = [
     "mindroom.custom_tools.browser",
     "mindroom.custom_tools.browser_mcp",
@@ -16741,7 +16743,7 @@ depends_on = [
     "mindroom.tool_system.tool_function",
     "mindroom.tool_system.worker_routing",
     "mindroom.worker_computer.browser_bundle",
-    "mindroom.worker_computer.browser_proxy",
+    "mindroom.browser.destination_proxy",
     "mindroom.credentials.manager",
     "mindroom.background_tasks",
     "mindroom.browser.call_limit",
@@ -17816,6 +17818,10 @@ depends_on = []
 [[modules]]
 path = "mindroom.browser.fetch_guard"
 depends_on = ["mindroom.server_fetch_url"]
+
+[[modules]]
+path = "mindroom.browser.destination_proxy"
+depends_on = ["mindroom.browser.fetch_guard", "mindroom.logging_config", "mindroom.server_fetch_url"]
 
 [[modules]]
 path = "mindroom.browser.page_controller"

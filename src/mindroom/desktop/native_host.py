@@ -271,11 +271,7 @@ class NativeDesktopHost:
                 if config and config.browser.executable_path
                 else None,
                 "user_data_dir": str(config.browser.user_data_dir) if config and config.browser.user_data_dir else None,
-                "runtime": (
-                    "available"
-                    if (config and config.browser.mode in {"profile", "cdp"}) or shutil.which("npx")
-                    else "missing"
-                ),
+                "runtime": "available" if _browser_runtime_available(config) else "missing",
                 "extension": (
                     "connected"
                     if runtime_status.get("browser_connected")
@@ -751,11 +747,17 @@ class NativeDesktopHost:
                     "Browser integration is disabled.",
                     recovery="Enable browser integration in Desktop Control.",
                 )
-            if config.browser.mode == "extension" and shutil.which("npx") is None:
+            if not _browser_runtime_available(config):
+                recovery = (
+                    "Install Node.js, then reopen Desktop Control."
+                    if config.browser.mode == "extension"
+                    else "Install Playwright (`uv pip install playwright && uv run playwright install chromium`) "
+                    "or configure a Chromium executable path."
+                )
                 raise NativeProtocolError(
                     "browser_unavailable",
                     "The browser automation runtime is missing.",
-                    recovery="Install Node.js, then reopen Desktop Control.",
+                    recovery=recovery,
                 )
             runtime = self._require_runtime()
             try:
@@ -1415,6 +1417,14 @@ def _request_permission(permission: str) -> None:
         import Quartz
 
         Quartz.CGRequestScreenCaptureAccess()  # ty: ignore[missing-attribute]
+
+
+def _browser_runtime_available(config: NativeDesktopConfig | None) -> bool:
+    if config is None or config.browser.mode == "extension":
+        return shutil.which("npx") is not None
+    from mindroom.desktop.local_browser import local_browser_runtime_available
+
+    return local_browser_runtime_available(config.browser)
 
 
 _SET_BROWSER_CONFIG_ALLOWED_KEYS = frozenset(

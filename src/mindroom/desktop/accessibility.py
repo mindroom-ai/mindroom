@@ -74,7 +74,6 @@ CHROMIUM_APP_IDS = frozenset(
         "com.operasoftware.Opera",
     },
 )
-_CHROMIUM_APP_IDS = CHROMIUM_APP_IDS
 _VISIBLE_ROW_CONTAINER_ROLES = frozenset({"AXOutline", "AXTable"})
 _CONTAINER_ROLES = frozenset(
     {
@@ -827,7 +826,7 @@ class MacAccessibilityBackend:
         error = self._services.AXUIElementSetAttributeValue(app_element, "AXManualAccessibility", True)
         should_cache = error == success
         if error == unsupported:
-            if app_id in _CHROMIUM_APP_IDS or app_id.startswith("com.electron."):
+            if app_id in CHROMIUM_APP_IDS or app_id.startswith("com.electron."):
                 fallback_error = self._services.AXUIElementSetAttributeValue(
                     app_element,
                     "AXEnhancedUserInterface",

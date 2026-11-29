@@ -138,7 +138,7 @@ async def test_failed_construction_closes_every_built_provider_and_the_matrix_ow
     with pytest.raises(DesktopCommandJournalError):
         await _start(tmp_path, _config(empty_selected_root, browser=True), offline_session_deps(owner))
 
-    assert lifecycle == ["open", "shell_close", "filesystem_close", "browser_close", "owner_close"]
+    assert lifecycle == ["open", "shell_close", "browser_close", "filesystem_close", "owner_close"]
     assert owner.client.to_device_callbacks == []
 
 
@@ -634,5 +634,42 @@ async def test_start_verifies_all_configured_controllers_before_publishing_keys(
         resolved = [item[1] for item in calls if item[0] == "resolve"]
         assert set(resolved) == {_CONTROLLER, ctrl_2}
         assert calls[-1] == ("prepare", None)
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("login_environment")
+@pytest.mark.parametrize("browser_enabled", [False, True])
+async def test_bridge_session_imports_and_starts_without_playwright_installed(
+    tmp_path: Path,
+    empty_selected_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    browser_enabled: bool,
+) -> None:
+    """Extension-mode and browser-disabled desktop bridges must start cleanly when playwright is not installed."""
+    import importlib  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+
+    monkeypatch.setitem(sys.modules, "playwright", None)
+    monkeypatch.setitem(sys.modules, "playwright.async_api", None)
+    monkeypatch.delitem(sys.modules, "mindroom.desktop.local_browser", raising=False)
+
+    bridge_session_mod = importlib.reload(importlib.import_module("mindroom.desktop.bridge_session"))
+    assert "playwright" not in sys.modules or sys.modules["playwright"] is None
+
+    session = await bridge_session_mod.start_desktop_bridge_session(
+        _config(empty_selected_root, browser=browser_enabled),
+        SAVED_SESSION,
+        runtime_paths=runtime_paths(tmp_path),
+        http_headers=None,
+        deps=offline_session_deps(FakeMatrixOwner()),
+    )
+    try:
+        assert session.live is True
+        if browser_enabled:
+            assert session.browser is not None
+        else:
+            assert session.browser is None
     finally:
         await session.close()

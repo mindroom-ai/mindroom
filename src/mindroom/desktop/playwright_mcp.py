@@ -25,9 +25,6 @@ from mindroom.browser.playwright_mcp_session import PLAYWRIGHT_MCP_PACKAGE, Play
 MAX_RESULT_CHARS = 32_000
 MAX_RESULT_JSON_BYTES = 24_000
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
-_MAX_RESULT_CHARS = MAX_RESULT_CHARS
-_MAX_RESULT_JSON_BYTES = MAX_RESULT_JSON_BYTES
-_MAX_IMAGE_BYTES = MAX_IMAGE_BYTES
 _TRUNCATION_SUFFIX = "\n…"
 _OBSERVE_ACTIONS = frozenset({"status", "profiles", "tabs", "snapshot", "screenshot", "console"})
 STABLE_BROWSER_CONTROL_ACTIONS = (
@@ -46,7 +43,6 @@ _CONTROL_ACTIONS = frozenset(STABLE_BROWSER_CONTROL_ACTIONS)
 _SUPPORTED_CONTROL_ACTIONS = ("start", "stop", "open")
 _UNBOUND_PAGE_ACTIONS = _CONTROL_ACTIONS - frozenset(_SUPPORTED_CONTROL_ACTIONS)
 ALL_BROWSER_ACTIONS = _OBSERVE_ACTIONS | _CONTROL_ACTIONS
-_BROWSER_ACTIONS = ALL_BROWSER_ACTIONS
 # The actions the extension serves; the rest need stable page identity, which Playwright MCP does not expose.
 SUPPORTED_BROWSER_ACTIONS = _OBSERVE_ACTIONS | frozenset(_SUPPORTED_CONTROL_ACTIONS)
 
@@ -145,11 +141,11 @@ class PlaywrightMCPBrowserProvider:
 
     async def execute(self, action: str, parameters: dict[str, object]) -> BrowserProviderResult:
         """Translate the stable MindRoom browser surface into Playwright MCP calls."""
-        if action not in _BROWSER_ACTIONS:
+        if action not in ALL_BROWSER_ACTIONS:
             msg = f"Unsupported Playwright browser action: {action}."
             raise PlaywrightBrowserError(msg)
         if action == "profiles":
-            _reject_unexpected(parameters, frozenset())
+            reject_unexpected_browser_params(parameters, frozenset())
             return BrowserProviderResult(
                 {
                     **_browser_capabilities(),
@@ -161,7 +157,7 @@ class PlaywrightMCPBrowserProvider:
                 },
             )
         if action == "stop" or (action == "status" and not self.running):
-            _reject_unexpected(parameters, frozenset())
+            reject_unexpected_browser_params(parameters, frozenset())
             if action == "stop":
                 await self._stop_actor(permanent=False)
             return BrowserProviderResult(
@@ -314,7 +310,7 @@ class PlaywrightMCPBrowserProvider:
         call = _mcp_call(action, parameters)
         if action != "screenshot":
             return call, None
-        image_type = _optional_str(parameters, "type") or "png"
+        image_type = optional_browser_str(parameters, "type") or "png"
         path = self._output_dir / f"mindroom-screenshot-{uuid4().hex}.{image_type}"
         screenshot_call = _MCPCall(call.tool_name, {**call.arguments, "filename": path.name})
         return screenshot_call, _ScreenshotOutput(path=path, mime_type=f"image/{image_type}")
@@ -322,7 +318,7 @@ class PlaywrightMCPBrowserProvider:
 
 def browser_action_requires_control(action: str) -> bool:
     """Return whether one browser action mutates browser or page state."""
-    if action not in _BROWSER_ACTIONS:
+    if action not in ALL_BROWSER_ACTIONS:
         msg = f"Unsupported Playwright browser action: {action}."
         raise PlaywrightBrowserError(msg)
     return action in _CONTROL_ACTIONS
@@ -348,28 +344,28 @@ def _mcp_call(  # noqa: C901
         )
         raise PlaywrightBrowserError(msg)
     if action in {"start", "status", "tabs"}:
-        _reject_unexpected(parameters, frozenset())
+        reject_unexpected_browser_params(parameters, frozenset())
         return _MCPCall("browser_tabs", {"action": "list"})
     if action == "open":
-        _reject_unexpected(parameters, frozenset({"targetUrl"}))
-        return _MCPCall("browser_tabs", {"action": "new", "url": _required_str(parameters, "targetUrl")})
+        reject_unexpected_browser_params(parameters, frozenset({"targetUrl"}))
+        return _MCPCall("browser_tabs", {"action": "new", "url": required_browser_str(parameters, "targetUrl")})
     if action == "snapshot":
         allowed = frozenset({"selector", "depth", "maxChars"})
-        _reject_unexpected(parameters, allowed)
+        reject_unexpected_browser_params(parameters, allowed)
         arguments: dict[str, object] = {}
-        selector = _optional_str(parameters, "selector")
+        selector = optional_browser_str(parameters, "selector")
         if selector is not None:
             arguments["target"] = selector
-        depth = _optional_positive_int(parameters, "depth")
+        depth = optional_browser_positive_int(parameters, "depth")
         if depth is not None:
             arguments["depth"] = depth
         return _MCPCall("browser_snapshot", arguments)
     if action == "screenshot":
         allowed = frozenset({"fullPage", "ref", "element", "type"})
-        _reject_unexpected(parameters, allowed)
-        target = _optional_str(parameters, "ref") or _optional_str(parameters, "element")
+        reject_unexpected_browser_params(parameters, allowed)
+        target = optional_browser_str(parameters, "ref") or optional_browser_str(parameters, "element")
         arguments: dict[str, object] = {
-            "type": _optional_str(parameters, "type") or "png",
+            "type": optional_browser_str(parameters, "type") or "png",
             "scale": "css",
             "fullPage": bool(parameters.get("fullPage", False)),
         }
@@ -377,8 +373,8 @@ def _mcp_call(  # noqa: C901
             arguments.update({"element": target, "target": target})
         return _MCPCall("browser_take_screenshot", arguments)
     if action == "console":
-        _reject_unexpected(parameters, frozenset({"level"}))
-        level = _optional_str(parameters, "level") or "info"
+        reject_unexpected_browser_params(parameters, frozenset({"level"}))
+        level = optional_browser_str(parameters, "level") or "info"
         return _MCPCall("browser_console_messages", {"level": level})
     msg = f"Unsupported Playwright browser action: {action}."
     raise PlaywrightBrowserError(msg)
@@ -407,9 +403,9 @@ def browser_provider_capabilities(provider: BrowserProvider) -> dict[str, object
 
 def _provider_result(action: str, result: CallToolResult, *, max_chars: int) -> BrowserProviderResult:
     if result.is_error:
-        error_text = _truncate_result_text(_result_text(result), max_chars=_MAX_RESULT_CHARS)
+        error_text = truncate_result_text(_result_text(result), max_chars=MAX_RESULT_CHARS)
         raise PlaywrightBrowserError(error_text or f"Playwright MCP action {action} failed.")
-    text = _truncate_result_text(_result_text(result), max_chars=max_chars)
+    text = truncate_result_text(_result_text(result), max_chars=max_chars)
     images = [block for block in result.content if isinstance(block, ImageContent)]
     image = _browser_image(images[0]) if images else None
     return BrowserProviderResult(
@@ -438,7 +434,7 @@ def _browser_image(block: ImageContent) -> BrowserImage:
     except ValueError as exc:
         msg = "Playwright MCP returned invalid base64 image data."
         raise PlaywrightBrowserError(msg) from exc
-    return _validated_browser_image(content, block.mime_type)
+    return validated_browser_image(content, block.mime_type)
 
 
 def _browser_image_file(path: Path, mime_type: str) -> BrowserImage:
@@ -446,16 +442,17 @@ def _browser_image_file(path: Path, mime_type: str) -> BrowserImage:
         msg = "Playwright MCP did not create the requested screenshot file."
         raise PlaywrightBrowserError(msg)
     with path.open("rb") as image_file:
-        content = image_file.read(_MAX_IMAGE_BYTES + 1)
-    return _validated_browser_image(content, mime_type)
+        content = image_file.read(MAX_IMAGE_BYTES + 1)
+    return validated_browser_image(content, mime_type)
 
 
-def _validated_browser_image(content: bytes, mime_type: str) -> BrowserImage:
+def validated_browser_image(content: bytes, mime_type: str) -> BrowserImage:
+    """Validate browser image MIME type and byte bounds."""
     if mime_type not in {"image/jpeg", "image/png"}:
         msg = f"Playwright MCP returned unsupported image type: {mime_type}."
         raise PlaywrightBrowserError(msg)
-    if not content or len(content) > _MAX_IMAGE_BYTES:
-        msg = f"Playwright MCP image must contain between 1 and {_MAX_IMAGE_BYTES} bytes."
+    if not content or len(content) > MAX_IMAGE_BYTES:
+        msg = f"Playwright MCP image must contain between 1 and {MAX_IMAGE_BYTES} bytes."
         raise PlaywrightBrowserError(msg)
     return BrowserImage(content=content, mime_type=mime_type)
 
@@ -463,26 +460,29 @@ def _validated_browser_image(content: bytes, mime_type: str) -> BrowserImage:
 def _result_max_chars(parameters: Mapping[str, object]) -> int:
     value = parameters.get("maxChars")
     if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-        return min(value, _MAX_RESULT_CHARS)
-    return _MAX_RESULT_CHARS
+        return min(value, MAX_RESULT_CHARS)
+    return MAX_RESULT_CHARS
 
 
-def _reject_unexpected(parameters: Mapping[str, object], allowed: frozenset[str]) -> None:
+def reject_unexpected_browser_params(parameters: Mapping[str, object], allowed: frozenset[str]) -> None:
+    """Reject any keys outside the allowed browser parameter set."""
     unexpected = sorted(set(parameters) - allowed)
     if unexpected:
         msg = f"Unexpected browser parameters: {', '.join(unexpected)}."
         raise PlaywrightBrowserError(msg)
 
 
-def _required_str(parameters: Mapping[str, object], key: str) -> str:
-    value = _optional_str(parameters, key)
+def required_browser_str(parameters: Mapping[str, object], key: str) -> str:
+    """Read one required bounded non-empty string parameter."""
+    value = optional_browser_str(parameters, key)
     if value is None:
         msg = f"Browser parameter {key} must be a non-empty string."
         raise PlaywrightBrowserError(msg)
     return value
 
 
-def _optional_str(parameters: Mapping[str, object], key: str) -> str | None:
+def optional_browser_str(parameters: Mapping[str, object], key: str) -> str | None:
+    """Read one optional bounded non-empty string parameter."""
     value = parameters.get(key)
     if value is None:
         return None
@@ -492,7 +492,8 @@ def _optional_str(parameters: Mapping[str, object], key: str) -> str | None:
     return value.strip()
 
 
-def _optional_positive_int(parameters: Mapping[str, object], key: str) -> int | None:
+def optional_browser_positive_int(parameters: Mapping[str, object], key: str) -> int | None:
+    """Read one optional strictly positive integer parameter."""
     value = parameters.get(key)
     if value is None:
         return None
@@ -502,19 +503,41 @@ def _optional_positive_int(parameters: Mapping[str, object], key: str) -> int | 
     return value
 
 
+def optional_browser_nonnegative_int(parameters: Mapping[str, object], key: str) -> int | None:
+    """Read one optional non-negative integer parameter."""
+    value = parameters.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        msg = f"Browser parameter {key} must be a non-negative integer."
+        raise PlaywrightBrowserError(msg)
+    return value
+
+
+def optional_browser_bool(parameters: Mapping[str, object], key: str) -> bool | None:
+    """Read one optional boolean parameter."""
+    value = parameters.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, bool):
+        msg = f"Browser parameter {key} must be a boolean."
+        raise PlaywrightBrowserError(msg)
+    return value
+
+
 def _browser_error(tool_name: str, exc: Exception) -> PlaywrightBrowserError:
     if isinstance(exc, PlaywrightBrowserError):
         return exc
     detail = f"Playwright MCP {tool_name} failed: {exc}"
-    return PlaywrightBrowserError(_truncate_result_text(detail, max_chars=_MAX_RESULT_CHARS))
+    return PlaywrightBrowserError(truncate_result_text(detail, max_chars=MAX_RESULT_CHARS))
 
 
-def _truncate_result_text(text: str, *, max_chars: int) -> str:
+def truncate_result_text(text: str, *, max_chars: int) -> str:
     """Bound model-visible text by characters and its eventual nio JSON encoding."""
     candidate = text[:max_chars]
     truncated = len(candidate) < len(text)
     rendered = candidate.rstrip() + (_TRUNCATION_SUFFIX if truncated else "")
-    if _json_string_size(rendered) <= _MAX_RESULT_JSON_BYTES:
+    if json_string_size(rendered) <= MAX_RESULT_JSON_BYTES:
         return rendered
 
     low = 0
@@ -522,21 +545,16 @@ def _truncate_result_text(text: str, *, max_chars: int) -> str:
     while low < high:
         midpoint = (low + high + 1) // 2
         rendered = candidate[:midpoint].rstrip() + _TRUNCATION_SUFFIX
-        if _json_string_size(rendered) <= _MAX_RESULT_JSON_BYTES:
+        if json_string_size(rendered) <= MAX_RESULT_JSON_BYTES:
             low = midpoint
         else:
             high = midpoint - 1
     return candidate[:low].rstrip() + _TRUNCATION_SUFFIX
 
 
-def _json_string_size(value: str) -> int:
+def json_string_size(value: str) -> int:
     """Return the bytes nio's default JSON encoder uses for one string value."""
     return len(json.dumps(value, separators=(",", ":")).encode())
-
-
-validated_browser_image = _validated_browser_image
-truncate_result_text = _truncate_result_text
-json_string_size = _json_string_size
 
 
 __all__ = [
@@ -556,6 +574,12 @@ __all__ = [
     "browser_action_requires_control",
     "browser_provider_capabilities",
     "json_string_size",
+    "optional_browser_bool",
+    "optional_browser_nonnegative_int",
+    "optional_browser_positive_int",
+    "optional_browser_str",
+    "reject_unexpected_browser_params",
+    "required_browser_str",
     "truncate_result_text",
     "validated_browser_image",
 ]

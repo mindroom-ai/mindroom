@@ -28,6 +28,7 @@ from playwright.async_api import Error as PlaywrightError
 from pydantic import ValidationError
 from structlog.testing import capture_logs
 
+from mindroom.browser import destination_proxy as browser_proxy
 from mindroom.browser import fetch_guard as browser_fetch_guard
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
@@ -60,7 +61,6 @@ from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.tool_schema import closed_parameters
 from mindroom.tool_system.toolkit_builder import build_agent_toolkit
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
-from mindroom.worker_computer import browser_proxy
 from mindroom.worker_computer.browser_proxy import BrowserEgress, _UpstreamProxy
 from mindroom.worker_computer.protocol import BrowserSession
 from mindroom.worker_computer.runtime import WorkerComputerRuntime
@@ -1252,7 +1252,7 @@ async def test_desktop_target_extension_bridge_fails_closed_after_capability_obs
     action: str,
     arguments: dict[str, object],
 ) -> None:
-    """Once an extension-only bridge reports stable_targeting=False, unbound page control fails locally without sending."""
+    """Once an extension-only bridge reports stable_targeting=False, unbound control re-probes status only and never dispatches mutations."""
     status_resp = DesktopResponse(
         request_id="status",
         session_id="session",
@@ -1268,32 +1268,75 @@ async def test_desktop_target_extension_bridge_fails_closed_after_capability_obs
         await tool.browser_control(action=action, **arguments)
 
     assert "stable targeting" in str(exc_info.value)
-    request.assert_not_awaited()
+    # Only a read-only status probe may run; the mutating browser_control command is never dispatched.
+    assert request.await_count == 1
+    probe_cmd = request.await_args.args[1]
+    assert probe_cmd.action == "browser_observe"
+    assert probe_cmd.parameters == {"browser_action": "status", "browser_parameters": {}}
 
 
 @pytest.mark.asyncio
-async def test_desktop_target_propagates_and_caches_extension_bridge_rejection(
+async def test_desktop_target_propagates_and_refreshes_stale_false_stable_targeting_cache(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An older or extension-only bridge rejecting an unbound action fails closed and caches stable_targeting=False."""
+    """Extension rejection fails closed, and switching the bridge to profile/cdp mode works on the next call via status refresh."""
     request = AsyncMock(
-        return_value=DesktopResponse(
-            request_id="act-1",
-            session_id="session",
-            ok=False,
-            error="Playwright extension cannot execute act: stable page identity is unavailable.",
-        ),
+        side_effect=[
+            DesktopResponse(
+                request_id="act-1",
+                session_id="session",
+                ok=False,
+                error="Playwright extension cannot execute act: stable page identity is unavailable.",
+            ),
+            # Still extension mode when probed by snapshot(targetId=...)
+            DesktopResponse(
+                request_id="probe-1",
+                session_id="session",
+                ok=True,
+                result={"action": "status", "provider": "playwright_mcp_extension", "stable_targeting": False},
+            ),
+            # User switches desktop bridge to profile mode -> next control call refreshes and succeeds immediately!
+            DesktopResponse(
+                request_id="probe-2",
+                session_id="session",
+                ok=True,
+                result={"action": "status", "mode": "profile", "stable_targeting": True},
+            ),
+            DesktopResponse(
+                request_id="act-2",
+                session_id="session",
+                ok=True,
+                result={
+                    "action": "act",
+                    "kind": "click",
+                    "targetId": "tab-1",
+                    "stable_targeting": True,
+                    "status": "ok",
+                },
+            ),
+        ],
     )
     tool = _desktop_browser(monkeypatch, request)
 
     with pytest.raises(ValueError, match="stable page identity is unavailable"):
         await tool.browser_control(action="act", request={"kind": "click", "ref": "e1"})
-    assert request.await_count == 1
 
-    # Second call short-circuits locally without another Matrix round trip.
     with pytest.raises(ValueError, match="does not support targetId in extension mode"):
         await tool.browser_read(action="snapshot", targetId="tab-1")
-    assert request.await_count == 1
+
+    # After mode switch to profile/cdp, the next act call auto-refreshes via status and dispatches seamlessly.
+    clicked = json.loads(
+        await tool.browser_control(action="act", targetId="tab-1", request={"kind": "click", "ref": "e1"}),
+    )
+    assert clicked["kind"] == "click"
+    assert clicked["targetId"] == "tab-1"
+    commands = [call.args[1] for call in request.await_args_list]
+    assert [(cmd.action, cmd.parameters["browser_action"]) for cmd in commands] == [
+        ("browser_control", "act"),
+        ("browser_observe", "status"),
+        ("browser_observe", "status"),
+        ("browser_control", "act"),
+    ]
 
 
 @pytest.mark.asyncio

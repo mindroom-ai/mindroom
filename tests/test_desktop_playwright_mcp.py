@@ -16,7 +16,7 @@ import pytest
 from mcp.types import CallToolResult, ImageContent, TextContent
 
 from mindroom.desktop.playwright_mcp import (
-    _MAX_RESULT_JSON_BYTES,
+    MAX_RESULT_JSON_BYTES,
     PLAYWRIGHT_MCP_PACKAGE,
     PlaywrightActionOutcomeUnknownError,
     PlaywrightBrowserError,
@@ -134,7 +134,7 @@ def test_provider_result_respects_encrypted_matrix_json_budget() -> None:
     text = provider_result.payload["result"]
 
     assert isinstance(text, str)
-    assert len(json.dumps(text, separators=(",", ":")).encode()) <= _MAX_RESULT_JSON_BYTES
+    assert len(json.dumps(text, separators=(",", ":")).encode()) <= MAX_RESULT_JSON_BYTES
     assert text.endswith("\n…")
 
 

@@ -3041,7 +3041,37 @@ def test_set_browser_config_supports_profile_and_cdp_modes_and_connects_without_
     assert browser_status["profile_dir"] == str(profile_dir)
     assert browser_status["allow_private_networks"] is True
 
-    # Profile mode does not require npx to report runtime available or connect.
+    # Profile mode reports runtime="missing" when Playwright is absent, and fails browser_connect cleanly.
+    import sys  # noqa: PLC0415
+
+    executable = tmp_path / "fake-chromium"
+    executable.touch()
+    asyncio.run(
+        host.handle(
+            _request(
+                "set_browser_config",
+                expected_revision=2,
+                browser={
+                    "enabled": True,
+                    "mode": "profile",
+                    "profile_dir": str(profile_dir),
+                    "executable_path": str(executable),
+                    "allow_private_networks": True,
+                },
+            ),
+        ),
+    )
+    with monkeypatch.context() as no_pw:
+        no_pw.setitem(sys.modules, "playwright", None)
+        no_pw.setitem(sys.modules, "playwright.async_api", None)
+        assert host.status()["browser"]["runtime"] == "missing"
+        asyncio.run(host.handle(_request("start")))
+        with pytest.raises(NativeProtocolError) as missing_pw_err:
+            asyncio.run(host.handle(_request("browser_connect")))
+        assert missing_pw_err.value.code == "browser_unavailable"
+        asyncio.run(host.handle(_request("stop")))
+
+    # With Playwright + executable present, profile mode does NOT require npx to report runtime available or connect.
     monkeypatch.setattr("mindroom.desktop.native_host.shutil.which", lambda _cmd: None)
     assert host.status()["browser"]["runtime"] == "available"
     asyncio.run(host.handle(_request("start")))
@@ -3055,7 +3085,7 @@ def test_set_browser_config_supports_profile_and_cdp_modes_and_connects_without_
             host.handle(
                 _request(
                     "set_browser_config",
-                    expected_revision=2,
+                    expected_revision=3,
                     browser={"enabled": True, "mode": "cdp", "cdp_url": "http://remote.example:9222"},
                 ),
             ),
@@ -3066,7 +3096,7 @@ def test_set_browser_config_supports_profile_and_cdp_modes_and_connects_without_
         host.handle(
             _request(
                 "set_browser_config",
-                expected_revision=2,
+                expected_revision=3,
                 browser={"enabled": True, "mode": "cdp", "cdp_url": "http://127.0.0.1:9222"},
             ),
         ),
