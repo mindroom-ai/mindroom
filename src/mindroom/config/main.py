@@ -138,6 +138,7 @@ if TYPE_CHECKING:
     from mindroom.agent_policy import AgentPolicySeed, ResolvedAgentPolicy
     from mindroom.config.agent import RoomReplyMode
     from mindroom.config.generated_agents import GeneratedAgentInfo
+    from mindroom.config.judgment import JudgmentConfig
     from mindroom.config.personal_agents import PersonalAgentInstance
     from mindroom.room_settings import RoomThreadMode, SettingRead
     from mindroom.tool_system.worker_routing import WorkerScope
@@ -1578,20 +1579,22 @@ class Config(BaseModel):
         room = resolve_room_scoped_value(self.rooms, room_id, runtime_paths)
         return "auto" if room is None else room.reply_mode
 
+    def _validate_judgment_model(self, judgment: JudgmentConfig | None, label: str) -> None:
+        if isinstance(judgment, LLMJudgmentConfig) and judgment.model not in self.models:
+            msg = self._unknown_model_message(label, judgment.model)
+            raise ValueError(msg)
+
     @model_validator(mode="after")
     def validate_agent_helper_models(self) -> Config:
-        """Validate dedicated judgment and skill-review model aliases for opted-in agents."""
+        """Validate dedicated judgment and skill-review model aliases."""
+        self._validate_judgment_model(self.router.judgment, "router.judgment.model")
         if self.defaults.cheap_model is not None and self.defaults.cheap_model not in self.models:
             msg = self._unknown_model_message("defaults.cheap_model", self.defaults.cheap_model)
             raise ValueError(msg)
         for agent_name, agent in self.agents.items():
             for settings in (agent.participation, agent.mid_turn, agent.cold_cache, agent.contacts):
-                if settings is None:
-                    continue
-                judgment = settings.judgment
-                if isinstance(judgment, LLMJudgmentConfig) and judgment.model not in self.models:
-                    msg = self._unknown_model_message(f"judgment model for agent {agent_name!r}", judgment.model)
-                    raise ValueError(msg)
+                if settings is not None:
+                    self._validate_judgment_model(settings.judgment, f"judgment model for agent {agent_name!r}")
             cheap_model = agent_cheap_model(self, agent_name)
             # An inherited default is checked only where an agent uses it.
             if cheap_model is not None and (agent.cheap_model is not None or agent.cold_cache is not None):

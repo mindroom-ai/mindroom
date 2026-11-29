@@ -17,23 +17,26 @@ import pytest
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.config.access import ResponderAccessConfig
-from mindroom.config.agent import AgentConfig
+from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import RouterConfig
 from mindroom.config.participation import ParticipationConfig
-from mindroom.constants import ROUTER_AGENT_NAME, SKIP_MENTIONS_KEY
+from mindroom.constants import ROUTER_AGENT_NAME, SKIP_MENTIONS_KEY, TEAM_MEMBERS_CONTENT_KEY
 from mindroom.conversation_resolver import MessageContext
 from mindroom.custom_tools.thread_move import _plan_thread_copy
 from mindroom.dispatch_source import ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
+from mindroom.event_journal.identity import journal_principal_id
+from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content
 from mindroom.logging_config import get_logger
+from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.message_target import MessageTarget
-from mindroom.teams.formation import TeamIntent, TeamOutcome
+from mindroom.teams.formation import TeamIntent, TeamMemberStatus, TeamOutcome
 from mindroom.teams.spec import TeamMode
-from mindroom.thread_utils import history_mentioned_user_ids
+from mindroom.thread_utils import get_agents_in_thread, get_last_thread_responder, history_mentioned_user_ids
 from mindroom.turn_origin import TurnIntent
-from mindroom.turn_policy import PreparedDispatch, TurnPolicy
+from mindroom.turn_policy import DispatchPlan, PreparedDispatch, TurnPolicy
 from tests.access_schema_support import refresh_memberships, with_responder_access
 from tests.authorization_helpers import (
     make_test_turn_policy_deps,
@@ -51,6 +54,7 @@ from tests.runtime_fakes import ready_runtime
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.event_journal import EventJournalStore
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.identity import MatrixID
     from mindroom.turn_policy import _ResponderAvailability
@@ -74,11 +78,17 @@ def config(tmp_path: Path) -> Config:
     )
 
 
-def _policy_for(config: Config, agent_name: str, *, steward: str | None = ROUTER_AGENT_NAME) -> TurnPolicy:
+def _policy_for(
+    config: Config,
+    agent_name: str,
+    *,
+    steward: str | None = ROUTER_AGENT_NAME,
+    journal_store: EventJournalStore | None = None,
+) -> TurnPolicy:
     """Return one bot's policy in a process whose rooms have ``steward`` as their steward."""
     runtime_paths = runtime_paths_for(config)
     registry = entity_identity_registry(config, runtime_paths)
-    orchestrator = ready_runtime(config, runtime_paths)
+    orchestrator = ready_runtime(config, runtime_paths, journal_store=journal_store)
     orchestrator.steward = steward
     return TurnPolicy(
         make_test_turn_policy_deps(
@@ -126,19 +136,26 @@ def _context(
     )
 
 
-def _dispatch(context: MessageContext, *, agent_name: str, room_id: str = _ROOM_ID) -> PreparedDispatch:
+def _dispatch(
+    context: MessageContext,
+    *,
+    agent_name: str,
+    room_id: str = _ROOM_ID,
+    requester: str = _SENDER,
+    prompt: str = "hello agents",
+) -> PreparedDispatch:
     target = MessageTarget.resolve(room_id, context.thread_id, _EVENT_ID)
     envelope = request_envelope(
         room_id=room_id,
         reply_to_event_id=_EVENT_ID,
         thread_id=context.thread_id,
-        prompt="hello agents",
-        user_id=_SENDER,
+        prompt=prompt,
+        user_id=requester,
         target=target,
         agent_name=agent_name,
     )
     return PreparedDispatch(
-        requester_user_id=_SENDER,
+        requester_user_id=requester,
         context=context,
         target=target,
         correlation_id="corr-test",
@@ -343,6 +360,58 @@ async def test_thread_continuation_by_sole_thread_agent_responds(config: Config)
 
 
 @pytest.mark.asyncio
+async def test_configured_team_continues_its_own_thread(config: Config) -> None:
+    """A configured team's earlier reply counts only as itself, even with old member metadata."""
+    paths = runtime_paths_for(config)
+    config.teams["dev_team"] = TeamConfig(display_name="Dev Team", role="Develop", agents=["general", "research"])
+    config = bind_runtime_paths(config, paths)
+    team_id = _entity_id(config, "dev_team")
+    room = _room_with_members(_SENDER, team_id.full_id, *(_entity_id(config, name).full_id for name in config.agents))
+    history = [
+        make_visible_message(sender=_SENDER, body="Compare the sketches"),
+        make_visible_message(
+            sender=team_id.full_id,
+            body="Here is our comparison",
+            content={TEAM_MEMBERS_CONTENT_KEY: ["general", "research"]},
+        ),
+    ]
+    assert get_agents_in_thread(history, config, paths) == [team_id]
+    assert get_last_thread_responder(history, config, paths) == "dev_team"
+
+    context = _context(thread_id="$thread:localhost", thread_history=history)
+    for name in ("dev_team", "general", "research", ROUTER_AGENT_NAME):
+        policy = _policy_for(config, name)
+        plan = await _plan(policy, room, _dispatch(context, agent_name=name))
+        if name == "dev_team":
+            assert plan.kind == "respond"
+            assert policy.effective_response_action(plan.response_action).kind == "team"
+        else:
+            assert plan.kind == "ignore"
+
+
+@pytest.mark.asyncio
+async def test_routed_team_cannot_enlist_a_private_agent(config: Config) -> None:
+    """Inference cannot enlist a private responder, either at selection or when a route arrives."""
+    config.agents["research"].private = AgentPrivateConfig(per="user")
+    shared, private = (_entity_id(config, name) for name in ("general", "research"))
+    members = [shared, private]
+    policy = _policy_for(config, "general")
+    resolution = policy.resolve_routed_team(members, members)
+    assert resolution.outcome is TeamOutcome.REJECT
+    assert resolution.eligible_members == [shared]
+    assert resolution.member_statuses[1].status is TeamMemberStatus.UNSUPPORTED_FOR_TEAM
+
+    room = _room_with_members(_SENDER, shared.full_id, private.full_id)
+    context = _context(mentioned=members, am_i_mentioned=True, thread_id="$thread:localhost")
+    explicit = _dispatch(context, agent_name="general")
+    explicit_plan = await _plan(policy, room, explicit)
+    assert explicit_plan.response_action.kind == "team"
+    routed_plan = await _plan(policy, room, replace(explicit, routed_team=True))
+    assert routed_plan.response_action.kind == "reject"
+    assert routed_plan.response_action.form_team.eligible_members == [shared]
+
+
+@pytest.mark.asyncio
 async def test_thread_owned_by_other_agent_is_ignored(config: Config) -> None:
     """An agent must not hijack an untagged thread owned by a different agent."""
     policy = _policy_for(config, "general")
@@ -359,34 +428,71 @@ async def test_thread_owned_by_other_agent_is_ignored(config: Config) -> None:
 
 
 @pytest.mark.asyncio
-async def test_thread_with_two_participating_agents_forms_implicit_team_for_owner(config: Config) -> None:
-    """Two agents already in one thread re-form an implicit team owned by the lowest agent ID."""
+@pytest.mark.parametrize("steward", [ROUTER_AGENT_NAME, "general"])
+@pytest.mark.parametrize("multiple_humans", [False, True])
+async def test_only_steward_routes_multi_agent_thread(
+    config: Config,
+    steward: str,
+    multiple_humans: bool,
+) -> None:
+    """Only the steward can route two participating agents, and only for a single human."""
     room = _room_with_members(_SENDER, _entity_id(config, "general").full_id, _entity_id(config, "research").full_id)
     history = [
-        make_visible_message(sender=_SENDER, body="please help"),
-        make_visible_message(sender=_entity_id(config, "general").full_id, body="general here"),
-        make_visible_message(sender=_entity_id(config, "research").full_id, body="research here"),
+        make_visible_message(sender=_SENDER, body="Compare the two sketches"),
+        make_visible_message(sender=_entity_id(config, "general").full_id, body="Use the first"),
+        make_visible_message(sender=_entity_id(config, "research").full_id, body="Use the second"),
     ]
+    if multiple_humans:
+        history.append(make_visible_message(sender="@alice:localhost", body="I agree"))
     context = _context(thread_id="$thread:localhost", thread_history=history)
+    for name in (ROUTER_AGENT_NAME, "general", "research"):
+        plan = await _plan(_policy_for(config, name, steward=steward), room, _dispatch(context, agent_name=name))
+        assert plan.kind == ("route" if name == steward and not multiple_humans else "ignore")
+        assert plan.response_action is None
 
-    owner_plan = await _plan(
-        _policy_for(config, "general"),
-        room,
-        _dispatch(context, agent_name="general"),
-    )
-    other_plan = await _plan(
-        _policy_for(config, "research"),
-        room,
-        _dispatch(context, agent_name="research"),
-    )
 
-    assert owner_plan.kind == "respond"
-    assert owner_plan.response_action.kind == "team"
-    assert owner_plan.response_action.form_team.outcome is TeamOutcome.TEAM
-    assert owner_plan.response_action.form_team.intent is TeamIntent.IMPLICIT_THREAD_TEAM
-    # Formation is pure: thread-history teams carry the COLLABORATE provisional mode.
-    assert owner_plan.response_action.form_team.mode is TeamMode.COLLABORATE
-    assert other_plan.kind == "ignore"
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_steward_routes_a_digit_when_the_prompt_owner_does_not_admit_the_requester(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+) -> None:
+    """Alpha's open prompt for Alice must not swallow Bob's untagged message to Beta and Gamma."""
+    alice, bob = "@alice:localhost", "@bob:localhost"
+    config = bind_runtime_paths(
+        Config(
+            agents={
+                "alpha": AgentConfig(display_name="Alpha", access=ResponderAccessConfig(users=[alice])),
+                "beta": AgentConfig(display_name="Beta", access=ResponderAccessConfig(users=[alice, bob])),
+                "gamma": AgentConfig(display_name="Gamma", access=ResponderAccessConfig(users=[alice, bob])),
+            },
+        ),
+        test_runtime_paths(tmp_path),
+    )
+    alpha_id = _entity_id(config, "alpha").full_id
+    room = _room_with_members(alice, bob, alpha_id, *(_entity_id(config, name).full_id for name in ("beta", "gamma")))
+    principal = journal_store.principal(journal_principal_id("alpha", alpha_id))
+    prompt = InteractivePrompt("alpha", "Which option?", {"1": "one"}, {"1": "One"}, "$request")
+    for event_id, sender, body, metadata in (
+        ("$request", alice, "Help me choose", {}),
+        ("$question", alpha_id, prompt.question_text, interactive_prompt_content(prompt)),
+    ):
+        source = _text_event(body).source
+        source.update(event_id=event_id, sender=sender)
+        source["content"].update(metadata)
+        views = ingestion_timeline_views(
+            room_id=room.room_id,
+            source=source,
+            self_sender=alpha_id,
+            provenance=nio.TimelineEventProvenance.LIVE,
+        )
+        assert views is not None
+        await principal.admit(*views)
+
+    policy = _policy_for(config, ROUTER_AGENT_NAME, journal_store=journal_store)
+    for requester, kind in ((alice, "ignore"), (bob, "route")):
+        dispatch = _dispatch(_context(), agent_name=ROUTER_AGENT_NAME, requester=requester, prompt="1")
+        assert await _plan(policy, room, dispatch) == DispatchPlan(kind=kind)
 
 
 @pytest.mark.asyncio
@@ -415,8 +521,8 @@ async def test_untagged_follow_up_after_a_skip_marked_notice_stays_with_the_thre
 
 
 @pytest.mark.asyncio
-async def test_untagged_follow_up_in_a_moved_team_thread_still_gets_the_team(config: Config) -> None:
-    """A thread moved after a person tagged two agents keeps their team, though only its mover posted there."""
+async def test_moved_mentions_do_not_form_a_team_on_follow_up(config: Config) -> None:
+    """Only the mover participated in this thread; earlier mentions do not form a team."""
     general_id = _entity_id(config, "general").full_id
     research_id = _entity_id(config, "research").full_id
     room = _room_with_members(_SENDER, general_id, research_id)
@@ -435,8 +541,7 @@ async def test_untagged_follow_up_in_a_moved_team_thread_still_gets_the_team(con
     research_plan = await _plan(_policy_for(config, "research"), room, _dispatch(context, agent_name="research"))
 
     assert general_plan.kind == "respond"
-    assert general_plan.response_action.kind == "team"
-    assert general_plan.response_action.form_team.intent is TeamIntent.IMPLICIT_THREAD_TEAM
+    assert general_plan.response_action.kind == "individual"
     assert research_plan.kind == "ignore"
 
 

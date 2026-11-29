@@ -56,6 +56,7 @@ from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
+from mindroom.mid_turn import MidTurnMode
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.response_payload_preparation import DispatchPayloadInputs, ResponsePayloadPreparer
 from mindroom.response_runner import ResponseRunner
@@ -953,8 +954,10 @@ class TestAgentBot(AgentBotTestBase):
             media_events: list[object] | None = None,
             handled_turn: TurnRecord | None = None,
             prompt_is_structured: bool = False,  # noqa: ARG001
+            mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
         ) -> None:
             assert message is None
+            assert mid_turn_mode is MidTurnMode.AUTO
             assert requester_user_id == "@user:localhost"
             assert extra_content is None
             assert media_events is None
@@ -1051,7 +1054,10 @@ class TestAgentBot(AgentBotTestBase):
         with (
             patch.object(bot._turn_dispatcher, "_prepare_dispatch", new=AsyncMock(return_value=dispatch)),
             patch.object(bot._turn_dispatcher, "_execute_response_action", new=AsyncMock()) as respond,
-            patch("mindroom.turns.dispatch.execute_router_relay", new=AsyncMock(return_value=True)) as relay,
+            patch(
+                "mindroom.turns.dispatch.execute_router_relay",
+                new=AsyncMock(return_value=ResponseAction(kind="individual")),
+            ) as relay,
             patch("mindroom.turns.dispatch.maybe_generate_prompt_summary", new=AsyncMock()) as summary,
         ):
             await dispatch_test_turn(bot._turn_dispatcher, room, event, event.sender)
@@ -2265,6 +2271,7 @@ class TestAgentBot(AgentBotTestBase):
             action.form_team.eligible_member_names,
             bot._turn_ingress.deps.runtime.config,
             bot._turn_ingress.deps.runtime_paths,
+            fallback_mode=action.form_team.mode,
         )
         assert mock_generate_team_response.await_count == 1
         assert mock_generate_team_response.await_args.kwargs["team_mode"] == "coordinate"

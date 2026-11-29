@@ -13,7 +13,7 @@ from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.sync import get_api_key_for_provider, get_api_key_for_service
 from mindroom.judgment.client import JudgmentClient
 from mindroom.judgment.execution import SHARED_CAPACITY
-from mindroom.judgment.llm import judge_with_llm
+from mindroom.judgment.llm import judge_choice_with_llm, judge_with_llm
 from mindroom.judgment.openai_decisions import OPENAI_DECISIONS
 from mindroom.judgment.typesafe import SYSTEM_ONE
 from mindroom.logging_config import get_logger
@@ -55,21 +55,28 @@ def create_judgment_evaluator(
 
 
 def create_choice_evaluator(
-    settings: ProbabilityJudgmentConfig,
+    settings: JudgmentConfig,
+    config: Config,
     runtime_paths: RuntimePaths,
     *,
     owner: str,
     question_id: str,
 ) -> _JudgmentEvaluator[ChoiceDecision] | None:
-    """Bind a probability backend's choice using the shared credentials, limits and metrics."""
-    client = _probability_client(settings, runtime_paths, question_id=question_id)
-    if client is None:
-        return None
-    return _logged_evaluator(
-        partial(client.judge_choice, owner=owner, allow_network=True),
-        settings,
-        question_id=question_id,
-    )
+    """Bind a choice backend without starting an inference request."""
+    if isinstance(settings, LLMJudgmentConfig):
+        evaluate = partial(
+            judge_choice_with_llm,
+            settings=settings,
+            config=config,
+            runtime_paths=runtime_paths,
+            owner=owner,
+        )
+    else:
+        client = _probability_client(settings, runtime_paths, question_id=question_id)
+        if client is None:
+            return None
+        evaluate = partial(client.judge_choice, owner=owner, allow_network=True)
+    return _logged_evaluator(evaluate, settings, question_id=question_id)
 
 
 @dataclass(frozen=True, slots=True)

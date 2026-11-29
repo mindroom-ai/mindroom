@@ -19,7 +19,7 @@ from mindroom.coalescing.batch import (
 from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
 from mindroom.coalescing.ingress_ticket import IngressTicket
 from mindroom.commands.parsing import CommandType
-from mindroom.constants import ROUTE_REVISION_KEY
+from mindroom.constants import ROUTE_REVISION_KEY, ROUTE_TEAM_OWNER_KEY
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_handoff import (
     DispatchEvent,
@@ -80,9 +80,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot_runtime_view import BotRuntimeView
     from mindroom.coalescing.gate import CoalescingGate
-    from mindroom.constants import (
-        RuntimePaths,
-    )
+    from mindroom.constants import RuntimePaths
     from mindroom.conversation_resolver import ConversationResolver
     from mindroom.delivery_gateway import DeliveryGateway
     from mindroom.event_journal import PrincipalStore
@@ -669,9 +667,16 @@ class TurnIngress:
         )
         if await self.deps.personal_room_command(room, event, facts.lane_requester_id):
             return TurnDispatchOutcome.INTENTIONALLY_IGNORED
-        if facts.routed_event_ids and not self.deps.resolver.pre_hydration_mentions(room=room, event=event)[1]:
-            # Every bot ran its hooks for the person's message: only the responder a route names runs any for it.
-            return TurnDispatchOutcome.INTENTIONALLY_IGNORED
+        if facts.routed_event_ids:
+            team_owner = event.source.get(ROUTE_TEAM_OWNER_KEY)
+            addressed = (
+                team_owner == self.deps.matrix_id.full_id
+                if team_owner is not None
+                else self.deps.resolver.pre_hydration_mentions(room=room, event=event)[1]
+            )
+            # Every bot ran its hooks for the person's message; only the named owner handles the hidden route.
+            if not addressed:
+                return TurnDispatchOutcome.INTENTIONALLY_IGNORED
         self._log_callback_started(room, event, callback_name="message")
         ticket = None
         approval_card_event_id = event_info.reply_to_event_id

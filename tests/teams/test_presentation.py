@@ -154,6 +154,7 @@ def test_a_failed_member_shows_its_redacted_reason_in_the_team_document(source: 
         team=team_spec("squad", "Squad", scripted("leader-model"), "You lead the squad.", ()),
         presentation=presentation,
         team_name="squad",
+        configured_team_name=None,
         runtime_model_name="default",
         prepared_history=None,
     )

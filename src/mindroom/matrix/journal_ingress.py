@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 
 import nio
 
-from mindroom.constants import ROUTE_EVENT_TYPE, ROUTE_REVISION_KEY, SILENT_SCHEDULE_EVENT_TYPE
+from mindroom.constants import ROUTE_EVENT_TYPE, ROUTE_REVISION_KEY, ROUTE_TEAM_OWNER_KEY, SILENT_SCHEDULE_EVENT_TYPE
 from mindroom.event_journal import (
     EventClass,
     EventKind,
@@ -360,9 +360,11 @@ def parse_journal_event(stored: JournalEvent) -> nio.Event:
     security_metadata = source.pop(_SECURITY_METADATA_KEY, None)
     # What marks a message as a route is written only by the dispatch of a route event, so no stored event keeps a
     # mark of its own: not beside its content, and not in the content of anything but a route.
-    source.pop(ROUTE_EVENT_TYPE, None)
+    route_markers = {ROUTE_EVENT_TYPE, ROUTE_TEAM_OWNER_KEY}
+    for marker in route_markers:
+        source.pop(marker, None)
     if stored.kind is not EventKind.ROUTE and isinstance(content := source.get("content"), dict):
-        source["content"] = {key: value for key, value in content.items() if key != ROUTE_EVENT_TYPE}
+        source["content"] = {key: value for key, value in content.items() if key not in route_markers}
     event = parse_matrix_media_event_source(source) if stored.kind is EventKind.MEDIA else nio.Event.parse_event(source)
     if not isinstance(event, nio.Event) or event.event_id != stored.event_id:
         msg = f"Journal event {stored.event_id!r} does not replay as itself"

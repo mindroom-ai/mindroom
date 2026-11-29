@@ -5173,23 +5173,6 @@
       "title": "PluginEntryConfig",
       "type": "object"
     },
-    "ProbabilityJudgmentConfig": {
-      "discriminator": {
-        "mapping": {
-          "openai_decisions": "#/$defs/OpenAIDecisionsJudgmentConfig",
-          "typesafe": "#/$defs/TypeSafeJudgmentConfig"
-        },
-        "propertyName": "provider"
-      },
-      "oneOf": [
-        {
-          "$ref": "#/$defs/TypeSafeJudgmentConfig"
-        },
-        {
-          "$ref": "#/$defs/OpenAIDecisionsJudgmentConfig"
-        }
-      ]
-    },
     "PromptCurationAutomation": {
       "additionalProperties": false,
       "description": "Daily check that asks the agent to condense its always-loaded prompt files once they grow too large.",
@@ -5648,14 +5631,14 @@
         "judgment": {
           "anyOf": [
             {
-              "$ref": "#/$defs/ProbabilityJudgmentConfig"
+              "$ref": "#/$defs/JudgmentConfig"
             },
             {
               "type": "null"
             }
           ],
           "default": null,
-          "description": "Optional System One or OpenAI Decisions responder selection before the LLM router"
+          "description": "Optional System One, OpenAI Decisions, or tool-free LLM judgment for responder and team-mode selection"
         },
         "accept_invites": {
           "anyOf": [

@@ -877,7 +877,7 @@ class TestAgentBot(AgentBotTestBase):
                 "mindroom.bot.TurnPolicy._decide_team_for_sender",
                 new=AsyncMock(
                     return_value=TeamResolution.individual(
-                        intent=TeamIntent.IMPLICIT_THREAD_TEAM,
+                        intent=TeamIntent.EXPLICIT_MEMBERS,
                         requested_members=[bot.matrix_id],
                         member_statuses=[
                             TeamResolutionMember(

@@ -134,7 +134,7 @@ The rules are:
 
 1. **Mentioned eligible agents or teams respond**: an explicit `@agent` or `@team` bypasses AI routing, but room configuration and reply permissions still apply.
 2. **Non-thread messages**: a single eligible agent or team can auto-respond, regardless of how many humans are present.
-3. **Threads with one human**: normal auto-response behavior applies, so the agent or team continues the conversation.
+3. **Threads with one human**: a single eligible participant continues directly. If several eligible responders have replied, the [room steward chooses](https://docs.mindroom.chat/configuration/router/#how-routing-works) who should answer the follow-up.
 4. **Threads with two or more humans**: explicit targeting is required, except for agents using adaptive participation.
 5. **Mentioning another joined room participant**: if a message tags only joined users who are neither agents, teams, nor configured bot accounts, agents and teams stay silent.
 

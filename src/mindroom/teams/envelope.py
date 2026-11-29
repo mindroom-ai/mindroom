@@ -506,6 +506,7 @@ class _TeamTurn:
             team=built.spec,
             presentation=presentation,
             team_name=self.entity_name,
+            configured_team_name=self.configured_team_name,
             runtime_model_name=prepared.runtime_model_name,
             prepared_history=prepared.prepared_history,
         )

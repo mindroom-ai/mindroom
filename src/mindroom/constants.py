@@ -1135,9 +1135,11 @@ SCHEDULED_HISTORY_LIMIT_KEY = "com.mindroom.history_limit"
 SCHEDULED_MODEL_KEY = "com.mindroom.scheduled_model"
 SILENT_SCHEDULE_EVENT_TYPE = "io.mindroom.scheduled.trigger"
 # The hidden event a room's steward sends to the responder it selected for a message that names nobody.
-# Its content holds, under this same key, the responder's Matrix ID as `entity`, the person's events it routes as
+# Its content holds, under this same key, the responder's Matrix ID as `entity`, optional team member IDs as `entities`, the person's events as
 # `event_ids` (the answer replies to the last), and the thread the answer belongs in as `thread_id`.
 ROUTE_EVENT_TYPE = "io.mindroom.route"
+# Journal-only field outside the normalized message content: which bot may execute a team route.
+ROUTE_TEAM_OWNER_KEY = "io.mindroom.route_team_owner"
 # In a route's content: whether its `body`, the steward's prompt for the turn, holds the steward's own message tags.
 ROUTE_PROMPT_STRUCTURED_KEY = "io.mindroom.route_prompt_structured"
 # In a route handed to its responder: the long-text file of a route whose prompt is too long for one event.
@@ -1178,6 +1180,8 @@ VOICE_RAW_AUDIO_FALLBACK_KEY = "com.mindroom.voice_raw_audio_fallback"
 VOICE_TRANSCRIPT_KEY = "com.mindroom.voice_transcript"
 ATTACHMENT_IDS_KEY = "com.mindroom.attachment_ids"
 AI_RUN_METADATA_KEY = "io.mindroom.ai_run"
+# Agent names on a managed account's ad hoc team reply.
+TEAM_MEMBERS_CONTENT_KEY = "io.mindroom.team_members"
 MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY = "matrix_turn_discovery_event_ids"
 MATRIX_EVENT_ID_METADATA_KEY = "matrix_event_id"
 # Run metadata key holding the trusted hook source of the message that started the run, such as an automation prompt.
