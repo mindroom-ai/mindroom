@@ -9,6 +9,7 @@ import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Literal
+from uuid import uuid4
 
 import nio
 from pydantic import ValidationError
@@ -17,6 +18,8 @@ from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowe
 from mindroom.background_tasks import SupervisedLoop
 from mindroom.event_journal import ConversationCursor
 from mindroom.event_sources import EventSourceRegistry
+from mindroom.hooks.execution import make_judgment_observer
+from mindroom.judgment.observation import bind_judgment_observer
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.conversation_reads import projected_visible_messages
@@ -61,6 +64,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.hooks.context import HookBindings
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
 logger = get_logger(__name__)
@@ -180,12 +184,14 @@ class ReactiveTriggerService:
         memberships: AgentReplyMembershipIndex,
         store: ReactiveTriggerStore | None = None,
         script_check_runner: ScriptCheckTickRunner | None = None,
+        hook_bindings: Callable[[], HookBindings] | None = None,
     ) -> None:
         """Initialize the reactive trigger service and its supervised delivery loop."""
         self.runtime_paths = runtime_paths
         self.config_provider = config_provider
         self.bots = bots
         self.memberships = memberships
+        self._hook_bindings = hook_bindings
         if store is not None:
             self._store: ReactiveTriggerStore | None = store
         elif runtime_paths.control_state_root is not None:
@@ -1407,12 +1413,25 @@ class ReactiveTriggerService:
 
         triage_reason: str | None = None
         if rule.triage is not None:
-            outcome = await evaluate_triage(
-                rule,
-                firing.event,
-                config=config,
-                runtime_paths=self.runtime_paths,
-            )
+            observer = None
+            if self._hook_bindings is not None:
+                observer = make_judgment_observer(
+                    self._hook_bindings(),
+                    config=config,
+                    runtime_paths=self.runtime_paths,
+                    owner=self,
+                    correlation_id=uuid4().hex,
+                    agent_name=rule.target.agent,
+                    room_id=rule.target.room_id,
+                    thread_id=rule.target.thread_id,
+                )
+            with bind_judgment_observer(observer):
+                outcome = await evaluate_triage(
+                    rule,
+                    firing.event,
+                    config=config,
+                    runtime_paths=self.runtime_paths,
+                )
             if not outcome.act:
                 await self._run_store_update_safe(store.mark_triaged_no, firing.id, outcome.failure or outcome.reason)
                 return False, None

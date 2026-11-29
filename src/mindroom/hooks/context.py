@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.types import HistoryScope
+    from mindroom.judgment.observation import JudgmentSummary
     from mindroom.matrix.agent_message_snapshot import AgentMessageSnapshot
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.message_target import MessageTarget
@@ -634,6 +635,16 @@ class TranscriptLine:
     display_name: str | None
     # The words without the context hooks attached to the message; not redacted.
     text: str
+
+
+@dataclass(slots=True, kw_only=True)
+class JudgmentCompletedContext(HookContext):
+    """The content-free outcome and usage of one tool-free judgment."""
+
+    summary: JudgmentSummary
+    agent_name: str | None = None
+    room_id: str | None = None
+    thread_id: str | None = None
 
 
 @dataclass(slots=True)

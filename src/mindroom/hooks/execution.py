@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import time
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
+from itertools import count
 from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
+from mindroom.background_tasks import create_background_task
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_resolution import owner_matrix_id
 from mindroom.logging_config import get_logger
@@ -27,6 +29,7 @@ from .context import (
     FinalResponseDraft,
     FinalResponseTransformContext,
     HookContext,
+    JudgmentCompletedContext,
     MessageEnrichContext,
     MessageReceivedContext,
     ReactionReceivedContext,
@@ -45,6 +48,7 @@ from .context import (
 from .registry import HookRegistryLifetime
 from .types import (
     EVENT_BOT_READY,
+    EVENT_JUDGMENT_COMPLETED,
     EVENT_MESSAGE_RECEIVED,
     EVENT_TOOL_ENVIRONMENT,
     EVENT_TOOL_RESULT_TRANSFORM,
@@ -56,14 +60,22 @@ from .types import (
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
+    from mindroom.judgment.observation import JudgmentObserver, JudgmentSummary
     from mindroom.runtime_protocols import OrchestratorRuntime
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+    from .context import HookBindings
     from .registry import HookRegistry
 
 logger = get_logger(__name__)
 
 _COLLECT_CONCURRENCY_LIMIT = 10
 _MAX_EMIT_DEPTH = 3
+_MAX_PENDING_JUDGMENTS = 32
+_pending_judgments: set[asyncio.Task[None]] = set()
+_dropped_judgments = count(1)
 _EMIT_DEPTH: ContextVar[int] = ContextVar("mindroom_hook_emit_depth", default=0)
 
 type _TransformContext = BeforeResponseContext | FinalResponseTransformContext
@@ -78,7 +90,7 @@ class _HookInvocationResult:
 
 def _scope_agent_name(context: HookContext) -> str | None:
     agent_name: str | None = None
-    if isinstance(context, CallHookContext):
+    if isinstance(context, CallHookContext | JudgmentCompletedContext):
         agent_name = context.agent_name
     else:
         envelope = message_envelope_for_hook_context(context)
@@ -95,7 +107,7 @@ def _scope_agent_name(context: HookContext) -> str | None:
 
 
 def _scope_room_ids(context: HookContext) -> tuple[str, ...]:
-    if isinstance(context, CallHookContext):
+    if isinstance(context, CallHookContext | JudgmentCompletedContext):
         return (context.room_id,) if context.room_id else ()
     envelope = message_envelope_for_hook_context(context)
     if envelope is not None:
@@ -325,6 +337,80 @@ async def emit(
             _merge_observer_context_changes(context, hook_context)
     finally:
         _EMIT_DEPTH.reset(token)
+
+
+def make_judgment_observer(
+    bindings: HookBindings,
+    *,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    owner: object | None,
+    correlation_id: str,
+    agent_name: str | None = None,
+    room_id: str | None = None,
+    thread_id: str | None = None,
+    turn_id: str | None = None,
+    parent_turn_id: str | None = None,
+) -> JudgmentObserver | None:
+    """Capture hook identity; enqueue observations without waiting on plugins or retaining tool context."""
+    event = EVENT_JUDGMENT_COMPLETED
+    if not bindings.registry.has_hooks(event):
+        return None
+    base = bindings.context_kwargs(event, config=config, runtime_paths=runtime_paths, correlation_id=correlation_id)
+
+    def observe(summary: JudgmentSummary) -> None:
+        depth = _EMIT_DEPTH.get() + 1
+        if depth >= _MAX_EMIT_DEPTH:
+            logger.warning(
+                "Dropping nested hook emission after recursion limit",
+                event_name=event,
+                correlation_id=correlation_id,
+                max_depth=_MAX_EMIT_DEPTH,
+            )
+            return
+        if len(_pending_judgments) >= _MAX_PENDING_JUDGMENTS:
+            dropped = next(_dropped_judgments)
+            if dropped & (dropped - 1) == 0:
+                logger.warning("Dropping judgment observations at capacity", dropped=dropped)
+            return
+        context = JudgmentCompletedContext(
+            **base,
+            summary=summary,
+            agent_name=agent_name,
+            room_id=room_id,
+            thread_id=thread_id,
+            turn_id=turn_id,
+            parent_turn_id=parent_turn_id,
+        )
+        # Propagate just the recursion guard, not the caller's observer, tool, or request authority.
+        detached = Context()
+        detached.run(_EMIT_DEPTH.set, depth)
+        task = create_background_task(
+            emit(bindings.registry, event, context),
+            name=event,
+            owner=owner,
+            context=detached,
+        )
+        _pending_judgments.add(task)
+        task.add_done_callback(_pending_judgments.discard, context=Context())
+
+    return observe
+
+
+def tool_judgment_observer(context: ToolRuntimeContext) -> JudgmentObserver | None:
+    """Scope judgments a tool runs to its active agent, which may differ from the turn's transport."""
+    return make_judgment_observer(
+        context.hooks,
+        config=context.current_config,
+        runtime_paths=context.runtime_paths,
+        owner=context.orchestrator,
+        correlation_id=context.correlation_id or uuid4().hex,
+        agent_name=context.agent_name,
+        room_id=context.room_id,
+        thread_id=context.resolved_thread_id,
+        turn_id=context.turn_id,
+        parent_turn_id=context.parent_turn_id,
+    )
 
 
 def service_bot_ready_emission(orchestrator: OrchestratorRuntime) -> Callable[[], Awaitable[None]] | None:

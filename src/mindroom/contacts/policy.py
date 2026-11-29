@@ -15,7 +15,9 @@ from uuid import uuid4
 
 from mindroom.contacts.parties import party_name, party_reference
 from mindroom.hooks import EVENT_CONTACT_BEFORE_SEND, ContactBeforeSendContext, emit_policy
+from mindroom.hooks.execution import make_judgment_observer
 from mindroom.judgment.evaluator import create_judgment_evaluator
+from mindroom.judgment.observation import bind_judgment_observer
 from mindroom.judgment.state import JudgmentMessage, JudgmentQuestion, build_judgment_request
 from mindroom.matrix.conversation_reads import consecutive_agent_messages
 
@@ -126,6 +128,8 @@ async def check_contact_message(
             record,
             side,
             contacts.judgment,
+            room_id=room_id,
+            thread_id=thread_id,
             rules=rules or NO_CONTACT_RULES,
             text=final_text,
         )
@@ -209,6 +213,8 @@ async def _judge_refusal(
     side: SideName,
     judge: JudgmentConfig,
     *,
+    room_id: str,
+    thread_id: str | None,
     rules: str,
     text: str,
 ) -> tuple[Literal["revise", "deny"], str] | None:
@@ -219,16 +225,29 @@ async def _judge_refusal(
     request = build_judgment_request(question, (JudgmentMessage("user", text),), instructions=rules)
     if not request.complete:
         return "deny", f"The message cannot be checked ({request.incomplete_reason})."
-    evaluate = create_judgment_evaluator(
-        judge,
-        config,
-        runtime_paths,
-        owner=f"{runtime_paths.storage_root}:{sender.id}",
-        question_id=_CONTACT_RULES_QUESTION_ID,
+    observer = make_judgment_observer(
+        context.hooks,
+        config=config,
+        runtime_paths=runtime_paths,
+        owner=context.orchestrator,
+        correlation_id=context.correlation_id or uuid4().hex,
+        agent_name=sender.id,
+        room_id=room_id,
+        thread_id=thread_id,
+        turn_id=context.turn_id,
+        parent_turn_id=context.parent_turn_id,
     )
-    if evaluate is None:
-        return "deny", _UNCHECKED
-    result = await evaluate(request)
+    with bind_judgment_observer(observer):
+        evaluate = create_judgment_evaluator(
+            judge,
+            config,
+            runtime_paths,
+            owner=f"{runtime_paths.storage_root}:{sender.id}",
+            question_id=_CONTACT_RULES_QUESTION_ID,
+        )
+        if evaluate is None:
+            return "deny", _UNCHECKED
+        result = await evaluate(request)
     if result.failure is not None or result.decision is None:
         return "deny", _UNCHECKED
     if result.decision:

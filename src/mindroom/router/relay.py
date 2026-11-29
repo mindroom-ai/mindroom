@@ -34,6 +34,8 @@ from mindroom.dispatch_source import (
     source_kind_from_content,
 )
 from mindroom.entity_resolution import entity_identity_registry
+from mindroom.hooks.execution import make_judgment_observer
+from mindroom.judgment.observation import bind_judgment_observer
 from mindroom.logging_config import bound_log_context
 from mindroom.matrix.media import is_matrix_media_dispatch_event
 from mindroom.matrix.message_content import MXC_TEXT_MAX_BYTES
@@ -62,6 +64,7 @@ if TYPE_CHECKING:
     from mindroom.conversation_resolver import ConversationResolver
     from mindroom.delivery_gateway import DeliveryGateway
     from mindroom.dispatch_handoff import DispatchEvent, MediaDispatchEvent
+    from mindroom.hooks.ingress import IngressHookRunner
     from mindroom.inbound_turn_normalizer import InboundTurnNormalizer
     from mindroom.ingress_validation import IngressValidator
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -91,6 +94,9 @@ class _RouterRelaySupport(Protocol):
 
     @property
     def ingress(self) -> IngressValidator: ...
+
+    @property
+    def ingress_hook_runner(self) -> IngressHookRunner: ...
 
     @property
     def resolver(self) -> ConversationResolver: ...
@@ -387,16 +393,28 @@ async def execute_router_relay(  # noqa: PLR0911
         (i for i, item in enumerate(thread_history) if item.event_id in current_ids),
         len(thread_history),
     )
-    selection = await _select_responder(
-        deps,
-        room,
-        event,
-        thread_history[:history_end],
-        responder_pool,
-        thread_id,
-        message,
-        requester_user_id,
-    )
+    with bind_judgment_observer(
+        make_judgment_observer(
+            deps.ingress_hook_runner.hook_context.bindings(),
+            config=deps.runtime.config,
+            runtime_paths=deps.runtime_paths,
+            owner=deps.runtime,
+            correlation_id=event.event_id,
+            agent_name=deps.agent_name,
+            room_id=room.room_id,
+            thread_id=thread_id,
+        ),
+    ):
+        selection = await _select_responder(
+            deps,
+            room,
+            event,
+            thread_history[:history_end],
+            responder_pool,
+            thread_id,
+            message,
+            requester_user_id,
+        )
     selected_team = _selected_team(deps, selection.team_members, responder_pool) if selection.team_members else None
     if selected_team is not None:
         suggested_entity, action = selected_team

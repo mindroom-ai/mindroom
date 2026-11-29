@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
+from uuid import uuid4
 
 from mindroom.attachments.storage import parse_attachment_ids_from_event_source
 from mindroom.authorization import addressable_responder_names, is_requester_joined_to_room
@@ -41,6 +42,8 @@ from mindroom.dispatch_source import (
 )
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.hooks import MessageEnvelope, hook_ingress_policy
+from mindroom.hooks.execution import make_judgment_observer
+from mindroom.judgment.observation import bind_judgment_observer
 from mindroom.logging_config import bound_log_context
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.media import is_matrix_media_msgtype
@@ -1160,18 +1163,31 @@ class TurnDispatcher:
             current_timestamp_ms = normalize_timestamp_ms(event.server_timestamp)
             target_member_names: tuple[str, ...] | None = None
             team_mode: TeamMode | None = None
+            turn_id = uuid4().hex
             if action.kind == "team":
                 assert action.form_team is not None
                 assert action.form_team.mode is not None
                 target_member_names = action.form_team.eligible_member_names
                 if action.form_team.intent is not TeamIntent.CONFIGURED_TEAM and event.body:
-                    team_mode = await select_ad_hoc_team_mode(
-                        event.body,
-                        action.form_team.eligible_member_names,
-                        self.deps.runtime.config,
-                        self.deps.runtime_paths,
-                        fallback_mode=TeamMode.COLLABORATE if dispatch.routed_team else action.form_team.mode,
+                    observer = make_judgment_observer(
+                        self.deps.ingress_hook_runner.hook_context.bindings(),
+                        config=self.deps.runtime.config,
+                        runtime_paths=self.deps.runtime_paths,
+                        owner=self.deps.runtime,
+                        correlation_id=dispatch.correlation_id,
+                        agent_name=self.deps.agent_name,
+                        room_id=dispatch.target.room_id,
+                        thread_id=dispatch.target.resolved_thread_id,
+                        turn_id=turn_id,
                     )
+                    with bind_judgment_observer(observer):
+                        team_mode = await select_ad_hoc_team_mode(
+                            event.body,
+                            action.form_team.eligible_member_names,
+                            self.deps.runtime.config,
+                            self.deps.runtime_paths,
+                            fallback_mode=TeamMode.COLLABORATE if dispatch.routed_team else action.form_team.mode,
+                        )
             payload_preparation = ResponsePayloadPreparation(
                 dispatch=dispatch,
                 prompt=event.body,
@@ -1199,6 +1215,7 @@ class TurnDispatcher:
                 # A replay finds the reply its earlier attempt left through the reply's records.
                 response_envelope=dispatch.envelope,
                 correlation_id=dispatch.correlation_id,
+                turn_id=turn_id,
                 matrix_run_metadata=matrix_run_metadata,
                 requires_model_history_refresh=dispatch.context.requires_model_history_refresh,
                 scheduled_history_budget=dispatch.scheduled_history_budget,

@@ -31,6 +31,7 @@ EVENT_TOOL_AFTER_CALL = "tool:after_call"
 EVENT_TOOL_RESULT_TRANSFORM = "tool:result_transform"
 EVENT_TOOL_ENVIRONMENT = "tool:environment"
 EVENT_CONTACT_BEFORE_SEND = "contact:before_send"
+EVENT_JUDGMENT_COMPLETED = "judgment:completed"
 EVENT_TURN_STARTED = "turn:started"
 EVENT_TURN_PAUSED = "turn:paused"
 EVENT_TURN_RESUMED = "turn:resumed"
@@ -61,6 +62,7 @@ BUILTIN_EVENT_NAMES = frozenset(
         EVENT_TOOL_RESULT_TRANSFORM,
         EVENT_TOOL_ENVIRONMENT,
         EVENT_CONTACT_BEFORE_SEND,
+        EVENT_JUDGMENT_COMPLETED,
         EVENT_TURN_STARTED,
         EVENT_TURN_PAUSED,
         EVENT_TURN_RESUMED,
@@ -84,6 +86,7 @@ _RESERVED_EVENT_NAMESPACES = frozenset(
         "session",
         "tool",
         "contact",
+        "judgment",
         "turn",
     },
 )
@@ -112,6 +115,7 @@ _DEFAULT_EVENT_TIMEOUT_MS: dict[str, int] = {
     EVENT_TOOL_RESULT_TRANSFORM: 30000,
     EVENT_TOOL_ENVIRONMENT: 200,
     EVENT_CONTACT_BEFORE_SEND: 10000,
+    EVENT_JUDGMENT_COMPLETED: 500,
     EVENT_TURN_STARTED: 2000,
     EVENT_TURN_PAUSED: 3000,
     EVENT_TURN_RESUMED: 2000,

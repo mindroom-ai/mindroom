@@ -5027,6 +5027,7 @@ depends_on = [
     "mindroom.tool_system.tool_environment",
     "mindroom.logging_config",
     "mindroom.timing",
+    "mindroom.background_tasks",
 ]
 
 [[modules]]
@@ -5593,6 +5594,8 @@ depends_on = [
     "mindroom.message_target",
     "mindroom.timing",
     "mindroom.turn_origin",
+    "mindroom.hooks.execution",
+    "mindroom.judgment.observation",
 ]
 
 [[modules]]
@@ -8307,6 +8310,7 @@ depends_on = [
 path = "mindroom.tool_system.context_scope"
 depends_on = []
 visibility = [
+    "mindroom.knowledge.retrieval",
     "mindroom.providers.registry",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.invocation",
@@ -9529,6 +9533,8 @@ depends_on = [
     "mindroom.thread_utils",
     "mindroom.timing",
     "mindroom.turn_origin",
+    "mindroom.hooks.execution",
+    "mindroom.judgment.observation",
 ]
 visibility = [
     "mindroom.bot",
@@ -10000,6 +10006,9 @@ depends_on = [
     "mindroom.token_counting.counts",
     "mindroom.token_counting.families",
     "mindroom.logging_config",
+    "mindroom.tool_system.context_scope",
+    "mindroom.judgment.observation",
+    "mindroom.hooks.execution",
 ]
 visibility = ["mindroom.knowledge.search", "mindroom.memory._file_backend"]
 
@@ -14030,6 +14039,9 @@ depends_on = [
     "mindroom.judgment.openai_decisions",
     "mindroom.judgment.typesafe",
     "mindroom.logging_config",
+    "mindroom.judgment.observation",
+    "mindroom.judgment.answers",
+    "mindroom.judgment._provider_calls",
 ]
 
 [[modules]]
@@ -14897,6 +14909,8 @@ depends_on = [
     "mindroom.judgment.evaluator",
     "mindroom.judgment.state",
     "mindroom.matrix.conversation_reads",
+    "mindroom.hooks.execution",
+    "mindroom.judgment.observation",
 ]
 
 [[modules]]
@@ -15197,6 +15211,8 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.logging_config",
     "mindroom.requester_identity",
+    "mindroom.judgment.observation",
+    "mindroom.hooks.execution",
 ]
 
 [[modules]]
@@ -15236,6 +15252,8 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.requester_identity",
     "mindroom.turn_origin",
+    "mindroom.judgment.observation",
+    "mindroom.hooks.execution",
 ]
 
 [[modules]]
@@ -18110,6 +18128,8 @@ depends_on = [
     "mindroom.routing",
     "mindroom.turn_origin",
     "mindroom.turn_record",
+    "mindroom.judgment.observation",
+    "mindroom.hooks.execution",
 ]
 
 [[modules]]
@@ -18417,3 +18437,7 @@ expose = ["SubagentParentTools"]
 [[modules]]
 path = "mindroom.judgment._provider_calls"
 depends_on = ["mindroom.llm"]
+
+[[modules]]
+path = "mindroom.judgment.observation"
+depends_on = []

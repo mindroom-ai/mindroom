@@ -63,7 +63,9 @@ from mindroom.history.runtime import compact_scope_now
 from mindroom.history.session_context import load_scope_session, load_scrubbed_scope_session
 from mindroom.history.storage import has_queued_force_compaction, read_scope_state
 from mindroom.history.turn_recorder import TurnRecorder
+from mindroom.hooks.execution import make_judgment_observer
 from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_cache_model
+from mindroom.judgment.observation import bind_judgment_observer
 from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
 from mindroom.matrix.presence import should_use_streaming
 from mindroom.matrix.thread_forks import fork_parent_scopes
@@ -643,8 +645,22 @@ class ResponseRunner:
             gate.response_identities.add(identity)
             self._in_flight_response_count += 1
             try:
+                observer = make_judgment_observer(
+                    self.deps.tool_runtime.hook_context.bindings(),
+                    config=self.deps.runtime.config,
+                    runtime_paths=self.deps.runtime_paths,
+                    owner=self.deps.runtime,
+                    correlation_id=correlation_id_for_request(request),
+                    agent_name=self.deps.agent_name,
+                    room_id=request.room_id,
+                    thread_id=request.thread_id,
+                    turn_id=request.turn_id,
+                )
                 # A contact turn reaches its contact room only through sends its message policy approved.
-                with guarded_room(request.room_id) if request.contact is not None else nullcontext():
+                with (
+                    bind_judgment_observer(observer),
+                    guarded_room(request.room_id) if request.contact is not None else nullcontext(),
+                ):
                     async with self.deps.replies.span_scope():
                         fate = await self.lifecycle_coordinator.run_locked_response(
                             target=request.response_envelope.target,
