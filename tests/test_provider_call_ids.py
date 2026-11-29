@@ -115,16 +115,16 @@ async def test_pre_dispatch_failure_has_no_id_but_post_dispatch_failure_does(
     async def fail_before_dispatch(_body: Mapping[str, object]) -> None:
         await fail()
 
-    model = ScriptedModel([[Await(fail)]])
-    provider = pipeline_provider(model, log_dir=tmp_path)
+    before = pipeline_provider(ScriptedModel([[Await(fail)]]), log_dir=tmp_path)
+    after = pipeline_provider(ScriptedModel([[Await(fail)]]), log_dir=tmp_path)
     request = _request(calls)
     with capture_logs() as logs:
         with pytest.raises(InvalidRequest):
-            await complete(provider, replace(request, on_send=fail_before_dispatch))
+            await complete(before, replace(request, on_send=fail_before_dispatch))
         assert not calls
         assert not list(tmp_path.rglob("*.jsonl"))
         with pytest.raises(InvalidRequest):
-            await complete(provider, request)
+            await complete(after, request)
 
     [call] = calls
     assert (call.outcome, call.tokens, call.time_to_first_token_ms) == ("failed", None, None)

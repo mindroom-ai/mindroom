@@ -804,22 +804,28 @@ class TurnDispatcher:
         route_event = turn.media_events[0] if turn.media_events and len(ids) == 1 else turn.event
         # Config application waits until the selection and its relay delivery finish.
         async with self.deps.runtime.admission_fence():
-            return await execute_router_relay(
-                self.deps,
-                turn.room,
-                route_event,
-                prepared.dispatch.context.thread_history,
-                prepared.dispatch.target.resolved_thread_id,
-                message=turn.event.body if turn.media_events else None,
-                requester_user_id=prepared.dispatch.requester_user_id,
-                extra_content=extra_content,
-                media_events=list(turn.media_events) or None,
-                handled_turn=None
-                if ids in ((), (turn.event.event_id,), (route_event.event_id,))
-                else prepared.handled_turn,
-                prompt_is_structured=turn.current_prompt_is_structured,
-                mid_turn_mode=prepared.dispatch.mid_turn_mode,
-            )
+            with bot_judgment_observation(
+                self.deps.ingress_hook_runner.hook_context,
+                correlation_id=route_event.event_id,
+                room_id=turn.room.room_id,
+                thread_id=prepared.dispatch.target.resolved_thread_id,
+            ):
+                return await execute_router_relay(
+                    self.deps,
+                    turn.room,
+                    route_event,
+                    prepared.dispatch.context.thread_history,
+                    prepared.dispatch.target.resolved_thread_id,
+                    message=turn.event.body if turn.media_events else None,
+                    requester_user_id=prepared.dispatch.requester_user_id,
+                    extra_content=extra_content,
+                    media_events=list(turn.media_events) or None,
+                    handled_turn=None
+                    if ids in ((), (turn.event.event_id,), (route_event.event_id,))
+                    else prepared.handled_turn,
+                    prompt_is_structured=turn.current_prompt_is_structured,
+                    mid_turn_mode=prepared.dispatch.mid_turn_mode,
+                )
 
     async def _has_newer_unresponded_in_thread(
         self,

@@ -14,7 +14,6 @@ from mindroom.delegation.cost import received_subagent_cost_usd, stored_receipts
 from mindroom.llm.runs import TeamRunRecord, run_tool_executions
 from mindroom.llm.usage import team_run_usage
 from mindroom.logging_config import get_logger
-from mindroom.session_storage.lanes import run_session_storage_operation
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
@@ -55,6 +54,9 @@ async def prior_approval_provider_calls(record: AnyRunRecord, store: Conversatio
         run_ids = tuple(run_id for run_id in prior_usage_by_run(record.metadata) if run_id != LEGACY_COST_ID)
         if not run_ids:
             return ()
+        # Importing hook context types must not load the session storage backend.
+        from mindroom.session_storage.lanes import run_session_storage_operation  # noqa: PLC0415
+
         return await run_session_storage_operation(
             lambda: store,
             lambda opened: opened.run_provider_calls(

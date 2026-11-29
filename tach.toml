@@ -8319,11 +8319,12 @@ depends_on = [
     "mindroom.authorization",
     "mindroom.logging_config",
     "mindroom.hooks.execution",
+    "mindroom.judgment.observation",
 ]
 
 [[modules]]
 path = "mindroom.tool_system.context_scope"
-depends_on = ["mindroom.judgment.observation"]
+depends_on = []
 visibility = [
     "mindroom.providers.registry",
     "mindroom.tool_system.authoring",
@@ -18148,7 +18149,6 @@ depends_on = [
     "mindroom.routing",
     "mindroom.turn_origin",
     "mindroom.turn_record",
-    "mindroom.hooks.execution",
 ]
 
 [[modules]]

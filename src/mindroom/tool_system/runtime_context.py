@@ -20,6 +20,7 @@ from mindroom.hooks import (
     validate_event_name,
 )
 from mindroom.hooks.execution import judgment_observation
+from mindroom.judgment.observation import bind_judgment_observer
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.context_bound_streams import context_bound_async_stream
 from mindroom.tool_system.context_scope import (
@@ -28,8 +29,8 @@ from mindroom.tool_system.context_scope import (
     detached_requester_context,  # noqa: F401
     get_detached_requester_context,  # noqa: F401
     get_tool_runtime_context,
-    tool_runtime_context,
 )
+from mindroom.tool_system.context_scope import tool_runtime_context as _bind_tool_runtime_context
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.worker_routing import (
     bind_detached_execution_identity,
@@ -751,6 +752,19 @@ def detached_judgment_observation(config: Config, runtime_paths: RuntimePaths) -
     """Observe a detached judgment through configured plugins, without Matrix bindings or a turn."""
     hooks = config_plugins(config, runtime_paths).hooks
     return judgment_observation(HookBindings(registry=hooks), config, runtime_paths)
+
+
+@contextmanager
+def tool_runtime_context(context: ToolRuntimeContext | None) -> Iterator[None]:
+    """Install the tool context; only a full runtime context supplies judgment hooks."""
+    # Check the actual type: a minimal context or a Mock with this spec carries no hook bindings.
+    observation = (
+        context.judgment_observation()
+        if context is not None and issubclass(type(context), ToolRuntimeContext)
+        else bind_judgment_observer(None)
+    )
+    with _bind_tool_runtime_context(context), observation:
+        yield
 
 
 @contextmanager

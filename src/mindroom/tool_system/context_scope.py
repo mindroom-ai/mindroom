@@ -7,8 +7,6 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from mindroom.judgment.observation import bind_judgment_observer
-
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
@@ -107,11 +105,9 @@ def current_requester_id() -> str | None:
 @contextmanager
 def tool_runtime_context(context: ToolRuntimeContext | None) -> Iterator[None]:
     """Set shared tool runtime context for the current async execution scope."""
-    observation = bind_judgment_observer(None) if context is None else context.judgment_observation()
     token = _TOOL_RUNTIME_CONTEXT.set(context)
     try:
-        with observation:
-            yield
+        yield
     finally:
         _TOOL_RUNTIME_CONTEXT.reset(token)
 

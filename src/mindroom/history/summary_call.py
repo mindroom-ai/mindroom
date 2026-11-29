@@ -238,7 +238,10 @@ async def _persist_summary_usage(
         entries.append((active_model, MessageMetrics()))
     for index, (identity, usage) in enumerate(entries):
         try:
-            await on_usage(identity, usage, provider_calls=calls if index == 0 else ())
+            if index == 0 and calls:
+                await on_usage(identity, usage, provider_calls=calls)
+            else:
+                await on_usage(identity, usage)
         except Exception as error:
             logger.warning("compaction_summary_usage_save_failed", error_type=type(error).__name__, exc_info=True)
 
