@@ -450,13 +450,15 @@ def test_accessibility_state_condenses_defaults_bounds_and_disambiguates_refs(
             return "deadbeef"
         return f"{salt:04x}{index:04x}"
 
+    assert state.element_refs() is state.element_refs()
     monkeypatch.setattr("mindroom.desktop.accessibility._raw_element_ref", colliding_ref)
-    refs = state.element_refs()
+    colliding_state = replace(state)
+    refs = colliding_state.element_refs()
     assert len(set(refs.values())) == len(elements)
     assert all(len(ref) == 8 for ref in refs.values())
     assert refs[0] == "deadbeef"
     assert refs[1] != "deadbeef"
-    assert state.element_ref(1) == refs[1]
+    assert colliding_state.element_ref(1) == refs[1]
 
 
 def test_mac_tree_accepts_native_sequences_and_hides_secure_values() -> None:
@@ -1516,10 +1518,12 @@ def test_mac_flatten_discounts_unnamed_wrappers_up_to_raw_depth_cap() -> None:
 
 
 def test_mac_get_app_state_interactive_only_and_query_filtering(monkeypatch: pytest.MonkeyPatch) -> None:
-    """interactive_only and query filter the public view while keeping full local indices and blocking secrets."""
+    """interactive_only keeps clickable no-action rows/cells and preserves full local indices while blocking secrets."""
     backend, services, _ = _fake_mac_backend()
     monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
-    services.attributes["window-1"]["children"] = UserList(["status", "card", "button", "password"])
+    services.attributes["window-1"]["children"] = UserList(
+        ["status", "card", "list-row", "grid-cell", "button", "password"],
+    )
     services.attributes["status"] = {"role": "AXStaticText", "title": "Ready", "description": "Current status"}
     services.attributes["card"] = {
         "role": "AXGroup",
@@ -1527,14 +1531,37 @@ def test_mac_get_app_state_interactive_only_and_query_filtering(monkeypatch: pyt
         "description": "Open deployment logs",
     }
     services.actions["card"] = UserList(["AXPress"])
+    services.attributes["list-row"] = {
+        "role": "AXRow",
+        "title": "Inbox Thread",
+        "enabled": True,
+        "position": SimpleNamespace(x=20, y=100),
+        "size": SimpleNamespace(width=200, height=32),
+    }
+    services.attributes["grid-cell"] = {
+        "role": "AXCell",
+        "title": "Status Cell",
+        "enabled": True,
+        "position": SimpleNamespace(x=240, y=100),
+        "size": SimpleNamespace(width=120, height=32),
+    }
 
     interactive = backend.get_app_state("com.example.Editor", interactive_only=True)
     assert interactive.filtered is True
     assert interactive.to_result()["filtered"] is True
-    assert [element.name for element in interactive.elements] == ["Project Card", "Save", "Password"]
-    # Retained original indices from full window tree (window=0, status=1, card=2, button=3, password=4).
-    assert [element.index for element in interactive.elements] == [2, 3, 4]
-    backend.click_element(interactive.app_id, interactive.state_id, 3)
+    assert [element.name for element in interactive.elements] == [
+        "Project Card",
+        "Inbox Thread",
+        "Status Cell",
+        "Save",
+        "Password",
+    ]
+    # Retained original indices from full window tree (window=0, status=1, card=2, list-row=3, grid-cell=4, button=5, password=6).
+    assert [element.index for element in interactive.elements] == [2, 3, 4, 5, 6]
+    # Both no-action AXRow and AXCell returned by interactive_only can be center-clicked via click_element.
+    assert backend.click_element(interactive.app_id, interactive.state_id, 3) is not None
+    assert backend.click_element(interactive.app_id, interactive.state_id, 4) is not None
+    backend.click_element(interactive.app_id, interactive.state_id, 5)
     assert services.performed_actions == [("button", "AXPress")]
 
     # Filtered reads reject untargeted fallback while still allowing screenshot capture.
@@ -1572,7 +1599,6 @@ def test_mac_get_app_state_root_ref_scopes_subtree_and_preserves_fresh_indices(
 
     first = backend.get_app_state("com.example.Editor")
     sidebar = next(el for el in first.elements if el.name == "Sidebar")
-    sidebar_ref = first.element_ref(sidebar.index)
 
     # Insert an unrelated banner before toolbar/sidebar to shift indices in the fresh snapshot.
     services.attributes["banner"] = {"role": "AXStaticText", "title": "Notice"}
@@ -1580,7 +1606,6 @@ def test_mac_get_app_state_root_ref_scopes_subtree_and_preserves_fresh_indices(
 
     scoped = backend.get_app_state(
         "com.example.Editor",
-        root_ref=sidebar_ref,
         root_state_id=first.state_id,
         root_element_index=sidebar.index,
     )
@@ -1592,8 +1617,13 @@ def test_mac_get_app_state_root_ref_scopes_subtree_and_preserves_fresh_indices(
     backend.click_element(scoped.app_id, scoped.state_id, nav_btn.index)
     assert services.performed_actions == [("nav-btn", "AXPress")]
 
-    # Direct root_ref lookup + composition with interactive_only works too.
-    scoped_interactive = backend.get_app_state("com.example.Editor", root_ref=sidebar_ref, interactive_only=True)
+    # Composition with interactive_only works too.
+    scoped_interactive = backend.get_app_state(
+        "com.example.Editor",
+        root_state_id=first.state_id,
+        root_element_index=sidebar.index,
+        interactive_only=True,
+    )
     assert [element.name for element in scoped_interactive.elements] == ["General"]
 
     # Removing the referenced subtree fails closed cleanly.
@@ -1601,7 +1631,6 @@ def test_mac_get_app_state_root_ref_scopes_subtree_and_preserves_fresh_indices(
     with pytest.raises(AccessibilityError, match="root_ref is stale"):
         backend.get_app_state(
             "com.example.Editor",
-            root_ref=sidebar_ref,
             root_state_id=first.state_id,
             root_element_index=sidebar.index,
         )
@@ -1616,7 +1645,7 @@ def test_mac_get_app_state_root_ref_scopes_subtree_and_preserves_fresh_indices(
         ("AXTab", ()),
         ("AXCell", ()),
         ("AXRow", ()),
-        ("AXGroup", ("AXShowMenu",)),
+        ("AXGroup", ("AXConfirm",)),
     ],
 )
 def test_mac_click_element_returns_center_click_fallback_when_axpress_absent(
@@ -1675,14 +1704,23 @@ def test_mac_click_element_handles_pre_action_unsupported_vs_indeterminate_axpre
         backend.click_element(state.app_id, state.state_id, button.index)
 
 
-def test_mac_click_element_fallback_rejects_disabled_secure_passive_out_of_bounds_and_stale(
+def test_mac_click_element_fallback_rejects_disabled_secure_slider_passive_out_of_bounds_and_stale(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Center-click fallback preserves secure-field suppression, bounds containment, enabled checks, and staleness."""
+    """Fallback blocks secure fields, sliders, passive nodes, out-of-bounds, and stale targets while keeping AXPress."""
     backend, services, _ = _fake_mac_backend()
     monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
     services.attributes["window-1"]["children"] = UserList(
-        ["disabled-btn", "password", "passive-text", "no-bounds-btn", "clipped-btn", "stale-btn"],
+        [
+            "disabled-btn",
+            "password",
+            "password-no-press",
+            "volume-slider",
+            "passive-text",
+            "no-bounds-btn",
+            "clipped-btn",
+            "stale-btn",
+        ],
     )
     services.attributes["disabled-btn"] = {
         "role": "AXButton",
@@ -1696,6 +1734,22 @@ def test_mac_click_element_fallback_rejects_disabled_secure_passive_out_of_bound
         size=SimpleNamespace(width=120, height=30),
     )
     services.actions["password"] = UserList(["AXPress"])
+    services.attributes["password-no-press"] = {
+        "role": "AXTextField",
+        "subrole": "AXSecureTextField",
+        "title": "Pin",
+        "enabled": True,
+        "position": SimpleNamespace(x=100, y=185),
+        "size": SimpleNamespace(width=120, height=30),
+    }
+    services.attributes["volume-slider"] = {
+        "role": "AXSlider",
+        "title": "Volume",
+        "enabled": True,
+        "position": SimpleNamespace(x=100, y=220),
+        "size": SimpleNamespace(width=200, height=20),
+    }
+    services.actions["volume-slider"] = UserList(["AXIncrement", "AXDecrement"])
     services.attributes["passive-text"] = {
         "role": "AXStaticText",
         "title": "Heading",
@@ -1722,10 +1776,17 @@ def test_mac_click_element_fallback_rejects_disabled_secure_passive_out_of_bound
     state = backend.get_app_state("com.example.Editor")
     by_name = {el.name: el for el in state.elements}
 
+    # AXSecureTextField advertising AXPress still focuses via AXPress (never coordinates).
+    assert backend.click_element(state.app_id, state.state_id, by_name["Password"].index) is None
+    assert services.performed_actions == [("password", "AXPress")]
+
+    # AXSecureTextField without AXPress (or with unsupported AXPress) is blocked from center-click fallback.
+    with pytest.raises(AccessibilityError, match="Secure text fields"):
+        backend.click_element(state.app_id, state.state_id, by_name["Pin"].index)
     with pytest.raises(AccessibilityError, match="disabled"):
         backend.click_element(state.app_id, state.state_id, by_name["Disabled"].index)
-    with pytest.raises(AccessibilityError, match="Secure text fields"):
-        backend.click_element(state.app_id, state.state_id, by_name["Password"].index)
+    with pytest.raises(AccessibilityError, match="does not advertise action"):
+        backend.click_element(state.app_id, state.state_id, by_name["Volume"].index)
     with pytest.raises(AccessibilityError, match="does not advertise action"):
         backend.click_element(state.app_id, state.state_id, by_name["Heading"].index)
     with pytest.raises(AccessibilityError, match="no clickable bounds"):

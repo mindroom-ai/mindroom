@@ -230,12 +230,11 @@ class FakeProvider:
         include_elements: bool = True,
         interactive_only: bool = False,
         query: str | None = None,
-        root_ref: str | None = None,
         root_state_id: str | None = None,
         root_element_index: int | None = None,
     ) -> AccessibilityState:
         """Return a fresh state or fail after the configured number of reads."""
-        del root_ref, root_state_id
+        del root_state_id
         self.calls.append(("get_app_state", app_id))
         self.include_elements_calls.append(include_elements)
         if self.state_error_after is not None and self.state_count >= self.state_error_after:

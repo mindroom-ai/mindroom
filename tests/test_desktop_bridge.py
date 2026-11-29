@@ -3050,7 +3050,7 @@ async def test_oversized_ax_state_fits_inline_and_drops_unreturned_elements(
     )
     state_seq = iter(f"big-state-{n}" for n in range(1, 5))
     provider = FakeProvider()
-    provider.get_app_state = lambda _app_id, *, include_elements=True: AccessibilityState(  # type: ignore[method-assign]
+    provider.get_app_state = lambda _app_id, *, include_elements=True, **_kw: AccessibilityState(  # type: ignore[method-assign]
         next(state_seq),
         APP_ID,
         "Editor",
@@ -3385,7 +3385,7 @@ async def test_wire_trimmed_screenshot_backed_click_succeeds_after_unrelated_ax_
         }
 
     class _MacBackedProvider(FakeProvider):
-        def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
+        def get_app_state(self, app_id: str, *, include_elements: bool = True, **_kw: object) -> AccessibilityState:
             return backend.get_app_state(app_id, include_elements=include_elements)
 
         def click(
@@ -3601,7 +3601,7 @@ async def test_chained_observation_none_and_settle_ms_sequence(transport: AsyncM
     timeline: list[tuple[str, object]] = []
 
     class _TimelineProvider(FakeProvider):
-        def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
+        def get_app_state(self, app_id: str, *, include_elements: bool = True, **_kw: object) -> AccessibilityState:
             timeline.append(("get_app_state", app_id))
             return super().get_app_state(app_id, include_elements=include_elements)
 
@@ -3781,7 +3781,7 @@ async def test_launch_app_with_observation_none_invalidates_prior_state_id(
     _install_fake_appkit(monkeypatch)
 
     class _BackendBackedProvider(FakeProvider):
-        def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
+        def get_app_state(self, app_id: str, *, include_elements: bool = True, **_kw: object) -> AccessibilityState:
             self.calls.append(("get_app_state", app_id))
             return backend.get_app_state(app_id, include_elements=include_elements)
 
@@ -3851,7 +3851,6 @@ async def test_bridge_scoped_and_filtered_get_app_state_end_to_end(
             include_elements: bool = True,
             interactive_only: bool = False,
             query: str | None = None,
-            root_ref: str | None = None,
             root_state_id: str | None = None,
             root_element_index: int | None = None,
         ) -> AccessibilityState:
@@ -3860,7 +3859,6 @@ async def test_bridge_scoped_and_filtered_get_app_state_end_to_end(
                 include_elements=include_elements,
                 interactive_only=interactive_only,
                 query=query,
-                root_ref=root_ref,
                 root_state_id=root_state_id,
                 root_element_index=root_element_index,
             )

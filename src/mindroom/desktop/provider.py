@@ -20,6 +20,7 @@ from mindroom.desktop.accessibility import (
     DesktopRect,
     KeyboardTarget,
     create_accessibility_backend,
+    rect_inside,
 )
 from mindroom.desktop.displays import DisplayGeometry, DisplayMappingError, display_for_region, macos_displays
 from mindroom.desktop.input import DESKTOP_SCROLL_DIRECTIONS, normalize_key_chord
@@ -128,7 +129,6 @@ class DesktopProvider(Protocol):
         include_elements: bool = True,
         interactive_only: bool = False,
         query: str | None = None,
-        root_ref: str | None = None,
         root_state_id: str | None = None,
         root_element_index: int | None = None,
     ) -> AccessibilityState:
@@ -325,28 +325,18 @@ class PyAutoGuiDesktopProvider:
         include_elements: bool = True,
         interactive_only: bool = False,
         query: str | None = None,
-        root_ref: str | None = None,
         root_state_id: str | None = None,
         root_element_index: int | None = None,
     ) -> AccessibilityState:
         """Capture a fresh semantic state for one allowed application."""
-        if (
-            interactive_only
-            or query is not None
-            or root_ref is not None
-            or root_state_id is not None
-            or root_element_index is not None
-        ):
-            return self._accessibility.get_app_state(
-                app_id,
-                include_elements=include_elements,
-                interactive_only=interactive_only,
-                query=query,
-                root_ref=root_ref,
-                root_state_id=root_state_id,
-                root_element_index=root_element_index,
-            )
-        return self._accessibility.get_app_state(app_id, include_elements=include_elements)
+        return self._accessibility.get_app_state(
+            app_id,
+            include_elements=include_elements,
+            interactive_only=interactive_only,
+            query=query,
+            root_state_id=root_state_id,
+            root_element_index=root_element_index,
+        )
 
     def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
         """Revalidate, capture, and downscale one allowed app as JPEG."""
@@ -409,8 +399,11 @@ class PyAutoGuiDesktopProvider:
         fallback_target = self._accessibility.click_element(app_id, state_id, element_index)
         if fallback_target is None:
             return
+        if fallback_target.process_id is None:
+            msg = f"Accessibility element {element_index} cannot use center-click fallback without an application process."
+            raise DesktopProviderError(msg)
         bounds = fallback_target.element.bounds
-        if bounds is None or not _rect_inside(bounds, fallback_target.window):
+        if bounds is None or not rect_inside(bounds, fallback_target.window):
             msg = f"Accessibility element {element_index} has no clickable bounds inside the allowed app window."
             raise DesktopProviderError(msg)
         x, y = _rect_center(bounds)
@@ -1001,17 +994,6 @@ def _scroll_clicks(direction: str, pages: int) -> int:
 
 def _rect_center(rect: DesktopRect) -> tuple[int, int]:
     return rect.x + rect.width // 2, rect.y + rect.height // 2
-
-
-def _rect_inside(rect: DesktopRect, container: DesktopRect) -> bool:
-    return (
-        rect.width > 0
-        and rect.height > 0
-        and rect.x >= container.x
-        and rect.y >= container.y
-        and rect.x + rect.width <= container.x + container.width
-        and rect.y + rect.height <= container.y + container.height
-    )
 
 
 __all__ = [

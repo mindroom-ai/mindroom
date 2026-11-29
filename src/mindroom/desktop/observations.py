@@ -7,12 +7,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
-from mindroom.desktop.accessibility import (
-    MAX_RETAINED_STATES,
-    STATE_TTL_SECONDS,
-    AccessibilityElement,
-    AccessibilityState,
-)
+from mindroom.desktop.accessibility import MAX_RETAINED_STATES, STATE_TTL_SECONDS, AccessibilityState
 from mindroom.desktop.protocol import DESKTOP_CONTROL_ACTIONS, DesktopCommand, DesktopProtocolError
 
 if TYPE_CHECKING:
@@ -25,7 +20,6 @@ class ObservedRootRef:
 
     state_id: str
     element_index: int
-    element: AccessibilityElement
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,7 +29,6 @@ class _Observation:
     expires_at: float
     screenshot_captured: bool = False
     tree_captured: bool = True
-    filtered: bool = False
 
 
 @dataclass
@@ -53,7 +46,6 @@ class DesktopObservations:
         controller_key: str = "",
         screenshot_captured: bool = False,
         tree_captured: bool = True,
-        filtered: bool | None = None,
     ) -> None:
         """Retain an observed state without extending existing reference lifetimes."""
         self._prune()
@@ -64,14 +56,12 @@ class DesktopObservations:
                 msg = "Desktop observation reused a state ID with a different scope or content."
                 raise DesktopProtocolError(msg)
             return
-        is_filtered = state.filtered if filtered is None else filtered
         self._states[state.state_id] = _Observation(
             state,
             scope,
             self.clock() + STATE_TTL_SECONDS,
             screenshot_captured=screenshot_captured,
             tree_captured=tree_captured,
-            filtered=is_filtered,
         )
         while len(self._states) > MAX_RETAINED_STATES:
             self._states.popitem(last=False)
@@ -107,7 +97,7 @@ class DesktopObservations:
         return replace(command, parameters={**parameters, "element_index": index})
 
     def resolve_root_ref(self, command: DesktopCommand, *, controller_key: str = "") -> ObservedRootRef:
-        """Resolve a previously observed ``root_ref`` within the caller's scope, app, and TTL."""
+        """Resolve a previously observed ``root_ref`` unambiguously within the caller's scope, app, and TTL."""
         self._prune()
         root_ref = command.parameters.get("root_ref")
         app_id = command.parameters.get("app")
@@ -115,23 +105,22 @@ class DesktopObservations:
             msg = "Desktop parameter root_ref must be a non-empty string."
             raise DesktopProtocolError(msg)
         scope = _scope(command, controller_key)
+        matches: list[ObservedRootRef] = []
         cross_scope_match = False
-        for observed in reversed(self._states.values()):
+        for observed in self._states.values():
             refs = observed.state.element_refs()
-            matched = next(
-                (element for element in observed.state.elements if refs.get(element.index) == root_ref),
-                None,
-            )
-            if matched is None:
+            matched_index = next((idx for idx, token in refs.items() if token == root_ref), None)
+            if matched_index is None:
                 continue
             if observed.scope != scope or observed.state.app_id != app_id:
                 cross_scope_match = True
                 continue
-            return ObservedRootRef(
-                state_id=observed.state.state_id,
-                element_index=matched.index,
-                element=matched,
-            )
+            matches.append(ObservedRootRef(state_id=observed.state.state_id, element_index=matched_index))
+        if len(matches) > 1:
+            msg = "Desktop root_ref is ambiguous across retained observations; request get_app_state again."
+            raise DesktopProtocolError(msg)
+        if len(matches) == 1:
+            return matches[0]
         if cross_scope_match:
             msg = "Desktop observation scope does not match this caller, session, or application."
             raise DesktopProtocolError(msg)
@@ -145,7 +134,6 @@ class DesktopObservations:
         observed = self._states.get(state_id)
         return (
             observed is not None
-            and not observed.filtered
             and not observed.state.filtered
             and observed.screenshot_captured
             and (not observed.tree_captured or observed.state.truncated or observed.state.stability != "stable")
@@ -168,7 +156,7 @@ def _resolve_without_ref(command: DesktopCommand, observed: _Observation) -> Des
             raise DesktopProtocolError(msg)
         return command
     if command.action in DESKTOP_CONTROL_ACTIONS:
-        if observed.filtered or observed.state.filtered:
+        if observed.state.filtered:
             msg = "Accessibility fallback requires an unfiltered observation; request get_app_state again."
             raise DesktopProtocolError(msg)
         if not observed.screenshot_captured and (

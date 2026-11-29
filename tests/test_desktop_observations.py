@@ -244,7 +244,7 @@ def test_resolve_root_ref_enforces_scope_app_and_ttl() -> None:
     )
 
     resolved = cache.resolve_root_ref(get_state_cmd, controller_key="ctrl-a")
-    assert (resolved.state_id, resolved.element_index, resolved.element) == ("snapshot-1", 0, ELEMENT)
+    assert (resolved.state_id, resolved.element_index) == ("snapshot-1", 0)
 
     for bad_cmd, controller in (
         (get_state_cmd, "ctrl-b"),
@@ -264,4 +264,25 @@ def test_resolve_root_ref_enforces_scope_app_and_ttl() -> None:
 
     now = 120.0
     with pytest.raises(DesktopProtocolError, match="unknown or expired"):
+        cache.resolve_root_ref(get_state_cmd, controller_key="ctrl-a")
+
+
+def test_resolve_root_ref_rejects_ambiguous_cross_snapshot_collision(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An 8-char ref colliding across two retained in-scope snapshots fails closed instead of guessing."""
+    monkeypatch.setattr(
+        "mindroom.desktop.accessibility._raw_element_ref",
+        lambda _sid, _idx, *, salt=0: "deadbeef" if salt == 0 else f"{salt:08x}",
+    )
+    cache = DesktopObservations()
+    first = replace(STATE, state_id="snapshot-1")
+    second = replace(STATE, state_id="snapshot-2")
+    cache.remember(first, COMMAND, controller_key="ctrl-a")
+    cache.remember(second, COMMAND, controller_key="ctrl-a")
+
+    get_state_cmd = replace(
+        COMMAND,
+        action="get_app_state",
+        parameters={"app": "com.example.Editor", "root_ref": "deadbeef"},
+    )
+    with pytest.raises(DesktopProtocolError, match="ambiguous"):
         cache.resolve_root_ref(get_state_cmd, controller_key="ctrl-a")

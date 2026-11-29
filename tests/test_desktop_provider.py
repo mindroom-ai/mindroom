@@ -153,8 +153,18 @@ class FakeAccessibilityBackend:
         """Record one allowlisted application launch."""
         self.calls.append(("launch_app", app_id))
 
-    def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
+    def get_app_state(
+        self,
+        app_id: str,
+        *,
+        include_elements: bool = True,
+        interactive_only: bool = False,
+        query: str | None = None,
+        root_state_id: str | None = None,
+        root_element_index: int | None = None,
+    ) -> AccessibilityState:
         """Record state capture and include_elements flag."""
+        del interactive_only, query, root_state_id, root_element_index
         self.calls.append(("get_app_state", app_id))
         self.include_elements_calls.append(include_elements)
         return AccessibilityState("state-1", app_id, "Editor", self.window, (), False)
@@ -1180,3 +1190,14 @@ def test_click_element_center_click_fallback_uses_background_pid_pipeline(
     with pytest.raises(DesktopProviderError, match="no clickable bounds"):
         provider.click_element(app_id="com.example.Editor", state_id="state-1", element_index=1)
     assert bg_calls == []
+
+    # Missing process_id is rejected explicitly so fallback never reaches a foreground screen click.
+    monkeypatch.setattr(
+        accessibility,
+        "click_element",
+        lambda _app, _sid, _idx: ElementActionTarget(button, None, window=accessibility.window, window_id=3),
+    )
+    with pytest.raises(DesktopProviderError, match="without an application process"):
+        provider.click_element(app_id="com.example.Editor", state_id="state-1", element_index=1)
+    assert bg_calls == []
+    assert state.hid_posted == []
