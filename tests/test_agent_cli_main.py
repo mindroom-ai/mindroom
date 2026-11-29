@@ -4,18 +4,19 @@
 from __future__ import annotations
 
 import json
+import linecache
 import subprocess
 import sys
 import urllib.request
 from email.message import Message
-from io import BytesIO, TextIOWrapper
+from io import BytesIO, StringIO, TextIOWrapper
 from urllib.error import HTTPError
 
 import pytest
 
 from mindroom.agent_cli.client import AgentCliUnavailableError
 from mindroom.agent_cli.main import main, parse_arguments, read_call_arguments
-from mindroom.script_runs.launch_contract import digest_arguments
+from mindroom.script_runs.launch_contract import RUN_ID_ENV, digest_arguments
 from mindroom.script_runs.transport import ScriptGatewayTransport
 from mindroom.shell.output import format_shell_completion
 from tests.workers_run_frames import command_frames
@@ -219,7 +220,8 @@ def test_help_and_imports_need_no_runtime() -> None:
         [
             sys.executable,
             "-c",
-            "import sys; from mindroom.agent_cli.main import main; assert not any(x.startswith(('agno', 'pydantic', 'pydantic_settings', 'mindroom.api', 'mindroom.config', 'mindroom.constants', 'mindroom.credentials.manager', 'importlib.metadata')) for x in sys.modules); main(['--help'])",
+            "import sys; from mindroom.agent_cli.main import main; assert not any(x.startswith(('agno', 'pydantic', 'pydantic_settings', 'mindroom.api', 'mindroom.config', 'mindroom.constants', 'mindroom.credentials.manager', 'importlib.metadata')) for x in sys.modules); main(['--help']); "
+            "main(['python', '--help']); assert 'mindroom.workflow' not in sys.modules",
         ],
         capture_output=True,
         text=True,
@@ -227,6 +229,7 @@ def test_help_and_imports_need_no_runtime() -> None:
     )
     assert result.returncode == 0, result.stderr
     assert "tools" in result.stdout
+    assert "Run Python with inline MindRoom tool helpers" in result.stdout
 
 
 def test_help_says_what_workers_run_needs(capsys: pytest.CaptureFixture[str]) -> None:
@@ -955,3 +958,168 @@ def test_workers_run_passes_sandbox_flags_and_omits_unset_flags(monkeypatch) -> 
         "timeout": 3600,
         "tail": 100,
     }
+
+
+def test_python_command_preserves_arguments(capsys, monkeypatch) -> None:
+    code = 'import sys\n[sys.argv, sys._getframe().f_code.co_filename, "__file__" in globals()]'
+    monkeypatch.setattr(sys, "argv", ["mindroom-agent", "python", "-c", code, "--help", "--", "two words", ""])
+    assert main() == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out) == [["-c", "--help", "--", "two words", ""], "<string>", False]
+    assert output.err == ""
+    assert main(["python", "-c", "-7"]) == 0
+    assert capsys.readouterr().out == "-7\n"
+
+
+@pytest.mark.parametrize(("args", "expected"), [([], ["-"]), (["-", "--flag", "--"], ["-", "--flag", "--"])])
+def test_python_reads_stdin(args, expected, capsys, monkeypatch) -> None:
+    code = 'import sys\n[sys.argv, "__file__" in globals(), sys._getframe().f_code.co_filename]'
+    monkeypatch.setattr(sys, "stdin", StringIO(code))
+    assert main(["python", *args]) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out) == [expected, False, "<stdin>"]
+    assert output.err == ""
+
+
+def test_python_runs_a_file_and_imports_from_its_resolved_parent(capsys, monkeypatch, tmp_path) -> None:
+    monkeypatch.chdir(tmp_path)
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "mindroom.py").write_text("raise AssertionError('shadowed the installed MindRoom package')\n")
+    (scripts / "ptc_file_helper.py").write_text("value = 6\n")
+    (tmp_path / "run.py").symlink_to(scripts / "entry.py")
+    code = """\
+# coding: latin-1
+import json
+import sys
+from mindroom.workflow import tool as sdk_tool
+from ptc_file_helper import value
+assert sdk_tool is tool
+print(json.dumps([sys.argv, __file__, sys._getframe().f_code.co_filename, sys.path[-1], value, "é"]))
+42
+"""
+    (scripts / "entry.py").write_bytes(code.encode("latin-1"))
+    assert main(["python", "./run.py", "-h", "--"]) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out) == [["./run.py", "-h", "--"], "run.py", "run.py", str(scripts), 6, "é"]
+    assert output.err == ""
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ('import sys\nsys.stdout.writelines(["pre", "fix"])\n{"✓": 6}', 'prefix\n{"✓": 6}\n'),
+        ('print("prefix")\n{"not JSON"}', "prefix\n{'not JSON'}\n"),
+        ('float("nan")', "nan\n"),
+        ('print("only once", end="")', "only once"),
+    ],
+)
+def test_python_displays_the_last_expression(code, expected, capsys) -> None:
+    assert main(["python", "-c", code]) == 0
+    assert capsys.readouterr().out == expected
+
+
+def test_python_defines_picklable_dataclasses_and_prebinds_workflow_helpers(capsys) -> None:
+    code = """\
+from __future__ import annotations
+from dataclasses import dataclass
+from pickle import dumps, loads
+from typing import get_type_hints
+from mindroom import workflow
+
+helpers = (tool, shell, foreach, parallel, ShellResult, ToolError, PartialFailure, WorkflowError,
+           list_tools, search_tools, describe_tool)
+assert all(getattr(workflow, helper.__name__) is helper for helper in helpers)
+
+@dataclass
+class Item:
+    name: str
+    parent: Item | None = None
+
+item = Item("child", Item("parent"))
+assert get_type_hints(Item)["parent"] == (Item | None)
+assert loads(dumps(item)) == item
+parallel([lambda: item.name, lambda: item.parent.name])
+"""
+    assert main(["python", "-c", code]) == 0
+    assert json.loads(capsys.readouterr().out) == ["child", "parent"]
+
+
+def test_python_traceback_keeps_helper_frames_and_restores_interpreter_state(capsys, monkeypatch, tmp_path) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "ptc_failure.py").write_text('def fail():\n    raise ValueError("helper failed")\n')
+    original_argv, original_path, original_main = sys.argv, sys.path, sys.modules["__main__"]
+    path_before = original_path.copy()
+    stdout = sys.stdout
+    assert isinstance(stdout, TextIOWrapper)
+    stdout.reconfigure(line_buffering=False)
+    code = """\
+import sys
+from ptc_failure import fail
+sys.argv.append("added by snippet")
+sys.path.append("added by snippet")
+assert sys.stdout.line_buffering
+fail()
+"""
+    assert main(["python", "-c", code]) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert 'File "<string>", line 6' in output.err
+    assert "fail()" in output.err
+    assert 'ptc_failure.py", line 2, in fail' in output.err
+    assert 'raise ValueError("helper failed")' in output.err
+    assert "ptc_runner.py" not in output.err
+    assert sys.argv is original_argv
+    assert sys.path is original_path
+    assert sys.path == path_before
+    assert sys.stdout is stdout
+    assert not stdout.line_buffering
+    assert sys.modules["__main__"] is original_main
+    assert "<string>" not in linecache.cache
+
+
+def test_python_reports_syntax_errors(capsys) -> None:
+    assert main(["python", "-c", "if:"]) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert 'File "<string>", line 1' in output.err
+    assert "if:" in output.err
+    assert "SyntaxError" in output.err
+    assert "ptc_runner.py" not in output.err
+
+
+@pytest.mark.parametrize(("value", "status", "stderr"), [(None, 0, ""), (7, 7, ""), ("stop", 1, "stop\n")])
+def test_python_system_exit(value, status, stderr, capsys) -> None:
+    assert main(["python", "-c", f"raise SystemExit({value!r})"]) == status
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert output.err == stderr
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [(["-c"], "-c requires"), (["-x"], "unknown option"), (["missing.py"], "missing.py"), (["."], "cannot read file")],
+)
+def test_python_input_errors_write_only_to_stderr(args, message, capsys, monkeypatch, tmp_path) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert main(["python", *args]) == 2
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert message in output.err
+
+
+def test_python_refuses_background_scripts(capsys, monkeypatch) -> None:
+    monkeypatch.setenv(RUN_ID_ENV, "")
+    assert main(["python", "-c", 'print("must not run")']) == 2
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "cannot run inside a background script" in output.err
+
+
+@pytest.mark.parametrize("flag", ["-h", "--help"])
+def test_python_help_is_available_inside_a_background_script(flag, capsys, monkeypatch) -> None:
+    monkeypatch.setenv(RUN_ID_ENV, "example-run")
+    assert main(["python", flag]) == 0
+    output = capsys.readouterr()
+    assert "usage: mindroom-agent python [-c CODE | - | FILE] [ARG ...]" in output.out
+    assert output.err == ""

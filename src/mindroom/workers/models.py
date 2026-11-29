@@ -60,7 +60,7 @@ class WorkerLaunchConfig:
     worker_preload_plugins: tuple[str, ...] = field(default=(), compare=False)
 
 
-SANDBOX_ALLOWED_TOOLKITS = frozenset({"shell", "filesystem", "code_execution"})
+SANDBOX_ALLOWED_TOOLKITS = frozenset({"shell", "filesystem"})
 
 
 @dataclass(frozen=True, slots=True)

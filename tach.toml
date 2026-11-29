@@ -329,8 +329,8 @@ visibility = [
 [[interfaces]]
 from = ["mindroom.agent_cli.json_io"]
 expose = [
-    "MAX_RAW_RESULT_BYTES",
     "MAX_ENVELOPE_BYTES",
+    "MAX_RAW_RESULT_BYTES",
     "canonical_json",
     "read_json",
 ]
@@ -362,6 +362,7 @@ expose = [
 [[modules]]
 path = "mindroom.agent_cli.main"
 depends_on = [
+    "mindroom.agent_cli.ptc_runner",
     "mindroom.agent_cli.client",
     "mindroom.agent_cli.json_io",
     "mindroom.script_runs.launch_contract",
@@ -447,7 +448,6 @@ expose = [
 [[modules]]
 path = "mindroom.agent_cli.turn"
 depends_on = [
-    "mindroom.tool_system.progress",
     "mindroom.tool_system.runtime_context",
     "mindroom.agent_cli.approval",
     "mindroom.agent_cli.delegation",
@@ -468,6 +468,7 @@ depends_on = [
     "mindroom.llm",
     "mindroom.tool_system.tool_function",
     "mindroom.tool_system.invocation",
+    "mindroom.tool_system.progress",
     "mindroom.tool_system.worker_proxy_client",
     "mindroom.background_tasks",
 ]
@@ -506,7 +507,6 @@ expose = [
 [[modules]]
 path = "mindroom.agent_cli.shell_access"
 depends_on = [
-    "mindroom.constants",
     "mindroom.agent_cli.shell_contract",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.placement",
@@ -517,16 +517,15 @@ depends_on = [
     "mindroom.runtime_state",
 ]
 visibility = [
-    "mindroom.agents",
     "mindroom.agent_cli.response_owner",
     "mindroom.agent_cli.minimal_mode_preflight",
+    "mindroom.agent_cli.cli_shell_window",
 ]
 
 [[interfaces]]
 from = ["mindroom.agent_cli.shell_access"]
 expose = [
     "agent_cli_shell_env",
-    "reachable_shell_toolkits",
     "minimal_shell_problems",
 ]
 
@@ -534,8 +533,6 @@ expose = [
 path = "mindroom.agent_cli.shell_contract"
 depends_on = []
 visibility = [
-    "mindroom.agent_cli.cli_shell_agent",
-    "mindroom.tools.code_execution",
     "mindroom.config.runtime",
     "mindroom.agent_cli.bash",
     "mindroom.agent_cli.cli_shell_window",
@@ -568,7 +565,6 @@ expose = [
     "AGENT_CLI_WINDOW_ENV",
     "AGENT_CLI_WINDOW_HEADER",
     "AgentCliShellEnv",
-    "CODE_EXECUTION_FUNCTION",
     "SHELL_FUNCTION",
     "bound_agent_cli_shell_env",
     "current_agent_cli_shell_env",
@@ -1066,7 +1062,6 @@ visibility = [
 [[modules]]
 path = "mindroom.agents"
 depends_on = [
-    "mindroom.agent_cli.shell_access",
     "mindroom.delegation.lifecycle",
     "mindroom.custom_tools.subagent_parent",
     "mindroom.preload_cap",
@@ -3532,6 +3527,7 @@ visibility = ["mindroom.workflow"]
 [[modules]]
 path = "mindroom.agent_cli.ptc_runner"
 depends_on = ["mindroom.workflow"]
+visibility = ["mindroom.agent_cli.main"]
 
 [[modules]]
 path = "mindroom.script_runs.supervised"
@@ -8729,7 +8725,6 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_system.tool_hooks"
 depends_on = [
-    "mindroom.constants",
     "mindroom.egress_broker",
     "mindroom.egress_broker.env",
     "mindroom.hooks",
@@ -13379,8 +13374,6 @@ visibility = ["mindroom.knowledge.collections", "mindroom.knowledge.index_reader
 [[modules]]
 path = "mindroom.tool_system.agent_tool_calls"
 depends_on = [
-    "mindroom.constants",
-    "mindroom.tool_system.progress",
     "mindroom.agent_cli.shell_contract",
     "mindroom.agent_loop",
     "mindroom.tool_jobs.control",
@@ -13390,6 +13383,7 @@ depends_on = [
     "mindroom.tool_system.tool_hooks",
     "mindroom.llm",
     "mindroom.tool_system.invocation",
+    "mindroom.tool_system.progress",
     "mindroom.tool_system.tool_function",
     "mindroom.workers.named",
 ]
@@ -13461,7 +13455,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.agent_cli.cli_shell_agent"
 depends_on = [
-    "mindroom.agent_cli.shell_contract",
     "mindroom.agent_cli.lifetime",
     "mindroom.agent_cli.response_owner",
     "mindroom.custom_tools.job",
@@ -13474,10 +13467,11 @@ visibility = ["mindroom.ai"]
 [[modules]]
 path = "mindroom.agent_cli.cli_shell_window"
 depends_on = [
-    "mindroom.tool_system.tool_function",
     "mindroom.agent_cli.lifetime",
+    "mindroom.agent_cli.shell_access",
     "mindroom.agent_cli.shell_contract",
     "mindroom.tool_system.agent_tool_calls",
+    "mindroom.tool_system.tool_function",
 ]
 visibility = ["mindroom.agents"]
 
@@ -15285,18 +15279,6 @@ depends_on = [
     "mindroom.shell.registry",
     "mindroom.shell.runner",
     "mindroom.logging_config",
-]
-
-[[modules]]
-path = "mindroom.tools.code_execution"
-depends_on = [
-    "mindroom.agent_cli.shell_contract",
-    "mindroom.tool_system.declarations",
-    "mindroom.tool_system.output_files",
-    "mindroom.tool_system.registration",
-    "mindroom.tool_system.tool_function",
-    "mindroom.tools.shell",
-    "mindroom.workers.models",
 ]
 
 [[modules]]

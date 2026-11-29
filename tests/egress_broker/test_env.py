@@ -400,19 +400,6 @@ def test_only_a_primary_shell_of_a_broker_agent_is_served_by_the_tool_call_polic
     assert broker_serves_primary_shell(config, "removed", runtime_paths) is False
 
 
-def test_primary_broker_env_follows_each_execution_tool_in_mixed_placement(tmp_path: Path) -> None:
-    """The primary broker env is not sent to a worker just because the agent's other command tool is local."""
-    config = Config(agents={"agent": _agent("shell", "code_execution", "egress_credentials", worker_tools=["shell"])})
-    runtime_paths = resolve_runtime_paths(
-        config_path=tmp_path / "config.yaml",
-        storage_path=tmp_path,
-        process_env={"MINDROOM_SANDBOX_PROXY_URL": "http://sandbox-runner.test"},
-    )
-    assert egress_agent_scope(config, "agent", runtime_paths) == "unscoped"
-    assert broker_serves_primary_shell(config, "agent", runtime_paths, toolkit="code_execution")
-    assert not broker_serves_primary_shell(config, "agent", runtime_paths)
-
-
 @pytest.mark.parametrize(
     ("process_env", "scope"),
     [

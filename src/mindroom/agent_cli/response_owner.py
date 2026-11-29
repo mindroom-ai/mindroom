@@ -109,7 +109,6 @@ def bind_response_owner(
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     reload_ends_run: bool,
     sandbox_only: bool = False,
-    shell_toolkits: frozenset[str] | None = None,
     run_child: ChildResponseRunner | None = None,
 ) -> LiveTurnTools:
     """Register the response's owner and grant on its first attempt, or rebind its catalog after a rebuild.
@@ -125,8 +124,10 @@ def bind_response_owner(
     if (existing := lifetime.owner) is not None:
         existing.bind_catalog(catalog, context=context_documents)
         return existing
-    shell_args = runtime.config, runtime.runtime_paths, runtime.agent_name
-    if not sandbox_only and shell_toolkits is None and (problems := minimal_shell_problems(*shell_args)):
+    if not sandbox_only and (
+        problems := minimal_shell_problems(runtime.config, runtime.runtime_paths, runtime.agent_name)
+    ):
+        # Check that Bash can reach MindRoom before any grant exists.
         raise RuntimeError(" ".join(problems))
     expected_target = runtime.resolve_worker_target()
     if sandbox_only and (expected_target.placement is None or expected_target.placement.sandbox is None):
@@ -156,8 +157,10 @@ def bind_response_owner(
     now = time.time_ns()
     lifetime.grant_expires_at_ns = now + MAX_CLI_GRANT_LIFETIME_NS
     grant = new_owner.issue(now_ns=now, expires_at_ns=lifetime.grant_expires_at_ns)
-    if shell_toolkits is None or "shell" in shell_toolkits:
-        new_owner.shell_env = agent_cli_shell_env(*shell_args, grant.raw_token)
-    if shell_toolkits and "code_execution" in shell_toolkits:
-        new_owner.code_execution_env = agent_cli_shell_env(*shell_args, grant.raw_token, toolkit="code_execution")
+    new_owner.shell_env = agent_cli_shell_env(
+        runtime.config,
+        runtime.runtime_paths,
+        runtime.agent_name,
+        grant.raw_token,
+    )
     return new_owner

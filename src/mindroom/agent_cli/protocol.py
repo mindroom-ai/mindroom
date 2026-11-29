@@ -71,6 +71,7 @@ class ToolCallOperation(_Operation):
     # Set by `mindroom-agent workers run` alone: the command of this shell call streams its raw output and takes
     # stdin through the call's stream and stdin routes. No argument, so approval and hooks see the same call.
     stream: bool = False
+    # Return the structured value to the owning command window, by reference if too large for the receipt.
     raw_result: bool = False
 
     @model_validator(mode="after")
@@ -113,7 +114,7 @@ class ToolCallReceipt(_Operation):
     parent_bash_call_id: str | None = Field(default=None, max_length=128)
     progress: str | None = Field(default=None, max_length=256)
     progress_revision: int = Field(default=0, ge=0)
-    error_kind: Literal["named_worker_refusal"] | None = None
+    error_kind: Literal["named_worker_refusal", "result_unavailable"] | None = None
     cancel_outcome: Literal["never_ran", "stopped"] | None = None
     outcome: JsonValue = None
     result_ref: bool = False

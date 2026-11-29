@@ -12,7 +12,6 @@ if TYPE_CHECKING:
 
 # The shell tool's command function; minimal Bash and the native shell window run commands through it.
 SHELL_FUNCTION = "run_shell_command"
-CODE_EXECUTION_FUNCTION = "run_code"
 AGENT_CLI_URL_ENV = "MINDROOM_AGENT_CLI_URL"
 AGENT_CLI_TOKEN_ENV = "MINDROOM_AGENT_CLI_TOKEN"  # noqa: S105 - environment variable name
 AGENT_CLI_WINDOW_ENV = "MINDROOM_AGENT_CLI_WINDOW"

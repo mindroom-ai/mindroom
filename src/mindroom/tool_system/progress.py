@@ -108,13 +108,14 @@ def structured_result_requested() -> bool:
 
 
 @contextmanager
-def structured_tool_result() -> Iterator[dict[str, object]]:
+def structured_tool_result(*, enabled: bool = True) -> Iterator[dict[str, object]]:
     """Run tool calls whose caller stores each result: it arrives whole, and what the tool reports is collected.
 
     No result is saved to a workspace file by size, and a call a worker runs reports its facts across the wire.
+    Pass ``enabled=False`` to mask an inherited structured result request for a nested call.
     """
     collected: dict[str, object] = {}
-    token = _RESULT_METADATA.set(collected)
+    token = _RESULT_METADATA.set(collected if enabled else None)
     try:
         yield collected
     finally:

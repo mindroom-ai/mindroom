@@ -342,12 +342,10 @@ async def test_end_to_end_inject_through_running_service(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("toolkit", ["shell", "code_execution"])
 async def test_by_default_the_broker_serves_primary_shells_on_a_free_loopback_port(
     tmp_runtime_paths: Callable[..., RuntimePaths],
     manager: CredentialsManager,
     get_through: GetThrough,
-    toolkit: str,
 ) -> None:
     """Without any broker setting a primary shell gets keys through a loopback broker on a port the system picked.
 
@@ -355,14 +353,12 @@ async def test_by_default_the_broker_serves_primary_shells_on_a_free_loopback_po
     """
     runtime_paths = tmp_runtime_paths()
     config = _primary_shell_config()
-    config.agents["code"].tools = [toolkit, "egress_credentials"]
     save_secret(manager, worker_target(scope=None), "github", "s3cret")
     async with serve_egress_broker(runtime_paths, config_provider=lambda: config, credentials_manager=manager):
         env = execution_env_for_primary_shell(
             runtime_paths,
             config=config,
             agent_name="code",
-            toolkit=toolkit,
             execution_identity=tool_identity("@alice:example.org"),
         ).applied({}, {})
         response = await get_through(env)

@@ -138,7 +138,7 @@ def approval_can_run_as_job(function: ToolFunction, toolkit: Toolkit) -> bool:
         isinstance(toolkit, JobTools | SubagentParentTools | WorkflowPeerTools | ManagedJobToolkit)
         or function.controls_run
         # Mid-turn compaction acts on the enclosing model loop, never from a detached job.
-        or function.registered_toolkit in {"compact_context", "code_execution"}
+        or function.registered_toolkit == "compact_context"
         # A connection opened for one run must finish its calls inside that run.
         or requires_connect(toolkit)
     )

@@ -319,9 +319,7 @@ Matrix sync callback
 | `agent_policy.py` | Execution-policy derivation from one typed input, `PolicyInputs`, for validated agents, dashboard drafts, and worker config files |
 | `agent_cli/minimal_agent.py` | Minimal mode: the bootstrap prompt and context documents from the build surface, and the turn's one provider-facing Bash tool over the build's catalog |
 | `agent_cli/checkpoint.py` | Minimal Bash's provider batch, captured as a `before_dispatch` hook and saved as a run checkpoint before any Bash call takes effect, a failed save refusing the call |
-| `agent_cli/cli_shell_window.py` | Build-time eligibility and command windows for standard-mode shell and inline Python |
-| `agent_cli/ptc_runner.py` | Stdlib subprocess entrypoint for inline Python, with the shared `mindroom.workflow` SDK pre-bound |
-| `tools/code_execution.py` | Opt-in foreground Python snippets using the shell execution, worker placement, and output policies |
+| `agent_cli/cli_shell_window.py` | Build-time eligibility and shell window for the standard-mode CLI |
 | `agent_cli/cli_shell_agent.py` | Standard agents whose native shell commands call their other tools through `mindroom-agent`, bound per attempt |
 | `agent_cli/` | Response-owned CLI grants, call admission, shell access, discovery, and result projection |
 | `agent_modes.py` | Conversation-scoped standard/minimal selection persistence |

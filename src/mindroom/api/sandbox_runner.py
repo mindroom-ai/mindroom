@@ -558,11 +558,7 @@ def _request_runtime_overrides(call: _ExecuteCall) -> dict[str, object]:
     """Return runtime overrides for one runner-side tool rebuild: the route's workspace and shell pass-through."""
     request, route = call.request, call.route
     runtime_overrides: dict[str, object] = {"base_dir": str(route.workspace)} if route.workspace is not None else {}
-    if (
-        request.sandbox
-        or request.tool_name not in constants.SHELL_EXECUTION_TOOL_NAMES
-        or request.extra_env_passthrough is None
-    ):
+    if request.sandbox or request.tool_name != "shell" or request.extra_env_passthrough is None:
         return runtime_overrides
 
     # Pre-resolve passthrough patterns against only the client's env snapshot
@@ -1156,7 +1152,7 @@ def _prepared_shell_execution_env(
     execution_env: dict[str, str],
 ) -> dict[str, str] | None:
     """Return the worker shell env when shell execution is bound to a prepared worker."""
-    if request.tool_name not in constants.SHELL_EXECUTION_TOOL_NAMES or prepared is None:
+    if request.tool_name != "shell" or prepared is None:
         return None
     worker_execution_env = sandbox_exec.worker_subprocess_env(prepared.paths)
     worker_base_path = worker_execution_env.get("PATH")
@@ -1814,7 +1810,7 @@ def _execute_request_subprocess_sync(call: _ExecuteCall) -> ExecuteResponse:
             ),
         )
     )
-    if prepared_request.request.tool_name in constants.SHELL_EXECUTION_TOOL_NAMES:
+    if prepared_request.request.tool_name == "shell":
         try:
             subprocess_context, timeout_seconds = _shell_subprocess_dispatch_context(
                 prepared_request.request,
@@ -2189,11 +2185,8 @@ def _validated_execute_request(request: ExecuteRequest, *, tool_metadata: Mappin
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     if request.execution_env and request.tool_name not in sandbox_exec.EXECUTION_ENV_TOOL_NAMES:
         raise HTTPException(status_code=400, detail="execution_env is only supported for execution tools.")
-    if request.extra_env_passthrough is not None and request.tool_name not in constants.SHELL_EXECUTION_TOOL_NAMES:
-        raise HTTPException(
-            status_code=400,
-            detail="extra_env_passthrough is only supported for shell execution tools.",
-        )
+    if request.extra_env_passthrough is not None and request.tool_name != "shell":
+        raise HTTPException(status_code=400, detail="extra_env_passthrough is only supported for shell.")
     if request.shell_scope_id is not None and (
         not request.shell_scope_id.strip()
         or (request.tool_name, request.function_name) != ("shell", "run_shell_command")

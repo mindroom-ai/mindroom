@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING, Literal
 
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_loop.spec import UnstoredSession
-from mindroom.constants import SHELL_EXECUTION_TOOL_NAMES
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.runs import RunRequirement
 from mindroom.tool_jobs.control import job_owns_execution
@@ -398,7 +397,7 @@ def _failure(
 def _invalid_arguments_reason(binding: PreparedAgentToolBinding, arguments: dict[str, object]) -> str:
     """Explain an explicitly requested but unavailable named worker without opening the shell's schema."""
     if (
-        binding.key.toolkit in SHELL_EXECUTION_TOOL_NAMES
+        binding.key == ToolKey("shell", SHELL_FUNCTION)
         and not {"worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only"}.isdisjoint(arguments)
         and "worker" not in binding.function.parameters.get("properties", {})
     ):

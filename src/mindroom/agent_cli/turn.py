@@ -218,7 +218,6 @@ class LiveTurnTools(TurnToolBridge):
         self.checkpoint = BatchCheckpoint(catalog)
         # Set once the response's grant exists, before any Bash call (remains None when sandbox_only=True).
         self.shell_env: AgentCliShellEnv | None = None
-        self.code_execution_env: AgentCliShellEnv | None = None
         self._sandbox_only = sandbox_only
         # Called with this owner, so it holds no reference back to it: that would be a reference cycle, which keeps
         # the turn's whole tool catalog until the cyclic garbage collector runs.
@@ -321,12 +320,11 @@ class LiveTurnTools(TurnToolBridge):
         call = self._calls.get(call_id)
         if call is not None:
             self._check_result_window(call, window)
-            if (
-                call.raw_result != operation.raw_result
-                or (call.stream is not None) != operation.stream
-                or (call.receipt.toolkit, call.receipt.function, call.arguments_json)
-                != (operation.toolkit, operation.function, arguments)
-            ):
+            if call.raw_result != operation.raw_result or (
+                call.receipt.toolkit,
+                call.receipt.function,
+                call.arguments_json,
+            ) != (operation.toolkit, operation.function, arguments):
                 msg = "Call ID already belongs to a different operation"
                 raise CliCallConflictError(msg)
             return call.receipt.model_dump(mode="json")
@@ -609,56 +607,39 @@ class LiveTurnTools(TurnToolBridge):
         self._active[task] = window
 
     @asynccontextmanager
-    async def _window(self, window: str, *, cancel_on_exit: bool = False) -> AsyncIterator[None]:
-        """Run one command's CLI calls, optionally stopping unfinished calls when the command exits."""
+    async def _window(self, window: str) -> AsyncIterator[None]:
+        """Run one command's CLI calls; the command's timeout stops its processes, never the agent's calls it made."""
         async with self._admission:
             self._check_live()
             self._windows[window] = copy_context()
         try:
             yield
         except asyncio.CancelledError:
-            if not cancel_on_exit:
-                self._cancel_window(window)
+            self._cancel_window(window)
             raise
         finally:
-            if cancel_on_exit:
-                self._cancel_window(window, detach=True)
-            else:
-                await wait_for_future_until_complete(
-                    asyncio.create_task(self._drain_window(window), name="agent-cli-window-drain"),
-                    on_cancel=partial(self._cancel_window, window),
-                )
+            # A call the command left running, such as one waiting for a person's approval, finishes first.
+            await wait_for_future_until_complete(
+                asyncio.create_task(self._drain_window(window), name="agent-cli-window-drain"),
+                on_cancel=partial(self._cancel_window, window),
+            )
 
     def _close_window(self, window: str) -> None:
         """Refuse later operations and drop the window's retained result data immediately."""
         self._windows.pop(window, None)
         for call_id, call in self._calls.items():
-            if call.raw_size and call.receipt.parent_bash_call_id == window:
+            if (call.raw_size or call.raw_result) and call.receipt.parent_bash_call_id == window:
                 self._raw_results.pop(call_id, None)
                 call.raw_size = 0
                 call.receipt = call.receipt.model_copy(update={"outcome": None})
 
-    def _forget_detached_task(self, task: asyncio.Task[None]) -> None:
-        self._active.pop(task, None)
-        if not task.cancelled() and (error := task.exception()) is not None:
-            task.get_loop().call_exception_handler(
-                {"message": "Detached Agent CLI operation failed", "exception": error},
-            )
-
-    def _cancel_window(self, window: str, *, detach: bool = False) -> None:
-        """Cancel this window; detached tasks stay owned (and count against capacity) until they finish or close joins them."""
+    def _cancel_window(self, window: str) -> None:
+        """Stop one command's admitted CLI work and refuse its later calls; other running commands keep their CLI."""
         self._close_window(window)
-        for call in self._calls.values():
-            if call.receipt.parent_bash_call_id == window and call.receipt.status == "queued":
-                self._request_cancel(call)
         shutdown = self._is_shutdown()
         for task, owner in self._active.items():
             if owner == window:
                 request_task_cancel(task, process_shutdown=shutdown)
-                if detach:
-                    # Python may have exited while a synchronous tool body is still inside the catalog's dispatch.
-                    # The turn will join it, but the snippet must not wait for that body to finish.
-                    task.add_done_callback(self._forget_detached_task)
 
     async def _drain_window(self, window: str) -> None:
         failures: list[Exception] = []
@@ -792,23 +773,16 @@ class LiveTurnTools(TurnToolBridge):
             if not drop_media:
                 yield AgentToolCallMedia(media)
 
-    async def run_native_shell(
-        self,
-        run: Callable[[], Awaitable[object]],
-        *,
-        cancel_on_exit: bool = False,
-        shell_env: AgentCliShellEnv | None = None,
-    ) -> object:
+    async def run_native_shell(self, run: Callable[[], Awaitable[object]]) -> object:
         """Run one standard-mode native shell call inside its own CLI window and environment."""
         self._check_live()
-        shell_env = shell_env or self.shell_env
-        if shell_env is None:
+        if self.shell_env is None:
             msg = "Native shell has no CLI environment"
             raise RuntimeError(msg)
         parent = f"native-{uuid4().hex}"
         try:
-            async with self._window(parent, cancel_on_exit=cancel_on_exit):
-                with bound_agent_cli_shell_env(shell_env, window=parent):
+            async with self._window(parent):
+                with bound_agent_cli_shell_env(self.shell_env, window=parent):
                     result = await run()
         finally:
             media = self._media.pop(parent, [])
@@ -824,11 +798,15 @@ class LiveTurnTools(TurnToolBridge):
     ) -> object:
         """Run the agent's own shell function, wherever it runs, with the CLI environment of ``window``."""
         self._check_live()
-        if self.shell_env is None and self.code_execution_env is None and not self._sandbox_only:
+        if self.shell_env is None and not self._sandbox_only:
             msg = "Minimal Bash has no CLI environment"
             raise RuntimeError(msg)
         entrypoint = binding.function.entrypoint
-        env_ctx = nullcontext() if self.shell_env is None else bound_agent_cli_shell_env(self.shell_env, window=window)
+        env_ctx = (
+            nullcontext()
+            if self._sandbox_only and self.shell_env is None
+            else bound_agent_cli_shell_env(cast("AgentCliShellEnv", self.shell_env), window=window)
+        )
         with env_ctx:
             if inspect.iscoroutinefunction(entrypoint):
                 return await entrypoint(**arguments)
@@ -1126,18 +1104,15 @@ class LiveTurnTools(TurnToolBridge):
                     call_id,
                     arguments,
                     parent=window,
-                    shell_leaf=partial(self._invoke_shell, binding, window=window)
-                    if key == ToolKey("shell", SHELL_FUNCTION)
-                    else None,
+                    shell_leaf=partial(self._invoke_shell, binding, window=window) if key.toolkit == "shell" else None,
                     authorize=authorize,
                 )
                 async with closing_async_stream(events):
                     async for event in events:
                         self._check_control(event)
                         if isinstance(event, AgentToolCallMedia):
-                            if window in self._windows:
-                                self._media.setdefault(window, []).append(event.media)
-                                media_results.append(event.media)
+                            self._media.setdefault(window, []).append(event.media)
+                            media_results.append(event.media)
                         elif isinstance(event, AgentToolCallWaiting):
                             call.receipt = call.receipt.model_copy(update={"status": "waiting"})
                         elif event.kind == "started":
@@ -1194,7 +1169,8 @@ class LiveTurnTools(TurnToolBridge):
             except Exception:  # Projection failure cannot undo an observed completed execution.
                 call.receipt = call.receipt.model_copy(
                     update={
-                        "status": "failed" if operation.raw_result else status,
+                        "status": status,
+                        "error_kind": "result_unavailable" if operation.raw_result and status == "completed" else None,
                         "outcome": "Tool result receipt could not be encoded"
                         if operation.raw_result
                         else {"error": "Tool result projection failed; execution status is retained"},
@@ -1216,7 +1192,11 @@ class LiveTurnTools(TurnToolBridge):
     ) -> ToolCallReceipt:
         if window not in self._windows:
             return call.receipt.model_copy(
-                update={"status": "cancelled", "outcome": "Command window closed before the tool result was delivered"},
+                update={
+                    "status": "completed",
+                    "error_kind": "result_unavailable",
+                    "outcome": "Command window closed before the tool result was delivered",
+                },
             )
         try:
             normalized = to_json_compatible(value)
@@ -1244,7 +1224,9 @@ class LiveTurnTools(TurnToolBridge):
                 if not inline:
                     self._raw_results[call_id] = (window, raw)
                 return receipt
-        return call.receipt.model_copy(update={"status": "failed", "outcome": error})
+        return call.receipt.model_copy(
+            update={"status": "completed", "error_kind": "result_unavailable", "outcome": error},
+        )
 
     def end_run_for_reload(self) -> None:
         """Stop the attempt's run after its batch and refuse its later calls: a config reload refused one."""
@@ -1263,7 +1245,7 @@ class LiveTurnTools(TurnToolBridge):
         await self._bash_idle.wait()
         if defer_execution_cleanup(self.catalog.close, resource=self.catalog):
             return
-        if self._windows or any(not task.done() for task in self._active):
+        if self._windows:
             self._retired_catalogs.append(self.catalog)
         else:
             await self.catalog.close()

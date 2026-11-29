@@ -1990,7 +1990,6 @@ def test_only_code_execution_tools_execute_code() -> None:
     """The executes_code flag stays independent of the file_access class."""
     assert {name for name, metadata in _BUILTINS.entries.items() if metadata.executes_code} == {
         "claude_agent",
-        "code_execution",
         "docker",
         "script",
         "shell",

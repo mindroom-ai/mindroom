@@ -1,7 +1,8 @@
 """Python SDK for durable workflows and inline tool calls.
 
 Standard library only, plus the shared script gateway and agent CLI transports.
-MindRoom calls `main(args)`; every SDK call inside it is one saved node of the run.
+In a durable workflow, MindRoom calls `main(args)` and saves the run's nodes.
+In `mindroom-agent python`, tool calls use the current shell window and are not saved as workflow nodes.
 """
 
 from __future__ import annotations
@@ -722,11 +723,14 @@ def shell(
     if isinstance(result, dict) and type(exit_code := result.get("exit_code")) is int and "output" in result:
         return ShellResult(ok=exit_code == 0, exit_code=exit_code, output=str(result["output"]))
     msg = "The shell call did not report a final exit status; it may have started or continued in the background."
+    details = result.get("output") if isinstance(result, dict) else result
+    if isinstance(details, str) and details:
+        msg += "\n" + details.encode(errors="replace")[:_ERROR_BYTES].decode(errors="ignore")
     raise ToolError(msg, kind="indeterminate")
 
 
 def tool(toolkit: str, function: str, /, *, cached: bool = True, **arguments: object) -> object:
-    """Call one of the owner's tools and return its JSON result; raises ToolError when the call fails."""
+    """Call one of the owner's tools and return its JSON result; `cached` only applies to durable workflows."""
     if _durable_mode():
         return _call("tool", {"toolkit": toolkit, "function": function, "arguments": arguments}, cached=cached)
     return _inline_backend().tool(toolkit, function, arguments)

@@ -55,7 +55,6 @@ from mindroom.tools.cartesia import cartesia_tools
 from mindroom.tools.chat_ui import chat_ui_tools
 from mindroom.tools.claude_agent import claude_agent_tools
 from mindroom.tools.clickup import clickup_tools
-from mindroom.tools.code_execution import code_execution_tools
 from mindroom.tools.composio import composio_tools
 from mindroom.tools.config_manager import config_manager_tools
 from mindroom.tools.crawl4ai import crawl4ai_tools

@@ -6,7 +6,7 @@ import json
 import shlex
 from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.agent_cli.shell_contract import CODE_EXECUTION_FUNCTION, SHELL_FUNCTION
+from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.shell.background_scope import current_shell_background_scope
 from mindroom.tool_jobs.control import job_owns_execution
 
@@ -116,8 +116,6 @@ def shell_request_budget_seconds(
     Callers give a job's call no budget, as `shell_call_timeout` gives its command no limit.
     With ``auto_background``, foreground waiting is capped at the default auto-background wait.
     """
-    if (tool_name, function_name) == ("code_execution", CODE_EXECUTION_FUNCTION):
-        return _DEFAULT_RUN_TIMEOUT_SECONDS + _SHELL_REQUEST_GRACE_SECONDS
     if tool_name != "shell" or function_name != SHELL_FUNCTION:
         return 0.0
     raw_timeout = kwargs.get("timeout")

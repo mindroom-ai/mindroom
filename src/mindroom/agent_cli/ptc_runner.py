@@ -1,4 +1,4 @@
-"""Stdlib-only entry point for foreground Python snippets."""
+"""Execute foreground Python with inline MindRoom helpers."""
 
 from __future__ import annotations
 
@@ -8,13 +8,22 @@ import linecache
 import sys
 import traceback
 import types
+from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
+    from io import TextIOWrapper
     from typing import TextIO
 
-_FILENAME = "<run_code>"
+_COMMAND_FILENAME = "<string>"
+_STDIN_FILENAME = "<stdin>"
+_HELP = """usage: mindroom-agent python [-c CODE | - | FILE] [ARG ...]
+
+Run Python with MindRoom tool helpers. With no source argument, read stdin.
+The final expression in -c and stdin modes is printed as JSON or repr.
+"""
 _HELPERS = (
     "tool",
     "shell",
@@ -41,35 +50,29 @@ class _Stdout:
             self.needs_newline = not text.endswith("\n")
         return count
 
+    def writelines(self, lines: Iterable[str]) -> None:
+        for line in lines:
+            self.write(line)
+
     def __getattr__(self, name: str) -> object:
         return getattr(self.stream, name)
 
 
-def _execute(code: str) -> None:
-    # A fresh worker venv does not install MindRoom. Keep its site-packages first, then use
-    # the package that owns this runner, never a package found in the snippet's workspace.
-    package_root = str(Path(__file__).resolve().parents[2])
-    if package_root not in sys.path:
-        sys.path.append(package_root)
-    from mindroom import workflow  # noqa: PLC0415 - bootstrap the trusted package path first.
-
-    sys.path.append(str(Path.cwd()))
-    snippet_module = types.ModuleType("__main__")
-    sys.modules["__main__"] = snippet_module
-    namespace = snippet_module.__dict__
-    namespace.update({name: getattr(workflow, name) for name in _HELPERS})
-    tree = ast.parse(code, filename=_FILENAME, mode="exec")
+def _execute_inline(source: str, filename: str, namespace: dict[str, object]) -> None:
+    tree = cast("ast.Module", compile(source, filename, "exec", ast.PyCF_ONLY_AST, dont_inherit=True))
     last = tree.body[-1] if tree.body else None
     if not isinstance(last, ast.Expr):
-        exec(compile(tree, _FILENAME, "exec"), namespace)  # noqa: S102
+        exec(compile(tree, filename, "exec", dont_inherit=True), namespace)  # noqa: S102
         return
     tree.body.pop()
+    prefix = compile(tree, filename, "exec", dont_inherit=True)
+    expression = compile(ast.Expression(last.value), filename, "eval", dont_inherit=True)
     stdout = sys.stdout
     tracked = _Stdout(stdout)
     sys.stdout = tracked  # type: ignore[invalid-assignment]
     try:
-        exec(compile(tree, _FILENAME, "exec"), namespace)  # noqa: S102
-        value = eval(compile(ast.Expression(last.value), _FILENAME, "eval"), namespace)  # noqa: S307
+        exec(prefix, namespace)  # noqa: S102
+        value = eval(expression, namespace)  # noqa: S307
         if value is not None:
             try:
                 text = json.dumps(value, ensure_ascii=False, allow_nan=False)
@@ -83,27 +86,110 @@ def _execute(code: str) -> None:
             sys.stdout = stdout
 
 
-def main() -> int:
-    """Execute the literal --code argument (including strings starting with a dash)."""
-    if len(sys.argv) != 3 or sys.argv[1] != "--code":
-        sys.stderr.write("Usage: python -u -P ptc_runner.py --code CODE\n")
-        return 2
-    code = sys.argv[2]
-    linecache.cache[_FILENAME] = (len(code), None, code.splitlines(keepends=True), _FILENAME)
+def _execute(source: str | bytes, filename: str, file: Path | None) -> None:
+    from mindroom import workflow  # noqa: PLC0415 - Keep the SDK out of CLI startup and help.
+
+    entry = types.ModuleType("__main__")
+    if file is not None:
+        entry.__file__ = filename
+    entry.__dict__.update({name: getattr(workflow, name) for name in _HELPERS})
+    sys.modules["__main__"] = entry
+    directory = str(file.resolve().parent if file is not None else Path.cwd())
+    if directory not in sys.path:
+        sys.path.append(directory)
+
+    if isinstance(source, str):
+        linecache.cache[filename] = (len(source), None, source.splitlines(keepends=True), filename)
+        _execute_inline(source, filename, entry.__dict__)
+    else:
+        exec(compile(source, filename, "exec", dont_inherit=True), entry.__dict__)  # noqa: S102
+
+
+@contextmanager
+def _line_buffered_output() -> Iterator[None]:
+    stdout = cast("TextIOWrapper", sys.stdout)
+    original = None
+    with suppress(AttributeError, OSError, ValueError):
+        original = stdout.line_buffering
+        stdout.reconfigure(line_buffering=True)
     try:
-        _execute(code)
-    except Exception as exc:
-        frames = [frame for frame in traceback.extract_tb(exc.__traceback__) if frame.filename == _FILENAME]
-        if frames:
-            sys.stderr.write("Traceback (most recent call last):\n")
-            sys.stderr.writelines(traceback.format_list(frames))
-        sys.stderr.writelines(traceback.format_exception_only(exc))
-        sys.stderr.flush()
-        return 1
+        yield
     finally:
-        linecache.cache.pop(_FILENAME, None)
+        for stream in (sys.stdout, sys.stderr):
+            with suppress(AttributeError, OSError, ValueError):
+                stream.flush()
+        if original is not None:
+            with suppress(AttributeError, OSError, ValueError):
+                stdout.reconfigure(line_buffering=original)
+
+
+def _run(source: str | bytes, filename: str, argv: list[str], *, file: Path | None = None) -> int:
+    original_argv, original_path = sys.argv, sys.path
+    original_main = sys.modules.get("__main__")
+    with _line_buffered_output():
+        try:
+            sys.argv, sys.path = argv.copy(), original_path.copy()
+            _execute(source, filename, file)
+        except SystemExit as exc:
+            if exc.code is None:
+                return 0
+            if isinstance(exc.code, int):
+                return int(exc.code)
+            print(exc.code, file=sys.stderr)
+            return 1
+        except Exception as exc:
+            tb = exc.__traceback__
+            while tb is not None and tb.tb_frame.f_globals is globals():
+                tb = tb.tb_next
+            traceback.print_exception(type(exc), exc, tb)
+            return 1
+        finally:
+            if isinstance(source, str):
+                linecache.cache.pop(filename, None)
+            sys.argv, sys.path = original_argv, original_path
+            if original_main is None:
+                sys.modules.pop("__main__", None)
+            else:
+                sys.modules["__main__"] = original_main
     return 0
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+def _input_error(message: str) -> int:
+    print(f"mindroom-agent python: {message}", file=sys.stderr)
+    return 2
+
+
+def _run_stdin(argv: list[str]) -> int:
+    try:
+        source = sys.stdin.read()
+    except (OSError, ValueError) as exc:
+        return _input_error(f"cannot read stdin: {exc}")
+    return _run(source, _STDIN_FILENAME, argv or ["-"])
+
+
+def _run_file(argv: list[str]) -> int:
+    file = Path(argv[0])
+    try:
+        contents = file.read_bytes()
+    except (OSError, ValueError) as exc:
+        return _input_error(f"cannot read file {argv[0]!r}: {exc}")
+    return _run(contents, str(file), argv, file=file)
+
+
+def run_python(argv: list[str]) -> int:
+    """Select the Python source without parsing or rewriting any of its arguments."""
+    if not argv or argv[0] == "-":
+        return _run_stdin(argv)
+
+    mode, *args = argv
+    if mode in {"-h", "--help"}:
+        print(_HELP, end="")
+        return 0
+    if mode == "-c":
+        if not args:
+            return _input_error("-c requires a CODE argument")
+        code, *rest = args
+        return _run(code, _COMMAND_FILENAME, ["-c", *rest])
+    if mode.startswith("-"):
+        return _input_error(f"unknown option {mode!r}; see --help")
+    return _run_file(argv)

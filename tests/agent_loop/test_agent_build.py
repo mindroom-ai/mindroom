@@ -168,6 +168,7 @@ def test_create_agent_builds_the_spec_prompt_and_owners(tmp_path: Path) -> None:
     assert build.surface.output_file_policy.workspace_root == workspace
     assert replace(build.surface, output_file_policy=None) == AgentSurface(
         mode="standard",
+        cli_shell=False,
         context_documents=("You are calm and precise.",),
         context_files=("SOUL.md",),
         knowledge_sources=tuple(source.description for source in knowledge.sources),

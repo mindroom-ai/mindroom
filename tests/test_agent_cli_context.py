@@ -88,14 +88,6 @@ def test_only_the_bootstrap_and_required_context_reach_the_provider(tmp_path: Pa
     assert "lunch" in documents["enrichment"]
 
 
-def test_minimal_roster_and_deferred_tools_do_not_offer_inline_python(tmp_path: Path) -> None:
-    """Minimal agents use Python from Bash, not a nested run_code call."""
-    build = _minimal_build(_runtime_context(tmp_path), tools=("shell", "calculator", "code_execution"))
-    assert "shell" in build.surface.toolkit_names
-    assert "code_execution" not in build.surface.toolkit_names
-    assert "code_execution" not in {entry.name for entry in build.surface.deferred}
-
-
 def test_a_toolkit_s_instructions_are_a_context_document_not_part_of_the_bootstrap(tmp_path: Path) -> None:
     """Minimal mode leaves a toolkit's instructions out of the provider prompt and offers them as a document."""
     build = _minimal_build(_runtime_context(tmp_path), tools=("shell", "chat_ui"))

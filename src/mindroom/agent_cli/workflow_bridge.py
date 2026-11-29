@@ -53,6 +53,12 @@ class CliBackend:
             while (status := receipt.get("status")) not in {"completed", "failed", "cancelled"}:
                 receipt = self.client.receipt(call_id, wait=25)
             if status == "completed":
+                if receipt.get("error_kind") == "result_unavailable":
+                    msg = (
+                        f"Tool call {call_id} completed but its result is unavailable: {receipt.get('outcome')}. "
+                        "Do not retry this call; check its effects instead."
+                    )
+                    raise self._error_type(msg, kind="indeterminate")
                 return self.client.call_result(call_id) if receipt.get("result_ref") else receipt.get("outcome")
         except (AgentCliUnavailableError, ValueError) as exc:
             # Refusing a receipt or result read says nothing about the submitted call's effects.

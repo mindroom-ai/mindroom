@@ -13,7 +13,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.ai import ai_response
 from mindroom.config.resolution import agent_knowledge_base_ids, memory_backend, memory_search, uses_knowledge_graph
 from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.constants import AI_RUN_METADATA_KEY, SHELL_EXECUTION_TOOL_NAMES, resolve_runtime_paths
+from mindroom.constants import AI_RUN_METADATA_KEY, resolve_runtime_paths
 from mindroom.delegation.lifecycle import running_child_run
 from mindroom.entity_resolution import persist_offline_entity_accounts
 from mindroom.llm.request_context import bind_request_headers
@@ -136,11 +136,9 @@ def _agent_problems(config: Config, runtime_paths: RuntimePaths, agent: str) -> 
             problems.append(
                 f"agent {name!r} runs {', '.join(routed)} in a worker; set its worker_tools: [] to run them here",
             )
-        execution_tools = SHELL_EXECUTION_TOOL_NAMES.intersection(agent_tools.tool_names)
-        if execution_tools and not allow_shell:
+        if "shell" in agent_tools.tool_names and not allow_shell:
             problems.append(
-                f"agent {name!r}: {', '.join(sorted(execution_tools))} runs in this process; "
-                "set defaults.allow_shell_without_worker: true",
+                f"agent {name!r}: shell runs in this process; set defaults.allow_shell_without_worker: true",
             )
     return problems
 

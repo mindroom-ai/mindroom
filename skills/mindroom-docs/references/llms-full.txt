@@ -9847,7 +9847,30 @@ Images, audio, and files are handled like ordinary response attachments.
 
 Scripts using `set -e` must handle exit code `3` explicitly.
 After exit code `4`, check the original call ID before retrying, because submitting with a fresh ID may repeat a side effect.
-`workers run` has [exit codes of its own](#run-commands-in-named-workers).
+`python` and `workers run` report the program’s exit status; see [inline Python](#run-inline-python) and [named workers](#run-commands-in-named-workers).
+
+## Run inline Python
+
+Run `mindroom-agent python` inside a minimal-mode Bash command or a standard-mode shell command with CLI access:
+
+```bash
+mindroom-agent python -c 'tool("calculator", "calculate", action="multiply", a=6, b=7)'
+mindroom-agent python - <<'PYTHON'
+[row.get("function", row["toolkit"]) for row in list_tools()]
+PYTHON
+mindroom-agent python report.py --format compact
+```
+
+Use `-c CODE` for a snippet, `-` or no argument to read stdin, or a filename to run a script.
+Arguments after the snippet, `-`, or the filename go to `sys.argv` unchanged.
+Snippets and stdin print a final expression if it is not `None` (as JSON when possible); files print only what the script writes.
+Run `mindroom-agent python --help` for usage.
+[Background scripts](https://docs.mindroom.chat/tools/background-scripts/#calling-agent-tools-from-a-script) already run Python; they use `MindRoomTools` for tool calls. [Durable workflows](https://docs.mindroom.chat/tools/workflows/) import `mindroom.workflow` directly.
+
+The runner pre-binds `mindroom.workflow` helpers: `tool`, `shell`, `foreach`, `parallel`, `list_tools`, `search_tools`, and `describe_tool`, plus their result and error types.
+`tool` returns structured data for Python to filter without sending the full result to the model. `shell` also returns the command’s exit code, including non-zero exits.
+Raw results are limited to 8 MiB per call and 32 MiB retained per turn. They are readable only by the shell window that requested them and are discarded when that window closes.
+If a tool runs but its result cannot be delivered, the SDK reports an indeterminate result with the call ID. Do not retry blindly.
 
 ## Run commands in named workers
 

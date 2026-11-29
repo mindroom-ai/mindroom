@@ -32,7 +32,7 @@ def _number(value: str) -> float:
 
 
 def read_json(payload: str | bytes, *, max_bytes: int = MAX_ENVELOPE_BYTES) -> object:
-    """Decode strict JSON without duplicate keys or overflowing floats."""
+    """Decode byte-bounded strict JSON without duplicate keys or overflowing floats."""
     try:
         raw = payload.encode("utf-8") if isinstance(payload, str) else payload
         if len(raw) > max_bytes:
@@ -44,5 +44,6 @@ def read_json(payload: str | bytes, *, max_bytes: int = MAX_ENVELOPE_BYTES) -> o
             parse_float=_number,
         )
     except (ValueError, UnicodeError, RecursionError) as exc:
-        msg = "Agent CLI payload must be strict JSON within 64 KiB"
+        limit = "64 KiB" if max_bytes == MAX_ENVELOPE_BYTES else f"{max_bytes:,} bytes"
+        msg = f"Agent CLI payload must be strict JSON within {limit}"
         raise ValueError(msg) from exc

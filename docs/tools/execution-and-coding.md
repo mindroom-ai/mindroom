@@ -14,7 +14,6 @@ Use these tools to inspect and edit files, run shell commands or Python, manage 
 ## Tools On This Page
 
 - [`filesystem`] - Line-numbered reads, precise edits, writes, grep, file discovery, directory listing, and opt-in deletes; `file` and `coding` are other names for it.
-- [`code_execution`](#code_execution) - Run short Python snippets and combine the agent’s tools in code.
 - [`shell`] - Shell commands with time limits, environment passthrough, and PATH prepends.
 - [`terminal`] - Persistent terminals beside the agent's shell commands, which people in the room can watch and type in when the agent's config allows it.
 - [`temporary_secrets`] - Ask the user for a password, token, or code that the agent's shell commands receive and the agent never sees.
@@ -33,7 +32,7 @@ None of these tools needs credentials or dashboard setup; `docker` needs Docker 
 
 ### Where these tools run
 
-`filesystem`, `shell`, `code_execution`, and `docker` run in a worker by default when a worker backend or sandbox proxy is configured, and `reasoning` always runs in the primary process.
+`filesystem`, `shell` and `docker` run in a worker by default when a worker backend or sandbox proxy is configured, and `reasoning` always runs in the primary process.
 Whether the other tools here also run in a worker depends on the [execution mode](../deployment/sandbox-proxy.md#execution-modes).
 Change this with `defaults.worker_tools` or `agents.<name>.worker_tools`, as described in [Worker Routing](../deployment/sandbox-proxy.md#worker-routing).
 `worker_scope` decides how worker runtimes are shared between agents and users; see [Worker scopes](../deployment/sandbox-proxy.md#worker-scopes).
@@ -336,14 +335,6 @@ export NPM_CONFIG_CACHE="$PWD/.cache/npm"
 export PATH="$PWD/.local/bin:$PATH"
 EOF
 ```
-
-## [`code_execution`]
-
-Add `code_execution` to an agent’s `tools` to offer `run_code(code=...)`. Snippets run in the agent workspace in the foreground (60 seconds by default, 120 seconds maximum). Use `print()` for captured stdout returned when the call ends; the value of the last expression is printed automatically if it is not `None`. Use `mindroom_output_path` to save full stdout and stderr, or omit it to get the last `tail` lines and automatic spill files for large output.
-
-In a standard Matrix turn with a reachable MindRoom API, Python can use `tool(toolkit, function, **arguments)`, `shell(command)`, `foreach(items, fn)`, and `parallel(fns)`. `list_tools()`, `search_tools(query)`, and `describe_tool(toolkit, function)` show the available tools and schemas. These helpers can also be imported from `mindroom.workflow`. Calls use the agent’s own permitted tools; approval-gated tools and subagent controls stay in the conversation. The bridge caps each tool request envelope at 64 KiB (including arguments) and keeps at most 1,024 call receipts per response. A structured tool result that exceeds the 8 MiB per-call or 32 MiB live turn limit fails rather than returning a preview.
-
-A snippet is not sandboxed by Python itself. Like `shell`, this tool defaults to worker placement and refuses primary-process execution unless `defaults.allow_shell_without_worker` allows it. Isolated sandbox workers have no tool bridge. Use [`workflow`](workflows.md) for durable work, background execution, or calls to `agent()`, `spawn()`, and `ask_user()`.
 
 ## [`terminal`]
 

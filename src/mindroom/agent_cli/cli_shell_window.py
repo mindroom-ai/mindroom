@@ -7,16 +7,20 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_cli.lifetime import current_cli_lifetime
-from mindroom.agent_cli.shell_contract import CODE_EXECUTION_FUNCTION, SHELL_FUNCTION
+from mindroom.agent_cli.shell_access import minimal_shell_problems
+from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_active
 from mindroom.tool_system.tool_function import CONFIRMATION_GATES
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
+    from mindroom.tool_system.tool_function import AdaptedToolkit
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-__all__ = ["STANDARD_CLI_NOTE", "wrap_native_shell_window"]
+__all__ = ["STANDARD_CLI_NOTE", "standard_cli_eligible", "wrap_native_shell_window"]
 
 STANDARD_CLI_NOTE = (
     "Inside shell commands, `mindroom-agent` calls your other tools by name, so one script can combine many calls; "
@@ -24,53 +28,47 @@ STANDARD_CLI_NOTE = (
 )
 
 
-def _window_toolkit(function: ToolFunction) -> str | None:
-    key = function.registered_toolkit, function.name
-    # A shell job asks for approval before the command begins; a paused provider call resumes without this grant.
-    if key == ("shell", SHELL_FUNCTION) and function.gate not in CONFIRMATION_GATES:
-        return "shell"
-    if key == ("code_execution", CODE_EXECUTION_FUNCTION) and function.gate is None:
-        return "code_execution"
+def standard_cli_eligible(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    agent_name: str,
+    execution_identity: ToolExecutionIdentity | None,
+) -> bool:
+    """Return whether this standard agent's shell can reach MindRoom's CLI routes in a Matrix conversation."""
+    return (
+        execution_identity is not None
+        and execution_identity.channel == "matrix"
+        and not minimal_shell_problems(config, runtime_paths, agent_name)
+    )
+
+
+def wrap_native_shell_window(toolkits: Sequence[AdaptedToolkit]) -> tuple[AdaptedToolkit, ...] | None:
+    """Return ``toolkits`` with the native `run_shell_command` running inside its own CLI window; None without one.
+
+    ``toolkits`` are a run's, which offer each function name once; only the shell tool's own command is windowed,
+    whether the agent lists `shell` or a preset brings it in.
+    """
+    for index, toolkit in enumerate(toolkits):
+        for position, function in enumerate(toolkit.functions):
+            if function.name != SHELL_FUNCTION:
+                continue
+            # An approved command resumes in a later run without this response's CLI, like a minimal subagent's.
+            if function.registered_toolkit != "shell" or function.gate in CONFIRMATION_GATES:
+                return None
+            functions = list(toolkit.functions)
+            functions[position] = replace(function, entrypoint=_windowed(function.entrypoint))
+            return (*toolkits[:index], replace(toolkit, functions=tuple(functions)), *toolkits[index + 1 :])
     return None
 
 
-def wrap_native_shell_window(
-    toolkits: Sequence[AdaptedToolkit],
-    *,
-    reachable: frozenset[str],
-) -> tuple[tuple[AdaptedToolkit, ...], frozenset[str]]:
-    """Bind each reachable, ungated execution function, returning the toolkits actually windowed."""
-    windowed = set()
-    adapted = []
-    for toolkit in toolkits:
-        functions = []
-        for function in toolkit.functions:
-            name = _window_toolkit(function)
-            if name is not None and name in reachable:
-                windowed.add(name)
-                functions.append(
-                    replace(function, entrypoint=_windowed(function.entrypoint, inline=name == "code_execution")),
-                )
-            else:
-                functions.append(function)
-        adapted.append(replace(toolkit, functions=tuple(functions)))
-    return tuple(adapted), frozenset(windowed)
-
-
-def _windowed(original: Callable[..., Any], *, inline: bool) -> Callable[..., Any]:
+def _windowed(original: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(original)
     async def windowed(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         lifetime = current_cli_lifetime()
         owner = lifetime.owner if lifetime is not None else None
         # Nested CLI shell calls already run inside their parent's window.
-        if owner is not None and not cli_dispatch_active():
-            shell_env = owner.code_execution_env if inline else owner.shell_env
-            if shell_env is not None:
-                return await owner.run_native_shell(
-                    functools.partial(original, *args, **kwargs),
-                    cancel_on_exit=inline,
-                    shell_env=shell_env,
-                )
-        return await original(*args, **kwargs)
+        if owner is None or owner.shell_env is None or cli_dispatch_active():
+            return await original(*args, **kwargs)
+        return await owner.run_native_shell(functools.partial(original, *args, **kwargs))
 
     return windowed
