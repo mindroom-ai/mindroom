@@ -25,6 +25,7 @@ from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
+from mindroom.mid_turn import MidTurnMode
 from mindroom.thread_utils import AgentResponseDecision
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_record import TurnRecord
@@ -1265,6 +1266,7 @@ class TestRouterSkipsSingleAgent:
             "media_events": None,
             "handled_turn": None,
             "prompt_is_structured": False,
+            "mid_turn_mode": MidTurnMode.AUTO,
         }
 
         # Verify it didn't log about skipping

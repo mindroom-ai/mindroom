@@ -1180,7 +1180,7 @@ VOICE_RAW_AUDIO_FALLBACK_KEY = "com.mindroom.voice_raw_audio_fallback"
 VOICE_TRANSCRIPT_KEY = "com.mindroom.voice_transcript"
 ATTACHMENT_IDS_KEY = "com.mindroom.attachment_ids"
 AI_RUN_METADATA_KEY = "io.mindroom.ai_run"
-# Configured agent names on a managed account's team reply.
+# Agent names on a managed account's ad hoc team reply.
 TEAM_MEMBERS_CONTENT_KEY = "io.mindroom.team_members"
 MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY = "matrix_turn_discovery_event_ids"
 MATRIX_EVENT_ID_METADATA_KEY = "matrix_event_id"

@@ -207,42 +207,43 @@ def mentions_another_participant(
 
 
 def _local_thread_history(
-    thread_history: Sequence[ResolvedVisibleMessage],
+    history: Iterable[ResolvedVisibleMessage],
     room_id: str | None,
-) -> Sequence[ResolvedVisibleMessage]:
-    """Exclude foreign cross-room fork prefix rows while keeping same-room messages and same-room forks."""
-    if room_id is None:
-        return thread_history
-    return [msg for msg in thread_history if msg.room_id is None or msg.room_id == room_id]
-
-
-def _is_agent_participation_message(msg: ResolvedVisibleMessage) -> bool:
-    content = msg.content
-    return not (
-        source_kind_from_content(content) == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
-        or content.get(VOICE_TRANSCRIPT_KEY)
-        or content.get(VISIBLE_ROUTER_VOICE_ECHO_KEY)
-        or any(
-            key in content
-            for key in (THREAD_SUMMARY_CONTENT_KEY, TODO_POKE_CONTENT_KEY, *NON_TURN_META_NOTICE_CONTENT_KEYS)
-        )
-    )
+) -> Iterator[ResolvedVisibleMessage]:
+    """Exclude only foreign cross-room fork prefix rows."""
+    return (msg for msg in history if room_id is None or msg.room_id in (None, room_id))
 
 
 def thread_participation_messages(
-    history: Sequence[ResolvedVisibleMessage],
-    room_id: str | None,
-) -> Iterator[ResolvedVisibleMessage]:
-    """Yield local conversation messages, not relays or runtime notices."""
-    return (msg for msg in _local_thread_history(history, room_id) if _is_agent_participation_message(msg))
-
-
-def thread_reply_team_members(msg: ResolvedVisibleMessage, config: Config) -> tuple[str, ...]:
-    """Read configured team members from a reply whose sender the caller has already verified as managed."""
-    members = msg.content.get(TEAM_MEMBERS_CONTENT_KEY)
-    if not isinstance(members, list) or not all(isinstance(name, str) for name in members):
-        return ()
-    return tuple(dict.fromkeys(name for name in members if name in config.agents))
+    history: Iterable[ResolvedVisibleMessage],
+    config: Config,
+    registry: EntityIdentityRegistry,
+    *,
+    room_id: str | None = None,
+) -> Iterator[tuple[ResolvedVisibleMessage, str | None, tuple[str, ...] | None]]:
+    """Yield local conversation messages with their managed sender and, only for ad hoc replies, member names."""
+    for msg in _local_thread_history(history, room_id):
+        sender = registry.current_entity_name_for_user_id(msg.sender, include_router=True)
+        if sender is None:
+            yield msg, None, None
+            continue
+        # Only a managed sender can mark a message as runtime bookkeeping or an ad hoc team reply.
+        content = msg.content
+        if (
+            source_kind_from_content(content) == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+            or content.get(VOICE_TRANSCRIPT_KEY)
+            or content.get(VISIBLE_ROUTER_VOICE_ECHO_KEY)
+            or any(
+                key in content
+                for key in (THREAD_SUMMARY_CONTENT_KEY, TODO_POKE_CONTENT_KEY, *NON_TURN_META_NOTICE_CONTENT_KEYS)
+            )
+        ):
+            continue
+        members = content.get(TEAM_MEMBERS_CONTENT_KEY)
+        team = None
+        if sender not in config.teams and isinstance(members, list) and all(isinstance(name, str) for name in members):
+            team = tuple(dict.fromkeys(name for name in members if name in config.agents))
+        yield msg, sender, team
 
 
 def get_agents_in_thread(
@@ -255,15 +256,12 @@ def get_agents_in_thread(
     """Return local participating agents and teams in order of first participation, excluding the owner account."""
     registry = entity_identity_registry(config, runtime_paths)
     names: dict[str, None] = {}
-    for msg in thread_participation_messages(thread_history, room_id):
-        sender = registry.current_entity_name_for_user_id(msg.sender)
-        if sender is None:
-            continue
-        if sender != ROUTER_AGENT_NAME:
+    for _, sender, members in thread_participation_messages(thread_history, config, registry, room_id=room_id):
+        if sender is not None and sender != ROUTER_AGENT_NAME:
             names.setdefault(sender)
-        for member in thread_reply_team_members(msg, config):
+        for member in members or ():
             names.setdefault(member)
-    return [registry.current_ids[name] for name in names if name in registry.current_ids]
+    return [registry.current_id(name) for name in names]
 
 
 def get_last_thread_responder(
@@ -273,19 +271,23 @@ def get_last_thread_responder(
     *,
     room_id: str | None = None,
     eligible_agent_names: Collection[str] | None = None,
-) -> str | None:
-    """Return the most recent eligible local responder, including a team where multiple members may still reply."""
+) -> str | tuple[str, ...] | None:
+    """Return the last eligible local solo responder or the exact shared members of the last ad hoc team."""
     registry = entity_identity_registry(config, runtime_paths)
     eligible = registry.current_ids if eligible_agent_names is None else eligible_agent_names
-    for msg in reversed(_local_thread_history(thread_history, room_id)):
-        if not _is_agent_participation_message(msg):
+    for _, sender, members in thread_participation_messages(
+        reversed(thread_history),
+        config,
+        registry,
+        room_id=room_id,
+    ):
+        if sender is None or sender == ROUTER_AGENT_NAME:
             continue
-        sender = registry.current_entity_name_for_user_id(msg.sender, include_router=False)
-        if sender is None:
-            continue
-        members = [name for name in thread_reply_team_members(msg, config) if name in eligible]
-        if members:
-            return "team" if len(members) > 1 else members[0]
+        eligible_members = tuple(
+            name for name in members or () if name in eligible and config.agents[name].private is None
+        )
+        if eligible_members:
+            return eligible_members if len(eligible_members) > 1 else eligible_members[0]
         if sender in eligible:
             return sender
     return None
@@ -320,13 +322,8 @@ def has_multiple_non_agent_users_in_thread(
     senders, and classifying one is far costlier than reading a message.
     """
     non_agent_senders: set[str] = set()
-    senders = dict.fromkeys(
-        [
-            current_sender_id,
-            *(msg.sender for msg in _local_thread_history(thread_history, room_id)),
-        ],
-    )
-    for sender in senders:
+    local_senders = (msg.sender for msg in _local_thread_history(thread_history, room_id))
+    for sender in dict.fromkeys((current_sender_id, *local_senders)):
         if sender and is_human_requester_id(sender, config, runtime_paths):
             non_agent_senders.add(resolve_human_requester_alias(sender, config, runtime_paths))
             if len(non_agent_senders) > 1:

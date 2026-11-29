@@ -56,6 +56,7 @@ from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
+from mindroom.mid_turn import MidTurnMode
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.response_payload_preparation import DispatchPayloadInputs, ResponsePayloadPreparer
 from mindroom.response_runner import ResponseRunner
@@ -953,8 +954,10 @@ class TestAgentBot(AgentBotTestBase):
             media_events: list[object] | None = None,
             handled_turn: TurnRecord | None = None,
             prompt_is_structured: bool = False,  # noqa: ARG001
+            mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
         ) -> None:
             assert message is None
+            assert mid_turn_mode is MidTurnMode.AUTO
             assert requester_user_id == "@user:localhost"
             assert extra_content is None
             assert media_events is None

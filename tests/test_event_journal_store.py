@@ -4198,6 +4198,27 @@ class TestInteractiveQuestionClaims:
         selection_rows = await _interactive_selection_rows(journal_store)
         assert [row["source_event_id"] for row in selection_rows] == ["$answer"]
 
+    async def test_text_prompt_read_matches_the_oldest_and_honors_a_frozen_selection(
+        self,
+        alice: PrincipalStore,
+        journal_store: EventJournalStore,
+    ) -> None:
+        """A steward must not check options beyond the oldest prompt or lose a frozen answer after an edit."""
+        await admit(alice, "$turn")
+        await _activate_interactive_question(alice, "$first", options={"2": "two"}, ts=1_000)
+        await _activate_interactive_question(alice, "$second", ts=2_000)
+        check = journal_store.has_open_interactive_text_prompt
+
+        assert not await check(room_id=ROOM, thread_id="$thread", selection_key="1", source_event_id="$answer")
+        assert not await check(room_id=ROOM, thread_id="$other", selection_key="2", source_event_id="$answer")
+        assert await check(room_id=ROOM, thread_id="$thread", selection_key="2", source_event_id="$answer")
+
+        await admit(alice, "$answer", thread_id="$thread", content=text("2"), ts=2_500)
+        await _activate_interactive_question(alice, "$first", revision_event_id="$edited", options={"1": "one"})
+
+        assert not await check(room_id=ROOM, thread_id="$thread", selection_key="2", source_event_id="$other")
+        assert await check(room_id=ROOM, thread_id="$thread", selection_key="2", source_event_id="$answer")
+
     async def test_room_level_text_claim_matches_a_room_level_question(
         self,
         alice: PrincipalStore,

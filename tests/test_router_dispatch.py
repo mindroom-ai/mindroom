@@ -28,6 +28,7 @@ from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
+from mindroom.mid_turn import MidTurnMode
 from mindroom.router.relay import execute_router_relay
 from mindroom.routing_judgment import ResponderSelection
 from mindroom.teams.formation import TeamResolution
@@ -189,6 +190,7 @@ class TestAgentBot(AgentBotTestBase):
             media_events=[event],
             handled_turn=None,
             prompt_is_structured=False,
+            mid_turn_mode=MidTurnMode.AUTO,
         )
 
     @pytest.mark.asyncio

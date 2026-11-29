@@ -106,12 +106,13 @@ from mindroom.inbound_turn_normalizer import (
     _VoiceNormalizationResult,
 )
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
+from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content
 from mindroom.journal_dispatch import JournalCallbacks, JournalDispatcher, _route_as_message
 from mindroom.llm.messages import Message
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import build_edit_event_content
 from mindroom.matrix.conversation_reads import ConversationReader  # noqa: TC001
-from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.large_messages import prepare_large_message
 from mindroom.matrix.media import carried_media_content
 from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
@@ -6852,6 +6853,73 @@ async def test_numeric_interactive_selection_defers_to_tool_approval_continuatio
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("already_answered", [False, True], ids=["open", "owner-finished"])
+async def test_steward_does_not_route_another_bots_numeric_selection(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    *,
+    already_answered: bool,
+) -> None:
+    """A two-agent thread's steward leaves a matching digit to the bot that asked the question."""
+    config = _two_agent_config(tmp_path)
+    room = _room_with_members(config, "general", "research")
+    bot_a_id = _entity_user_id(config, "general")
+    bot_b_id = _entity_user_id(config, "research")
+    root = _text_event("Help me choose", event_id=_THREAD_ROOT)
+    question = _text_event(
+        "Which option?",
+        sender=bot_a_id,
+        event_id="$question:localhost",
+        thread_id=_THREAD_ROOT,
+    )
+    prompt = InteractivePrompt("general", question.body, {"1": "one"}, {"1": "One"}, root.event_id)
+    question.source["content"].update(interactive_prompt_content(prompt))
+    history = thread_history_result(
+        [
+            make_visible_message(body=root.body, event_id=root.event_id),
+            make_visible_message(sender=bot_a_id, body=question.body, event_id=question.event_id),
+            make_visible_message(sender=bot_b_id, body="Both choices have tradeoffs", timestamp=1_000_001),
+        ],
+        is_full_history=True,
+    )
+    owner = _build_harness(config, tmp_path / "owner", agent_name="general", thread_history=history)
+    steward = _build_harness(config, tmp_path / "steward", agent_name="research", thread_history=history)
+    assert isinstance(steward.runtime.orchestrator, ReadyRuntime)
+    steward.runtime.orchestrator.steward = "research"
+    steward.runtime.orchestrator.journal_store = journal_store
+    principal = journal_store.principal(journal_principal_id("general", bot_a_id))
+    _replace_harness_deps(owner, interactive_questions=principal)
+    _replace_harness_deps(
+        steward,
+        interactive_questions=journal_store.principal(journal_principal_id("research", bot_b_id)),
+    )
+    for event in (root, question):
+        await principal.admit(
+            _inbound_event(room.room_id, event, EventKind.MESSAGE, EventClass.CONTEXT_ONLY),
+            _projected_event(room.room_id, event, EventKind.MESSAGE, self_sender=bot_a_id),
+        )
+
+    answer = _text_event("1", thread_id=_THREAD_ROOT, origin_server_ts=1_000_002)
+
+    async def answer_on_owner() -> None:
+        await principal.admit(_inbound_event(room.room_id, answer, EventKind.MESSAGE, EventClass.ACTIONABLE))
+        await owner.deliver(room, answer)
+        await principal.settle(answer.event_id)
+        [request] = owner.runner.requests
+        assert request.response_envelope.target.reply_to_event_id == question.event_id
+
+    if already_answered:
+        await answer_on_owner()
+    await steward.deliver(room, answer)
+    assert steward.policy.plan_turn_calls == 1
+    assert steward.ignored_dispatch_sources == [(answer.event_id,)]
+    assert steward.gateway.routes == []
+    assert steward.runner.requests == []
+    if not already_answered:
+        await answer_on_owner()
+
+
+@pytest.mark.asyncio
 async def test_interactive_selection_replay_adopts_durable_ack(config: Config, tmp_path: Path) -> None:
     """A retry after visible delivery reuses the first acknowledgement's durable row."""
     harness = _build_harness(config, tmp_path)
@@ -9196,6 +9264,44 @@ async def test_a_steward_routes_the_prompt_it_read(tmp_path: Path, monkeypatch: 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [MidTurnMode.QUEUE, MidTurnMode.STEER, MidTurnMode.AUTO])
+async def test_route_carries_the_prepared_batch_mid_turn_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: MidTurnMode,
+) -> None:
+    """A remote responder sees the batch's merged Queue/Steer mode, not just its last message's mode."""
+    config = _two_agent_config(tmp_path)
+    room = _room_with_members(config, ROUTER_AGENT_NAME, "general", "research")
+    steward = _build_harness(config, tmp_path / "steward", agent_name=ROUTER_AGENT_NAME)
+    monkeypatch.setattr(
+        "mindroom.router.relay.suggest_responder_for_message",
+        AsyncMock(return_value=ResponderSelection("general")),
+    )
+    first = _text_event("Check this", event_id="$first:localhost", thread_id=_THREAD_ROOT)
+    last = _text_event("and that", event_id="$last:localhost", thread_id=_THREAD_ROOT, origin_server_ts=1_000_001)
+    first.source["content"][constants.MID_TURN_MODE_KEY] = mode.value
+    last.source["content"][constants.MID_TURN_MODE_KEY] = MidTurnMode.QUEUE.value
+    turn = build_prepared_turn(
+        requester_coalescing_key(room.room_id, _THREAD_ROOT, _SENDER),
+        [make_pending_event(event, room, source_kind=MESSAGE_SOURCE_KIND) for event in (first, last)],
+        queues_other_run=nothing_else_queued,
+    )
+    await steward.dispatcher.handle_prepared_turn(turn)
+    [content] = steward.gateway.routes
+    assert content[constants.ROUTE_EVENT_TYPE]["event_ids"] == [first.event_id, last.event_id]
+    expected_marker = mode.value if mode is not MidTurnMode.AUTO else None
+    assert content.get(constants.MID_TURN_MODE_KEY) == expected_marker
+    route = _route_as_delivered(config, content, steward=ROUTER_AGENT_NAME)
+    assert route.source["content"].get(constants.MID_TURN_MODE_KEY) == expected_marker
+
+    responder = _build_harness(config, tmp_path / "responder")
+    await responder.deliver(room, route)
+    [request] = responder.runner.requests
+    assert request.mid_turn_mode is mode
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("msgtype", ["m.image", "m.file"])
 async def test_an_upload_with_a_long_caption_is_routed_and_answered_whole(
     tmp_path: Path,
@@ -9700,7 +9806,14 @@ async def test_steward_routes_only_participants_and_answers_or_relays_with_exact
 
 @pytest.mark.parametrize(
     "members",
-    [None, [""], ["@ops:localhost", 123], ["@ops:localhost"] * 2, ["@ops:localhost", "bad"]],
+    [
+        None,
+        [""],
+        ["@ops:localhost", 123],
+        ["@ops:localhost"] * 2,
+        ["@ops:localhost", "bad"],
+        ["@ops:localhost", "@fin:localhost"],
+    ],
 )
 def test_team_route_rejects_malformed_members(config: Config, members: object) -> None:
     """Malformed team mentions never normalize to a valid hidden route."""

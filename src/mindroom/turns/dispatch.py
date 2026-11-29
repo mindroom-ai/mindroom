@@ -816,6 +816,7 @@ class TurnDispatcher:
                 if ids in ((), (turn.event.event_id,), (route_event.event_id,))
                 else prepared.handled_turn,
                 prompt_is_structured=turn.current_prompt_is_structured,
+                mid_turn_mode=prepared.dispatch.mid_turn_mode,
             )
 
     async def _has_newer_unresponded_in_thread(
@@ -1083,6 +1084,8 @@ class TurnDispatcher:
             current_prompt_is_structured=turn.current_prompt_is_structured,
             stopped_reply=turn.stopped_reply,
             mid_turn_mode=turn.mid_turn_mode,
+            routed_team=bool(facts.routed_event_ids) and ROUTE_TEAM_OWNER_KEY in event.source,
+            source_thread_id=EventInfo.from_event(event.source).thread_id,
             scheduled_history_budget=_scheduled_history_budget_for_dispatch(event, origin.intent),
             scheduled_model=_scheduled_model_for_dispatch(event, origin.intent),
         )

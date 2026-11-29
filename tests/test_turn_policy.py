@@ -17,11 +17,11 @@ import pytest
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.config.access import ResponderAccessConfig
-from mindroom.config.agent import AgentConfig
+from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import RouterConfig
 from mindroom.config.participation import ParticipationConfig
-from mindroom.constants import ROUTER_AGENT_NAME, SKIP_MENTIONS_KEY
+from mindroom.constants import ROUTER_AGENT_NAME, SKIP_MENTIONS_KEY, TEAM_MEMBERS_CONTENT_KEY
 from mindroom.conversation_resolver import MessageContext
 from mindroom.custom_tools.thread_move import _plan_thread_copy
 from mindroom.dispatch_source import ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND
@@ -29,9 +29,9 @@ from mindroom.entity_resolution import entity_identity_registry
 from mindroom.logging_config import get_logger
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.message_target import MessageTarget
-from mindroom.teams.formation import TeamIntent
+from mindroom.teams.formation import TeamIntent, TeamMemberStatus, TeamOutcome
 from mindroom.teams.spec import TeamMode
-from mindroom.thread_utils import history_mentioned_user_ids
+from mindroom.thread_utils import get_agents_in_thread, get_last_thread_responder, history_mentioned_user_ids
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import PreparedDispatch, TurnPolicy
 from tests.access_schema_support import refresh_memberships, with_responder_access
@@ -340,6 +340,58 @@ async def test_thread_continuation_by_sole_thread_agent_responds(config: Config)
 
     assert plan.kind == "respond"
     assert plan.response_action.kind == "individual"
+
+
+@pytest.mark.asyncio
+async def test_configured_team_continues_its_own_thread(config: Config) -> None:
+    """A configured team's earlier reply counts only as itself, even with old member metadata."""
+    paths = runtime_paths_for(config)
+    config.teams["dev_team"] = TeamConfig(display_name="Dev Team", role="Develop", agents=["general", "research"])
+    config = bind_runtime_paths(config, paths)
+    team_id = _entity_id(config, "dev_team")
+    room = _room_with_members(_SENDER, team_id.full_id, *(_entity_id(config, name).full_id for name in config.agents))
+    history = [
+        make_visible_message(sender=_SENDER, body="Compare the sketches"),
+        make_visible_message(
+            sender=team_id.full_id,
+            body="Here is our comparison",
+            content={TEAM_MEMBERS_CONTENT_KEY: ["general", "research"]},
+        ),
+    ]
+    assert get_agents_in_thread(history, config, paths) == [team_id]
+    assert get_last_thread_responder(history, config, paths) == "dev_team"
+
+    context = _context(thread_id="$thread:localhost", thread_history=history)
+    for name in ("dev_team", "general", "research", ROUTER_AGENT_NAME):
+        policy = _policy_for(config, name)
+        plan = await _plan(policy, room, _dispatch(context, agent_name=name))
+        if name == "dev_team":
+            assert plan.kind == "respond"
+            assert policy.effective_response_action(plan.response_action).kind == "team"
+        else:
+            assert plan.kind == "ignore"
+
+
+@pytest.mark.asyncio
+async def test_routed_team_cannot_enlist_a_private_agent(config: Config) -> None:
+    """Inference cannot enlist a private responder, either at selection or when a route arrives."""
+    config.agents["research"].private = AgentPrivateConfig(per="user")
+    shared, private = (_entity_id(config, name) for name in ("general", "research"))
+    members = [shared, private]
+    policy = _policy_for(config, "general")
+    resolution = policy.resolve_routed_team(members, members)
+    assert resolution.outcome is TeamOutcome.REJECT
+    assert resolution.eligible_members == [shared]
+    assert resolution.member_statuses[1].status is TeamMemberStatus.UNSUPPORTED_FOR_TEAM
+
+    room = _room_with_members(_SENDER, shared.full_id, private.full_id)
+    context = _context(mentioned=members, am_i_mentioned=True, thread_id="$thread:localhost")
+    explicit = _dispatch(context, agent_name="general")
+    explicit_plan = await _plan(policy, room, explicit)
+    assert explicit_plan.response_action.kind == "team"
+    routed_plan = await _plan(policy, room, replace(explicit, routed_team=True))
+    assert routed_plan.response_action.kind == "reject"
+    assert routed_plan.response_action.form_team.eligible_members == [shared]
 
 
 @pytest.mark.asyncio

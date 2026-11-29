@@ -26,6 +26,7 @@ import nio
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
     AUTOMATION_ORIGIN_KEY,
+    MID_TURN_MODE_KEY,
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
@@ -518,6 +519,7 @@ _ROUTE_CONTEXT_KEYS = (
     ROUTE_PROMPT_STRUCTURED_KEY,
     ROUTE_REVISION_KEY,
     ROUTE_TOO_LARGE_KEY,
+    MID_TURN_MODE_KEY,
 )
 
 
@@ -586,8 +588,9 @@ def _route_as_message(event: nio.UnknownEvent) -> nio.RoomMessageFormatted:
         or len(entities) < 2
         or not all(isinstance(member, str) and try_parse_historical_matrix_user_id(member) for member in entities)
         or len(set(entities)) != len(entities)
+        or entity not in entities
     ):
-        msg = "Route team members must be distinct Matrix user IDs"
+        msg = "Route team members must be distinct Matrix user IDs and include its responder"
         raise TypeError(msg)
     voice_transcripts = content.get(ROUTE_VOICE_TRANSCRIPTS_KEY, {})
     if not isinstance(voice_transcripts, dict) or not all(

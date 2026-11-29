@@ -239,6 +239,6 @@ def test_participation_and_last_responder_use_only_real_managed_replies(tmp_path
         ),
     ]
     assert get_agents_in_thread(history, config, paths) == [ids["ops"], ids["fin"]]
-    assert get_last_thread_responder(history, config, paths) == "team"
+    assert get_last_thread_responder(history, config, paths) == ("ops", "fin")
     assert get_last_thread_responder(history, config, paths, eligible_agent_names={"fin"}) == "fin"
     assert get_last_thread_responder(history, config, paths, eligible_agent_names={"maya"}) is None

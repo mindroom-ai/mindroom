@@ -11,6 +11,7 @@ from mindroom.attachments.storage import parse_attachment_ids_from_event_source
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
     AUTOMATION_ORIGIN_KEY,
+    MID_TURN_MODE_KEY,
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
@@ -37,6 +38,7 @@ from mindroom.logging_config import bound_log_context
 from mindroom.matrix.media import is_matrix_media_dispatch_event
 from mindroom.matrix.message_content import MXC_TEXT_MAX_BYTES
 from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
+from mindroom.mid_turn import MidTurnMode
 from mindroom.routing import suggest_responder_for_message
 from mindroom.routing_judgment import ResponderSelection, judge_thread_responder
 from mindroom.teams.formation import TeamOutcome
@@ -191,8 +193,10 @@ def _selected_team(
     registry = entity_identity_registry(deps.runtime.config, deps.runtime_paths)
     members = [registry.current_id(name) for name in member_names]
     team = deps.turn_policy.resolve_routed_team(members, responder_pool)
+    if team.outcome is not TeamOutcome.TEAM:
+        return None
     owner = deps.turn_policy.response_owner_for_team_resolution(team, responder_pool)
-    if team.outcome is not TeamOutcome.TEAM or owner is None:
+    if owner is None:
         return None
     return registry.entity_name_or_username(owner), ResponseAction(kind="team", form_team=team)
 
@@ -212,11 +216,11 @@ async def _recover_local_action(
     # identifies the exact set as `team_<name>+<name>...`, even if the thread has changed since selection.
     names = scope.scope_id.removeprefix("team_").split("+")
     if (
-        scope.scope_id.startswith("team_")
+        earlier.requester_id is not None
+        and scope.scope_id.startswith("team_")
         and len(names) >= 2
         and all(name in deps.runtime.config.agents for name in names)
     ):
-        assert earlier.requester_id is not None
         pool = await deps.turn_policy.responder_candidates_for_room(room, earlier.requester_id)
         selected = _selected_team(deps, names, pool)
         if selected is not None and selected[0] == deps.agent_name:
@@ -267,12 +271,16 @@ def _router_handoff_extra_content(
     extra_content: dict[str, Any] | None,
     requester_user_id: str,
     thread_event_id: str | None,
+    mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
 ) -> dict[str, Any]:
     """Return router relay metadata normalized through the handoff origin policy."""
     routed_extra_content = dict(extra_content) if extra_content is not None else {}
     routed_extra_content.pop(PER_FIRE_THREAD_ROOT_EVENT_ID_KEY, None)
     routed_extra_content.pop(PER_FIRE_THREAD_ROOT_KEY, None)
     routed_extra_content.pop(AUTOMATION_ORIGIN_KEY, None)
+    routed_extra_content.pop(MID_TURN_MODE_KEY, None)
+    if mid_turn_mode is not MidTurnMode.AUTO:
+        routed_extra_content[MID_TURN_MODE_KEY] = mid_turn_mode.value
     inherited_original_sender = routed_extra_content.get(ORIGINAL_SENDER_KEY)
     inherited_original_sender = inherited_original_sender if isinstance(inherited_original_sender, str) else None
     handoff_original_sender = original_sender_for_router_relay(
@@ -364,6 +372,7 @@ async def execute_router_relay(  # noqa: PLR0911
     media_events: list[MediaDispatchEvent] | None = None,
     handled_turn: TurnRecord | None = None,
     prompt_is_structured: bool = False,
+    mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
 ) -> ResponseAction | None:
     """Route as the room's steward, returning a response action only when the steward answers locally."""
     source_turn = handled_turn or TurnRecord.create([event.event_id])
@@ -421,6 +430,7 @@ async def execute_router_relay(  # noqa: PLR0911
         extra_content=extra_content,
         requester_user_id=requester_user_id,
         thread_event_id=thread_event_id,
+        mid_turn_mode=mid_turn_mode,
     )
     routed_extra_content = await _router_handoff_with_attachments(
         deps,

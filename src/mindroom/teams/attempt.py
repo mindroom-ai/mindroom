@@ -61,6 +61,7 @@ class TeamAttempt:
     team: TeamSpec
     presentation: TeamStreamPresentation
     team_name: str
+    configured_team_name: str | None
     runtime_model_name: str
     # The history preparation of a new run; a resume prepares none.
     prepared_history: PreparedHistoryState | None
@@ -179,7 +180,7 @@ class TeamAttempt:
         leader's last request's, since each member's requests held a context of their own.
         """
         record = self.terminal_record()
-        return build_ai_run_metadata_content(
+        content = build_ai_run_metadata_content(
             config=config,
             prices=model_prices(config),
             model_name=self.runtime_model_name,
@@ -195,7 +196,10 @@ class TeamAttempt:
             tool_count=len(run_tool_executions(record)),
             prepared_history=self.prepared_history,
             error_info=error_info,
-        ) | {TEAM_MEMBERS_CONTENT_KEY: list(self.members.requested_agent_names)}
+        )
+        if self.configured_team_name is None:
+            content[TEAM_MEMBERS_CONTENT_KEY] = list(self.members.requested_agent_names)
+        return content
 
 
 __all__ = ["TeamAttempt"]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import islice
 from typing import TYPE_CHECKING
 
 from mindroom.agent_descriptions import describe_agent
@@ -12,7 +13,7 @@ from mindroom.entity_resolution import entity_identity_registry
 from mindroom.judgment.conversation import message_judgment_text
 from mindroom.judgment.evaluator import create_choice_evaluator
 from mindroom.judgment.state import ChoiceQuestion, JudgmentMessage, fit_judgment_request
-from mindroom.thread_utils import thread_participation_messages, thread_reply_team_members
+from mindroom.thread_utils import thread_participation_messages
 from mindroom.tool_system.plugins import config_plugins
 
 if TYPE_CHECKING:
@@ -95,7 +96,7 @@ async def judge_responder(
 async def judge_thread_responder(
     message: str,
     candidates: Sequence[str],
-    last_responder: str | None,
+    last_responder: str | tuple[str, ...] | None,
     config: Config,
     runtime_paths: RuntimePaths,
     thread_history: Sequence[ResolvedVisibleMessage],
@@ -103,11 +104,11 @@ async def judge_thread_responder(
     room_id: str | None = None,
 ) -> ResponderSelection:
     """Choose a solo or joint reply in a multi-agent thread; history precedes the current request."""
-    team_members = tuple(name for name in candidates if name in config.agents)
+    team_members = tuple(name for name in candidates if name in config.agents and config.agents[name].private is None)
     team = ResponderSelection(team_members=team_members) if len(team_members) >= 2 else None
     fallback = (
-        team
-        if last_responder == "team" and team is not None
+        ResponderSelection(team_members=last_responder)
+        if isinstance(last_responder, tuple)
         else ResponderSelection(
             last_responder if last_responder in candidates else (candidates[-1] if candidates else None),
         )
@@ -136,7 +137,9 @@ async def judge_thread_responder(
         ),
         options=tuple(options),
     )
-    last_label = "team" if last_responder == "team" else (f"agent {last_responder}" if last_responder else "none")
+    last_label = (
+        "team" if isinstance(last_responder, tuple) else (f"agent {last_responder}" if last_responder else "none")
+    )
     guidance = (
         f"The most recent reply came from: {last_label}. "
         "If the user addresses a specific agent by name, pick that agent. "
@@ -146,16 +149,16 @@ async def judge_thread_responder(
         "or continues a multi-agent comparison."
     )
     registry = entity_identity_registry(config, runtime_paths)
+    recent = islice(thread_participation_messages(reversed(thread_history), config, registry, room_id=room_id), 6)
     history: list[JudgmentMessage] = []
-    for item in list(thread_participation_messages(thread_history, room_id))[-6:]:
-        name = registry.current_entity_name_for_user_id(item.sender)
+    for item, name, members in reversed(tuple(recent)):
         text = message_judgment_text(item)
         if text is None or name == ROUTER_AGENT_NAME:
             continue
         if name is None:
             history.append(JudgmentMessage("user", f"[user] {text}"))
         else:
-            label = "team" if thread_reply_team_members(item, config) else name
+            label = "team" if members is not None else name
             history.append(JudgmentMessage("assistant", f"[{label}] {text}"))
     request = fit_judgment_request(
         question,

@@ -92,6 +92,9 @@ class PreparedDispatch:
     # Whether this turn's message cut the running response short: its requester's Steer or the judge's "cannot wait".
     stopped_reply: bool = False
     mid_turn_mode: MidTurnMode = MidTurnMode.AUTO
+    routed_team: bool = False
+    # The wire thread, which journal admission uses even when the bot resolves a different delivery target.
+    source_thread_id: str | None = None
     scheduled_history_budget: ScheduledHistoryBudget | None = None
     scheduled_model: str | None = None
 
@@ -274,7 +277,7 @@ class TurnPolicy:
         return self._filter_materializable_responders(candidates.allowed, availability)
 
     def resolve_routed_team(self, members: list[MatrixID], responder_pool: list[MatrixID]) -> TeamResolution:
-        """Resolve a steward-selected team using the same membership rules as explicit team mentions."""
+        """Resolve a steward-selected team of shared agents; inferred membership is not an explicit mention."""
         resolution = decide_team_formation(
             members,
             self.deps.runtime_paths,
@@ -283,6 +286,7 @@ class TurnPolicy:
             is_thread=True,
             available_responders_in_room=responder_pool,
             materializable_agent_names=self._responder_availability().materializable_agent_names,
+            allow_direct_private_agents=False,
         )
         return replace(resolution, mode=TeamMode.COLLABORATE) if resolution.outcome is TeamOutcome.TEAM else resolution
 
@@ -467,13 +471,14 @@ class TurnPolicy:
 
     async def _decide_team_for_sender(
         self,
-        context: MessageContext,
+        dispatch: PreparedDispatch,
         room: nio.MatrixRoom,
         *,
         availability: _ResponderAvailability,
         available_responders_in_room: list[MatrixID],
     ) -> TeamResolution:
         """Decide team formation using sender-visible candidates without losing explicit intent."""
+        context = dispatch.context
         # Untagged threads are routed by the steward; only current mentions can form a team here.
         if context.is_thread and not context.mentioned_agents:
             return TeamResolution.none()
@@ -499,6 +504,7 @@ class TurnPolicy:
             is_thread=context.is_thread,
             available_responders_in_room=available_responders_in_room,
             materializable_agent_names=availability.materializable_agent_names,
+            allow_direct_private_agents=not dispatch.routed_team,
         )
 
     async def aims_command_at_me(
@@ -627,7 +633,21 @@ class TurnPolicy:
         if len(available_responders) == 1:
             self.deps.logger.info("Skipping routing: only one responder candidate")
             return ignore
-        return DispatchPlan(kind="route")
+        return ignore if await self._is_interactive_text_answer(dispatch) else DispatchPlan(kind="route")
+
+    async def _is_interactive_text_answer(self, dispatch: PreparedDispatch) -> bool:
+        """A numeric answer is for the principal owning the prompt, not the steward."""
+        envelope = dispatch.envelope
+        selection_key = envelope.body.strip()
+        if not envelope.origin.may_answer_interactive_prompt or len(selection_key) != 1 or not selection_key.isdigit():
+            return False
+        journal = self.deps.runtime.orchestrator.event_journal_store()
+        return await journal.has_open_interactive_text_prompt(
+            room_id=dispatch.target.room_id,
+            thread_id=dispatch.source_thread_id,
+            selection_key=selection_key,
+            source_event_id=envelope.source_event_id,
+        )
 
     @timed("dispatch_action_resolution")
     async def plan_turn(
@@ -900,7 +920,7 @@ class TurnPolicy:
             # Use sender-visible responders here so explicit team requests can distinguish
             # hidden members from visible-but-not-materializable members.
             form_team = await self._decide_team_for_sender(
-                context,
+                dispatch,
                 room,
                 availability=availability,
                 available_responders_in_room=sender_visible_responders_in_room,

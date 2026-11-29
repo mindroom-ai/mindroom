@@ -461,6 +461,7 @@ async def continue_paused_team_run(
             team=built.spec,
             presentation=presentation,
             team_name=entity_name,
+            configured_team_name=team_name,
             runtime_model_name=model_name,
             prepared_history=None,
         )

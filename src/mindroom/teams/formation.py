@@ -248,14 +248,15 @@ def decide_team_formation(
     is_thread: bool,
     available_responders_in_room: list[MatrixID],
     materializable_agent_names: set[str] | None,
+    allow_direct_private_agents: bool = True,
 ) -> TeamResolution:
     """Determine if a team should form, purely from mention, thread, and room context.
 
     ``available_responders_in_room`` are the room's responders the sender may see and ``materializable_agent_names``
-    the live agents that can answer now, when known; explicitly tagged requester-private agents may join. A team
-    carries a heuristic provisional mode: COORDINATE when agents are explicitly tagged (they likely have different
-    roles), COLLABORATE when a DM starts a team. The execution layer
-    may refine it with ``select_ad_hoc_team_mode``.
+    the live agents that can answer now, when known. Explicit tags may enlist requester-private agents; pass
+    ``allow_direct_private_agents=False`` when the member list was inferred rather than explicitly tagged.
+    The provisional mode is COORDINATE for explicit tags and COLLABORATE for a DM. Execution may refine it with
+    ``select_ad_hoc_team_mode``.
     """
     team_request = _select_team_request(
         tagged_agents,
@@ -268,7 +269,7 @@ def decide_team_formation(
     if team_request is None:
         return TeamResolution.none()
 
-    allow_direct_private_agents = team_request.intent is TeamIntent.EXPLICIT_MEMBERS
+    allow_direct_private_agents = allow_direct_private_agents and team_request.intent is TeamIntent.EXPLICIT_MEMBERS
     materializable_agent_names = resolve_team_materializable_agent_names(
         config,
         materializable_agent_names,

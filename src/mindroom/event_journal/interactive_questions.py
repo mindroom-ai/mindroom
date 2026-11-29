@@ -12,7 +12,7 @@ from mindroom.interactive_models import (
     interactive_prompt_from_content,
 )
 
-from .identity import decode_thread_id, journal_principal_id
+from .identity import decode_thread_id, encode_thread_id, journal_principal_id
 from .membership_state import claim_membership_epoch
 from .models import EventClass, EventKind, SemanticConsumer
 from .schema import PENDING_STATE
@@ -332,6 +332,68 @@ def _snapshot_reaction_candidate(  # noqa: PLR0911 - malformed or unrelated reac
     return True
 
 
+_OPEN_TEXT_PROMPTS = """
+    SELECT iq.principal_id, iq.question_event_id, iq.revision_event_id, iq.question_json,
+           vm.thread_id, vm.membership_epoch
+    FROM interactive_questions AS iq
+    JOIN visible_messages AS vm
+      ON vm.principal_id = iq.principal_id
+     AND vm.room_id = iq.room_id
+     AND vm.logical_event_id = iq.question_event_id
+     AND vm.revision_event_id = iq.revision_event_id
+    WHERE vm.room_id = ? AND vm.thread_id = ? AND iq.consumed_by_source_event_id IS NULL
+"""
+_OLDEST_TEXT_PROMPT_FIRST = " ORDER BY vm.revision_ts, iq.question_event_id/*bytes*/ "
+
+
+def has_open_text_prompt(
+    transaction: Transaction,
+    *,
+    room_id: str,
+    thread_id: str | None,
+    selection_key: str,
+    source_event_id: str,
+) -> bool:
+    """Check each principal's oldest active prompt, or whether this source already selected one."""
+    rows = transaction.fetchall(
+        _OPEN_TEXT_PROMPTS  # noqa: S608 - fixed SQL fragments with bound values
+        + """
+        AND EXISTS (
+            SELECT 1 FROM room_membership AS rm
+            WHERE rm.principal_id = iq.principal_id AND rm.room_id = vm.room_id
+              AND rm.membership_epoch = vm.membership_epoch AND rm.departure_fenced = 0
+        )
+        """
+        + _OLDEST_TEXT_PROMPT_FIRST,
+        (room_id, encode_thread_id(thread_id)),
+    )
+    seen: set[str] = set()
+    for row in rows:
+        principal = str(row["principal_id"])
+        if principal not in seen and _selection_from_row(row, selection_key) is not None:
+            return True
+        seen.add(principal)
+    # Look for a snapshot taken at admission, or the consumed-by tombstone that outlives source settlement.
+    # Check these after open prompts: another principal can consume the question while the steward plans.
+    return (
+        transaction.fetchone(
+            """
+        SELECT 1 FROM interactive_selections AS s
+        JOIN interactive_questions AS q
+          ON q.principal_id = s.principal_id
+         AND q.question_event_id = s.question_event_id
+         AND q.revision_event_id = s.revision_event_id
+        WHERE s.source_event_id = ? AND q.room_id = ?
+        UNION ALL
+        SELECT 1 FROM interactive_questions WHERE consumed_by_source_event_id = ? AND room_id = ?
+        LIMIT 1
+        """,
+            (source_event_id, room_id, source_event_id, room_id),
+        )
+        is not None
+    )
+
+
 def _snapshot_text_candidate(
     transaction: Transaction,
     principal_id: str,
@@ -358,21 +420,11 @@ def _snapshot_text_candidate(
     if source is None:
         return True
     question_row = transaction.fetchone(
-        """
-        SELECT iq.question_event_id, iq.revision_event_id, iq.question_json,
-               vm.room_id, vm.thread_id, vm.membership_epoch, vm.revision_ts
-        FROM interactive_questions AS iq
-        JOIN visible_messages AS vm
-          ON vm.principal_id = iq.principal_id
-         AND vm.room_id = iq.room_id
-         AND vm.logical_event_id = iq.question_event_id
-         AND vm.revision_event_id = iq.revision_event_id
-        WHERE iq.principal_id = ? AND vm.room_id = ? AND vm.thread_id = ?
-          AND vm.membership_epoch = ? AND iq.consumed_by_source_event_id IS NULL
-        ORDER BY vm.revision_ts, iq.question_event_id/*bytes*/
-        LIMIT 1
-        """,
-        (principal_id, source["room_id"], source["thread_id"], source["membership_epoch"]),
+        _OPEN_TEXT_PROMPTS
+        + " AND iq.principal_id = ? AND vm.membership_epoch = ? "
+        + _OLDEST_TEXT_PROMPT_FIRST
+        + "LIMIT 1",
+        (source["room_id"], source["thread_id"], principal_id, source["membership_epoch"]),
     )
     if question_row is None or (selection := _selection_from_row(question_row, selection_key)) is None:
         return True
