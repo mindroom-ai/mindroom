@@ -114,6 +114,7 @@ class ReadToolOutputTools(Toolkit):
     """Internal toolkit for looking up one run's visible pruned tool output."""
 
     offer_output_path = False
+    read_only = True
     offer_background_after = False
 
     def __init__(self) -> None:

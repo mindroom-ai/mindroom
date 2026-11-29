@@ -21,6 +21,7 @@ from mindroom.approval.tool_approval import ToolApprovalDecision
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import DefaultsConfig
 from mindroom.hooks import EVENT_TOOL_RESULT_TRANSFORM, HookBindings, HookRegistry, ToolResultTransformContext, hook
+from mindroom.llm.errors import ProviderError
 from mindroom.orchestration.workflow_runtime import WorkflowRuntimeLifecycle
 from mindroom.script_runs.broker import ScriptBrokerAuthenticationError, ScriptToolCallRequest, _shell_exit_completes
 from mindroom.script_runs.launch_contract import digest_arguments
@@ -38,6 +39,8 @@ from mindroom.tool_system.invocation import CallResult
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.workers.runtime import idle_worker_cleanup_owner
+from mindroom.workflow_runs import agent_nodes
+from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.engine import SupersededAttemptError
 from mindroom.workflow_runs.models import (
@@ -49,7 +52,10 @@ from mindroom.workflow_runs.models import (
 )
 from mindroom.workflow_runs.replay import node_digest
 from mindroom.workflow_runs.store import WorkflowRunStoreError
+from mindroom.workflow_runs.structured import SCHEMA_TURNS
 from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.fakes.scripted_model import answer, calls, tool_call
+from tests.scripted_agent_helpers import raising
 from tests.test_tool_hooks import _plugin
 from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, tool_args, workflow_stack
 
@@ -57,6 +63,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
+    from mindroom.llm.runs import RunRecord
+    from mindroom.llm.usage import RunMetrics
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.workflow_runs.models import WorkflowRun
 
@@ -71,6 +79,71 @@ async def stack(tmp_path: Path) -> AsyncIterator[WorkflowStack]:
         await stack.start()
         yield stack
         await stack.engine.close()
+
+
+@pytest_asyncio.fixture
+async def agent_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[WorkflowStack]:
+    """Start a workflow with scripted agents and their real filesystem toolkit."""
+    monkeypatch.setattr(engine_module, "RECHECK_SECONDS", 0.05)
+    monkeypatch.setattr(agent_nodes, "RECHECK_SECONDS", 0.05)
+    with workflow_stack(tmp_path, extra_tools=("workflow", "filesystem"), require_approval=()) as stack:
+        await stack.open_jobs()
+        stack.script_agents(monkeypatch)
+        await stack.start()
+        yield stack
+        await stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "read_only", "legacy_usage"),
+    [
+        ("provider", True, False),
+        ("provider", False, False),
+        ("schema", True, False),
+        ("schema", False, False),
+        ("schema", True, True),
+    ],
+)
+async def test_agent_replay_requires_proof_its_tools_did_not_write(
+    agent_stack: WorkflowStack,
+    failure: str,
+    read_only: bool,
+    legacy_usage: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A saved read is replayable; a write or usage without proof still needs an explicit rerun."""
+    stack = agent_stack
+    if legacy_usage:
+        spent = agent_nodes._spent
+
+        def without_proof(run: RunRecord, used: RunMetrics | None, cost: float | None) -> dict[str, object]:
+            recorded = spent(run, used, cost)
+            recorded.pop("mutating_tool_calls")
+            return recorded
+
+        monkeypatch.setattr(agent_nodes, "_spent", without_proof)
+    request: dict[str, object] = {"prompt": "Report what happened."}
+    call = tool_call("read_file", "call", path="notes.txt") if read_only else tool_call("append", "call", line="a")
+    if failure == "schema":
+        request["schema"] = {"type": "boolean"}
+        stack.child_script(calls(call), *(answer("not JSON") for _ in range(SCHEMA_TURNS)))
+    else:
+        stack.child_script(calls(call), [raising(ProviderError("Lost connection.", provider="Synthetic"))])
+
+    with pytest.raises(NodeFailed) as failed:
+        await stack.result("@0", "agent", request)
+
+    if read_only and not legacy_usage:
+        assert failed.value.receipt.state is WorkflowNodeState.FAILED
+        await stack.end_attempt(ScriptRunState.FAILED)
+        await stack.resume(stack.run_id)
+        stack.child_script(answer("true" if failure == "schema" else "Recovered."))
+        assert await stack.result("@0", "agent", request) == (True if failure == "schema" else "Recovered.")
+    else:
+        assert failed.value.receipt.state is WorkflowNodeState.INDETERMINATE
+    assert stack.store.usage_summary(stack.run_id).totals["tool_calls"] == 1
+    assert stack.counting_tool.lines == ([] if read_only else ["a"])
 
 
 def _script_runtime(stack: WorkflowStack, pass_timeout_seconds: float = 30.0) -> SimpleNamespace:

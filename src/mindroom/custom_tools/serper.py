@@ -42,6 +42,7 @@ class SerperTools(Toolkit):
     """Search Google, news, and Scholar and scrape webpages via the Serper API."""
 
     name = "serper_tools"
+    read_only = True
 
     def __init__(
         self,

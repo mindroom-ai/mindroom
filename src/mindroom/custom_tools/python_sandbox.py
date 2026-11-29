@@ -204,6 +204,7 @@ class PythonSandboxTools(Toolkit):
     """An isolated Python interpreter for bounded, in-memory computations."""
 
     name = "python_sandbox"
+    read_only = True
     offer_background_after = False
     offer_output_path = False
     allow_output_files = False

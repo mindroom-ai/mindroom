@@ -366,6 +366,8 @@ class _MindRoomWebsiteReader:
 class WebsiteTools(Toolkit):
     """Website toolkit using MindRoom's fixed extractor."""
 
+    read_only = True
+
     def __init__(self) -> None:
         super().__init__(name="website_tools")
 

@@ -866,7 +866,7 @@ class TriggersTools(Toolkit):
         except _TOOL_ERRORS as exc:
             return self._payload("error", message=str(exc))
 
-    @tool(offer_background_after=False, offer_output_path=True)
+    @tool(offer_background_after=False, offer_output_path=True, read_only=True)
     async def triggers_read(
         self,
         action: Literal["list", "history", "test"],

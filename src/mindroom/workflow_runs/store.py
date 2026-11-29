@@ -8,12 +8,13 @@ import sqlite3
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
+from threading import Condition, local
 from typing import TYPE_CHECKING, Any
 
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
 from mindroom.script_runs.models import utc_timestamp
-from mindroom.sqlite_utils import begun, enter_wal
+from mindroom.sqlite_utils import enter_wal
 from mindroom.workflow_runs.models import (
     LIVE_NODE_STATES,
     LIVE_RUN_STATES,
@@ -106,6 +107,10 @@ class SupersededAttemptError(RuntimeError):
     """Raised for a write of an attempt, or of a decision about one, that its run has moved on from."""
 
 
+class _ThreadConnection(local):
+    connection: sqlite3.Connection | None = None
+
+
 class WorkflowRunStore:
     """Persist workflow runs and their nodes with atomic SQLite transactions."""
 
@@ -114,10 +119,28 @@ class WorkflowRunStore:
         self.directory = path.parent
         # Told the run of each write that changed what the run shows, after the write is saved, on the writer's thread.
         self.on_change: Callable[[str], None] | None = None
+        self._local = _ThreadConnection()
+        self._connections: set[sqlite3.Connection] = set()
+        self._connection_use = Condition()
+        self._active = 0
+        self._closed = False
         self.directory.mkdir(parents=True, exist_ok=True)
-        with self.read_connection() as connection:
-            enter_wal(connection, timeout_seconds=_BUSY_TIMEOUT_SECONDS)
-        self._migrate()
+        try:
+            with self.read_connection() as connection:
+                enter_wal(connection, timeout_seconds=_BUSY_TIMEOUT_SECONDS)
+            self._migrate()
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        """Wait for active operations to finish and close every thread's connection. Call outside any transaction."""
+        with self._connection_use:
+            self._closed = True
+            self._connection_use.wait_for(lambda: not self._active)
+            for connection in self._connections:
+                connection.close()
+            self._connections.clear()
 
     def reserve_run(
         self,
@@ -193,7 +216,8 @@ class WorkflowRunStore:
             msg = f"Workflow runs have no field to update named {', '.join(sorted(unknown))}."
             raise WorkflowRunStoreError(msg)
         with self.write_transaction(run_id) as connection:
-            run = _fenced(connection, run_id, epoch, when)
+            run = _select_run(connection, run_id)
+            _check_fence(run_id, epoch, run.epoch, run.state, when)
             if (taker := changes.get("owner")) is not None:
                 if taker in run.claims:
                     msg = f"Run {run_id} was taken by this invocation before."
@@ -275,7 +299,7 @@ class WorkflowRunStore:
             _insert(connection, "INSERT OR REPLACE INTO workflow_nodes", _row_values(asdict(node), _NODE_JSON_FIELDS))
             _count_progress(connection, node.run_id, node.state)
             if dirty_after:
-                _forget_after(connection, node.run_id, node.key)
+                _forget_after(connection, node.run_id, node.key, node.attempt)
         return node
 
     def save_dispatched(self, node: WorkflowNode, epoch: int, *, dirty_after: bool = True) -> WorkflowNode | None:
@@ -313,7 +337,11 @@ class WorkflowRunStore:
                 (*values.values(), run_id, key, generation),
             )
             if dirty_after and updated.rowcount:
-                _forget_after(connection, run_id, key)
+                attempt = connection.execute(
+                    "SELECT attempt FROM workflow_nodes WHERE run_id = ? AND key = ?",
+                    (run_id, key),
+                ).fetchone()["attempt"]
+                _forget_after(connection, run_id, key, attempt)
         return updated.rowcount == 1
 
     def get_node(self, run_id: str, key: str) -> WorkflowNode | None:
@@ -382,7 +410,7 @@ class WorkflowRunStore:
         with self.write_transaction(run_id) as connection:
             _fenced(connection, run_id, epoch)
             saved = connection.execute(
-                "SELECT seq, state, result_file FROM workflow_nodes WHERE run_id = ? AND key = ? AND generation = ?",
+                "SELECT seq, state, result_file, attempt FROM workflow_nodes WHERE run_id = ? AND key = ? AND generation = ?",
                 (run_id, key, generation),
             ).fetchone()
             if saved is None or saved["result_file"] is not None:
@@ -401,7 +429,7 @@ class WorkflowRunStore:
             )
             _count_progress(connection, run_id, state)
             if dirty_after:
-                _forget_after(connection, run_id, key)
+                _forget_after(connection, run_id, key, saved["attempt"])
         return True
 
     def whole_result(self, node: WorkflowNode) -> object:
@@ -413,10 +441,11 @@ class WorkflowRunStore:
     def mark_stale(self, run_id: str, epoch: int) -> None:
         """Take nodes not reached by *run_id*'s current attempt out of its current view, for the holder of *epoch*."""
         with self.write_transaction(run_id) as connection:
-            run = _fenced(connection, run_id, epoch)
+            _fenced(connection, run_id, epoch)
             connection.execute(
-                "UPDATE workflow_nodes SET stale = 1 WHERE run_id = ? AND attempt != ? AND stale = 0",
-                (run_id, run.attempt),
+                "UPDATE workflow_nodes SET stale = 1 WHERE run_id = :run AND stale = 0 "
+                "AND attempt != (SELECT attempt FROM workflow_runs WHERE run_id = :run)",
+                {"run": run_id},
             )
 
     def add_usage(
@@ -515,10 +544,11 @@ class WorkflowRunStore:
     def append_log(self, run_id: str, epoch: int, text: str) -> None:
         """Append one line to a run's log, for the holder of *epoch*."""
         with self.write_transaction(run_id) as connection:
-            run = _fenced(connection, run_id, epoch)
+            _fenced(connection, run_id, epoch)
             connection.execute(
-                "INSERT INTO workflow_log (run_id, attempt, created_at, text) VALUES (?, ?, ?, ?)",
-                (run_id, run.attempt, utc_timestamp(), text),
+                "INSERT INTO workflow_log (run_id, attempt, created_at, text) "
+                "SELECT run_id, attempt, ?, ? FROM workflow_runs WHERE run_id = ?",
+                (utc_timestamp(), text, run_id),
             )
 
     def log(self, run_id: str, limit: int = 50, *, attempt: int | None = None) -> list[str]:
@@ -691,25 +721,52 @@ class WorkflowRunStore:
                 connection.execute("DELETE FROM workflow_schema")
                 connection.execute("INSERT INTO workflow_schema (version) VALUES (?)", (len(_MIGRATIONS),))
 
-    @contextmanager
-    def read_connection(self) -> Iterator[sqlite3.Connection]:
-        """Open a read connection to the workflow store."""
-        connection = sqlite3.connect(self.database_path, isolation_level=None, timeout=_BUSY_TIMEOUT_SECONDS)
+    def _connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(
+            self.database_path,
+            isolation_level=None,
+            timeout=_BUSY_TIMEOUT_SECONDS,
+            check_same_thread=False,
+        )
         try:
             connection.row_factory = sqlite3.Row
             if sqlite3.sqlite_version_info < _OCTET_LENGTH_VERSION:
                 connection.create_function("octet_length", 1, _octet_length, deterministic=True)
             connection.execute("PRAGMA synchronous = FULL")
             connection.execute("PRAGMA foreign_keys = ON")
+        except BaseException:
+            connection.close()
+            raise
+        return connection
+
+    @contextmanager
+    def read_connection(self) -> Iterator[sqlite3.Connection]:
+        """Borrow this thread's connection, which is shared with its writes."""
+        with self._connection_use:
+            if self._closed:
+                msg = "Workflow run store is closed."
+                raise WorkflowRunStoreError(msg)
+            connection = self._local.connection
+            if connection is None:
+                connection = self._local.connection = self._connect()
+                self._connections.add(connection)
+            self._active += 1
+        try:
             yield connection
         finally:
-            connection.close()
+            with self._connection_use:
+                self._active -= 1
+                if not self._active:
+                    self._connection_use.notify_all()
 
     @contextmanager
     def write_transaction(self, changed: str | None = None) -> Iterator[sqlite3.Connection]:
         """Run one write transaction; notify `on_change` for *changed* once committed."""
-        with self.read_connection() as connection, begun(connection, write=True):
-            yield connection
+        with self.read_connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            # SQLite's context manager also rolls back when COMMIT itself fails, keeping the connection reusable.
+            with connection:
+                yield connection
         if changed is not None and self.on_change is not None:
             self.on_change(changed)
 
@@ -782,18 +839,18 @@ def _write_run(connection: sqlite3.Connection, run: WorkflowRun, changes: dict[s
     return run
 
 
-def _fenced(
-    connection: sqlite3.Connection,
-    run_id: str,
-    epoch: int,
-    when: Collection[WorkflowRunState] = LIVE_RUN_STATES,
-) -> WorkflowRun:
-    """Return the run inside a write that its *epoch* and the states *when* allow, or refuse the write."""
-    run = _select_run(connection, run_id)
-    if run.epoch != epoch or run.state not in when:
+def _fenced(connection: sqlite3.Connection, run_id: str, epoch: int) -> None:
+    """Refuse a write outside the live run's epoch without loading its payload."""
+    row = connection.execute("SELECT epoch, state FROM workflow_runs WHERE run_id = ?", (run_id,)).fetchone()
+    if row is None:
+        raise WorkflowRunNotFoundError(run_id)
+    _check_fence(run_id, epoch, row["epoch"], row["state"], LIVE_RUN_STATES)
+
+
+def _check_fence(run_id: str, epoch: int, current: int, state: str, when: Collection[WorkflowRunState]) -> None:
+    if current != epoch or state not in when:
         msg = f"Run {run_id} has moved on from what this write was decided on."
         raise SupersededAttemptError(msg)
-    return run
 
 
 def _require_slot(connection: sqlite3.Connection, run: WorkflowRun, max_active: int | None) -> None:
@@ -810,23 +867,26 @@ def _require_slot(connection: sqlite3.Connection, run: WorkflowRun, max_active: 
         raise WorkflowRunStoreError(msg)
 
 
-def _forget_after(connection: sqlite3.Connection, run_id: str, key: str) -> None:
+def _forget_after(connection: sqlite3.Connection, run_id: str, key: str, attempt: int) -> None:
     """Mark each earlier-attempt call after *key* dirty so it runs again when reached.
 
     What follows the node in its lane or in a lane opened there, and the same after each group around it, gets
     `DIRTY_DIGEST` (including live rows from earlier attempts). Explicit reruns (`digest = ''`) and indeterminate
     rows keep their own digests and rules, and no row of the node's own attempt or a later one is touched.
     """
+    # A reservation is attempt zero; the engine creates nodes only after the first attempt starts.
+    if attempt <= 1:
+        return
     group: str | None = key
     while group is not None:
         lane, index = split_key(group)
         connection.execute(
             "UPDATE workflow_nodes SET digest = :dirty WHERE run_id = :run "
             "AND state != 'indeterminate' AND digest != '' "
-            "AND attempt < (SELECT attempt FROM workflow_nodes WHERE run_id = :run AND key = :key) "
+            "AND attempt < :attempt "
             "AND ((lane = :lane AND idx > :idx) "
             "OR (substr(lane, 1, :size + 1) = :lane || '/' AND CAST(substr(lane, :size + 2) AS INTEGER) > :idx))",
-            {"dirty": DIRTY_DIGEST, "run": run_id, "key": key, "lane": lane, "idx": index, "size": len(lane)},
+            {"dirty": DIRTY_DIGEST, "run": run_id, "attempt": attempt, "lane": lane, "idx": index, "size": len(lane)},
         )
         group = parent_group(lane)
 
@@ -900,6 +960,8 @@ _SCHEMA_STATEMENTS = (
     """,
     "CREATE INDEX IF NOT EXISTS workflow_runs_script_run_idx ON workflow_runs(script_run_id)",
     "CREATE INDEX IF NOT EXISTS workflow_runs_parent_run_idx ON workflow_runs(parent_run_id)",
+    "CREATE INDEX IF NOT EXISTS workflow_runs_owner_state_idx "
+    "ON workflow_runs(agent_name, owner_user_id, parent_run_id, state)",
     """
     CREATE TABLE IF NOT EXISTS workflow_nodes (
         run_id TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
@@ -912,6 +974,9 @@ _SCHEMA_STATEMENTS = (
         PRIMARY KEY (run_id, key), UNIQUE (run_id, seq)
     )
     """,
+    "CREATE INDEX IF NOT EXISTS workflow_nodes_stale_state_idx ON workflow_nodes(run_id, stale, state)",
+    "CREATE INDEX IF NOT EXISTS workflow_nodes_lane_idx ON workflow_nodes(run_id, lane, idx)",
+    "CREATE INDEX IF NOT EXISTS workflow_nodes_session_idx ON workflow_nodes(run_id, kind, session_key)",
     """
     CREATE TABLE IF NOT EXISTS workflow_usage (
         run_id TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,

@@ -37,7 +37,7 @@ from mindroom.oauth.service import (
     oauth_connection_required,
 )
 from mindroom.redaction import redact_sensitive_text
-from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.authoring import Toolkit, tool
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -708,6 +708,7 @@ class GithubTools(Toolkit):
             return self._get_directory_content(repo_name, "", ref or "main")
         return json.dumps({"error": f"Unsupported GitHub repo read action: {action}"})
 
+    @tool(read_only=True)
     def github_read_repo(
         self,
         action: _RepoReadAction,
@@ -1101,6 +1102,7 @@ class GithubTools(Toolkit):
         handler = handlers.get(action)
         return None if handler is None else handler()
 
+    @tool(read_only=True)
     def github_read_issues_prs(  # noqa: PLR0911
         self,
         action: _IssuePrReadAction,

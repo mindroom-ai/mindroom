@@ -27,6 +27,7 @@ class _DDGSSearchTools(Toolkit):
     """Shared DDGS web and news search toolkit parameterized by backend."""
 
     name = "websearch"
+    read_only = True
 
     def __init__(
         self,

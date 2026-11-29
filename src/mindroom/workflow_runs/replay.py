@@ -134,8 +134,8 @@ def _completed_outcome(node: WorkflowNode, call: ScriptCallRecord) -> Outcome:
     return WorkflowNodeState.COMPLETED, {"output": call.result, "exit_code": facts["exit_code"]}, None
 
 
-def call_outcome(node: WorkflowNode, call: ScriptCallRecord) -> Outcome:
-    """Map a broker receipt to how its node ends; the effect stamp says what is safe to run again."""
+def call_outcome(node: WorkflowNode, call: ScriptCallRecord, *, read_only: bool = False) -> Outcome:
+    """Map a broker receipt to how its node ends, without inferring read-only proof from a grant name."""
     if call.state is ScriptCallState.COMPLETED:
         return _completed_outcome(node, call)
     details = cast("dict[str, object]", call.error if isinstance(call.error, dict) else {})
@@ -147,6 +147,10 @@ def call_outcome(node: WorkflowNode, call: ScriptCallRecord) -> Outcome:
     # With the stamp the tool was invoked: whatever failed then, the tool, a check of its result or the way back,
     # the call may have had its effect, unless the call's own word says it never left for its tool.
     started = call.effect_started_at is not None and not details.get("not_started")
+    if started and read_only:
+        if not failed:
+            safe = {"kind": "interrupted", "message": details.get("message") or "The read-only call was interrupted."}
+        return WorkflowNodeState.FAILED, None, safe
     said = details.get("message") if failed else None
     return unless_proven(node, started, (WorkflowNodeState.FAILED, None, safe), said)
 

@@ -84,6 +84,66 @@ def _node(key: str = "@0", run_id: str = _RUN_A, **changes: object) -> WorkflowN
     return replace(node, **changes)
 
 
+def test_connections_are_reused_per_thread_and_closed_by_the_store(tmp_path: Path) -> None:
+    """Reads and writes reuse per-thread connections with full durability until the store closes."""
+    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+
+    def take_connection() -> sqlite3.Connection:
+        with store.read_connection() as connection:
+            assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+            assert connection.execute("PRAGMA synchronous").fetchone()[0] == 2  # FULL
+            assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+            return connection
+
+    main = take_connection()
+    assert take_connection() is main
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        other = worker.submit(take_connection).result()
+        assert worker.submit(take_connection).result() is other
+    assert other is not main
+    store.close()
+    store.close()
+    for connection in (main, other):
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            connection.execute("SELECT 1")
+
+
+def test_workflow_hot_path_indexes_are_available(tmp_path: Path) -> None:
+    """A store opens with composite indexes for its common queries."""
+    store = WorkflowRunStore(tmp_path / "w.sqlite3")
+    with store.read_connection() as connection:
+        for table, expected in (
+            (
+                "workflow_nodes",
+                {("run_id", "stale", "state"), ("run_id", "lane", "idx"), ("run_id", "kind", "session_key")},
+            ),
+            ("workflow_runs", {("agent_name", "owner_user_id", "parent_run_id", "state")}),
+        ):
+            indexes = {
+                tuple(
+                    row[0]
+                    for row in connection.execute("SELECT name FROM pragma_index_info(?) ORDER BY seqno", (name,))
+                )
+                for (name,) in connection.execute("SELECT name FROM pragma_index_list(?)", (table,))
+            }
+            assert expected <= indexes
+
+
+def test_first_attempt_node_stamp_does_not_load_run_payload_or_scan_for_earlier_nodes(tmp_path: Path) -> None:
+    """A first-attempt write checks its fence without materializing the run or dirtying other nodes."""
+    store, node = _store_with_node(tmp_path)
+    queries: list[str] = []
+    with store.read_connection() as connection:
+        connection.set_trace_callback(queries.append)
+        try:
+            assert store.update_node(node.run_id, node.key, node.generation, 0, dirty_after=True, label="stamped")
+        finally:
+            connection.set_trace_callback(None)
+    assert any("SELECT epoch, state" in query for query in queries)
+    assert not any("SELECT * FROM workflow_runs" in query or "SET digest" in query for query in queries)
+    assert _saved(store).label == "stamped"
+
+
 def _store_with_node(tmp_path: Path, generation: int = 1) -> tuple[WorkflowRunStore, WorkflowNode]:
     store = WorkflowRunStore(tmp_path / "w.sqlite3")
     store.reserve_run(_run())

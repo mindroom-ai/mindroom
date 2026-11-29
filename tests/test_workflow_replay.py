@@ -5,9 +5,13 @@ Level: pure (functions with no I/O).
 
 from __future__ import annotations
 
+import pytest
+
+from mindroom.script_runs.models import ScriptCallRecord, ScriptCallState, ScriptToolGrant
 from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState
 from mindroom.workflow_runs.replay import (
     DIRTY_DIGEST,
+    call_outcome,
     decide,
     node_digest,
     parent_group,
@@ -95,6 +99,27 @@ def test_cached_false_runs_a_completed_node() -> None:
     """`cached=False` runs a finished call again, and still joins one that is alive."""
     assert decide(_done("@0", "d", attempt=1), "d", cached=False) == "run"
     assert decide(_waiting("@0", "d", attempt=1), "d", cached=False) == "attach"
+
+
+@pytest.mark.parametrize("state", [ScriptCallState.FAILED, ScriptCallState.INDETERMINATE])
+def test_started_broker_call_is_retryable_only_with_read_only_proof(state: ScriptCallState) -> None:
+    """A started read that lost its receipt or failed can be retried without losing the original error."""
+    call = ScriptCallRecord(
+        run_id="script-" + "a" * 32,
+        call_id="call",
+        grant=ScriptToolGrant("example", "lookup"),
+        arguments_digest="digest",
+        state=state,
+        created_at="2026-11-01T00:00:00Z",
+        effect_started_at="2026-11-01T00:00:01Z",
+        error={"message": "The call lost its connection."},
+    )
+    node = _running("@0", "d", attempt=1)
+    assert call_outcome(node, call)[0] is WorkflowNodeState.INDETERMINATE
+    failed, _, error = call_outcome(node, call, read_only=True)
+    assert failed is WorkflowNodeState.FAILED
+    assert error is not None
+    assert error["message"] == "The call lost its connection."
 
 
 def test_keys_split_into_lane_and_index_and_lanes_name_their_group() -> None:

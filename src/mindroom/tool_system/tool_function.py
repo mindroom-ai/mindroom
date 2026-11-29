@@ -90,6 +90,8 @@ class ToolFunction:
     offer_background_after: bool = True
     offer_output_path: bool = True
     allow_output_files: bool = True
+    # Only tools explicitly proven not to mutate may be replayed after an uncertain outcome.
+    read_only: bool = False
     entrypoint: Callable[..., Any]
     middleware: tuple[ToolMiddleware, ...] = ()
 
@@ -115,7 +117,12 @@ class ToolFunction:
         # Deferred so that these tool values import no pydantic, which run records pull in through redaction.
         from mindroom.llm.runs import ToolExecution  # noqa: PLC0415
 
-        execution = ToolExecution(tool_call_id=call_id, tool_name=self.name, tool_args=arguments)
+        execution = ToolExecution(
+            tool_call_id=call_id,
+            tool_name=self.name,
+            tool_args=arguments,
+            read_only=self.read_only and not (arguments or {}).get("mindroom_output_path"),
+        )
         if self.gate in CONFIRMATION_GATES:
             execution.requires_confirmation = True
         if self.gate is ToolGate.DELEGATION:
