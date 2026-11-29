@@ -12160,7 +12160,6 @@ visibility = ["mindroom.loop_hooks"]
 path = "mindroom.json_utils"
 depends_on = []
 visibility = [
-    "mindroom.reactive_triggers.monty_check",
     "mindroom.judgment.client",
     "mindroom.judgment.llm",
     "mindroom.participation_hook",
@@ -15129,7 +15128,7 @@ path = "mindroom.reactive_triggers.monty_check"
 depends_on = [
     "mindroom.monty_runtime",
     "mindroom.script_runs.launch_contract",
-    "mindroom.json_utils",
+    "mindroom.script_sdk",
     "mindroom.reactive_triggers.script_check",
     "mindroom.script_runs.models",
     "mindroom.workers.backend",

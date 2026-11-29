@@ -4,11 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
-from pydantic import JsonValue, TypeAdapter
-
-from mindroom.json_utils import has_only_finite_numbers
 from mindroom.monty_runtime import resolve_monty_binary
 from mindroom.reactive_triggers.script_check import (
     MAX_SCRIPT_CHECK_RESULT_BYTES,
@@ -21,6 +18,7 @@ from mindroom.reactive_triggers.script_check import (
 )
 from mindroom.script_runs.launch_contract import MAX_SCRIPT_TOOL_REQUEST_BYTES
 from mindroom.script_runs.models import ScriptCallState, ScriptToolGrant
+from mindroom.script_sdk import json_wire_arguments
 from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backend_kinds import worker_backend_kind
 
@@ -35,8 +33,7 @@ if TYPE_CHECKING:
     from mindroom.script_runs.broker import ScriptToolBroker
     from mindroom.script_runs.models import ScriptRunRecord
 
-type _ToolCall = Callable[[int, ScriptToolGrant, dict[str, object]], Awaitable[object]]
-_JSON_ARGUMENTS = TypeAdapter(dict[str, JsonValue])
+type _ToolCall = Callable[[str, ScriptToolGrant, dict[str, object]], Awaitable[object]]
 # Match the compact ASCII JSON body sent by ScriptGatewayTransport.
 _TOOL_REQUEST_ENCODER = json.JSONEncoder(allow_nan=False, separators=(",", ":"))
 _MONTY_INSTALL_HINT = "Install the MindRoom python-sandbox extra to use Monty script checks."
@@ -72,11 +69,8 @@ async def _call_tool(snapshot: monty.AsyncFunctionSnapshot, call: _ToolCall) -> 
         return {"exception": RuntimeError("tool() requires two positional strings: toolkit and function names.")}
     toolkit, function = positional
     try:
-        args = _JSON_ARGUMENTS.validate_python(snapshot.kwargs, strict=True)
-        if not has_only_finite_numbers(args):
-            return {"exception": RuntimeError("tool() arguments must contain only finite JSON numbers.")}
-        value = await call(snapshot.call_id, ScriptToolGrant(toolkit, function), cast("dict[str, object]", args))
-    except (ValueError, RuntimeError) as exc:
+        value = await call(str(snapshot.call_id), ScriptToolGrant(toolkit, function), snapshot.kwargs)
+    except (TypeError, ValueError, RuntimeError) as exc:
         return {"exception": RuntimeError(str(exc))}
     return {"return_value": value}
 
@@ -145,7 +139,7 @@ async def _run_monty(
             await _drive_feed(
                 await session.feed_start(
                     SCRIPT_CHECK_STATE_PRELUDE + _BINDINGS,
-                    inputs={"_initial_state": state},
+                    inputs={"_initial_state": state, "__name__": "__script_check__"},
                     print_callback=discard_print,
                 ),
             )
@@ -229,10 +223,10 @@ async def run_monty_script_check(
 ) -> dict[str, object]:
     """Run one check and await its tools through the existing broker."""
 
-    async def call(call_id: int, grant: ScriptToolGrant, arguments: dict[str, object]) -> object:
+    async def call(call_id: str, grant: ScriptToolGrant, arguments: dict[str, object]) -> object:
         request = {
             "run_id": run.run_id,
-            "call_id": str(call_id),
+            "call_id": call_id,
             "toolkit_name": grant.toolkit_name,
             "function_name": grant.function_name,
             "arguments": arguments,
@@ -243,7 +237,9 @@ async def run_monty_script_check(
             if size > MAX_SCRIPT_TOOL_REQUEST_BYTES:
                 msg = "Script call request is too large."
                 raise RuntimeError(msg)
-        receipt = await broker.execute_for_script_check(run, call_id=str(call_id), grant=grant, arguments=arguments)
+        # Normalize only after bounding the payload; the SDK does a full JSON round trip.
+        wire_arguments = json_wire_arguments(arguments, call_id=call_id)
+        receipt = await broker.execute_for_script_check(run, call_id=call_id, grant=grant, arguments=wire_arguments)
         if receipt.state is ScriptCallState.COMPLETED:
             return receipt.result
         detail = receipt.error.get("message") if isinstance(receipt.error, dict) else receipt.error

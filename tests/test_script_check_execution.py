@@ -44,6 +44,7 @@ from mindroom.reactive_triggers.models import (
     TriggerEvent,
     TriggerTargetSpec,
 )
+from mindroom.reactive_triggers.monty_check import resolve_script_check_source
 from mindroom.reactive_triggers.script_check_poller import ScriptCheckPoller
 from mindroom.reactive_triggers.service import ReactiveTriggerService
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
@@ -205,9 +206,9 @@ class _FeedToolkit(Toolkit):
     def offered_function(self, function: ToolFunction) -> ToolFunction:
         return replace(function, gate=ToolGate.CONFIRM) if function.name == "confirm_op" else function
 
-    def fetch_items(self) -> str:
+    def fetch_items(self, ids: list[str] | None = None) -> str:
         self.reads += 1
-        return json.dumps({"items": list(self.items)})
+        return json.dumps({"items": [item for item in self.items if ids is None or item in ids]})
 
     def confirm_op(self) -> str:
         return "confirmed"
@@ -1004,8 +1005,11 @@ async def test_monty_check_delivers_on_change_without_a_worker(
     source = """\
 import json
 
+if __name__ == "__main__":
+    state.set("bad", True)
+
 def poll(call):
-    return call("feed", "fetch_items")
+    return call("feed", "fetch_items", ids=("a", "b"))
 
 def check():
     items = json.loads(poll(tool))["items"]
@@ -1017,8 +1021,19 @@ def check():
 """
     with registered_toolkit("feed", lambda: feed):
         async with _live_harness(tmp_path, tools=["triggers", "script", "feed"], runtime="monty") as h:
-            rule = _create_live_rule(h, "sc_change", source, runtime="monty")
-            assert await h.service.poll_script_checks_once() == 0
+            _, _, runtime = await resolve_script_check_source(
+                h.ctx.config,
+                h.ctx.runtime_paths,
+                h.ctx.agent_name,
+                AsyncMock(return_value=source.encode()),
+            )
+            assert runtime == "monty"
+            rule = _create_live_rule(h, "sc_change", source, runtime=runtime)
+            execute = AsyncMock(wraps=h.broker.execute_for_script_check)
+            with patch.object(ScriptToolBroker, "execute_for_script_check", execute):
+                assert await h.service.poll_script_checks_once() == 0
+            execute.assert_awaited_once()
+            assert execute.await_args.kwargs["arguments"] == {"ids": ["a", "b"]}
             first = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
             assert first.state == {"seen": ["a"]}
             assert feed.reads == 1

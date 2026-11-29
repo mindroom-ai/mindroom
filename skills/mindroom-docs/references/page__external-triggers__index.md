@@ -247,7 +247,7 @@ Users normally describe what they want in plain language in chat and let the age
 - **Smart home threshold alerts (`homeassistant`):** *"Alert me if the garage door stays open for more than 15 minutes."* Read `tool("homeassistant", "homeassistant_read", action="get_state", entity_id="cover.garage_door")`, compare Home Assistant's `last_changed` timestamp against the current UTC time, and track `alerted_for` in `state` so each open event alerts once:
 
   ```python
-  from datetime import UTC, datetime
+  from datetime import datetime, timezone
   import json
 
 
@@ -257,7 +257,7 @@ Users normally describe what they want in plain language in chat and let the age
           return None
       last_changed = reading["last_changed"]
       opened_at = datetime.fromisoformat(last_changed.replace("Z", "+00:00"))
-      minutes_open = (datetime.now(UTC) - opened_at).total_seconds() / 60
+      minutes_open = (datetime.now(timezone.utc) - opened_at).total_seconds() / 60
       if minutes_open < 15 or state.get("alerted_for") == last_changed:
           return None
       state.set("alerted_for", last_changed)
