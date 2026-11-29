@@ -1516,10 +1516,22 @@ def test_accessibility_diff_classification_duplicates_moves_and_identical() -> N
         "unchanged": 4,
     }
     assert serialized["removed"] == [
-        {"role": "AXButton", "name": "Save"},
-        {"role": "AXRow"},
-        {"role": "AXButton", "name": "Obsolete"},
+        {
+            "role": "AXButton",
+            "name": "Save",
+            "path": [["AXWindow", "Editor"], ["AXGroup", "Toolbar"], ["AXButton", "Save"]],
+        },
+        {
+            "role": "AXRow",
+            "path": [["AXWindow", "Editor"], ["AXRow", None]],
+        },
+        {
+            "role": "AXButton",
+            "name": "Obsolete",
+            "path": [["AXWindow", "Editor"], ["AXGroup", "Toolbar"], ["AXButton", "Obsolete"]],
+        },
     ]
+    assert all("ref" not in item and "index" not in item for item in serialized["removed"])  # type: ignore[union-attr]
     elements = serialized["elements"]
     assert isinstance(elements, list)
     assert [el["index"] for el in elements] == [2, 4, 6, 7]
@@ -1633,3 +1645,49 @@ def test_accessibility_diff_locatability_survives_parent_index_shift() -> None:
         ("Filter", 4, [["AXWindow", "Main"], ["AXGroup", "Sidebar"]]),
     ]
     assert all("parent_index" not in el for el in elements)
+
+
+def test_accessibility_diff_reports_visible_passive_and_image_changes_and_disambiguates_removed() -> None:
+    """Diff reports static-text/progress/image updates (unlike stability fingerprint) and removed element paths."""
+    prev = _state(
+        "s1",
+        (
+            _el(0, depth=0, parent_index=None, role="AXWindow", name="Calc"),
+            _el(1, depth=1, parent_index=0, role="AXStaticText", name="Display", value="12"),
+            _el(2, depth=1, parent_index=0, role="AXProgressIndicator", name="Sync", value=0),
+            _el(3, depth=1, parent_index=0, role="AXImage", name="Icon", bounds=DesktopRect(0, 0, 16, 16)),
+            _el(4, depth=1, parent_index=0, role="AXGroup", name="Pane 1"),
+            _el(5, depth=2, parent_index=4, role="AXButton", name="Delete", actions=("AXPress",)),
+            _el(6, depth=1, parent_index=0, role="AXGroup", name="Pane 2"),
+            _el(7, depth=2, parent_index=6, role="AXButton", name="Delete", actions=("AXPress",)),
+        ),
+    )
+    curr = _state(
+        "s2",
+        (
+            _el(0, depth=0, parent_index=None, role="AXWindow", name="Calc"),
+            _el(1, depth=1, parent_index=0, role="AXStaticText", name="Display", value="42"),
+            _el(2, depth=1, parent_index=0, role="AXProgressIndicator", name="Sync", value=100),
+            _el(3, depth=1, parent_index=0, role="AXImage", name="Icon", bounds=DesktopRect(10, 0, 24, 24)),
+            _el(4, depth=1, parent_index=0, role="AXGroup", name="Pane 1"),
+            _el(5, depth=1, parent_index=0, role="AXGroup", name="Pane 2"),
+            _el(6, depth=2, parent_index=5, role="AXButton", name="Delete", actions=("AXPress",)),
+        ),
+    )
+
+    rendered = curr.to_result(previous=prev)
+    assert rendered["diff"] == {"base_state_id": "s1", "added": 0, "changed": 3, "removed": 1, "unchanged": 4}
+    elements = rendered["elements"]
+    assert isinstance(elements, list)
+    assert [(el["role"], el["name"], el.get("value")) for el in elements] == [
+        ("AXStaticText", "Display", "42"),
+        ("AXProgressIndicator", "Sync", 100),
+        ("AXImage", "Icon", None),
+    ]
+    assert rendered["removed"] == [
+        {
+            "role": "AXButton",
+            "name": "Delete",
+            "path": [["AXWindow", "Calc"], ["AXGroup", "Pane 1"], ["AXButton", "Delete"]],
+        },
+    ]

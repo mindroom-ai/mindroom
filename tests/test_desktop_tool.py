@@ -1986,3 +1986,66 @@ async def test_get_app_state_threads_full_state_and_rejects_other_actions(monkey
         err = await tool.desktop_read(action, **kwargs)  # type: ignore[arg-type]
         assert json.loads(err.content)["status"] == "error"
     assert request.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_screenshot_failure_preserves_state_id_for_empty_no_change_delta_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Screenshot decryption failure keeps state_id on an empty no-change diff, but strips it on an empty tree."""
+    context = SimpleNamespace(
+        session_id="session-1",
+        requester_id="@alice:example.org",
+        agent_name="computer",
+        client=object(),
+    )
+    no_change_diff = {
+        "state_id": "state-diff",
+        "elements": [],
+        "diff": {"base_state_id": "state-1", "added": 0, "changed": 0, "removed": 0, "unchanged": 4},
+        "removed": [],
+        "truncated": False,
+        "stability": "stable",
+    }
+    truly_empty = {
+        "state_id": "state-empty",
+        "elements": [],
+        "truncated": False,
+        "stability": "stable",
+    }
+    responses = iter(
+        [
+            DesktopResponse(
+                "r1",
+                "session-1",
+                True,
+                result={"observation": {"mode": "both"}, "state": no_change_diff},
+                screenshot=MEDIA,
+            ),
+            DesktopResponse(
+                "r2",
+                "session-1",
+                True,
+                result={"observation": {"mode": "both"}, "state": truly_empty},
+                screenshot=MEDIA,
+            ),
+        ],
+    )
+    monkeypatch.setattr("mindroom.custom_tools.desktop.get_tool_runtime_context", lambda: context)
+    monkeypatch.setattr(
+        "mindroom.custom_tools.desktop.desktop_response_router",
+        lambda _client: SimpleNamespace(request=AsyncMock(side_effect=lambda *_args, **_kwargs: next(responses))),
+    )
+    monkeypatch.setattr(
+        "mindroom.custom_tools.desktop.download_encrypted_screenshot",
+        AsyncMock(side_effect=DesktopMediaError("Decryption failed.")),
+    )
+    tool = _configured_tool(monkeypatch)
+
+    diff_payload = json.loads((await tool.desktop_read("get_app_state", app="com.example.Editor")).content)
+    assert diff_payload["status"] == "partial"
+    assert diff_payload["result"]["state"]["state_id"] == "state-diff"
+
+    empty_payload = json.loads((await tool.desktop_read("get_app_state", app="com.example.Editor")).content)
+    assert empty_payload["status"] == "partial"
+    assert "state_id" not in empty_payload["result"]["state"]

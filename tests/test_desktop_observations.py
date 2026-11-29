@@ -217,6 +217,19 @@ def test_previous_state_returns_newest_complete_stable_observation() -> None:
     assert cache.previous_state("com.example.Editor", command=COMMAND) == s2
     assert cache.previous_state("com.example.Editor", command=COMMAND, controller_key="ctrl-b") is None
 
-    # Expired states are pruned and never returned.
+    # Diff-rendered observations (rendered_full=False) are skipped as diff bases.
+    diff_only = replace(STATE, state_id="s-diff")
+    cache.remember(diff_only, COMMAND, rendered_full=False)
+    assert cache.previous_state("com.example.Editor", command=COMMAND) == s2
+
+    # Invalidating diff bases makes prior observations ineligible for diffing without breaking resolve().
+    cache.invalidate_diff_bases("com.example.Editor")
+    assert cache.previous_state("com.example.Editor", command=COMMAND) is None
+    assert cache.previous_state("com.example.Notes") == other_app
+    assert cache.resolve(replace(COMMAND, parameters={**COMMAND.parameters, "state_id": "s2"})) is not None
+
+    # Expired states are pruned and error messages mention full_state=True.
     now += STATE_TTL_SECONDS + 1.0
-    assert cache.previous_state("com.example.Editor") is None
+    assert cache.previous_state("com.example.Notes") is None
+    with pytest.raises(DesktopProtocolError, match="full_state=True"):
+        cache.resolve(replace(COMMAND, parameters={**COMMAND.parameters, "state_id": "s2"}))
