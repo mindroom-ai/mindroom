@@ -33,6 +33,7 @@ from backend.routes import (
     accounts,
     admin,
     gdpr,
+    google_oauth,
     health,
     instances,
     matrix_oidc,
@@ -185,7 +186,10 @@ rate_logger = logging.getLogger("mindroom.ratelimit")
 async def _logged_rate_limit_exceeded(request: Request, exc: RateLimitExceeded) -> StarletteResponse:  # type: ignore[override]
     client = request.client.host if request.client else "unknown"
     rate_logger.warning("429 Too Many Requests: path=%s client=%s", request.url.path, client)
-    return _rate_limit_exceeded_handler(request, exc)
+    response = _rate_limit_exceeded_handler(request, exc)
+    if request.url.path.startswith(f"{google_oauth.PREFIX}/"):
+        response.headers.update(google_oauth.NO_STORE)
+    return response
 
 
 app.add_exception_handler(RateLimitExceeded, _logged_rate_limit_exceeded)
@@ -288,6 +292,18 @@ app.include_router(accounts.router)
 app.include_router(subscriptions.router)
 app.include_router(instances.router)
 app.include_router(matrix_oidc.router)
+app.include_router(google_oauth.router)
+
+
+class _RelayAccessLogFilter(logging.Filter):
+    """Keep Google's callback query (raw code and state) out of request logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args  # Uvicorn's access logger passes the full path in argument 3.
+        return not (isinstance(args, tuple) and len(args) == 5 and str(args[2]).startswith(f"{google_oauth.PREFIX}/"))
+
+
+logging.getLogger("uvicorn.access").addFilter(_RelayAccessLogFilter())
 app.include_router(members.router)
 app.include_router(provisioner.router)
 app.include_router(admin.router)

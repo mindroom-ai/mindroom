@@ -8,18 +8,21 @@ from typing import TYPE_CHECKING, Any, ClassVar
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from backend.utils.audit import AuditActor
     from fastapi import Request, Response
+
+    from backend.utils.audit import AuditActor
+
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from backend.config import logger, supabase
 from backend.deps import client_ip_from_request
 from backend.utils.audit import redact_audit_details
-from starlette.middleware.base import BaseHTTPMiddleware
 
 
 class AuditLoggingMiddleware(BaseHTTPMiddleware):
     """Write an audit row for every state-changing request that a route accepted with a 2xx status.
 
+    The stateless Google OAuth relay does not write audit rows.
     Rows hold request metadata only: the method, path, status, the account an auth dependency verified,
     and the client IP. Request bodies are never read here; routes that need their data in the audit log,
     such as the admin routes, write explicit entries.
@@ -42,7 +45,7 @@ class AuditLoggingMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
         """Process request and log it when a route accepted a state-changing request."""
-        if request.method not in self.AUDIT_METHODS:
+        if request.method not in self.AUDIT_METHODS or request.url.path == "/oauth/google/token":
             return await call_next(request)
 
         request.state.audit_actor = None
