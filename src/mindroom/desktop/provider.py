@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from PIL.Image import Image as PillowImage
 
 _MACOS_UNICODE_CHUNK_LENGTH = 20
+_XPC_PANEL_SERVICE_BUNDLE_ID = "com.apple.appkit.xpc.openAndSavePanelService"
 
 
 class DesktopProviderError(RuntimeError):
@@ -121,7 +122,13 @@ class DesktopProvider(Protocol):
         """Launch or unhide one exact allowlisted application without stealing foreground focus."""
         ...
 
-    def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
+    def get_app_state(
+        self,
+        app_id: str,
+        *,
+        include_elements: bool = True,
+        window_id: int | None = None,
+    ) -> AccessibilityState:
         """Return one fresh app-scoped accessibility state."""
         ...
 
@@ -268,7 +275,7 @@ class PyAutoGuiDesktopProvider:
         self._capture_screen: Callable[[], PillowImage] = (
             _capture_macos_primary_screen if sys.platform == "darwin" else pyautogui.screenshot
         )
-        self._capture_app_window: Callable[[int, DesktopRect, int | None], PillowImage] | None = (
+        self._capture_app_window: Callable[..., PillowImage] | None = (
             _capture_macos_window if sys.platform == "darwin" else None
         )
         self._display_geometry = macos_displays if sys.platform == "darwin" else self._primary_display_geometry
@@ -308,8 +315,16 @@ class PyAutoGuiDesktopProvider:
         """Launch or unhide one exact allowlisted application without stealing foreground focus."""
         self._accessibility.launch_app(app_id)
 
-    def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
+    def get_app_state(
+        self,
+        app_id: str,
+        *,
+        include_elements: bool = True,
+        window_id: int | None = None,
+    ) -> AccessibilityState:
         """Capture a fresh semantic state for one allowed application."""
+        if window_id is not None:
+            return self._accessibility.get_app_state(app_id, include_elements=include_elements, window_id=window_id)
         return self._accessibility.get_app_state(app_id, include_elements=include_elements)
 
     def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
@@ -333,7 +348,16 @@ class PyAutoGuiDesktopProvider:
             if self._capture_app_window is None:
                 msg = "Window-bound capture is unavailable for this accessibility backend."
                 raise DesktopProviderError(msg)
-            image = self._capture_app_window(target.process_id, region, target.window_id)
+            if target.has_attached_sheet or target.allow_xpc_panel:
+                image = self._capture_app_window(
+                    target.process_id,
+                    region,
+                    target.window_id,
+                    include_child_windows=target.has_attached_sheet,
+                    allow_xpc_panel=target.allow_xpc_panel,
+                )
+            else:
+                image = self._capture_app_window(target.process_id, region, target.window_id)
         if self._mapped_display(region) != display:
             msg = "The display changed during capture; request fresh app state."
             raise DesktopProviderError(msg)
@@ -404,6 +428,7 @@ class PyAutoGuiDesktopProvider:
             process_id=target.process_id,
             window_id=target.window_id,
             window_rect=target.window,
+            allow_xpc_panel=target.allow_xpc_panel,
         )
 
     def perform_action(
@@ -476,7 +501,12 @@ class PyAutoGuiDesktopProvider:
                 if target.window is None:
                     msg = "macOS could not bind the accessibility target to one exact application window."
                     raise DesktopProviderError(msg)
-                resolved_window_id = _resolve_macos_window_id(target.process_id, target.window, target.window_id)
+                resolved_window_id = _resolve_macos_window_id(
+                    target.process_id,
+                    target.window,
+                    target.window_id,
+                    allow_xpc_panel=target.allow_xpc_panel,
+                )
                 macos_input.type_text_background(target.process_id, resolved_window_id, text, before_chunk=target)
             else:
                 _type_macos_unicode(text, before_chunk=target)
@@ -515,6 +545,7 @@ class PyAutoGuiDesktopProvider:
             process_id=target.process_id,
             window_id=target.window_id,
             window_rect=window,
+            allow_xpc_panel=target.allow_xpc_panel,
         )
 
     def keypress(self, *, app_id: str, state_id: str, keys: list[str], allow_window_fallback: bool = False) -> None:
@@ -529,7 +560,12 @@ class PyAutoGuiDesktopProvider:
             if target.window is None:
                 msg = "macOS could not bind the accessibility target to one exact application window."
                 raise DesktopProviderError(msg)
-            resolved_window_id = _resolve_macos_window_id(target.process_id, target.window, target.window_id)
+            resolved_window_id = _resolve_macos_window_id(
+                target.process_id,
+                target.window,
+                target.window_id,
+                allow_xpc_panel=target.allow_xpc_panel,
+            )
             macos_input.keypress_background(target.process_id, resolved_window_id, normalized)
         elif len(normalized) == 1:
             self._pyautogui.press(normalized[0])
@@ -551,6 +587,7 @@ class PyAutoGuiDesktopProvider:
                     target.process_id,
                     target.state.window,
                     target.window_id,
+                    allow_xpc_panel=target.allow_xpc_panel,
                 )
                 macos_input.move_background(
                     target.process_id,
@@ -561,6 +598,7 @@ class PyAutoGuiDesktopProvider:
                         target.process_id,
                         resolved_window_id,
                         target.state.window,
+                        allow_xpc_panel=target.allow_xpc_panel,
                     ),
                 )
             else:
@@ -629,6 +667,7 @@ class PyAutoGuiDesktopProvider:
                     target.process_id,
                     target.state.window,
                     target.window_id,
+                    allow_xpc_panel=target.allow_xpc_panel,
                 )
                 macos_input.drag_background(
                     target.process_id,
@@ -641,6 +680,7 @@ class PyAutoGuiDesktopProvider:
                         target.process_id,
                         resolved_window_id,
                         target.state.window,
+                        allow_xpc_panel=target.allow_xpc_panel,
                     ),
                     before_press=before_press,
                 )
@@ -687,6 +727,8 @@ class PyAutoGuiDesktopProvider:
         process_id: int,
         window_id: int,
         window_rect: DesktopRect,
+        *,
+        allow_xpc_panel: bool = False,
     ) -> Callable[[tuple[int, int]], None]:
         """Verify the background target window still exists with the same PID/window_id/bounds, ignoring occlusion."""
         posted = False
@@ -694,7 +736,7 @@ class PyAutoGuiDesktopProvider:
         def check(_point: tuple[int, int]) -> None:
             nonlocal posted
             try:
-                _macos_window_id(process_id, window_rect, expected_window_id=window_id)
+                _resolve_macos_window_id(process_id, window_rect, window_id, allow_xpc_panel=allow_xpc_panel)
             except DesktopProviderError as exc:
                 if not posted:
                     msg = "The allowed application window changed before any input was sent; nothing was sent."
@@ -712,6 +754,7 @@ class PyAutoGuiDesktopProvider:
                     target.process_id,
                     target.state.window,
                     target.window_id,
+                    allow_xpc_panel=target.allow_xpc_panel,
                 )
                 macos_input.click_background(
                     target.process_id,
@@ -725,6 +768,7 @@ class PyAutoGuiDesktopProvider:
                         target.process_id,
                         resolved_window_id,
                         target.state.window,
+                        allow_xpc_panel=target.allow_xpc_panel,
                     ),
                 )
             else:
@@ -744,10 +788,16 @@ class PyAutoGuiDesktopProvider:
         process_id: int | None,
         window_rect: DesktopRect,
         window_id: int | None = None,
+        allow_xpc_panel: bool = False,
     ) -> None:
         if sys.platform == "darwin":
             if process_id is not None:
-                resolved_window_id = _resolve_macos_window_id(process_id, window_rect, window_id)
+                resolved_window_id = _resolve_macos_window_id(
+                    process_id,
+                    window_rect,
+                    window_id,
+                    allow_xpc_panel=allow_xpc_panel,
+                )
                 macos_input.scroll_background(
                     process_id,
                     x,
@@ -756,7 +806,12 @@ class PyAutoGuiDesktopProvider:
                     horizontal=direction in {"left", "right"},
                     window_id=resolved_window_id,
                     window_rect=window_rect,
-                    check=self._background_pointer_check(process_id, resolved_window_id, window_rect),
+                    check=self._background_pointer_check(
+                        process_id,
+                        resolved_window_id,
+                        window_rect,
+                        allow_xpc_panel=allow_xpc_panel,
+                    ),
                 )
             else:
                 macos_input.scroll(x, y, clicks=clicks, horizontal=direction in {"left", "right"})
@@ -806,27 +861,65 @@ def _capture_macos_primary_screen() -> PillowImage:
     return _pillow_image_from_macos_capture(cg_image)
 
 
-def _capture_macos_window(process_id: int, region: DesktopRect, window_id: int | None = None) -> PillowImage:
+def _capture_macos_window(
+    process_id: int,
+    region: DesktopRect,
+    window_id: int | None = None,
+    *,
+    include_child_windows: bool = False,
+    allow_xpc_panel: bool = False,
+) -> PillowImage:
     """Capture the one Core Graphics window matching the revalidated AX target."""
     import Quartz  # noqa: PLC0415
 
     if not Quartz.CGPreflightScreenCaptureAccess():  # ty: ignore[missing-attribute]
         msg = "macOS Screen Recording permission is required for desktop screenshots."
         raise DesktopProviderError(msg)
-    resolved_window_id = _macos_window_id(process_id, region, expected_window_id=window_id)
+    allow_xpc = allow_xpc_panel and window_id is not None
+    resolved_window_id = _resolve_macos_window_id(process_id, region, window_id, allow_xpc_panel=allow_xpc)
+    capture_kwargs: dict[str, bool] = {}
+    if include_child_windows:
+        capture_kwargs["include_child_windows"] = True
+    if allow_xpc:
+        capture_kwargs["allow_xpc_panel"] = True
     try:
-        cg_image = macos_capture.capture_window(resolved_window_id, process_id, region)
+        cg_image = macos_capture.capture_window(resolved_window_id, process_id, region, **capture_kwargs)
     except macos_capture.MacOSCaptureError as exc:
         raise DesktopProviderError(str(exc)) from exc
-    if _macos_window_id(process_id, region, expected_window_id=resolved_window_id) != resolved_window_id:
+    if (
+        _resolve_macos_window_id(process_id, region, resolved_window_id, allow_xpc_panel=allow_xpc)
+        != resolved_window_id
+    ):
         msg = "The application window changed during capture; request fresh app state."
         raise DesktopProviderError(msg)
     return _pillow_image_from_macos_capture(cg_image)
 
 
-def _resolve_macos_window_id(process_id: int, region: DesktopRect, window_id: int | None) -> int:
+def _resolve_macos_window_id(
+    process_id: int,
+    region: DesktopRect,
+    window_id: int | None,
+    *,
+    allow_xpc_panel: bool = False,
+) -> int:
     """Resolve and validate the exact Core Graphics window ID once before posting background input."""
+    if allow_xpc_panel and window_id is not None:
+        return _macos_window_id(process_id, region, expected_window_id=window_id, allow_xpc_panel=True)
     return _macos_window_id(process_id, region, expected_window_id=window_id)
+
+
+def _is_xpc_panel_cg_window(quartz: object, info: object, owner_pid: int) -> bool:
+    owner_name_key = getattr(quartz, "kCGWindowOwnerName", None)
+    getter = getattr(info, "get", None)
+    if owner_name_key is not None and callable(getter) and getter(owner_name_key) == _XPC_PANEL_SERVICE_BUNDLE_ID:
+        return True
+    try:
+        import AppKit  # noqa: PLC0415
+
+        running_app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(owner_pid)  # ty: ignore[missing-attribute]
+    except (ImportError, AttributeError):
+        return False
+    return running_app is not None and running_app.bundleIdentifier() == _XPC_PANEL_SERVICE_BUNDLE_ID
 
 
 def _macos_window_id(
@@ -834,6 +927,7 @@ def _macos_window_id(
     region: DesktopRect,
     *,
     expected_window_id: int | None = None,
+    allow_xpc_panel: bool = False,
 ) -> int:
     """Resolve the exact Core Graphics window across all Spaces without capturing unrelated pixels."""
     import Quartz  # noqa: PLC0415
@@ -842,12 +936,15 @@ def _macos_window_id(
     window_infos = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID) or ()  # ty: ignore[missing-attribute]
     matching_window_ids: list[int] = []
     for info in window_infos:
-        if int(info.get(Quartz.kCGWindowOwnerPID, -1)) != process_id:  # ty: ignore[missing-attribute]
-            continue
-        if expected_window_id is None and int(info.get(Quartz.kCGWindowLayer, -1)) != 0:  # ty: ignore[missing-attribute]
-            continue
         window_number = int(info.get(Quartz.kCGWindowNumber, -1))  # ty: ignore[missing-attribute]
         if expected_window_id is not None and window_number != expected_window_id:
+            continue
+        owner_pid = int(info.get(Quartz.kCGWindowOwnerPID, -1))  # ty: ignore[missing-attribute]
+        if owner_pid != process_id and not (
+            allow_xpc_panel and expected_window_id is not None and _is_xpc_panel_cg_window(Quartz, info, owner_pid)
+        ):
+            continue
+        if expected_window_id is None and int(info.get(Quartz.kCGWindowLayer, -1)) != 0:  # ty: ignore[missing-attribute]
             continue
         raw_bounds = info.get(Quartz.kCGWindowBounds)  # ty: ignore[missing-attribute]
         if raw_bounds is None:

@@ -237,3 +237,36 @@ def test_off_space_window_falls_back_to_hw_capture_and_validates_geometry(
         )
         with pytest.raises(macos_capture.MacOSCaptureError, match="dimensions"):
             macos_capture.capture_window(3, 42, REGION)
+
+
+def test_window_capture_enables_child_windows_only_for_attached_sheet_and_verifies_bounds(
+    framework: SimpleNamespace,
+) -> None:
+    """Attached-sheet captures opt into child windows while preserving strict contentRect bounds validation."""
+    assert macos_capture.capture_window(3, 42, REGION, include_child_windows=True) == "image"
+    framework.config.setIncludeChildWindows_.assert_called_once_with(True)
+
+    framework.filter_object.contentRect = lambda: _frame(DesktopRect(-1800, 100, 820, 620))
+    with pytest.raises(macos_capture.MacOSCaptureError, match="bounds changed"):
+        macos_capture.capture_window(3, 42, REGION, include_child_windows=True)
+
+
+def test_xpc_open_and_save_panel_owner_requires_opt_in_and_rejects_foreign_pids(
+    framework: SimpleNamespace,
+) -> None:
+    """Only verified openAndSavePanelService windows are accepted with allow_xpc_panel=True; foreign PIDs fail closed."""
+    framework.window.owningApplication = lambda: SimpleNamespace(
+        processID=lambda: 777,
+        bundleIdentifier=lambda: "com.apple.appkit.xpc.openAndSavePanelService",
+    )
+    with pytest.raises(macos_capture.MacOSCaptureError, match="exact application window"):
+        macos_capture.capture_window(3, 42, REGION)
+    assert macos_capture.capture_window(3, 42, REGION, allow_xpc_panel=True) == "image"
+
+    framework.window.owningApplication = lambda: SimpleNamespace(
+        processID=lambda: 888,
+        bundleIdentifier=lambda: "com.evil.ForeignApp",
+        applicationName=lambda: "ForeignApp",
+    )
+    with pytest.raises(macos_capture.MacOSCaptureError, match="exact application window"):
+        macos_capture.capture_window(3, 42, REGION, allow_xpc_panel=True)
