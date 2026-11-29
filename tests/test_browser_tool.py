@@ -30,6 +30,7 @@ from structlog.testing import capture_logs
 
 from mindroom.browser import destination_proxy as browser_proxy
 from mindroom.browser import fetch_guard as browser_fetch_guard
+from mindroom.browser import page_controller as pc
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager, scoped_credentials_path
@@ -322,10 +323,10 @@ async def test_host_act_requires_request() -> None:
 
 def test_resolve_max_chars_behavior() -> None:
     """Snapshot max char resolution handles explicit, efficient, and defaults."""
-    assert BrowserTools._resolve_max_chars(max_chars=128, mode=None) == 128
-    assert BrowserTools._resolve_max_chars(max_chars=0, mode=None) is None
-    assert BrowserTools._resolve_max_chars(max_chars=None, mode="efficient") is None
-    assert BrowserTools._resolve_max_chars(max_chars=None, mode=None) == _DEFAULT_AI_SNAPSHOT_MAX_CHARS
+    assert pc.resolve_snapshot_max_chars(max_chars=128, mode=None) == 128
+    assert pc.resolve_snapshot_max_chars(max_chars=0, mode=None) is None
+    assert pc.resolve_snapshot_max_chars(max_chars=None, mode="efficient") is None
+    assert pc.resolve_snapshot_max_chars(max_chars=None, mode=None) == _DEFAULT_AI_SNAPSHOT_MAX_CHARS
 
 
 def test_resolve_output_dir_defaults_to_runtime_storage_root(tmp_path: Path) -> None:
@@ -1247,12 +1248,13 @@ async def test_desktop_target_dispatches_full_stable_targeting_parity(monkeypatc
         ("act", {"request": {"kind": "click", "ref": "e1"}}),
     ],
 )
-async def test_desktop_target_extension_bridge_fails_closed_after_capability_observation(
+async def test_desktop_target_extension_bridge_fails_closed_within_ttl(
     monkeypatch: pytest.MonkeyPatch,
     action: str,
     arguments: dict[str, object],
 ) -> None:
-    """Once an extension-only bridge reports stable_targeting=False, unbound control re-probes status only and never dispatches mutations."""
+    """Once status reports stable_targeting=False, unbound page control fails locally within the TTL with zero extra round trips."""
+    monkeypatch.setattr("mindroom.custom_tools.browser.validate_server_fetch_url", lambda url, **_kwargs: url)
     status_resp = DesktopResponse(
         request_id="status",
         session_id="session",
@@ -1268,34 +1270,24 @@ async def test_desktop_target_extension_bridge_fails_closed_after_capability_obs
         await tool.browser_control(action=action, **arguments)
 
     assert "stable targeting" in str(exc_info.value)
-    # Only a read-only status probe may run; the mutating browser_control command is never dispatched.
-    assert request.await_count == 1
-    probe_cmd = request.await_args.args[1]
-    assert probe_cmd.action == "browser_observe"
-    assert probe_cmd.parameters == {"browser_action": "status", "browser_parameters": {}}
+    request.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_desktop_target_propagates_and_refreshes_stale_false_stable_targeting_cache(
+async def test_desktop_target_first_call_probes_status_and_respects_false_ttl(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Extension rejection fails closed, and switching the bridge to profile/cdp mode works on the next call via status refresh."""
+    """First-call stable-targeting requests probe status once, cache False for the TTL, and refresh after TTL expiry."""
+    now = [100.0]
+    monkeypatch.setattr("mindroom.custom_tools.browser.time.monotonic", lambda: now[0])
     request = AsyncMock(
         side_effect=[
-            DesktopResponse(
-                request_id="act-1",
-                session_id="session",
-                ok=False,
-                error="Playwright extension cannot execute act: stable page identity is unavailable.",
-            ),
-            # Still extension mode when probed by snapshot(targetId=...)
             DesktopResponse(
                 request_id="probe-1",
                 session_id="session",
                 ok=True,
                 result={"action": "status", "provider": "playwright_mcp_extension", "stable_targeting": False},
             ),
-            # User switches desktop bridge to profile mode -> next control call refreshes and succeeds immediately!
             DesktopResponse(
                 request_id="probe-2",
                 session_id="session",
@@ -1303,7 +1295,7 @@ async def test_desktop_target_propagates_and_refreshes_stale_false_stable_target
                 result={"action": "status", "mode": "profile", "stable_targeting": True},
             ),
             DesktopResponse(
-                request_id="act-2",
+                request_id="act-1",
                 session_id="session",
                 ok=True,
                 result={
@@ -1318,13 +1310,20 @@ async def test_desktop_target_propagates_and_refreshes_stale_false_stable_target
     )
     tool = _desktop_browser(monkeypatch, request)
 
-    with pytest.raises(ValueError, match="stable page identity is unavailable"):
+    # First call probes status once and reports explicit stable-targeting error without dispatching act.
+    with pytest.raises(ValueError, match="does not support action=act"):
         await tool.browser_control(action="act", request={"kind": "click", "ref": "e1"})
+    assert request.await_count == 1
+    assert request.await_args.args[1].action == "browser_observe"
 
+    # Immediate second call within 30s TTL fails closed locally with zero extra round trips.
+    now[0] = 110.0
     with pytest.raises(ValueError, match="does not support targetId in extension mode"):
         await tool.browser_read(action="snapshot", targetId="tab-1")
+    assert request.await_count == 1
 
-    # After mode switch to profile/cdp, the next act call auto-refreshes via status and dispatches seamlessly.
+    # After 30s TTL expires and bridge switches to profile mode, next act re-probes and succeeds immediately.
+    now[0] = 135.0
     clicked = json.loads(
         await tool.browser_control(action="act", targetId="tab-1", request={"kind": "click", "ref": "e1"}),
     )
@@ -1332,7 +1331,6 @@ async def test_desktop_target_propagates_and_refreshes_stale_false_stable_target
     assert clicked["targetId"] == "tab-1"
     commands = [call.args[1] for call in request.await_args_list]
     assert [(cmd.action, cmd.parameters["browser_action"]) for cmd in commands] == [
-        ("browser_control", "act"),
         ("browser_observe", "status"),
         ("browser_observe", "status"),
         ("browser_control", "act"),
@@ -1585,8 +1583,8 @@ async def test_dialog_action_answers_only_the_next_dialog(monkeypatch: pytest.Mo
     }
     first: Any = SimpleNamespace(accept=AsyncMock(), dismiss=AsyncMock())
     later: Any = SimpleNamespace(accept=AsyncMock(), dismiss=AsyncMock())
-    await BrowserTools._handle_dialog(tab, first)
-    await BrowserTools._handle_dialog(tab, later)
+    await pc.handle_dialog(tab, first)
+    await pc.handle_dialog(tab, later)
     if accept:
         first.accept.assert_awaited_once_with("yes")
         first.dismiss.assert_not_awaited()

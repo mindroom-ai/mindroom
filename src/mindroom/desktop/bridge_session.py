@@ -14,7 +14,6 @@ from mindroom.desktop.bridge import DesktopBridge, DesktopBridgePolicy, DesktopC
 from mindroom.desktop.command_journal import controller_journal_key, desktop_journal_path
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.native_config import require_supported_local_access
-from mindroom.desktop.playwright_mcp import PlaywrightMCPBrowserProvider
 from mindroom.desktop.provider import PyAutoGuiDesktopProvider
 from mindroom.desktop.session import open_desktop_client, prepare_desktop_client
 from mindroom.desktop.shell import DesktopShell
@@ -217,7 +216,6 @@ async def _build_bridge(
             output_dir=runtime_paths.storage_root / "desktop-browser",
             extension_token=runtime_paths.env_value("PLAYWRIGHT_MCP_EXTENSION_TOKEN"),
             filesystem=filesystem,
-            extension_provider_cls=PlaywrightMCPBrowserProvider,
         )
         resources.push_async_callback(browser.close)
     provider = (

@@ -1,0 +1,277 @@
+"""Runtime discovery, lazy Playwright loading, CDP endpoint resolution, and payload bounding."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlsplit, urlunsplit
+from uuid import uuid4
+
+import httpx
+
+from mindroom.atomic_file import atomic_write_bytes_at
+from mindroom.browser.fetch_guard import run_browser_tool_url_check
+from mindroom.desktop.native_config import NativeBrowserConfig, NativeConfigError, validate_local_cdp_url
+from mindroom.desktop.playwright_mcp import (
+    MAX_RESULT_CHARS,
+    MAX_RESULT_JSON_BYTES,
+    PlaywrightBrowserError,
+    truncate_result_text,
+)
+from mindroom.path_confinement import open_directory_within_root
+from mindroom.server_fetch_url import ServerFetchUrlError, validate_server_fetch_url
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from playwright.async_api import Browser
+
+type LocalBrowserMode = Literal["profile", "cdp"]
+
+_CDP_DISCOVERY_MAX_BYTES = 64 * 1024
+_CDP_DISCOVERY_TIMEOUT_SECONDS = 10.0
+_MACOS_CHROMIUM_BINARIES = (
+    Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+    Path("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+    Path("/Applications/Chromium.app/Contents/MacOS/Chromium"),
+    Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+)
+
+
+def is_playwright_installed() -> bool:
+    """Return whether ``playwright.async_api`` is importable without importing it eagerly."""
+    if "playwright" in sys.modules and sys.modules["playwright"] is None:
+        return False
+    if "playwright.async_api" in sys.modules:
+        return sys.modules["playwright.async_api"] is not None
+    try:
+        return importlib.util.find_spec("playwright.async_api") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def cached_playwright_chromium_executable() -> Path | None:
+    """Find an installed Playwright Chromium executable in the standard cache without starting a driver."""
+    cache_roots: list[Path] = []
+    if configured := os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
+        cache_roots.append(Path(configured).expanduser())
+    home = Path.home()
+    cache_roots.extend([home / ".cache" / "ms-playwright", home / "Library" / "Caches" / "ms-playwright"])
+    relative_candidates = (
+        Path("chrome-linux/chrome"),
+        Path("chrome-linux64/chrome"),
+        Path("chrome-mac/Chromium.app/Contents/MacOS/Chromium"),
+        Path("chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
+        Path("chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
+        Path("chrome-win/chrome.exe"),
+    )
+    for root in cache_roots:
+        if not root.is_dir():
+            continue
+        for entry in sorted(root.iterdir(), reverse=True):
+            if not entry.is_dir() or not entry.name.startswith("chromium-"):
+                continue
+            for rel in relative_candidates:
+                candidate = entry / rel
+                if candidate.is_file():
+                    return candidate
+    return None
+
+
+def resolve_local_chromium_executable(executable_path: Path | None = None) -> Path | None:
+    """Resolve an available Chromium/Chrome executable for profile mode, or None if unavailable."""
+    if executable_path is not None:
+        resolved = executable_path.expanduser()
+        return resolved if resolved.is_file() else None
+    if cached := cached_playwright_chromium_executable():
+        return cached
+    for binary in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "brave-browser"):
+        if found := shutil.which(binary):
+            return Path(found)
+    if sys.platform == "darwin":
+        for app_binary in _MACOS_CHROMIUM_BINARIES:
+            if app_binary.is_file():
+                return app_binary
+    return None
+
+
+def local_browser_runtime_available(browser_config: NativeBrowserConfig) -> bool:
+    """Check whether the runtime required by ``browser_config.mode`` is actually available."""
+    if browser_config.mode == "extension":
+        return shutil.which("npx") is not None
+    if not is_playwright_installed():
+        return False
+    if browser_config.mode == "cdp":
+        return True
+    return resolve_local_chromium_executable(browser_config.executable_path) is not None
+
+
+def load_async_playwright(*, override: Callable[[], Any] | None = None) -> Callable[[], Any]:
+    """Return the Playwright async entrypoint lazily so non-local modes never require Playwright."""
+    if override is not None:
+        return override
+    if "playwright" in sys.modules and sys.modules["playwright"] is None:
+        msg = (
+            "Playwright is not installed on this computer. "
+            "Install it (`uv pip install playwright && uv run playwright install chromium`) "
+            "or switch desktop browser mode to 'extension'."
+        )
+        raise PlaywrightBrowserError(msg)
+    try:
+        from playwright.async_api import async_playwright as pw_async_playwright  # noqa: PLC0415
+    except ImportError as exc:
+        msg = (
+            "Playwright is not installed on this computer. "
+            "Install it (`uv pip install playwright && uv run playwright install chromium`) "
+            "or switch desktop browser mode to 'extension'."
+        )
+        raise PlaywrightBrowserError(msg) from exc
+    return pw_async_playwright
+
+
+def _cdp_version_url(validated_url: str) -> str:
+    parts = urlsplit(validated_url)
+    path = parts.path or ""
+    if path in {"", "/"}:
+        version_path = "/json/version"
+    elif path.endswith("/json/version"):
+        version_path = path
+    else:
+        version_path = f"{path.rstrip('/')}/json/version"
+    return urlunsplit((parts.scheme.lower(), parts.netloc, version_path, "", ""))
+
+
+def _extract_validated_cdp_ws_url(response: httpx.Response) -> str:
+    if response.is_redirect or 300 <= response.status_code < 400:
+        msg = "Local CDP endpoint returned a redirect, which is not allowed."
+        raise PlaywrightBrowserError(msg)
+    if response.status_code != 200:
+        msg = f"Local CDP endpoint returned HTTP {response.status_code}."
+        raise PlaywrightBrowserError(msg)
+    if len(response.content) > _CDP_DISCOVERY_MAX_BYTES:
+        msg = "Local CDP /json/version response exceeded size limit."
+        raise PlaywrightBrowserError(msg)
+    try:
+        metadata = json.loads(response.content.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        msg = "Local CDP /json/version did not return valid JSON."
+        raise PlaywrightBrowserError(msg) from exc
+    if not isinstance(metadata, dict):
+        msg = "Local CDP /json/version must return a JSON object."
+        raise PlaywrightBrowserError(msg)
+    ws_url = metadata.get("webSocketDebuggerUrl")
+    if not isinstance(ws_url, str) or not ws_url.strip():
+        msg = "Local CDP /json/version did not provide webSocketDebuggerUrl."
+        raise PlaywrightBrowserError(msg)
+    try:
+        validated_ws = validate_local_cdp_url(ws_url)
+    except NativeConfigError as exc:
+        msg = "Local CDP endpoint returned a non-loopback or invalid webSocketDebuggerUrl."
+        raise PlaywrightBrowserError(msg) from exc
+    if urlsplit(validated_ws).scheme.lower() not in {"ws", "wss"}:
+        msg = "Local CDP endpoint webSocketDebuggerUrl must use ws:// or wss://."
+        raise PlaywrightBrowserError(msg)
+    return validated_ws
+
+
+async def resolve_local_cdp_ws_url(cdp_url: str, *, timeout_seconds: float = _CDP_DISCOVERY_TIMEOUT_SECONDS) -> str:
+    """Resolve an HTTP(S) local CDP URL to a validated loopback WebSocket debugger URL without following redirects."""
+    try:
+        validated = validate_local_cdp_url(cdp_url)
+    except NativeConfigError as exc:
+        raise PlaywrightBrowserError(str(exc)) from exc
+    if urlsplit(validated).scheme.lower() in {"ws", "wss"}:
+        return validated
+    version_url = _cdp_version_url(validated)
+    try:
+        async with httpx.AsyncClient(
+            follow_redirects=False,
+            trust_env=False,
+            timeout=min(timeout_seconds, _CDP_DISCOVERY_TIMEOUT_SECONDS),
+        ) as client:
+            response = await client.get(version_url)
+    except httpx.HTTPError as exc:
+        msg = f"Could not reach local CDP endpoint {version_url}: {exc}"
+        raise PlaywrightBrowserError(msg) from exc
+    return _extract_validated_cdp_ws_url(response)
+
+
+def browser_is_connected(browser: Browser) -> bool:
+    """Return whether a Playwright browser instance is still connected."""
+    checker = getattr(browser, "is_connected", None)
+    return bool(checker()) if callable(checker) else True
+
+
+def _json_byte_len(value: object) -> int:
+    return len(json.dumps(value, allow_nan=False, separators=(",", ":")).encode())
+
+
+def bound_json_value(value: object, *, max_bytes: int = MAX_RESULT_JSON_BYTES) -> tuple[object, bool]:
+    """Ensure an evaluate result is finite JSON within the inline desktop reply budget."""
+    try:
+        encoded = json.dumps(value, allow_nan=False, separators=(",", ":")).encode()
+    except (TypeError, ValueError):
+        return truncate_result_text(str(value), max_chars=MAX_RESULT_CHARS), True
+    if len(encoded) <= max_bytes:
+        return value, False
+    if isinstance(value, str):
+        return truncate_result_text(value, max_chars=MAX_RESULT_CHARS), True
+    return truncate_result_text(encoded.decode("utf-8"), max_chars=MAX_RESULT_CHARS), True
+
+
+def bound_list_entries(
+    entries: list[dict[str, Any]],
+    *,
+    keep_latest: bool,
+    max_bytes: int = MAX_RESULT_JSON_BYTES,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Trim a list of JSON dicts so its serialized form fits within ``max_bytes``."""
+    if _json_byte_len(entries) <= max_bytes:
+        return entries, False
+    trimmed = list(entries)
+    while trimmed and _json_byte_len(trimmed) > max_bytes:
+        trimmed.pop(0 if keep_latest else -1)
+    return trimmed, True
+
+
+def write_pdf_artifact(output_dir: Path, pdf_bytes: bytes) -> Path:
+    """Atomically write one 0o600 PDF artifact beneath ``output_dir / 'pdfs'``."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.chmod(0o700)
+    filename = f"mindroom-{uuid4().hex}.pdf"
+    with open_directory_within_root(output_dir, Path("pdfs"), create=True) as directory:
+        atomic_write_bytes_at(directory, filename, pdf_bytes, file_mode=0o600)
+    return output_dir / "pdfs" / filename
+
+
+async def validate_local_browser_url(raw_url: str, *, allow_private_networks: bool) -> str:
+    """Validate one target URL against the desktop browser's private-network and scheme policy."""
+    try:
+        return await run_browser_tool_url_check(
+            validate_server_fetch_url,
+            raw_url,
+            allow_private_networks=allow_private_networks,
+        )
+    except (ServerFetchUrlError, ValueError) as exc:
+        raise PlaywrightBrowserError(str(exc)) from exc
+
+
+__all__ = [
+    "LocalBrowserMode",
+    "bound_json_value",
+    "bound_list_entries",
+    "browser_is_connected",
+    "cached_playwright_chromium_executable",
+    "is_playwright_installed",
+    "load_async_playwright",
+    "local_browser_runtime_available",
+    "resolve_local_cdp_ws_url",
+    "resolve_local_chromium_executable",
+    "validate_local_browser_url",
+    "write_pdf_artifact",
+]

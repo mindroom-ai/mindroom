@@ -16,13 +16,10 @@ import pytest
 from playwright.async_api import Error as PlaywrightError
 
 from mindroom.browser.destination_proxy import PROXIED_WEBRTC_ONLY_ARG, RELAY_ONLY_PROXY_BYPASS
+from mindroom.browser.page_snapshot import friendly_playwright_browser_error_message
 from mindroom.desktop.filesystem import DesktopFilesystem
-from mindroom.desktop.local_browser import (
-    LocalPlaywrightDesktopBrowser,
-    build_desktop_browser_provider,
-    local_browser_runtime_available,
-    resolve_local_cdp_ws_url,
-)
+from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser, build_desktop_browser_provider
+from mindroom.desktop.local_browser_runtime import local_browser_runtime_available, resolve_local_cdp_ws_url
 from mindroom.desktop.native_config import NativeBrowserConfig
 from mindroom.desktop.playwright_mcp import (
     STABLE_BROWSER_CONTROL_ACTIONS,
@@ -75,8 +72,15 @@ class _FakeKeyboard:
 
 
 class _FakePage:
-    def __init__(self, *, url: str = "about:blank", title_text: str = "Untitled") -> None:
+    def __init__(
+        self,
+        *,
+        url: str = "about:blank",
+        title_text: str = "Untitled",
+        opener_page: _FakePage | None = None,
+    ) -> None:
         self.url = url
+        self._opener_page = opener_page
         self._title = title_text
         self._closed = False
         self._listeners: dict[str, list[Any]] = {}
@@ -115,6 +119,9 @@ class _FakePage:
 
     async def route(self, pattern: str, handler: Any) -> None:  # noqa: ANN401
         self.routes.append((pattern, handler))
+
+    async def opener(self) -> _FakePage | None:
+        return self._opener_page
 
     def is_closed(self) -> bool:
         return self._closed
@@ -264,7 +271,7 @@ class _FakePlaywrightManager:
         self.profile_context = profile_context or _FakeContext()
         self.cdp_browser = cdp_browser or _FakeBrowser([_FakeContext()])
         self.launch_calls: list[dict[str, Any]] = []
-        self.cdp_calls: list[tuple[str, int]] = []
+        self.cdp_calls: list[tuple[str, int, bool | None]] = []
         self.stopped = 0
 
     async def start(self) -> Any:  # noqa: ANN401
@@ -275,8 +282,14 @@ class _FakePlaywrightManager:
                 manager.launch_calls.append(kwargs)
                 return manager.profile_context
 
-            async def connect_over_cdp(self, endpoint: str, *, timeout: int = 90_000) -> _FakeBrowser:  # noqa: ASYNC109
-                manager.cdp_calls.append((endpoint, timeout))
+            async def connect_over_cdp(
+                self,
+                endpoint: str,
+                *,
+                timeout: int = 90_000,  # noqa: ASYNC109
+                no_defaults: bool | None = None,
+            ) -> _FakeBrowser:
+                manager.cdp_calls.append((endpoint, timeout, no_defaults))
                 return manager.cdp_browser
 
         class _PW:
@@ -318,7 +331,7 @@ def _patch_cdp_version_response(monkeypatch: pytest.MonkeyPatch, response: httpx
             assert self.kwargs.get("trust_env") is False
             return response
 
-    monkeypatch.setattr("mindroom.desktop.local_browser.httpx.AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr("mindroom.desktop.local_browser_runtime.httpx.AsyncClient", _FakeAsyncClient)
 
 
 @pytest.mark.asyncio
@@ -362,6 +375,7 @@ async def test_profile_mode_lazy_status_start_stop_restart_and_permanent_close(
     launch_kwargs = managers[0].launch_calls[0]
     assert launch_kwargs["user_data_dir"] == str(profile_dir.resolve())
     assert launch_kwargs["args"] == [PROXIED_WEBRTC_ONLY_ARG]
+    assert launch_kwargs["chromium_sandbox"] is True
     assert launch_kwargs["proxy"]["bypass"] == RELAY_ONLY_PROXY_BYPASS
     assert str(launch_kwargs["proxy"]["server"]).startswith("socks5://127.0.0.1:")
     assert provider._destination_proxy is not None
@@ -465,7 +479,13 @@ async def test_cdp_mode_attaches_existing_tabs_preserves_ids_and_does_not_disrup
     assert started.payload["stable_targeting"] is True
     assert started.payload["cdp_policy"] == "explicit_navigations_and_bridge_owned_tabs"
     # Must pass the validated ws:// URL from /json/version, NOT raw http://!
-    assert manager.cdp_calls == [("ws://127.0.0.1:9222/devtools/browser/abc", 90_000)]
+    assert manager.cdp_calls == [("ws://127.0.0.1:9222/devtools/browser/abc", 90_000, True)]
+    # CDP attach leaves active_target_id unset so untargeted mutations cannot hit a random user tab.
+    assert started.payload["activeTargetId"] is None
+    with pytest.raises(PlaywrightBrowserError, match="No live desktop browser tab is currently active"):
+        await provider.execute("act", {"request": {"kind": "press", "key": "Escape"}})
+    # Passive context-level dialog listener prevents Playwright auto-dismiss/beforeunload auto-accept.
+    assert len(context._listeners.get("dialog", ())) == 1
 
     # Pre-existing user context MUST NOT have any catch-all route installed!
     assert context.routes == []
@@ -499,11 +519,31 @@ async def test_cdp_mode_attaches_existing_tabs_preserves_ids_and_does_not_disrup
     later_user_dialog.dismiss.assert_not_awaited()
     later_user_dialog.accept.assert_not_awaited()
 
+    # Invoking the passive context-level dialog listener directly takes no action on the user's dialog.
+    context.emit("dialog", user_dialog)
+    await asyncio.sleep(0)
+    user_dialog.dismiss.assert_not_awaited()
+    user_dialog.accept.assert_not_awaited()
+
     # Opening a bridge-owned tab installs a page-scoped route and dialog handler on ONLY that new tab.
     opened = await provider.execute("open", {"targetUrl": "https://example.com/agent"})
     owned_page = context.pages[-1]
     assert context.routes == []
     assert len(owned_page.routes) == 1
+
+    # Popups opened by a bridge-owned tab inherit ownership, dialog handling, and private-network route guard.
+    popup_page = _FakePage(url="https://example.com/popup", title_text="Popup", opener_page=owned_page)
+    context.add_external_page(popup_page)
+    await asyncio.sleep(0)
+    assert popup_page in provider.owned_pages
+    assert len(popup_page.routes) == 1
+    popup_route = SimpleNamespace(
+        request=SimpleNamespace(url="http://127.0.0.1:8080/internal"),
+        abort=AsyncMock(),
+        continue_=AsyncMock(),
+    )
+    await popup_page.routes[0][1](popup_route)
+    popup_route.abort.assert_awaited_once_with("blockedbyclient")
     owned_dialog = SimpleNamespace(accept=AsyncMock(), dismiss=AsyncMock())
     owned_page.emit("dialog", owned_dialog)
     await asyncio.sleep(0)
@@ -1000,3 +1040,14 @@ def test_cdp_validation_and_provider_factory(tmp_path: Path) -> None:
     assert isinstance(cdp, LocalPlaywrightDesktopBrowser)
     assert browser_provider_capabilities(cdp)["stable_targeting"] is True
     assert browser_provider_capabilities(cdp)["mode"] == "cdp"
+
+
+def test_friendly_sandbox_error_message_guides_user() -> None:
+    """Chromium sandbox startup errors produce actionable remediation guidance."""
+    msg = friendly_playwright_browser_error_message(
+        PlaywrightError("BrowserType.launch_persistent_context: No usable sandbox!"),
+        include_desktop_sandbox_hint=True,
+    )
+    assert msg is not None
+    assert "renderer sandbox" in msg
+    assert "cdp" in msg

@@ -21,7 +21,7 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 from uuid import uuid4
 
-from playwright.async_api import BrowserContext, Dialog, Page, Playwright, async_playwright
+from playwright.async_api import BrowserContext, Page, Playwright, async_playwright
 from playwright.async_api import Error as PlaywrightError
 
 from mindroom.atomic_file import atomic_write_bytes_at, atomic_write_file_at
@@ -79,6 +79,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
 
 _DEFAULT_PROFILE = "mindroom"
+_DESKTOP_STABLE_TARGETING_FALSE_TTL_SECONDS = 30.0
 _DEFAULT_AI_SNAPSHOT_MAX_CHARS = pc.DEFAULT_AI_SNAPSHOT_MAX_CHARS
 _TAB_TITLE_TIMEOUT_SECONDS = pc.TAB_TITLE_TIMEOUT_SECONDS
 _MAX_STAGED_UPLOAD_BYTES = pc.MAX_STAGED_UPLOAD_BYTES
@@ -587,7 +588,7 @@ class BrowserTools(Toolkit):
         self._timeout_seconds = float(timeout_seconds)
         self._command_session_id = uuid4().hex
         self._command_sequences = count()
-        self._desktop_stable_targeting: dict[tuple[str, str, str], bool] = {}
+        self._desktop_stable_targeting: dict[tuple[str, str, str], tuple[bool, float]] = {}
         self._worker_display: str | None = None
         self._worker_workspace: Path | None = None
         self._worker_process_env: dict[str, str] | None = None
@@ -1261,7 +1262,8 @@ class BrowserTools(Toolkit):
         requester_id, agent_name = credential_scope
         target = self._resolve_desktop_target(credential_scope)
         device_key = (target.user_id, target.device_id, target.ed25519)
-        known_stable = self._desktop_stable_targeting.get(device_key)
+        cached_entry = self._desktop_stable_targeting.get(device_key)
+        known_stable: bool | None = cached_entry[0] if cached_entry is not None else None
         needs_stable = (
             action not in SUPPORTED_BROWSER_ACTIONS
             or _clean_str(target_id) is not None
@@ -1270,19 +1272,12 @@ class BrowserTools(Toolkit):
                 for value in (compact, input_ref, interactive, limit, mode, refs, snapshot_format, timeout_ms)
             )
         )
-        if known_stable is False and needs_stable:
-            known_stable = await self._refresh_desktop_stable_targeting(
-                context_client=context.client,
-                target=target,
-                device_key=device_key,
-                requester_id=requester_id,
-                agent_name=agent_name,
-            )
-        # URL validation resolves requester-chosen hostnames, which must not block the event loop.
+        # Validate arguments and URLs before any Matrix round trip (including capability probes).
+        precheck_stable = True if needs_stable else known_stable
         parameters = await run_browser_tool_url_check(
             _desktop_browser_parameters,
             action,
-            stable_targeting=known_stable,
+            stable_targeting=precheck_stable,
             target_url=target_url,
             target_id=target_id,
             limit=limit,
@@ -1307,6 +1302,43 @@ class BrowserTools(Toolkit):
             request=request,
             allow_private_networks=self._allow_private_networks,
         )
+        if needs_stable:
+            known_stable = await self._ensure_desktop_stable_targeting(
+                cached_entry=cached_entry,
+                context_client=context.client,
+                target=target,
+                device_key=device_key,
+                requester_id=requester_id,
+                agent_name=agent_name,
+            )
+            if known_stable is False:
+                _desktop_browser_parameters(
+                    action,
+                    stable_targeting=False,
+                    target_url=target_url,
+                    target_id=target_id,
+                    limit=limit,
+                    max_chars=max_chars,
+                    mode=mode,
+                    snapshot_format=snapshot_format,
+                    refs=refs,
+                    interactive=interactive,
+                    compact=compact,
+                    selector=selector,
+                    depth=depth,
+                    full_page=full_page,
+                    ref=ref,
+                    input_ref=input_ref,
+                    element=element,
+                    image_type=image_type,
+                    level=level,
+                    paths=paths,
+                    timeout_ms=timeout_ms,
+                    accept=accept,
+                    prompt_text=prompt_text,
+                    request=request,
+                    allow_private_networks=self._allow_private_networks,
+                )
         now_ms = round(time.time() * 1000)
         command = DesktopCommand(
             request_id=uuid4().hex,
@@ -1327,11 +1359,14 @@ class BrowserTools(Toolkit):
         if not response.ok:
             error_message = response.error or "Desktop Playwright browser request failed."
             if "stable page identity is unavailable" in error_message:
-                self._desktop_stable_targeting[device_key] = False
+                self._desktop_stable_targeting[device_key] = (False, time.monotonic())
             raise ValueError(error_message)
         result_payload = dict(response.result)
         if isinstance(result_payload.get("stable_targeting"), bool):
-            self._desktop_stable_targeting[device_key] = cast("bool", result_payload["stable_targeting"])
+            self._desktop_stable_targeting[device_key] = (
+                cast("bool", result_payload["stable_targeting"]),
+                time.monotonic(),
+            )
         if response.screenshot is None:
             return json.dumps(result_payload, sort_keys=True, ensure_ascii=False)
         if return_attachment:
@@ -1348,6 +1383,29 @@ class BrowserTools(Toolkit):
         )
         result = await asyncio.to_thread(image_result, image_bytes, metadata=result_payload)
         return await asyncio.to_thread(finalize_tool_media, result)
+
+    async def _ensure_desktop_stable_targeting(
+        self,
+        *,
+        cached_entry: tuple[bool, float] | None,
+        context_client: Any,  # noqa: ANN401 - Matrix AsyncClient
+        target: PinnedMatrixDevice,
+        device_key: tuple[str, str, str],
+        requester_id: str,
+        agent_name: str,
+    ) -> bool:
+        now_mono = time.monotonic()
+        if cached_entry is not None and (
+            cached_entry[0] is True or (now_mono - cached_entry[1]) < _DESKTOP_STABLE_TARGETING_FALSE_TTL_SECONDS
+        ):
+            return cached_entry[0]
+        return await self._refresh_desktop_stable_targeting(
+            context_client=context_client,
+            target=target,
+            device_key=device_key,
+            requester_id=requester_id,
+            agent_name=agent_name,
+        )
 
     async def _refresh_desktop_stable_targeting(
         self,
@@ -1377,7 +1435,7 @@ class BrowserTools(Toolkit):
             timeout_seconds=self._timeout_seconds,
         )
         stable = bool(response.ok and response.result.get("stable_targeting") is True)
-        self._desktop_stable_targeting[device_key] = stable
+        self._desktop_stable_targeting[device_key] = (stable, time.monotonic())
         return stable
 
     async def _status_payload(self, profile_name: str) -> dict[str, Any]:
@@ -1713,10 +1771,6 @@ class BrowserTools(Toolkit):
         )
         return {**payload, "mode": mode, "profile": profile_name}
 
-    @staticmethod
-    def _resolve_max_chars(*, max_chars: int | None, mode: str | None) -> int | None:
-        return pc.resolve_snapshot_max_chars(max_chars=max_chars, mode=mode)
-
     async def _act(
         self,
         *,
@@ -1968,10 +2022,6 @@ class BrowserTools(Toolkit):
                     ) as output_file,
                 ):
                     shutil.copyfileobj(input_file, output_file)
-
-    @staticmethod
-    async def _handle_dialog(tab: _BrowserTabState, dialog: Dialog) -> None:
-        await pc.handle_dialog(tab, dialog)
 
     @staticmethod
     def _resolve_selector(tab: _BrowserTabState, ref_or_selector: str | None) -> str | None:

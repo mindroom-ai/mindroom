@@ -1,0 +1,482 @@
+"""Page and tab action dispatch helpers for ``LocalPlaywrightDesktopBrowser``."""
+
+from __future__ import annotations
+
+from contextlib import suppress
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING, Any, Protocol, cast
+
+from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.browser import page_controller as pc
+from mindroom.desktop.filesystem import DesktopFilesystem, DesktopFilesystemError
+from mindroom.desktop.local_browser_runtime import bound_json_value, bound_list_entries, write_pdf_artifact
+from mindroom.desktop.playwright_mcp import (
+    MAX_RESULT_CHARS,
+    BrowserProviderResult,
+    PlaywrightActionOutcomeUnknownError,
+    PlaywrightBrowserError,
+    optional_browser_bool,
+    optional_browser_nonnegative_int,
+    optional_browser_positive_int,
+    optional_browser_str,
+    reject_unexpected_browser_params,
+    required_browser_str,
+    truncate_result_text,
+    validated_browser_image,
+)
+
+if TYPE_CHECKING:
+    import asyncio
+    from collections.abc import Awaitable, Callable
+    from weakref import WeakSet
+
+    from playwright.async_api import BrowserContext, Page
+
+_SNAPSHOT_ALLOWED_PARAMS = frozenset(
+    {"targetId", "selector", "depth", "maxChars", "limit", "snapshotFormat", "interactive", "compact", "mode", "refs"},
+)
+_SCREENSHOT_ALLOWED_PARAMS = frozenset({"targetId", "fullPage", "ref", "element", "type"})
+_UPLOAD_ALLOWED_PARAMS = frozenset({"paths", "ref", "inputRef", "element", "targetId", "timeoutMs"})
+_DIALOG_ALLOWED_PARAMS = frozenset({"accept", "promptText", "targetId", "timeoutMs"})
+
+
+class LocalBrowserActionHost(Protocol):
+    """Minimal host surface needed by stateless desktop browser action runners."""
+
+    output_dir: Path
+    filesystem: DesktopFilesystem | None
+    registry: pc.BrowserTabRegistry
+    owned_pages: WeakSet[Page]
+    upload_lock: asyncio.Lock
+
+    @property
+    def mode(self) -> str:
+        """Browser mode ('profile' or 'cdp')."""
+        ...
+
+    @property
+    def running(self) -> bool:
+        """Whether the local browser session is live."""
+        ...
+
+    def is_closing(self) -> bool:
+        """Whether teardown or close is in progress."""
+        ...
+
+    def base_payload(self, action: str, *, running: bool | None = None) -> dict[str, object]:
+        """Build standard action response metadata."""
+        ...
+
+    async def ensure_started(self) -> None:
+        """Ensure the local browser session is started."""
+        ...
+
+    async def sync_contexts(self) -> None:
+        """Sync live contexts and pages."""
+        ...
+
+    async def primary_context(self) -> BrowserContext:
+        """Return the primary browser context."""
+        ...
+
+    async def install_page_route(self, page: Page) -> None:
+        """Install the private-network fetch guard on a bridge-owned page."""
+        ...
+
+    async def validate_url(self, raw_url: str) -> str:
+        """Validate a target URL against policy."""
+        ...
+
+    async def run_dispatched[T](self, action: str, call: Awaitable[T]) -> T:
+        """Await a dispatched Playwright call with timeout and error mapping."""
+        ...
+
+    async def require_bound_tab(
+        self,
+        target_id: str | None,
+        *,
+        action: str,
+        require_explicit: bool = False,
+    ) -> tuple[str, pc.BrowserTabState]:
+        """Resolve and verify a live bound tab before dispatch."""
+        ...
+
+
+async def run_open(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
+    """Open a validated URL in a new bridge-owned tab."""
+    reject_unexpected_browser_params(parameters, frozenset({"targetUrl"}))
+    validated_url = await host.validate_url(required_browser_str(parameters, "targetUrl"))
+    await host.ensure_started()
+
+    async def do_open() -> tuple[str, str, str]:
+        context = await host.primary_context()
+        page = await context.new_page()
+        host.owned_pages.add(page)
+        target_id = host.registry.register(page, attach_dialog_handler=True)
+        if host.mode == "cdp":
+            await host.install_page_route(page)
+        host.registry.active_target_id = target_id
+        with suppress(Exception):
+            await page.bring_to_front()
+        await pc.goto_page(page, validated_url, timeout_ms=pc.DEFAULT_TIMEOUT_MS)
+        return target_id, await page.title(), page.url
+
+    target_id, title, url = await host.run_dispatched("open", do_open())
+    return BrowserProviderResult(
+        {**host.base_payload("open", running=True), "targetId": target_id, "title": title, "url": url},
+    )
+
+
+async def run_focus(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
+    """Focus one explicitly targeted live tab and bind it as active."""
+    reject_unexpected_browser_params(parameters, frozenset({"targetId"}))
+    resolved_id, tab = await host.require_bound_tab(
+        optional_browser_str(parameters, "targetId"),
+        action="focus",
+        require_explicit=True,
+    )
+
+    async def do_focus() -> tuple[str, str]:
+        await tab.page.bring_to_front()
+        host.registry.active_target_id = resolved_id
+        return await tab.page.title(), tab.page.url
+
+    title, url = await host.run_dispatched("focus", do_focus())
+    return BrowserProviderResult(
+        {**host.base_payload("focus", running=True), "targetId": resolved_id, "title": title, "url": url},
+    )
+
+
+async def run_close(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
+    """Close one bound live tab and retire its target ID."""
+    reject_unexpected_browser_params(parameters, frozenset({"targetId"}))
+    resolved_id, tab = await host.require_bound_tab(optional_browser_str(parameters, "targetId"), action="close")
+
+    async def do_close() -> None:
+        await tab.page.close()
+        host.owned_pages.discard(tab.page)
+        host.registry.remove(resolved_id)
+
+    await host.run_dispatched("close", do_close())
+    return BrowserProviderResult({**host.base_payload("close", running=True), "targetId": resolved_id})
+
+
+async def run_navigate(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
+    """Navigate one bound live tab to a validated URL."""
+    reject_unexpected_browser_params(parameters, frozenset({"targetUrl", "targetId"}))
+    validated_url = await host.validate_url(required_browser_str(parameters, "targetUrl"))
+    resolved_id, tab = await host.require_bound_tab(optional_browser_str(parameters, "targetId"), action="navigate")
+
+    async def do_navigate() -> tuple[str, str]:
+        title, url = await pc.navigate_tab(tab, validated_url, timeout_ms=pc.DEFAULT_TIMEOUT_MS)
+        host.registry.active_target_id = resolved_id
+        return title, url
+
+    title, url = await host.run_dispatched("navigate", do_navigate())
+    return BrowserProviderResult(
+        {**host.base_payload("navigate", running=True), "targetId": resolved_id, "title": title, "url": url},
+    )
+
+
+async def run_snapshot(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
+    """Capture a bounded AI or ARIA snapshot from one bound tab."""
+    reject_unexpected_browser_params(parameters, _SNAPSHOT_ALLOWED_PARAMS)
+    max_chars = optional_browser_nonnegative_int(parameters, "maxChars")
+    snapshot_mode = optional_browser_str(parameters, "mode")
+    _, tab = await host.require_bound_tab(optional_browser_str(parameters, "targetId"), action="snapshot")
+    effective_max_chars = min(max_chars, MAX_RESULT_CHARS) if max_chars and max_chars > 0 else MAX_RESULT_CHARS
+    snapshot_payload = await host.run_dispatched(
+        "snapshot",
+        pc.capture_snapshot(
+            tab,
+            snapshot_format=optional_browser_str(parameters, "snapshotFormat"),
+            limit=optional_browser_positive_int(parameters, "limit"),
+            max_chars=effective_max_chars,
+            mode=snapshot_mode,
+            refs_mode=optional_browser_str(parameters, "refs"),
+            interactive=optional_browser_bool(parameters, "interactive"),
+            compact=optional_browser_bool(parameters, "compact"),
+            depth=optional_browser_positive_int(parameters, "depth"),
+            selector=optional_browser_str(parameters, "selector"),
+        ),
+    )
+    if "snapshot" in snapshot_payload and isinstance(snapshot_payload["snapshot"], str):
+        snapshot_payload["snapshot"] = truncate_result_text(
+            snapshot_payload["snapshot"],
+            max_chars=effective_max_chars,
+        )
+    elif "elements" in snapshot_payload and isinstance(snapshot_payload["elements"], list):
+        elements, truncated = bound_list_entries(snapshot_payload["elements"], keep_latest=False)
+        snapshot_payload["elements"] = elements
+        snapshot_payload["count"] = len(elements)
+        if truncated:
+            snapshot_payload["truncated"] = True
+    payload: dict[str, object] = {**snapshot_payload, **host.base_payload("snapshot", running=True)}
+    if snapshot_mode is not None:
+        payload["snapshotMode"] = snapshot_mode
+    return BrowserProviderResult(payload)
+
+
+async def run_screenshot(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
+    """Capture a validated PNG/JPEG screenshot from one bound tab."""
+    reject_unexpected_browser_params(parameters, _SCREENSHOT_ALLOWED_PARAMS)
+    full_page = optional_browser_bool(parameters, "fullPage") or False
+    image_type = optional_browser_str(parameters, "type")
+    if image_type is not None and image_type not in {"png", "jpeg"}:
+        msg = "Browser parameter type must be 'png' or 'jpeg'."
+        raise PlaywrightBrowserError(msg)
+    resolved_id, tab = await host.require_bound_tab(optional_browser_str(parameters, "targetId"), action="screenshot")
+    image_bytes, resolved_type, selector = await host.run_dispatched(
+        "screenshot",
+        pc.capture_screenshot(
+            tab,
+            full_page=full_page,
+            ref=optional_browser_str(parameters, "ref"),
+            element=optional_browser_str(parameters, "element"),
+            image_type=image_type,
+        ),
+    )
+    return BrowserProviderResult(
+        payload={
+            **host.base_payload("screenshot", running=True),
+            "fullPage": full_page,
+            "selector": selector,
+            "targetId": resolved_id,
+            "type": resolved_type,
+        },
+        image=validated_browser_image(image_bytes, f"image/{resolved_type}"),
+    )
+
+
+async def run_console(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
+    """Collect bounded console entries across all tabs or one bound tab."""
+    reject_unexpected_browser_params(parameters, frozenset({"targetId", "level"}))
+    requested_target_id = optional_browser_str(parameters, "targetId")
+    level = optional_browser_str(parameters, "level")
+    if not host.running:
+        if requested_target_id is not None:
+            msg = f"Desktop browser is not running; cannot read console for tab {requested_target_id!r}."
+            raise PlaywrightBrowserError(msg)
+        return BrowserProviderResult(
+            {**host.base_payload("console", running=False), "entries": [], "level": level, "targetId": None},
+        )
+    selected_tab: pc.BrowserTabState | None = None
+    if requested_target_id is not None:
+        _, selected_tab = await host.require_bound_tab(requested_target_id, action="console")
+    else:
+        await host.sync_contexts()
+    entries = pc.collect_console(
+        host.registry.tabs,
+        target_id=requested_target_id,
+        level=level,
+        selected_tab=selected_tab,
+    )
+    bounded_entries, truncated = bound_list_entries(entries, keep_latest=True)
+    payload: dict[str, object] = {
+        **host.base_payload("console", running=True),
+        "entries": bounded_entries,
+        "level": level,
+        "targetId": requested_target_id,
+    }
+    if truncated:
+        payload["truncated"] = True
+    return BrowserProviderResult(payload)
+
+
+async def run_dialog(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
+    """Arm how the next dialog on one bound tab should be answered."""
+    reject_unexpected_browser_params(parameters, _DIALOG_ALLOWED_PARAMS)
+    accept = optional_browser_bool(parameters, "accept") or False
+    prompt_text = optional_browser_str(parameters, "promptText")
+    timeout_ms = optional_browser_positive_int(parameters, "timeoutMs")
+    resolved_id, tab = await host.require_bound_tab(optional_browser_str(parameters, "targetId"), action="dialog")
+    pc.arm_dialog(tab, accept=accept, prompt_text=prompt_text, attach_once_if_unattached=host.mode == "cdp")
+    return BrowserProviderResult(
+        {
+            **host.base_payload("dialog", running=True),
+            "accept": accept,
+            "armed": True,
+            "promptText": prompt_text,
+            "targetId": resolved_id,
+            "timeoutMs": timeout_ms,
+        },
+    )
+
+
+async def run_pdf(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
+    """Render one bound tab to a 0o600 PDF artifact beneath ``host.output_dir``."""
+    reject_unexpected_browser_params(parameters, frozenset({"targetId"}))
+    resolved_id, tab = await host.require_bound_tab(optional_browser_str(parameters, "targetId"), action="pdf")
+    pdf_bytes = await host.run_dispatched("pdf", pc.capture_pdf(tab))
+    output_path = await run_blocking_until_complete(write_pdf_artifact, host.output_dir, pdf_bytes)
+    return BrowserProviderResult(
+        {
+            **host.base_payload("pdf", running=True),
+            "bytes": len(pdf_bytes),
+            "path": str(output_path),
+            "targetId": resolved_id,
+        },
+    )
+
+
+async def run_upload(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
+    """Stage descriptor-confined local files and attach them to a file input on one bound tab."""
+    reject_unexpected_browser_params(parameters, _UPLOAD_ALLOWED_PARAMS)
+    raw_paths = parameters.get("paths")
+    if (
+        not isinstance(raw_paths, list)
+        or not raw_paths
+        or any(not isinstance(item, str) or not item.strip() for item in raw_paths)
+    ):
+        msg = "Browser parameter paths must be a non-empty list of file paths."
+        raise PlaywrightBrowserError(msg)
+    if host.filesystem is None:
+        msg = "Desktop browser upload requires configured desktop file access (allowed local folders)."
+        raise PlaywrightBrowserError(msg)
+    resolved_id, tab = await host.require_bound_tab(optional_browser_str(parameters, "targetId"), action="upload")
+    selector = pc.resolve_selector(
+        tab,
+        optional_browser_str(parameters, "inputRef")
+        or optional_browser_str(parameters, "ref")
+        or optional_browser_str(parameters, "element"),
+    )
+    if selector is None:
+        msg = "upload requires ref (snapshot ref or CSS selector)."
+        raise PlaywrightBrowserError(msg)
+    try:
+        sources = [host.filesystem.resolve_upload_source(cast("str", path)) for path in raw_paths]
+    except DesktopFilesystemError as exc:
+        raise PlaywrightBrowserError(str(exc)) from exc
+
+    async with host.upload_lock:
+        retained_bytes = sum(open_tab.upload_staged_bytes for open_tab in host.registry.tabs.values())
+        staging = TemporaryDirectory(prefix="mindroom-desktop-upload-")
+        try:
+            staged_paths, staged_bytes = await run_blocking_until_complete(
+                pc.stage_upload_files,
+                sources,
+                Path(staging.name),
+                pc.MAX_STAGED_UPLOAD_BYTES - retained_bytes,
+            )
+        except BaseException as exc:
+            staging.cleanup()
+            if isinstance(exc, ValueError):
+                raise PlaywrightBrowserError(str(exc)) from exc
+            raise
+        await host.run_dispatched(
+            "upload",
+            pc.attach_staged_upload(
+                tab,
+                selector=selector,
+                staged_paths=staged_paths,
+                staged_bytes=staged_bytes,
+                staging=staging,
+                timeout_ms=optional_browser_positive_int(parameters, "timeoutMs"),
+                is_closing=host.is_closing,
+            ),
+        )
+    return BrowserProviderResult(
+        {
+            **host.base_payload("upload", running=True),
+            "paths": [source.display_path for source in sources],
+            "selector": selector,
+            "targetId": resolved_id,
+        },
+    )
+
+
+def _parse_act_parameters(parameters: dict[str, object]) -> tuple[dict[str, Any], str | None]:
+    reject_unexpected_browser_params(parameters, frozenset({"request", "targetId"}))
+    raw_request = parameters.get("request")
+    if not isinstance(raw_request, dict):
+        msg = "Browser parameter request must be an object."
+        raise PlaywrightBrowserError(msg)
+    request = cast("dict[str, Any]", raw_request)
+    param_target_id = optional_browser_str(parameters, "targetId")
+    request_target_id = pc.clean_str(request.get("targetId"))
+    if param_target_id is not None and request_target_id is not None and param_target_id != request_target_id:
+        msg = "Conflicting targetId values in act parameters and request."
+        raise PlaywrightBrowserError(msg)
+    return request, request_target_id or param_target_id
+
+
+async def run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
+    """Validate and execute one ``act`` request on a bound live tab."""
+    request, requested_target_id = _parse_act_parameters(parameters)
+    resolved_id, tab = await host.require_bound_tab(requested_target_id, action="act")
+    try:
+        pc.validate_act_request(tab, request)
+    except ValueError as exc:
+        raise PlaywrightBrowserError(str(exc)) from exc
+
+    def _on_close() -> None:
+        host.owned_pages.discard(tab.page)
+        host.registry.remove(resolved_id)
+
+    async def do_act() -> tuple[str, dict[str, Any]]:
+        kind, extra = await pc.execute_act(tab, request, on_close=_on_close)
+        if kind != "close":
+            host.registry.active_target_id = resolved_id
+        return kind, extra
+
+    try:
+        kind, extra = await host.run_dispatched("act", do_act())
+    except PlaywrightActionOutcomeUnknownError as exc:
+        if isinstance(exc.__cause__, ValueError):
+            raise PlaywrightBrowserError(str(exc.__cause__)) from exc.__cause__
+        raise
+
+    payload: dict[str, object] = {**host.base_payload("act", running=True), "kind": kind, "targetId": resolved_id}
+    if "result" in extra:
+        bounded_result, truncated = bound_json_value(extra["result"])
+        extra = {**extra, "result": bounded_result}
+        if truncated:
+            payload["result_truncated"] = True
+    payload.update(extra)
+    return BrowserProviderResult(payload)
+
+
+async def run_tab_state(
+    host: LocalBrowserActionHost,
+    action: str,
+    *,
+    include_tab_count: bool,
+) -> BrowserProviderResult:
+    """Return status, start, or tabs payload for ``host``."""
+    if not host.running:
+        payload: dict[str, object] = {
+            **host.base_payload(action, running=False),
+            "activeTargetId": None,
+            "tabs": [],
+        }
+        if include_tab_count:
+            payload["tabCount"] = 0
+        return BrowserProviderResult(payload)
+    await host.sync_contexts()
+    tabs = await host.registry.list_tabs()
+    payload = {
+        **host.base_payload(action, running=True),
+        "activeTargetId": host.registry.active_target_id,
+        "tabs": tabs,
+    }
+    if include_tab_count:
+        payload["tabCount"] = len(tabs)
+    return BrowserProviderResult(payload)
+
+
+ACTION_HANDLERS: dict[str, Callable[[LocalBrowserActionHost, dict[str, object]], Awaitable[BrowserProviderResult]]] = {
+    "act": run_act,
+    "close": run_close,
+    "console": run_console,
+    "dialog": run_dialog,
+    "focus": run_focus,
+    "navigate": run_navigate,
+    "open": run_open,
+    "pdf": run_pdf,
+    "screenshot": run_screenshot,
+    "snapshot": run_snapshot,
+    "upload": run_upload,
+}
+
+__all__ = ["ACTION_HANDLERS", "LocalBrowserActionHost", "run_tab_state"]

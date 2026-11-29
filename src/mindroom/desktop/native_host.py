@@ -1422,7 +1422,7 @@ def _request_permission(permission: str) -> None:
 def _browser_runtime_available(config: NativeDesktopConfig | None) -> bool:
     if config is None or config.browser.mode == "extension":
         return shutil.which("npx") is not None
-    from mindroom.desktop.local_browser import local_browser_runtime_available
+    from mindroom.desktop.local_browser_runtime import local_browser_runtime_available
 
     return local_browser_runtime_available(config.browser)
 
