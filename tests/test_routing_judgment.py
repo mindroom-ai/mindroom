@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from structlog.testing import capture_logs
 
 from mindroom import routing
-from mindroom.config.agent import AgentPrivateConfig
+from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import RouterConfig
@@ -551,6 +551,41 @@ async def test_thread_judge_can_choose_the_last_team_separately_from_all_partici
     assert "code, research" in payload["question"]["criteria"]["last_team"]
     assert payload["guidance"].startswith("The most recent reply came from: team (code, research). ")
     assert selection == ResponderSelection(team_members=members)
+
+
+@pytest.mark.asyncio
+async def test_thread_judge_keeps_private_delegators_only_as_solo_candidates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shared agents that delegate to private agents can reply alone but not on inferred teams."""
+    paths = test_runtime_paths(tmp_path)
+    config = _config()
+    config.router.judgment = None
+    config.agents["hidden"].private = AgentPrivateConfig(per="user")
+    config.agents["delegate"] = AgentConfig(display_name="delegate", delegate_to=["hidden"])
+    config = bind_runtime_paths(config, paths)
+    candidates = ["code", "research", "delegate"]
+    ids = entity_identity_registry(config, paths).current_ids
+    history = [
+        make_visible_message(sender=ids["delegate"].full_id, body="I have a third idea."),
+        make_visible_message(
+            sender=ids["code"].full_id,
+            body="We compared ideas earlier.",
+            content={TEAM_MEMBERS_CONTENT_KEY: candidates},
+        ),
+    ]
+    prior = get_last_thread_responder(history, config, paths, eligible_agent_names=candidates)
+    model = ScriptedModel([answer('{"choice":"team"}')])
+    install_model_providers(monkeypatch, {"default": model})
+
+    selection = await judge_thread_responder("What do you all recommend?", candidates, prior, config, paths, history)
+
+    assert selection == ResponderSelection(team_members=("code", "research"))
+    assert prior == ("code", "research")
+    [sent] = model.requests
+    criteria = json.loads(sent.messages[-1].get_content_string())["question"]["criteria"]
+    assert criteria["candidate_2"].startswith("Only agent delegate replies. ")
 
 
 @pytest.mark.asyncio

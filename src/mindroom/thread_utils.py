@@ -283,11 +283,11 @@ def get_last_thread_responder(
     ):
         if sender is None or sender == ROUTER_AGENT_NAME:
             continue
-        eligible_members = tuple(
-            name for name in members or () if name in eligible and config.agents[name].private is None
-        )
-        if eligible_members:
-            return eligible_members if len(eligible_members) > 1 else eligible_members[0]
+        if members:
+            unsupported_agents = config.get_unsupported_team_agents(list(members), allow_direct_private_agents=False)
+            eligible_members = tuple(name for name in members if name in eligible and name not in unsupported_agents)
+            if eligible_members:
+                return eligible_members if len(eligible_members) > 1 else eligible_members[0]
         if sender in eligible:
             return sender
     return None

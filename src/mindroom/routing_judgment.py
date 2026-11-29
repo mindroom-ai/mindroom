@@ -106,7 +106,8 @@ async def judge_thread_responder(
     thread_id: str | None = None,
 ) -> ResponderSelection:
     """Choose a solo or joint reply in a multi-agent thread; history precedes the current request."""
-    team_members = tuple(name for name in candidates if name in config.agents and config.agents[name].private is None)
+    unsupported_agents = config.get_unsupported_team_agents(list(candidates), allow_direct_private_agents=False)
+    team_members = tuple(name for name in candidates if name not in unsupported_agents)
     team = ResponderSelection(team_members=team_members) if len(team_members) >= 2 else None
     last_team = (
         last_responder
