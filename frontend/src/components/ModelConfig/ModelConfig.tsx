@@ -494,12 +494,16 @@ const MODEL_EDITOR_FIELDS = [
   "context_window",
 ] as const;
 
+function supportsModelApiSelection(provider: string): boolean {
+  return provider === "openai" || provider === "openrouter";
+}
+
 /** Fields More settings leaves out because saving the row drops them for this provider. */
 function modelEditorFields(provider: string): string[] {
   return [
     ...MODEL_EDITOR_FIELDS,
     ...(provider === "ollama" ? [] : ["host"]),
-    ...(provider === "openai" ? [] : ["api"]),
+    ...(supportsModelApiSelection(provider) ? [] : ["api"]),
   ];
 }
 
@@ -962,7 +966,8 @@ export function ModelConfig() {
           delete nextExtraKwargs.base_url;
         }
       }
-    } else {
+    }
+    if (!supportsModelApiSelection(rowDraft.provider)) {
       delete nextModelConfig.api;
     }
     if (Object.keys(nextExtraKwargs).length > 0) {
