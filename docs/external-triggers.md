@@ -191,8 +191,9 @@ The requester must be listed in that source's `subscribers` (or be a trigger/pla
 
 ### Scheduled Python checks (`action="watch_script"`)
 
-`triggers_write(action="watch_script", ...)` registers a durable, restart-surviving Python `check()` function on a poll interval.
-On each due tick, MindRoom runs a fresh short-lived `script_runs` process that calls permitted owner-scoped tools directly with persisted JSON `state` across ticks.
+Use a [shared event source](#shared-external-event-sources) if the system can notify MindRoom instead of needing to be polled.
+`triggers_write(action="watch_script", ...)` schedules a short Python `check()` that can call permitted tools and keep JSON `state` across checks and restarts.
+For a continuous stream or socket connection, use a [background script](tools/background-scripts.md) instead.
 When `check()` returns `None`, updated `state` is saved and **zero LLM tokens** are spent; when `check()` returns a `dict`, it enters the reactive trigger pipeline (optional cheap triage, deduplication, rate limits, cooldown, expiry, `once`, and `reopen_on_fire`).
 
 ```python
@@ -658,7 +659,7 @@ A successful non-heartbeat request to a direct trigger (`POST /api/triggers/{tri
 
 A polling watcher should store the last observed state and compare before sending.
 A webhook watcher should deduplicate webhook delivery IDs before calling MindRoom.
-Prefer `watch_script` for polling that can run inside MindRoom.
+Prefer [scheduled Python checks](#scheduled-python-checks-actionwatch_script) for polling that can run inside MindRoom.
 Verify a direct trigger with a test delivery from the real watcher process, using the same unit and environment as production, not your shell.
 
 A healthy watcher should send one heartbeat per configured interval without a regular delivery, not one per poll.

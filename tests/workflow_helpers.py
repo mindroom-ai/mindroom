@@ -47,7 +47,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.providers.identity import model_identity
 from mindroom.script_runs.broker import ScriptRuntimeWorkerAuthority, ScriptToolBroker
-from mindroom.script_runs.launch_contract import GATEWAY_URL_ENV, RUN_ID_ENV, TOKEN_PATH_ENV
+from mindroom.script_runs.launch_contract import ENTRY_ENV, GATEWAY_URL_ENV, RUN_ID_ENV, TOKEN_PATH_ENV
 from mindroom.script_runs.manager import ScriptRunManager
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunRecord, ScriptRunState
 from mindroom.script_runs.reasons import (
@@ -275,6 +275,7 @@ class FakeWorkflowGateway:
 
 def sdk_env(monkeypatch: pytest.MonkeyPatch, gateway: FakeWorkflowGateway) -> None:
     """Point the SDK at *gateway* as the launcher would, with no pause between retries."""
+    monkeypatch.setenv(ENTRY_ENV, "workflow")
     monkeypatch.setenv(GATEWAY_URL_ENV, gateway.url)
     monkeypatch.setenv(RUN_ID_ENV, SCRIPT_RUN_ID)
     monkeypatch.setenv(TOKEN_PATH_ENV, str(gateway.token_path))

@@ -384,10 +384,14 @@ async def test_policy_gateway_routes_and_manager_isolation(tmp_path: Path) -> No
         policy={"script_check_allowed_tools": ["calculator", "triggers"]},
     )
     assert (
-        resolve_current_script_tool(ctx_pol, ScriptToolGrant("calculator", "calculate"), script_check=True) is not None
+        resolve_current_script_tool(ctx_pol, ScriptToolGrant("calculator", "calculate"), run_kind="script_check")
+        is not None
     )
-    assert resolve_current_script_tool(ctx_pol, ScriptToolGrant("website", "read_url"), script_check=True) is None
-    assert resolve_current_script_tool(ctx_pol, ScriptToolGrant("triggers", "triggers_read"), script_check=True) is None
+    assert resolve_current_script_tool(ctx_pol, ScriptToolGrant("website", "read_url"), run_kind="script_check") is None
+    assert (
+        resolve_current_script_tool(ctx_pol, ScriptToolGrant("triggers", "triggers_read"), run_kind="script_check")
+        is None
+    )
 
     store = ScriptRunStore(ctx_pol.runtime_paths)
     broker = ScriptToolBroker(store=store, runtime_resolver=_SimpleResolver(ctx_pol))
@@ -439,6 +443,31 @@ async def test_policy_gateway_routes_and_manager_isolation(tmp_path: Path) -> No
     assert [r.run_id for r in await manager.list(ctx_pol)] == [plain_run.run_id]
     with pytest.raises(ScriptRunManagerError, match="not found"):
         await manager.cancel(ctx_pol, run_id=sc_run.run_id)
+
+
+@_LINUX_ONLY
+@pytest.mark.asyncio
+async def test_live_script_check_receives_structured_shell_result(tmp_path: Path) -> None:
+    """A scheduled check can use shell() output and a nonzero exit code from an allowed command."""
+    source = """\
+from mindroom.workflow import shell
+
+def check():
+    result = shell("echo check-output; exit 3")
+    assert "check-output" in result.output, result
+    state.set("exit_code", result.exit_code)
+"""
+    async with _live_harness(
+        tmp_path,
+        tools=["triggers", "script", "shell"],
+        policy={"script_check_allowed_tools": ["shell"]},
+    ) as h:
+        _create_live_rule(h, "sc_shell", source)
+
+        assert await h.service.poll_script_checks_once() == 0
+        checkpoint = h.trig_store.get_script_check_checkpoint("sc_shell")
+        assert checkpoint is not None
+        assert (checkpoint.last_error_code, checkpoint.state) == (None, {"exit_code": 3})
 
 
 @_LINUX_ONLY

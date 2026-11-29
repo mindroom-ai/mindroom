@@ -282,6 +282,26 @@ def test_plugins_check_cli_strict_accepts_a_plugin_that_imports_only_the_plugin_
     assert "plugin API" not in result.stdout
 
 
+@pytest.mark.parametrize("private_import", [False, True])
+def test_plugins_check_cli_strict_allows_workflow_imports_in_scripts(tmp_path: Path, private_import: bool) -> None:
+    """The workflow SDK is public, but the same plugin script still cannot import internals in strict mode."""
+    source = "from mindroom.workflow import ToolError, tool\n"
+    if private_import:
+        source += "from mindroom.hooks import hook\n"
+    plugin_root = _write_plugin(
+        tmp_path / "plugin",
+        manifest={"name": "imports-demo"},
+        modules={"scripts/check.py": source},
+    )
+
+    result = runner.invoke(app, ["plugins", "check", "--strict", "--json", str(plugin_root)])
+
+    assert result.exit_code == int(private_import), result.output
+    assert json.loads(result.stdout)["internal_imports"] == (
+        [{"path": "scripts/check.py", "line": 2, "name": "mindroom.hooks.hook"}] if private_import else []
+    )
+
+
 def test_plugins_check_cli_strict_accepts_a_plugin_whose_tests_beside_its_modules_import_internals(
     tmp_path: Path,
 ) -> None:

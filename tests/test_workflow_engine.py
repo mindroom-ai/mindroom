@@ -1022,24 +1022,23 @@ def _withhold_hooks() -> HookBindings:
     return HookBindings(registry=HookRegistry.from_plugins([_plugin("guard", [withhold])]))
 
 
-def test_shell_exit_completes_distinguishes_plain_and_workflow_contracts() -> None:
-    """_shell_exit_completes settles only non-counting shell outcomes (with int exit_code for workflows)."""
+def test_shell_exit_completes_requires_an_exit_code_for_structured_calls() -> None:
+    """A nonzero exit is a result, not a tool failure, when the required exit code is available."""
     sh, other = ScriptToolGrant("shell", "run_shell_command"), ScriptToolGrant("counter", "append")
-    cases: list[tuple[str | None, ScriptToolGrant, str, bool, dict[str, object] | None, bool]] = [
-        (None, sh, "failed", False, None, True),
-        ("wf-1", sh, "failed", False, {"exit_code": 2}, True),
-        ("wf-1", sh, "failed", False, None, False),
-        ("wf-1", sh, "failed", False, {"exit_code": True}, False),
-        (None, sh, "failed", True, {"exit_code": 2}, False),
-        ("wf-1", sh, "declined", True, {"exit_code": 2}, False),
-        (None, other, "failed", False, {"exit_code": 2}, False),
+    cases: list[tuple[bool, ScriptToolGrant, str, bool, dict[str, object] | None, bool]] = [
+        (False, sh, "failed", False, None, True),
+        (True, sh, "failed", False, {"exit_code": 2}, True),
+        (True, sh, "failed", False, None, False),
+        (True, sh, "failed", False, {"exit_code": True}, False),
+        (False, sh, "failed", True, {"exit_code": 2}, False),
+        (True, sh, "declined", True, {"exit_code": 2}, False),
+        (False, other, "failed", False, {"exit_code": 2}, False),
     ]
-    for wf, grant, status, counts, meta, expected in cases:
-        run = ScriptRunRecord("r", "a", "@u:t", "!r:t", "d", (grant,), "h", workflow_run_id=wf)
+    for structured, grant, status, counts, meta, expected in cases:
         call = ScriptCallRecord("r", "c", grant, "d", ScriptCallState.PENDING, "2026-01-01T00:00:00Z")
         ref = "plugin_hook" if status == "declined" else None
         out = ToolOutcome(content="e", is_error=True, counts_as_tool_failure=counts, refused_by=ref)
-        assert _shell_exit_completes(run, call, CallResult(status, out), meta) is expected  # type: ignore[arg-type]
+        assert _shell_exit_completes(call, CallResult(status, out), meta, structured=structured) is expected  # type: ignore[arg-type]
 
 
 @pytest.mark.asyncio

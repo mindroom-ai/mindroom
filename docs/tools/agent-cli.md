@@ -158,8 +158,7 @@ Use `-c CODE` for a snippet, `-` or no argument to read stdin, or a filename to 
 Arguments after the snippet, `-`, or the filename go to `sys.argv` unchanged.
 Snippets and stdin print a final expression if it is not `None` (as JSON when possible); files print only what the script writes.
 Run `mindroom-agent python --help` for usage.
-[Background scripts](background-scripts.md#calling-agent-tools-from-a-script) already run Python; they use `MindRoomTools` for tool calls.
-[Durable workflows](workflows.md) import `mindroom.workflow` directly.
+[Background scripts](background-scripts.md#calling-agent-tools-from-a-script) and [durable workflows](workflows.md) import their tool helpers from `mindroom.workflow` directly.
 
 The runner provides pre-imported `mindroom.workflow` helpers: `tool`, `shell`, `foreach`, `parallel`, `list_tools`, `search_tools`, and `describe_tool`, plus their result and error types.
 `describe_tool(toolkit, function=None)` returns the tool’s description and input schema; omit `function` for single-function toolkits, including deferred ones.

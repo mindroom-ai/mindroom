@@ -1,8 +1,8 @@
-"""Python SDK for durable workflows and inline tool calls.
+"""Python SDK for durable workflows, background scripts, and inline tool calls.
 
-Standard library only, plus the shared script gateway and agent CLI transports.
+Uses only the standard library and MindRoom's lightweight clients.
 In a durable workflow, MindRoom calls `main(args)` and saves the run's nodes.
-In `mindroom-agent python`, tool calls use the current shell window and are not saved as workflow nodes.
+In a background script or `mindroom-agent python`, tool calls are not saved as workflow nodes.
 """
 
 from __future__ import annotations
@@ -26,13 +26,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Self, cast
 
-from mindroom.script_runs.launch_contract import RUN_ID_ENV
+from mindroom.script_runs.launch_contract import ENTRY_ENV, RUN_ID_ENV
 from mindroom.script_runs.transport import (
     GatewayDecodeError,
     GatewayHTTPError,
     GatewayTransportError,
     ScriptGatewayTransport,
 )
+from mindroom.script_sdk import MindRoomToolCallError, MindRoomTools
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
@@ -111,7 +112,10 @@ class AgentError(WorkflowError):
 
 
 class ToolError(WorkflowError):
-    """kind: failed | denied | cancelled | unavailable | indeterminate (the call may have run; check its effect)."""
+    """Tool failures include failed, denied, cancelled, unavailable, and result_unavailable.
+
+    For indeterminate calls, check their effects before retrying.
+    """
 
 
 class PartialFailure(WorkflowError):  # noqa: N818 - the name the workflow's author catches.
@@ -166,12 +170,16 @@ _local = _Local()
 _lanes_cond = threading.Condition()
 
 
+def _has_script_entry(entry: str) -> bool:
+    return bool(os.environ.get(RUN_ID_ENV)) and os.environ.get(ENTRY_ENV) == entry
+
+
 def _durable_mode() -> bool:
-    return bool(os.environ.get(RUN_ID_ENV) or _local.lane is not None or _local.loading)
+    return _local.lane is not None or _local.loading or _has_script_entry("workflow")
 
 
 def _require_durable(function: str) -> None:
-    if not _durable_mode() and os.environ.get(_CLI_TOKEN_ENV):
+    if not _durable_mode():
         msg = f"{function}() is only available inside durable workflows (use the workflow tool)."
         raise WorkflowError(msg)
 
@@ -733,12 +741,36 @@ def tool(toolkit: str, function: str, /, *, cached: bool = True, **arguments: ob
     """Call one of the owner's tools and return its JSON result; `cached` only applies to durable workflows."""
     if _durable_mode():
         return _call("tool", {"toolkit": toolkit, "function": function, "arguments": arguments}, cached=cached)
+    if _has_script_entry("script"):
+        try:
+            client = MindRoomTools(structured_shell=True)
+        except RuntimeError as exc:
+            raise ToolError(str(exc), kind="unavailable") from exc
+        try:
+            return client.call(toolkit, function, **arguments)
+        except MindRoomToolCallError as exc:
+            raise ToolError(str(exc), kind=_script_tool_error_kind(exc)) from exc
     return _inline_backend().tool(toolkit, function, arguments)
 
 
+def _script_tool_error_kind(exc: MindRoomToolCallError) -> str:
+    if exc.state in {None, "indeterminate"}:
+        return "indeterminate"
+    refusal = exc.__cause__
+    if isinstance(refusal, GatewayHTTPError) and refusal.status in {401, 403, 404}:
+        return "unavailable"
+    return {
+        "approval_denied": "denied",
+        "cancelled": "cancelled",
+        "capability_revoked": "unavailable",
+        "invalid_tool_result": "result_unavailable",
+        "result_too_large": "result_unavailable",
+    }.get(exc.kind, "failed")
+
+
 def _inline_backend(*, discovery: bool = False) -> CliBackend:
-    if discovery and _durable_mode():
-        msg = "Tool discovery helpers are only available in inline Python or CLI execution, not durable workflows."
+    if discovery and (_durable_mode() or _has_script_entry("script")):
+        msg = "Tool discovery helpers are only available in inline Python or CLI execution."
         raise WorkflowError(msg)
     if not os.environ.get(_CLI_TOKEN_ENV):
         msg = "Tool calls are unavailable in this environment (e.g. sandbox mode has no MindRoom tool bridge)."
