@@ -635,7 +635,7 @@ class MacAccessibilityBackend:
             allow_value_change=allow_value_change,
         )
         reference = target_validator(current, index)
-        expected_metadata = self._stored_state(app_id, state_id).identities[element_index].metadata_fingerprint
+        expected_metadata = current.identities[index].metadata_fingerprint
         error = self._services.AXUIElementSetAttributeValue(reference, self._services.kAXFocusedAttribute, True)
         if error != self._services.kAXErrorSuccess:
             raise AccessibilityActionOutcomeUnknownError(focus_error_message)

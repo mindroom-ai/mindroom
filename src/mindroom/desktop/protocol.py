@@ -199,7 +199,7 @@ def desktop_settle_ms(
 
 def validate_batch_steps(steps: object, *, settle_ms: int = 0) -> list[dict[str, object]]:
     """Validate declarative batch steps, their per-action parameters, and total wait budget."""
-    if isinstance(settle_ms, bool) or not isinstance(settle_ms, int) or settle_ms < 0:
+    if isinstance(settle_ms, bool) or not isinstance(settle_ms, int) or not 0 <= settle_ms <= MAX_SETTLE_MS:
         msg = f"Desktop settle_ms must be an integer from 0 to {MAX_SETTLE_MS}."
         raise DesktopProtocolError(msg)
     if not isinstance(steps, list) or not 1 <= len(steps) <= MAX_BATCH_STEPS:
