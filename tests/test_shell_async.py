@@ -909,6 +909,24 @@ def test_shell_strips_runner_state_from_sandboxed_call_overlays_only(sandbox: bo
     assert subprocess_env["NO_PROXY"] == "localhost"
 
 
+@pytest.mark.parametrize("sandbox", [False, True], ids=["ordinary-runner", "sandbox"])
+@pytest.mark.parametrize("source", ["process", "base", "call"])
+def test_shell_strips_python_environment_in_sandbox_only(sandbox: bool, source: str) -> None:
+    """Neither inherited nor explicit Python settings should survive the sandbox's final scrub."""
+    python_env = {"VIRTUAL_ENV": "/opt/venv", "PYTHONPATH": "/opt/python"}
+    subprocess_env = shell_subprocess_env(
+        {},
+        call_environment=ToolEnvironment(values=python_env if source == "call" else {}),
+        base_process_env=python_env if source == "base" else None,
+        process_environ={"PATH": "/usr/bin", **(python_env if source == "process" else {})},
+        in_sandbox_request=True,
+        sandbox=sandbox,
+    )
+    assert subprocess_env["PATH"] == "/usr/bin"
+    for name, value in python_env.items():
+        assert subprocess_env.get(name) == (None if sandbox else value)
+
+
 @pytest.mark.asyncio
 async def test_local_shell_replaces_stale_agent_workspace_env(tmp_path: Path) -> None:
     """Local shell execution should replace a stale process workspace with base_dir."""

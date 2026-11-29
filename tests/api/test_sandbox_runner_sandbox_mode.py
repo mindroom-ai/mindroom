@@ -156,6 +156,8 @@ def sandbox_runner_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Itera
         {
             "RUNNER_SECRET": "must-never-leak",
             "MINDROOM_AGENT_CLI_TOKEN": "cli-must-never-leak",
+            "VIRTUAL_ENV": str(tmp_path / "runner-venv"),
+            "PYTHONPATH": str(sandbox_exec._project_src_path()),
         },
     )
     _clear_dedicated_runner_env(monkeypatch)
@@ -218,7 +220,10 @@ def test_empty_scratch_sandbox_uses_worker_workspace_without_resolve_agent_runti
         lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("request_execution_env must not run")),
     )
 
-    cmd = 'printf \'%s|%s|%s|%s\' "$(pwd)" "$MINDROOM_AGENT_WORKSPACE" "$HOME" "${RUNNER_SECRET:-unset}:${MINDROOM_AGENT_CLI_TOKEN:-unset}"'
+    cmd = (
+        'printf \'%s|%s|%s|%s|%s\' "$(pwd)" "$MINDROOM_AGENT_WORKSPACE" "$HOME" '
+        '"${RUNNER_SECRET:-unset}:${MINDROOM_AGENT_CLI_TOKEN:-unset}" "${VIRTUAL_ENV-unset}:${PYTHONPATH-unset}"'
+    )
     frames = _post_execute(
         client,
         worker_key=worker_key,
@@ -230,11 +235,11 @@ def test_empty_scratch_sandbox_uses_worker_workspace_without_resolve_agent_runti
         sandbox=True,
         stream_io=stream_io,
     )
-    assert frames[-1]["ok"] is True
+    assert frames[-1]["ok"] is True, frames[-1]
     output = _streamed_stdout(frames) if stream_io else frames[-1]["result"]
     worker_root = worker_root_path(storage_root, worker_key).resolve()
     expected_workspace = (worker_root / "workspace").resolve()
-    assert output == f"{expected_workspace}|{expected_workspace}|{worker_root}|unset:unset"
+    assert output == f"{expected_workspace}|{expected_workspace}|{worker_root}|unset:unset|unset:unset"
     assert not (storage_root / "agents" / "code" / "workspace").exists()
 
     if not stream_io:
