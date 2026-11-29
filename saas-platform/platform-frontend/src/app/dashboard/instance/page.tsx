@@ -435,7 +435,7 @@ function InstanceDetails({ userId, authLoading }: { userId: string | null; authL
         </Card>
       )}
 
-      {userId && (
+      {userId && instance.status !== 'deprovisioned' && (
         <MembersCard key={`${instance.instance_id}:${instance.status}`} instanceId={instance.instance_id} userId={userId} />
       )}
     </div>

@@ -96,6 +96,7 @@ describe('InstancePage', () => {
     expect(await screen.findByRole('button', { name: 'Open billing' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Start Instance/ })).not.toBeInTheDocument()
     expect(screen.getByText('Instance is stopped. Add or restore billing to start it again.')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Members' })).toBeInTheDocument()
   })
 
   it('offers reprovisioning a deprovisioned instance while the plan runs', async () => {
@@ -106,6 +107,7 @@ describe('InstancePage', () => {
 
     expect(await screen.findByRole('button', { name: /Reprovision Instance/ })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Open billing' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Members' })).not.toBeInTheDocument()
   })
 
   it('asks an account without a plan to choose one', async () => {
