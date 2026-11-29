@@ -21,6 +21,7 @@ class _Observation:
     expires_at: float
     screenshot_captured: bool = False
     tree_captured: bool = True
+    pinned_window_id: int | None = None
 
 
 @dataclass
@@ -38,6 +39,7 @@ class DesktopObservations:
         controller_key: str = "",
         screenshot_captured: bool = False,
         tree_captured: bool = True,
+        pinned_window_id: int | None = None,
     ) -> None:
         """Retain an observed state without extending existing reference lifetimes."""
         self._prune()
@@ -54,6 +56,7 @@ class DesktopObservations:
             self.clock() + STATE_TTL_SECONDS,
             screenshot_captured=screenshot_captured,
             tree_captured=tree_captured,
+            pinned_window_id=pinned_window_id,
         )
         while len(self._states) > MAX_RETAINED_STATES:
             self._states.popitem(last=False)
@@ -116,6 +119,13 @@ class DesktopObservations:
             and observed.screenshot_captured
             and (not observed.tree_captured or observed.state.truncated or observed.state.stability != "stable")
         )
+
+    def pinned_window_id(self, state_id: object) -> int | None:
+        """Return the explicit window_id pinned to this retained observation, if any."""
+        if not isinstance(state_id, str):
+            return None
+        observed = self._states.get(state_id)
+        return None if observed is None else observed.pinned_window_id
 
     def _prune(self) -> None:
         now = self.clock()

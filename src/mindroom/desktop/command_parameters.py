@@ -5,6 +5,7 @@ from __future__ import annotations
 from mindroom.desktop.protocol import DesktopProtocolError
 
 _MAX_PARAMETER_IDENTIFIER_LENGTH = 256
+_MAX_POSITIVE_INT_ID = 0xFFFFFFFF
 _MAX_PARAMETER_LENGTHS = {"text": 2_000, "value": 2_000, "path": 4_096, "cwd": 4_096, "command": 8_192}
 
 
@@ -30,6 +31,17 @@ def optional_int_parameter(parameters: dict[str, object], key: str) -> int | Non
     if key not in parameters:
         return None
     return required_int_parameter(parameters, key)
+
+
+def optional_positive_int_parameter(parameters: dict[str, object], key: str) -> int | None:
+    """Return the positive 32-bit integer parameter ``key``, or ``None`` when it is absent."""
+    if key not in parameters:
+        return None
+    value = required_int_parameter(parameters, key)
+    if not 1 <= value <= _MAX_POSITIVE_INT_ID:
+        msg = f"Desktop parameter {key} must be a positive integer."
+        raise DesktopProtocolError(msg)
+    return value
 
 
 def optional_bool_parameter(parameters: dict[str, object], key: str) -> bool:

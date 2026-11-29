@@ -17,10 +17,12 @@ from mindroom.desktop.accessibility import (
     PRIMARY_SCREEN_APP_ID,
     AccessibilityActionOutcomeUnknownError,
     AccessibilityError,
+    AccessibilityWindowChangedError,
     app_targetable,
 )
 from mindroom.desktop.command_journal import DesktopCommandJournal, controller_journal_key
 from mindroom.desktop.command_parameters import (
+    optional_positive_int_parameter,
     reject_unexpected_parameters,
     required_object_parameter,
     required_str_parameter,
@@ -52,6 +54,7 @@ from mindroom.desktop.protocol import (
     DesktopResponse,
     desktop_observation_mode,
     desktop_settle_ms,
+    desktop_window_id,
     event_content,
 )
 from mindroom.desktop.provider import (
@@ -81,6 +84,7 @@ if TYPE_CHECKING:
 
     from mindroom.desktop.accessibility import AccessibilityState
     from mindroom.desktop.protocol import EncryptedDesktopMedia
+    from mindroom.desktop.provider import ScreenCapture
 
 logger = get_logger(__name__)
 
@@ -213,6 +217,7 @@ class _Execution:
     capture_app: str | None = None
     capture_state_id: str | None = None
     follow_up_app: str | None = None
+    pinned_window_id: int | None = None
     browser_image: BrowserImage | None = None
 
 
@@ -701,7 +706,10 @@ class DesktopBridge:
         if policy_error is not None:
             return self._error_response(command, policy_error)
         try:
-            resolved, mode, settle_ms, allow_window_fallback = self._prepare_command(command, controller_key)
+            resolved, mode, settle_ms, allow_window_fallback, pinned_window_id = self._prepare_command(
+                command,
+                controller_key,
+            )
         except DesktopProtocolError as exc:
             return self._error_response(command, str(exc))
         self._journal.remember_started(command, command_fingerprint, controller_key)
@@ -716,6 +724,7 @@ class DesktopBridge:
             controller_key,
             mode=mode,
             allow_window_fallback=allow_window_fallback,
+            pinned_window_id=pinned_window_id,
         )
         return await self._execution_response(command, execution, mode, controller_key, settle_ms=settle_ms)
 
@@ -723,9 +732,9 @@ class DesktopBridge:
         self,
         command: DesktopCommand,
         controller_key: str,
-    ) -> tuple[DesktopCommand, DesktopObservationMode, int, bool]:
+    ) -> tuple[DesktopCommand, DesktopObservationMode, int, bool, int | None]:
         if command.action in DESKTOP_FILE_ACTIONS | DESKTOP_SHELL_ACTIONS:
-            unexpected = sorted({"observation", "settle_ms"} & command.parameters.keys())
+            unexpected = sorted({"observation", "settle_ms", "window_id"} & command.parameters.keys())
             if unexpected:
                 msg = f"Unexpected desktop parameters: {', '.join(unexpected)}."
                 raise DesktopProtocolError(msg)
@@ -736,14 +745,21 @@ class DesktopBridge:
             supplied="settle_ms" in command.parameters,
             mode=mode,
         )
+        desktop_window_id(
+            command.action,
+            command.parameters.get("window_id"),
+            supplied="window_id" in command.parameters,
+        )
         if settle_ms > 0 and command.expires_at_ms - round(self.clock() * 1000) <= settle_ms:
             msg = "Desktop settle_ms exceeds the remaining command lifetime."
             raise DesktopProtocolError(msg)
         if "state_id" in command.parameters:
             resolved = self._observations.resolve(command, controller_key=controller_key)
-            allow_window_fallback = self._observations.allows_window_fallback(resolved.parameters["state_id"])
-            return resolved, mode, settle_ms, allow_window_fallback
-        return command, mode, settle_ms, False
+            state_id = resolved.parameters["state_id"]
+            allow_window_fallback = self._observations.allows_window_fallback(state_id)
+            pinned_window_id = self._observations.pinned_window_id(state_id)
+            return resolved, mode, settle_ms, allow_window_fallback, pinned_window_id
+        return command, mode, settle_ms, False, None
 
     async def _execution_response(
         self,
@@ -757,7 +773,8 @@ class DesktopBridge:
         """Collect the requested fresh observation after an action."""
         if isinstance(execution, DesktopResponse):
             return execution
-        if execution.follow_up_app is not None and mode != "none":
+        is_follow_up = execution.follow_up_app is not None
+        if is_follow_up and mode != "none":
             if settle_ms > 0:
                 await self.sleep(settle_ms / 1000)
             execution = await self._attach_follow_up_state(command, execution, controller_key, mode=mode)
@@ -772,6 +789,7 @@ class DesktopBridge:
                     observed_state=execution.observed_state,
                     mode=mode,
                     controller_key=controller_key,
+                    pinned_window_id=execution.pinned_window_id,
                 )
         if execution.browser_image is not None:
             return await self._browser_image_response(command, execution, controller_key=controller_key)
@@ -791,6 +809,8 @@ class DesktopBridge:
             controller_key=controller_key,
             app_id=execution.capture_app,
             state_id=execution.capture_state_id,
+            is_follow_up=is_follow_up,
+            pinned_window_id=execution.pinned_window_id,
         )
 
     async def _browser_image_response(
@@ -836,6 +856,7 @@ class DesktopBridge:
         *,
         mode: DesktopObservationMode,
         allow_window_fallback: bool = False,
+        pinned_window_id: int | None = None,
     ) -> _Execution | DesktopResponse:
         try:
             return await self._execute(
@@ -843,6 +864,7 @@ class DesktopBridge:
                 controller_key,
                 mode=mode,
                 allow_window_fallback=allow_window_fallback,
+                pinned_window_id=pinned_window_id,
             )
         except (AccessibilityActionOutcomeUnknownError, PlaywrightActionOutcomeUnknownError) as exc:
             return self._unknown_control_response(command, reason=str(exc))
@@ -892,10 +914,10 @@ class DesktopBridge:
                 controller_key=controller_key,
             )
         try:
-            state = await asyncio.to_thread(
-                self._required_gui_provider().get_app_state,
+            state, effective_pinned = await self._observe_follow_up_state(
                 app_id,
                 include_elements=mode != "screenshot",
+                pinned_window_id=execution.pinned_window_id,
             )
         except Exception:
             logger.exception(
@@ -916,7 +938,68 @@ class DesktopBridge:
             observed_state=state,
             capture_app=state.app_id,
             capture_state_id=state.state_id,
+            pinned_window_id=effective_pinned,
         )
+
+    async def _observe_follow_up_state(
+        self,
+        app_id: str,
+        *,
+        include_elements: bool,
+        pinned_window_id: int | None,
+    ) -> tuple[AccessibilityState, int | None]:
+        provider = self._required_gui_provider()
+        if pinned_window_id is not None:
+            try:
+                state = await asyncio.to_thread(
+                    _get_app_state,
+                    provider,
+                    app_id,
+                    include_elements=include_elements,
+                    window_id=pinned_window_id,
+                )
+            except AccessibilityError:
+                pass
+            else:
+                return state, pinned_window_id
+        state = await asyncio.to_thread(_get_app_state, provider, app_id, include_elements=include_elements)
+        return state, None
+
+    async def _retry_follow_up_capture(
+        self,
+        command: DesktopCommand,
+        *,
+        app_id: str,
+        mode: DesktopObservationMode,
+        controller_key: str,
+        pinned_window_id: int | None,
+        original_error: AccessibilityWindowChangedError,
+    ) -> tuple[ScreenCapture | None, AccessibilityState | None, int | None, str | None, bool]:
+        """Re-observe and screenshot once on post-action window/geometry change within remaining command TTL."""
+        if not app_targetable(app_id, self.policy.allowed_app_ids, all_apps=self._live_scope(controller_key)):
+            return (
+                None,
+                None,
+                pinned_window_id,
+                "Access to this application ended before a new observation; none was taken.",
+                True,
+            )
+        retried_state, retried_pinned = await self._observe_follow_up_state(
+            app_id,
+            include_elements=mode != "screenshot",
+            pinned_window_id=pinned_window_id,
+        )
+        if round(self.clock() * 1000) >= command.expires_at_ms:
+            return None, retried_state, retried_pinned, self._with_shell_hint(str(original_error)), False
+        try:
+            capture = await asyncio.to_thread(
+                self._required_gui_provider().screenshot,
+                app_id=retried_state.app_id,
+                state_id=retried_state.state_id,
+            )
+        except (AccessibilityError, DesktopProviderError) as retry_exc:
+            return None, retried_state, retried_pinned, self._with_shell_hint(str(retry_exc)), False
+        return capture, retried_state, retried_pinned, None, False
 
     async def _capture_response(
         self,
@@ -928,13 +1011,54 @@ class DesktopBridge:
         controller_key: str,
         app_id: str,
         state_id: str,
+        is_follow_up: bool = False,
+        pinned_window_id: int | None = None,
     ) -> DesktopResponse:
         try:
-            capture = await asyncio.to_thread(
-                self._required_gui_provider().screenshot,
-                app_id=app_id,
-                state_id=state_id,
-            )
+            try:
+                capture = await asyncio.to_thread(
+                    self._required_gui_provider().screenshot,
+                    app_id=app_id,
+                    state_id=state_id,
+                )
+            except AccessibilityWindowChangedError as exc:
+                if not is_follow_up or round(self.clock() * 1000) >= command.expires_at_ms:
+                    raise
+                (
+                    capture,
+                    retried_state,
+                    pinned_window_id,
+                    retry_error,
+                    scope_ended,
+                ) = await self._retry_follow_up_capture(
+                    command,
+                    app_id=app_id,
+                    mode=mode,
+                    controller_key=controller_key,
+                    pinned_window_id=pinned_window_id,
+                    original_error=exc,
+                )
+                if retried_state is not None:
+                    observed_state = retried_state
+                if scope_ended and retry_error is not None:
+                    return self._finalize_app_response(
+                        command,
+                        {**result, "warning": retry_error},
+                        observed_state=observed_state,
+                        mode=mode,
+                        controller_key=controller_key,
+                        pinned_window_id=pinned_window_id,
+                    )
+                if capture is None:
+                    return self._capture_error_response(
+                        command,
+                        result=result,
+                        error=retry_error or self._with_shell_hint(str(exc)),
+                        observed_state=observed_state,
+                        mode=mode,
+                        controller_key=controller_key,
+                        pinned_window_id=pinned_window_id,
+                    )
             screenshot = await upload_encrypted_media(
                 self.client,
                 capture.content,
@@ -950,6 +1074,7 @@ class DesktopBridge:
                 observed_state=observed_state,
                 mode=mode,
                 controller_key=controller_key,
+                pinned_window_id=pinned_window_id,
             )
         except Exception:
             logger.exception("desktop_follow_up_screenshot_failed", action=command.action)
@@ -960,6 +1085,7 @@ class DesktopBridge:
                 observed_state=observed_state,
                 mode=mode,
                 controller_key=controller_key,
+                pinned_window_id=pinned_window_id,
             )
         return self._finalize_app_response(
             command,
@@ -979,6 +1105,7 @@ class DesktopBridge:
             mode=mode,
             controller_key=controller_key,
             screenshot=screenshot,
+            pinned_window_id=pinned_window_id,
         )
 
     def _policy_error(self, command: DesktopCommand, controller_key: str) -> str | None:
@@ -1044,6 +1171,7 @@ class DesktopBridge:
         *,
         mode: DesktopObservationMode,
         allow_window_fallback: bool = False,
+        pinned_window_id: int | None = None,
     ) -> _Execution:
         if command.action in DESKTOP_FILE_ACTIONS:
             return _Execution(await execute_file(self.filesystem, command))
@@ -1055,6 +1183,7 @@ class DesktopBridge:
             controller_key,
             mode=mode,
             allow_window_fallback=allow_window_fallback,
+            pinned_window_id=pinned_window_id,
         )
 
     def _gui_permission_error(self, command: DesktopCommand, *, mode: DesktopObservationMode) -> str | None:
@@ -1096,6 +1225,7 @@ class DesktopBridge:
         *,
         mode: DesktopObservationMode,
         allow_window_fallback: bool = False,
+        pinned_window_id: int | None = None,
     ) -> _Execution:
         parameters = command.parameters
         if command.action in DESKTOP_BROWSER_ACTIONS:
@@ -1131,17 +1261,21 @@ class DesktopBridge:
                 follow_up_app=app_id,
             )
         if command.action in {"get_app_state", "screenshot"}:
-            reject_unexpected_parameters(parameters, allowed=frozenset({"app"}))
+            reject_unexpected_parameters(parameters, allowed=frozenset({"app", "window_id"}))
+            window_id = optional_positive_int_parameter(parameters, "window_id")
             state = await asyncio.to_thread(
-                provider.get_app_state,
+                _get_app_state,
+                provider,
                 required_str_parameter(parameters, "app"),
                 include_elements=mode != "screenshot",
+                window_id=window_id,
             )
             return _Execution(
                 {"action": command.action},
                 observed_state=state,
                 capture_app=state.app_id,
                 capture_state_id=state.state_id,
+                pinned_window_id=window_id,
             )
 
         app_id = required_str_parameter(parameters, "app")
@@ -1160,6 +1294,7 @@ class DesktopBridge:
         return _Execution(
             {"action": command.action, "action_completed": True},
             follow_up_app=app_id,
+            pinned_window_id=pinned_window_id,
         )
 
     def _agent_input(self) -> AbstractContextManager[None]:
@@ -1351,6 +1486,7 @@ class DesktopBridge:
         mode: DesktopObservationMode,
         controller_key: str,
         screenshot: EncryptedDesktopMedia | None = None,
+        pinned_window_id: int | None = None,
     ) -> DesktopResponse:
         """Fit an app reply within the inline to-device budget and remember only the state sent."""
         if observed_state is None:
@@ -1374,6 +1510,7 @@ class DesktopBridge:
             controller_key=controller_key,
             screenshot_captured=screenshot is not None,
             tree_captured=mode != "screenshot",
+            pinned_window_id=pinned_window_id,
         )
         return success_response(command, result=candidate, screenshot=screenshot)
 
@@ -1463,6 +1600,7 @@ class DesktopBridge:
             observed_state=execution.observed_state,
             mode=mode,
             controller_key=controller_key,
+            pinned_window_id=execution.pinned_window_id,
         )
 
     def _capture_error_response(
@@ -1474,6 +1612,7 @@ class DesktopBridge:
         observed_state: AccessibilityState | None = None,
         mode: DesktopObservationMode = "both",
         controller_key: str = "",
+        pinned_window_id: int | None = None,
     ) -> DesktopResponse:
         if command.action == "get_app_state":
             warning = (
@@ -1487,6 +1626,7 @@ class DesktopBridge:
                 observed_state=observed_state,
                 mode=mode,
                 controller_key=controller_key,
+                pinned_window_id=pinned_window_id,
             )
         if command.action not in DESKTOP_CONTROL_ACTIONS:
             return self._error_response(command, error)
@@ -1508,6 +1648,7 @@ class DesktopBridge:
             observed_state=observed_state,
             mode=mode,
             controller_key=controller_key,
+            pinned_window_id=pinned_window_id,
         )
 
     def _unknown_control_response(self, command: DesktopCommand, *, reason: str | None = None) -> DesktopResponse:
@@ -1573,6 +1714,18 @@ class DesktopBridge:
             ok=False,
             error=error,
         )
+
+
+def _get_app_state(
+    provider: DesktopProvider,
+    app_id: str,
+    *,
+    include_elements: bool,
+    window_id: int | None = None,
+) -> AccessibilityState:
+    if window_id is not None:
+        return provider.get_app_state(app_id, include_elements=include_elements, window_id=window_id)
+    return provider.get_app_state(app_id, include_elements=include_elements)
 
 
 def _command_fingerprint(command: DesktopCommand) -> str:
