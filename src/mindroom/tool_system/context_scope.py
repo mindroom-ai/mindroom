@@ -1,4 +1,4 @@
-"""Stdlib-only active tool call, conversation, and detached-requester context scopes."""
+"""Lightweight active tool call, conversation, and detached-requester context scopes."""
 
 from __future__ import annotations
 

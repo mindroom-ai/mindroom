@@ -6,7 +6,8 @@ import asyncio
 import hashlib
 import json
 import re
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -540,8 +541,26 @@ def undelivered_workflow_jobs(runtime_paths: RuntimePaths) -> frozenset[str] | N
     return None if runtime is None else runtime._undelivered_jobs()
 
 
+_SCOPED_RUNTIME: ContextVar[tuple[RuntimePaths, ToolJobRuntime | None] | None] = ContextVar(
+    "scoped_tool_job_runtime",
+    default=None,
+)
+
+
+@contextmanager
+def background_runtime_scope(runtime_paths: RuntimePaths, runtime: ToolJobRuntime | None) -> Iterator[None]:
+    """Use only this invocation's jobs, masking the managed instance even when no jobs are present."""
+    token = _SCOPED_RUNTIME.set((runtime_paths, runtime))
+    try:
+        yield
+    finally:
+        _SCOPED_RUNTIME.reset(token)
+
+
 def get_background_runtime(runtime_paths: RuntimePaths) -> ToolJobRuntime | None:
-    """Find the managed Matrix runtime for one storage root, if present."""
+    """Find the scoped or managed runtime for one storage root, if present."""
+    if (scoped := _SCOPED_RUNTIME.get()) is not None:
+        return scoped[1] if scoped[0] == runtime_paths else None
     return instance.runtime if (instance := tool_job_instance(runtime_paths)) is not None else None
 
 

@@ -18,10 +18,10 @@ import random
 import secrets
 import signal
 import socket
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 from pathlib import Path as FilePath
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Path, Request
 from pydantic import Field
@@ -33,6 +33,9 @@ from mindroom.plugin_worker_services import SERVICE_NAME_PATTERN, WorkerServiceS
 from mindroom.previews.listeners import group_listens
 from mindroom.tool_system.plugins import refresh_plugins
 from mindroom.workers.protocol import WorkerFailure, WorkerRoute
+
+if TYPE_CHECKING:
+    from collections.abc import Collection
 
 logger = get_logger(__name__)
 router = APIRouter(
@@ -121,7 +124,9 @@ class _WorkerServices:
                 await self._end(key, instance)
                 instance = None
             if instance is None:
-                instance = self._instances[key] = await _start(program)
+                # Reserve ports under the lock, even for instances that have not bound them yet.
+                reserved = frozenset(existing.port for existing in self._instances.values())
+                instance = self._instances[key] = await _start(program, reserved=reserved)
                 instance.expiry = asyncio.create_task(self._expire(key, instance), name="worker-service-idle")
             self.touch(plugin, name)
         return await _settled(instance)
@@ -195,11 +200,11 @@ async def close_worker_services(app: FastAPI) -> None:
     await worker_services(app).close()
 
 
-def _free_loopback_port() -> int:
-    """Return a loopback port no socket holds now, outside the kernel's local port range while one is free there."""
+def _free_loopback_port(reserved: Collection[int] = ()) -> int:
+    """Return a free, unreserved loopback port, preferring ports outside the kernel's local port range."""
     low, high = map(int, _LOCAL_PORT_RANGE.read_text().split())
-    candidates = [port for port in _SERVICE_PORTS if not low <= port <= high]
-    # In random order, so that services starting together rarely probe the same port.
+    candidates = [port for port in _SERVICE_PORTS if not low <= port <= high and port not in reserved]
+    # Spread choices across independent runners that share a network namespace.
     for port in random.sample(candidates, len(candidates)):
         with socket.socket() as probe, suppress(OSError):
             probe.bind(("127.0.0.1", port))
@@ -210,13 +215,20 @@ def _free_loopback_port() -> int:
         service_ports=f"{_SERVICE_PORTS.start}-{_SERVICE_PORTS.stop - 1}",
         local_port_range=f"{low}-{high}",
     )
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
+    # Keep rejected probes bound so the kernel cannot return the same reserved port twice.
+    with ExitStack() as probes:
+        for _ in range(len(reserved) + 1):
+            probe = probes.enter_context(socket.socket())
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+            if port not in reserved:
+                return port
+    msg = "The kernel did not assign an unreserved worker service port."
+    raise RuntimeError(msg)
 
 
-async def _start(program: _Program) -> _ServiceInstance:
-    port = _free_loopback_port()
+async def _start(program: _Program, *, reserved: Collection[int]) -> _ServiceInstance:
+    port = _free_loopback_port(reserved=reserved)
     secret = secrets.token_urlsafe(32)
     # 🔒 A pipe's reader end can be opened again through /proc/<pid>/fd/0 by any process of the same user; a socket's not.
     ours, theirs = socket.socketpair()

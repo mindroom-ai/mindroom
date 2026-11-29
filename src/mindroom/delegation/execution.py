@@ -91,6 +91,7 @@ from mindroom.tool_system.output_files import (
 )
 from mindroom.tool_system.runtime_context import (
     current_budget_monitor,
+    get_detached_requester_context,
     get_tool_runtime_context,
     tool_runtime_context,
 )
@@ -121,6 +122,7 @@ if TYPE_CHECKING:
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, JobSpec, ToolJobRuntime
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 
@@ -305,6 +307,31 @@ async def _run_child(
         return replace(response, parent_channel=observation.parent_channel)
 
 
+def _require_child_context(
+    identity: ToolExecutionIdentity,
+    runtime_paths: RuntimePaths,
+    *,
+    allow_detached: bool,
+) -> ToolRuntimeContext | None:
+    context = get_tool_runtime_context()
+    if context is not None:
+        matches = (context.requester_id, context.room_id) == (identity.requester_id, identity.room_id)
+    else:
+        authority = get_detached_requester_context()
+        matches = (
+            allow_detached
+            and identity.channel == "headless"
+            and identity.room_id is None
+            and authority is not None
+            and authority.runtime_paths == runtime_paths
+            and authority.requester_id == identity.requester_id
+        )
+    if not matches:
+        msg = "Delegation requester context does not match its retained wait"
+        raise RuntimeError(msg)
+    return context
+
+
 async def _execute_child(
     child: DelegationChild,
     *,
@@ -319,10 +346,7 @@ async def _execute_child(
 ) -> _ChildOutcome:
     """Start a fresh envelope or resume the exact stored child under its own scope."""
     identity = child_execution_identity(child)
-    context = get_tool_runtime_context()
-    if context is None or context.requester_id != identity.requester_id or context.room_id != identity.room_id:
-        msg = "Delegation requester context does not match its retained wait"
-        raise RuntimeError(msg)
+    context = _require_child_context(identity, runtime_paths, allow_detached=fresh)
     if fresh:
         return await _start_child_envelope(
             child,
@@ -333,6 +357,7 @@ async def _execute_child(
             prompt=prompt or child.task,
             refresh_scheduler=refresh_scheduler,
         )
+    assert context is not None
     persisted = await read_child_run(child, config, runtime_paths)
     if persisted is None:
         msg = "Delegated run was interrupted before retaining an outcome"
@@ -681,6 +706,12 @@ def _child_result_text(child: DelegationChild, receipt: str) -> str:
     return f"{result}\n\n{receipt}"
 
 
+def _require_interactive_approval(owner: ToolExecutionIdentity) -> None:
+    if owner.channel == "headless":
+        msg = "Headless workflows cannot request human approval."
+        raise RuntimeError(msg)
+
+
 async def _run_job_child(  # noqa: C901
     child: DelegationChild,
     *,
@@ -776,6 +807,7 @@ async def _run_job_child(  # noqa: C901
                 steering=steering,
             )
             while outcome.response.status == RunStatus.paused:
+                _require_interactive_approval(owner)
                 calls = await request_child_approvals(
                     child,
                     outcome.response,

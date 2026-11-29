@@ -56,7 +56,7 @@ if TYPE_CHECKING:
 
     from mindroom.llm.provider import ModelIdentity
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.llm.usage import MessageMetrics
+    from mindroom.llm.usage import MessageMetrics, ProviderCall
 
 
 async def record_summary_usage(
@@ -67,8 +67,9 @@ async def record_summary_usage(
     session_id: str,
     requester_id: str | None,
     initial_session: ConversationSession | None = None,
+    provider_calls: tuple[ProviderCall, ...] = (),
 ) -> None:
-    """Record a summary response's counters even when the summary is rejected or later cancelled."""
+    """Record a summary request's returned counters and attempts, even when the summary is rejected."""
     await run_session_storage_operation(
         (lambda store=storage: store) if isinstance(storage, ConversationStore) else storage,
         partial(
@@ -78,6 +79,7 @@ async def record_summary_usage(
             model=model,
             usage=usage,
             initial_session=initial_session,
+            provider_calls=provider_calls,
         ),
     )
 

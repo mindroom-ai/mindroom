@@ -110,6 +110,7 @@ def _run_usage(run: RunRecord) -> HelperUsage:
         metrics=run.metrics,
         requests=tuple(request for message in run.messages if (request := request_usage(message)) is not None),
         created_at=run.created_at,
+        provider_calls=tuple(run.provider_calls),
     )
 
 

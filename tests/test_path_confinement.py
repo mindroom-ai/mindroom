@@ -7,6 +7,7 @@ import pytest
 
 from mindroom.path_confinement import (
     open_directory_within_root,
+    open_regular_file_at,
     open_regular_file_within_root,
     read_regular_file_within_root,
     resolve_path_within_root,
@@ -200,3 +201,33 @@ def test_bounded_read_returns_bytes_and_refuses_links_fifos_and_oversize(tmp_pat
         read_regular_file_within_root(tmp_path, "linked-dir/file", max_bytes=10)
     with pytest.raises(ValueError, match="regular file"):
         read_regular_file_within_root(tmp_path, "dir/fifo", max_bytes=10)
+
+
+@pytest.mark.parametrize("exclusive", [False, True], ids=["open-or-create", "create-only"])
+def test_open_at_when_another_caller_created_the_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    exclusive: bool,
+) -> None:
+    """A macOS create race can report ENOENT even though a competing caller created the file."""
+    path = tmp_path / "lock"
+    path.touch()
+    original = os.open
+
+    def with_create_race(name: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        if name == path.name:
+            assert flags & os.O_NOFOLLOW
+            if flags & os.O_CREAT:
+                msg = "another caller created the file"
+                raise FileNotFoundError(msg)
+        return original(name, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", with_create_race)
+    with open_directory_within_root(tmp_path) as directory:
+        flags = os.O_RDWR | os.O_CREAT
+        if exclusive:
+            with pytest.raises(FileNotFoundError, match="another caller"):
+                open_regular_file_at(directory, path.name, flags | os.O_EXCL)
+        else:
+            os.close(open_regular_file_at(directory, path.name, flags))

@@ -65,11 +65,12 @@ class ScriptedModel(PlainRequestSizing):
     model_params: dict[str, Any] = field(default_factory=dict)
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
-        """Report the request's ``scripted_body`` as sent, then yield the next scripted turn's events."""
+        """Reserve the next turn, report the ``scripted_body`` as sent, then yield the turn's events."""
         self.requests.append(request)
         assert self.turns, f"ScriptedModel has no turn scripted for request {len(self.requests)}"
+        turn = self.turns.pop(0)
         await request.on_send(scripted_body(self.identity, request))
-        for step in self.turns.pop(0):
+        for step in turn:
             if isinstance(step, Await):
                 await step.run()
                 continue

@@ -50,6 +50,7 @@ from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_toolkit, toolkit_function_names
 from mindroom.workflow_runs.limits import WorkflowLimits, ceiling
 from mindroom.workflow_runs.models import WorkflowRunState
+from mindroom.workflow_runs.start import reserve_workflow
 from tests.access_schema_support import with_responder_access
 from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
@@ -255,10 +256,10 @@ async def test_the_operators_ceiling_caps_how_many_calls_of_a_run_work_at_once(
     saved: int,
 ) -> None:
     """`max_concurrent_agents` is the most a start may ask for: the run is saved with the lower of the two."""
-    toolkit = WorkflowTools(stack.context.config, max_concurrent_agents=ceiling_)
+    limits = WorkflowLimits(max_concurrent_agents=ceiling_)
     arguments = {"source": SCRIPT, "args": None, "title": None, "max_concurrent": asked, "resource_profile": None}
 
-    run = await toolkit._reserve(stack.engine, stack.context, _job_id(stack, "call-1"), arguments)
+    run = await reserve_workflow(limits, stack.engine, stack.context, _job_id(stack, "call-1"), arguments)
 
     assert run.max_concurrent == saved
 
@@ -266,7 +267,8 @@ async def test_the_operators_ceiling_caps_how_many_calls_of_a_run_work_at_once(
 @pytest.mark.asyncio
 async def test_a_refused_retry_takes_back_an_intent_that_no_job_owns(stack: WorkflowStack) -> None:
     """An intent an earlier delivery left without a job is taken back by the delivery the runtime refuses."""
-    leftover = await WorkflowTools(stack.context.config)._reserve(
+    leftover = await reserve_workflow(
+        WorkflowLimits(),
         stack.engine,
         stack.context,
         _job_id(stack, "call-1"),

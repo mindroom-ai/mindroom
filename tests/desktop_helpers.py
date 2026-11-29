@@ -18,6 +18,7 @@ from mindroom.desktop.accessibility import (
     AccessibilityState,
     DesktopApp,
     DesktopRect,
+    filter_accessibility_state,
 )
 from mindroom.desktop.bridge import DesktopBridge
 from mindroom.desktop.bridge_session import DesktopBridgeSessionDeps
@@ -199,6 +200,7 @@ class FakeProvider:
     state_error_after: int | None = None
     state_count: int = 0
     include_elements_calls: list[bool] = field(default_factory=list)
+    window_id_calls: list[int | None] = field(default_factory=list)
     window_fallback_calls: list[tuple[str, bool]] = field(default_factory=list)
 
     def status(self) -> dict[str, object]:
@@ -222,19 +224,38 @@ class FakeProvider:
         """Record one exact allowlisted application launch."""
         self.calls.append(("launch_app", app_id))
 
-    def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
+    def get_app_state(
+        self,
+        app_id: str,
+        *,
+        include_elements: bool = True,
+        window_id: int | None = None,
+        interactive_only: bool = False,
+        query: str | None = None,
+        root_state_id: str | None = None,
+        root_element_index: int | None = None,
+    ) -> AccessibilityState:
         """Return a fresh state or fail after the configured number of reads."""
+        del root_state_id
         self.calls.append(("get_app_state", app_id))
         self.include_elements_calls.append(include_elements)
+        self.window_id_calls.append(window_id)
         if self.state_error_after is not None and self.state_count >= self.state_error_after:
             msg = "App state failed."
             raise AccessibilityError(msg)
         self.state_count += 1
-        return replace(
+        base = replace(
             STATE,
             app_id=app_id,
             state_id=f"state-{self.state_count}",
             elements=STATE.elements if include_elements else (),
+            window_id=window_id,
+        )
+        return filter_accessibility_state(
+            base,
+            interactive_only=interactive_only,
+            query=query,
+            root_index=root_element_index,
         )
 
     def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:

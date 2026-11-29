@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from mindroom.script_runs.models import ScriptToolGrant
-from mindroom.tool_system.agent_tools import resolve_agent_tools
+from mindroom.tool_system.agent_tools import offered_without_room, resolve_agent_tools, turn_keeps_room_tools
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.toolkits import adapt_toolkit, toolkit_function
 
@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from mindroom.script_runs.models import RunKind
     from mindroom.tool_system.agent_tools import AgentTools
     from mindroom.tool_system.authoring import Toolkit
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.runtime_context import ToolExecutionContext
     from mindroom.tool_system.tool_function import ToolFunction
 
 __all__ = [
@@ -69,7 +69,7 @@ _SCRIPT_CHECK_RESTRICTED_TOOLKITS = _SCRIPT_RESTRICTED_TOOLKITS | frozenset(
 )
 
 
-def resolve_script_launch_grants(context: ToolRuntimeContext) -> tuple[ScriptToolGrant, ...]:
+def resolve_script_launch_grants(context: ToolExecutionContext) -> tuple[ScriptToolGrant, ...]:
     """Resolve the stable registered function surface captured when a script launches."""
     agent_tools, entries = _resolve_script_tools(context, context.config)
     toolkits = _build_script_toolkits(context, agent_tools, entries)
@@ -81,7 +81,7 @@ def resolve_script_launch_grants(context: ToolRuntimeContext) -> tuple[ScriptToo
     )
 
 
-def resolve_script_launch_toolkit_names(context: ToolRuntimeContext) -> frozenset[str]:
+def resolve_script_launch_toolkit_names(context: ToolExecutionContext) -> frozenset[str]:
     """Resolve eligible toolkit names independently of their current function catalogs."""
     return frozenset(entry.name for entry in _visible_script_tool_entries(context, context.config))
 
@@ -95,7 +95,7 @@ class CurrentScriptTool:
 
 
 def resolve_current_script_tool(
-    context: ToolRuntimeContext,
+    context: ToolExecutionContext,
     grant: ScriptToolGrant,
     *,
     run_kind: RunKind = "script",
@@ -127,7 +127,7 @@ def resolve_current_script_tool(
 
 
 def _resolve_script_tools(
-    context: ToolRuntimeContext,
+    context: ToolExecutionContext,
     config: Config,
     *,
     run_kind: RunKind = "script",
@@ -147,14 +147,14 @@ def _resolve_script_tools(
         allowed_set = None
     entries = tuple(
         entry
-        for entry in agent_tools.candidates()
+        for entry in agent_tools.candidates(room_tools=turn_keeps_room_tools(context.execution_identity))
         if entry.name in tools and entry.name not in restricted and (allowed_set is None or entry.name in allowed_set)
     )
     return agent_tools, entries
 
 
 def _visible_script_tool_entries(
-    context: ToolRuntimeContext,
+    context: ToolExecutionContext,
     config: Config,
     *,
     run_kind: RunKind = "script",
@@ -164,7 +164,7 @@ def _visible_script_tool_entries(
 
 
 def _build_script_toolkits(
-    context: ToolRuntimeContext,
+    context: ToolExecutionContext,
     agent_tools: AgentTools,
     tool_entries: Sequence[EffectiveToolConfig],
 ) -> dict[str, Toolkit]:
@@ -200,7 +200,7 @@ def _build_script_toolkits(
 
 
 def _visible_function_names(
-    context: ToolRuntimeContext,
+    context: ToolExecutionContext,
     tool_entry: EffectiveToolConfig,
     toolkit: Toolkit,
 ) -> tuple[str, ...]:
@@ -215,12 +215,17 @@ def _visible_function_names(
     return tuple(function.name for function in functions if _grantable(context, function))
 
 
-def _grantable(context: ToolRuntimeContext, function: ToolFunction) -> bool:
+def _grantable(context: ToolExecutionContext, function: ToolFunction) -> bool:
     """Whether a script may call ``function``: the run's filter keeps it, and it cannot stop the run.
 
     A script's call answers the script, never a run, so it cannot make one that stops the run.
     """
     run_filter = context.tool_function_filter
-    return not (function.controls_run or function.require_explicit_approval) and (
-        run_filter is None or run_filter(function)
+    return (
+        (
+            turn_keeps_room_tools(context.execution_identity)
+            or offered_without_room(function.registered_toolkit or "", function.name)
+        )
+        and not (function.controls_run or function.require_explicit_approval)
+        and (run_filter is None or run_filter(function))
     )

@@ -1752,12 +1752,7 @@ class TriggersTools(Toolkit):
         triage_decision: bool | None = None
         triage_reason: str | None = None
         if matched and rule.triage is not None:
-            outcome = await evaluate_triage(
-                rule,
-                event,
-                config=context.config,
-                runtime_paths=context.runtime_paths,
-            )
+            outcome = await evaluate_triage(rule, event, config=context.config, runtime_paths=context.runtime_paths)
             triage_decision = outcome.act
             triage_reason = outcome.reason if outcome.act else (outcome.failure or outcome.reason)
 

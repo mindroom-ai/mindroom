@@ -13,7 +13,7 @@ from mindroom.workflow_runs.store import WorkflowRunStoreError
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.runtime_context import ToolExecutionContext
     from mindroom.workflow_runs.models import WorkflowRun
     from mindroom.workflow_runs.store import UsageSummary, WorkflowRunStore
 
@@ -33,7 +33,7 @@ class WorkflowLimits:
     large_run_notice_usd: float = 10
 
 
-def ceiling(context: ToolRuntimeContext, *saved: Mapping[str, object] | None) -> dict[str, object] | None:
+def ceiling(context: ToolExecutionContext, *saved: Mapping[str, object] | None) -> dict[str, object] | None:
     """Return the persona a run is saved with: what the turn in *context* and every persona of *saved* all keep.
 
     *saved* is the run's own persona when the turn resumes it, and its outer run's when the turn starts it inside

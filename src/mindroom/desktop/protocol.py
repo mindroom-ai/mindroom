@@ -33,6 +33,7 @@ _PAIRING_V1_VERSION = 1
 _MIN_PAIRING_NONCE_CHARS = 16
 MAX_COMMAND_TTL_MS = 120_000
 MAX_SETTLE_MS = 2_000
+MAX_WINDOW_ID = 0xFFFFFFFF
 MAX_BATCH_STEPS = 10
 MAX_BATCH_STEP_WAIT_MS = 2_000
 MAX_BATCH_TOTAL_WAIT_MS = 3_000
@@ -194,6 +195,105 @@ def desktop_settle_ms(
         if value > 0 and mode == "none":
             msg = "Desktop settle_ms cannot be positive when observation is none."
             raise DesktopProtocolError(msg)
+    return value
+
+
+def desktop_window_id(
+    action: str,
+    value: object = None,
+    *,
+    supplied: bool = False,
+) -> int | None:
+    """Validate optional macOS window_id targeting for get_app_state and screenshot."""
+    if value is None:
+        if supplied:
+            msg = "Desktop window_id must be a positive integer."
+            raise DesktopProtocolError(msg)
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_WINDOW_ID:
+        msg = "Desktop window_id must be a positive integer."
+        raise DesktopProtocolError(msg)
+    if action not in {"get_app_state", "screenshot"}:
+        msg = "Desktop window_id is only supported for get_app_state and screenshot."
+        raise DesktopProtocolError(msg)
+    return value
+
+
+DESKTOP_APP_STATE_FILTER_PARAMETERS = frozenset({"interactive_only", "query", "root_ref", "include_bounds"})
+_MAX_FILTER_STRING_LENGTH = 256
+
+
+@dataclass(frozen=True, slots=True)
+class DesktopAppStateOptions:
+    """Validated optional filtering and serialization options for ``get_app_state``."""
+
+    interactive_only: bool = False
+    query: str | None = None
+    root_ref: str | None = None
+    include_bounds: bool = False
+
+    @property
+    def is_filtered(self) -> bool:
+        """Return whether the public element list is a filtered subset of the window tree."""
+        return self.interactive_only or self.query is not None or self.root_ref is not None
+
+
+def desktop_app_state_options(
+    action: str,
+    parameters: dict[str, object],
+    *,
+    mode: DesktopObservationMode = "both",
+) -> DesktopAppStateOptions:
+    """Validate optional ``get_app_state`` filtering and bounds parameters."""
+    present = sorted(DESKTOP_APP_STATE_FILTER_PARAMETERS & parameters.keys())
+    if action != "get_app_state":
+        if present:
+            msg = f"Unexpected desktop parameters: {', '.join(present)}."
+            raise DesktopProtocolError(msg)
+        return DesktopAppStateOptions()
+    interactive_only = parameters.get("interactive_only", False)
+    if not isinstance(interactive_only, bool):
+        msg = "Desktop parameter interactive_only must be a boolean."
+        raise DesktopProtocolError(msg)
+    include_bounds = parameters.get("include_bounds", False)
+    if not isinstance(include_bounds, bool):
+        msg = "Desktop parameter include_bounds must be a boolean."
+        raise DesktopProtocolError(msg)
+    query = _optional_filter_str(parameters, "query")
+    root_ref = _optional_filter_str(parameters, "root_ref")
+    options = DesktopAppStateOptions(
+        interactive_only=interactive_only,
+        query=query,
+        root_ref=root_ref,
+        include_bounds=include_bounds,
+    )
+    if mode == "screenshot" and (options.is_filtered or options.include_bounds):
+        msg = "Accessibility tree filters require a tree observation."
+        raise DesktopProtocolError(msg)
+    return options
+
+
+def _optional_filter_str(parameters: dict[str, object], key: str) -> str | None:
+    if key not in parameters:
+        return None
+    value = parameters[key]
+    if not isinstance(value, str) or not value.strip():
+        msg = f"Desktop parameter {key} must be a non-empty string."
+        raise DesktopProtocolError(msg)
+    if len(value) > _MAX_FILTER_STRING_LENGTH:
+        msg = f"Desktop parameter {key} must not exceed {_MAX_FILTER_STRING_LENGTH} characters."
+        raise DesktopProtocolError(msg)
+    return value
+
+
+def desktop_full_state(action: str, value: object = False, *, supplied: bool = False) -> bool:
+    """Validate the optional full-tree override for ``get_app_state``."""
+    if not isinstance(value, bool):
+        msg = "Desktop parameter full_state must be a boolean."
+        raise DesktopProtocolError(msg)
+    if (supplied or value) and action != "get_app_state":
+        msg = "Desktop full_state requires the get_app_state action."
+        raise DesktopProtocolError(msg)
     return value
 
 
@@ -1013,6 +1113,7 @@ __all__ = [
     "BATCH_STEP_ACTIONS",
     "DESKTOP_APP_ACTIONS",
     "DESKTOP_APP_CONTROL_ACTIONS",
+    "DESKTOP_APP_STATE_FILTER_PARAMETERS",
     "DESKTOP_BROWSER_ACTIONS",
     "DESKTOP_COMMAND_EVENT_TYPE",
     "DESKTOP_CONTROL_ACTIONS",
@@ -1038,9 +1139,11 @@ __all__ = [
     "MAX_SCREENSHOT_BYTES",
     "MAX_SETTLE_MS",
     "MAX_SHELL_OUTPUT_BYTES",
+    "MAX_WINDOW_ID",
     "MEDIA_MAX_BYTES",
     "SHELL_OUTPUT_MIME_TYPE",
     "DesktopAction",
+    "DesktopAppStateOptions",
     "DesktopCommand",
     "DesktopDisconnectConfirmed",
     "DesktopDisconnectRequest",
@@ -1057,9 +1160,12 @@ __all__ = [
     "DesktopSetupRequest",
     "EncryptedDesktopMedia",
     "batch_duration_ms",
+    "desktop_app_state_options",
+    "desktop_full_state",
     "desktop_observation_mode",
     "desktop_pairing_verification",
     "desktop_settle_ms",
+    "desktop_window_id",
     "event_content",
     "validate_batch_steps",
 ]

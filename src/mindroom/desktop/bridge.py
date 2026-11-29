@@ -17,10 +17,12 @@ from mindroom.desktop.accessibility import (
     PRIMARY_SCREEN_APP_ID,
     AccessibilityActionOutcomeUnknownError,
     AccessibilityError,
+    AccessibilityWindowChangedError,
     app_targetable,
 )
 from mindroom.desktop.command_journal import DesktopCommandJournal, controller_journal_key
 from mindroom.desktop.command_parameters import (
+    optional_bool_parameter,
     reject_unexpected_parameters,
     required_object_parameter,
     required_str_parameter,
@@ -29,7 +31,7 @@ from mindroom.desktop.file_actions import execute_file
 from mindroom.desktop.filesystem import DesktopFilesystem, DesktopFilesystemError
 from mindroom.desktop.gui_actions import execute_batch_step, execute_fallback_control, execute_semantic_control
 from mindroom.desktop.media import MEDIA_UPLOAD_TIMEOUT_SECONDS, DesktopMediaError, upload_encrypted_media
-from mindroom.desktop.observations import DesktopObservations, ResolvedBatchStep
+from mindroom.desktop.observations import DesktopObservations, ObservedRootRef, ResolvedBatchStep
 from mindroom.desktop.playwright_mcp import (
     BrowserImage,
     BrowserProvider,
@@ -39,6 +41,7 @@ from mindroom.desktop.playwright_mcp import (
 )
 from mindroom.desktop.protocol import (
     DESKTOP_APP_ACTIONS,
+    DESKTOP_APP_STATE_FILTER_PARAMETERS,
     DESKTOP_BROWSER_ACTIONS,
     DESKTOP_COMMAND_EVENT_TYPE,
     DESKTOP_CONTROL_ACTIONS,
@@ -47,13 +50,17 @@ from mindroom.desktop.protocol import (
     DESKTOP_SHELL_ACTIONS,
     MAX_BATCH_STEPS,
     MAX_SETTLE_MS,
+    DesktopAppStateOptions,
     DesktopCommand,
     DesktopObservationMode,
     DesktopProtocolError,
     DesktopResponse,
     batch_duration_ms,
+    desktop_app_state_options,
+    desktop_full_state,
     desktop_observation_mode,
     desktop_settle_ms,
+    desktop_window_id,
     event_content,
     validate_batch_steps,
 )
@@ -92,6 +99,10 @@ _MAX_FUTURE_SKEW_MS = 30_000
 _EFFECTFUL_SHELL_ACTIONS = frozenset({"run_shell", "kill_shell"})
 _STOP_DELIVERY_TIMEOUT_SECONDS = 2.0
 _MAX_ERROR_CHARS = 2_048
+_READ_STATE_PARAMETERS: dict[str, frozenset[str]] = {
+    "get_app_state": frozenset({"app", "full_state", "window_id", *DESKTOP_APP_STATE_FILTER_PARAMETERS}),
+    "screenshot": frozenset({"app", "window_id"}),
+}
 _OMITTED_STATE_WARNING = "Desktop state exceeded the inline reply size limit and was omitted."
 
 
@@ -210,22 +221,35 @@ class _ControlGrant:
 
 
 @dataclass(frozen=True, slots=True)
+class _PreparedCommand:
+    command: DesktopCommand
+    mode: DesktopObservationMode
+    settle_ms: int
+    allow_window_fallback: bool = False
+    pinned_window_id: int | None = None
+    app_state_options: DesktopAppStateOptions = field(default_factory=DesktopAppStateOptions)
+    observed_root: ObservedRootRef | None = None
+    batch_steps: tuple[ResolvedBatchStep, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class _Execution:
     result: dict[str, object]
     observed_state: AccessibilityState | None = None
     capture_app: str | None = None
     capture_state_id: str | None = None
     follow_up_app: str | None = None
+    pinned_window_id: int | None = None
     browser_image: BrowserImage | None = None
+    include_bounds: bool = False
+    allow_diff: bool = True
 
 
 @dataclass(frozen=True, slots=True)
-class _PreparedCommand:
-    command: DesktopCommand
-    mode: DesktopObservationMode
-    settle_ms: int
-    allow_window_fallback: bool = False
-    batch_steps: tuple[ResolvedBatchStep, ...] = ()
+class _FollowUpObservation:
+    state: AccessibilityState
+    pinned_window_id: int | None
+    warning: str | None = None
 
 
 @dataclass
@@ -725,13 +749,7 @@ class DesktopBridge:
                 if key not in {"observation", "settle_ms"}
             },
         )
-        execution = await self._execute_safely(
-            execution_command,
-            controller_key,
-            mode=prepared.mode,
-            allow_window_fallback=prepared.allow_window_fallback,
-            batch_steps=prepared.batch_steps,
-        )
+        execution = await self._execute_safely(replace(prepared, command=execution_command), controller_key)
         return await self._execution_response(
             command,
             execution,
@@ -740,13 +758,9 @@ class DesktopBridge:
             settle_ms=prepared.settle_ms,
         )
 
-    def _prepare_command(
-        self,
-        command: DesktopCommand,
-        controller_key: str,
-    ) -> _PreparedCommand:
+    def _prepare_command(self, command: DesktopCommand, controller_key: str) -> _PreparedCommand:
         if command.action in DESKTOP_FILE_ACTIONS | DESKTOP_SHELL_ACTIONS:
-            unexpected = sorted({"observation", "settle_ms"} & command.parameters.keys())
+            unexpected = sorted({"observation", "settle_ms", "window_id"} & command.parameters.keys())
             if unexpected:
                 msg = f"Unexpected desktop parameters: {', '.join(unexpected)}."
                 raise DesktopProtocolError(msg)
@@ -756,6 +770,17 @@ class DesktopBridge:
             command.parameters.get("settle_ms"),
             supplied="settle_ms" in command.parameters,
             mode=mode,
+        )
+        requested_window_id = desktop_window_id(
+            command.action,
+            command.parameters.get("window_id"),
+            supplied="window_id" in command.parameters,
+        )
+        options = desktop_app_state_options(command.action, command.parameters, mode=mode)
+        desktop_full_state(
+            command.action,
+            command.parameters.get("full_state", False),
+            supplied="full_state" in command.parameters,
         )
         if settle_ms > 0 and command.expires_at_ms - round(self.clock() * 1000) <= settle_ms:
             msg = "Desktop settle_ms exceeds the remaining command lifetime."
@@ -771,12 +796,34 @@ class DesktopBridge:
                 msg = "Desktop batch wait/drag and settle duration exceeds the remaining command lifetime."
                 raise DesktopProtocolError(msg)
             batch_steps = self._observations.resolve_batch(command, validated_steps, controller_key=controller_key)
-            return _PreparedCommand(command, mode, settle_ms, batch_steps=batch_steps)
+            pinned_window_id = self._observations.pinned_window_id(command.parameters.get("state_id"))
+            return _PreparedCommand(
+                command,
+                mode,
+                settle_ms,
+                pinned_window_id=pinned_window_id,
+                batch_steps=batch_steps,
+            )
+        observed_root = (
+            self._observations.resolve_root_ref(command, controller_key=controller_key)
+            if command.action == "get_app_state" and options.root_ref is not None
+            else None
+        )
         if "state_id" in command.parameters:
             resolved = self._observations.resolve(command, controller_key=controller_key)
-            allow_window_fallback = self._observations.allows_window_fallback(resolved.parameters["state_id"])
-            return _PreparedCommand(resolved, mode, settle_ms, allow_window_fallback=allow_window_fallback)
-        return _PreparedCommand(command, mode, settle_ms)
+            state_id = resolved.parameters["state_id"]
+            allow_window_fallback = self._observations.allows_window_fallback(state_id)
+            pinned_window_id = self._observations.pinned_window_id(state_id)
+            return _PreparedCommand(
+                resolved,
+                mode,
+                settle_ms,
+                allow_window_fallback,
+                pinned_window_id,
+                options,
+                observed_root,
+            )
+        return _PreparedCommand(command, mode, settle_ms, False, requested_window_id, options, observed_root)
 
     async def _execution_response(
         self,
@@ -792,7 +839,8 @@ class DesktopBridge:
             return execution
         is_partial = execution.result.get("action_outcome") == "partial"
         effective_mode: DesktopObservationMode = "both" if is_partial and mode == "none" else mode
-        if execution.follow_up_app is not None and effective_mode != "none":
+        is_follow_up = execution.follow_up_app is not None
+        if is_follow_up and effective_mode != "none":
             if settle_ms > 0 and not is_partial:
                 await self.sleep(settle_ms / 1000)
             execution = await self._attach_follow_up_state(command, execution, controller_key, mode=effective_mode)
@@ -807,6 +855,9 @@ class DesktopBridge:
                     observed_state=execution.observed_state,
                     mode=effective_mode,
                     controller_key=controller_key,
+                    pinned_window_id=execution.pinned_window_id,
+                    include_bounds=execution.include_bounds,
+                    allow_diff=execution.allow_diff,
                 )
         if execution.browser_image is not None:
             return await self._browser_image_response(command, execution, controller_key=controller_key)
@@ -826,6 +877,10 @@ class DesktopBridge:
             controller_key=controller_key,
             app_id=execution.capture_app,
             state_id=execution.capture_state_id,
+            is_follow_up=is_follow_up,
+            pinned_window_id=execution.pinned_window_id,
+            include_bounds=execution.include_bounds,
+            allow_diff=execution.allow_diff,
         )
 
     async def _browser_image_response(
@@ -866,22 +921,15 @@ class DesktopBridge:
 
     async def _execute_safely(
         self,
-        command: DesktopCommand,
+        prepared: _PreparedCommand,
         controller_key: str,
-        *,
-        mode: DesktopObservationMode,
-        allow_window_fallback: bool = False,
-        batch_steps: tuple[ResolvedBatchStep, ...] = (),
     ) -> _Execution | DesktopResponse:
+        command = prepared.command
         try:
-            return await self._execute(
-                command,
-                controller_key,
-                mode=mode,
-                allow_window_fallback=allow_window_fallback,
-                batch_steps=batch_steps,
-            )
+            return await self._execute(prepared, controller_key)
         except (AccessibilityActionOutcomeUnknownError, PlaywrightActionOutcomeUnknownError) as exc:
+            if isinstance(exc, AccessibilityError):
+                self._invalidate_app_diff_bases_for_command(command)
             return self._unknown_control_response(command, reason=str(exc))
         except (
             AccessibilityError,
@@ -891,6 +939,8 @@ class DesktopBridge:
             DesktopFilesystemError,
             DesktopShellError,
         ) as exc:
+            if isinstance(exc, AccessibilityError):
+                self._invalidate_app_diff_bases_for_command(command)
             return self._error_response(command, self._with_shell_hint(str(exc)))
         except Exception:
             logger.exception(
@@ -934,12 +984,15 @@ class DesktopBridge:
                 observed_state=None,
                 mode=mode,
                 controller_key=controller_key,
+                pinned_window_id=execution.pinned_window_id,
+                include_bounds=execution.include_bounds,
+                allow_diff=execution.allow_diff,
             )
         try:
-            state = await asyncio.to_thread(
-                self._required_gui_provider().get_app_state,
+            obs = await self._observe_follow_up_state(
                 app_id,
                 include_elements=mode != "screenshot",
+                pinned_window_id=execution.pinned_window_id,
             )
         except Exception:
             logger.exception(
@@ -962,11 +1015,135 @@ class DesktopBridge:
                 command,
                 result={**execution.result, "warning": warning, "follow_up_state": "failed"},
             )
+        follow_up_result = (
+            {
+                **execution.result,
+                "warning": _follow_up_warning(execution.result, partial=obs.warning, completed=obs.warning),
+            }
+            if obs.warning is not None
+            else execution.result
+        )
         return _Execution(
-            result=execution.result,
-            observed_state=state,
-            capture_app=state.app_id,
-            capture_state_id=state.state_id,
+            result=follow_up_result,
+            observed_state=obs.state,
+            capture_app=obs.state.app_id,
+            capture_state_id=obs.state.state_id,
+            pinned_window_id=obs.pinned_window_id,
+            include_bounds=execution.include_bounds,
+            allow_diff=execution.allow_diff and obs.warning is None,
+        )
+
+    async def _observe_follow_up_state(
+        self,
+        app_id: str,
+        *,
+        include_elements: bool,
+        pinned_window_id: int | None,
+    ) -> _FollowUpObservation:
+        provider = self._required_gui_provider()
+        if pinned_window_id is not None:
+            try:
+                state = await asyncio.to_thread(
+                    provider.get_app_state,
+                    app_id,
+                    include_elements=include_elements,
+                    window_id=pinned_window_id,
+                )
+            except AccessibilityError:
+                fallback_state = await asyncio.to_thread(
+                    provider.get_app_state,
+                    app_id,
+                    include_elements=include_elements,
+                    window_id=None,
+                )
+                return _FollowUpObservation(
+                    fallback_state,
+                    None,
+                    warning=f"Pinned window {pinned_window_id} closed; follow-up fell back to the active window.",
+                )
+            return _FollowUpObservation(state, pinned_window_id)
+        state = await asyncio.to_thread(
+            provider.get_app_state,
+            app_id,
+            include_elements=include_elements,
+            window_id=None,
+        )
+        return _FollowUpObservation(state, None)
+
+    async def _retry_follow_up_capture(
+        self,
+        command: DesktopCommand,
+        *,
+        result: dict[str, object],
+        observed_state: AccessibilityState | None,
+        mode: DesktopObservationMode,
+        controller_key: str,
+        app_id: str,
+        pinned_window_id: int | None,
+        include_bounds: bool,
+        original_error: AccessibilityWindowChangedError,
+    ) -> DesktopResponse:
+        """Re-observe and screenshot once on post-action window/geometry change within remaining command TTL."""
+        if not app_targetable(app_id, self.policy.allowed_app_ids, all_apps=self._live_scope(controller_key)):
+            self._observations.invalidate_diff_bases(app_id)
+            ended_warning = _follow_up_warning(
+                result,
+                partial="Access to this application ended before a new observation; none was taken.",
+                completed="Access to this application ended before a new observation; none was taken.",
+            )
+            response = self._finalize_app_response(
+                command,
+                {**result, "warning": ended_warning},
+                observed_state=observed_state,
+                mode=mode,
+                controller_key=controller_key,
+                pinned_window_id=pinned_window_id,
+                include_bounds=include_bounds,
+                allow_diff=False,
+            )
+            self._observations.invalidate_diff_bases(app_id)
+            return response
+        obs = await self._observe_follow_up_state(
+            app_id,
+            include_elements=mode != "screenshot",
+            pinned_window_id=pinned_window_id,
+        )
+        retry_result = (
+            {
+                **result,
+                "warning": _follow_up_warning(result, partial=obs.warning, completed=obs.warning),
+            }
+            if obs.warning is not None
+            else result
+        )
+        if round(self.clock() * 1000) >= command.expires_at_ms:
+            self._observations.invalidate_diff_bases(app_id)
+            response = self._capture_error_response(
+                command,
+                result=retry_result,
+                error=self._with_shell_hint(str(original_error)),
+                observed_state=obs.state,
+                mode=mode,
+                controller_key=controller_key,
+                pinned_window_id=obs.pinned_window_id,
+                include_bounds=include_bounds,
+                allow_diff=False,
+            )
+            self._observations.invalidate_diff_bases(app_id)
+            return response
+        self._observations.invalidate_diff_bases(app_id)
+        return await self._capture_response(
+            command,
+            result=retry_result,
+            observed_state=obs.state,
+            mode=mode,
+            controller_key=controller_key,
+            app_id=obs.state.app_id,
+            state_id=obs.state.state_id,
+            is_follow_up=False,
+            pinned_window_id=obs.pinned_window_id,
+            include_bounds=include_bounds,
+            allow_diff=False,
         )
 
     async def _capture_response(
@@ -979,13 +1156,32 @@ class DesktopBridge:
         controller_key: str,
         app_id: str,
         state_id: str,
+        is_follow_up: bool = False,
+        pinned_window_id: int | None = None,
+        include_bounds: bool = False,
+        allow_diff: bool = True,
     ) -> DesktopResponse:
         try:
-            capture = await asyncio.to_thread(
-                self._required_gui_provider().screenshot,
-                app_id=app_id,
-                state_id=state_id,
-            )
+            try:
+                capture = await asyncio.to_thread(
+                    self._required_gui_provider().screenshot,
+                    app_id=app_id,
+                    state_id=state_id,
+                )
+            except AccessibilityWindowChangedError as exc:
+                if not is_follow_up or round(self.clock() * 1000) >= command.expires_at_ms:
+                    raise
+                return await self._retry_follow_up_capture(
+                    command,
+                    result=result,
+                    observed_state=observed_state,
+                    mode=mode,
+                    controller_key=controller_key,
+                    app_id=app_id,
+                    pinned_window_id=pinned_window_id,
+                    include_bounds=include_bounds,
+                    original_error=exc,
+                )
             screenshot = await upload_encrypted_media(
                 self.client,
                 capture.content,
@@ -994,14 +1190,23 @@ class DesktopBridge:
                 timeout_seconds=MEDIA_UPLOAD_TIMEOUT_SECONDS,
             )
         except (AccessibilityError, DesktopProviderError, DesktopMediaError) as exc:
-            return self._capture_error_response(
+            if isinstance(exc, AccessibilityError):
+                self._observations.invalidate_diff_bases(app_id)
+            response = self._capture_error_response(
                 command,
                 result=result,
                 error=self._with_shell_hint(str(exc)),
                 observed_state=observed_state,
                 mode=mode,
                 controller_key=controller_key,
+                pinned_window_id=pinned_window_id,
+                include_bounds=include_bounds,
+                allow_diff=allow_diff,
             )
+            if isinstance(exc, AccessibilityError):
+                # Also mark the just-remembered capture-error state ineligible (conservative; next read sends full).
+                self._observations.invalidate_diff_bases(app_id)
+            return response
         except Exception:
             logger.exception("desktop_follow_up_screenshot_failed", action=command.action)
             return self._capture_error_response(
@@ -1011,6 +1216,9 @@ class DesktopBridge:
                 observed_state=observed_state,
                 mode=mode,
                 controller_key=controller_key,
+                pinned_window_id=pinned_window_id,
+                include_bounds=include_bounds,
+                allow_diff=allow_diff,
             )
         return self._finalize_app_response(
             command,
@@ -1030,6 +1238,9 @@ class DesktopBridge:
             mode=mode,
             controller_key=controller_key,
             screenshot=screenshot,
+            pinned_window_id=pinned_window_id,
+            include_bounds=include_bounds,
+            allow_diff=allow_diff,
         )
 
     def _policy_error(self, command: DesktopCommand, controller_key: str) -> str | None:
@@ -1088,27 +1299,14 @@ class DesktopBridge:
             return None
         return self._control_policy_error(controller_key)
 
-    async def _execute(
-        self,
-        command: DesktopCommand,
-        controller_key: str,
-        *,
-        mode: DesktopObservationMode,
-        allow_window_fallback: bool = False,
-        batch_steps: tuple[ResolvedBatchStep, ...] = (),
-    ) -> _Execution | DesktopResponse:
+    async def _execute(self, prepared: _PreparedCommand, controller_key: str) -> _Execution | DesktopResponse:
+        command = prepared.command
         if command.action in DESKTOP_FILE_ACTIONS:
             return _Execution(await execute_file(self.filesystem, command))
         if command.action in DESKTOP_SHELL_ACTIONS:
             return _Execution(await execute_shell(self.client, self.shell, command, controller_key=controller_key))
         self._live_scope(controller_key)
-        return await self._execute_desktop(
-            command,
-            controller_key,
-            mode=mode,
-            allow_window_fallback=allow_window_fallback,
-            batch_steps=batch_steps,
-        )
+        return await self._execute_desktop(prepared, controller_key)
 
     def _gui_permission_error(self, command: DesktopCommand, *, mode: DesktopObservationMode) -> str | None:
         missing = missing_macos_desktop_permissions()
@@ -1133,7 +1331,14 @@ class DesktopBridge:
         suffix = " Shell commands remain available." if self.policy.shell_enabled else ""
         return f"macOS {names} permission is not granted yet.{suffix}"
 
+    def _invalidate_app_diff_bases_for_command(self, command: DesktopCommand) -> None:
+        app_id = command.parameters.get("app")
+        if isinstance(app_id, str) and ("state_id" in command.parameters or command.action == "batch"):
+            self._observations.invalidate_diff_bases(app_id)
+
     def _with_shell_hint(self, error: str) -> str:
+        if "request get_app_state" in error.lower() and "full_state=true" not in error.lower():
+            error = f"{error} Pass full_state=True on desktop_read(action='get_app_state') for a complete tree."
         if (
             self.policy.shell_enabled
             and ("Accessibility" in error or "Screen Recording" in error)
@@ -1144,13 +1349,11 @@ class DesktopBridge:
 
     async def _execute_desktop(
         self,
-        command: DesktopCommand,
+        prepared: _PreparedCommand,
         controller_key: str,
-        *,
-        mode: DesktopObservationMode,
-        allow_window_fallback: bool = False,
-        batch_steps: tuple[ResolvedBatchStep, ...] = (),
     ) -> _Execution | DesktopResponse:
+        command = prepared.command
+        mode = prepared.mode
         parameters = command.parameters
         if command.action in DESKTOP_BROWSER_ACTIONS:
             browser_action, browser_parameters = _browser_command_parameters(parameters)
@@ -1177,48 +1380,23 @@ class DesktopBridge:
             return _Execution(reply(leftmost_fitting(command, 0, len(listed), reply)))
         provider = self._gui_provider_for_action(command, mode=mode)
         if command.action == "launch_app":
-            reject_unexpected_parameters(parameters, allowed=frozenset({"app"}))
-            app_id = required_str_parameter(parameters, "app")
-            await asyncio.to_thread(provider.launch_app, app_id)
-            return _Execution(
-                {"action": command.action, "action_completed": True},
-                follow_up_app=app_id,
-            )
-        if command.action in {"get_app_state", "screenshot"}:
-            reject_unexpected_parameters(parameters, allowed=frozenset({"app"}))
-            state = await asyncio.to_thread(
-                provider.get_app_state,
-                required_str_parameter(parameters, "app"),
-                include_elements=mode != "screenshot",
-            )
-            return _Execution(
-                {"action": command.action},
-                observed_state=state,
-                capture_app=state.app_id,
-                capture_state_id=state.state_id,
-            )
+            return await self._launch_app(provider, command, parameters)
+        if command.action in _READ_STATE_PARAMETERS:
+            return await self._execute_app_state_read(provider, prepared)
 
-        return await self._execute_gui_control(
-            provider,
-            command,
-            controller_key,
-            allow_window_fallback=allow_window_fallback,
-            batch_steps=batch_steps,
-        )
+        return await self._execute_gui_control(provider, prepared, controller_key)
 
     async def _execute_gui_control(
         self,
         provider: DesktopProvider,
-        command: DesktopCommand,
+        prepared: _PreparedCommand,
         controller_key: str,
-        *,
-        allow_window_fallback: bool,
-        batch_steps: tuple[ResolvedBatchStep, ...],
     ) -> _Execution | DesktopResponse:
+        command = prepared.command
         parameters = command.parameters
         app_id = required_str_parameter(parameters, "app")
         if command.action == "batch":
-            if not batch_steps:
+            if not prepared.batch_steps:
                 msg = "Desktop batch requires at least one validated step."
                 raise DesktopProtocolError(msg)
             return await self._execute_batch(
@@ -1226,7 +1404,8 @@ class DesktopBridge:
                 command,
                 controller_key,
                 app_id=app_id,
-                batch_steps=batch_steps,
+                batch_steps=prepared.batch_steps,
+                initial_pinned_window_id=prepared.pinned_window_id,
             )
         state_id = required_str_parameter(parameters, "state_id")
         with self._agent_input():
@@ -1238,8 +1417,52 @@ class DesktopBridge:
                     command,
                     app_id=app_id,
                     state_id=state_id,
-                    allow_window_fallback=allow_window_fallback,
+                    allow_window_fallback=prepared.allow_window_fallback,
                 )
+        return _Execution(
+            {"action": command.action, "action_completed": True},
+            follow_up_app=app_id,
+            pinned_window_id=prepared.pinned_window_id,
+        )
+
+    @staticmethod
+    async def _execute_app_state_read(provider: DesktopProvider, prepared: _PreparedCommand) -> _Execution:
+        command = prepared.command
+        options = prepared.app_state_options
+        observed_root = prepared.observed_root
+        reject_unexpected_parameters(command.parameters, allowed=_READ_STATE_PARAMETERS[command.action])
+        optional_bool_parameter(command.parameters, "full_state")
+        state = await asyncio.to_thread(
+            provider.get_app_state,
+            required_str_parameter(command.parameters, "app"),
+            include_elements=prepared.mode != "screenshot",
+            window_id=prepared.pinned_window_id,
+            interactive_only=options.interactive_only,
+            query=options.query,
+            root_state_id=None if observed_root is None else observed_root.state_id,
+            root_element_index=None if observed_root is None else observed_root.element_index,
+        )
+        return _Execution(
+            {"action": command.action},
+            observed_state=state,
+            capture_app=state.app_id,
+            capture_state_id=state.state_id,
+            pinned_window_id=prepared.pinned_window_id,
+            include_bounds=options.include_bounds,
+        )
+
+    async def _launch_app(
+        self,
+        provider: DesktopProvider,
+        command: DesktopCommand,
+        parameters: dict[str, object],
+    ) -> _Execution:
+        reject_unexpected_parameters(parameters, allowed=frozenset({"app"}))
+        app_id = required_str_parameter(parameters, "app")
+        try:
+            await asyncio.to_thread(provider.launch_app, app_id)
+        finally:
+            self._observations.invalidate_diff_bases(app_id)
         return _Execution(
             {"action": command.action, "action_completed": True},
             follow_up_app=app_id,
@@ -1253,10 +1476,13 @@ class DesktopBridge:
         *,
         app_id: str,
         batch_steps: tuple[ResolvedBatchStep, ...],
+        initial_pinned_window_id: int | None = None,
     ) -> _Execution | DesktopResponse:
         total_steps = len(batch_steps)
         completed_steps = 0
-        prior_mutated = False
+        had_side_effect = False
+        mutated_window_ids: set[int | None] = set()
+        follow_up_pinned_window_id = initial_pinned_window_id
         with self._agent_input():
             for index, step in enumerate(batch_steps):
                 pre_error = self._batch_step_precheck_error(
@@ -1270,11 +1496,12 @@ class DesktopBridge:
                         command,
                         app_id=app_id,
                         completed_steps=completed_steps,
-                        had_side_effect=prior_mutated,
+                        had_side_effect=had_side_effect,
                         total_steps=total_steps,
                         failed_index=index,
                         failed_action=step.action,
                         error=pre_error,
+                        pinned_window_id=follow_up_pinned_window_id,
                     )
                 try:
                     await execute_batch_step(
@@ -1285,10 +1512,11 @@ class DesktopBridge:
                         step_parameters=step.parameters,
                         state_id=step.state_id,
                         allow_window_fallback=step.allow_window_fallback,
-                        prior_mutated=prior_mutated,
+                        prior_mutated=step.window_id in mutated_window_ids,
                         sleep=self.sleep,
                     )
                 except AccessibilityActionOutcomeUnknownError as exc:
+                    self._observations.invalidate_diff_bases(app_id)
                     return self._unknown_control_response(
                         command,
                         reason=str(exc),
@@ -1297,17 +1525,21 @@ class DesktopBridge:
                         failed_step={"index": index, "action": step.action},
                     )
                 except (AccessibilityError, DesktopProviderError, DesktopProtocolError) as exc:
+                    if isinstance(exc, AccessibilityError):
+                        self._observations.invalidate_diff_bases(app_id)
                     return self._batch_safe_failure(
                         command,
                         app_id=app_id,
                         completed_steps=completed_steps,
-                        had_side_effect=prior_mutated,
+                        had_side_effect=had_side_effect,
                         total_steps=total_steps,
                         failed_index=index,
                         failed_action=step.action,
                         error=str(exc),
+                        pinned_window_id=follow_up_pinned_window_id,
                     )
                 except Exception:
+                    self._observations.invalidate_diff_bases(app_id)
                     logger.exception(
                         "desktop_command_execution_failed",
                         request_id=command.request_id,
@@ -1323,7 +1555,9 @@ class DesktopBridge:
                     )
                 completed_steps = index + 1
                 if step.action != "wait":
-                    prior_mutated = True
+                    had_side_effect = True
+                    mutated_window_ids.add(step.window_id)
+                    follow_up_pinned_window_id = step.pinned_window_id
         return _Execution(
             {
                 "action": command.action,
@@ -1332,6 +1566,7 @@ class DesktopBridge:
                 "total_steps": total_steps,
             },
             follow_up_app=app_id,
+            pinned_window_id=follow_up_pinned_window_id,
         )
 
     def _batch_step_precheck_error(
@@ -1370,10 +1605,12 @@ class DesktopBridge:
         failed_index: int,
         failed_action: str,
         error: str,
+        pinned_window_id: int | None = None,
     ) -> _Execution | DesktopResponse:
         error_text = self._with_shell_hint(error)
         if not had_side_effect:
             return self._error_response(command, error_text)
+        self._observations.invalidate_diff_bases(app_id)
         if len(error_text) > _MAX_ERROR_CHARS:
             error_text = f"{error_text[: _MAX_ERROR_CHARS - 3]}..."
         warning = (
@@ -1396,6 +1633,8 @@ class DesktopBridge:
                 "warning": warning,
             },
             follow_up_app=app_id,
+            pinned_window_id=pinned_window_id,
+            allow_diff=False,
         )
 
     def _agent_input(self) -> AbstractContextManager[None]:
@@ -1588,6 +1827,9 @@ class DesktopBridge:
         mode: DesktopObservationMode,
         controller_key: str,
         screenshot: EncryptedDesktopMedia | None = None,
+        pinned_window_id: int | None = None,
+        include_bounds: bool = False,
+        allow_diff: bool = True,
     ) -> DesktopResponse:
         """Fit an app reply within the inline to-device budget and remember only the state sent."""
         if observed_state is None:
@@ -1595,22 +1837,41 @@ class DesktopBridge:
                 return success_response(command, result=result, screenshot=screenshot)
             return self._bounded_fallback_response(command, result, screenshot=screenshot)
 
+        full_state = command.action == "get_app_state" and optional_bool_parameter(command.parameters, "full_state")
+        previous = (
+            None
+            if not allow_diff or mode == "screenshot" or full_state or observed_state.filtered
+            else self._observations.previous_state(
+                observed_state.app_id,
+                command=command,
+                controller_key=controller_key,
+                include_bounds=include_bounds,
+                window_id=observed_state.window_id,
+                pinned_window_id=pinned_window_id,
+            )
+        )
+
         fitted = self._fit_observed_state(
             command,
             result,
             observed_state=observed_state,
             mode=mode,
             screenshot=screenshot,
+            previous=previous,
+            include_bounds=include_bounds,
         )
         if fitted is None:
             return self._bounded_fallback_response(command, result, screenshot=screenshot)
-        fitted_state, candidate = fitted
+        fitted_state, candidate, rendered_full = fitted
         self._observations.remember(
             fitted_state,
             command,
             controller_key=controller_key,
             screenshot_captured=screenshot is not None,
             tree_captured=mode != "screenshot",
+            pinned_window_id=pinned_window_id,
+            rendered_full=rendered_full,
+            include_bounds=include_bounds,
         )
         return success_response(command, result=candidate, screenshot=screenshot)
 
@@ -1622,18 +1883,32 @@ class DesktopBridge:
         observed_state: AccessibilityState,
         mode: DesktopObservationMode,
         screenshot: EncryptedDesktopMedia | None,
-    ) -> tuple[AccessibilityState, dict[str, object]] | None:
+        previous: AccessibilityState | None = None,
+        include_bounds: bool = False,
+    ) -> tuple[AccessibilityState, dict[str, object], bool] | None:
         if mode == "screenshot":
             candidate = {**result, "state": observed_state.to_result(include_elements=False)}
             return (
-                (replace(observed_state, elements=()), candidate)
+                (replace(observed_state, elements=()), candidate, False)
                 if fits_inline(command, candidate, screenshot=screenshot)
                 else None
             )
 
-        full_candidate = {**result, "state": observed_state.to_result()}
+        if previous is not None and not observed_state.truncated and not observed_state.filtered:
+            diff_state = observed_state.to_result(previous=previous, include_bounds=include_bounds)
+            diff_elements = diff_state.get("elements")
+            if (
+                "diff" in diff_state
+                and isinstance(diff_elements, list)
+                and len(diff_elements) < len(observed_state.elements)
+            ):
+                diff_candidate = {**result, "state": diff_state}
+                if fits_inline(command, diff_candidate, screenshot=screenshot):
+                    return observed_state, diff_candidate, False
+
+        full_candidate = {**result, "state": observed_state.to_result(include_bounds=include_bounds)}
         if fits_inline(command, full_candidate, screenshot=screenshot):
-            return observed_state, full_candidate
+            return observed_state, full_candidate, True
 
         elements = observed_state.elements
         total = len(elements)
@@ -1649,12 +1924,12 @@ class DesktopBridge:
             )
 
         def build(dropped: int) -> dict[str, object]:
-            return {**result, "state": state_with_dropped(dropped).to_result()}
+            return {**result, "state": state_with_dropped(dropped).to_result(include_bounds=include_bounds)}
 
         dropped = leftmost_fitting(command, 1, total, build, screenshot=screenshot)
         fitted_state = state_with_dropped(dropped)
-        candidate = {**result, "state": fitted_state.to_result()}
-        return (fitted_state, candidate) if fits_inline(command, candidate, screenshot=screenshot) else None
+        candidate = {**result, "state": fitted_state.to_result(include_bounds=include_bounds)}
+        return (fitted_state, candidate, True) if fits_inline(command, candidate, screenshot=screenshot) else None
 
     @staticmethod
     def _bounded_fallback_response(
@@ -1707,6 +1982,9 @@ class DesktopBridge:
             observed_state=execution.observed_state,
             mode=mode,
             controller_key=controller_key,
+            pinned_window_id=execution.pinned_window_id,
+            include_bounds=execution.include_bounds,
+            allow_diff=execution.allow_diff,
         )
 
     def _capture_error_response(
@@ -1718,12 +1996,16 @@ class DesktopBridge:
         observed_state: AccessibilityState | None = None,
         mode: DesktopObservationMode = "both",
         controller_key: str = "",
+        pinned_window_id: int | None = None,
+        include_bounds: bool = False,
+        allow_diff: bool = True,
     ) -> DesktopResponse:
         if command.action == "get_app_state":
             warning = (
                 f"Accessibility state was read, but its app-window screenshot failed: {error} "
                 "The state may now be stale; "
-                "request get_app_state again before acting."
+                "request get_app_state again before acting "
+                "(pass full_state=True on desktop_read(action='get_app_state') for a complete tree)."
             )
             return self._finalize_app_response(
                 command,
@@ -1731,6 +2013,9 @@ class DesktopBridge:
                 observed_state=observed_state,
                 mode=mode,
                 controller_key=controller_key,
+                pinned_window_id=pinned_window_id,
+                include_bounds=include_bounds,
+                allow_diff=allow_diff,
             )
         if command.action not in DESKTOP_CONTROL_ACTIONS:
             return self._error_response(command, error)
@@ -1756,6 +2041,9 @@ class DesktopBridge:
             observed_state=observed_state,
             mode=mode,
             controller_key=controller_key,
+            pinned_window_id=pinned_window_id,
+            include_bounds=include_bounds,
+            allow_diff=allow_diff,
         )
 
     def _unknown_control_response(

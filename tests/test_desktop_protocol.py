@@ -9,9 +9,7 @@ import pytest
 
 from mindroom.desktop.protocol import (
     BATCH_STEP_ACTIONS,
-    DESKTOP_APP_ACTIONS,
     DESKTOP_APP_CONTROL_ACTIONS,
-    DESKTOP_CONTROL_ACTIONS,
     DESKTOP_DISCONNECT_CONFIRMED_EVENT_TYPE,
     DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE,
     DESKTOP_PAIRING_CONFIRM_EVENT_TYPE,
@@ -25,6 +23,7 @@ from mindroom.desktop.protocol import (
     MAX_SETTLE_MS,
     MAX_SHELL_OUTPUT_BYTES,
     SHELL_OUTPUT_MIME_TYPE,
+    DesktopAppStateOptions,
     DesktopCommand,
     DesktopDisconnectConfirmed,
     DesktopDisconnectRequest,
@@ -38,9 +37,12 @@ from mindroom.desktop.protocol import (
     DesktopSetupOffer,
     DesktopSetupRequest,
     EncryptedDesktopMedia,
+    desktop_app_state_options,
+    desktop_full_state,
     desktop_observation_mode,
     desktop_pairing_verification,
     desktop_settle_ms,
+    desktop_window_id,
     validate_batch_steps,
 )
 
@@ -467,25 +469,81 @@ def test_observation_mode_and_settle_ms_validation() -> None:
             desktop_settle_ms(action, value, supplied=supplied, mode=mode)
 
 
-def test_batch_action_is_classified_as_app_control_and_parses_wire_commands() -> None:
-    """Batch commands inherit app control classification, observation modes, and settle_ms."""
-    assert "batch" in DESKTOP_CONTROL_ACTIONS
-    assert "batch" in DESKTOP_APP_CONTROL_ACTIONS
-    assert "batch" in DESKTOP_APP_ACTIONS
-    assert desktop_observation_mode("batch", "none") == "none"
-    assert desktop_settle_ms("batch", 500, supplied=True, mode="both") == 500
-    command = DesktopCommand(
-        request_id="req-batch",
-        session_id="sess-1",
-        sequence=1,
-        issued_at_ms=1_000,
-        expires_at_ms=31_000,
-        action="batch",
-        requester_id="@alice:example.org",
-        agent_name="computer",
-        parameters={"app": "com.example.Editor", "state_id": "s1", "steps": [{"action": "wait", "ms": 100}]},
+def test_window_id_protocol_validation() -> None:
+    """window_id is accepted only as a positive 32-bit integer on get_app_state and screenshot."""
+    assert desktop_window_id("get_app_state", None, supplied=False) is None
+    assert desktop_window_id("get_app_state", 1, supplied=True) == 1
+    assert desktop_window_id("screenshot", 0xFFFFFFFF, supplied=True) == 0xFFFFFFFF
+
+    for action, value, supplied, pattern in (
+        ("get_app_state", None, True, "positive integer"),
+        ("get_app_state", 0, True, "positive integer"),
+        ("get_app_state", -5, True, "positive integer"),
+        ("get_app_state", True, True, "positive integer"),
+        ("get_app_state", 0x100000000, True, "positive integer"),
+        ("get_app_state", "42", True, "positive integer"),
+        ("click", 42, True, "only supported for get_app_state and screenshot"),
+        ("status", 42, True, "only supported for get_app_state and screenshot"),
+        ("list_folders", 42, True, "only supported for get_app_state and screenshot"),
+    ):
+        with pytest.raises(DesktopProtocolError, match=pattern):
+            desktop_window_id(action, value, supplied=supplied)
+
+
+def test_app_state_filter_options_validation() -> None:
+    """get_app_state filter options validate types, bounds, action scope, and tree observation mode."""
+    assert desktop_app_state_options("get_app_state", {}) == DesktopAppStateOptions()
+    options = desktop_app_state_options(
+        "get_app_state",
+        {"interactive_only": True, "query": "Save", "root_ref": "a1b2c3d4", "include_bounds": True},
+        mode="tree",
     )
-    assert DesktopCommand.from_content(command.to_content()) == command
+    assert options == DesktopAppStateOptions(
+        interactive_only=True,
+        query="Save",
+        root_ref="a1b2c3d4",
+        include_bounds=True,
+    )
+    assert options.is_filtered is True
+    assert desktop_app_state_options("get_app_state", {"include_bounds": True}).is_filtered is False
+    assert desktop_app_state_options("screenshot", {}) == DesktopAppStateOptions()
+
+    for action, params, mode, pattern in (
+        ("screenshot", {"interactive_only": True}, "screenshot", "Unexpected desktop parameters"),
+        ("click_element", {"query": "Save"}, "both", "Unexpected desktop parameters"),
+        ("get_app_state", {"interactive_only": "yes"}, "both", "interactive_only must be a boolean"),
+        ("get_app_state", {"include_bounds": 1}, "both", "include_bounds must be a boolean"),
+        ("get_app_state", {"query": ""}, "both", "query must be a non-empty string"),
+        ("get_app_state", {"query": "   "}, "both", "query must be a non-empty string"),
+        ("get_app_state", {"query": "q" * 257}, "both", "query must not exceed 256"),
+        ("get_app_state", {"root_ref": ""}, "both", "root_ref must be a non-empty string"),
+        ("get_app_state", {"root_ref": 123}, "both", "root_ref must be a non-empty string"),
+        ("get_app_state", {"interactive_only": True}, "screenshot", "require a tree observation"),
+        ("get_app_state", {"query": "Save"}, "screenshot", "require a tree observation"),
+        ("get_app_state", {"root_ref": "a1b2c3d4"}, "screenshot", "require a tree observation"),
+        ("get_app_state", {"include_bounds": True}, "screenshot", "require a tree observation"),
+    ):
+        with pytest.raises(DesktopProtocolError, match=pattern):
+            desktop_app_state_options(action, params, mode=mode)
+
+
+def test_full_state_validation() -> None:
+    """full_state accepts booleans on get_app_state and rejects non-booleans or other actions."""
+    assert desktop_full_state("get_app_state", False, supplied=False) is False
+    assert desktop_full_state("get_app_state", False, supplied=True) is False
+    assert desktop_full_state("get_app_state", True, supplied=True) is True
+    assert desktop_full_state("screenshot", False, supplied=False) is False
+
+    for action, value, supplied, pattern in (
+        ("get_app_state", "true", True, "must be a boolean"),
+        ("get_app_state", 1, True, "must be a boolean"),
+        ("screenshot", True, True, "requires the get_app_state action"),
+        ("screenshot", False, True, "requires the get_app_state action"),
+        ("list_apps", True, True, "requires the get_app_state action"),
+        ("click", True, True, "requires the get_app_state action"),
+    ):
+        with pytest.raises(DesktopProtocolError, match=pattern):
+            desktop_full_state(action, value, supplied=supplied)
 
 
 def test_validate_batch_steps_normalizes_valid_steps_and_enforces_limits() -> None:

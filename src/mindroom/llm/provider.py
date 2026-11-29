@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
     from mindroom.llm.errors import ProviderError
     from mindroom.llm.messages import Message
-    from mindroom.llm.usage import MessageMetrics, RunMetrics
+    from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics
 
 type MediaKind = Literal["audio", "image", "file", "video"]
 type StopReason = Literal["end", "tool_use", "output_limit", "refusal", "content_filter", "incomplete"]
@@ -196,6 +196,16 @@ async def _unobserved(body: Mapping[str, Any]) -> None:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class ProviderCallSink:
+    """Record a finished provider attempt and attribute it to the run that sent it, if any."""
+
+    record: Callable[[ProviderCall], None]
+    run_id: str | None = None
+    parent_run_id: str | None = None
+    workflow_run_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class ModelRequest:
     """One provider request.
 
@@ -207,7 +217,8 @@ class ModelRequest:
     resend after a sticky-upstream failure (``Capabilities.sticky_replay_recovery``), with the ``retry_budget``
     the retry stage has left for a request it already sent that way.
     The adapter awaits ``on_send`` with the body it hands its SDK just before sending it, without request options such
-    as headers, query parameters, or timeouts; the request log sets it.
+    as headers, query parameters, or timeouts; the request log composes it with its dispatch hook. An optional
+    ``provider_call_sink`` receives content-free attempt telemetry and does not affect the rendered request.
     ``prompt_hold`` is the file that holds the system prompt of the request's conversation, which the pipeline sends
     in place of the request's own while the conversation's prompt cache is warm (``providers/pipeline/prompt_hold.py``);
     None sends the request's own. A request with a ``prompt_hold_pin``, the list every request of a fork or a resumed
@@ -226,7 +237,8 @@ class ModelRequest:
     fallback_model: str | None = None
     # The retry stage's internal budget, typed ``object`` to keep ``providers.pipeline`` out of this module.
     retry_budget: object | None = None
-    on_send: Callable[[Mapping[str, Any]], Awaitable[None]] = _unobserved
+    on_send: Callable[[Mapping[str, Any]], Awaitable[None]] = field(default=_unobserved, compare=False, repr=False)
+    provider_call_sink: ProviderCallSink | None = field(default=None, compare=False, repr=False)
     prompt_hold: Path | None = None
     prompt_hold_pin: list[dict[str, Any] | None] | None = None
 
@@ -550,6 +562,7 @@ __all__ = [
     "ModelTurn",
     "NativeCompactionReplay",
     "NativeHistoryRoute",
+    "ProviderCallSink",
     "ReasoningDelta",
     "ReportedUsage",
     "RequestOverrides",

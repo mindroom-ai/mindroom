@@ -114,6 +114,7 @@ async def _run_triage_evaluator(
             runtime_paths,
             owner=question_id,
             question_id=question_id,
+            summary_question_id="reactive_trigger",
         )
         if evaluator is None:
             return TriageOutcome(act=False, reason=None, failure="missing_credential")

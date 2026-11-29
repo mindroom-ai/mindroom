@@ -18,7 +18,7 @@ import uvicorn
 from fastapi import FastAPI
 
 from mindroom import ai
-from mindroom.agent_cli.session import TurnToolRegistry
+from mindroom.agent_cli.session import ScopedAgentCliEndpoint, TurnToolRegistry, scoped_agent_cli_endpoint
 from mindroom.agent_cli.shell_access import agent_cli_shell_env, minimal_shell_problems
 from mindroom.agent_cli.shell_contract import bound_agent_cli_shell_env
 from mindroom.api.agent_cli import bind_agent_cli_registry, router
@@ -104,7 +104,11 @@ async def test_local_minimal_bash_runs_the_real_cli_against_the_running_api(
     provider.install(monkeypatch)
     provider.steps = [[("bash", {"command": _COMMAND})], "done"]
 
-    with tool_runtime_context(runtime):
+    # A managed response nested under a headless scope must still reach its own registry and listener.
+    with (
+        tool_runtime_context(runtime),
+        scoped_agent_cli_endpoint(ScopedAgentCliEndpoint(TurnToolRegistry(), "http://127.0.0.1:1")),
+    ):
         result = await ai.ai_response(
             replace(
                 _turn_context(),

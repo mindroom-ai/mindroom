@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import partial
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -18,9 +20,24 @@ from mindroom.workflow_runs.peers import NodeRef, get_state, list_peers, peer_op
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import WorkflowNode
+
+
+_PEER_ENGINE: ContextVar[WorkflowEngine | None] = ContextVar("headless_workflow_peer_engine", default=None)
+
+
+@contextmanager
+def workflow_peer_engine_scope(engine: WorkflowEngine) -> Iterator[None]:
+    """Bind a roomless workflow's own peer service to its invocation."""
+    token = _PEER_ENGINE.set(engine)
+    try:
+        yield
+    finally:
+        _PEER_ENGINE.reset(token)
 
 
 def _bind(
@@ -32,13 +49,16 @@ def _bind(
 ) -> tuple[WorkflowEngine, str, WorkflowNode, NodeRef, str]:
     """Resolve engine, run, node, ref, and deterministic op_id strictly from the child agent's own binding."""
     obs, ctx = running_child_run(), get_tool_runtime_context()
-    if not obs or not obs.child.workflow_run_id or not obs.child.workflow_node_key or not ctx or not ctx.orchestrator:
+    engine = (
+        ctx.orchestrator.workflow_engine if ctx is not None and ctx.orchestrator is not None else _PEER_ENGINE.get()
+    )
+    if not obs or not obs.child.workflow_run_id or not obs.child.workflow_node_key or engine is None:
         msg = "workflow_peers tools can only be called by an agent inside a workflow run."
         raise WorkflowRunStoreError(msg)
     if obs.child.workflow_run_id != bound_run_id or obs.child.workflow_node_key != bound_node_key:
         msg = "workflow_peers tools can only be called by the bound workflow node."
         raise WorkflowRunStoreError(msg)
-    engine, run_id, key = ctx.orchestrator.workflow_engine, obs.child.workflow_run_id, obs.child.workflow_node_key
+    run_id, key = obs.child.workflow_run_id, obs.child.workflow_node_key
     node = engine.store.get_node(run_id, key)
     if node is None:
         msg = f"Workflow node {key} is no longer available."
@@ -59,10 +79,14 @@ class WorkflowPeerTools(Toolkit):
         """Build the run-scoped peer toolkit when assembling a workflow run's child agent."""
         obs = running_child_run() if enabled else None
         if obs and obs.child.workflow_run_id and obs.child.workflow_node_key:
-            return cls(run_id=obs.child.workflow_run_id, node_key=obs.child.workflow_node_key)
+            return cls(
+                run_id=obs.child.workflow_run_id,
+                node_key=obs.child.workflow_node_key,
+                human_questions=child_execution_identity(obs.child).room_id is not None,
+            )
         return None
 
-    def __init__(self, *, run_id: str, node_key: str) -> None:
+    def __init__(self, *, run_id: str, node_key: str, human_questions: bool = True) -> None:
         if not run_id or not node_key:
             msg = "WorkflowPeerTools requires a non-empty run_id and node_key."
             raise ValueError(msg)
@@ -74,7 +98,7 @@ class WorkflowPeerTools(Toolkit):
             self.list_peers,
             self.get_shared_state,
             self.set_shared_state,
-            self.ask_user,
+            *([self.ask_user] if human_questions else []),
         ]
         instructions = (
             "You are inside a workflow run. Use send_peer_message(to, text) and "
@@ -82,8 +106,10 @@ class WorkflowPeerTools(Toolkit):
             "waits of 10 to 30 s in a bounded loop) to talk with peers by name ('*' for all live peers, "
             "'script' for the script), list_peers() to inspect peers, get_shared_state()/set_shared_state() "
             "for shared JSON values (pass the value directly; don't json.dumps it; last write wins, so pick one writer per key), "
-            "and ask_user(question, options=None) to ask the requester."
+            "to coordinate with peers."
         )
+        if human_questions:
+            instructions += " Use ask_user(question, options=None) to ask the requester."
         super().__init__(name="workflow_peers", tools=tools, instructions=instructions)
 
     def matches_caller(self, owner: ToolExecutionIdentity) -> bool:

@@ -210,7 +210,7 @@ class LiveTurnTools(TurnToolBridge):
         sandbox_only: bool = False,
         run_child: ChildResponseRunner | None = None,
     ) -> None:
-        if owner.execution_identity != catalog.runtime_context.execution_identity:
+        if owner.execution_identity != catalog.effective_execution_identity:
             msg = "CLI catalog execution identity does not match its turn owner"
             raise ValueError(msg)
         super().__init__(owner)
@@ -869,7 +869,8 @@ class LiveTurnTools(TurnToolBridge):
             if not waiting.needs_confirmation or waiting.needs_external_execution:
                 msg = "CLI approval contains an unsupported non-confirmation requirement"
                 raise RuntimeError(msg)
-            handler = self.catalog.runtime_context.cli_approval_handler
+            runtime = self.catalog.runtime_context
+            handler = runtime.cli_approval_handler if runtime is not None else None
             if handler is None or parent is None:
                 msg = "CLI approval requires its response owner"
                 raise RuntimeError(msg)
@@ -878,7 +879,7 @@ class LiveTurnTools(TurnToolBridge):
             presentation = CollectedStreamPresentation(
                 show_tool_calls=True,
                 track_hidden_tools=True,
-                preview_limits=self.catalog.runtime_context.config.defaults.tool_trace_preview.to_limits(),
+                preview_limits=self.catalog.config.defaults.tool_trace_preview.to_limits(),
             )
             presentation.start_tool(waiting.tool_execution.call, origin=ToolCallOrigin(parent, binding.key.toolkit))
             resolved = await self._approved(
@@ -889,7 +890,7 @@ class LiveTurnTools(TurnToolBridge):
                     run_id=self.catalog.run.run_id,
                     requirements=(waiting,),
                     toolkit_owners={
-                        (self.catalog.runtime_context.agent_name, binding.key.function): binding.approval_toolkit,
+                        (self.catalog.agent_name, binding.key.function): binding.approval_toolkit,
                     },
                     runtime_model_name=self.catalog.run.model_name,
                     response_text=presentation.final_text(),
@@ -977,7 +978,8 @@ class LiveTurnTools(TurnToolBridge):
             if not isinstance(result, PausedAttempt):
                 yield AgentToolCallStep("completed", binding.key, result.call)
                 return
-            handler = self.catalog.runtime_context.cli_approval_handler
+            runtime = self.catalog.runtime_context
+            handler = runtime.cli_approval_handler if runtime is not None else None
             if handler is None:
                 msg = "CLI approval requires its response owner"
                 raise RuntimeError(msg)
@@ -985,18 +987,18 @@ class LiveTurnTools(TurnToolBridge):
             presentation = CollectedStreamPresentation(
                 show_tool_calls=True,
                 track_hidden_tools=True,
-                preview_limits=self.catalog.runtime_context.config.defaults.tool_trace_preview.to_limits(),
+                preview_limits=self.catalog.config.defaults.tool_trace_preview.to_limits(),
             )
             for tool in result.tools:
                 child_toolkit = result.toolkit_owners.get(
-                    (result.approval_agent_name or self.catalog.runtime_context.agent_name, tool.tool_name),
+                    (result.approval_agent_name or self.catalog.agent_name, tool.tool_name),
                 )
                 child_toolkits[tool.tool_call_id] = child_toolkit
                 emit_cli_run_event(ToolStarted(tool.call), parent=parent, toolkit_name=child_toolkit)
                 presentation.start_tool(tool.call, origin=ToolCallOrigin(parent, child_toolkit))
             paused = replace(result, response_text=presentation.final_text(), tool_trace=tuple(presentation.tool_trace))
             resolved = await self._approved(call_id, handler, paused)
-            approval_calls = approval_calls_for_cli_pause(paused, self.catalog.runtime_context.agent_name, resolved)
+            approval_calls = approval_calls_for_cli_pause(paused, self.catalog.agent_name, resolved)
 
     def _check_control(self, event: AgentToolCallEvent) -> None:
         if isinstance(event, AgentToolCallStep) and event.kind == "continuation_required":
@@ -1249,7 +1251,7 @@ class LiveTurnTools(TurnToolBridge):
         if not self._binding_retired:
             msg = "Previous CLI catalog must retire before replacement"
             raise RuntimeError(msg)
-        if self.owner.execution_identity != catalog.runtime_context.execution_identity:
+        if self.owner.execution_identity != catalog.effective_execution_identity:
             msg = "Replacement CLI catalog execution identity does not match its turn owner"
             raise ValueError(msg)
         self.catalog = catalog

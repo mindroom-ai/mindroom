@@ -13,10 +13,14 @@ import pytest_asyncio
 
 from mindroom.approval.manager import ApprovalManager, ToolApprovalTransportError, UnverifiableApprovalCardError
 from mindroom.approval.recovery import ApprovalRecovery
+from mindroom.approval.response import continuation_target, plan_approval_calls, publish_generation
 from mindroom.approval.transport import ApprovalMatrixTransport, _offload_oversized_full_arguments
+from mindroom.custom_tools.contacts import ContactsTools
+from mindroom.entity_resolution import current_entity_id
 from mindroom.event_journal import (
     ApprovalCall,
     ApprovalCardReservation,
+    ApprovalDecision,
     ApprovalDeliveryView,
     CallKey,
     DeliveryStage,
@@ -27,11 +31,15 @@ from mindroom.event_journal import (
     MatrixDelivery,
     PrincipalStore,
 )
+from mindroom.event_journal.identity import journal_principal_id
 from mindroom.matrix.large_messages import content_fits_normal_event
+from mindroom.tool_system.toolkits import adapt_toolkit
 from tests.approval_continuation_helpers import approval_continuation
-from tests.conftest import approval_manager_for_test, test_runtime_paths
+from tests.conftest import approval_manager_for_test, handle_card_response_for_test, test_runtime_paths
+from tests.contacts.test_tools import CAROL, _setup
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import paused_for_approval
+from tests.test_generated_agents import OWNER
 
 _ROOM = "!room:example.org"
 _CARD_TYPE = "io.mindroom.tool_approval"
@@ -393,6 +401,105 @@ async def test_recovery_without_the_senders_client_leaves_a_fresh_card_unattempt
         bots["code"] = bot
         assert (await manager.recover_cards_on_startup()).complete
         assert sending_clients == [bot.client]
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("named_target", [True, False], ids=["named-agent", "unnamed-person"])
+async def test_contacts_request_card_preserves_only_a_resolved_display_label(
+    tmp_path: Path,
+    journal: EventJournalStore,
+    monkeypatch: pytest.MonkeyPatch,
+    named_target: bool,
+) -> None:
+    """A resolved name is presentation only; the arguments and the normal approval lifecycle are unchanged."""
+    config, paths = _setup(tmp_path)
+    agent = "mind_alice"
+    bot = _bot(agent)
+    bot.client.user_id = current_entity_id(agent, paths).full_id
+    owner = journal.principal(journal_principal_id(agent, bot.client.user_id))
+    cards = journal.principal(_BOOKS)
+    bot.client.rooms[_ROOM].encrypted = False
+    bot.client.olm = None
+    bot.client.room_send.side_effect = [nio.RoomSendResponse("$card", _ROOM), nio.RoomSendResponse("$edit", _ROOM)]
+    bot.journal_principal.return_value = owner
+    manager = ApprovalManager(paths, _transport({agent: bot}, cards=cards), cards=cards, config_getter=lambda: config)
+    monkeypatch.setattr("mindroom.approval.manager._MANAGER", manager)
+    target = current_entity_id("mind_bob", paths).full_id if named_target else CAROL
+    args = {"action": "request", "target": target, "reason": "Say hi " + "sk-" + "Ab3Z" * 6}
+    toolkit = adapt_toolkit(ContactsTools(agent), key="contacts")
+    write = next(function for function in toolkit.functions if function.name == "contacts_write")
+    tool = write.planned_execution("contact-request", args)
+    assert write.registered_toolkit == "contacts"
+    assert tool.approval_type is None
+    await owner.admit(
+        InboundEvent(
+            event_id="$source",
+            room_id=_ROOM,
+            thread_id="$thread",
+            kind=EventKind.MESSAGE,
+            event_class=EventClass.ACTIONABLE,
+            sender=OWNER,
+            origin_server_ts=1_000,
+            source={"type": "m.room.message", "content": {"msgtype": "m.text", "body": "Ask for contact"}},
+        ),
+    )
+    plan = await plan_approval_calls(
+        ((tool, agent),),
+        config=config,
+        runtime_paths=paths,
+        requester_id=OWNER,
+        toolkit_owners={(agent, write.name): write.registered_toolkit},
+        room_id=_ROOM,
+        thread_id="$thread",
+    )
+    paused = approval_continuation(
+        entity_name=agent,
+        room_id=_ROOM,
+        requester_id=OWNER,
+        calls=plan.calls,
+        state="waiting",
+        runtime_generation="gen-test",
+    )
+    continuation = await paused_for_approval(owner, paused)
+    assert continuation is not None
+    try:
+        await publish_generation(
+            continuation,
+            plan,
+            config=config,
+            runtime_paths=paths,
+            store=owner.approvals,
+            target=continuation_target(continuation),
+            failure_reason="publication failed",
+            retry_sources=lambda _room, _sources: None,
+        )
+        initial = bot.client.room_send.await_args.kwargs["content"]
+        pending = await cards.load_matrix_delivery(delivery_id=initial["approval_id"], stage=DeliveryStage.INITIAL)
+        assert pending is not None
+        result = await handle_card_response_for_test(
+            manager,
+            room_id=_ROOM,
+            sender_id=OWNER,
+            card_event_id="$card",
+            status="approved",
+            authorize_responder=lambda name: name == agent,
+        )
+        assert result.consumed
+        assert result.error_reason is None
+        settled = await owner.approvals.approval_continuation(continuation.approval_id)
+        assert settled is not None
+        assert settled.calls[0].decision is ApprovalDecision.APPROVED
+        assert settled.calls[0].binds_arguments(args)
+        resolved = bot.client.room_send.await_args.kwargs["content"]["m.new_content"]
+        assert resolved["status"] == "approved"
+        for content in (pending.payload, initial, resolved):
+            assert content["arguments"] == {**args, "reason": "Say hi \u27e6secret-1\u27e7"}
+            if named_target:
+                assert content["argument_labels"] == {"target": "Bob's Mind"}
+            else:
+                assert "argument_labels" not in content
     finally:
         await manager.shutdown()
 

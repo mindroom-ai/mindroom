@@ -73,7 +73,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal import BackgroundApprovalDecision
     from mindroom.orchestration.config_updates import ConfigUpdatePlan
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workers.backend import WorkerBackend
     from mindroom.workflow_runs.models import WorkflowRun
@@ -290,7 +290,7 @@ class _LiveScriptRuntimeResolver:
         self,
         run: ScriptRunRecord,
         *,
-        context: ToolRuntimeContext,
+        context: ToolExecutionContext,
     ) -> ScriptRuntimeWorkerAuthority:
         """Resolve process presence and current configured tool routing independently."""
         worker_id: str | None = None

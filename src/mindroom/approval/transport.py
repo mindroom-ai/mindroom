@@ -19,7 +19,12 @@ from mindroom.matrix.client_delivery import (
     can_send_to_encrypted_room,
     send_room_event_result,
 )
-from mindroom.matrix.large_messages import content_fits_normal_event, sidecar_upload_is_usable, upload_json_sidecar
+from mindroom.matrix.large_messages import (
+    content_fits_normal_event,
+    fits_one_event,
+    sidecar_upload_is_usable,
+    upload_json_sidecar,
+)
 from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content, build_thread_relation
 from mindroom.matrix.room_history_reads import find_outbox_delivery_event_id_via_room_messages
 
@@ -245,7 +250,17 @@ class ApprovalMatrixTransport:
                 thread_id,
                 agent_name if isinstance(agent_name, str) and agent_name else bot.agent_name,
             )
-        return await _offload_oversized_full_arguments(bot.client, room_id, send_content)
+        # Optional labels must not change how the existing review evidence is delivered.
+        argument_labels = send_content.pop("argument_labels", None)
+        prepared = await _offload_oversized_full_arguments(bot.client, room_id, send_content)
+        if not argument_labels:
+            return prepared
+        labeled = {**prepared, "argument_labels": argument_labels}
+        edit_preview = {key: value for key, value in labeled.items() if key != "full_arguments"}
+        edit = build_matrix_edit_content("$approval", edit_preview)
+        # Check both envelopes in case the room encrypts before delivery.
+        fits = all(fits_one_event(bot.client, room_id, payload, room_encrypted=True) for payload in (labeled, edit))
+        return labeled if fits else prepared
 
     async def pinned_delivery(self, delivery_id: str | None) -> tuple[SendDelivery, ResolveDelivered, str | None]:
         """Pin the one client a card's deliveries go out through, with its device, before a delivery is claimed.
