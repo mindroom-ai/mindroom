@@ -447,6 +447,31 @@ async def test_policy_gateway_routes_and_manager_isolation(tmp_path: Path) -> No
 
 @_LINUX_ONLY
 @pytest.mark.asyncio
+async def test_live_script_check_receives_structured_shell_result(tmp_path: Path) -> None:
+    """A scheduled check can use shell() output and a nonzero exit code from an allowed command."""
+    source = """\
+from mindroom.workflow import shell
+
+def check():
+    result = shell("echo check-output; exit 3")
+    assert "check-output" in result.output, result
+    state.set("exit_code", result.exit_code)
+"""
+    async with _live_harness(
+        tmp_path,
+        tools=["triggers", "script", "shell"],
+        policy={"script_check_allowed_tools": ["shell"]},
+    ) as h:
+        _create_live_rule(h, "sc_shell", source)
+
+        assert await h.service.poll_script_checks_once() == 0
+        checkpoint = h.trig_store.get_script_check_checkpoint("sc_shell")
+        assert checkpoint is not None
+        assert (checkpoint.last_error_code, checkpoint.state) == (None, {"exit_code": 3})
+
+
+@_LINUX_ONLY
+@pytest.mark.asyncio
 async def test_live_subprocess_ticks_state_ergonomics_triage_dispatch_and_guards(tmp_path: Path) -> None:
     """Real subprocess runs check(): state ergonomics + tool() + triage + reopen_on_fire + module-load/agent/approval guards."""
     with registered_toolkit("feed", lambda: _FeedToolkit(["a", "b"])):

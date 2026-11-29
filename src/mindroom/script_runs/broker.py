@@ -668,7 +668,9 @@ class ScriptToolBroker:
     ) -> ScriptCallRecord:
         origin = _background_origin(run, call)
         workflow = run.run_kind == "workflow"
-        structured_shell = request.structured_shell and run.run_kind == "script" and call.grant == _SHELL_COMMAND
+        structured_shell = (
+            request.structured_shell and run.run_kind in {"script", "script_check"} and call.grant == _SHELL_COMMAND
+        )
         correlation_id = f"background-script:{run.run_id}:{call.call_id}"
         execution_started = False
         try:
@@ -1166,7 +1168,7 @@ def _shell_exit_completes(
     *,
     structured: bool,
 ) -> bool:
-    """Return whether a failed shell outcome settles as COMPLETED under plain-script or workflow contracts."""
+    """Return whether a failed shell outcome settles as COMPLETED, requiring an exit code for structured calls."""
     value = result.value
     if call.grant != _SHELL_COMMAND or not isinstance(value, ToolOutcome) or value.counts_as_tool_failure:
         return False
