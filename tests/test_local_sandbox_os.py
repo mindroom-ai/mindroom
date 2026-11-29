@@ -577,7 +577,7 @@ async def test_private_runtime_files_are_hidden_on_a_readable_system_mount(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Hide relocated sessions, credential targets, and aliases without masking a public CA or the mount."""
+    """Hide private files without masking public certificates or required devices."""
     system = tmp_path / "system"
     system.mkdir()
     backend = _bwrap if sys.platform == "linux" else _seatbelt
@@ -596,6 +596,7 @@ async def test_private_runtime_files_are_hidden_on_a_readable_system_mount(
         storage_path=policy.storage_root,
         process_env={
             "MATRIX_APPSERVICE_TOKEN_FILE": str(alias),
+            "PIP_CONFIG_FILE": "/dev/null",
             "SSL_CERT_FILE": str(public),
             SESSION_STORAGE_PATH_ENV: "../system/relocated-sessions",
         },
@@ -616,9 +617,10 @@ async def test_private_runtime_files_are_hidden_on_a_readable_system_mount(
     function = toolkit_function(toolkit, "run_shell_command")
     assert function is not None
     payload = """
-import pathlib, sys
+import pathlib, subprocess, sys
 public, *denied = map(pathlib.Path, sys.argv[1:])
 assert public.read_text() == 'public'
+subprocess.run(['/bin/sh', '-c', ': >/dev/null'], check=True)
 for path in denied:
     try:
         assert path.read_bytes() == b'', f'private file was readable: {path.name}'

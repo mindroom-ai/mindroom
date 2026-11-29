@@ -154,7 +154,7 @@ def _runtime_secret_files(paths: RuntimePaths) -> tuple[Path, ...]:
         for name in names:
             if (value := layer.env_value(name)) is not None:
                 path = paths.config_dir / Path(value).expanduser()
-                if not (target := path.resolve()).is_dir():
+                if not (target := path.resolve()).exists() or target.is_file():
                     files.extend((Path(os.path.normpath(path)), path.parent.resolve() / path.name, target))
     return tuple(dict.fromkeys(files))
 
