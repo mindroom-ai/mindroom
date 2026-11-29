@@ -1,4 +1,4 @@
-"""Chat clients' room-scoped read and owner-only toggle/delete API for triggers."""
+"""Chat clients' client-wide and room-scoped read and owner-only toggle/delete API for triggers."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 import sqlite3
 from dataclasses import dataclass
 from functools import partial
+from itertools import batched
 from typing import TYPE_CHECKING, Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -18,7 +19,7 @@ from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.event_sources import EventSourceContext, EventSourceRegistry, delivery_pause_reason
 from mindroom.external_triggers.store import ExternalTriggerRecord, ExternalTriggerStore, ExternalTriggerStoreError
 from mindroom.matrix.state import resolve_room_id
-from mindroom.plugin_http import ClientUser, client_rooms, require_room_member
+from mindroom.plugin_http import ClientUser, client_rooms, require_client_user, require_room_member
 from mindroom.reactive_triggers.management import (
     TriggerRecord,
     can_view_reactive_trigger,
@@ -45,7 +46,7 @@ from mindroom.reactive_triggers.store import (
 from mindroom.requester_identity import equivalent_requester_ids
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Collection, Iterator
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -57,14 +58,20 @@ __all__ = [
     "ScriptCheckSummary",
     "TriggerRow",
     "UpdateRoomTriggerRequest",
+    "client_router",
     "delete_room_trigger",
+    "list_client_triggers",
     "list_room_triggers",
     "router",
     "update_room_trigger",
 ]
 
 router = APIRouter(prefix="/api/rooms/{room_id}", tags=["room-triggers"])
+client_router = APIRouter(prefix="/api/client", tags=["room-triggers"])
 
+_MAX_CONCURRENT_MEMBERSHIP_CHECKS = 16
+
+_Client = Annotated[ClientUser, Depends(require_client_user)]
 _Member = Annotated[ClientUser, Depends(require_room_member)]
 _TriggerKind = Literal["webhook", SourceType]
 _TriggerRelation = Literal["target", "watch"]
@@ -127,53 +134,64 @@ class UpdateRoomTriggerRequest(BaseModel):
 @router.get("/triggers")
 async def list_room_triggers(request: Request, member: _Member, room_id: str) -> dict[str, list[TriggerRow]]:
     """Return triggers targeting or watching ``room_id`` with cross-room watch redaction."""
+    rooms = await _list_trigger_rows(request, member.user_id, room_id=room_id)
+    return {"triggers": rooms.get(room_id, [])}
+
+
+@client_router.get("/triggers")
+async def list_client_triggers(request: Request, user: _Client) -> dict[str, dict[str, list[TriggerRow]]]:
+    """Return visible triggers grouped by joined room, omitting rooms without visible triggers."""
+    return {"rooms": await _list_trigger_rows(request, user.user_id)}
+
+
+async def _list_trigger_rows(
+    request: Request,
+    user_id: str,
+    *,
+    room_id: str | None = None,
+) -> dict[str, list[TriggerRow]]:
     config, runtime_paths = _require_trigger_runtime(request)
-
-    def _load() -> tuple[list[_MatchedTrigger], dict[str, ScriptCheckCheckpoint]]:
-        reactive_store = ReactiveTriggerStore(runtime_paths)
-        records: list[TriggerRecord] = [
-            *ExternalTriggerStore(runtime_paths).list_records(),
-            *reactive_store.list_triggers(include_disabled=True),
-        ]
-        items = [item for rec in records if (item := _match_trigger_to_room(rec, room_id, runtime_paths))]
-        items.sort(key=lambda item: (item.relation != "target", float(item.record.created_at), item.record.trigger_id))
-        checkpoints: dict[str, ScriptCheckCheckpoint] = {}
-        for item in items:
-            if isinstance(item.record, ReactiveTriggerRecord) and isinstance(item.record.source, ScriptCheckSourceSpec):
-                checkpoint = reactive_store.get_script_check_checkpoint(item.record.trigger_id)
-                if checkpoint is not None:
-                    checkpoints[item.record.trigger_id] = checkpoint
-        return items, checkpoints
-
-    matched, checkpoints = await _run_store(_load)
-    owner_ids = equivalent_requester_ids(member.user_id, config, runtime_paths)
+    owner_ids = equivalent_requester_ids(user_id, config, runtime_paths)
     event_sources = _event_sources_registry(request)
-    matched = [
-        item
-        for item in matched
-        if not isinstance(item.record, ReactiveTriggerRecord)
-        or can_view_reactive_trigger(item.record, owner_ids, event_sources=event_sources)
-    ]
-    watch_targets = list(
-        dict.fromkeys(
-            item.target_room_id
-            for item in matched
-            if item.relation == "watch" and item.record.owner_user_id not in owner_ids
-        ),
+    reactive_store, matched = await _run_store(
+        partial(_load_trigger_matches, runtime_paths, owner_ids, event_sources, room_id),
     )
-    joined_targets = set(await client_rooms(request, watch_targets)) if watch_targets else set()
-    room_state: RoomStateSnapshot | None = None
-    room_state_loaded = False
 
-    async def _load_room_state() -> RoomStateSnapshot | None:
-        nonlocal room_state, room_state_loaded
-        if not room_state_loaded:
-            room_state_loaded = True
-            room_state = await _read_room_state(request, room_id)
-        return room_state
+    if room_id is None:
+        joined_rooms = await _joined_trigger_rooms(request, matched)
+        matched = {rid: matched[rid] for rid in joined_rooms}
+        joined_targets = set(joined_rooms)
+    else:
+        watch_targets = dict.fromkeys(
+            item.target_room_id
+            for item in matched.get(room_id, [])
+            if item.relation == "watch" and item.record.owner_user_id not in owner_ids
+        )
+        joined_targets = set(await client_rooms(request, watch_targets)) if watch_targets else set()
+
+    # A script check can appear in two rooms; read its owner-only health just once.
+    script_checks = {
+        record.trigger_id
+        for items in matched.values()
+        for item in items
+        if isinstance(record := item.record, ReactiveTriggerRecord)
+        and record.owner_user_id in owner_ids
+        and isinstance(record.source, ScriptCheckSourceSpec)
+    }
+
+    def _load_checkpoints() -> dict[str, ScriptCheckCheckpoint | None]:
+        return {trigger_id: reactive_store.get_script_check_checkpoint(trigger_id) for trigger_id in script_checks}
+
+    checkpoints = await _run_store(_load_checkpoints) if script_checks else {}
+    room_states: dict[str, RoomStateSnapshot | None] = {}
+
+    async def _load_room_state(target_room_id: str) -> RoomStateSnapshot | None:
+        if target_room_id not in room_states:
+            room_states[target_room_id] = await _read_room_state(request, target_room_id)
+        return room_states[target_room_id]
 
     return {
-        "triggers": [
+        rid: [
             _build_trigger_row(
                 item,
                 can_manage=(can_manage := item.record.owner_user_id in owner_ids),
@@ -192,9 +210,49 @@ async def list_room_triggers(request: Request, member: _Member, room_id: str) ->
                     else None
                 ),
             )
-            for item in matched
-        ],
+            for item in items
+        ]
+        for rid, items in matched.items()
     }
+
+
+def _load_trigger_matches(
+    runtime_paths: RuntimePaths,
+    owner_ids: set[str],
+    event_sources: EventSourceRegistry | None,
+    room_id: str | None,
+) -> tuple[ReactiveTriggerStore, dict[str, list[_MatchedTrigger]]]:
+    reactive_store = ReactiveTriggerStore(runtime_paths)
+    records: list[TriggerRecord] = [
+        *ExternalTriggerStore(runtime_paths).list_records(),
+        *reactive_store.list_triggers(include_disabled=True),
+    ]
+    matched: dict[str, list[_MatchedTrigger]] = {}
+    for record in records:
+        if isinstance(record, ReactiveTriggerRecord) and not can_view_reactive_trigger(
+            record,
+            owner_ids,
+            event_sources=event_sources,
+        ):
+            continue
+        for related_room, item in _match_trigger_rooms(record, runtime_paths):
+            if room_id is None or related_room == room_id:
+                matched.setdefault(related_room, []).append(item)
+                if room_id is not None:
+                    break
+    for items in matched.values():
+        items.sort(key=lambda item: (item.relation != "target", float(item.record.created_at), item.record.trigger_id))
+    return reactive_store, matched
+
+
+async def _joined_trigger_rooms(request: Request, candidates: Collection[str]) -> list[str]:
+    if not candidates:
+        # Still distinguish an unbound reader from an empty result, without probing any rooms.
+        return await client_rooms(request, ())
+    joined: list[str] = []
+    for batch in batched(candidates, _MAX_CONCURRENT_MEMBERSHIP_CHECKS, strict=False):
+        joined.extend(await client_rooms(request, batch))
+    return joined
 
 
 @router.patch("/triggers/{trigger_id}")
@@ -255,7 +313,7 @@ async def update_room_trigger(
         target_room_id=matched.target_room_id,
         config=config,
         runtime_paths=runtime_paths,
-        load_room_state=lambda: _read_room_state(request, matched.target_room_id),
+        load_room_state=partial(_read_room_state, request),
     )
     return _build_trigger_row(
         _MatchedTrigger(updated, matched.relation, matched.target_room_id),
@@ -304,17 +362,23 @@ async def _run_store[T](call: Callable[[], T]) -> T:
         raise HTTPException(503, "Trigger store is not available.") from exc
 
 
-def _match_trigger_to_room(record: TriggerRecord, room_id: str, runtime_paths: RuntimePaths) -> _MatchedTrigger | None:
-    resolved_target = resolve_room_id(record.target.room_id, runtime_paths)
-    if resolved_target == room_id:
-        return _MatchedTrigger(record, "target", resolved_target)
-    if (
-        isinstance(record, ReactiveTriggerRecord)
-        and isinstance(record.source, (RoomMessageSourceSpec, ThreadTagSourceSpec, ScriptCheckSourceSpec))
-        and resolve_room_id(record.source.room_id, runtime_paths) == room_id
+def _match_trigger_rooms(record: TriggerRecord, runtime_paths: RuntimePaths) -> Iterator[tuple[str, _MatchedTrigger]]:
+    target_room_id = resolve_room_id(record.target.room_id, runtime_paths)
+    yield target_room_id, _MatchedTrigger(record, "target", target_room_id)
+    if isinstance(record, ReactiveTriggerRecord) and isinstance(
+        record.source,
+        (RoomMessageSourceSpec, ThreadTagSourceSpec, ScriptCheckSourceSpec),
     ):
-        return _MatchedTrigger(record, "watch", resolved_target)
-    return None
+        source_room_id = resolve_room_id(record.source.room_id, runtime_paths)
+        if source_room_id != target_room_id:
+            yield source_room_id, _MatchedTrigger(record, "watch", target_room_id)
+
+
+def _match_trigger_to_room(record: TriggerRecord, room_id: str, runtime_paths: RuntimePaths) -> _MatchedTrigger | None:
+    return next(
+        (item for related_room, item in _match_trigger_rooms(record, runtime_paths) if related_room == room_id),
+        None,
+    )
 
 
 async def _require_owned_room_trigger(
@@ -375,7 +439,7 @@ async def _owner_paused_reason(
     target_room_id: str,
     config: Config,
     runtime_paths: RuntimePaths,
-    load_room_state: Callable[[], Awaitable[RoomStateSnapshot | None]],
+    load_room_state: Callable[[str], Awaitable[RoomStateSnapshot | None]],
 ) -> str | None:
     if event_sources is None or not isinstance(record, ReactiveTriggerRecord):
         return None
@@ -388,7 +452,7 @@ async def _owner_paused_reason(
         runtime_paths=runtime_paths,
         target_room_id=target_room_id,
         target_agent=record.target.agent,
-        target_room_state=await load_room_state(),
+        target_room_state=await load_room_state(target_room_id),
         credentials_manager=get_runtime_credentials_manager(runtime_paths),
     )
     return await delivery_pause_reason(registered, ctx, record)
