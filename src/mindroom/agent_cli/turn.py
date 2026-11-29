@@ -1002,6 +1002,7 @@ class LiveTurnTools(TurnToolBridge):
         arguments = cast("dict[str, object]", read_json(call.arguments_json))
         call.receipt = call.receipt.model_copy(update={"status": "running"})
         started = False
+        allow_output_files = True
         refused = False
         cancelled_never_ran = False
         status = "failed"
@@ -1011,6 +1012,7 @@ class LiveTurnTools(TurnToolBridge):
             self._check_dispatch()
             await self._authorize(self, key, arguments)
             binding = await self.catalog.bind(key, check_current=self._check_dispatch)
+            allow_output_files = binding.function.allow_output_files
 
             async def authorize() -> None:
                 if started:
@@ -1079,11 +1081,11 @@ class LiveTurnTools(TurnToolBridge):
                     for reference in register_cli_media(
                         media,
                         context=self.catalog.runtime_context,
-                        policy=self._output_file_policy,
+                        policy=self._output_file_policy if allow_output_files else None,
                         call_id=call_id,
                     )
                 ]
-                result = project_cli_result(result, self._output_file_policy, key.function)
+                result = project_cli_result(result, self._output_file_policy, key.function, allow_output_files)
                 error_kind = "named_worker_refusal" if refused and status == "failed" else None
                 call.receipt = ToolCallReceipt.model_validate(
                     call.receipt.model_dump()

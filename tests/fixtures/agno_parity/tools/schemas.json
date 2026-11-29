@@ -10504,6 +10504,33 @@
       }
     ]
   },
+  "python_sandbox": {
+    "instructions": null,
+    "guidance": null,
+    "functions": [
+      {
+        "name": "python_sandbox",
+        "description": "Run a Python 3.14 subset in an isolated Monty sandbox.\nReturns printed output and the value of the final expression.\n\nNo filesystem, environment variables, network, subprocesses, or third-party modules such as numpy, pandas,\nor requests. Use supported standard library modules including math, decimal, statistics, json, csv, tomllib,\nre, datetime, time, collections, itertools, functools, bisect, base64, hashlib, textwrap, unicodedata,\nrandom, dataclasses, and asyncio. The optional timeout is in seconds and cannot exceed the configured limit.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "timeout": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "code"
+          ]
+        },
+        "strict": false,
+        "gate": null,
+        "stop_after_tool_call": false
+      }
+    ]
+  },
   "react": {
     "instructions": null,
     "guidance": null,

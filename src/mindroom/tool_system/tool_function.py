@@ -61,7 +61,8 @@ class ToolFunction:
     current response does; either way the function controls the run (``controls_run``).
     ``offer_background_after`` and ``offer_output_path`` control whether the model-facing schema projects the reserved
     ``background_after`` and ``mindroom_output_path`` parameters; runtime job execution and large-result auto-save stay
-    active even when a function opts out of advertising them.
+    active even when a function opts out of advertising them. ``allow_output_files`` controls whether the framework
+    may write a result to the workspace at all, including CLI result projection.
     ``middleware`` is the function's own policy, which every call of it runs innermost, inside whatever policy the
     caller runs, such as the computer announcement of the browser that gives an agent its worker computer.
     ``toolkit`` is the authored toolkit an agent is offered the function from, which approvals, scheduled calls, and
@@ -88,6 +89,7 @@ class ToolFunction:
     may_stop_run: bool = False
     offer_background_after: bool = True
     offer_output_path: bool = True
+    allow_output_files: bool = True
     entrypoint: Callable[..., Any]
     middleware: tuple[ToolMiddleware, ...] = ()
 

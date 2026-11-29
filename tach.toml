@@ -16178,6 +16178,14 @@ path = "mindroom.tools.pubmed"
 depends_on = ["mindroom.custom_tools.pubmed", "mindroom.tool_system.declarations", "mindroom.tool_system.registration"]
 
 [[modules]]
+path = "mindroom.tools.python_sandbox"
+depends_on = [
+    "mindroom.custom_tools.python_sandbox",
+    "mindroom.tool_system.declarations",
+    "mindroom.tool_system.registration",
+]
+
+[[modules]]
 path = "mindroom.tools.react"
 depends_on = ["mindroom.custom_tools.react", "mindroom.tool_system.declarations", "mindroom.tool_system.registration"]
 
@@ -17077,6 +17085,10 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.pubmed"
 depends_on = ["mindroom.tool_system.authoring", "mindroom.logging_config"]
+
+[[modules]]
+path = "mindroom.custom_tools.python_sandbox"
+depends_on = ["mindroom.tool_system.authoring", "mindroom.tool_system.tool_function"]
 
 [[modules]]
 path = "mindroom.custom_tools.react"

@@ -225,6 +225,11 @@ Every tool, including plugin tools, must declare one of these file access classe
 
 MCP servers on the local `stdio` transport are unconfined too, because they are operator-launched programs; remote `sse` and `streamable-http` servers take no local file paths.
 Whether a tool executes code is a separate metadata flag from its file access class; only the code-execution tools above, `script`, `workflow`, and `terminal` carry it.
+[`python_sandbox`](https://docs.mindroom.chat/tools/execution-and-coding/#python_sandbox) declares `executes_code=False` and `file_access=NONE` because the Monty language sandbox exposes no host mounts, environment variables, network, subprocesses, or external calls to snippets.
+Each call starts a fresh subprocess under the runtime's OS user and network namespace (the primary by default), with an empty environment except for `SystemRoot` on Windows.
+Memory, execution time (CPU time on Linux), wall time, and output are capped.
+The output cap limits collected prints and rendered text, not the memory Monty uses to decode a returned value in the runtime.
+This is language-level isolation, not a worker-container boundary.
 A worker isolates the unconfined tools that support worker routing (`shell`, `docker`, `csv`, `postgres`, `redshift`).
 The rest require the primary runtime and cannot run in a worker (`claude_agent`, `duckdb`, `pandas`, `sql`, `composio`, `browserbase`, and `stdio` MCP servers), so enable them only for agents trusted with everything the primary runtime can reach.
 `script` also runs in the primary process, but there it only reads the one source file it launches, from the agent workspace through no-follow descriptors whatever the agent's `file_access`, so it declares no file access; its scripts run on the worker backend.

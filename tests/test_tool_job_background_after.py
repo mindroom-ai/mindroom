@@ -455,6 +455,13 @@ class _ConnectedTools(Toolkit):
         return "rows"
 
 
+class _InlineResultTools(_ConnectedTools):
+    """A toolkit that cannot let job collection write its result to the workspace."""
+
+    requires_connect = False
+    allow_output_files = False
+
+
 def _excluded_tool() -> JobTool:
     """A function of a toolkit built as shell, which the test settings exclude."""
     toolkit = Toolkit(name="shell", tools=[_ordinary])
@@ -528,11 +535,14 @@ def test_a_call_a_cli_command_makes_runs_inline(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_run_connected_toolkits_run_inline_without_wait_metadata(tmp_path: Path) -> None:
-    """A connection opened for one run is never detached, so its calls neither advertise nor accept a wait budget."""
+@pytest.mark.parametrize("toolkit_class", [_ConnectedTools, _InlineResultTools], ids=["connected", "inline-result"])
+async def test_native_toolkits_run_inline_without_wait_metadata(tmp_path: Path, toolkit_class: type[Toolkit]) -> None:
+    """Run-scoped connections and file-free results stay in the reply, including when approval is needed."""
     context, runtime = await _managed_context(tmp_path)
     owner = context.execution_identity
-    actor = job_actor(*toolkit_job_tools(_ConnectedTools(), authored_name="connected").values())
+    toolkit = toolkit_class()
+    (tool,) = toolkit_job_tools(toolkit, authored_name="connected").values()
+    actor = job_actor(tool)
     model = ScriptedModel(
         [
             calls(
@@ -544,6 +554,7 @@ async def test_run_connected_toolkits_run_inline_without_wait_metadata(tmp_path:
         ],
     )
     try:
+        assert not approval_can_run_as_job(tool.function, toolkit)
         async with execution_resources():
             with tool_runtime_context(context):
                 record = await run_job_turn(actor, model)

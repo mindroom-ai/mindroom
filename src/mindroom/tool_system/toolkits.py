@@ -221,11 +221,15 @@ def _adapt_function(
             if offer_background_after is None
             else offer_background_after,
             offer_output_path=toolkit.offer_output_path if offer_output_path is None else offer_output_path,
+            allow_output_files=toolkit.allow_output_files,
             entrypoint=validated_entrypoint(function) if derived else function,
         ),
     )
+    if not offered.allow_output_files:
+        # Preserve optional parameters on OpenAI Responses even without the output-file wrapper.
+        offered = replace(offered, offer_output_path=False, strict=offered.strict or False)
     if (finishing := toolkit.function_finishing) is not None:
-        if finishing.output_files is not None:
+        if offered.allow_output_files and finishing.output_files is not None:
             offered = with_output_files(offered, finishing.output_files)
         if finishing.to_worker is not None:
             offered = replace(offered, entrypoint=finishing.to_worker(offered.name, offered.entrypoint))

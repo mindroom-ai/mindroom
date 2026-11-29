@@ -1768,11 +1768,16 @@ async def test_context_page_caps_complete_unicode_envelope(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("large_result", [False, True])
+@pytest.mark.parametrize(
+    ("large_result", "allow_output_files"),
+    [(False, True), (True, True), (True, False)],
+    ids=["small", "auto-saved", "inline-only"],
+)
 async def test_live_call_retains_frozen_arguments_and_bounds_terminal_output(
     tmp_path: Path,
     *,
     large_result: bool,
+    allow_output_files: bool,
 ) -> None:
 
     called = []
@@ -1784,7 +1789,10 @@ async def test_live_call_retains_frozen_arguments_and_bounds_terminal_output(
     async def authorize(key, arguments):
         return None
 
-    catalog = await _catalog(tmp_path, [_toolkit("state", change)])
+    toolkit = _toolkit("state", change)
+    (function,) = toolkit.functions
+    toolkit = replace(toolkit, functions=(replace(function, allow_output_files=allow_output_files),))
+    catalog = await _catalog(tmp_path, [toolkit])
     (tmp_path / "workspace").mkdir()
     owner = live_turn_tools_for_test(
         CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
@@ -1807,7 +1815,13 @@ async def test_live_call_retains_frozen_arguments_and_bounds_terminal_output(
     assert called == ["original"]
     assert receipt["status"] == "completed"
     outcome = ToolCallReceipt.model_validate(receipt).outcome
-    if large_result:
+    if large_result and not allow_output_files:
+        assert isinstance(outcome, str)
+        assert outcome.startswith("xxxx")
+        assert outcome.endswith("... (truncated)")
+        assert len(canonical_json(outcome).encode()) <= 16 * 1024
+        assert not list((tmp_path / "workspace").iterdir())
+    elif large_result:
         # The full output is saved to the agent's workspace, and the receipt that fits its budget references it.
         assert isinstance(outcome, dict)
         saved = outcome["mindroom_tool_output"]
