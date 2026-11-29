@@ -1367,8 +1367,6 @@ class DesktopBridge:
                 last_state = None
                 break
             last_state = polled
-            if self.monotonic_clock() >= wait_deadline:
-                break
             if matches_wait_condition(last_state, text=text, role=role, absent=absent):
                 matched = True
                 break

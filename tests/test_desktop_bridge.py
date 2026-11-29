@@ -4634,13 +4634,14 @@ async def test_wait_for_multi_poll_adds_at_most_one_retained_backend_state(
 
 @pytest.mark.asyncio
 async def test_wait_for_does_not_poll_or_match_after_timeout_elapses(transport: AsyncMock) -> None:
-    """wait_for skips post-timeout polls and refuses matches once timeout_ms has elapsed."""
+    """wait_for starts no new poll after wait_deadline, but evaluates any in-flight poll that started before it."""
+    wall = [NOW_SECONDS]
     monotonic = [500.0]
     on_sleep, on_poll = [], []
     confirm = AccessibilityElement(1, 1, 0, "AXButton", None, "Confirm", None, True, False, WINDOW, ("AXPress",))
     states = [
         AccessibilityState("w-init", APP_ID, "Editor", WINDOW, (STATE.elements[0],), False),
-        AccessibilityState("w-late", APP_ID, "Editor", WINDOW, (STATE.elements[0], confirm), False),
+        AccessibilityState("w-match", APP_ID, "Editor", WINDOW, (STATE.elements[0], confirm), False),
     ]
 
     async def fake_sleep(seconds: float) -> None:
@@ -4671,13 +4672,13 @@ async def test_wait_for_does_not_poll_or_match_after_timeout_elapses(transport: 
         object(),
         provider,
         _policy(allow_control=False),
-        clock=lambda: NOW_SECONDS,
+        clock=lambda: wall[0],
         monotonic_clock=lambda: monotonic[0],
         sleep=fake_sleep,
     )
     expires = round((NOW_SECONDS + 10.0) * 1000)
 
-    # 1) Backoff sleep overshoots timeout_ms=50 (60ms elapsed): must NOT start poll 2 or match w-late.
+    # 1) Backoff sleep overshoots timeout_ms=50 (60ms elapsed): must NOT start poll 2 or match w-match.
     on_sleep.append(lambda _seconds: monotonic.__setitem__(0, monotonic[0] + 0.06))
     await _send(
         bridge,
@@ -4694,7 +4695,7 @@ async def test_wait_for_does_not_poll_or_match_after_timeout_elapses(transport: 
     assert resp1.result["state"]["state_id"] == "w-init"
     assert len(provider.calls) == 1
 
-    # 2) Slow poll itself exceeds timeout_ms=50: even though w-late matches text, return matched=False with last state.
+    # 2) Poll started before wait_deadline takes > timeout_ms=50 and returns a matching state -> reports matched=True.
     on_poll.append(lambda: monotonic.__setitem__(0, monotonic[0] + 0.06))
     await _send(
         bridge,
@@ -4707,7 +4708,25 @@ async def test_wait_for_does_not_poll_or_match_after_timeout_elapses(transport: 
         observation="tree",
     )
     resp2 = _response(transport)
-    assert (resp2.ok, resp2.result["matched"], resp2.result["state"]["state_id"]) == (True, False, "w-late")
+    assert (resp2.ok, resp2.result["matched"], resp2.result["state"]["state_id"]) == (True, True, "w-match")
+
+    # 3) If command TTL expires during a matching poll, state is still discarded with matched=False and expiry warning.
+    retained_before = set(bridge._observations._states)
+    on_poll.append(lambda: wall.__setitem__(0, NOW_SECONDS + 20.0))
+    await _send(
+        bridge,
+        "wait_for",
+        3,
+        expires_at_ms=expires,
+        app=APP_ID,
+        text="Confirm",
+        timeout_ms=50,
+        observation="tree",
+    )
+    resp3 = _response(transport)
+    assert (resp3.ok, resp3.result["matched"], "state" in resp3.result) == (True, False, False)
+    assert "expired" in str(resp3.result.get("warning", "")).lower()
+    assert set(bridge._observations._states) == retained_before
     bridge.close()
 
 
