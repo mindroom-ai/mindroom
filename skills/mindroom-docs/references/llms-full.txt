@@ -2174,6 +2174,17 @@ These defaults apply to each agent that leaves the same field unset:
 | `allow_self_config` | `false` |
 | `automations` | `[]`; private agents inherit them only as `personal_rooms.agent`, and agents without file memory skip the built-ins. See [Automations](https://docs.mindroom.chat/scheduling/#automations) |
 
+`defaults.tool_trace_preview` sets global character limits for redacted tool details in streamed and non-streamed replies and cannot be overridden per agent.
+Each field accepts an integer from `1` to `65024` inclusive and can be set independently:
+
+- `max_arg_value_chars` (default `2000`): Maximum characters per argument value before the whole argument preview is capped.
+- `max_args_chars` (default `2500`): Maximum characters in the whole argument preview, including names and separators.
+- `max_result_chars` (default `2000`): Maximum characters in the result preview.
+
+Changes apply to new replies without restarting bots and do not rewrite previews already stored.
+These are display limits, not limits on the arguments a tool receives or the results a model reads.
+See [Tool Calls During Streaming](https://docs.mindroom.chat/streaming/#tool-calls-during-streaming).
+
 `defaults.tools` (default `[scheduler]`) is added to every agent with `include_default_tools: true`; set it to `[]` to add nothing.
 It accepts the same per-tool overrides as `agents.<name>.tools`.
 
@@ -3605,7 +3616,7 @@ With TypeSafe or OpenAI Decisions, the task continues only when the probability 
 The judge sees the active request, recent earlier messages in the thread, up to eight queued messages, whether each was sent by the person the agent is answering or by another person, the reply text the agent had published when each message arrived, and your `instructions`.
 Long earlier messages are shortened and the oldest drop out first, so the request fits the judge's 16 KB limit.
 Earlier files and images appear only as their file name and any caption, such as `[file: report.pdf]`.
-Tool calls appear as `<tool name="..." input="..." output="..."/>` tags built from the previews the chat shows in its tool details: up to 1,200 characters of input and 500 of output per call, with recognized secrets already removed.
+Tool calls appear as `<tool name="..." input="..." output="..."/>` tags built from the previews the chat shows in its tool details: up to 2,500 characters of input and 2,000 of output per call by default (see [`defaults.tool_trace_preview`](https://docs.mindroom.chat/configuration/agents/#defaults)), with recognized secrets already removed.
 Attachment contents, full tool output, system prompts, and memory are never sent, but message text and tool previews can still contain private information.
 
 Except for the queued messages described after this list, the agent gets the wrap-up notice without a judgment when:
@@ -3821,6 +3832,7 @@ Subagents and replies resuming after a tool approval compact the conversation li
 Text compaction keeps every run in the conversation database and replays a merged summary in place of the older ones.
 On a cold turn or to avoid compaction, MindRoom may replay large earlier tool results as short notices instead of their full text.
 The original results remain in stored history, and a notice for saved output still names the file.
+Agents can retrieve shortened inline tool outputs on demand with `read_tool_output`.
 
 Compaction deletes no stored history; only Matrix redaction, regenerating an edited message, and conversation deletion remove runs.
 Redacting a message, including one the agent never answered, removes the first stored run that read, answered, or wrote it, and every later run, from an agent's or team's history before that agent or team next replies in the conversation (for a private agent, its next reply to that requester).
@@ -5848,7 +5860,8 @@ When an agent calls tools, MindRoom builds each reply with a marker line per cal
 🔧 `web_search` [1]          ← tool call completed
 ```
 
-The number in brackets counts tool calls within the message, and `io.mindroom.tool_trace.events[N-1]` in the event content holds the tool name, argument preview, result preview, and `tool_call_id` for call `[N]`.
+The number in brackets counts tool calls within the message, and `io.mindroom.tool_trace.events[N-1]` holds the tool name, argument preview, result preview, and `tool_call_id` for call `[N]`.
+In Matrix edits, the trace and inline media metadata are stored only inside `m.new_content`, not repeated on the edit fallback.
 Live frames carry the marker lines, but messages and edits go to Matrix without them (`io.mindroom.tool_trace` version 3), so clients without tool support show only the text.
 Each call's trace entry says where its line was instead: `body_line` counts the lines of the sent `body` before it, and `at` counts the top-level HTML blocks of the sent `formatted_body` before it.
 The conversion is the last step of every send, on the whole event: an edit's fallback text is converted as its replacement is, after `* `.
@@ -5865,6 +5878,11 @@ A secret request card (`io.mindroom.secret_request`) that a reply's tool call po
 Tools that start in quick succession appear together in one edit.
 Markers and tool-trace metadata are shown by default; to hide them, set `show_tool_calls: false` on one agent or under `defaults` for every agent that leaves it unset (see [Agent Configuration](https://docs.mindroom.chat/configuration/agents/#defaults)).
 With tool calls hidden, the agent still shows typing activity, and a tool that needs an isolated worker may show generic progress such as `Preparing isolated worker... 17s elapsed.` without naming the tool.
+
+[`defaults.tool_trace_preview`](https://docs.mindroom.chat/configuration/agents/#defaults) caps each redacted argument value at 2,000 characters, the whole argument preview at 2,500, and the result preview at 2,000 by default.
+Each limit can be set from 1 to 65,024 characters, inclusive.
+The limits apply per tool call in both streamed and non-streamed replies and to the inline tool previews in OpenAI-compatible streams, not to tool execution or the model's tool output.
+Matrix event size limits still apply, and live frames and approval prompts have their own size budgets.
 
 ## Reasoning
 
@@ -22458,7 +22476,7 @@ Tool hooks receive copies of `arguments`, and `tool:after_call` receives copies 
 `shown` is true when the call runs in a reply that shows its tool calls, as [`show_tool_calls`](https://docs.mindroom.chat/streaming/#tool-calls-during-streaming) sets.
 Calls report false in [voice calls](https://docs.mindroom.chat/voice-calls/), [listening](https://docs.mindroom.chat/configuration/agents/#listening) turns, [background scripts](https://docs.mindroom.chat/tools/background-scripts/), [contact](https://docs.mindroom.chat/agent-contacts/) turns, [silent](https://docs.mindroom.chat/scheduling/#silent-delivery) scheduled tasks, a delegated agent's turn, and outside a Matrix conversation, such as through the OpenAI-compatible API or the MCP gateway.
 The call a [pre-approved scheduled call](https://docs.mindroom.chat/scheduling/#pre-approved-tool-calls) stores also reports false, since its reply shows only `run_scheduled_call`.
-`chat_preview()` returns the call's arguments as that reply's tool trace previews them, with secrets redacted, each value cut to 250 characters, and the whole preview cut to 1200, or `None` when `shown` is false, so a plugin that mirrors tool activity elsewhere shows no more than the chat does.
+`chat_preview()` returns the call's arguments as that reply's tool trace previews them, with secrets redacted, each value and the whole preview capped by [`defaults.tool_trace_preview`](https://docs.mindroom.chat/configuration/agents/#defaults) (2,000 and 2,500 characters by default), or `None` when `shown` is false, so a plugin that mirrors tool activity elsewhere shows no more than the chat does.
 
 ### Message objects
 
@@ -23119,6 +23137,7 @@ For a dedicated single-target watcher that posts directly to `/api/triggers/<tri
 | `allowed_kinds` | any | Accepted `kind` values; others are rejected. |
 | `replay_window_seconds` | policy default | Maximum signature age, capped by policy. |
 | `max_body_bytes` | policy default | Request body limit, capped by policy. |
+| `heartbeat_interval_seconds` | off | Expected seconds (30–604800) between signed heartbeats or deliveries; reusable triggers only. |
 
 `target_thread_id` and `new_thread` are mutually exclusive.
 When `target_thread_id` is omitted and the target room is the current room, deliveries default to the current thread (or the room's main timeline when called outside a thread).
@@ -23136,6 +23155,7 @@ Triggers never create rooms or make agents join rooms.
 
 - `triggers_read(action="list", include_disabled=True)` lists the requester's direct and reactive triggers (or every trigger for administrators) along with `event_sources` metadata for configured sources the requester may subscribe to (never exposing secrets or keys).
 - `triggers_write(action="update", trigger_id=..., ...)` is **owner-only** and updates a reactive trigger in place (`prompt`, `description`, `pattern`, `senders`, `include_bots`, `match`, `poll_interval_seconds`, `triage_*`, `cooldown_seconds`, `max_fires_per_hour`, `expires_in_hours`, `reopen_on_fire`, `once`, `enabled`) while preserving `rule_uid`, `fire_count`, `last_fired_at`, room cursors, thread checkpoints, and thread-key bindings. For `script_check` triggers, `update` is metadata-only (delete and call `watch_script` to replace code) and bumps the checkpoint revision atomically when `poll_interval_seconds` changes. Administrators can use `set_enabled` or `delete`, not edit another owner's rule. Pass `pattern=""` or `triage_instructions=""` to clear them, `senders=[]` to clear sender filtering, or omit (`None`) to keep existing values.
+- On a direct trigger, its owner can use `triggers_write(action="update", trigger_id=..., heartbeat_interval_seconds=...)` to change the interval or pass `0` to turn off monitoring.
 - `triggers_write(action="set_enabled", trigger_id=..., enabled=False)` disables a direct or reactive trigger; pass `enabled=True` to re-enable it.
 - `triggers_write(action="delete", trigger_id=...)` removes a direct or reactive trigger.
 - `triggers_write(action="rotate_key", trigger_id=..., public_key=..., key_id="default")` replaces the signing key on a direct Ed25519 trigger.
@@ -23173,7 +23193,7 @@ mindroom trigger send campground \
 See [`mindroom trigger send`](https://docs.mindroom.chat/cli/#trigger-send) for every option.
 Use `--no-verify-tls` only for local development against a trusted endpoint.
 
-The JSON request body has a required non-empty `kind` and `message`, and optional `event_id`, `title`, `thread_key`, and `data` object; other fields are rejected.
+The JSON request body requires a non-empty `kind` and `message` (except `trigger.heartbeat` may omit `message`), and accepts optional `event_id`, `title`, `thread_key`, and `data` object; other fields are rejected.
 
 ### Signing requests without the CLI
 
@@ -23245,7 +23265,7 @@ An administrator's trigger for a private agent wakes the administrator's private
 
 ## Troubleshooting Responses
 
-For direct triggers (`POST /api/triggers/{trigger_id}`), a successful request returns `202` with `accepted: true`, the `event_id`, and the posted Matrix event ID, or `duplicate: true` when the `event_id` was already delivered.
+A successful non-heartbeat request to a direct trigger (`POST /api/triggers/{trigger_id}`) returns `202` with `accepted: true`, the `event_id`, and the posted Matrix event ID, or `duplicate: true` when the `event_id` was already delivered.
 
 | Status | Detail | Cause and fix |
 | --- | --- | --- |
@@ -23264,6 +23284,14 @@ For direct triggers (`POST /api/triggers/{trigger_id}`), a successful request re
 
 A polling watcher should store the last observed state and compare before sending.
 A webhook watcher should deduplicate webhook delivery IDs before calling MindRoom.
+Prefer `watch_script` for polling that can run inside MindRoom.
+Verify a direct trigger with a test delivery from the real watcher process, using the same unit and environment as production, not your shell.
+
+A healthy watcher should send one heartbeat per configured interval without a regular delivery, not one per poll.
+Run `mindroom trigger send <trigger_id> --key-file <key_file> --kind trigger.heartbeat` using the same URL and key ID as for regular deliveries.
+A heartbeat needs no `--message` and does not wake the target agent.
+MindRoom posts one alert if no heartbeat or event arrives within the interval plus a grace period (a quarter of the interval, from 30 seconds to 5 minutes).
+`triggers_read(action="list")` shows the last heartbeat, last regular delivery, and whether a quiet alert is active.
 
 ## Security Modes
 
@@ -29583,7 +29611,7 @@ Send one signed trigger request to MindRoom.
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Payload ──────────────────────────────────────────────────────────────────────────────╮
 │ *  --kind              TEXT  Trigger payload kind. [required]                          │
-│ *  --message           TEXT  Trigger payload message. [required]                       │
+│    --message           TEXT  Trigger payload message.                                  │
 │    --event-id          TEXT  Optional idempotency event id.                            │
 │    --title             TEXT  Optional trigger title.                                   │
 │    --thread-key        TEXT  Optional key; deliveries sharing it land in one Matrix    │

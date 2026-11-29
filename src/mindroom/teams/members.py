@@ -15,7 +15,7 @@ from mindroom.agent_loop.build import appended_context, prompt_for_turn, tool_ow
 from mindroom.agent_loop.prompt import MARKDOWN_OUTPUT_FORMAT, matrix_markdown_output_format
 from mindroom.agent_loop.spec import AgentSpec
 from mindroom.agent_loop.tools import toolkit_instructions
-from mindroom.agents import create_agent, team_background_jobs
+from mindroom.agents import create_agent, team_background_jobs, team_tool_output_toolkit
 from mindroom.ai import run_delegated_child_response
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.state import DelegationExecutor
@@ -121,6 +121,7 @@ def resolve_exact_team_members(
             knowledge=knowledge[agent_name],
             plugins=plugins,
             include_interactive_questions=False,
+            include_tool_output_lookup=False,
             outside_matrix=outside_matrix,
             refresh_scheduler=refresh_scheduler,
             supports_native_tool_approval=supports_native_tool_approval,
@@ -365,12 +366,13 @@ def build_team_spec(
         _team_member(agent_name, members, system_enrichment, config=config, runtime_paths=runtime_paths)
         for agent_name in members.requested_agent_names
     )
+    lookup = team_tool_output_toolkit()
     leader = AgentSpec(
         id=scope_context.scope.scope_id,
         name=label,
         model=model,
         system_messages=(),
-        toolkits=() if jobs is None else (jobs.controls,),
+        toolkits=(lookup,) if jobs is None else (jobs.controls, lookup),
         max_tool_calls_per_turn=team_scope.max_tool_calls_per_turn,
     )
     turn_context = appended_context(render_session_context(config, timezone), system_enrichment)

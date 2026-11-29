@@ -383,7 +383,7 @@ class _MemberRuns:
 
     def _member_context(self, run_id: str) -> RunContext:
         """Return a member run's context: the team run's, so its tools share the team's state, under its own run id."""
-        return replace(self.ctx, run_id=run_id, parent_run_id=self.record.run_id)
+        return replace(self.ctx, run_id=run_id, parent_run_id=self.record.run_id, tool_output_reader=None)
 
     async def _persist(self, record: RunRecord) -> None:
         # The team keeps member runs in the order they first ended; a member resumed within the run ends twice, and

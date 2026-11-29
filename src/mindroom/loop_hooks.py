@@ -28,6 +28,7 @@ from mindroom.agent_loop.model_loop import LoopHooks, SendRequest
 from mindroom.agent_loop.output_limit import output_limit_policy
 from mindroom.agent_loop.tools import failed_answer
 from mindroom.approval.receipt import approval_receipt_hook
+from mindroom.custom_tools.read_tool_output import READ_TOOL_OUTPUT_NAME
 from mindroom.delegation.lifecycle import (
     child_steering_before_request_hook,
     child_steering_continue_hook,
@@ -37,6 +38,7 @@ from mindroom.history.message_content import has_in_turn_fallback, prune_in_turn
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
 from mindroom.history.run_checkpoint import checkpoint_hooks
+from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
 from mindroom.history.types import HistoryScope
 from mindroom.llm.provider import DeferredTools
 from mindroom.llm.tool_search import resolve_call_tool_calls
@@ -59,6 +61,7 @@ if TYPE_CHECKING:
         LoopState,
         TurnProgressHook,
     )
+    from mindroom.agent_loop.spec import AgentSpec
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.turn_recorder import TurnRecorder
@@ -106,6 +109,15 @@ class HookTurn:
     history_inputs: HistoryPreparationInputs | None = None
     on_usage_updated: TurnProgressHook | None = None
     allow_tool_output_pruning: bool = True
+    pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION
+
+
+def offered_tool_output_version(spec: AgentSpec) -> int:
+    """Use the lookup hint only when the run offers the built-in lookup."""
+    lookup = spec.functions.get(READ_TOOL_OUTPUT_NAME)
+    return (
+        PRUNED_TOOL_OUTPUT_VERSION if lookup is not None and lookup.registered_toolkit == READ_TOOL_OUTPUT_NAME else 1
+    )
 
 
 def agent_loop_hooks(
@@ -173,6 +185,10 @@ def leader_loop_hooks(
     team's ended jobs.
     """
     jobs = built.leader_jobs
+    # A rebuilt leader can resume without prepared history; its current surface bounds new marks too.
+    version = min(turn.pruned_tool_output_version, offered_tool_output_version(built.spec.leader))
+    if version != turn.pruned_tool_output_version:
+        turn = replace(turn, pruned_tool_output_version=version)
     return _loop_hooks(
         turn,
         model=built.spec.leader.model,
@@ -244,6 +260,7 @@ def _loop_hooks(
             turn_recorder=turn.turn_recorder,
             inputs=turn.history_inputs,
             allow_tool_output_pruning=turn.allow_tool_output_pruning,
+            pruned_tool_output_version=turn.pruned_tool_output_version,
         ),
     )
     checkpoint = checkpoint_hooks(turn.storage, on_saved=acknowledge_saved_run) if turn.checkpoints else None
@@ -330,4 +347,4 @@ def _answer_tool_calls() -> AnswerToolCalls:
     return answer
 
 
-__all__ = ["HookTurn", "agent_loop_hooks", "leader_loop_hooks"]
+__all__ = ["HookTurn", "agent_loop_hooks", "leader_loop_hooks", "offered_tool_output_version"]

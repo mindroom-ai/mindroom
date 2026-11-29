@@ -201,6 +201,7 @@ class PreparedScopeHistory:
     compaction_reply_outcome: CompactionReplyOutcome = "none"
     # The size of the provisional first request, when no compaction rewrote the history it holds.
     request_size: RequestSize | None = None
+    pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION
 
 
 async def _sized_without_held_updates(
@@ -283,6 +284,7 @@ async def _size_scope_replay(
     native_history: NativeHistory | None,
     static_tokens: int,
     allow_tool_output_pruning: bool,
+    pruned_tool_output_version: int,
 ) -> _SizedScopeReplay:
     """Size the provisional request, committing only the tool-output projections it will send."""
     session = scope_context.session
@@ -311,6 +313,7 @@ async def _size_scope_replay(
                 session=session,
                 add_ids=ids,
                 live_ids=live_tool_output_ids(visible_runs),
+                pruned_tool_output_version=pruned_tool_output_version,
             ),
         )
 
@@ -353,7 +356,7 @@ async def _size_scope_replay(
         and compaction_decision.mode == "required"
         and (ids := select_pre_reply_tier1_prune_ids(visible_runs, already_pruned=pruned))
     ):
-        trial_map = {**pruned, **dict.fromkeys(ids, PRUNED_TOOL_OUTPUT_VERSION)}
+        trial_map = {**dict.fromkeys(ids, pruned_tool_output_version), **pruned}
         trial_native = native_history.without_native_compaction() if native_history is not None else None
         trial_request = request(history=project(pruned_tool_outputs=trial_map), native=trial_native)
         trial = await _size_tier1_trial(
@@ -392,6 +395,7 @@ async def prepare_scope_history(
     pipeline_timing: DispatchPipelineTiming | None,
     allow_native_compaction: bool,
     allow_tool_output_pruning: bool = True,
+    pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION,
 ) -> PreparedScopeHistory:
     """Prepare durable scope history before final replay planning; ``sizer`` sizes the run's requests.
 
@@ -420,6 +424,7 @@ async def prepare_scope_history(
             native_history=native_history,
             model=model,
             static_tokens=static_tokens,
+            pruned_tool_output_version=pruned_tool_output_version,
         )
 
     session = scope_context.session
@@ -445,6 +450,7 @@ async def prepare_scope_history(
         native_history=native_history,
         static_tokens=static_tokens,
         allow_tool_output_pruning=allow_tool_output_pruning,
+        pruned_tool_output_version=pruned_tool_output_version,
     )
     native_history, request_size, compaction_decision = sized.native_history, sized.size, sized.decision
     compaction_reply_outcome: CompactionReplyOutcome = "none"
@@ -532,6 +538,7 @@ async def prepare_scope_history(
         static_tokens=static_tokens,
         # A compaction rewrote the history that request held.
         request_size=request_size if compaction_decision.mode != "required" else None,
+        pruned_tool_output_version=pruned_tool_output_version,
     )
 
 
@@ -916,6 +923,7 @@ def finalize_history_preparation(
         prepared_context_tokens=prepared_context_tokens,
         native_history=native_history,
         resolved_inputs=resolved_inputs,
+        pruned_tool_output_version=prepared_scope_history.pruned_tool_output_version,
     )
 
 

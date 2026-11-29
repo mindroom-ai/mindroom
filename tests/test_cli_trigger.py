@@ -12,9 +12,11 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
+from pydantic import ValidationError
 from typer.testing import CliRunner
 
 from mindroom.cli.main import app
+from mindroom.external_triggers import HEARTBEAT_TRIGGER_KIND, ExternalTriggerPayload
 from mindroom.external_triggers.auth import verify_trigger_request
 
 runner = CliRunner()
@@ -193,6 +195,46 @@ def test_trigger_send_builds_default_signed_request(monkeypatch: pytest.MonkeyPa
         now=1234,
     )
     assert '"accepted": true' in result.output
+
+
+@pytest.mark.parametrize(
+    ("kind", "message_args", "exit_code"),
+    [(HEARTBEAT_TRIGGER_KIND, [], 0), ("deploy.finished", [], 2), ("deploy.finished", ["--message", "  "], 2)],
+)
+def test_trigger_send_only_heartbeat_can_omit_message(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    kind: str,
+    message_args: list[str],
+    exit_code: int,
+) -> None:
+    """Only heartbeat sends can omit the message or supply a blank one."""
+    key_path = tmp_path / "trigger.key"
+    _write_private_key(key_path)
+
+    def fake_post(_url: str, *, content: bytes, **_kwargs: object) -> _FakeResponse:
+        assert exit_code == 0
+        payload = ExternalTriggerPayload.model_validate_json(content)
+        assert payload.kind == HEARTBEAT_TRIGGER_KIND
+        assert payload.message == ""
+        return _FakeResponse({"accepted": True})
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    args = ["trigger", "send", "watcher", "--key-file", str(key_path), "--kind", kind, *message_args]
+    result = runner.invoke(app, args)
+    assert result.exit_code == exit_code, result.output
+    if exit_code:
+        assert "--message is required" in result.output
+
+
+def test_payload_allows_empty_message_only_for_heartbeat() -> None:
+    """The request model enforces the CLI's message contract for other callers too."""
+    assert ExternalTriggerPayload(kind=HEARTBEAT_TRIGGER_KIND).message == ""
+    assert ExternalTriggerPayload(kind=HEARTBEAT_TRIGGER_KIND, message=" alive ").message == "alive"
+    with pytest.raises(ValidationError, match="message"):
+        ExternalTriggerPayload(kind="deploy.finished")
+    with pytest.raises(ValidationError, match="message"):
+        ExternalTriggerPayload(kind="deploy.finished", message="  ")
 
 
 def test_trigger_send_accepts_custom_options(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

@@ -336,6 +336,17 @@ These defaults apply to each agent that leaves the same field unset:
 | `allow_self_config` | `false` |
 | `automations` | `[]`; private agents inherit them only as `personal_rooms.agent`, and agents without file memory skip the built-ins. See [Automations](https://docs.mindroom.chat/scheduling/#automations) |
 
+`defaults.tool_trace_preview` sets global character limits for redacted tool details in streamed and non-streamed replies and cannot be overridden per agent.
+Each field accepts an integer from `1` to `65024` inclusive and can be set independently:
+
+- `max_arg_value_chars` (default `2000`): Maximum characters per argument value before the whole argument preview is capped.
+- `max_args_chars` (default `2500`): Maximum characters in the whole argument preview, including names and separators.
+- `max_result_chars` (default `2000`): Maximum characters in the result preview.
+
+Changes apply to new replies without restarting bots and do not rewrite previews already stored.
+These are display limits, not limits on the arguments a tool receives or the results a model reads.
+See [Tool Calls During Streaming](https://docs.mindroom.chat/streaming/#tool-calls-during-streaming).
+
 `defaults.tools` (default `[scheduler]`) is added to every agent with `include_default_tools: true`; set it to `[]` to add nothing.
 It accepts the same per-tool overrides as `agents.<name>.tools`.
 

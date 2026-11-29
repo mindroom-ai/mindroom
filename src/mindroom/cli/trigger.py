@@ -102,7 +102,7 @@ def send(
         help="Base64 raw Ed25519 private key file.",
     ),
     kind: str = typer.Option(..., "--kind", help="Trigger payload kind.", rich_help_panel="Payload"),
-    message: str = typer.Option(..., "--message", help="Trigger payload message.", rich_help_panel="Payload"),
+    message: str | None = typer.Option(None, "--message", help="Trigger payload message.", rich_help_panel="Payload"),
     event_id: str | None = typer.Option(
         None,
         "--event-id",
@@ -147,7 +147,12 @@ def send(
     import httpx  # noqa: PLC0415
 
     from mindroom.external_triggers.auth import sign_trigger_request  # noqa: PLC0415
+    from mindroom.external_triggers.models import HEARTBEAT_TRIGGER_KIND  # noqa: PLC0415
 
+    message = (message or "").strip()
+    if not message and kind.strip() != HEARTBEAT_TRIGGER_KIND:
+        msg = "--message is required for kinds other than trigger.heartbeat."
+        raise typer.BadParameter(msg, param_hint="--message")
     request_url, path = _trigger_request_url_and_path(url, trigger_id)
     body = _trigger_body_bytes(
         kind=kind,

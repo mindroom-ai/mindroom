@@ -45,6 +45,7 @@ from mindroom.event_loop_stall import (
     shorten_gil_switch_interval,
     start_event_loop_stall_detector,
 )
+from mindroom.external_triggers.heartbeat import ExternalTriggerHeartbeatMonitor
 from mindroom.file_locks import release_file_lock, try_exclusive_file_lock
 from mindroom.heap_probe import freeze_startup_heap, start_heap_tasks
 from mindroom.hooks import (
@@ -331,6 +332,7 @@ class _MultiAgentOrchestrator:
     _runtime_ready_event: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
     _computer_runtime: ComputerRuntimeCoordinator = field(init=False, repr=False)
     _external_trigger_runtime: ExternalTriggerRuntimeCoordinator = field(init=False, repr=False)
+    _external_trigger_heartbeat: ExternalTriggerHeartbeatMonitor = field(init=False, repr=False)
     _call_transcripts_runtime: CallTranscriptsRuntimeCoordinator = field(init=False, repr=False)
     _approval_transport: ApprovalMatrixTransport = field(init=False, repr=False)
     _startup_maintenance: StartupMaintenanceController = field(init=False, repr=False)
@@ -410,6 +412,13 @@ class _MultiAgentOrchestrator:
             api_enabled=self.api_enabled,
             on_reactive_event=self.reactive_triggers.notify_work,
         )
+        self._external_trigger_heartbeat = ExternalTriggerHeartbeatMonitor(
+            runtime_paths=self.runtime_paths,
+            api_enabled=self.api_enabled,
+            config_provider=lambda: self.config,
+            bots=lambda: self.agent_bots,
+            memberships=self.agent_reply_memberships,
+        )
         self._call_transcripts_runtime = CallTranscriptsRuntimeCoordinator(
             runtime_paths=self.runtime_paths,
             config_provider=lambda: self.config,
@@ -474,6 +483,7 @@ class _MultiAgentOrchestrator:
             self.thread_snooze,
             self.thread_auto_reopen,
             self.reactive_triggers,
+            self._external_trigger_heartbeat,
             self._automations,
             self._budgets,
             self._thread_export_runner,

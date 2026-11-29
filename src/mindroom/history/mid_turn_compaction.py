@@ -120,6 +120,7 @@ class _MidTurnCompaction:
     lifecycle: CompactionLifecycle | None
     turn_recorder: TurnRecorder | None
     allow_tool_output_pruning: bool
+    pruned_tool_output_version: int
     # Set when compaction failed or cannot bring the request under the limit; this run is not compacted again. An
     # approval resume builds a new hook, so it may try once more.
     stopped: bool = False
@@ -166,6 +167,7 @@ def mid_turn_compaction_hook(
     turn_recorder: TurnRecorder | None,
     inputs: HistoryPreparationInputs | None = None,
     allow_tool_output_pruning: bool = True,
+    pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION,
 ) -> BeforeRequestHook:
     """Return the pre-request hook that compacts one run's long turn before a request that would exceed its window.
 
@@ -201,6 +203,7 @@ def mid_turn_compaction_hook(
         lifecycle=lifecycle,
         turn_recorder=turn_recorder,
         allow_tool_output_pruning=allow_tool_output_pruning,
+        pruned_tool_output_version=pruned_tool_output_version,
     )
 
     async def hook(state: LoopState) -> RequestDecision:
@@ -272,6 +275,7 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
             live_request,
             request_size,
             allowed=compaction.allow_tool_output_pruning,
+            pruned_tool_output_version=compaction.pruned_tool_output_version,
         )
     ):
         return
@@ -320,6 +324,7 @@ async def _prune_before_fold(
     before: RequestSize,
     *,
     allowed: bool,
+    pruned_tool_output_version: int,
 ) -> bool:
     store, session = scope_fold
     if (
@@ -336,7 +341,7 @@ async def _prune_before_fold(
     eligible = {msg.id for run in visible_runs for msg in run.messages if is_prunable_tool_output(msg)}
     if not (ids := tuple(result_id for result_id in candidates if result_id in eligible)):
         return False
-    messages = apply_pruned_tool_outputs(state.messages, dict.fromkeys(ids, PRUNED_TOOL_OUTPUT_VERSION))
+    messages = apply_pruned_tool_outputs(state.messages, dict.fromkeys(ids, pruned_tool_output_version))
     trial_request = replace(state.request(messages), native_compaction=None)
     trial = await asyncio.to_thread(policy.sizer.size_after_pruning, live_request, before, trial_request)
     if not tier1_pruning_avoids_compaction(
@@ -348,7 +353,13 @@ async def _prune_before_fold(
     ):
         return False
     live_ids = live_tool_output_ids(visible_runs)
-    update = partial(update_pruned_tool_outputs, session=session, add_ids=ids, live_ids=live_ids)
+    update = partial(
+        update_pruned_tool_outputs,
+        session=session,
+        add_ids=ids,
+        live_ids=live_ids,
+        pruned_tool_output_version=pruned_tool_output_version,
+    )
     try:
         await run_session_storage_operation(lambda: store, update)
     except Exception:

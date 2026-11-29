@@ -15,6 +15,7 @@ from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.events import (
+    DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
     ToolTraceEntry,
     format_tool_completed_event,
     format_tool_started_event,
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord, ToolExecution
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
+    from mindroom.tool_system.events import ToolTracePreviewLimits
 
 _INTERRUPTED_REPLAY_STATE_KEY = "mindroom_replay_state"
 _ORIGINAL_STATUS_KEY = "mindroom_original_status"
@@ -116,6 +118,8 @@ def is_interrupted_replay_run(run: AnyRunRecord) -> bool:
 
 def split_interrupted_tool_trace(
     tools: Sequence[ToolExecution] | None,
+    *,
+    preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
 ) -> tuple[list[ToolTraceEntry], list[ToolTraceEntry]]:
     """Split cancelled-run tools into completed and still-interrupted traces.
 
@@ -125,9 +129,9 @@ def split_interrupted_tool_trace(
     interrupted: list[ToolTraceEntry] = []
     for tool in tools or ():
         if tool.result is None and tool.is_error is None:
-            interrupted.append(format_tool_started_event(tool.call)[1])
+            interrupted.append(format_tool_started_event(tool.call, preview_limits=preview_limits)[1])
         else:
-            completed.append(format_tool_completed_event(tool.call))
+            completed.append(format_tool_completed_event(tool.call, preview_limits=preview_limits))
     return completed, interrupted
 
 

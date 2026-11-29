@@ -32,7 +32,7 @@ from mindroom.constants import (
 from mindroom.error_handling import describe_reply_error, model_error_labels
 from mindroom.final_delivery import StreamTransportOutcome
 from mindroom.legacy_streaming import has_legacy_terminal_suffix, strip_legacy_terminal_suffixes
-from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY, LiveDocs, utf16_length
+from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY, LiveDocs, recover_job_handle, utf16_length
 from mindroom.live_frames.publisher import LivePublisher
 from mindroom.live_frames.transport import homeserver_relays_live_frames
 from mindroom.llm.events import ReasoningDelta, RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
@@ -865,11 +865,23 @@ class StreamingResponse:
         for index, entry in enumerate(trace):
             running = entry.type == "tool_call_started"
             progress = progress_map.get(entry.tool_call_id) if running and entry.tool_call_id is not None else None
-            started_at = entry.started_at if running else None
-            key = (_tool_trace_identity(entry), progress, started_at)
-            if index < len(cache) and cache[index][0] == key:
-                continue
-            event = serialize_tool_trace_entry(entry)
+            started_at = _tool_entry_live_started_at(entry)
+            render_key = (_tool_trace_identity(entry), started_at)
+            key = (render_key, progress)
+            cached = cache[index] if index < len(cache) else None
+            if cached is not None and cached[0][0] == render_key:
+                if cached[0] == key:
+                    continue
+                # Reuse serialized previews on progress changes, but reinsert both live fields in wire order.
+                event = cached[1].copy()
+                event.pop("progress", None)
+                event.pop("started_at", None)
+            else:
+                event = serialize_tool_trace_entry(entry)
+                if not running and entry.truncated and entry.call is not None:
+                    handle = recover_job_handle(entry.result_preview, entry.call.result)
+                    if handle is not None:
+                        event["result_preview"] = handle
             if progress is not None:
                 event["progress"] = progress
             if started_at is not None:
@@ -1991,7 +2003,7 @@ async def _consume_streaming_chunks(  # noqa: C901, PLR0912, PLR0915
     delivery_queue: asyncio.Queue[_DeliveryRequest | None],
 ) -> None:
     """Consume stream chunks and apply incremental message updates."""
-    tool_tracker = StreamingToolTracker()
+    tool_tracker = StreamingToolTracker(preview_limits=streaming.config.defaults.tool_trace_preview.to_limits())
 
     # The stream is closed here, in this task, however consumption ends: a Stop or a shutdown that lands
     # while a write is in flight reaches the turn driver as this task's, not at garbage collection.

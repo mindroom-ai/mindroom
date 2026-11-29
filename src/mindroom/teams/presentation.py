@@ -19,9 +19,11 @@ from mindroom.matrix.message_builder import opens_with_markdown_block
 from mindroom.teams.legacy_team_presentation import upgrade_v2_team_snapshot
 from mindroom.teams.runtime import MemberEvent
 from mindroom.tool_system.events import (
+    DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
     StreamingToolTracker,
     StructuredStreamChunk,
     ToolTraceEntry,
+    ToolTracePreviewLimits,
     append_stream_text,
     complete_pending_tool_block,
     is_visible_tool_marker_line,
@@ -120,7 +122,8 @@ class TeamStreamPresentation:
     per_member: dict[str, str]
     consensus: str = ""
     tool_trace: list[ToolTraceEntry] = field(default_factory=list)
-    tool_tracker: StreamingToolTracker = field(default_factory=StreamingToolTracker, init=False)
+    preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS
+    tool_tracker: StreamingToolTracker = field(init=False)
     # The slots, a member id or None for the consensus, whose next text a tool call or a new member run separates.
     separate_next_slots: set[str | None] = field(default_factory=set, init=False, repr=False)
     # The member run whose deltas last gave each member slot text.
@@ -128,6 +131,7 @@ class TeamStreamPresentation:
 
     def __post_init__(self) -> None:
         """Restore pending tool identity from the durable trace; the snapshot restores which slots a call separates."""
+        self.tool_tracker = StreamingToolTracker(preview_limits=self.preview_limits)
         self.tool_tracker.restore_pending(self.tool_trace)
 
     @classmethod
@@ -137,6 +141,7 @@ class TeamStreamPresentation:
         display_names: Sequence[str],
         *,
         show_tool_calls: bool,
+        preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
     ) -> TeamStreamPresentation:
         """Create an empty presentation for a new team run."""
         ids = list(config_names)
@@ -148,6 +153,7 @@ class TeamStreamPresentation:
             display_names_by_id=dict(zip(ids, display_names, strict=True)),
             show_tool_calls=show_tool_calls,
             per_member=dict.fromkeys(ids, ""),
+            preview_limits=preview_limits,
         )
 
     @classmethod
@@ -158,6 +164,7 @@ class TeamStreamPresentation:
         show_tool_calls: bool,
         state: Mapping[str, object] | None,
         tool_trace: Sequence[ToolTraceEntry],
+        preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
     ) -> TeamStreamPresentation:
         """Restore a durable structured snapshot without interpreting its rendered Markdown.
 
@@ -204,6 +211,7 @@ class TeamStreamPresentation:
             per_member=per_member,
             consensus=consensus,
             tool_trace=list(deepcopy(tool_trace)),
+            preview_limits=preview_limits,
         )
         restored.separate_next_slots.update(slots)
         # A restored slot's text came from runs before the pause, so any run's next text starts a paragraph of its own.

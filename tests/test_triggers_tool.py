@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 import pytest
+from pydantic import ValidationError
 
 from mindroom.config.external_trigger_policy import (
     Ed25519EventSourceConfig,
@@ -1155,13 +1156,23 @@ async def test_unified_triggers_schema_size_and_required_arg_validation(tmp_path
         False,
     )
     assert len(by_name["triggers_read"].parameters["properties"]) == 8
-    assert len(by_name["triggers_write"].parameters["properties"]) == 42
+    write = by_name["triggers_write"]
+    assert len(write.parameters["properties"]) == 43
+    assert write.parameters["properties"]["heartbeat_interval_seconds"] == {"type": "integer"}
+    assert write.description is not None
+    for line in (
+        "For polling, prefer `watch_script`; use `create` only for senders that can't run inside MindRoom.",
+        "Before reporting success, have the real watcher process send a test delivery, not your shell.",
+    ):
+        assert line in write.description.splitlines()
     serialized_schema = json.dumps(
         [{"name": fn.name, "description": fn.description, "parameters": fn.parameters} for fn in adapted.functions],
     )
-    assert len(serialized_schema) < 9000
+    assert len(serialized_schema.encode()) < 7500
 
     with tool_runtime_context(_context(tmp_path)):
+        with pytest.raises(ValidationError, match="heartbeat_interval_seconds"):
+            await write.entrypoint(action="update", trigger_id="direct", heartbeat_interval_seconds=0.0)
         write_cases: list[tuple[dict[str, Any], str]] = [
             ({"action": "watch_room"}, "prompt is required"),
             ({"action": "watch_thread"}, "prompt is required"),
@@ -1470,6 +1481,63 @@ async def test_update_validates_external_match_and_rejects_invalid_updates(tmp_p
         assert (
             _payload(await tool.triggers_write(action="update", trigger_id="r1", prompt="Hijack"))["status"] == "error"
         )
+
+
+@pytest.mark.asyncio
+async def test_direct_heartbeat_interval_create_update_and_clear_are_owner_only(tmp_path: Path) -> None:
+    """Manage the heartbeat interval through the tool without permitting other direct edits."""
+    _record_rooms(tmp_path)
+    config = _config(admin_users=["@admin:example.org"])
+    tool = TriggersTools()
+    invalid_intervals: tuple[Any, ...] = (0, 30.0, True, 604801)
+    with tool_runtime_context(_context(tmp_path, config=config)):
+        for interval in invalid_intervals:
+            invalid = await tool.triggers_write(
+                action="create",
+                trigger_id="sender",
+                public_key=_PUBLIC_KEY,
+                heartbeat_interval_seconds=interval,
+            )
+            assert _payload(invalid)["status"] == "error", invalid
+        created = await tool.triggers_write(
+            action="create",
+            trigger_id="sender",
+            public_key=_PUBLIC_KEY,
+            heartbeat_interval_seconds=30,
+        )
+        trigger = _payload(created)["trigger"]
+        assert trigger["heartbeat_interval_seconds"] == 30
+        assert trigger["last_heartbeat_at"] is None
+        assert trigger["heartbeat_alerted_at"] is None
+        invalid_updates: tuple[dict[str, Any], ...] = (
+            {"heartbeat_interval_seconds": False},
+            {"heartbeat_interval_seconds": 0.0},
+            {"heartbeat_interval_seconds": 60, "prompt": "x"},
+        )
+        for bad_args in invalid_updates:
+            invalid = await tool.triggers_write(action="update", trigger_id="sender", **bad_args)
+            assert _payload(invalid)["status"] == "error", invalid
+
+        reactive = await tool.triggers_write(action="watch_room", trigger_id="reactive", prompt="Watch")
+        assert _payload(reactive)["status"] == "ok"
+        invalid = await tool.triggers_write(action="update", trigger_id="reactive", heartbeat_interval_seconds=60)
+        assert _payload(invalid)["message"] == "heartbeat_interval_seconds is only supported for direct triggers."
+
+    with tool_runtime_context(_context(tmp_path, requester_id="@admin:example.org", config=config)):
+        denied = _payload(
+            await tool.triggers_write(action="update", trigger_id="sender", heartbeat_interval_seconds=60),
+        )
+        assert denied["status"] == "error"
+        assert "only be changed by its owner" in denied["message"]
+
+    with tool_runtime_context(_context(tmp_path, config=config)):
+        for interval, expected in ((60, 60), (0, None)):
+            updated = await tool.triggers_write(
+                action="update",
+                trigger_id="sender",
+                heartbeat_interval_seconds=interval,
+            )
+            assert _payload(updated)["trigger"]["heartbeat_interval_seconds"] == expected
 
 
 @pytest.mark.asyncio
