@@ -6,9 +6,18 @@ import hashlib
 import heapq
 import os
 import stat
+from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from mindroom.path_confinement import open_directory_within_root, open_regular_file_within_root
+from mindroom.path_confinement import (
+    open_directory_within_root,
+    open_regular_file_at,
+    open_regular_file_within_root,
+)
+
+if TYPE_CHECKING:
+    from typing import BinaryIO
 
 _MAX_ENTRIES = 200
 _MAX_READ_BYTES = 16_384
@@ -16,6 +25,31 @@ _MAX_READ_BYTES = 16_384
 
 class DesktopFilesystemError(ValueError):
     """Invalid or unavailable local file access."""
+
+
+@dataclass(frozen=True, slots=True)
+class DesktopUploadSource:
+    """One descriptor-confined local regular file authorized for desktop browser upload."""
+
+    root_fd: int
+    relative: Path
+    display_path: str
+
+    @property
+    def name(self) -> str:
+        """File basename presented to the browser upload input."""
+        return self.relative.name
+
+    def open(self) -> BinaryIO:
+        """Open the regular file below its pinned folder descriptor without following symlinks."""
+        parts = self.relative.parts
+        with open_directory_within_root(self.root_fd, Path(*parts[:-1])) as directory:
+            descriptor = open_regular_file_at(directory, parts[-1])
+        try:
+            return os.fdopen(descriptor, "rb")
+        except BaseException:
+            os.close(descriptor)
+            raise
 
 
 class DesktopFilesystem:
@@ -150,6 +184,48 @@ class DesktopFilesystem:
                 raise
             message = f"Cannot read local file: {exc}"
             raise DesktopFilesystemError(message) from exc
+
+    def resolve_upload_source(self, raw_path: str) -> DesktopUploadSource:
+        """Resolve one absolute local path inside a pinned desktop folder without following symlinks."""
+        if self._closed:
+            message = "Local file access is closed."
+            raise DesktopFilesystemError(message)
+        if not self._roots:
+            message = "Desktop browser upload requires at least one allowed local folder."
+            raise DesktopFilesystemError(message)
+        if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
+            message = "Invalid local upload path."
+            raise DesktopFilesystemError(message)
+        requested = Path(raw_path)
+        if not requested.is_absolute() or ".." in requested.parts:
+            message = "Desktop upload path must be a clean absolute path inside an allowed folder."
+            raise DesktopFilesystemError(message)
+        candidates = sorted(
+            self._roots.values(),
+            key=lambda item: len(item[0].parts),
+            reverse=True,
+        )
+        matched: tuple[Path, int] | None = None
+        for canonical_root, root_fd in candidates:
+            if requested.is_relative_to(canonical_root) and requested != canonical_root:
+                matched = (canonical_root, root_fd)
+                break
+        if matched is None:
+            message = f"Desktop upload path {raw_path!r} is outside the allowed local folders."
+            raise DesktopFilesystemError(message)
+        canonical_root, root_fd = matched
+        relative = requested.relative_to(canonical_root)
+        try:
+            with open_regular_file_within_root(root_fd, relative):
+                pass
+        except (OSError, ValueError) as exc:
+            message = f"Cannot upload local file {raw_path!r}: {exc}"
+            raise DesktopFilesystemError(message) from exc
+        return DesktopUploadSource(
+            root_fd=root_fd,
+            relative=relative,
+            display_path=str(canonical_root / relative),
+        )
 
     def close(self) -> None:
         """Release every pinned folder descriptor."""

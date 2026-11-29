@@ -22,15 +22,31 @@ if TYPE_CHECKING:
 
 from mindroom.browser.playwright_mcp_session import PLAYWRIGHT_MCP_PACKAGE, PlaywrightMCPSession
 
-_MAX_RESULT_CHARS = 32_000
-_MAX_RESULT_JSON_BYTES = 24_000
-_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_RESULT_CHARS = 32_000
+MAX_RESULT_JSON_BYTES = 24_000
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+_MAX_RESULT_CHARS = MAX_RESULT_CHARS
+_MAX_RESULT_JSON_BYTES = MAX_RESULT_JSON_BYTES
+_MAX_IMAGE_BYTES = MAX_IMAGE_BYTES
 _TRUNCATION_SUFFIX = "\n…"
 _OBSERVE_ACTIONS = frozenset({"status", "profiles", "tabs", "snapshot", "screenshot", "console"})
-_CONTROL_ACTIONS = frozenset({"start", "stop", "open", "focus", "close", "navigate", "pdf", "upload", "dialog", "act"})
+STABLE_BROWSER_CONTROL_ACTIONS = (
+    "start",
+    "stop",
+    "open",
+    "focus",
+    "close",
+    "navigate",
+    "pdf",
+    "upload",
+    "dialog",
+    "act",
+)
+_CONTROL_ACTIONS = frozenset(STABLE_BROWSER_CONTROL_ACTIONS)
 _SUPPORTED_CONTROL_ACTIONS = ("start", "stop", "open")
 _UNBOUND_PAGE_ACTIONS = _CONTROL_ACTIONS - frozenset(_SUPPORTED_CONTROL_ACTIONS)
-_BROWSER_ACTIONS = _OBSERVE_ACTIONS | _CONTROL_ACTIONS
+ALL_BROWSER_ACTIONS = _OBSERVE_ACTIONS | _CONTROL_ACTIONS
+_BROWSER_ACTIONS = ALL_BROWSER_ACTIONS
 # The actions the extension serves; the rest need stable page identity, which Playwright MCP does not expose.
 SUPPORTED_BROWSER_ACTIONS = _OBSERVE_ACTIONS | frozenset(_SUPPORTED_CONTROL_ACTIONS)
 
@@ -179,6 +195,24 @@ class PlaywrightMCPBrowserProvider:
         finally:
             if screenshot_output is not None:
                 screenshot_output.path.unlink(missing_ok=True)
+
+    @property
+    def mode(self) -> str:
+        """Return this provider's browser connection mode."""
+        return "extension"
+
+    @property
+    def stable_targeting(self) -> bool:
+        """Return whether this provider binds actions to immutable page handles."""
+        return False
+
+    def capabilities(self) -> dict[str, object]:
+        """Report extension-mode capabilities for desktop status responses."""
+        return {
+            "mode": self.mode,
+            **_browser_capabilities(),
+            "running": self.running,
+        }
 
     @property
     def running(self) -> bool:
@@ -358,6 +392,19 @@ def _browser_capabilities() -> dict[str, object]:
     }
 
 
+def browser_provider_capabilities(provider: BrowserProvider) -> dict[str, object]:
+    """Return advertised capabilities for any desktop browser provider."""
+    capabilities_getter = getattr(provider, "capabilities", None)
+    if callable(capabilities_getter):
+        return dict(capabilities_getter())
+    return {
+        "mode": getattr(provider, "mode", "extension"),
+        "stable_targeting": bool(getattr(provider, "stable_targeting", False)),
+        "supported_control_actions": list(_SUPPORTED_CONTROL_ACTIONS),
+        "running": bool(getattr(provider, "running", False)),
+    }
+
+
 def _provider_result(action: str, result: CallToolResult, *, max_chars: int) -> BrowserProviderResult:
     if result.is_error:
         error_text = _truncate_result_text(_result_text(result), max_chars=_MAX_RESULT_CHARS)
@@ -487,8 +534,18 @@ def _json_string_size(value: str) -> int:
     return len(json.dumps(value, separators=(",", ":")).encode())
 
 
+validated_browser_image = _validated_browser_image
+truncate_result_text = _truncate_result_text
+json_string_size = _json_string_size
+
+
 __all__ = [
+    "ALL_BROWSER_ACTIONS",
+    "MAX_IMAGE_BYTES",
+    "MAX_RESULT_CHARS",
+    "MAX_RESULT_JSON_BYTES",
     "PLAYWRIGHT_MCP_PACKAGE",
+    "STABLE_BROWSER_CONTROL_ACTIONS",
     "SUPPORTED_BROWSER_ACTIONS",
     "BrowserImage",
     "BrowserProvider",
@@ -497,4 +554,8 @@ __all__ = [
     "PlaywrightBrowserError",
     "PlaywrightMCPBrowserProvider",
     "browser_action_requires_control",
+    "browser_provider_capabilities",
+    "json_string_size",
+    "truncate_result_text",
+    "validated_browser_image",
 ]

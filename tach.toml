@@ -6927,6 +6927,21 @@ path = "mindroom.desktop.playwright_mcp"
 depends_on = ["mindroom.browser.playwright_mcp_session"]
 
 [[modules]]
+path = "mindroom.desktop.local_browser"
+depends_on = [
+    "mindroom.atomic_file",
+    "mindroom.background_tasks",
+    "mindroom.browser.fetch_guard",
+    "mindroom.browser.page_controller",
+    "mindroom.browser.profile_locks",
+    "mindroom.desktop.filesystem",
+    "mindroom.desktop.native_config",
+    "mindroom.desktop.playwright_mcp",
+    "mindroom.path_confinement",
+    "mindroom.server_fetch_url",
+]
+
+[[modules]]
 path = "mindroom.desktop.command_journal"
 depends_on = [
     "mindroom.desktop.legacy_command_journal",
@@ -13811,7 +13826,7 @@ visibility = ["mindroom.custom_tools.browser", "mindroom.worker_computer.mcp_pro
 [[modules]]
 path = "mindroom.browser.profile_locks"
 depends_on = ["mindroom.logging_config"]
-visibility = ["mindroom.custom_tools.browser", "mindroom.worker_computer.mcp_provider"]
+visibility = ["mindroom.custom_tools.browser", "mindroom.desktop.local_browser", "mindroom.worker_computer.mcp_provider"]
 
 [[interfaces]]
 from = ["mindroom.browser.profile_locks"]
