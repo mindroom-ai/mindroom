@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.budgets.monitor import budget_model
@@ -33,7 +33,7 @@ class ModelScope:
     ``entity`` names the agent, configured team, or router that owns the turn's model; a team an agent hosts names
     that agent. None is an ad hoc history scope with no owning entity, which runs the default model.
     ``explicit`` is a model already chosen for this turn: a scheduled model, a continuation's model, or a switch.
-    ``explicit_context_window`` keeps a window a caller already planned the turn's history with.
+    ``explicit_context_window`` keeps the caller's planned history window if the budget doesn't swap the model.
     """
 
     entity: str | None
@@ -69,6 +69,7 @@ class TeamTurnModelSelection:
 
     team_model_name: str
     member_model_names: dict[str, str]
+    budget_fallback_from: str | None = field(default=None, compare=False)
 
 
 def _thread_model(config: Config, runtime_paths: RuntimePaths, scope: ModelScope) -> str | None:
@@ -146,7 +147,7 @@ def resolve_turn_model(
     model_name = _budgeted(config, runtime_paths, requested, budget)
     context_window = (
         scope.explicit_context_window
-        if scope.explicit_context_window is not None
+        if scope.explicit_context_window is not None and model_name == requested
         else config.get_model_context_window(model_name)
     )
     return TurnModel(
@@ -188,7 +189,9 @@ def resolve_team_turn_models(
     budgeted = {
         name: _budgeted(config, runtime_paths, name, budget) for name in {team_requested, *member_requested.values()}
     }
+    team_model_name = budgeted[team_requested]
     return TeamTurnModelSelection(
-        team_model_name=budgeted[team_requested],
+        team_model_name=team_model_name,
         member_model_names={member: budgeted[name] for member, name in member_requested.items()},
+        budget_fallback_from=team_requested if team_model_name != team_requested else None,
     )
