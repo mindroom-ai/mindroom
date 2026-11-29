@@ -37,7 +37,7 @@ if TYPE_CHECKING:
         for name, label, default, minimum, maximum in (
             ("max_memory_mb", "Maximum Memory (MiB)", 64, 8, 512),
             ("timeout_seconds", "Timeout (Seconds)", 10, 0.5, 60),
-            ("max_output_bytes", "Maximum Output (Bytes)", 262_144, 1024, 1_048_576),
+            ("max_output_bytes", "Maximum Output (Bytes)", 51_200, 1024, 1_048_576),
         )
     ],
     dependencies=["pydantic-monty"],

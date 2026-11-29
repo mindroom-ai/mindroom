@@ -44,8 +44,9 @@ def test_python_sandbox_registration() -> None:
     assert {field.name: (field.type, field.default, field.validation) for field in metadata.config_fields or ()} == {
         "max_memory_mb": ("number", 64, {"min": 8, "max": 512}),
         "timeout_seconds": ("number", 10, {"min": 0.5, "max": 60}),
-        "max_output_bytes": ("number", 262_144, {"min": 1024, "max": 1_048_576}),
+        "max_output_bytes": ("number", 51_200, {"min": 1024, "max": 1_048_576}),
     }
+    assert PythonSandboxTools().max_output_bytes == 51_200
 
 
 @pytest.fixture
@@ -85,7 +86,8 @@ async def test_registered_tool_keeps_large_results_inline_without_unrestricted_s
     assert not function.offer_background_after
     assert not function.allow_output_files
     assert OUTPUT_PATH_ARGUMENT not in function.parameters["properties"]
-    assert function.strict is False
+    assert "timeout" in function.parameters["properties"]
+    assert function.parameters["required"] == ["code"]
     assert await function.entrypoint(code="str(6 * 7) * 1024") == "42" * 1024
     with pytest.raises(ValidationError, match=OUTPUT_PATH_ARGUMENT):
         await function.entrypoint(code="1", mindroom_output_path="forbidden.txt")
@@ -112,6 +114,17 @@ async def test_stdlib(code: str, expected: str) -> None:
     assert await PythonSandboxTools().python_sandbox(code) == expected
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+async def test_advertised_stdlib_modules_can_be_imported() -> None:
+    """Every module named in the model-facing tool docstring is importable in Monty."""
+    doc = PythonSandboxTools.python_sandbox.__doc__
+    assert doc is not None
+    modules = doc.split("standard library modules including ", 1)[1].split(".", 1)[0]
+    imports = "\n".join(f"import {name.strip().removeprefix('and ')}" for name in modules.split(","))
+    assert await PythonSandboxTools().python_sandbox(f"{imports}\nTrue") == "True"
+
+
 @pytest.mark.parametrize(
     ("code", "expected"),
     [
@@ -122,6 +135,17 @@ async def test_stdlib(code: str, expected: str) -> None:
         ("x = 1", "(no output)"),
         ("frozenset([42])", "frozenset({42})"),
         ("frozenset()", "frozenset()"),
+        (
+            "import time\ntime.gmtime(0)",
+            (
+                "time.struct_time(tm_year=1970, tm_mon=1, tm_mday=1, tm_hour=0, tm_min=0, tm_sec=0, "
+                "tm_wday=3, tm_yday=1, tm_isdst=0, tm_gmtoff=0, tm_zone='UTC')"
+            ),
+        ),
+        (
+            "from dataclasses import dataclass\n@dataclass\nclass Point:\n    x: int\n    y: int\nPoint(1, 2)",
+            "Point(x=1, y=2)",
+        ),
     ],
 )
 @pytest.mark.asyncio
@@ -140,7 +164,6 @@ async def test_output_layout(code: str, expected: str) -> None:
         ("import socket", "ModuleNotFoundError"),
         ("x = [0] * 100_000_000", "MemoryError"),
         ("def recurse():\n    return recurse()\nrecurse()", "RecursionError"),
-        ("x =", "SyntaxError"),
     ],
 )
 @pytest.mark.asyncio
@@ -185,10 +208,50 @@ def test_binary_lookup_prefers_active_installation_over_base(monkeypatch: pytest
     (base / "python").touch()
     (active / "python").symlink_to(base / "python")
     monkeypatch.setattr(sys, "executable", str(active / "python"))
+    monkeypatch.setattr(sandbox_module.site, "ENABLE_USER_SITE", False)
     monkeypatch.setattr(sandbox_module.sysconfig, "get_path", lambda _name: str(scripts))
     for directory in (active, scripts, base):
         assert sandbox_module._resolve_monty_binary() == directory / "monty"
         (directory / "monty").unlink()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix executable symlinks")
+@pytest.mark.parametrize(
+    ("in_venv", "user_site"),
+    [(False, True), (True, True), (False, False)],
+    ids=["user-install", "venv", "disabled"],
+)
+def test_binary_lookup_uses_user_script_scheme(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    in_venv: bool,
+    user_site: bool,
+) -> None:
+    """Use the preferred user scripts only outside venvs with the user site enabled, ignoring env overrides."""
+    active, user, polluted = (tmp_path / name for name in ("active", "user", "polluted"))
+    executable_target = Path(sys.executable).resolve()
+    for directory in (active, user, polluted):
+        directory.mkdir()
+    for directory in (user, polluted):
+        (directory / "monty").symlink_to(executable_target)
+    monkeypatch.setenv("PATH", str(polluted))
+    monkeypatch.setenv("MONTY_BIN", str(polluted / "monty"))
+    monkeypatch.setattr(sys, "executable", str(active / "python"))
+    monkeypatch.setattr(sys, "base_prefix", str(active))
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / "venv" if in_venv else active))
+    monkeypatch.setattr(sandbox_module.site, "ENABLE_USER_SITE", user_site)
+    monkeypatch.setattr(sandbox_module.sysconfig, "get_preferred_scheme", {"user": "osx_framework_user"}.__getitem__)
+    monkeypatch.setattr(
+        sandbox_module.sysconfig,
+        "get_path",
+        lambda _name, scheme=None: str(user if scheme == "osx_framework_user" else active),
+    )
+
+    if user_site and not in_venv:
+        assert sandbox_module._resolve_monty_binary() == user / "monty"
+    else:
+        with pytest.raises(FileNotFoundError, match="reinstall"):
+            sandbox_module._resolve_monty_binary()
 
 
 @pytest.mark.parametrize("binary_missing", [False, True], ids=["spawn-failure", "not-installed"])
@@ -232,13 +295,21 @@ async def test_sleep_does_not_consume_wall_time() -> None:
         assert await PythonSandboxTools().python_sandbox("import time\ntime.sleep(30)\n42") == "42"
 
 
+@pytest.mark.parametrize(
+    ("code", "source", "exception", "printed"),
+    [("x = 1\nx =", "x =", "SyntaxError", False), ("print('before')\n1 / 0", "1 / 0", "ZeroDivisionError", True)],
+)
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("monty")
-async def test_runtime_error_includes_partial_prints() -> None:
-    """Prints emitted before a runtime error remain useful to the caller."""
-    result = _error(await PythonSandboxTools().python_sandbox("print('before')\n1 / 0"))
-    assert "before\n" in result
-    assert "ZeroDivisionError" in result
+async def test_sandbox_traceback(code: str, source: str, exception: str, printed: bool) -> None:
+    """Show the snippet line and any prior stdout, not the path to the host worker."""
+    result = _error(await PythonSandboxTools().python_sandbox(code))
+    assert [line.split(",", 1)[0] for line in result.splitlines() if line.startswith("  File ")] == ['  File "main.py"']
+    assert 'File "main.py", line 2' in result
+    assert f"\n    {source}\n" in result
+    assert exception in result
+    assert str(sandbox_module._resolve_monty_binary()) not in result
+    assert ("\n\nPartial output:\nbefore\n" in result) == printed
 
 
 @pytest.mark.asyncio
@@ -268,6 +339,28 @@ async def test_combined_output_is_capped_in_utf8_bytes(code: str) -> None:
     result = await PythonSandboxTools(max_output_bytes=1024).python_sandbox(f"print('prefix')\n{code}")
     assert isinstance(result, str)
     assert result.startswith("prefix\nResult: ")
+    assert result.endswith("... (truncated)")
+    assert 1019 <= len(result.encode("utf-8")) <= 1024
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [
+        "from collections import namedtuple\nRecord = namedtuple('Record', ['value'])",
+        "from dataclasses import dataclass\n@dataclass\nclass Record:\n    value: list",
+    ],
+    ids=["namedtuple", "dataclass"],
+)
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+async def test_proxy_fields_use_bounded_value_rendering(definition: str) -> None:
+    """Render proxy fields through the same bounded renderer as ordinary values."""
+    result = await PythonSandboxTools(max_output_bytes=1024).python_sandbox(
+        f"{definition}\nRecord([10 ** 10000, 'é🙂' * 1000])",
+    )
+    assert isinstance(result, str)
+    assert result.startswith("Record(value=[<integer with about ")
+    assert " digits>, '" in result
     assert result.endswith("... (truncated)")
     assert 1019 <= len(result.encode("utf-8")) <= 1024
 

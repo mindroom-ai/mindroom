@@ -503,15 +503,16 @@ def test_skills_deduplication_diagnostics_overrides_and_cache_stability(
 
 
 def test_no_output_redirect_toolkits_matches_whole_toolkit_opt_outs(tmp_path: Path) -> None:
-    """_NO_OUTPUT_REDIRECT_TOOLKITS stays in sync with zero-dep built-ins that never advertise mindroom_output_path."""
+    """Check built-in output redirect opt-outs without extras, plus Python Sandbox when installed."""
     registry = builtin_tool_registry()
     root = tmp_path.resolve()
+    optional = "python_sandbox"
+    unavailable = {optional} if support.missing_dependencies(optional) else set()
     no_output_redirect: set[str] = set()
     with support.isolated_process(root):
         config, runtime_paths = support.golden_runtime(root)
-        for name in sorted(registry):
-            meta = registry.get(name)
-            if name in support.UNBUILDABLE or (meta and meta.dependencies):
+        for name, meta in sorted(registry.entries.items()):
+            if name in unavailable or name in support.UNBUILDABLE or (meta.dependencies and name != optional):
                 continue
             toolkit = support.build_toolkit(name, config, runtime_paths, support.all_enabled_overrides(name))
             adapted = adapt_toolkit(toolkit)
@@ -520,4 +521,4 @@ def test_no_output_redirect_toolkits_matches_whole_toolkit_opt_outs(tmp_path: Pa
             ):
                 no_output_redirect.add(name)
 
-    assert no_output_redirect == _NO_OUTPUT_REDIRECT_TOOLKITS
+    assert no_output_redirect == _NO_OUTPUT_REDIRECT_TOOLKITS - unavailable

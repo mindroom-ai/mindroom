@@ -139,7 +139,7 @@ def approval_can_run_as_job(function: ToolFunction, toolkit: Toolkit) -> bool:
         isinstance(toolkit, JobTools | SubagentParentTools | WorkflowPeerTools | ManagedJobToolkit)
         or function.controls_run
         or function.require_explicit_approval
-        # Job collection can save their results, so file-free functions need inline approvals too.
+        # Collected jobs can save their results, so file-free functions need inline approvals too.
         or not function.allow_output_files
         # Mid-turn compaction acts on the enclosing model loop, never from a detached job.
         or function.registered_toolkit == "compact_context"

@@ -226,8 +226,7 @@ def _adapt_function(
         ),
     )
     if not offered.allow_output_files:
-        # Preserve optional parameters on OpenAI Responses even without the output-file wrapper.
-        offered = replace(offered, offer_output_path=False, strict=offered.strict or False)
+        offered = replace(offered, offer_output_path=False)
     if (finishing := toolkit.function_finishing) is not None:
         if offered.allow_output_files and finishing.output_files is not None:
             offered = with_output_files(offered, finishing.output_files)

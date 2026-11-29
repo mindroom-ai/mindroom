@@ -572,7 +572,7 @@ The optional `timeout` is in seconds and can shorten, but not raise, the configu
 | --- | --- | --- | --- |
 | `max_memory_mb` | number | `64` | `8`–`512` MiB |
 | `timeout_seconds` | number | `10` | `0.5`–`60` seconds |
-| `max_output_bytes` | integer | `262144` | `1024`–`1048576` bytes |
+| `max_output_bytes` | integer | `51200` (50 KiB) | `1024`–`1048576` bytes |
 
 ## [`reasoning`]
 

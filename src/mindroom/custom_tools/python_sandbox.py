@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import site
 import sys
 import sysconfig
 from datetime import date, datetime, time, timedelta, timezone
@@ -58,6 +59,9 @@ def _resolve_monty_binary() -> Path:
         directories.append(Path(executable).absolute().parent)
     if scripts := sysconfig.get_path("scripts"):
         directories.append(Path(scripts).absolute())
+    if sys.prefix == sys.base_prefix and site.ENABLE_USER_SITE:
+        user_scheme = sysconfig.get_preferred_scheme("user")
+        directories.append(Path(sysconfig.get_path("scripts", scheme=user_scheme)).absolute())
     # A symlinked base interpreter is only a fallback; prefer the active install's worker.
     if executable:
         directories.append(Path(executable).resolve().parent)
@@ -90,7 +94,7 @@ def _int_repr(value: int) -> str:
     return f"<integer with about {digits} digits>"
 
 
-def _atom_repr(value: object) -> str:
+def _atom_repr(value: object) -> str | None:
     if type(value) is int:
         return _int_repr(value)
     if type(value) is Decimal:
@@ -105,12 +109,40 @@ def _atom_repr(value: object) -> str:
     if type(value) is str or type(value) is bytes:
         value = value[: _MAX_REPR_BYTES + 1]
     atoms = (str, bytes, bool, float, complex, timedelta, type(None))
-    return repr(value) if any(type(value) is atom for atom in atoms) else "<unsupported sandbox value>"
+    return repr(value) if any(type(value) is atom for atom in atoms) else None
+
+
+def _leaf_repr_parts(value: object, depth: int) -> Iterator[str]:
+    if (atom := _atom_repr(value)) is not None:
+        yield atom
+        return
+
+    from pydantic_monty import MontyClassProxy, MontyNamedTuple  # noqa: PLC0415 - optional extra
+
+    fields: Iterable[tuple[str, object]]
+    if type(value) is MontyNamedTuple:
+        yield value._type_name
+        fields = zip(value._fields, value, strict=True)
+    elif type(value) is MontyClassProxy and value.is_dataclass:
+        yield value.name
+        fields = value.attributes.items()  # Monty's public accessor returns a shallow copy.
+    else:
+        yield "<unsupported sandbox value>"
+        return
+
+    yield "("
+    for index, (name, item) in enumerate(fields):
+        if index:
+            yield ", "
+        yield name
+        yield "="
+        yield from _repr_parts(item, depth + 1)
+    yield ")"
 
 
 def _repr_parts(value: object, depth: int = 0) -> Iterator[str]:
-    # Do not invoke repr on a container or on arbitrary Monty proxies. A byte budget bounds
-    # traversal of wide containers and repeated references; the depth limit handles cycles.
+    # Do not invoke repr on containers or Monty proxies. A byte budget bounds traversal of wide containers
+    # and repeated references; the depth limit handles cycles.
     if depth >= _MAX_REPR_DEPTH:
         yield "<nested value>"
     elif type(value) is dict:
@@ -136,7 +168,7 @@ def _repr_parts(value: object, depth: int = 0) -> Iterator[str]:
             yield ","
         yield closing
     else:
-        yield _atom_repr(value)
+        yield from _leaf_repr_parts(value, depth)
 
 
 def _input_error(code: str, timeout: float | None) -> str | None:
@@ -166,7 +198,7 @@ class PythonSandboxTools(Toolkit):
         self,
         max_memory_mb: float = 64,
         timeout_seconds: float = 10,
-        max_output_bytes: int = 262_144,
+        max_output_bytes: int = 51_200,
     ) -> None:
         for name, value, low, high in (
             ("max_memory_mb", max_memory_mb, 8, 512),
@@ -192,7 +224,7 @@ class PythonSandboxTools(Toolkit):
 
         No filesystem, environment variables, network, subprocesses, or third-party modules such as numpy, pandas,
         or requests. Use supported standard library modules including math, decimal, statistics, json, csv, tomllib,
-        re, datetime, time, collections, itertools, functools, bisect, base64, hashlib, textwrap, unicodedata,
+        re, datetime, time, collections, itertools, functools, bisect, base64, hashlib, unicodedata,
         random, dataclasses, and asyncio. The optional timeout is in seconds and cannot exceed the configured limit.
         """
         if (error := _input_error(code, timeout)) is not None:
@@ -243,7 +275,11 @@ class PythonSandboxTools(Toolkit):
             ):
                 value = await session.feed_run(code, print_callback=collector)
         except (monty.MontySyntaxError, monty.MontyRuntimeError) as exc:
-            error = exc.display(format="type-msg")
+            # A single feed is the script, but Monty labels it as REPL input regardless of checkout's script_name.
+            error = exc.display(format="traceback").replace(
+                '\n  File "<python-input-0>", line ',
+                '\n  File "main.py", line ',
+            )
         except monty.MontyCrashedError as exc:
             error = _TIMEOUT_ERROR if exc.timed_out else _WORKER_ERROR
         except TimeoutError:
