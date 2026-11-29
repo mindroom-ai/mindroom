@@ -11,7 +11,9 @@ import {
 
 const activeSessionWarning = 'Future MindRoom OIDC sign-ins are blocked immediately. ' +
   'This does not terminate existing Matrix sessions or disable any local Matrix password they set. ' +
-  'Ban them from rooms (including #lobby) in MindRoom Chat to revoke room access; kicking alone lets them rejoin public rooms.'
+  'Ban them from shared rooms (including #lobby) in MindRoom Chat; kicking alone lets them rejoin public rooms. ' +
+  'On workspaces with personal agents, they can still use an existing session to access their private Mind ' +
+  "and spend the workspace's model budget until you remove or disable personal agents or reset the instance."
 const mutedText = 'text-sm text-gray-600 dark:text-gray-400'
 
 function errorDetail(error: unknown, fallback: string): string {

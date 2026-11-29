@@ -1209,18 +1209,15 @@ class TestProvisionerEndpoints:
         client: TestClient,
         mock_helm: AsyncMock,
         mock_kubectl: AsyncMock,
-        mock_update_status: Mock,
         valid_auth_header: dict,
     ):
         """Uninstall removes the release, volumes, out-of-release Secrets, and the OpenRouter key."""
+        instance = {"instance_id": 123, "status": "running", "openrouter_key_hash": "hash_123"}
+        sb = FakeSupabase({"instances": [instance]})
         with (
-            patch("backend.services.provisioner_service.ensure_supabase", return_value=MagicMock()),
-            patch(
-                "backend.services.provisioner_service.get_instance", return_value={"openrouter_key_hash": "hash_123"}
-            ),
+            patch("backend.deps.supabase", sb),
             patch("backend.services.provisioner_service.OPENROUTER_PROVISIONING_API_KEY", "sk-or-v1-management"),
             patch("backend.services.provisioner_service.delete_openrouter_key") as delete_key,
-            patch("backend.services.provisioner_service.update_instance") as update_instance,
         ):
             response = client.delete("/system/instances/123/uninstall", headers=valid_auth_header)
 
@@ -1260,23 +1257,23 @@ class TestProvisionerEndpoints:
             ]
         )
         delete_key.assert_called_once_with(management_api_key="sk-or-v1-management", key_hash="hash_123")
-        assert update_instance.call_args[0][2]["openrouter_key_hash"] is None
-        mock_update_status.assert_called_with(123, "deprovisioned")
+        assert instance["openrouter_key_hash"] is None
+        assert instance["status"] == "deprovisioned"
 
+    @pytest.mark.usefixtures("mock_kubectl")
     def test_uninstall_instance_already_uninstalled(
         self,
         client: TestClient,
         mock_helm: AsyncMock,
-        mock_update_status: Mock,
         valid_auth_header: dict,
-        stub_uninstall_cleanup: AsyncMock,  # noqa: ARG002
     ):
-        """Test uninstalling an already uninstalled instance."""
+        """Uninstall succeeds when neither the release nor the database row exists."""
         # Setup
         mock_helm.return_value = (1, "", "release not found")
 
         # Make request
-        response = client.delete("/system/instances/123/uninstall", headers=valid_auth_header)
+        with patch("backend.deps.supabase", FakeSupabase()):
+            response = client.delete("/system/instances/123/uninstall", headers=valid_auth_header)
 
         # Verify - should succeed
         assert response.status_code == 200
@@ -1294,6 +1291,27 @@ class TestProvisionerEndpoints:
         # Verify
         assert response.status_code == 500
         assert "Failed to uninstall instance" in response.json()["detail"]
+
+    @pytest.mark.usefixtures("mock_helm", "mock_kubectl")
+    def test_uninstall_roster_cleanup_failure_does_not_mark_deprovisioned(self, client, valid_auth_header):
+        ready_at = "2026-11-28T00:00:00Z"
+        instance = {"instance_id": 123, "status": "running", "multi_user_ready_at": ready_at}
+        sb = FakeSupabase({"instances": [instance]})
+        table = sb.table
+
+        def fail_roster_query(name):
+            if name == "instance_members":
+                msg = "Member cleanup failed"
+                raise RuntimeError(msg)
+            return table(name)
+
+        with patch("backend.deps.supabase", sb), patch.object(sb, "table", fail_roster_query):
+            response = client.delete("/system/instances/123/uninstall", headers=valid_auth_header)
+
+        assert response.status_code == 500
+        assert "Member cleanup failed" in response.json()["detail"]
+        assert instance["status"] == "running"
+        assert instance["multi_user_ready_at"] == ready_at
 
     def test_sync_instances_no_instances(self, client: TestClient, valid_auth_header: dict):
         """Test syncing with no instances."""

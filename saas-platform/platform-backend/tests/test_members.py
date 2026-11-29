@@ -97,7 +97,13 @@ def test_reinvite_after_email_handover_exposes_only_fresh_pending_identity(works
     member = client.post(MEMBERS, json={"email": "guest@example.com"}).json()
     stored = sb.row("instance_members", id=member["id"])
     stored.update(status="active", account_id=GUEST, joined_at=datetime.now(UTC).isoformat())
-    assert client.delete(f"{MEMBERS}/{member['id']}").json()["active_session_warning"]
+    assert client.delete(f"{MEMBERS}/{member['id']}").json()["active_session_warning"] == (
+        "Future MindRoom OIDC sign-ins are blocked immediately. "
+        "This does not terminate existing Matrix sessions or disable any local Matrix password they set. "
+        "Ban them from shared rooms (including #lobby) in MindRoom Chat; kicking alone lets them rejoin public rooms. "
+        "On workspaces with personal agents, they can still use an existing session to access their private Mind "
+        "and spend the workspace's model budget until you remove or disable personal agents or reset the instance."
+    )
     sb.row("accounts", id=GUEST)["email"] = "renamed@example.com"
 
     response = client.post(MEMBERS, json={"email": "guest@example.com"})

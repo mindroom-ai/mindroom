@@ -89,10 +89,12 @@ Personal agents have separate rooms, memories, workspaces, and connections, but 
 There is no OS or container isolation between members' agents, so code run by one member's agent can read another's files despite that logical separation.
 Invite only members you trust with those files.
 
-If a downgrade leaves more active seats than the new plan allows, non-owners can't sign in again until the owner removes enough members or upgrades. The owner can still sign in while the subscription is entitled.
+If a downgrade leaves more active seats than the new plan allows, MindRoom OIDC sign-ins are blocked for non-owners until the owner removes enough members or upgrades.
+The owner can still sign in via MindRoom OIDC while the subscription is entitled.
 Removing a member immediately blocks future MindRoom OIDC sign-ins, but does not terminate existing Matrix sessions or disable any local Matrix password they set.
-To revoke room access, ban them from rooms (including `#lobby`) in MindRoom Chat.
+Ban them from shared rooms (including `#lobby`) in MindRoom Chat.
 Kicking alone still lets them rejoin public rooms.
+On workspaces with personal agents, a removed member can still use an existing session to access their private Mind and spend the workspace's model budget until the owner removes or disables personal agents or resets the instance.
 
 ## Account Deletion
 

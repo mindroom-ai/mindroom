@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
 
 import jwt
@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
 from backend.routes import matrix_oidc, sso
+from backend.services import provisioner_service
 from backend.services.members_service import invite_instance_member, remove_instance_member
 from main import app
 from tests.fake_supabase import FakeSupabase
@@ -281,6 +282,48 @@ def test_matrix_oidc_claims_email_invite_only_when_confirmed_and_ready(oidc_work
     assert row["account_id"] == "guest"
     user.update(email="renamed@example.com", email_confirmed=False)
     assert _claims(client)["preferred_username"] == member["matrix_localpart"]
+
+
+@pytest.mark.asyncio
+async def test_matrix_oidc_uninstall_removes_guest_access_after_reprovision(oidc_workspace, monkeypatch) -> None:
+    client, sb, user = oidc_workspace
+    instance = sb.row("instances", instance_id=1)
+    instance.update(status="running", api_url="https://1.api.example.test")
+    old_ready_at = instance["multi_user_ready_at"]
+    active = _invite_guest(sb, user)
+    assert _claims(client)["preferred_username"] == active["matrix_localpart"]
+    active_user = user.copy()
+
+    pending = {"id": "pending", "email": "pending@example.com", "status": "active"}
+    sb.tables["accounts"].append(pending)
+    invite_instance_member(sb, instance_id=1, owner_account_id="owner", email=pending["email"])
+    user.update(user_id=pending["id"], account_id=pending["id"], email=pending["email"])
+    assert _authorize(client).status_code == 307
+
+    owner = sb.row("instance_members", instance_id=1, role="owner").copy()
+    sb.tables["instances"].append({**instance, "instance_id": 2, "subscription_id": "other-sub", "account_id": "guest"})
+    sb.tables["subscriptions"].append({"id": "other-sub", "tier": "hobby", "status": "active"})
+    other = invite_instance_member(sb, instance_id=2, owner_account_id="guest", email=pending["email"])
+    other_row = sb.row("instance_members", id=other["id"]).copy()
+
+    monkeypatch.setattr("backend.deps.supabase", sb)
+    monkeypatch.setattr(provisioner_service, "run_helm", AsyncMock(return_value=(0, "", "")))
+    monkeypatch.setattr(provisioner_service, "run_kubectl", AsyncMock(return_value=(0, "", "")))
+    assert (await provisioner_service.uninstall_instance(1))["success"]
+    assert instance["status"] == "deprovisioned"
+    assert instance["multi_user_ready_at"] is None
+    assert sb.table("instance_members").select("*").eq("instance_id", 1).execute().data == [owner]
+    assert sb.row("instance_members", id=other["id"]) == other_row
+
+    # A fresh deployment passes the room-policy check and gets a new readiness stamp.
+    instance["status"] = "provisioning"
+    monkeypatch.setattr(provisioner_service, "_confirm_multi_user_rooms_ready", AsyncMock(return_value=True))
+    await provisioner_service._record_running(sb, "1", instance["api_url"])
+    assert instance["status"] == "running"
+    assert instance["multi_user_ready_at"] not in (None, old_ready_at)
+    assert _authorize(client).status_code == 403
+    user.update(active_user)
+    assert _authorize(client).status_code == 403
 
 
 @pytest.mark.parametrize("reinvite", [False, True])

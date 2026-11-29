@@ -238,7 +238,14 @@ def remove_instance_member(sb: Client, *, instance_id: int, owner_account_id: st
     return {
         "success": True,
         "message": "Member revoked",
-        "active_session_warning": "Existing Matrix sessions stay active. Ban the member from rooms in MindRoom Chat.",
+        "active_session_warning": (
+            "Future MindRoom OIDC sign-ins are blocked immediately. "
+            "This does not terminate existing Matrix sessions or disable any local Matrix password they set. "
+            "Ban them from shared rooms (including #lobby) in MindRoom Chat; "
+            "kicking alone lets them rejoin public rooms. "
+            "On workspaces with personal agents, they can still use an existing session to access their private Mind "
+            "and spend the workspace's model budget until you remove or disable personal agents or reset the instance."
+        ),
     }
 
 

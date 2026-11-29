@@ -390,22 +390,6 @@ class TestProvisionerExtended:
         assert response.json()["detail"] == f"Failed to look up the instance deployment: {lookup_error}"
         mock_kubectl.assert_not_called()
 
-    def test_uninstall_instance_status_update_failure(
-        self,
-        client: TestClient,
-        mock_helm: Mock,
-        valid_auth: dict,
-        stub_uninstall_cleanup: Mock,  # noqa: ARG002
-    ):
-        """Test uninstall handles status update failure."""
-        with patch("backend.services.provisioner_service.update_instance_status") as mock_update:
-            mock_update.return_value = False  # Update fails
-
-            response = client.delete("/system/instances/999/uninstall", headers=valid_auth)
-
-        assert response.status_code == 200
-        assert response.json()["success"] is True
-
     def test_uninstall_instance_general_exception(self, client: TestClient, valid_auth: dict):
         """Test uninstall handles general exception."""
         with patch("backend.services.provisioner_service.run_helm") as mock_helm:
