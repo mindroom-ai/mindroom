@@ -77,7 +77,6 @@ from mindroom.oauth.credential_lifecycle import (
 )
 from mindroom.oauth.discovery import client_id_metadata_document
 from mindroom.oauth.google import with_google_account_picker
-from mindroom.oauth.google_platform_relay import GOOGLE_SHARED_OAUTH_CLIENT_SERVICE, PlatformGoogleOAuthRelay
 from mindroom.oauth.providers import OAuthUserFacingError, oauth_consent_group_provider
 from mindroom.oauth.reset import (
     BrowserOAuthResetIntent,
@@ -1516,11 +1515,6 @@ async def connection_status(
     connected = has_service_account_config or credentials_usable
     if client_config_resolution is not None:
         client_config_service = client_config_resolution.service
-    elif (
-        GOOGLE_SHARED_OAUTH_CLIENT_SERVICE in provider.shared_client_config_services
-        and PlatformGoogleOAuthRelay.configured(runtime_paths)
-    ):
-        client_config_service = GOOGLE_SHARED_OAUTH_CLIENT_SERVICE
     elif provider.all_client_config_services:
         client_config_service = provider.all_client_config_services[0]
     else:

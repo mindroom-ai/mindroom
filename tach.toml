@@ -2160,7 +2160,7 @@ expose = [
 [[modules]]
 path = "mindroom.oauth.google_platform_relay"
 depends_on = ["mindroom.logging_config", "mindroom.oauth.providers"]
-visibility = ["mindroom.api.oauth", "mindroom.oauth.google"]
+visibility = ["mindroom.oauth.google"]
 
 [[interfaces]]
 from = ["mindroom.oauth.google_platform_relay"]
@@ -3006,7 +3006,6 @@ depends_on = [
     "mindroom.credentials.manager",
     "mindroom.oauth.discovery",
     "mindroom.oauth.google",
-    "mindroom.oauth.google_platform_relay",
     "mindroom.oauth.providers",
     "mindroom.oauth.service",
     "mindroom.authorization",
