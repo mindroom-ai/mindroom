@@ -46,6 +46,9 @@ _OPENROUTER_ENV_BASE_URLS = {"openai": "OPENAI_BASE_URL", "anthropic": "ANTHROPI
 _OFFICIAL_OPENROUTER_HOSTS = frozenset({"openrouter.ai", "www.openrouter.ai"})
 
 
+type _ProbeKind = Literal["codex", "claude_code", "openrouter", "payg", "unsupported"]
+
+
 class _Sentinel(Enum):
     MISSING = "missing"
     UNREADABLE = "unreadable"
@@ -60,7 +63,7 @@ class AccountSpec:
     display_name: str
     model_keys: tuple[str, ...]
     usage_keys: frozenset[tuple[str, str]]
-    probe_kind: Literal["codex", "claude_code", "openrouter", "payg"]
+    probe_kind: _ProbeKind
     scope_key: str = ""
     target: str | None = None
 
@@ -222,7 +225,7 @@ def _spec(
     provider: str,
     keys: list[str],
     ukeys: set[tuple[str, str]],
-    probe_kind: Literal["codex", "claude_code", "openrouter", "payg"],
+    probe_kind: _ProbeKind,
     scope_key: str = "",
     target: str | None = None,
 ) -> AccountSpec:
@@ -237,7 +240,7 @@ def discover_accounts(config: Config, runtime_paths: RuntimePaths) -> list[Accou
     grouped: dict[str, dict[str, tuple[str | None, list[str], set[tuple[str, str]]]]] = {
         k: {} for k in ("claude_code", "codex", "openrouter")
     }
-    payg: dict[tuple[str, str], tuple[list[str], set[tuple[str, str]]]] = {}
+    unprobed: dict[tuple[str, str], tuple[list[str], set[tuple[str, str]]]] = {}
 
     for model_key in sorted(config.models):
         mc = config.models[model_key]
@@ -253,13 +256,13 @@ def discover_accounts(config: Config, runtime_paths: RuntimePaths) -> list[Accou
         elif _is_official_openrouter_host(route, mc, runtime_paths):
             resolved = _resolve_openrouter_key(route, model_key, mc, runtime_paths)
             if resolved is _Sentinel.UNREADABLE:
-                keys, ukeys = payg.setdefault(("openrouter", "openrouter:custom"), ([], set()))
+                keys, ukeys = unprobed.setdefault(("openrouter", "openrouter:custom"), ([], set()))
             else:
                 key_fp = hashlib.sha256(resolved.encode("utf-8")).hexdigest() if resolved else "__missing__"
                 _, keys, ukeys = grouped["openrouter"].setdefault(key_fp, (resolved, [], set()))
         else:
             account_id = "openrouter:custom" if route == "openrouter" else f"{route}:default"
-            keys, ukeys = payg.setdefault((route, account_id), ([], set()))
+            keys, ukeys = unprobed.setdefault((route, account_id), ([], set()))
         keys.append(model_key)
         ukeys.add((identity.provider, identity.id))
 
@@ -278,6 +281,7 @@ def discover_accounts(config: Config, runtime_paths: RuntimePaths) -> list[Accou
         )
     )
     accounts.extend(
-        _spec(account_id, route, keys, ukeys, "payg") for (route, account_id), (keys, ukeys) in sorted(payg.items())
+        _spec(account_id, route, keys, ukeys, "unsupported" if route == "github_copilot" else "payg")
+        for (route, account_id), (keys, ukeys) in sorted(unprobed.items())
     )
     return accounts

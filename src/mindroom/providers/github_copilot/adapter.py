@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import re
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -19,8 +18,8 @@ from mindroom.llm.messages import stable_serialize
 from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.request_identity import request_prefixes
 from mindroom.providers.assistant_turn import TurnTimer
-from mindroom.providers.errors import classify_provider_error
 from mindroom.providers.extra_kwargs import settings_params
+from mindroom.providers.github_copilot.errors import classify_copilot_error
 from mindroom.providers.github_copilot.prompt import plan_continuation, rebuild_input
 from mindroom.providers.github_copilot.session import SESSIONS
 from mindroom.providers.github_copilot.turn import read_step
@@ -32,7 +31,6 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
     from pathlib import Path
 
-    from mindroom.llm.errors import ProviderError
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import Capabilities, ModelIdentity, ModelRequest, StreamEvent, TokenCounter
     from mindroom.providers.github_copilot.session import LiveSession
@@ -52,35 +50,6 @@ def _still_waiting(session: LiveSession) -> bool:
         ):
             return False
     return True
-
-
-def _rpc_failure(error: JsonRpcError, provider: str) -> ProviderError:
-    """Classify runtime diagnostics without displaying them or chaining the original error."""
-    detail = error.message.casefold().replace("_", " ")
-    status = error.code if 400 <= error.code <= 599 else None
-    if status == 402 or re.search(r"\b(?:402|quota)\b", detail):
-        status, message = 402, "GitHub Copilot's account quota is exhausted."
-    elif status in {401, 403} or re.search(
-        r"\b(?:401|403|auth|authentication|authorization|unauthenticated|unauthorized|forbidden|entitlements?"
-        r"|not (?:authorized|authenticated))\b",
-        detail,
-    ):
-        status = 403 if status == 403 or re.search(r"\b(?:403|forbidden|entitlements?)\b", detail) else 401
-        message = (
-            "GitHub Copilot did not authorize the request. Check the configured account's sign-in and model access."
-        )
-        return AuthenticationFailed(message, provider=provider, status_code=status, provider_code=str(error.code))
-    elif status == 429 or re.search(r"\b(?:429|rate[ -]?limit(?:ed|ing)?|too many requests)\b", detail):
-        status, message = 429, "GitHub Copilot is rate limited. Try again shortly."
-    else:
-        message = "GitHub Copilot could not complete the request."
-    return classify_provider_error(
-        error.message,
-        provider=provider,
-        status_code=status,
-        code=str(error.code),
-        public_message=message,
-    )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -258,7 +227,12 @@ class GitHubCopilotProvider:
             msg = "GitHub Copilot disconnected unexpectedly."
             raise ProviderUnavailable(msg, provider=self.identity.provider) from None
         except JsonRpcError as error:
-            raise _rpc_failure(error, self.identity.provider) from None
+            raise classify_copilot_error(
+                error.message,
+                provider=self.identity.provider,
+                status_code=error.code if 400 <= error.code <= 599 else None,
+                code=str(error.code),
+            ) from None
         finally:
             if session is not None and not rests:
                 SESSIONS.retire(session)

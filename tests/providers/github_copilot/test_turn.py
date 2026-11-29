@@ -9,9 +9,17 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import pytest
-from copilot.session_events import SessionEvent
+from copilot.session_events import SessionErrorData, SessionEvent
 
-from mindroom.llm.errors import ProviderError
+from mindroom.error_handling import describe_reply_error
+from mindroom.llm.errors import (
+    QUOTA_EXHAUSTED,
+    AuthenticationFailed,
+    ContextWindowExceeded,
+    InvalidRequest,
+    ProviderError,
+    RateLimited,
+)
 from mindroom.llm.provider import ModelIdentity, ToolCallReady, TurnCompleted
 from mindroom.providers.assistant_turn import TurnTimer
 from mindroom.providers.github_copilot.turn import read_step
@@ -74,3 +82,57 @@ async def test_external_request_cannot_replace_announced_arguments() -> None:
 async def test_repeated_unoffered_batches_fail_without_waiting_for_idle() -> None:
     with pytest.raises(ProviderError, match="did not offer"):
         await _handoff(*[_assistant(_call("unknown")) for _ in range(3)])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fields", "diagnostic", "kind", "reply_kind", "hint"),
+    [
+        ({"statusCode": 403}, "", AuthenticationFailed, "authentication_failed", "sign-in and model access"),
+        ({"errorType": "AuthenticationFailed"}, "", AuthenticationFailed, "authentication_failed", "sign-in"),
+        ({"statusCode": 429}, "account quota exhausted", ProviderError, "quota_exhausted", "quota is exhausted"),
+        ({"providerErrorCode": "rate_limit_error"}, "", RateLimited, "rate_limited", "rate limited"),
+        (
+            {"dlpBlock": "inline_restricted", "statusCode": 403},
+            "",
+            ProviderError,
+            "runtime_error",
+            "data loss prevention",
+        ),
+        (
+            {"providerErrorCode": "context_length_exceeded"},
+            "",
+            ContextWindowExceeded,
+            "context_window",
+            "context window",
+        ),
+        ({"statusCode": 400}, "", InvalidRequest, "runtime_error", "invalid request"),
+        ({}, "unrecognized failure", ProviderError, "runtime_error", "could not complete the request"),
+    ],
+)
+async def test_session_error_classifies_diagnostics_without_showing_them_in_replies(
+    fields: dict[str, object],
+    diagnostic: str,
+    kind: type[ProviderError],
+    reply_kind: str,
+    hint: str,
+) -> None:
+    host_path = "/private/copilot/credential-cache"
+    credential_diagnostic = "invented-token-diagnostic"
+    data = {"errorType": "runtime", "message": f"{diagnostic}: {host_path} {credential_diagnostic}"}
+    event = _event("session.error", **(data | fields))
+    assert isinstance(event.data, SessionErrorData)
+
+    with pytest.raises(kind) as raised:
+        await _handoff(event)
+
+    error = raised.value
+    assert type(error) is kind
+    reply = describe_reply_error(error)
+    assert reply.kind == reply_kind
+    if reply_kind == "quota_exhausted":
+        assert error.code == QUOTA_EXHAUSTED
+    assert all(
+        text not in str(error) and text not in str(reply.to_wire()) for text in (host_path, credential_diagnostic)
+    )
+    assert hint in str(error)

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -19,12 +18,12 @@ from copilot.session_events import (
     SessionIdleData,
 )
 
-from mindroom.llm.errors import QUOTA_EXHAUSTED, AuthenticationFailed, ProviderError, ProviderUnavailable
+from mindroom.llm.errors import ProviderError, ProviderUnavailable
 from mindroom.llm.messages import stored_tool_call
 from mindroom.llm.provider import ReasoningDelta, StreamProgress, TextDelta, ToolCallReady, UsageReported
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers.assistant_turn import finished_turn
-from mindroom.providers.errors import classify_provider_error
+from mindroom.providers.github_copilot.errors import classify_copilot_error
 from mindroom.providers.session_prompt import answer_of, canonical_arguments
 
 if TYPE_CHECKING:
@@ -50,33 +49,6 @@ _STOP_REASONS: dict[str, StopReason] = {
     "content_filter": "content_filter",
     "refusal": "refusal",
 }
-
-
-def _session_error(data: SessionErrorData, provider: str) -> ProviderError:
-    code = data.provider_error_code or data.error_code
-    status = data.status_code
-    detail = " ".join(filter(None, (code, data.error_type, data.provider_error_type, data.message))).lower()
-    detail = detail.replace("_", " ")
-    if status == 402 or re.search(r"\b(?:402|quota)\b", detail):
-        return ProviderError(
-            data.message,
-            code=QUOTA_EXHAUSTED,
-            provider=provider,
-            status_code=status,
-            provider_code=code,
-        )
-    if status in {401, 403} or re.search(
-        r"\b(?:401|403|auth|authentication|authorization|unauthenticated|unauthorized|forbidden|entitlements?)\b",
-        detail,
-    ):
-        return AuthenticationFailed(data.message, provider=provider, status_code=status, provider_code=code)
-    return classify_provider_error(
-        data.message,
-        provider=provider,
-        status_code=status,
-        code=code,
-        error_type=data.provider_error_type or data.error_type,
-    )
 
 
 @dataclass(slots=True)
@@ -180,7 +152,14 @@ class _Turn:
         data = event.data
         match data:
             case SessionErrorData():
-                raise _session_error(data, self.provider)
+                raise classify_copilot_error(
+                    data.message,
+                    provider=self.provider,
+                    status_code=data.status_code,
+                    code=data.provider_error_code or data.error_code,
+                    error_type=data.provider_error_type or data.error_type,
+                    dlp_block=data.dlp_block is not None,
+                )
             case AssistantUsageData():
                 return self.measure(data)
             case ExternalToolRequestedData():

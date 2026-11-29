@@ -11,7 +11,16 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.agent_loop.tools import media_follow_up
-from mindroom.llm.errors import QUOTA_EXHAUSTED, AuthenticationFailed, ProviderError, ProviderUnavailable, RateLimited
+from mindroom.error_handling import describe_reply_error
+from mindroom.llm.errors import (
+    QUOTA_EXHAUSTED,
+    AuthenticationFailed,
+    ContextWindowExceeded,
+    InvalidRequest,
+    ProviderError,
+    ProviderUnavailable,
+    RateLimited,
+)
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message, ModelProvenance
 from mindroom.llm.provider import (
@@ -307,6 +316,9 @@ async def test_runtime_crash_interrupts_the_stream_without_idle_or_a_false_compl
         (-32603, "missing entitlement", AuthenticationFailed, 403, None),
         (-32603, "rate_limit_error", RateLimited, 429, None),
         (429, "account quota exceeded", ProviderError, 402, QUOTA_EXHAUSTED),
+        (403, "prompt_dlp_blocked", ProviderError, 403, "dlp_blocked"),
+        (-32603, "maximum context length exceeded", ContextWindowExceeded, None, None),
+        (-32602, "parameters rejected", InvalidRequest, 400, None),
         (-32603, "unrecognized RPC failure", ProviderError, None, None),
     ],
 )
@@ -327,3 +339,4 @@ async def test_rpc_failures_are_typed_without_exposing_cli_diagnostics(
     assert type(raised.value) is kind
     assert (raised.value.status_code, raised.value.code) == (status, marker)
     assert private not in "".join(traceback.format_exception(raised.value))
+    assert private not in str(describe_reply_error(raised.value).to_wire())

@@ -12385,8 +12385,8 @@ path = "mindroom.providers.github_copilot.adapter"
 depends_on = [
     "mindroom.llm",
     "mindroom.providers.assistant_turn",
-    "mindroom.providers.errors",
     "mindroom.providers.extra_kwargs",
+    "mindroom.providers.github_copilot.errors",
     "mindroom.providers.github_copilot.prompt",
     "mindroom.providers.github_copilot.session",
     "mindroom.providers.github_copilot.turn",
@@ -12409,6 +12409,11 @@ depends_on = [
     "mindroom.tool_system.dependencies",
 ]
 visibility = ["mindroom.cli.doctor", "mindroom.providers.registry"]
+
+[[modules]]
+path = "mindroom.providers.github_copilot.errors"
+depends_on = ["mindroom.llm", "mindroom.providers.errors"]
+visibility = ["mindroom.providers.github_copilot.adapter", "mindroom.providers.github_copilot.turn"]
 
 [[modules]]
 path = "mindroom.providers.github_copilot.options"
@@ -12452,7 +12457,7 @@ path = "mindroom.providers.github_copilot.turn"
 depends_on = [
     "mindroom.llm",
     "mindroom.providers.assistant_turn",
-    "mindroom.providers.errors",
+    "mindroom.providers.github_copilot.errors",
     "mindroom.providers.session_prompt",
 ]
 visibility = ["mindroom.providers.github_copilot.adapter"]
