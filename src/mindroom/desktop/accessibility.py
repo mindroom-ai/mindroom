@@ -288,6 +288,7 @@ class AccessibilityBackend(Protocol):
         previous_fingerprint: str | None = None,
         wait_budget_ms: int = 0,
         deadline_monotonic: float | None = None,
+        replace_state_id: str | None = None,
     ) -> AccessibilityState:
         """Capture and cache one fresh semantic state."""
         ...
@@ -437,16 +438,20 @@ class MacAccessibilityBackend:
         previous_fingerprint: str | None = None,
         wait_budget_ms: int = 0,
         deadline_monotonic: float | None = None,
+        replace_state_id: str | None = None,
     ) -> AccessibilityState:
         """Retain bounded observations for 120 monotonic seconds after collection."""
         self._require_allowed(app_id)
         if app_id == PRIMARY_SCREEN_APP_ID:
             state = _primary_screen_state(self._screen_size(), state_id=uuid4().hex)
-            self._remember_state(_StoredMacState(state, state_fingerprint(state), (), None, None))
+            self._remember_state(
+                _StoredMacState(state, state_fingerprint(state), (), None, None),
+                replace_state_id=replace_state_id,
+            )
             return state
         state_id = uuid4().hex
         if not include_elements:
-            return self._collect_window_only_state(app_id, state_id=state_id)
+            return self._collect_window_only_state(app_id, state_id=state_id, replace_state_id=replace_state_id)
         start = time.monotonic()
         wait_budget_seconds = max(0.0, wait_budget_ms / 1000.0) if previous_fingerprint is not None else 0.0
         total_window_seconds = (
@@ -457,7 +462,7 @@ class MacAccessibilityBackend:
         stabilization_deadline = start + total_window_seconds
         candidate = self._collect_app_state(app_id, state_id=state_id)
         if candidate.public.truncated:
-            return self._remember_truncated(candidate)
+            return self._remember_truncated(candidate, replace_state_id=replace_state_id)
         consecutive_matches = 1
         phase1_slept = 0.0
         if (
@@ -465,26 +470,42 @@ class MacAccessibilityBackend:
             and wait_budget_seconds > 0.0
             and candidate.fingerprint == previous_fingerprint
         ):
-            candidate, consecutive_matches, phase1_slept = self._wait_for_state_change(
+            phase1_backoff = BoundedBackoff(
+                delays=_STABILIZATION_BACKOFF_SECONDS,
+                budget_seconds=wait_budget_seconds,
+                deadline=start + wait_budget_seconds,
+            )
+            candidate, consecutive_matches = self._wait_for_state_change(
                 app_id,
                 state_id=state_id,
                 candidate=candidate,
                 previous_fingerprint=previous_fingerprint,
-                wait_budget_seconds=wait_budget_seconds,
-                phase_deadline=start + wait_budget_seconds,
+                backoff=phase1_backoff,
                 deadline_monotonic=deadline_monotonic,
             )
+            phase1_slept = phase1_backoff.slept
+        phase2_backoff = BoundedBackoff(
+            delays=_STABILIZATION_BACKOFF_SECONDS,
+            budget_seconds=max(0.0, total_window_seconds - phase1_slept),
+            deadline=stabilization_deadline,
+        )
         return self._stabilize_app_state(
             app_id,
             state_id=state_id,
             candidate=candidate,
             consecutive_matches=consecutive_matches,
-            remaining_budget_seconds=max(0.0, total_window_seconds - phase1_slept),
-            stabilization_deadline=stabilization_deadline,
+            backoff=phase2_backoff,
             deadline_monotonic=deadline_monotonic,
+            replace_state_id=replace_state_id,
         )
 
-    def _collect_window_only_state(self, app_id: str, *, state_id: str) -> AccessibilityState:
+    def _collect_window_only_state(
+        self,
+        app_id: str,
+        *,
+        state_id: str,
+        replace_state_id: str | None = None,
+    ) -> AccessibilityState:
         application, window_element, window, window_id = self._resolve_window(app_id)
         state = AccessibilityState(
             state_id=state_id,
@@ -505,12 +526,18 @@ class MacAccessibilityBackend:
                 tree_captured=False,
                 window_id=window_id,
             ),
+            replace_state_id=replace_state_id,
         )
         return state
 
-    def _remember_truncated(self, stored: _StoredMacState) -> AccessibilityState:
+    def _remember_truncated(
+        self,
+        stored: _StoredMacState,
+        *,
+        replace_state_id: str | None = None,
+    ) -> AccessibilityState:
         stored.public = replace(stored.public, stability="truncated")
-        self._remember_state(stored)
+        self._remember_state(stored, replace_state_id=replace_state_id)
         return stored.public
 
     def _wait_for_state_change(
@@ -520,33 +547,20 @@ class MacAccessibilityBackend:
         state_id: str,
         candidate: _StoredMacState,
         previous_fingerprint: str,
-        wait_budget_seconds: float,
-        phase_deadline: float,
+        backoff: BoundedBackoff,
         deadline_monotonic: float | None,
-    ) -> tuple[_StoredMacState, int, float]:
+    ) -> tuple[_StoredMacState, int]:
         consecutive_matches = 1
-        slept = 0.0
-        step = 0
-        while True:
-            remaining = _remaining_seconds(
-                now=time.monotonic(),
-                budget_remaining=wait_budget_seconds - slept,
-                phase_deadline=phase_deadline,
-                hard_deadline=deadline_monotonic,
-            )
-            if remaining <= _DEADLINE_EPSILON_SECONDS:
-                return candidate, consecutive_matches, slept
-            delay = min(_backoff_delay(step), remaining)
+        while (delay := backoff.next_delay(time.monotonic(), hard_deadline=deadline_monotonic)) is not None:
             time.sleep(delay)
-            slept += delay
-            step += 1
             current = self._collect_app_state(app_id, state_id=state_id)
             if current.public.truncated:
-                return current, 1, slept
+                return current, 1
             if current.fingerprint != previous_fingerprint or not _same_window_target(candidate, current):
-                return current, 1, slept
+                return current, 1
             consecutive_matches += 1
             candidate = current
+        return candidate, consecutive_matches
 
     def _stabilize_app_state(
         self,
@@ -555,49 +569,38 @@ class MacAccessibilityBackend:
         state_id: str,
         candidate: _StoredMacState,
         consecutive_matches: int,
-        remaining_budget_seconds: float,
-        stabilization_deadline: float,
+        backoff: BoundedBackoff,
         deadline_monotonic: float | None,
+        replace_state_id: str | None = None,
     ) -> AccessibilityState:
         if candidate.public.truncated:
-            return self._remember_truncated(candidate)
+            return self._remember_truncated(candidate, replace_state_id=replace_state_id)
         if consecutive_matches >= _STATE_STABILIZATION_MATCHES:
-            self._remember_state(candidate)
+            self._remember_state(candidate, replace_state_id=replace_state_id)
             return candidate.public
-        slept = 0.0
-        step = 0
-        while True:
-            remaining = _remaining_seconds(
-                now=time.monotonic(),
-                budget_remaining=remaining_budget_seconds - slept,
-                phase_deadline=stabilization_deadline,
-                hard_deadline=deadline_monotonic,
-            )
-            if remaining <= _DEADLINE_EPSILON_SECONDS:
-                break
-            delay = min(_backoff_delay(step), remaining)
+        while (delay := backoff.next_delay(time.monotonic(), hard_deadline=deadline_monotonic)) is not None:
             time.sleep(delay)
-            slept += delay
-            step += 1
             current = self._collect_app_state(app_id, state_id=state_id)
             if current.public.truncated:
-                return self._remember_truncated(current)
+                return self._remember_truncated(current, replace_state_id=replace_state_id)
             if current.fingerprint == candidate.fingerprint and _same_window_target(candidate, current):
                 consecutive_matches += 1
             else:
                 consecutive_matches = 1
             candidate = current
             if consecutive_matches >= _STATE_STABILIZATION_MATCHES:
-                self._remember_state(current)
+                self._remember_state(current, replace_state_id=replace_state_id)
                 return current.public
         candidate.public = replace(
             candidate.public,
             stability="truncated" if candidate.public.truncated else "unstable",
         )
-        self._remember_state(candidate)
+        self._remember_state(candidate, replace_state_id=replace_state_id)
         return candidate.public
 
-    def _remember_state(self, stored: _StoredMacState) -> None:
+    def _remember_state(self, stored: _StoredMacState, *, replace_state_id: str | None = None) -> None:
+        if replace_state_id is not None:
+            self._states.pop(replace_state_id, None)
         self._prune_states()
         self._states[stored.public.state_id] = stored
         while len(self._states) > MAX_RETAINED_STATES:
@@ -1319,9 +1322,10 @@ class ScreenshotOnlyAccessibilityBackend:
         previous_fingerprint: str | None = None,
         wait_budget_ms: int = 0,
         deadline_monotonic: float | None = None,
+        replace_state_id: str | None = None,
     ) -> AccessibilityState:
         """Create an empty state bound to the current primary-screen geometry."""
-        del include_elements, previous_fingerprint, wait_budget_ms, deadline_monotonic
+        del include_elements, previous_fingerprint, wait_budget_ms, deadline_monotonic, replace_state_id
         self._require_primary(app_id)
         self._state = _primary_screen_state(self._screen_size(), state_id=uuid4().hex)
         return self._state
@@ -1493,19 +1497,26 @@ def _passive_volatile_element(element: AccessibilityElement) -> bool:
     )
 
 
-def _backoff_delay(step: int) -> float:
-    return _STABILIZATION_BACKOFF_SECONDS[min(step, len(_STABILIZATION_BACKOFF_SECONDS) - 1)]
+@dataclass(slots=True)
+class BoundedBackoff:
+    """Adaptive polling schedule bounded by monotonic deadlines and cumulative sleep budget."""
 
+    delays: tuple[float, ...]
+    budget_seconds: float
+    deadline: float
+    slept: float = 0.0
+    step: int = 0
 
-def _remaining_seconds(
-    *,
-    now: float,
-    budget_remaining: float,
-    phase_deadline: float,
-    hard_deadline: float | None,
-) -> float:
-    deadline = phase_deadline if hard_deadline is None else min(phase_deadline, hard_deadline)
-    return min(budget_remaining, deadline - now)
+    def next_delay(self, now: float, *, hard_deadline: float | None = None) -> float | None:
+        """Return the next bounded sleep duration, or ``None`` once any budget or deadline expires."""
+        effective_deadline = self.deadline if hard_deadline is None else min(self.deadline, hard_deadline)
+        remaining = min(self.budget_seconds - self.slept, effective_deadline - now)
+        if remaining <= _DEADLINE_EPSILON_SECONDS:
+            return None
+        delay = min(self.delays[min(self.step, len(self.delays) - 1)], remaining)
+        self.slept += delay
+        self.step += 1
+        return delay
 
 
 def _same_window_target(left: _StoredMacState, right: _StoredMacState) -> bool:
@@ -1558,6 +1569,8 @@ def matches_wait_condition(
     if text is None and role is None:
         msg = "wait_for requires at least one of text or role."
         raise ValueError(msg)
+    if absent and state.truncated:
+        return False
     needle = text.casefold() if text is not None else None
     found = any(_element_matches_wait_condition(element, needle=needle, role=role) for element in state.elements)
     return (not found) if absent else found
@@ -1660,6 +1673,7 @@ __all__ = [
     "AccessibilityElement",
     "AccessibilityError",
     "AccessibilityState",
+    "BoundedBackoff",
     "DesktopApp",
     "DesktopRect",
     "ElementActionTarget",

@@ -231,6 +231,7 @@ class FakeProvider:
         previous_fingerprint: str | None = None,
         wait_budget_ms: int = 0,
         deadline_monotonic: float | None = None,
+        replace_state_id: str | None = None,
     ) -> AccessibilityState:
         """Return a fresh state or fail after the configured number of reads."""
         self.calls.append(("get_app_state", app_id))
@@ -241,6 +242,7 @@ class FakeProvider:
                 "previous_fingerprint": previous_fingerprint,
                 "wait_budget_ms": wait_budget_ms,
                 "deadline_monotonic": deadline_monotonic,
+                "replace_state_id": replace_state_id,
             },
         )
         if self.state_error_after is not None and self.state_count >= self.state_error_after:

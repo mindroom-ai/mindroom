@@ -1908,7 +1908,7 @@ async def test_observation_none_settle_ms_validation_wire_omission_and_legacy_co
     assert (short_payload["status"], "shorter than the request timeout" in short_payload["message"]) == ("error", True)
     request.assert_not_awaited()
 
-    none_res = await click(observation="none", settle_ms=0)
+    none_res = await click(observation="none")
     assert (json.loads(none_res.content)["status"], bool(none_res.images)) == ("ok", False)
     assert request.await_args_list[0].args[1].parameters == {
         "app": "com.example.Editor",
@@ -1920,12 +1920,12 @@ async def test_observation_none_settle_ms_validation_wire_omission_and_legacy_co
     }
 
     assert json.loads((await click(observation="tree", settle_ms=0)).content)["status"] == "ok"
-    assert "settle_ms" not in request.await_args_list[1].args[1].parameters
+    assert request.await_args_list[1].args[1].parameters["settle_ms"] == 0
 
     assert json.loads((await click(observation="tree", settle_ms=500)).content)["status"] == "ok"
     assert request.await_args_list[2].args[1].parameters["settle_ms"] == 500
 
-    for idx_count, kwargs in ((4, {"observation": "none"}), (5, {"settle_ms": 500})):
+    for idx_count, kwargs in ((4, {"observation": "none"}), (5, {"settle_ms": 0})):
         legacy = json.loads((await click(**kwargs)).content)
         assert legacy["status"] == "error"
         assert "older version" in legacy["message"]

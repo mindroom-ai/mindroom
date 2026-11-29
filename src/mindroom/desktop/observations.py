@@ -27,6 +27,7 @@ class _Observation:
     expires_at: float
     screenshot_captured: bool = False
     tree_captured: bool = True
+    fingerprint_valid: bool = True
 
 
 @dataclass
@@ -124,18 +125,25 @@ class DesktopObservations:
         )
 
     def state_fingerprint(self, state_id: object) -> str | None:
-        """Return the structural fingerprint for a complete retained tree observation."""
+        """Return the structural fingerprint for an unmutated complete retained tree observation."""
         if not isinstance(state_id, str):
             return None
         observed = self._states.get(state_id)
         if (
             observed is None
+            or not observed.fingerprint_valid
             or not observed.tree_captured
             or observed.state.truncated
             or observed.state.app_id == PRIMARY_SCREEN_APP_ID
         ):
             return None
         return state_fingerprint(observed.state)
+
+    def invalidate_fingerprints(self, app_id: str) -> None:
+        """Mark retained fingerprints for ``app_id`` stale after a mutating control action runs."""
+        for state_id, observed in list(self._states.items()):
+            if observed.state.app_id == app_id and observed.fingerprint_valid:
+                self._states[state_id] = replace(observed, fingerprint_valid=False)
 
     def _prune(self) -> None:
         now = self.clock()

@@ -1590,5 +1590,29 @@ def test_matches_wait_condition_pure_semantics() -> None:
     assert matches_wait_condition(state, text="Loading...", absent=True) is True
     assert matches_wait_condition(state, text="Save", absent=True) is False
 
+    # Truncated trees can still confirm presence in the visible prefix, but can never prove absence.
+    truncated = replace(state, truncated=True, stability="truncated")
+    assert matches_wait_condition(truncated, text="Save Changes", absent=False) is True
+    assert matches_wait_condition(truncated, role="AXSheet", absent=True) is False
+    assert matches_wait_condition(truncated, text="Never Present", absent=True) is False
+
     with pytest.raises(ValueError, match="at least one of text or role"):
         matches_wait_condition(state)
+
+
+def test_mac_get_app_state_replace_state_id_avoids_evicting_retained_states(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replacing intermediate poll state_ids keeps the retained state cache from evicting live refs."""
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    backend, _, _ = _fake_mac_backend()
+    preserved = [backend.get_app_state("com.example.Editor").state_id for _ in range(127)]
+    assert len(backend._states) == 127
+
+    poll_state_id: str | None = None
+    for _ in range(10):
+        poll_state_id = backend.get_app_state("com.example.Editor", replace_state_id=poll_state_id).state_id
+
+    assert len(backend._states) == 128
+    assert all(state_id in backend._states for state_id in preserved)
+    assert poll_state_id in backend._states

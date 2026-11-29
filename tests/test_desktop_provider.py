@@ -161,6 +161,7 @@ class FakeAccessibilityBackend:
         previous_fingerprint: str | None = None,
         wait_budget_ms: int = 0,
         deadline_monotonic: float | None = None,
+        replace_state_id: str | None = None,
     ) -> AccessibilityState:
         """Record state capture and adaptive wait keyword arguments."""
         self.calls.append(("get_app_state", app_id))
@@ -171,6 +172,7 @@ class FakeAccessibilityBackend:
                 "previous_fingerprint": previous_fingerprint,
                 "wait_budget_ms": wait_budget_ms,
                 "deadline_monotonic": deadline_monotonic,
+                "replace_state_id": replace_state_id,
             },
         )
         return AccessibilityState("state-1", app_id, "Editor", self.window, (), False)
@@ -1143,6 +1145,7 @@ def test_provider_forwards_change_aware_wait_kwargs_to_accessibility_backend() -
         previous_fingerprint="abc123",
         wait_budget_ms=450,
         deadline_monotonic=123.5,
+        replace_state_id="prev-1",
     )
     assert accessibility.get_app_state_kwargs == [
         {
@@ -1150,5 +1153,6 @@ def test_provider_forwards_change_aware_wait_kwargs_to_accessibility_backend() -
             "previous_fingerprint": "abc123",
             "wait_budget_ms": 450,
             "deadline_monotonic": 123.5,
+            "replace_state_id": "prev-1",
         },
     ]

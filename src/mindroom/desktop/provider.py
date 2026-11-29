@@ -129,6 +129,7 @@ class DesktopProvider(Protocol):
         previous_fingerprint: str | None = None,
         wait_budget_ms: int = 0,
         deadline_monotonic: float | None = None,
+        replace_state_id: str | None = None,
     ) -> AccessibilityState:
         """Return one fresh app-scoped accessibility state."""
         ...
@@ -324,6 +325,7 @@ class PyAutoGuiDesktopProvider:
         previous_fingerprint: str | None = None,
         wait_budget_ms: int = 0,
         deadline_monotonic: float | None = None,
+        replace_state_id: str | None = None,
     ) -> AccessibilityState:
         """Capture a fresh semantic state for one allowed application."""
         return self._accessibility.get_app_state(
@@ -332,6 +334,7 @@ class PyAutoGuiDesktopProvider:
             previous_fingerprint=previous_fingerprint,
             wait_budget_ms=wait_budget_ms,
             deadline_monotonic=deadline_monotonic,
+            replace_state_id=replace_state_id,
         )
 
     def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
