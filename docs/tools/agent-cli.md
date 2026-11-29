@@ -163,6 +163,7 @@ Run `mindroom-agent python --help` for usage.
 
 The runner pre-binds `mindroom.workflow` helpers: `tool`, `shell`, `foreach`, `parallel`, `list_tools`, `search_tools`, and `describe_tool`, plus their result and error types.
 `describe_tool(toolkit, function=None)` returns the tool’s description and input schema; omit `function` for single-function toolkits, including deferred ones.
+For a specific function, you can also pass `"toolkit.function"` as the only argument.
 `tool` returns structured data for Python to filter without sending the full result to the model.
 `shell` also returns the command’s exit code, including non-zero exits.
 Raw results are limited to 8 MiB per call and 32 MiB retained per turn.
