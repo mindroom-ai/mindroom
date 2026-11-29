@@ -162,7 +162,7 @@ def workflow_limits(context: ToolExecutionContext, agent_name: str) -> WorkflowL
     """Return the limits the agent's `workflow` entry sets now, for a run that goes on with no call of the toolkit."""
     entries = authored_tool_entries(context.config, agent_name)
     overrides = next((entry.tool_config_overrides for entry in entries if entry.name == "workflow"), None)
-    target = context.resolve_worker_target()
+    target = context.worker_target()
     allowed = context.config.get_worker_grantable_credentials() if target.worker_scope is not None else None
     settings = resolve_tool_settings(
         "workflow",

@@ -235,7 +235,7 @@ class _Owner:
         *,
         context: ToolExecutionContext,
     ) -> ScriptRuntimeWorkerAuthority:
-        return ScriptRuntimeWorkerAuthority(None, True, context.resolve_worker_target())
+        return ScriptRuntimeWorkerAuthority(None, True, context.worker_target())
 
     async def request_approval(self, **_request: object) -> ToolApprovalDecision:
         return ToolApprovalDecision(approved=False, reason="Headless workflows cannot request human approval.")

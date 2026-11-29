@@ -263,7 +263,7 @@ class ToolRuntimeContext:
         """Return the session ID from the canonical target."""
         return self.target.session_id
 
-    def resolve_worker_target(self) -> ResolvedWorkerTarget:
+    def worker_target(self) -> ResolvedWorkerTarget:
         """Resolve the worker target for toolkits built on behalf of this dispatch.
 
         Tools that compose other registered tools at call time (plugins
@@ -297,6 +297,9 @@ class ToolRuntimeContext:
         ).worker_target
         # A subagent turn's own worker stays with the target, so a plugin that keeps it reaches that worker later.
         return replace(target, placement=placement_for_session(self.session_id))
+
+    # Preserve the established ToolRuntimeContext API for plugins.
+    resolve_worker_target = worker_target
 
     def agent_workspace_root(self, *, create: bool = False) -> Path:
         """Return the workspace of the agent this dispatch runs as, at the primary's path for it.
@@ -348,7 +351,7 @@ class DetachedToolRuntime:
         """Return the actual owner workspace, not the tool workdir override."""
         return _agent_workspace_root(self, create=create)
 
-    def resolve_worker_target(self) -> ResolvedWorkerTarget:
+    def worker_target(self) -> ResolvedWorkerTarget:
         """Resolve the live tool routing target independently of a durable row."""
         from mindroom.runtime_resolution import resolve_agent_execution  # noqa: PLC0415
 

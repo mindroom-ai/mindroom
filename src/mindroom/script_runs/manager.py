@@ -198,7 +198,7 @@ def workflow_placement(config: Config, runtime_paths: RuntimePaths) -> str:
     if not local_allowed:
         return _WORKFLOW_PLACEMENT_REFUSAL
     if not background_script_supervision_supported():
-        return "Local workflow execution requires Linux or macOS process supervision; configure a dedicated worker."
+        return "Local workflow execution requires Linux process-group containment; configure a dedicated worker."
     return "local"
 
 
