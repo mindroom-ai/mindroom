@@ -84,7 +84,7 @@ def bind_shell_dispatch_context(*, socket_path: str, process_environ: Mapping[st
 
 def background_script_supervision_supported() -> bool:
     """Return whether hard supervisor death also kills its script process group."""
-    return sys.platform.startswith("linux")
+    return sys.platform.startswith("linux") or sys.platform == "darwin"
 
 
 # ---------------------------------------------------------------------------
