@@ -406,7 +406,7 @@ _SIGNATURES = {
     "resolve_turn_model": "(config, runtime_paths, scope, budget)",
     "shared_room_ids": "(context, *, contact_room_ok)",
     "stop_worker_service": "(context, service, target)",
-    "tool": "(function, /, *, name, description, offer_background_after, offer_output_path)",
+    "tool": "(function, /, *, name, description, offer_background_after, offer_output_path, read_only)",
     "toolkit_functions": "(toolkit)",
     "write_agent_file": "(raw_path, payload, *, workspace_root, file_access)",
     "write_file_within_root": "(root, relative_path, payload, *, file_mode, dir_mode, exclusive)",
@@ -733,7 +733,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 41), "79559211cbbb031807af8ca946b30f2faee9b90943f9fe6d72c58de8a9a7b1f3")
+_PINNED_VERSION = ((1, 42), "c3db1d0530445517fe6ddd330c2733fed65c52552ba660cfee9f863c2a32ca83")
 
 
 def _is_enum(obj: object) -> bool:
