@@ -6,7 +6,7 @@ jest.mock('@/lib/api', () => ({
   listInstanceMembers: jest.fn(), inviteInstanceMember: jest.fn(), removeInstanceMember: jest.fn(),
 }))
 
-const chatUrl = 'https://chat.mindroom.chat/login/https%3A%2F%2F42.matrix.example.com/'
+const chatUrl = 'https://chat.mindroom.chat/login/https%3A%2F%2F42.matrix.example.com/?addAccount=1'
 const owner: InstanceMember = {
   id: 'owner', invited_email: 'alex@example.com', matrix_localpart: 'alex', matrix_user_id: '@alex:42.example.com',
   role: 'owner', status: 'active', chat_login_url: chatUrl, invited_at: '2026-11-28T12:00:00Z',

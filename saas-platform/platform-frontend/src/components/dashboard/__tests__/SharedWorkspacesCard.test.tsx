@@ -19,10 +19,10 @@ it('shows handles only for active memberships and opens Chat on the workspace ho
   expect(family.getByText('Handle assigned on first sign-in')).toBeInTheDocument()
   expect(family.queryByText('@sam:42.example.com')).not.toBeInTheDocument()
   expect(family.getByRole('link', { name: 'Open Chat' })).toHaveAttribute('href',
-    'https://chat.mindroom.chat/login/https%3A%2F%2F42.matrix.example.com/')
+    'https://chat.mindroom.chat/login/https%3A%2F%2F42.matrix.example.com/?addAccount=1')
   const other = within(screen.getByText('Workspace #81').closest('li')!)
   expect(other.getByText('Active')).toBeInTheDocument()
   expect(other.getByText('@sam:81.example.com')).toBeInTheDocument()
   expect(other.getByRole('link', { name: 'Open Chat' })).toHaveAttribute('href',
-    'https://chat.mindroom.chat/login/https%3A%2F%2F81.matrix.example.com/')
+    'https://chat.mindroom.chat/login/https%3A%2F%2F81.matrix.example.com/?addAccount=1')
 })

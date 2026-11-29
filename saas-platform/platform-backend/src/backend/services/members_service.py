@@ -96,11 +96,17 @@ def _account(sb: Client, account_id: str) -> dict[str, Any]:
 
 
 def _workspace(
-    sb: Client, instance_id: int | str, action: str, *, owner_account_id: str | None = None
+    sb: Client,
+    instance_id: int | str,
+    action: str,
+    *,
+    owner_account_id: str | None = None,
+    require_entitled: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     instance = instances_data.get_instance(sb, instance_id)
     if (
         not instance
+        or instance.get("status") == "deprovisioned"
         or not instance.get("account_id")
         or (owner_account_id is not None and str(instance["account_id"]) != owner_account_id)
     ):
@@ -109,7 +115,8 @@ def _workspace(
     if not account_is_active(owner):
         raise HTTPException(status_code=403, detail="Workspace owner account is not active")
     subscription = _first(sb.table("subscriptions").select("*").eq("id", instance["subscription_id"])) or {}
-    assert_instance_entitlement(subscription, action)
+    if require_entitled:
+        assert_instance_entitlement(subscription, action)
     return instance, owner, subscription
 
 
@@ -157,7 +164,7 @@ def _matrix_server(instance_id: int | str) -> str:
 
 
 def _chat_login_url(instance_id: int | str) -> str:
-    return f"https://chat.mindroom.chat/login/{quote(_matrix_server(instance_id), safe='')}/"
+    return f"https://chat.mindroom.chat/login/{quote(_matrix_server(instance_id), safe='')}/?addAccount=1"
 
 
 def _matrix_user_id(instance_id: int | str, member: dict[str, Any]) -> str:
@@ -174,7 +181,9 @@ def _member_response(instance_id: int | str, member: dict[str, Any]) -> dict[str
 
 def list_instance_members(sb: Client, *, instance_id: int, owner_account_id: str) -> dict[str, Any]:
     """List a tenant's roster and current seat usage for its owner."""
-    instance, owner, subscription = _workspace(sb, instance_id, "manage", owner_account_id=owner_account_id)
+    instance, owner, subscription = _workspace(
+        sb, instance_id, "manage", owner_account_id=owner_account_id, require_entitled=False
+    )
     ensure_owner_member(sb, instance_id=instance_id, owner_account_id=owner_account_id, owner_email=owner["email"])
     members = select_all_pages(lambda: _members(sb, instance_id).order("invited_at").order("id"))
     return {
@@ -222,7 +231,7 @@ def invite_instance_member(sb: Client, *, instance_id: int, owner_account_id: st
 
 def remove_instance_member(sb: Client, *, instance_id: int, owner_account_id: str, member_id: str) -> dict[str, Any]:
     """Delete unused invites; reserve the identities of members who have joined."""
-    _workspace(sb, instance_id, "remove members from", owner_account_id=owner_account_id)
+    _workspace(sb, instance_id, "remove members from", owner_account_id=owner_account_id, require_entitled=False)
     member = _first(_members(sb, instance_id).eq("id", member_id))
     if not member:
         raise HTTPException(status_code=404, detail="Member not found")

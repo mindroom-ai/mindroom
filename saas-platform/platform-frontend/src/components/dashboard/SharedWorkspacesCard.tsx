@@ -39,7 +39,7 @@ export function SharedWorkspacesCard({ workspaces }: { workspaces: SharedWorkspa
                   )}
                 </div>
                 <a
-                  href={buildChatLoginUrl(workspace.matrix_server_url)}
+                  href={`${buildChatLoginUrl(workspace.matrix_server_url)}?addAccount=1`}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex shrink-0 items-center gap-2 rounded-lg bg-brand-700 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-brand-800"

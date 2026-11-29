@@ -1260,7 +1260,7 @@ async def uninstall_instance(instance_id: int) -> dict[str, Any]:
     """Completely deprovision a tenant instance.
 
     Removes the Helm release, volumes, Secrets, platform-paid OpenRouter key, and non-owner memberships.
-    Preserves the owner's Matrix identity and clears multi-user readiness when marking the instance deprovisioned.
+    Preserves the owner's Matrix identity and clears multi-user readiness before removing non-owner memberships.
     Every step tolerates already-deleted resources, so a failed run can simply be repeated.
     """
     logger.info("Uninstalling instance %s", instance_id)
@@ -1283,8 +1283,9 @@ async def uninstall_instance(instance_id: int) -> dict[str, Any]:
         await _delete_resources_outside_release(instance_id)
         sb = ensure_supabase()
         await revoke_instance_openrouter_key(sb, instance_id)
+        update_instance(sb, instance_id, {"multi_user_ready_at": None})
         sb.table("instance_members").delete().eq("instance_id", instance_id).neq("role", "owner").execute()
-        update_instance(sb, instance_id, {"status": "deprovisioned", "multi_user_ready_at": None})
+        update_instance(sb, instance_id, {"status": "deprovisioned"})
 
     except HTTPException:
         raise

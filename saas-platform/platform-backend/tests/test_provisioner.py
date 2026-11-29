@@ -1301,6 +1301,7 @@ class TestProvisionerEndpoints:
 
         def fail_roster_query(name):
             if name == "instance_members":
+                assert instance["multi_user_ready_at"] is None
                 msg = "Member cleanup failed"
                 raise RuntimeError(msg)
             return table(name)
@@ -1311,7 +1312,7 @@ class TestProvisionerEndpoints:
         assert response.status_code == 500
         assert "Member cleanup failed" in response.json()["detail"]
         assert instance["status"] == "running"
-        assert instance["multi_user_ready_at"] == ready_at
+        assert instance["multi_user_ready_at"] is None
 
     def test_sync_instances_no_instances(self, client: TestClient, valid_auth_header: dict):
         """Test syncing with no instances."""

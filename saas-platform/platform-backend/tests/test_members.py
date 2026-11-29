@@ -44,11 +44,14 @@ def workspace(monkeypatch):
     return TestClient(app), sb, user
 
 
-def test_manage_invites_and_seats(workspace):
+def test_manage_invites_and_seats(workspace, monkeypatch):
     client, sb, _ = workspace
+    monkeypatch.setattr(members_service, "INSTANCE_BASE_DOMAIN", "example.com")
+    chat_login_url = "https://chat.mindroom.chat/login/https%3A%2F%2F42.matrix.example.com/?addAccount=1"
     listed = client.get(MEMBERS).json()
     assert listed["active_seats"] == listed["seats_used"] == 1
     assert listed["max_members"] == 5
+    assert listed["chat_login_url"] == chat_login_url
     owner = listed["members"][0]
     assert owner["role"] == "owner"
     assert client.delete(f"{MEMBERS}/{owner['id']}").status_code == 400
@@ -65,7 +68,7 @@ def test_manage_invites_and_seats(workspace):
         member = response.json()
         assert member["invited_email"] == email.strip().lower()
         assert member["matrix_localpart"] == localpart
-        assert member["chat_login_url"] == listed["chat_login_url"]
+        assert member["chat_login_url"] == chat_login_url
     assert client.get(MEMBERS).json()["seats_used"] == 5
     assert client.post(MEMBERS, json={"email": "extra@example.com"}).status_code == 403
 
@@ -75,6 +78,34 @@ def test_manage_invites_and_seats(workspace):
     replacement = client.post(MEMBERS, json={"email": "alex@example.net"}).json()
     assert replacement["matrix_localpart"] == "alex"
     assert replacement["id"] != original["id"]
+
+
+def test_lapsed_owner_can_manage_existing_members_but_not_invite(workspace):
+    client, sb, _ = workspace
+    active = client.post(MEMBERS, json={"email": "guest@example.com"}).json()["id"]
+    sb.row("instance_members", id=active).update(
+        status="active", account_id=GUEST, joined_at=datetime.now(UTC).isoformat()
+    )
+    pending = client.post(MEMBERS, json={"email": "pending@example.com"}).json()["id"]
+    sb.row("subscriptions", id="sub")["status"] = "cancelled"
+    instance = sb.row("instances", instance_id=42)
+    instance["status"] = "stopped"
+
+    listed = client.get(MEMBERS)
+    assert listed.status_code == 200, listed.text
+    assert {row["id"]: row["status"] for row in listed.json()["members"] if row["role"] == "member"} == {
+        active: "active",
+        pending: "invited",
+    }
+    assert client.post(MEMBERS, json={"email": "another@example.com"}).status_code == 402
+    assert client.delete(f"{MEMBERS}/{active}").json()["message"] == "Member revoked"
+    assert client.delete(f"{MEMBERS}/{pending}").json()["message"] == "Invite removed"
+    assert sb.row("instance_members", id=active)["status"] == "revoked"
+    assert all(row["id"] != pending for row in sb.tables["instance_members"])
+
+    instance["status"] = "deprovisioned"
+    assert client.get(MEMBERS).status_code == 403
+    assert client.delete(f"{MEMBERS}/{active}").status_code == 403
 
 
 def test_invite_retries_if_localpart_is_taken_after_allocation(workspace, monkeypatch):
