@@ -855,8 +855,9 @@ def test_desktop_exposes_folder_actions_and_separate_run_desktop_shell_tool() ->
     assert (control_fn.offer_background_after, control_fn.offer_output_path) == (False, False)
     assert read_fn.parameters["required"] == ["action"]
     assert control_fn.parameters["required"] == ["action", "app"]
-    assert len(properties) == 8
+    assert len(properties) == 9
     assert len(control_properties) == 21
+    assert (properties["window_id"]["type"], properties["window_id"]["minimum"]) == ("integer", 1)
     assert properties["observation"]["enum"] == ["tree", "screenshot", "both"]
     assert control_properties["observation"]["enum"] == ["none", "tree", "screenshot", "both"]
     assert "default" not in control_properties["observation"]
@@ -1929,3 +1930,52 @@ async def test_observation_none_settle_ms_validation_wire_omission_and_legacy_co
 
     assert json.loads((await click(observation="both")).content)["status"] == "partial"
     assert json.loads((await click(observation="none")).content)["status"] == "partial"
+
+
+@pytest.mark.asyncio
+async def test_desktop_read_window_id_validation_wire_forwarding_and_legacy_compat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """window_id validates locally, forwards on get_app_state/screenshot, omits when absent, and translates legacy errors."""
+    ok_tree = {
+        "action": "get_app_state",
+        "observation": {"mode": "tree"},
+        "state": {"state_id": "s1", "window_id": 202, "elements": []},
+    }
+    request = _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse("r1", "s", True, result=ok_tree),
+        DesktopResponse("r2", "s", True, result=ok_tree),
+        DesktopResponse("r3", "s", False, error="Unexpected desktop parameters: window_id."),
+    )
+    tool = _configured_tool(monkeypatch)
+
+    for call in (
+        tool.desktop_read("get_app_state", app="com.example.Editor", window_id=0),
+        tool.desktop_read("get_app_state", app="com.example.Editor", window_id=-1),
+        tool.desktop_read("screenshot", app="com.example.Editor", window_id=True),
+        tool.desktop_read("status", window_id=202),
+        tool.desktop_read("list_apps", window_id=202),
+        tool.desktop_read("list_folders", window_id=202),
+    ):
+        assert json.loads((await call).content)["status"] == "error"
+    request.assert_not_awaited()
+
+    pinned = await tool.desktop_read("get_app_state", app="com.example.Editor", window_id=202, observation="tree")
+    assert json.loads(pinned.content)["status"] == "ok"
+    assert request.await_args_list[0].args[1].parameters == {
+        "app": "com.example.Editor",
+        "window_id": 202,
+        "observation": "tree",
+    }
+
+    unpinned = await tool.desktop_read("get_app_state", app="com.example.Editor", observation="tree")
+    assert json.loads(unpinned.content)["status"] == "ok"
+    assert "window_id" not in request.await_args_list[1].args[1].parameters
+
+    legacy = json.loads(
+        (await tool.desktop_read("get_app_state", app="com.example.Editor", window_id=202, observation="tree")).content,
+    )
+    assert legacy["status"] == "error"
+    assert "older version" in legacy["message"]
+    assert "window_id" in legacy["message"]
