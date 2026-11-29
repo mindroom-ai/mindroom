@@ -9,7 +9,7 @@ import re
 import sys
 import threading
 import time
-from collections import OrderedDict, defaultdict, deque
+from collections import OrderedDict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -17,6 +17,7 @@ from uuid import uuid4
 
 from mindroom.desktop import macos_skylight
 from mindroom.desktop.input import MINDROOM_APP_IDS
+from mindroom.desktop.state_diff import AccessibilityStateDiff, diff_accessibility_states, diff_result_fields
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -201,8 +202,9 @@ class AccessibilityState:
 
         When ``include_elements`` is true and ``previous`` is a complete, stable observation
         of the same app (and this state is not truncated), ``elements`` contains only added
-        and changed elements. Each diff element replaces ``parent_index`` with ``path``:
-        the root-to-parent chain of ``[role, name]`` pairs (empty list for root elements).
+        and changed elements. Each diff element replaces ``parent_index`` with ``path``
+        (root-to-parent ``[role, name]`` pairs; ``[]`` for root elements), and ``removed``
+        descriptors carry each removed element's root-to-element ``path``.
         """
         result: dict[str, object] = {
             "state_id": self.state_id,
@@ -211,25 +213,7 @@ class AccessibilityState:
         }
         if include_elements:
             if previous is not None and self._can_diff_from(previous):
-                diff, curr_paths = _diff_states_with_paths(previous, self)
-                delta_indexes = {element.index for element in (*diff.added, *diff.changed)}
-                result["elements"] = [
-                    _diff_element_result(
-                        element,
-                        ref=self.element_ref(element.index),
-                        parent_path=curr_paths[element.index][:-1],
-                    )
-                    for element in self.elements
-                    if element.index in delta_indexes
-                ]
-                result["diff"] = {
-                    "base_state_id": diff.base_state_id,
-                    "added": len(diff.added),
-                    "changed": len(diff.changed),
-                    "removed": len(diff.removed),
-                    "unchanged": diff.unchanged_count,
-                }
-                result["removed"] = [_removed_element_descriptor(element) for element in diff.removed]
+                result.update(diff_result_fields(previous, self))
             else:
                 result["elements"] = [
                     {
@@ -241,20 +225,6 @@ class AccessibilityState:
         result["truncated"] = self.truncated
         result["stability"] = "truncated" if self.truncated else self.stability
         return result
-
-
-type _ElementPathKey = tuple[tuple[str, str | None], ...]
-
-
-@dataclass(frozen=True, slots=True)
-class AccessibilityStateDiff:
-    """Delta between a previous observation and a current observation of the same app."""
-
-    base_state_id: str
-    added: tuple[AccessibilityElement, ...]
-    changed: tuple[AccessibilityElement, ...]
-    removed: tuple[AccessibilityElement, ...]
-    unchanged_count: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -1418,14 +1388,11 @@ def _passive_volatile_element(element: AccessibilityElement) -> bool:
     )
 
 
-def _element_signature(
-    element: AccessibilityElement,
-    *,
-    include_parent_index: bool = True,
-) -> dict[str, object]:
-    """Return the normalized structural signature of one element."""
-    signature: dict[str, object] = {
+def _element_signature(element: AccessibilityElement) -> dict[str, object]:
+    """Return the stability-fingerprint structural signature of one element."""
+    return {
         "depth": element.depth,
+        "parent_index": element.parent_index,
         "role": element.role,
         "subrole": element.subrole,
         "name": None if _passive_volatile_element(element) else element.name,
@@ -1439,129 +1406,6 @@ def _element_signature(
         ),
         "actions": element.actions,
     }
-    if include_parent_index:
-        signature["parent_index"] = element.parent_index
-    return signature
-
-
-def _element_paths(elements: tuple[AccessibilityElement, ...]) -> dict[int, _ElementPathKey]:
-    """Build each element's root-to-element ``(role, name)`` path via ``parent_index``."""
-    by_index = {element.index: element for element in elements}
-    paths: dict[int, _ElementPathKey] = {}
-
-    def resolve(index: int) -> _ElementPathKey:
-        cached = paths.get(index)
-        if cached is not None:
-            return cached
-        chain: list[tuple[str, str | None]] = []
-        visited: set[int] = set()
-        current: int | None = index
-        while current is not None and current not in visited:
-            element = by_index.get(current)
-            if element is None:
-                break
-            visited.add(current)
-            chain.append((element.role, element.name))
-            current = element.parent_index
-            if current is not None and current in paths:
-                chain.reverse()
-                resolved = (*paths[current], *chain)
-                paths[index] = resolved
-                return resolved
-        chain.reverse()
-        resolved = tuple(chain)
-        paths[index] = resolved
-        return resolved
-
-    for element in elements:
-        resolve(element.index)
-    return paths
-
-
-def _group_by_path(
-    elements: tuple[AccessibilityElement, ...],
-    paths: dict[int, _ElementPathKey],
-) -> dict[_ElementPathKey, list[AccessibilityElement]]:
-    buckets: dict[_ElementPathKey, list[AccessibilityElement]] = defaultdict(list)
-    for element in elements:
-        buckets[paths[element.index]].append(element)
-    return buckets
-
-
-def _same_element_content(previous: AccessibilityElement, current: AccessibilityElement) -> bool:
-    prev_sig = _element_signature(previous, include_parent_index=False)
-    curr_sig = _element_signature(current, include_parent_index=False)
-    return prev_sig == curr_sig and type(prev_sig["value"]) is type(curr_sig["value"])
-
-
-def _diff_states_with_paths(
-    previous: AccessibilityState,
-    current: AccessibilityState,
-) -> tuple[AccessibilityStateDiff, dict[int, _ElementPathKey]]:
-    prev_paths = _element_paths(previous.elements)
-    curr_paths = _element_paths(current.elements)
-    prev_buckets = _group_by_path(previous.elements, prev_paths)
-    curr_buckets = _group_by_path(current.elements, curr_paths)
-
-    added_indexes: set[int] = set()
-    changed_indexes: set[int] = set()
-    removed_indexes: set[int] = set()
-    unchanged_count = 0
-
-    for path_key in dict.fromkeys((*prev_buckets, *curr_buckets)):
-        prev_group = prev_buckets.get(path_key, [])
-        curr_group = curr_buckets.get(path_key, [])
-        shared = min(len(prev_group), len(curr_group))
-        for prev_el, curr_el in zip(prev_group[:shared], curr_group[:shared], strict=True):
-            if _same_element_content(prev_el, curr_el):
-                unchanged_count += 1
-            else:
-                changed_indexes.add(curr_el.index)
-        added_indexes.update(element.index for element in curr_group[shared:])
-        removed_indexes.update(element.index for element in prev_group[shared:])
-
-    diff = AccessibilityStateDiff(
-        base_state_id=previous.state_id,
-        added=tuple(element for element in current.elements if element.index in added_indexes),
-        changed=tuple(element for element in current.elements if element.index in changed_indexes),
-        removed=tuple(element for element in previous.elements if element.index in removed_indexes),
-        unchanged_count=unchanged_count,
-    )
-    return diff, curr_paths
-
-
-def diff_accessibility_states(
-    previous: AccessibilityState,
-    current: AccessibilityState,
-) -> AccessibilityStateDiff:
-    """Return only what changed between a previous and current accessibility state.
-
-    Elements are matched by their root-to-element ``(role, name)`` path via ``parent_index``;
-    duplicate paths are matched pairwise in tree order. Matched elements are compared by
-    ``_element_signature(..., include_parent_index=False)`` so index shifts in unchanged
-    subtrees do not mark descendants as changed.
-    """
-    return _diff_states_with_paths(previous, current)[0]
-
-
-def _diff_element_result(
-    element: AccessibilityElement,
-    *,
-    ref: str,
-    parent_path: _ElementPathKey,
-) -> dict[str, object]:
-    payload = element.to_result()
-    payload.pop("parent_index", None)
-    payload["path"] = [[role, name] for role, name in parent_path]
-    payload["ref"] = ref
-    return payload
-
-
-def _removed_element_descriptor(element: AccessibilityElement) -> dict[str, object]:
-    descriptor: dict[str, object] = {"role": element.role}
-    if element.name is not None:
-        descriptor["name"] = element.name
-    return descriptor
 
 
 def _state_fingerprint(state: AccessibilityState) -> str:

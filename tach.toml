@@ -6908,8 +6908,13 @@ path = "mindroom.matrix.inline_media"
 depends_on = ["mindroom.constants"]
 
 [[modules]]
+path = "mindroom.desktop.state_diff"
+depends_on = []
+visibility = ["mindroom.desktop.accessibility"]
+
+[[modules]]
 path = "mindroom.desktop.accessibility"
-depends_on = ["mindroom.desktop.input", "mindroom.desktop.macos_skylight"]
+depends_on = ["mindroom.desktop.input", "mindroom.desktop.macos_skylight", "mindroom.desktop.state_diff"]
 
 [[modules]]
 path = "mindroom.desktop.provider"
