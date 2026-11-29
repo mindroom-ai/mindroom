@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+import resource
 import socket
 import sys
 import threading
+from contextlib import ExitStack
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -15,7 +17,8 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.config.main import Config
-from mindroom.constants import resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths, resolve_session_state_root
+from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
 from mindroom.shell import _bwrap, _seatbelt, local_sandbox
 from mindroom.shell.local_sandbox import (
     LocalSandboxError,
@@ -514,9 +517,15 @@ class _LargeProxyResponse(BaseHTTPRequestHandler):
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("real_backend")
 @pytest.mark.skipif(sys.platform != "linux", reason="only Linux relays broker connections")
-async def test_broker_relay_allows_a_slow_reader(policy: LocalSandboxPolicy) -> None:
-    """Pause consumption while a large response fills the relay's buffers."""
-    with ThreadingHTTPServer(("127.0.0.1", 0), _LargeProxyResponse) as proxy:
+@pytest.mark.parametrize("reserved_fds", [0, 1024], ids=["ordinary-fds", "high-fds"])
+async def test_broker_relay_allows_a_slow_reader(policy: LocalSandboxPolicy, reserved_fds: int) -> None:
+    """Pause consumption while a large response fills the relay's buffers, including above FD_SETSIZE."""
+    if reserved_fds and 0 <= resource.getrlimit(resource.RLIMIT_NOFILE)[0] < reserved_fds + 64:
+        pytest.skip("requires a file descriptor limit above FD_SETSIZE")
+    with ExitStack() as resources:
+        for _ in range(reserved_fds):
+            resources.enter_context(Path(os.devnull).open("rb"))  # noqa: ASYNC230 - /dev/null only.
+        proxy = resources.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), _LargeProxyResponse))
         thread = threading.Thread(target=proxy.serve_forever, daemon=True)
         thread.start()
         try:
@@ -545,12 +554,12 @@ assert len(client.getresponse().read()) == 8 * 1024 * 1024
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("real_backend")
-async def test_file_backed_credentials_are_hidden_on_a_readable_system_mount(
+async def test_private_runtime_files_are_hidden_on_a_readable_system_mount(
     policy: LocalSandboxPolicy,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Hide exact credential targets and their symlink aliases, without masking a public CA or the mount."""
+    """Hide relocated sessions, credential targets, and aliases without masking a public CA or the mount."""
     system = tmp_path / "system"
     system.mkdir()
     backend = _bwrap if sys.platform == "linux" else _seatbelt
@@ -567,8 +576,15 @@ async def test_file_backed_credentials_are_hidden_on_a_readable_system_mount(
     paths = resolve_runtime_paths(
         config_path=policy.config_dir / "config.yaml",
         storage_path=policy.storage_root,
-        process_env={"MATRIX_APPSERVICE_TOKEN_FILE": str(alias), "SSL_CERT_FILE": str(public)},
+        process_env={
+            "MATRIX_APPSERVICE_TOKEN_FILE": str(alias),
+            "SSL_CERT_FILE": str(public),
+            SESSION_STORAGE_PATH_ENV: "../system/relocated-sessions",
+        },
     )
+    session_db = resolve_session_state_root(policy.workspace.parent, paths) / "sessions" / "history.db"
+    session_db.parent.mkdir(parents=True)
+    session_db.write_text("test-only conversation")
     toolkit = get_tool_by_name(
         "shell",
         paths,
@@ -587,7 +603,7 @@ public, *denied = map(pathlib.Path, sys.argv[1:])
 assert public.read_text() == 'public'
 for path in denied:
     try:
-        assert path.read_bytes() == b'', f'credential was readable: {path.name}'
+        assert path.read_bytes() == b'', f'private file was readable: {path.name}'
     except (FileNotFoundError, PermissionError):
         pass
 print('protected')
@@ -598,7 +614,7 @@ print('protected')
             "-I",
             "-c",
             payload,
-            *map(str, (public, token, alias, dotenv_token)),
+            *map(str, (public, token, alias, dotenv_token, session_db)),
         ],
     )
     assert isinstance(result, str), result
@@ -650,12 +666,15 @@ async def test_sandbox_refuses_a_retargeted_authorized_root(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("real_backend")
-@pytest.mark.parametrize("output_path", ["test-token", "subdir/test-token", "TEST-TOKEN"])
+@pytest.mark.parametrize("output_path", ["test-token", "subdir/test-token", "TEST-TOKEN", "linked-token"])
 async def test_sandbox_refuses_workspace_containing_a_credential(policy: LocalSandboxPolicy, output_path: str) -> None:
     """Reject the mount before either the child or the primary output writer can touch the workspace."""
     credential = policy.workspace / output_path.lower()
     credential.parent.mkdir(exist_ok=True)
-    credential.write_text("original")
+    target = policy.config_dir / "outside-token" if output_path == "linked-token" else credential
+    target.write_text("original")
+    if target != credential:
+        credential.symlink_to(target)
     configured_credential = credential
     if output_path == "TEST-TOKEN":
         if sys.platform != "darwin" or not (policy.workspace / output_path).exists():
@@ -666,7 +685,7 @@ async def test_sandbox_refuses_workspace_containing_a_credential(policy: LocalSa
     paths = resolve_runtime_paths(
         config_path=policy.config_dir / "config.yaml",
         storage_path=policy.storage_root,
-        process_env={"MATRIX_APPSERVICE_TOKEN_FILE": str(configured_credential)},
+        process_env={"MATRIX_APPSERVICE_TOKEN_FILE": os.path.relpath(configured_credential, policy.config_dir)},
     )
     toolkit = get_tool_by_name(
         "shell",
@@ -688,7 +707,8 @@ async def test_sandbox_refuses_workspace_containing_a_credential(policy: LocalSa
         "-c",
         "import pathlib; pathlib.Path('started').touch(); print('ok')",
     ]
-    for destination in (None, "ordinary.txt", output_path):
+    destinations = (None, "ordinary.txt") if credential.is_symlink() else (None, "ordinary.txt", output_path)
+    for destination in destinations:
         result = await function.entrypoint(args=argv, mindroom_output_path=destination)
         assert isinstance(result, ToolOutcome)
         assert result.is_error
@@ -696,7 +716,8 @@ async def test_sandbox_refuses_workspace_containing_a_credential(policy: LocalSa
     assert not (policy.workspace / "started").exists()
     assert not (policy.workspace / "ordinary.txt").exists()
     assert not (policy.workspace / "mindroom_tool_outputs").exists()
-    assert credential.read_text() == "original"
+    assert credential.is_symlink() == (target != credential)
+    assert credential.read_text() == target.read_text() == "original"
 
     credential.unlink()
     await function.entrypoint(args=argv, mindroom_output_path="ordinary.txt")

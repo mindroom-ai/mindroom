@@ -24,14 +24,20 @@ _SYSTEM_LINKS = ("/run/current-system", "/run/booted-system", "/run/opengl-drive
 
 # A half-close must not lose the response to a finished request.
 def _relay(source: socket.socket, target: socket.socket, stop: Callable[[], bool]) -> None:
-    peers = {source: target, target: source}
+    peers = {source.fileno(): (source, target), target.fileno(): (target, source)}
+    poller = select.poll()
+    for fd in peers:
+        poller.register(fd, select.POLLIN)
     while peers and not stop():
-        for sock in select.select(list(peers), [], [], 0.2)[0]:
+        for fd, _events in poller.poll(200):
+            sock, peer = peers[fd]
             data = sock.recv(65536)
             if data:
-                peers[sock].sendall(data)
+                peer.sendall(data)
             else:
-                peers.pop(sock).shutdown(socket.SHUT_WR)
+                poller.unregister(fd)
+                del peers[fd]
+                peer.shutdown(socket.SHUT_WR)
 
 
 def _inner_proxy() -> str:

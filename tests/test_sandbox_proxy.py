@@ -3809,12 +3809,19 @@ async def test_proxy_forwards_configured_shell_execution_env_only_for_execution_
         {
             "extra_env_passthrough": "GITEA_*",
             "shell_path_prepend": "/opt/custom/bin",
+            "local_sandbox_network": "full",
         },
         credentials_manager=credentials_manager,
         worker_target=None,
     )
 
-    shell_tool = get_tool_by_name("shell", runtime_paths, worker_target=None, tools=builtin_tool_registry())
+    shell_tool = get_tool_by_name(
+        "shell",
+        runtime_paths,
+        worker_target=None,
+        tools=builtin_tool_registry(),
+        tool_config_overrides={"local_sandbox": "read_only"},
+    )
     shell_entrypoint = _offered_entrypoint(shell_tool, "run_shell_command")
     result = await shell_entrypoint(["bash", "-lc", "printf '%s' \"$TEST_EXECUTION_ENV\""])
 
@@ -3824,6 +3831,7 @@ async def test_proxy_forwards_configured_shell_execution_env_only_for_execution_
         "shell_path_prepend": "/opt/custom/bin",
     }
     assert captured["json"]["lease_id"] == "lease-123"
+    assert captured["json"]["tool_config_overrides"] == {}
     assert captured["json"]["extra_env_passthrough"] == "GITEA_*"
     assert captured["json"]["tool_init_overrides"]["shell_path_prepend"] == "/opt/custom/bin"
     assert "TEST_EXECUTION_ENV" not in captured["json"]["execution_env"]

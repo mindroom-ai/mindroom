@@ -20,7 +20,7 @@ from mindroom.constants import (
     subprocess_path_with_prepends,
     workspace_home_identity_env,
 )
-from mindroom.runtime_env_policy import SHELL_NON_INTERACTIVE_ENV_DEFAULTS
+from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV, SHELL_NON_INTERACTIVE_ENV_DEFAULTS
 from mindroom.shell import _bwrap, _seatbelt
 from mindroom.shell.environment import shell_path_prepend_entries
 from mindroom.vendor_telemetry import vendor_telemetry_env_values
@@ -190,15 +190,16 @@ def _sensitive_paths(policy: LocalSandboxPolicy) -> tuple[Path, ...]:
 
 
 def _runtime_secret_files(paths: RuntimePaths) -> tuple[Path, ...]:
-    # Use the primary's credential-file contract, but leave public trust bundles alone. Protect both layers,
-    # even when one shadows the other. The canonical target also blocks reads through its symlink aliases.
+    # Protect both runtime layers, even when one shadows the other, but leave public trust bundles alone.
     names = sorted(secret_path_env_names(paths) - _CA_FILE_ENV - {"NIX_SSL_CERT_FILE"})
-    return tuple(
-        path
-        for layer in (replace(paths, env_file_values={}), replace(paths, process_env={}))
-        for name in names
-        if (path := runtime_env_path(layer, name)) is not None and path.is_file()
-    )
+    files: list[Path] = []
+    for layer in (replace(paths, env_file_values={}), replace(paths, process_env={})):
+        for name in names:
+            if (value := layer.env_value(name)) is not None:
+                path = paths.config_dir / Path(value).expanduser()
+                if (target := path.resolve()).is_file():
+                    files.extend((Path(os.path.normpath(path)), path.parent.resolve() / path.name, target))
+    return tuple(dict.fromkeys(files))
 
 
 def local_sandbox_launch_settings(
@@ -224,8 +225,9 @@ def local_sandbox_launch_settings(
         else:
             shares.append((root.path, root.writable))
     deny = (paths.config_path, paths.env_path, *_runtime_secret_files(paths))
-    if paths.control_state_root is not None:
-        deny = (*deny, paths.control_state_root)
+    for root in (paths.control_state_root, runtime_env_path(paths, SESSION_STORAGE_PATH_ENV)):
+        if root is not None:
+            deny = (*deny, root)
     policy = LocalSandboxPolicy(
         mode=mode,
         network=network,
@@ -329,7 +331,8 @@ def _granted_mounts(
     roots = [(policy.workspace, writable), *policy.shared_roots]
     if policy.workdir_root is not None:
         roots.append((policy.workdir_root, writable))
-    protected = (*hidden, *sensitive, Path("/"), policy.host_home.resolve())
+    # Canonical targets are masked, but a configured credential's symlink must not be writable either.
+    protected = (*hidden, *sensitive, *policy.deny_paths, Path("/"), policy.host_home.resolve())
     mounts: dict[Path, bool] = {}
     for root, write in roots:
         path = root.resolve(strict=True)
