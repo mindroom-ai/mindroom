@@ -83,12 +83,13 @@ Run durable background Python workflows for parallel agent or tool work.
         topic = args["topic"]
         return agent(f"Summarize {topic} and cite sources.")
 
-MindRoom calls synchronously and accepts a text or JSON report. Resume replays Python and reuses saved calls; make writes through `shell()`, `tool()`, or `agent()`, not plain Python. Verify the effects of indeterminate calls before rerunning them.
+MindRoom calls `main(args)` synchronously and accepts a text or JSON report. Resume replays Python and reuses saved calls; make writes through `shell()`, `tool()`, or `agent()`, not plain Python. Verify the effects of indeterminate calls before rerunning them.
 Call workflow_read(action="help") for the full mindroom.workflow SDK reference and available agents/models.
 """
 _WORKFLOW_SDK_GUIDE = """\
 Script authoring (`action="start"`):
 Define `def main(args):` returning the final report (str or JSON); MindRoom calls `main`—do not call it yourself.
+Use 3-6 word titles and saved names of 1-64 characters matching `[a-z0-9][a-z0-9_-]{0,63}`; optionally document saved scripts with the first line of a module docstring and `ARGS = {"arg": "meaning"}`.
 
     from mindroom.workflow import (agent, foreach, parallel, spawn, ask_user, shell, tool, phase, log,
                                    run, send, inbox, state, now, random, PartialFailure)
@@ -128,7 +129,7 @@ _NEEDS_JOBS = "Workflows need background tool jobs. Set background_tool_jobs.ena
 
 _LOG_LINES = 20
 _LOG_LINE_CHARS = 500
-_NODE_RESULT_CHARS = 8192
+_NODE_DETAIL_CHARS = 8192
 _TRUNCATED = "... [truncated]"
 
 _FAILED = frozenset({WorkflowNodeState.FAILED, WorkflowNodeState.INDETERMINATE})
@@ -386,19 +387,17 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         if node is None:
             msg = f"Run {run.run_id} has no call {node_id}."
             raise WorkflowRunStoreError(msg)
-        detail = _node_metadata(node) | {"state": node.state.value, "request": node.request, "links": node.links}
-        if node.error is not None:
-            detail["error"] = node.error
+        detail = _node_metadata(node) | {
+            "state": node.state.value,
+            "request": _node_preview(node.request),
+            "links": node.links,
+        }
+        if (error := node.error) is not None:
+            detail["error"] = error | {"message": _node_preview(error["message"])} if "message" in error else error
         else:
-            # A file-backed result already keeps a JSON prefix in the row; don't read the whole file for inspection.
-            value = node.result
-            text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-            detail["result"] = (
-                text[: _NODE_RESULT_CHARS - len(_TRUNCATED)] + _TRUNCATED
-                if node.result_file is not None or len(text) > _NODE_RESULT_CHARS
-                else value
-            )
-        return json.dumps(detail, ensure_ascii=False)
+            # Use the prefix in the row rather than loading a file-backed result.
+            detail["result"] = _node_preview(node.result, truncated=node.result_file is not None)
+        return json.dumps(detail, indent=2, ensure_ascii=False)
 
     async def _cancel(self, run_id: str) -> str:
         engine, context = _runtime()
@@ -697,8 +696,8 @@ def _preflight(raw: bytes) -> str:
     """Compile without executing, and validate a plain entry point when it is the module's last statement."""
     filename = "<workflow>"
     try:
-        compile(raw, filename, "exec")
         tree = ast.parse(raw, filename=filename)
+        compile(tree, filename, "exec")
     except SyntaxError as exc:
         location = f" on line {exc.lineno}" if exc.lineno is not None else ""
         msg = f"SyntaxError{location}: {exc.msg}"
@@ -927,8 +926,18 @@ def _node_metadata(node: WorkflowNode) -> dict[str, object]:
     }
 
 
-def _clip(text: str, limit: int) -> str:
-    return text if len(text) <= limit else text[: limit - len(_TRUNCATED)] + _TRUNCATED
+def _node_preview(value: object, *, truncated: bool = False) -> object:
+    """Keep small values and null as JSON; return a text preview when the value is too large or incomplete."""
+    if value is None:
+        return None
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    if not truncated and len(text) <= _NODE_DETAIL_CHARS:
+        return value
+    return _clip(text, _NODE_DETAIL_CHARS, truncated=truncated)
+
+
+def _clip(text: str, limit: int, *, truncated: bool = False) -> str:
+    return text[: limit - len(_TRUNCATED)] + _TRUNCATED if truncated or len(text) > limit else text
 
 
 async def _saved(context: ToolRuntimeContext) -> list[dict[str, object]]:

@@ -1705,7 +1705,7 @@ async def test_node_inspection_returns_request_result_and_error(stack: WorkflowS
     await stack.result("@0", "tool", asked, {"phase": "Count"})
     with pytest.raises(NodeFailed, match="The counter failed"):
         await stack.result("@1", "tool", tool_args("counter", "fail"))
-    await stack.result("@2", "tool", tool_args("counter", "text", size=20_000))
+    await stack.result("@2", "tool", tool_args("counter", "text", size=20_000, note="q" * 20_000))
 
     node = partial(stack.call, "workflow_read", action="node", run_id=stack.run_id)
     completed = json.loads(await node(node_id="n1"))
@@ -1721,12 +1721,47 @@ async def test_node_inspection_returns_request_result_and_error(stack: WorkflowS
     assert failed["state"] == failed["error"]["kind"] == "indeterminate"
     assert "The counter failed" in failed["error"]["message"]
     assert failed["request"] == tool_args("counter", "fail")
-    large = json.loads(await node(node_id="n3"))["result"]
-    assert large.startswith("xxx")
-    assert large.endswith("... [truncated]")
-    assert len(large) <= 8_192
+    large = json.loads(await node(node_id="n3"))
+    assert large["result"].startswith("xxx")
+    assert large["request"].startswith('{"toolkit":"counter"')
+    for preview in (large["request"], large["result"]):
+        assert preview.endswith("... [truncated]")
+        assert len(preview) == 8_192
     with pytest.raises(CallFailed, match="has no call n4"):
         await node(node_id="n4")
+
+
+@pytest.mark.asyncio
+async def test_node_inspection_clips_long_error_messages_without_losing_the_kind(stack: WorkflowStack) -> None:
+    """The error kind survives while the owner's inspection gets a bounded message."""
+    await _started(stack)
+    receipt = await stack.submit("@0", "error", {"type": "ValueError", "message": "x" * 20_000})
+
+    result = json.loads(await stack.call("workflow_read", action="node", run_id=stack.run_id, node_id=receipt.id))
+
+    assert result["state"] == "failed"
+    error = result["error"]
+    assert error["kind"] == "error"
+    assert error["message"].startswith("ValueError: xxx")
+    assert error["message"].endswith("... [truncated]")
+    assert len(error["message"]) == 8_192
+
+
+@pytest.mark.asyncio
+async def test_node_inspection_preserves_null_when_there_is_no_inline_preview(stack: WorkflowStack) -> None:
+    """A file-backed result with no stored preview remains null, without opening the file."""
+    await _started(stack)
+    await stack.result("@0", "tool", tool_args("counter", "text", size=3))
+    with stack.store.write_transaction() as connection:
+        connection.execute(
+            "UPDATE workflow_nodes SET result_json = 'null', result_file = 'result.json' WHERE run_id = ? AND seq = 1",
+            (stack.run_id,),
+        )
+
+    text = await stack.call("workflow_read", action="node", run_id=stack.run_id, node_id="n1")
+
+    assert json.loads(text)["result"] is None
+    assert text.startswith('{\n  "id": "n1",')
 
 
 @pytest.mark.usefixtures("enforce_turn_authorization")
@@ -1815,6 +1850,8 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
         )
     )
     assert "workdir=None" in guide
+    assert "[a-z0-9][a-z0-9_-]{0,63}" in guide
+    assert "3-6 word" in guide
     assert "Models: haiku, opus (add an effort as in opus@high)." in guide
     assert "Agents you can run with agent=: helper, roommate." in guide
     assert "elsewhere" not in guide
@@ -1851,7 +1888,7 @@ def test_offered_workflow_description_example_is_valid_python(stack: WorkflowSta
     functions = {function.name: function for function in adapt_toolkit(toolkit, key="workflow").functions}
     description = functions["workflow_write"].description or ""
     start = description.index("    from mindroom.workflow import ")
-    end = description.index("\n\nMindRoom calls", start)
+    end = description.index("\n\nMindRoom calls `main(args)` synchronously and accepts a text or JSON report.", start)
     example = textwrap.dedent(description[start:end])
 
     tree = ast.parse(example)

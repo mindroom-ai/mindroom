@@ -397,7 +397,7 @@ _RETIRED_SLACK_FUNCTIONS: dict[str, str] = {"slack_watch": "triggers_write"}
 # Legacy format: `tool_approval.rules[].match` could gate or allow the old Dynamic Workflows functions
 #   (`run_workflow`, `create_workflow`, `update_workflow`, `get_workflow_run`, `list_workflows`).
 # Last legacy release: v2026.11.590; replacement: unreleased; `dynamic_workflow` now aliases `workflow`, whose
-#   functions are `workflow_read` (`list`, `get`) and `workflow_write` (`start`, `cancel`, `resume`, `save`).
+#   functions are `workflow_read` (`list`, `get`, `node`, `help`) and `workflow_write` (`start`, `cancel`, `resume`, `save`).
 # Handling: When the config authors `dynamic_workflow`, allow replacement functions when already decided by an exact
 #   `match` rule, and otherwise reject `tool_approval.rules` when a retired function is decided by an approval script or
 #   its effective approval decision differs from its replacement function's effective decision.
