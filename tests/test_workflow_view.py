@@ -662,7 +662,9 @@ async def test_run_inside_a_run_gets_no_card_and_shows_as_a_group(
     stack.run_id = outer
     await stack.engine.nest(inner)
     await stack.engine.launch(inner.run_id, stack.context)
-    set_run(stack.store, inner.run_id, state=WorkflowRunState.RUNNING)
+    stack.run_id = inner.run_id
+    assert (await stack.submit("@0", "sleep", {"seconds": 3600})).state == "waiting"
+    stack.run_id = outer
     published = _frames(stack, monkeypatch)
     await stack.views.show(inner.run_id)
     await stack.views.show(outer)
@@ -670,7 +672,8 @@ async def test_run_inside_a_run_gets_no_card_and_shows_as_a_group(
     assert [card["run"] for card in _cards(stack)] == [outer]
     assert [args[2] for args in published] == [outer]
     (group,) = published[0][4].groups
-    assert (group["kind"], group["parent"], group["total"]) == ("workflow", "n1", 0)
+    assert (group["kind"], group["parent"]) == ("workflow", "n1")
+    assert (group["total"], group["done"], group["failed"]) == (1, 0, 0)
 
 
 @pytest.mark.asyncio
