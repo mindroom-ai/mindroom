@@ -4595,7 +4595,7 @@
             }
           ],
           "default": null,
-          "description": "OpenAI API transport; unset keeps automatic model/endpoint selection",
+          "description": "API transport for openai or openrouter; unset selects automatically for openai and uses Chat Completions for openrouter",
           "title": "Api"
         },
         "host": {

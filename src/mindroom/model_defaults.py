@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -86,6 +86,7 @@ class ModelPreset:
     context_window: int | None = None
     reasoning_effort: str | None = None
     display_name: str | None = None
+    api: Literal["responses", "chat_completions"] | None = None
 
     def to_config_dict(self) -> dict[str, int | str | dict[str, str]]:
         """Return the minimal YAML-safe model config mapping."""
@@ -94,6 +95,8 @@ class ModelPreset:
             config["display_name"] = self.display_name
         if self.context_window is not None:
             config["context_window"] = self.context_window
+        if self.api is not None:
+            config["api"] = self.api
         if self.reasoning_effort is not None:
             config["extra_kwargs"] = {"reasoning_effort": self.reasoning_effort}
         return config
@@ -426,7 +429,13 @@ CONFIG_INIT_HELPER_MODELS: Mapping[str, str] = MappingProxyType({"claude_code": 
 
 SAAS_MODEL_PRESETS: Mapping[str, ModelPreset] = MappingProxyType(
     {
-        "default": ModelPreset("openrouter", _OPENROUTER_GEMINI_HYDROGEN, 1_048_576),
+        "default": ModelPreset(
+            "openrouter",
+            _OPENROUTER_OPENAI_SOL,
+            1_050_000,
+            api="responses",
+            reasoning_effort="low",
+        ),
         "astra": ModelPreset("openrouter", _OPENROUTER_OPENAI_GPT, 1_050_000),
         "sol": ModelPreset("openrouter", _OPENROUTER_OPENAI_SOL, 1_050_000),
         "luna": ModelPreset("openrouter", OPENROUTER_OPENAI_LUNA, 1_050_000),

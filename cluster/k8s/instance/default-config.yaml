@@ -3,8 +3,11 @@
 models:
   default:
     provider: openrouter
-    id: google/gemini-4-hydrogen
-    context_window: 1048576
+    id: openai/gpt-6.2-sol
+    context_window: 1050000
+    api: responses
+    extra_kwargs:
+      reasoning_effort: low
   astra:
     provider: openrouter
     id: openai/gpt-6.2-astra
@@ -118,6 +121,7 @@ defaults:
   markdown: true
   compaction:
     enabled: true
+    threshold_tokens: 200000
 voice:
   enabled: true
   stt:

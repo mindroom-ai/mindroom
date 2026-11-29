@@ -27,8 +27,10 @@ from openai.types.responses import ResponseOutputItemAddedEvent, ResponseReasoni
 from pydantic import BaseModel
 from structlog.testing import capture_logs
 
+from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
+from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.error_handling import describe_reply_error
 from mindroom.history.request_size import RequestSizer
 from mindroom.history.summary_call import generate_compaction_summary
@@ -44,6 +46,7 @@ from mindroom.llm.errors import (
 )
 from mindroom.llm.media import Audio, File, Image, Video
 from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE, EXTENDED_PROMPT_CACHE
 from mindroom.llm.provider import (
     DeferredTools,
     ModelRequest,
@@ -60,7 +63,7 @@ from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.native_compaction import native_compaction_route
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers.openai import build as openai_build
-from mindroom.providers.openai.build import ProviderRuntime, build_provider
+from mindroom.providers.openai.build import ProviderRuntime, accepted_extra_kwargs, build_provider
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.chat_wire import ChatStream, ChatWire
 from mindroom.providers.openai.codex_auth import CODEX_BASE_URL
@@ -71,6 +74,7 @@ from mindroom.providers.openai.responses_wire import ResponsesStream
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline.guidance_retry import MALFORMED_FUNCTION_CALL_GUIDANCE
 from mindroom.providers.pipeline.media import ANSWERED_AUDIO_MARKER, FALLBACK_MARKER
+from mindroom.providers.registry import check_extra_kwargs, configured_model
 from mindroom.redaction import redact_sensitive_data
 from mindroom.token_counting.counts import count
 from mindroom.token_counting.requests import MEDIA_ALLOWANCE_TOKENS, RequestParts
@@ -1804,6 +1808,12 @@ async def test_a_starter_placeholder_key_is_a_missing_key(
     [
         ({"provider": "openrouter", "id": "z-ai/glm-5.3"}, _chat_reply(), "OPENROUTER_API_KEY not set", "OpenRouter"),
         (
+            {"provider": "openrouter", "api": "responses", "id": "openai/gpt-6.2-sol"},
+            _responses_reply(),
+            "OPENROUTER_API_KEY not set",
+            "OpenRouter",
+        ),
+        (
             {"provider": "openai", "api": "responses", "id": "gpt-6-astra"},
             _responses_reply(),
             "OPENAI_API_KEY not set",
@@ -1820,7 +1830,7 @@ async def test_a_starter_placeholder_key_is_a_missing_key(
             "Azure",
         ),
     ],
-    ids=["chat", "responses", "azure"],
+    ids=["openrouter-chat", "openrouter-responses", "openai-responses", "azure"],
 )
 async def test_missing_api_key_fails_at_the_first_request(
     tmp_path: Path,
@@ -2192,6 +2202,53 @@ _OPENROUTER_RESPONSES = {
     "api_key": "or-test-key",
     "extra_kwargs": {"base_url": "https://openrouter.ai/api/v1"},
 }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key_source", "effort"),
+    [
+        ("environment", {"extra_kwargs": {"reasoning_effort": "low"}}),
+        ("credentials", {"reasoning": {"levels": ["low", "high"], "default": "low"}}),
+    ],
+    ids=["env-and-effort", "saved-key-and-level"],
+)
+async def test_openrouter_provider_responses_sends_low_effort(
+    tmp_path: Path,
+    key_source: str,
+    effort: dict[str, Any],
+) -> None:
+    model_data = {"provider": "openrouter", "api": "responses", "id": "openai/gpt-6.2-sol", **effort}
+    config = Config.model_validate({"models": {"default": model_data}})
+    key = "test-openrouter-key"
+    runtime = _runtime(tmp_path, OPENROUTER_API_KEY=key) if key_source == "environment" else _runtime(tmp_path)
+    paths = runtime.runtime_paths
+    if key_source == "credentials":
+        get_runtime_shared_credentials_manager(paths).save_credentials("openrouter", {"api_key": key})
+    check_extra_kwargs(config.models["default"], paths)
+    model = configured_model(config, paths, "default")
+    assert accepted_extra_kwargs(model, paths) == accepted_extra_kwargs(ModelConfig(**_OPENROUTER_RESPONSES), paths)
+    sent: list[httpx2.Request] = []
+
+    def respond(request: httpx2.Request) -> httpx.Response:
+        sent.append(request)
+        return encoded_response(_responses_reply(*_text_events("Ready"), _completed()))
+
+    async with httpx2.AsyncClient(transport=httpx2_transport(respond)) as client:
+        adapter = build_provider(model, replace(runtime, http_client=client))
+        assert isinstance(adapter, ResponsesAdapter)
+        assert adapter.capabilities.native_compaction is True
+        assert adapter.capabilities.sticky_replay_recovery is not None
+        assert adapter.capabilities.replay_reset_scope == "OpenRouter:openai/gpt-6.2-sol:https://openrouter.ai/api/v1"
+        assert adapter.capabilities.omitted_media == frozenset({"audio"})
+        assert adapter.capabilities.native_tool_search is False
+        await complete(adapter, ModelRequest(messages=[_user()]))
+
+    assert str(sent[0].url) == "https://openrouter.ai/api/v1/responses"
+    assert sent[0].headers["authorization"] == f"Bearer {key}"
+    body = json.loads(sent[0].content)
+    assert body["store"] is False
+    assert body["reasoning"] == {"effort": "low"}
 
 
 @pytest.mark.parametrize(
@@ -3978,6 +4035,41 @@ def test_openai_routes_pick_responses_only_where_it_is_selected_or_searchable(tm
         build_provider(ModelConfig(provider="openai", id="gpt-4.1", api="responses"), runtime),
         ResponsesAdapter,
     )
+
+
+@pytest.mark.parametrize("api", [None, "chat_completions"])
+def test_openrouter_stays_on_chat_completions_without_responses_opt_in(tmp_path: Path, api: str | None) -> None:
+    runtime = _runtime(tmp_path)
+    model = ModelConfig.model_validate({"provider": "openrouter", "id": "openai/gpt-6.2-sol", "api": api})
+
+    assert isinstance(build_provider(model, runtime), ChatAdapter)
+    assert "models" in accepted_extra_kwargs(model, runtime.runtime_paths)
+
+
+def test_openrouter_claude_cache_breakpoints_are_chat_only(tmp_path: Path) -> None:
+    runtime = _runtime(tmp_path)
+    chat = ModelConfig(provider="openrouter", id="anthropic/claude-sonnet-5.5", api_key="test-openrouter-key")
+    responses = chat.model_copy(update={"api": "responses"})
+
+    assert build_provider(chat, runtime).capabilities.prompt_cache == EXTENDED_PROMPT_CACHE
+    assert build_provider(responses, runtime).capabilities.prompt_cache == ELASTIC_PROMPT_CACHE
+
+
+def test_openrouter_responses_custom_proxy_keeps_generic_responses_capabilities(tmp_path: Path) -> None:
+    model = ModelConfig(
+        provider="openrouter",
+        api="responses",
+        id="openai/gpt-6.2-sol",
+        extra_kwargs={"base_url": "https://proxy.example/v1"},
+    )
+    adapter = build_provider(model, _runtime(tmp_path))
+
+    assert isinstance(adapter, ResponsesAdapter)
+    assert adapter.identity.endpoint == "https://proxy.example/v1"
+    assert adapter.wire.store is None
+    assert not adapter.capabilities.native_compaction
+    assert adapter.capabilities.sticky_replay_recovery is None
+    assert adapter.capabilities.replay_reset_scope is None
 
 
 def test_responses_capabilities_follow_model_and_endpoint(tmp_path: Path) -> None:
