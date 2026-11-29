@@ -695,7 +695,9 @@ async def _save_wait(engine: WorkflowEngine, run: WorkflowRun, epoch: int, node:
     saved = await asyncio.to_thread(engine.store.put_node, node, epoch, dirty_after=True)
     if saved.state is WorkflowNodeState.WAITING:
         await engine.restate(run.run_id)
-    return receipt(await asked(engine, run, saved, epoch))
+    if saved.kind == "ask":
+        saved = await asked(engine, run, saved, epoch)
+    return receipt(saved)
 
 
 async def _save_immediate(
@@ -1113,7 +1115,8 @@ def _nested_interrupted(engine: WorkflowEngine, node: WorkflowNode) -> Outcome |
 
 
 async def _cancel_wait(engine: WorkflowEngine, run: WorkflowRun, node: WorkflowNode, epoch: int) -> None:
-    error = {"kind": "cancelled", "message": _NOT_ANSWERED if node.kind == "ask" else RUN_ENDED}
+    message = _NOT_ANSWERED if node.kind == "ask" else "The run ended before the sleep finished."
+    error = {"kind": "cancelled", "message": message}
     await engine.settle_node(node, epoch, state=WorkflowNodeState.CANCELLED, error=error)
     if node.kind == "ask":
         await close_card(engine, run, node, "cancelled")

@@ -892,10 +892,8 @@ class WorkflowEngine:
         with suppress(SupersededAttemptError, WorkflowRunStoreError):
             outer = self.store.get_run(str(child.parent_run_id))
             key = f"{child.parent_node_key}/{child.run_id}"
-            gen = 1 if (group := self.store.get_node(outer.run_id, key)) is None else group.generation
-            settle = partial(self.store.settle_node, outer.run_id, key, gen, outer.epoch, state=end, error=error)
-            if await asyncio.to_thread(settle) and group is not None:
-                self.wake_node(outer.run_id, f"n{group.seq}")
+            if (group := self.store.get_node(outer.run_id, key)) is not None:
+                await self.settle_node(group, outer.epoch, state=end, error=error)
 
     async def watch_time(self, run_id: str, epoch: int, hours: float) -> None:
         """Save the working time the attempt that began with *epoch* uses, and stop it when none is left."""

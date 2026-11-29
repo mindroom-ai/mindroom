@@ -146,6 +146,15 @@ def test_sdk_refuses_invalid_durations(monkeypatch: pytest.MonkeyPatch, seconds:
         workflow.sleep(seconds)
 
 
+@pytest.mark.parametrize("when", ["not a timestamp", "2030-01-01T00:00:00", datetime.fromisoformat("2030-01-01")])
+def test_sdk_refuses_invalid_absolute_deadlines(monkeypatch: pytest.MonkeyPatch, when: str | datetime) -> None:
+    """Invalid dates fail locally, even before the SDK tries to get its lane or gateway."""
+    monkeypatch.setenv(RUN_ID_ENV, "durable")
+    monkeypatch.setenv(ENTRY_ENV, "workflow")
+    with pytest.raises(workflow.WorkflowError, match="ISO-8601 timestamp with a time zone"):
+        workflow.sleep_until(when)
+
+
 def test_sdk_submits_both_forms_as_sleep_nodes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The SDK sends deterministic requests: a relative duration, or a serialized absolute datetime."""
     source = tmp_path / "workflow.py"
@@ -154,7 +163,8 @@ def test_sdk_submits_both_forms_as_sleep_nodes(tmp_path: Path, monkeypatch: pyte
         "from mindroom.workflow import sleep, sleep_until\n"
         "def main(args):\n"
         "    sleep(0)\n"
-        "    sleep_until(datetime(2020, 1, 1, tzinfo=UTC))\n",
+        "    sleep_until(datetime(2020, 1, 1, tzinfo=UTC))\n"
+        '    sleep_until("2020-01-01T00:00:00Z")\n',
         encoding="utf-8",
     )
     with FakeWorkflowGateway(tmp_path / "capability") as gateway:
@@ -163,6 +173,7 @@ def test_sdk_submits_both_forms_as_sleep_nodes(tmp_path: Path, monkeypatch: pyte
         assert [(node["kind"], node["args"]) for node in gateway.nodes] == [
             ("sleep", {"seconds": 0}),
             ("sleep", {"when": "2020-01-01T00:00:00+00:00"}),
+            ("sleep", {"when": "2020-01-01T00:00:00Z"}),
         ]
 
 
@@ -206,7 +217,10 @@ async def test_only_changed_node_wakes_until_the_attempt_ends(
             with pytest.raises(SupersededAttemptError):
                 await asyncio.wait_for(poll, 2)
         expected = WorkflowNodeState.CANCELLED if end is WorkflowRunState.CANCELLED else WorkflowNodeState.WAITING
-        assert [_saved(stack, key).state for key in ("@0", "@1")] == [expected, expected]
+        saved = [_saved(stack, key) for key in ("@0", "@1")]
+        assert [node.state for node in saved] == [expected, expected]
+        if end is WorkflowRunState.CANCELLED:
+            assert saved[0].error == {"kind": "cancelled", "message": "The run ended before the sleep finished."}
     finally:
         for poll in polls:
             poll.cancel()

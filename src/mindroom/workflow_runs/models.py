@@ -180,16 +180,16 @@ class WorkflowNode:
 
 
 def display_run_status(run: WorkflowRun, nodes: Iterable[WorkflowNode]) -> str:
-    """Show the calls still working or waiting while a run starts its next attempt."""
-    status = run.state
-    if status is not WorkflowRunState.STARTING:
-        return status.value
+    """Show live work across restarts, reserving `waiting` for runs that need a person."""
+    if run.state not in (WorkflowRunState.STARTING, WorkflowRunState.WAITING):
+        return run.state.value
+    status = WorkflowRunState.STARTING if run.state is WorkflowRunState.STARTING else WorkflowRunState.RUNNING
     for node in nodes:
         if node.stale or node.kind == "group":
             continue
-        if node.state is WorkflowNodeState.RUNNING:
+        if run.state is WorkflowRunState.STARTING and node.state is WorkflowNodeState.RUNNING:
             return WorkflowRunState.RUNNING.value
-        if node.state is WorkflowNodeState.WAITING and node.waiting_on != "peer":
+        if node.state is WorkflowNodeState.WAITING and node.waiting_on not in ("peer", "timer"):
             status = WorkflowRunState.WAITING
     return status.value
 

@@ -708,8 +708,19 @@ def sleep(seconds: float) -> None:
 
 
 def sleep_until(when: str | datetime) -> None:
-    """Pause this branch until an aware datetime or an ISO-8601 timestamp with a time zone."""
+    """Pause this branch until an aware datetime or an ISO-8601 timestamp with a time zone.
+
+    Fixed timestamps replay cleanly; moving deadlines like `datetime.now() + ...` are recalculated on replay.
+    """
     _require_durable("sleep_until")
+    msg = "sleep_until() requires an ISO-8601 timestamp with a time zone."
+    try:
+        instant = datetime.fromisoformat(when) if isinstance(when, str) else when
+        aware = isinstance(instant, datetime) and instant.utcoffset() is not None
+    except (ValueError, OverflowError) as exc:
+        raise WorkflowError(msg) from exc
+    if not aware:
+        raise WorkflowError(msg)
     _call("sleep", {"when": when.isoformat() if isinstance(when, datetime) else when})
 
 

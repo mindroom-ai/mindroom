@@ -253,12 +253,13 @@ def test_rows_come_in_the_order_a_person_can_act_on() -> None:
         _node(4, state=WorkflowNodeState.RUNNING),
         _node(5, state=WorkflowNodeState.INDETERMINATE),
         _node(6, state=WorkflowNodeState.WAITING, waiting_on="user"),
-        # A call that waits for another agent's message is no call a person acts on: it comes as a working one.
+        # Non-human waits rank alongside working calls.
         _node(7, state=WorkflowNodeState.WAITING, waiting_on="peer"),
+        _node(8, kind="sleep", state=WorkflowNodeState.WAITING, waiting_on="timer"),
     ]
     _, snapshot = _fitted(nodes)
 
-    assert [node["id"] for node in snapshot["nodes"]] == ["n6", "n5", "n4", "n7", "n3", "n2", "n1"]
+    assert [node["id"] for node in snapshot["nodes"]] == ["n6", "n5", "n4", "n7", "n8", "n3", "n2", "n1"]
     assert snapshot["omitted"] == {
         "queued": 0,
         "running": 0,
@@ -435,13 +436,14 @@ def test_stale_nodes_are_not_in_the_graph() -> None:
     assert meta["counts"]["failed"] == 0
 
 
-def test_starting_display_status_ignores_stale_calls_groups_and_peer_waits() -> None:
-    """Stale calls, group nodes, and peer waits do not change the displayed status."""
+def test_starting_display_status_ignores_stale_calls_groups_and_non_human_waits() -> None:
+    """Stale calls, group nodes, and non-human waits do not change the displayed status."""
     run = replace(_RUN, state=WorkflowRunState.STARTING)
     nodes = (
         _node(1, state=WorkflowNodeState.RUNNING, stale=True),
         _node(2, kind="group", state=WorkflowNodeState.WAITING),
         _node(3, state=WorkflowNodeState.WAITING, waiting_on="peer"),
+        _node(4, kind="sleep", state=WorkflowNodeState.WAITING, waiting_on="timer"),
     )
     assert display_run_status(run, iter(nodes)) == "starting"
 
