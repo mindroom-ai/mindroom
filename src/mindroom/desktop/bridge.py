@@ -21,6 +21,7 @@ from mindroom.desktop.accessibility import (
 )
 from mindroom.desktop.command_journal import DesktopCommandJournal, controller_journal_key
 from mindroom.desktop.command_parameters import (
+    optional_bool_parameter,
     reject_unexpected_parameters,
     required_object_parameter,
     required_str_parameter,
@@ -50,6 +51,7 @@ from mindroom.desktop.protocol import (
     DesktopObservationMode,
     DesktopProtocolError,
     DesktopResponse,
+    desktop_full_state,
     desktop_observation_mode,
     desktop_settle_ms,
     event_content,
@@ -89,6 +91,10 @@ _MAX_FUTURE_SKEW_MS = 30_000
 _EFFECTFUL_SHELL_ACTIONS = frozenset({"run_shell", "kill_shell"})
 _STOP_DELIVERY_TIMEOUT_SECONDS = 2.0
 _MAX_ERROR_CHARS = 2_048
+_READ_STATE_PARAMETERS: dict[str, frozenset[str]] = {
+    "get_app_state": frozenset({"app", "full_state"}),
+    "screenshot": frozenset({"app"}),
+}
 _OMITTED_STATE_WARNING = "Desktop state exceeded the inline reply size limit and was omitted."
 
 
@@ -736,6 +742,11 @@ class DesktopBridge:
             supplied="settle_ms" in command.parameters,
             mode=mode,
         )
+        desktop_full_state(
+            command.action,
+            command.parameters.get("full_state", False),
+            supplied="full_state" in command.parameters,
+        )
         if settle_ms > 0 and command.expires_at_ms - round(self.clock() * 1000) <= settle_ms:
             msg = "Desktop settle_ms exceeds the remaining command lifetime."
             raise DesktopProtocolError(msg)
@@ -1130,8 +1141,9 @@ class DesktopBridge:
                 {"action": command.action, "action_completed": True},
                 follow_up_app=app_id,
             )
-        if command.action in {"get_app_state", "screenshot"}:
-            reject_unexpected_parameters(parameters, allowed=frozenset({"app"}))
+        if command.action in _READ_STATE_PARAMETERS:
+            reject_unexpected_parameters(parameters, allowed=_READ_STATE_PARAMETERS[command.action])
+            optional_bool_parameter(parameters, "full_state")
             state = await asyncio.to_thread(
                 provider.get_app_state,
                 required_str_parameter(parameters, "app"),
@@ -1358,12 +1370,26 @@ class DesktopBridge:
                 return success_response(command, result=result, screenshot=screenshot)
             return self._bounded_fallback_response(command, result, screenshot=screenshot)
 
+        full_state = command.action == "get_app_state" and optional_bool_parameter(command.parameters, "full_state")
+        previous = (
+            None
+            if mode == "screenshot" or full_state
+            else self._observations.previous_state(
+                observed_state.app_id,
+                command=command,
+                controller_key=controller_key,
+            )
+        )
+        if previous is not None and previous.state_id == observed_state.state_id:
+            previous = None
+
         fitted = self._fit_observed_state(
             command,
             result,
             observed_state=observed_state,
             mode=mode,
             screenshot=screenshot,
+            previous=previous,
         )
         if fitted is None:
             return self._bounded_fallback_response(command, result, screenshot=screenshot)
@@ -1385,6 +1411,7 @@ class DesktopBridge:
         observed_state: AccessibilityState,
         mode: DesktopObservationMode,
         screenshot: EncryptedDesktopMedia | None,
+        previous: AccessibilityState | None = None,
     ) -> tuple[AccessibilityState, dict[str, object]] | None:
         if mode == "screenshot":
             candidate = {**result, "state": observed_state.to_result(include_elements=False)}
@@ -1393,6 +1420,11 @@ class DesktopBridge:
                 if fits_inline(command, candidate, screenshot=screenshot)
                 else None
             )
+
+        if previous is not None and not observed_state.truncated:
+            diff_candidate = {**result, "state": observed_state.to_result(previous=previous)}
+            if fits_inline(command, diff_candidate, screenshot=screenshot):
+                return observed_state, diff_candidate
 
         full_candidate = {**result, "state": observed_state.to_result()}
         if fits_inline(command, full_candidate, screenshot=screenshot):
