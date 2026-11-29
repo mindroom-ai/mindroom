@@ -145,6 +145,23 @@ _INTERACTIVE_ROLES = frozenset(
         "AXTextField",
     },
 )
+_CLICKABLE_ROLES = frozenset(
+    {
+        "AXButton",
+        "AXCell",
+        "AXCheckBox",
+        "AXDisclosureTriangle",
+        "AXLink",
+        "AXMenuBarItem",
+        "AXMenuButton",
+        "AXMenuItem",
+        "AXPopUpButton",
+        "AXRadioButton",
+        "AXRow",
+        "AXSwitch",
+        "AXTab",
+    },
+)
 
 
 class _UnsetType:
@@ -402,8 +419,8 @@ class AccessibilityBackend(Protocol):
         """Validate a fresh state and return one indexed element plus its process and window target."""
         ...
 
-    def click_element(self, app_id: str, state_id: str, element_index: int) -> None:
-        """Invoke the semantic press action on one element."""
+    def click_element(self, app_id: str, state_id: str, element_index: int) -> ElementActionTarget | None:
+        """Invoke AXPress on one element, or return a validated target for safe center-click fallback."""
         ...
 
     def prepare_typing(self, app_id: str, state_id: str, element_index: int) -> KeyboardTarget:
@@ -751,9 +768,45 @@ class MacAccessibilityBackend:
         process_id = None if current.application is None else int(current.application.processIdentifier())
         return ElementActionTarget(element, process_id, window_id=current.window_id, window=current.public.window)
 
-    def click_element(self, app_id: str, state_id: str, element_index: int) -> None:
-        """Perform AXPress only when the fresh element advertises it."""
-        self.perform_action(app_id, state_id, element_index, self._services.kAXPressAction)
+    def click_element(self, app_id: str, state_id: str, element_index: int) -> ElementActionTarget | None:
+        """Perform AXPress when supported, else return a validated target for safe background center-click."""
+        current, current_index = self._current_action_state(app_id, state_id, element_index)
+        reference = self._validate_element_index(current, current_index)
+        self._require_element_enabled(current, current_index)
+        element = current.public.elements[current_index]
+        if _is_secure_text_element(element):
+            msg = "Secure text fields cannot be read or changed through the desktop bridge."
+            raise AccessibilityError(msg)
+        press_action = self._services.kAXPressAction
+        if press_action in element.actions:
+            error = self._services.AXUIElementPerformAction(reference, press_action)
+            if error == self._services.kAXErrorSuccess:
+                return None
+            unsupported_errors = {
+                getattr(self._services, "kAXErrorActionUnsupported", -25206),
+                getattr(self._services, "kAXErrorNotImplemented", -25208),
+            }
+            if error not in unsupported_errors:
+                msg = f"macOS accessibility action returned error {error}; the outcome is unknown."
+                raise AccessibilityActionOutcomeUnknownError(msg)
+        return self._click_fallback_target(current, current_index, element_index, press_action)
+
+    def _click_fallback_target(
+        self,
+        current: _StoredMacState,
+        current_index: int,
+        element_index: int,
+        press_action: str,
+    ) -> ElementActionTarget:
+        element = current.public.elements[current_index]
+        if not _is_clickable_fallback_element(element):
+            msg = f"Accessibility element {element_index} does not advertise action {press_action!r}."
+            raise AccessibilityError(msg)
+        if element.bounds is None or not _rect_inside(element.bounds, current.public.window):
+            msg = f"Accessibility element {element_index} has no clickable bounds inside the allowed app window."
+            raise AccessibilityError(msg)
+        process_id = None if current.application is None else int(current.application.processIdentifier())
+        return ElementActionTarget(element, process_id, window=current.public.window, window_id=current.window_id)
 
     def prepare_typing(self, app_id: str, state_id: str, element_index: int) -> KeyboardTarget:
         """Focus one exact nonsecure text field without raising the app and return a per-chunk guard."""
@@ -1430,9 +1483,10 @@ class ScreenshotOnlyAccessibilityBackend:
         msg = f"Accessibility elements are unavailable; element index {element_index} cannot be used."
         raise AccessibilityError(msg)
 
-    def click_element(self, app_id: str, state_id: str, element_index: int) -> None:
+    def click_element(self, app_id: str, state_id: str, element_index: int) -> ElementActionTarget | None:
         """Reject semantic clicking on a screenshot-only backend."""
         self.element_for_action(app_id, state_id, element_index)
+        return None
 
     def prepare_typing(self, app_id: str, state_id: str, element_index: int) -> KeyboardTarget:  # noqa: ARG002
         """Reject element typing when the platform cannot verify exact AX focus."""
@@ -1730,6 +1784,27 @@ def _bounded_value(value: object) -> str | int | float | bool | None:
     if isinstance(value, float) and math.isfinite(value):
         return value
     return None
+
+
+def _is_secure_text_element(element: AccessibilityElement) -> bool:
+    return element.role == "AXSecureTextField" or element.subrole == "AXSecureTextField"
+
+
+def _is_clickable_fallback_element(element: AccessibilityElement) -> bool:
+    return not _is_secure_text_element(element) and (
+        element.role in _CLICKABLE_ROLES or _has_interactive_action(element.actions)
+    )
+
+
+def _rect_inside(rect: DesktopRect, container: DesktopRect) -> bool:
+    return (
+        rect.width > 0
+        and rect.height > 0
+        and rect.x >= container.x
+        and rect.y >= container.y
+        and rect.x + rect.width <= container.x + container.width
+        and rect.y + rect.height <= container.y + container.height
+    )
 
 
 def _rect_center_inside(rect: DesktopRect, container: DesktopRect) -> bool:

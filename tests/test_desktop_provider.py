@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import io
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, ClassVar
 
 import pytest
 from PIL import Image
 
+from mindroom.desktop import macos_input
 from mindroom.desktop.accessibility import (
     AccessibilityActionOutcomeUnknownError,
     AccessibilityCapture,
@@ -199,6 +200,11 @@ class FakeAccessibilityBackend:
             actions=(),
         )
         return ElementActionTarget(element, self.process_id, window_id=self.window_id, window=self.window)
+
+    def click_element(self, app_id: str, state_id: str, element_index: int) -> ElementActionTarget | None:
+        """Record semantic click and return ``None`` unless overridden."""
+        self.calls.append(("click_element", (app_id, state_id, element_index)))
+        return None
 
     def prepare_keyboard(
         self,
@@ -1115,3 +1121,62 @@ def test_provider_forwards_include_elements_and_allow_window_fallback() -> None:
         ("keyboard", True),
         ("keyboard", True),
     ]
+
+
+def test_click_element_center_click_fallback_uses_background_pid_pipeline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When AXPress is absent, click_element clicks the validated element center via background PID events."""
+    provider, _, accessibility = _provider()
+    quartz = _install_occluded_background_quartz(monkeypatch, accessibility.window)
+    state = quartz.state
+
+    button = AccessibilityElement(
+        index=1,
+        depth=1,
+        parent_index=0,
+        role="AXButton",
+        subrole=None,
+        name="Submit",
+        value=None,
+        enabled=True,
+        settable=False,
+        bounds=DesktopRect(150, 120, 80, 40),
+        actions=(),
+    )
+    fallback_target = ElementActionTarget(button, 42, window=accessibility.window, window_id=3)
+    monkeypatch.setattr(accessibility, "click_element", lambda _app, _sid, _idx: fallback_target)
+
+    bg_calls: list[tuple[int, int, int, str, int, int]] = []
+    real_click_bg = macos_input.click_background
+
+    def spy_click_bg(pid: int, x: int, y: int, **kwargs: object) -> None:
+        bg_calls.append((pid, x, y, str(kwargs["button"]), int(kwargs["count"]), int(kwargs["window_id"])))
+        real_click_bg(pid, x, y, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("mindroom.desktop.macos_input.click_background", spy_click_bg)
+
+    provider.click_element(app_id="com.example.Editor", state_id="state-1", element_index=1)
+
+    assert bg_calls == [(42, 190, 140, "left", 1, 3)]
+    assert state.hid_posted == []
+    assert state.pid_posted != []
+
+    # When AXPress succeeds (backend returns None), zero pointer clicks are posted.
+    bg_calls.clear()
+    state.pid_posted.clear()
+    monkeypatch.setattr(accessibility, "click_element", lambda _app, _sid, _idx: None)
+    provider.click_element(app_id="com.example.Editor", state_id="state-1", element_index=1)
+    assert bg_calls == []
+    assert state.pid_posted == []
+
+    # Bounds outside the validated window are rejected safely before posting input.
+    outside = replace(button, bounds=DesktopRect(850, 120, 80, 40))
+    monkeypatch.setattr(
+        accessibility,
+        "click_element",
+        lambda _app, _sid, _idx: ElementActionTarget(outside, 42, window=accessibility.window, window_id=3),
+    )
+    with pytest.raises(DesktopProviderError, match="no clickable bounds"):
+        provider.click_element(app_id="com.example.Editor", state_id="state-1", element_index=1)
+    assert bg_calls == []

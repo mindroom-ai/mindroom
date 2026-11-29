@@ -1605,3 +1605,134 @@ def test_mac_get_app_state_root_ref_scopes_subtree_and_preserves_fresh_indices(
             root_state_id=first.state_id,
             root_element_index=sidebar.index,
         )
+
+
+@pytest.mark.parametrize(
+    ("role", "actions"),
+    [
+        ("AXButton", ()),
+        ("AXLink", ()),
+        ("AXMenuItem", ()),
+        ("AXTab", ()),
+        ("AXCell", ()),
+        ("AXRow", ()),
+        ("AXGroup", ("AXShowMenu",)),
+    ],
+)
+def test_mac_click_element_returns_center_click_fallback_when_axpress_absent(
+    monkeypatch: pytest.MonkeyPatch,
+    role: str,
+    actions: tuple[str, ...],
+) -> None:
+    """Enabled clickable elements inside the window return a validated fallback target when AXPress is absent."""
+    backend, services, _ = _fake_mac_backend()
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    monkeypatch.setattr("mindroom.desktop.macos_skylight.ax_window_id", lambda _ref: 321)
+    services.attributes["window-1"]["children"] = UserList(["web-target"])
+    services.attributes["web-target"] = {
+        "role": role,
+        "title": "Submit",
+        "enabled": True,
+        "position": SimpleNamespace(x=100, y=120),
+        "size": SimpleNamespace(width=80, height=40),
+    }
+    services.actions["web-target"] = UserList(actions)
+    state = backend.get_app_state("com.example.Editor")
+    target_el = next(el for el in state.elements if el.name == "Submit")
+
+    fallback = backend.click_element(state.app_id, state.state_id, target_el.index)
+
+    assert fallback == ElementActionTarget(target_el, 42, window=state.window, window_id=321)
+    assert services.performed_actions == []
+
+
+def test_mac_click_element_handles_pre_action_unsupported_vs_indeterminate_axpress_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only pre-action unsupported AXPress errors fall back; indeterminate errors still raise unknown outcome."""
+    backend, services, _ = _fake_mac_backend()
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    monkeypatch.setattr("mindroom.desktop.macos_skylight.ax_window_id", lambda _ref: 321)
+    services.attributes["button"].update(
+        position=SimpleNamespace(x=100, y=120),
+        size=SimpleNamespace(width=80, height=40),
+    )
+    state = backend.get_app_state("com.example.Editor")
+    button = next(el for el in state.elements if el.name == "Save")
+
+    # Successful AXPress returns None without fallback.
+    assert backend.click_element(state.app_id, state.state_id, button.index) is None
+
+    # Pre-action kAXErrorActionUnsupported (-25206) and kAXErrorNotImplemented (-25208) return fallback target.
+    for code in (-25206, -25208):
+        monkeypatch.setattr(services, "AXUIElementPerformAction", lambda _ref, _action, c=code: c)
+        fallback = backend.click_element(state.app_id, state.state_id, button.index)
+        assert fallback == ElementActionTarget(button, 42, window=state.window, window_id=321)
+
+    # Indeterminate AX error (e.g. kAXErrorCannotComplete = -25204) must NOT fall back.
+    monkeypatch.setattr(services, "AXUIElementPerformAction", lambda _ref, _action: -25204)
+    with pytest.raises(AccessibilityActionOutcomeUnknownError, match="outcome is unknown"):
+        backend.click_element(state.app_id, state.state_id, button.index)
+
+
+def test_mac_click_element_fallback_rejects_disabled_secure_passive_out_of_bounds_and_stale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Center-click fallback preserves secure-field suppression, bounds containment, enabled checks, and staleness."""
+    backend, services, _ = _fake_mac_backend()
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    services.attributes["window-1"]["children"] = UserList(
+        ["disabled-btn", "password", "passive-text", "no-bounds-btn", "clipped-btn", "stale-btn"],
+    )
+    services.attributes["disabled-btn"] = {
+        "role": "AXButton",
+        "title": "Disabled",
+        "enabled": False,
+        "position": SimpleNamespace(x=100, y=100),
+        "size": SimpleNamespace(width=60, height=30),
+    }
+    services.attributes["password"].update(
+        position=SimpleNamespace(x=100, y=150),
+        size=SimpleNamespace(width=120, height=30),
+    )
+    services.actions["password"] = UserList(["AXPress"])
+    services.attributes["passive-text"] = {
+        "role": "AXStaticText",
+        "title": "Heading",
+        "enabled": True,
+        "position": SimpleNamespace(x=100, y=200),
+        "size": SimpleNamespace(width=120, height=20),
+    }
+    services.actions["passive-text"] = UserList(["AXShowAlternateUI"])
+    services.attributes["no-bounds-btn"] = {"role": "AXButton", "title": "NoBounds", "enabled": True}
+    services.attributes["clipped-btn"] = {
+        "role": "AXButton",
+        "title": "Clipped",
+        "enabled": True,
+        "position": SimpleNamespace(x=780, y=100),
+        "size": SimpleNamespace(width=80, height=30),
+    }
+    services.attributes["stale-btn"] = {
+        "role": "AXButton",
+        "title": "Stale",
+        "enabled": True,
+        "position": SimpleNamespace(x=100, y=260),
+        "size": SimpleNamespace(width=80, height=30),
+    }
+    state = backend.get_app_state("com.example.Editor")
+    by_name = {el.name: el for el in state.elements}
+
+    with pytest.raises(AccessibilityError, match="disabled"):
+        backend.click_element(state.app_id, state.state_id, by_name["Disabled"].index)
+    with pytest.raises(AccessibilityError, match="Secure text fields"):
+        backend.click_element(state.app_id, state.state_id, by_name["Password"].index)
+    with pytest.raises(AccessibilityError, match="does not advertise action"):
+        backend.click_element(state.app_id, state.state_id, by_name["Heading"].index)
+    with pytest.raises(AccessibilityError, match="no clickable bounds"):
+        backend.click_element(state.app_id, state.state_id, by_name["NoBounds"].index)
+    with pytest.raises(AccessibilityError, match="no clickable bounds"):
+        backend.click_element(state.app_id, state.state_id, by_name["Clipped"].index)
+
+    services.attributes["stale-btn"]["title"] = "Changed"
+    with pytest.raises(AccessibilityError, match="target element changed"):
+        backend.click_element(state.app_id, state.state_id, by_name["Stale"].index)
