@@ -523,3 +523,5 @@ _.poll_script_checks_once  # Public single-batch poll method exercised by direct
 __getattr__  # PEP 562 lazy __version__ lookup (src/mindroom/__init__.py)
 __dir__  # PEP 562 module dir() listing for lazy __version__ (src/mindroom/__init__.py)
 _.daemon_threads  # Read by socketserver.ThreadingMixIn (src/mindroom/shell/_bwrap.py)
+_._validate_result_mode  # Pydantic model validator (src/mindroom/agent_cli/protocol.py)
+_.error_kind  # Agent CLI protocol receipt field serialized on the wire (src/mindroom/agent_cli/protocol.py)

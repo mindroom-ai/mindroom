@@ -22,7 +22,8 @@ from mindroom.llm.events import ReportedCall
 from mindroom.llm.runs import RunRequirement
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
-from mindroom.tool_system.invocation import execute_tool_call
+from mindroom.tool_system.invocation import execute_tool_call, model_tool_outcome, run_tool_call
+from mindroom.tool_system.progress import structured_result_requested
 from mindroom.tool_system.runtime_context import note_call_refusal, tool_runtime_context
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, validate_tool_arguments
 from mindroom.tool_system.tool_function import (
@@ -42,7 +43,7 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import RunRecord
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
-    from mindroom.tool_system.invocation import ToolMiddleware
+    from mindroom.tool_system.invocation import CallResult, ToolMiddleware
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolkitClose, ToolValue
 
@@ -107,6 +108,7 @@ class AgentToolCallStep:
     call: ReportedCall
     saved_output: dict[str, object] | None = None
     counts_as_tool_failure: bool = True
+    structured: CallResult | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -511,6 +513,16 @@ def _admit_call(
     return None
 
 
+def structured_result_preview(text: str) -> str:
+    """Bound only the trace's UTF-8 text, not the structured result going back to the caller."""
+    limit = 4096
+    prefix = text[:limit].encode("utf-8", errors="replace")
+    if len(text) <= limit and len(prefix) <= limit:
+        return prefix.decode()
+    marker = "\n[Tool result preview truncated]"
+    return prefix[: limit - len(marker)].decode(errors="ignore") + marker
+
+
 async def _execute_agent_tool_call(
     binding: PreparedAgentToolBinding,
     call_id: str,
@@ -549,12 +561,14 @@ async def _execute_agent_tool_call(
         with tool_runtime_context(catalog.runtime_context):
             async with owned_sync_tool_completion(JOB_CALL_EXECUTOR if job_owns_execution() else None):
                 with cli_dispatch_scope():
-                    outcome = await execute_tool_call(
-                        function,
-                        arguments,
-                        catalog.run.call_context(call_id),
-                        middleware=catalog.middleware,
-                    )
+                    context = catalog.run.call_context(call_id)
+                    structured = None
+                    if structured_result_requested():
+                        structured = await run_tool_call(function, arguments, context, middleware=catalog.middleware)
+                        outcome = model_tool_outcome(function, structured)
+                        outcome = replace(outcome, content=structured_result_preview(outcome.content))
+                    else:
+                        outcome = await execute_tool_call(function, arguments, context, middleware=catalog.middleware)
         if outcome.images or outcome.audios or outcome.videos or outcome.files:
             yield AgentToolCallMedia(outcome)
         kind = "continuation_required" if outcome.stop_after_call else "completed"
@@ -564,6 +578,7 @@ async def _execute_agent_tool_call(
             replace(call, result=outcome.content, is_error=outcome.is_error),
             outcome.saved_output,
             outcome.counts_as_tool_failure,
+            structured,
         )
 
 
@@ -579,4 +594,5 @@ __all__ = [
     "cli_dispatch_scope",
     "execute_agent_shell_call",
     "execute_agent_tool_call",
+    "structured_result_preview",
 ]

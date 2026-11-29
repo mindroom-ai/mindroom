@@ -244,6 +244,7 @@ depends_on = [
     "mindroom.agent_cli.shell_contract",
 ]
 visibility = [
+    "mindroom.agent_cli.workflow_bridge",
     "mindroom.agent_cli.main",
 ]
 
@@ -329,6 +330,7 @@ visibility = [
 from = ["mindroom.agent_cli.json_io"]
 expose = [
     "MAX_ENVELOPE_BYTES",
+    "MAX_RAW_RESULT_BYTES",
     "canonical_json",
     "read_json",
 ]
@@ -360,6 +362,7 @@ expose = [
 [[modules]]
 path = "mindroom.agent_cli.main"
 depends_on = [
+    "mindroom.agent_cli.ptc_runner",
     "mindroom.agent_cli.client",
     "mindroom.agent_cli.json_io",
     "mindroom.script_runs.launch_contract",
@@ -465,6 +468,8 @@ depends_on = [
     "mindroom.llm",
     "mindroom.tool_system.tool_function",
     "mindroom.tool_system.invocation",
+    "mindroom.tool_system.progress",
+    "mindroom.tool_system.worker_proxy_client",
     "mindroom.background_tasks",
 ]
 visibility = [
@@ -3531,7 +3536,21 @@ depends_on = [
 # The workflow SDK runs inside script processes too, under the same rule.
 [[modules]]
 path = "mindroom.workflow"
-depends_on = ["mindroom.script_runs.transport"]
+depends_on = [
+    "mindroom.agent_cli.workflow_bridge",
+    "mindroom.script_runs.launch_contract",
+    "mindroom.script_runs.transport",
+]
+
+[[modules]]
+path = "mindroom.agent_cli.workflow_bridge"
+depends_on = ["mindroom.agent_cli.client"]
+visibility = ["mindroom.workflow"]
+
+[[modules]]
+path = "mindroom.agent_cli.ptc_runner"
+depends_on = ["mindroom.workflow"]
+visibility = ["mindroom.agent_cli.main"]
 
 [[modules]]
 path = "mindroom.script_runs.supervised"
@@ -8704,6 +8723,8 @@ depends_on = ["mindroom.agent_cli.shell_contract", "mindroom.constants", "mindro
 path = "mindroom.tool_system.progress"
 depends_on = ["mindroom.redaction"]
 visibility = [
+    "mindroom.agent_cli.turn",
+    "mindroom.tool_system.agent_tool_calls",
     "mindroom.agent_loop",
     "mindroom.delegation.activity",
     "mindroom.delegation.lifecycle",
@@ -8883,6 +8904,7 @@ depends_on = [
     "mindroom.runtime_env_policy",
 ]
 visibility = [
+    "mindroom.agent_cli.turn",
     "mindroom.mcp_gateway.tools",
     "mindroom.tool_system.sandbox_proxy",
     "mindroom.tool_system.worker_media",
@@ -13403,6 +13425,7 @@ depends_on = [
     "mindroom.tool_system.tool_hooks",
     "mindroom.llm",
     "mindroom.tool_system.invocation",
+    "mindroom.tool_system.progress",
     "mindroom.tool_system.tool_function",
     "mindroom.workers.named",
 ]
@@ -13420,6 +13443,7 @@ expose = [
     "execute_agent_tool_call",
     "execute_agent_shell_call",
     "cli_dispatch_active",
+    "structured_result_preview",
 ]
 
 [[modules]]

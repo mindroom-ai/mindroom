@@ -1,7 +1,8 @@
-"""The workflow SDK: what a workflow script imports, running in the script's own process.
+"""Python SDK for durable workflows and inline tool calls.
 
-Standard library only, plus the shared script gateway transport.
-MindRoom calls `main(args)`; every SDK call inside it is one saved node of the run.
+Standard library only, plus the shared script gateway and agent CLI transports.
+In a durable workflow, MindRoom calls `main(args)` and saves the run's nodes.
+In `mindroom-agent python`, tool calls use the current shell window and are not saved as workflow nodes.
 """
 
 from __future__ import annotations
@@ -12,17 +13,20 @@ import functools
 import hashlib
 import json
 import math
+import os
 import sys
 import threading
 import time
 import traceback
 import types
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Self, cast
 
+from mindroom.script_runs.launch_contract import RUN_ID_ENV
 from mindroom.script_runs.transport import (
     GatewayDecodeError,
     GatewayHTTPError,
@@ -33,6 +37,8 @@ from mindroom.script_runs.transport import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
+    from mindroom.agent_cli.workflow_bridge import CliBackend
+
 __all__ = [
     "AgentError",
     "PartialFailure",
@@ -42,8 +48,10 @@ __all__ = [
     "WorkflowError",
     "agent",
     "ask_user",
+    "describe_tool",
     "foreach",
     "inbox",
+    "list_tools",
     "log",
     "now",
     "parallel",
@@ -51,6 +59,7 @@ __all__ = [
     "random",
     "run",
     "run_workflow",
+    "search_tools",
     "send",
     "shell",
     "spawn",
@@ -58,6 +67,7 @@ __all__ = [
     "tool",
 ]
 
+_CLI_TOKEN_ENV = "MINDROOM_AGENT_CLI_TOKEN"  # noqa: S105 - environment variable name
 _NODE_WAIT_SECONDS = 25
 _HTTP_TIMEOUT_SECONDS = 40.0
 _RETRY_SECONDS = 1.0
@@ -101,7 +111,7 @@ class AgentError(WorkflowError):
 
 
 class ToolError(WorkflowError):
-    """kind: failed | denied | indeterminate (the call may have run; check its effect, then resume with rerun=[...])."""
+    """kind: failed | denied | cancelled | unavailable | indeterminate (the call may have run; check its effect)."""
 
 
 class PartialFailure(WorkflowError):  # noqa: N818 - the name the workflow's author catches.
@@ -156,7 +166,19 @@ _local = _Local()
 _lanes_cond = threading.Condition()
 
 
-def _current_lane() -> _Lane:
+def _durable_mode() -> bool:
+    return bool(os.environ.get(RUN_ID_ENV) or _local.lane is not None or _local.loading)
+
+
+def _require_durable(function: str) -> None:
+    if not _durable_mode() and os.environ.get(_CLI_TOKEN_ENV):
+        msg = f"{function}() is only available inside durable workflows (use the workflow tool)."
+        raise WorkflowError(msg)
+
+
+def _current_lane(function: str | None = None) -> _Lane:
+    if function is not None:
+        _require_durable(function)
     lane = _local.lane
     if lane is None:
         on_main_thread = _local.loading or threading.current_thread() is threading.main_thread()
@@ -349,7 +371,7 @@ def agent(
     `dedicated_worker`, `resource_profile`, `sandbox`, `mount_dir`, and `mount_read_only` match run_subagent.
     Raises AgentError when the turn fails, is cancelled, is denied, or times out after `timeout` seconds.
     """
-    _current_lane()
+    _current_lane("agent")
     given = _agent_options("agent", locals(), unknown, extra=frozenset({"name", "schema", "timeout"}))
     call = {"prompt": str(prompt), **given}
     if schema is None:
@@ -446,7 +468,7 @@ def spawn(
     **unknown: object,
 ) -> Session:
     """Create an agent that keeps its conversation; takes the options of agent() except prompt, schema and timeout."""
-    _current_lane()
+    _current_lane("spawn")
     given = _agent_options("spawn", locals(), unknown)
     label, key = str(name), _next_key()
     _call("session", {"name": label, **given}, key=key, name=label)
@@ -460,17 +482,26 @@ def foreach(items: Iterable[object], fn: Callable[..., object], *, max_concurren
     Finished items are remembered by value, so adding or reordering items on resume reuses them.
     Items that are not JSON values are remembered by position.
     """
-    _current_lane()
+    durable = _durable_mode()
+    if durable:
+        _current_lane()
+    elif not callable(fn):
+        msg = "foreach() takes a callable as its second argument."
+        raise WorkflowError(msg)
     values = list(items)
+    calls = [functools.partial(fn, item) for item in values]
+    if not durable:
+        return _inline_fan_out(calls, values, max_concurrent)
     seen: dict[str, int] = {}
     names = [_item_key(item, position, seen) for position, item in enumerate(values)]
-    calls = [functools.partial(fn, item) for item in values]
     return _fan_out("foreach", calls, names, values, max_concurrent)
 
 
 def parallel(fns: Iterable[Callable[[], object]], *, max_concurrent: int | None = None) -> list[object]:
     """Call every zero-argument function in parallel and return the results in order; raises PartialFailure like foreach."""
-    _current_lane()
+    durable = _durable_mode()
+    if durable:
+        _current_lane()
     calls = list(fns)
     if not all(callable(call) for call in calls):
         raise WorkflowError(_NOT_FUNCTIONS)
@@ -481,6 +512,8 @@ def parallel(fns: Iterable[Callable[[], object]], *, max_concurrent: int | None 
         same = captured.setdefault((getattr(call, "__code__", None), *map(id, cells), None, *map(id, bound)), call)
         if cells and same is not call:
             raise WorkflowError(_SAME_LOOP_VARIABLE)
+    if not durable:
+        return _inline_fan_out(calls, None, max_concurrent)
     return _fan_out("parallel", calls, [f"p{position}" for position in range(len(calls))], None, max_concurrent)
 
 
@@ -498,6 +531,33 @@ def _item_key(item: object, position: int, seen: dict[str, int]) -> str:
     return name if count == 1 else f"{name}#{count}"
 
 
+def _validate_concurrency(max_concurrent: int | None) -> None:
+    if max_concurrent is not None and (type(max_concurrent) is not int or max_concurrent < 1):
+        raise WorkflowError(_BAD_LIMIT)
+
+
+def _inline_fan_out(
+    calls: Sequence[Callable[[], object]],
+    items: list[object] | None,
+    max_concurrent: int | None,
+) -> list[object]:
+    _validate_concurrency(max_concurrent)
+    if not calls:
+        return []
+    results: list[object] = [None] * len(calls)
+    errors: dict[int, BaseException] = {}
+    with ThreadPoolExecutor(max_workers=min(len(calls), max_concurrent or 16, 32)) as pool:
+        futures = [pool.submit(call) for call in calls]
+        for position, future in enumerate(futures):
+            try:
+                results[position] = future.result()
+            except Exception as exc:
+                errors[position] = exc
+    if errors:
+        raise PartialFailure(results, errors, items)
+    return results
+
+
 def _fan_out(
     op: str,
     calls: Sequence[Callable[[], object]],
@@ -511,8 +571,7 @@ def _fan_out(
     ends before a failure is raised, as one PartialFailure. An attempt that MindRoom told to exit, as it does when
     the run was cancelled or moved on, is no failure of an item: it stops the fan-out and leaves it as it is.
     """
-    if max_concurrent is not None and (type(max_concurrent) is not int or max_concurrent < 1):
-        raise WorkflowError(_BAD_LIMIT)
+    _validate_concurrency(max_concurrent)
     lane, key = _current_lane(), _next_key()
     members = [f"{lane.path}/{key.rpartition('@')[2]}:{name}" for name in names]
     positional = items is not None and any(name.startswith("p") for name in names)
@@ -621,6 +680,7 @@ def ask_user(question: str, options: list[str] | None = None) -> str:
     `options` is a list of strings; the answer is one of them. Without options the answer is free text.
     The question waits as long as it takes, across restarts.
     """
+    _require_durable("ask_user")
     if options is not None and not (
         isinstance(options, list) and options and all(isinstance(option, str) and option.strip() for option in options)
     ):
@@ -659,17 +719,48 @@ def shell(
         )
         if value is not None
     }
-    result = cast(
-        "dict[str, object]",
-        tool("shell", "run_shell_command", cached=cached, args=command, timeout=timeout, tail=tail, **extra),
-    )
-    exit_code = cast("int", result["exit_code"])
-    return ShellResult(ok=exit_code == 0, exit_code=exit_code, output=str(result["output"]))
+    result = tool("shell", "run_shell_command", cached=cached, args=command, timeout=timeout, tail=tail, **extra)
+    if isinstance(result, dict) and type(exit_code := result.get("exit_code")) is int and "output" in result:
+        return ShellResult(ok=exit_code == 0, exit_code=exit_code, output=str(result["output"]))
+    msg = "The shell call did not report a final exit status; it may have started or continued in the background."
+    details = result.get("output") if isinstance(result, dict) else result
+    if isinstance(details, str) and details:
+        msg += "\n" + details.encode(errors="replace")[:_ERROR_BYTES].decode(errors="ignore")
+    raise ToolError(msg, kind="indeterminate")
 
 
 def tool(toolkit: str, function: str, /, *, cached: bool = True, **arguments: object) -> object:
-    """Call one of the owner's tools and return its JSON result; raises ToolError when the call fails."""
-    return _call("tool", {"toolkit": toolkit, "function": function, "arguments": arguments}, cached=cached)
+    """Call one of the owner's tools and return its JSON result; `cached` only applies to durable workflows."""
+    if _durable_mode():
+        return _call("tool", {"toolkit": toolkit, "function": function, "arguments": arguments}, cached=cached)
+    return _inline_backend().tool(toolkit, function, arguments)
+
+
+def _inline_backend(*, discovery: bool = False) -> CliBackend:
+    if discovery and _durable_mode():
+        msg = "Tool discovery helpers are only available in inline Python or CLI execution, not durable workflows."
+        raise WorkflowError(msg)
+    if not os.environ.get(_CLI_TOKEN_ENV):
+        msg = "Tool calls are unavailable in this environment (e.g. sandbox mode has no MindRoom tool bridge)."
+        raise ToolError(msg, kind="unavailable")
+    from mindroom.agent_cli.workflow_bridge import CliBackend  # noqa: PLC0415 - durable workflows never load the CLI.
+
+    return CliBackend(ToolError)
+
+
+def list_tools(*, limit: int = 100) -> list[dict[str, object]]:
+    """List up to limit tools in the inline/CLI catalog."""
+    return _inline_backend(discovery=True).list_tools(limit=limit)
+
+
+def search_tools(query: str, *, toolkit: str | None = None, limit: int = 20) -> list[dict[str, object]]:
+    """Search the inline/CLI catalog by name or description."""
+    return _inline_backend(discovery=True).search_tools(query, toolkit=toolkit, limit=limit)
+
+
+def describe_tool(toolkit: str, function: str | None = None) -> dict[str, object]:
+    """Read a tool's description and schema; omit function for a single-function toolkit."""
+    return _inline_backend(discovery=True).describe_tool(toolkit, function)
 
 
 class _Phase:
@@ -688,36 +779,38 @@ class _Phase:
 
 def phase(title: str) -> _Phase:
     """Group the calls that follow under `title` in the graph; also works as `with phase(title):`."""
-    lane = _current_lane()
+    lane = _current_lane("phase")
     previous, lane.phase = lane.phase, str(title)
     return _Phase(lane, previous)
 
 
 def log(text: str) -> None:
     """Show a progress line on the run."""
-    _current_lane()
+    _current_lane("log")
     _gateway().log(str(text))
 
 
 def now() -> datetime:
     """Return the current UTC time, remembered across resume."""
+    _require_durable("now")
     return datetime.fromisoformat(str(_call("value", {"op": "now"})))
 
 
 def random() -> float:
     """Return a random float in [0, 1), remembered across resume."""
+    _require_durable("random")
     return float(cast("float", _call("value", {"op": "random"})))
 
 
 def send(to: str, text: str) -> dict[str, object]:
     """Message an agent of this run by name; "*" reaches every agent that has not finished."""
-    _current_lane()
+    _current_lane("send")
     return cast("dict[str, object]", _call("send", {"to": str(to), "text": str(text)}))
 
 
 def inbox(wait_seconds: float = 0) -> dict[str, object]:
     """Return only unread mail sent to "script" (advancing the cursor) as {messages, note?}; waits end on mail or after wait_seconds with note. Prefer short waits (10 to 30 s) in a bounded loop."""
-    _current_lane()
+    _current_lane("inbox")
     if isinstance(wait_seconds, bool) or not math.isfinite(wait := float(wait_seconds)) or wait < 0:
         msg = "wait_seconds must be a finite non-negative number."
         raise WorkflowError(msg)
@@ -730,14 +823,14 @@ class state:  # noqa: N801 - public SDK namespace matching the spec (`state.get`
     @staticmethod
     def get(key: str, default: object = None) -> object:
         """Return the shared JSON value stored under *key* directly, or *default* when absent (unlike agent get_shared_state, which returns {key, found, value})."""
-        _current_lane()
+        _current_lane("state")
         entry = cast("dict[str, object]", _call("state", {"op": "get", "key": str(key)}))
         return entry["value"] if entry.get("found") else default
 
     @staticmethod
     def set(key: str, value: object) -> None:
         """Store any JSON value (pass the value directly; don't json.dumps it) under *key* in shared state; last write wins, so pick one writer per key."""
-        _current_lane()
+        _current_lane("state")
         json.dumps(value, allow_nan=False)
         _call("state", {"op": "set", "key": str(key), "value": value})
 
@@ -775,7 +868,7 @@ def _load_main(raw: bytes, filename: str, module_name: str) -> Callable[[object]
 
 def run(name: str, args: object = None) -> object:
     """Run the saved workflow `workflows/<name>.py` inside this run and return what its main(args) returns."""
-    lane = _current_lane()
+    lane = _current_lane("run")
     if lane.path.count(":run") >= _MAX_RUN_DEPTH:
         msg = f"Nested run() depth limit ({_MAX_RUN_DEPTH}) exceeded."
         raise WorkflowError(msg)
