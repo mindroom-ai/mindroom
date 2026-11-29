@@ -121,7 +121,15 @@ class DesktopProvider(Protocol):
         """Launch or unhide one exact allowlisted application without stealing foreground focus."""
         ...
 
-    def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
+    def get_app_state(
+        self,
+        app_id: str,
+        *,
+        include_elements: bool = True,
+        previous_fingerprint: str | None = None,
+        wait_budget_ms: int = 0,
+        deadline_monotonic: float | None = None,
+    ) -> AccessibilityState:
         """Return one fresh app-scoped accessibility state."""
         ...
 
@@ -308,9 +316,23 @@ class PyAutoGuiDesktopProvider:
         """Launch or unhide one exact allowlisted application without stealing foreground focus."""
         self._accessibility.launch_app(app_id)
 
-    def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
+    def get_app_state(
+        self,
+        app_id: str,
+        *,
+        include_elements: bool = True,
+        previous_fingerprint: str | None = None,
+        wait_budget_ms: int = 0,
+        deadline_monotonic: float | None = None,
+    ) -> AccessibilityState:
         """Capture a fresh semantic state for one allowed application."""
-        return self._accessibility.get_app_state(app_id, include_elements=include_elements)
+        return self._accessibility.get_app_state(
+            app_id,
+            include_elements=include_elements,
+            previous_fingerprint=previous_fingerprint,
+            wait_budget_ms=wait_budget_ms,
+            deadline_monotonic=deadline_monotonic,
+        )
 
     def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
         """Revalidate, capture, and downscale one allowed app as JPEG."""

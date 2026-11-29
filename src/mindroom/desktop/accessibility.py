@@ -56,9 +56,12 @@ _MAX_RAW_ACCESSIBILITY_DEPTH = 40
 _MAX_VISITED_ELEMENTS = 512
 _OPEN_APPLICATION_TIMEOUT_SECONDS = 5.0
 _MAX_TEXT_LENGTH = 160
-_STATE_STABILIZATION_ATTEMPTS = 12
 _STATE_STABILIZATION_DELAY_SECONDS = 0.05
-_STATE_STABILIZATION_MATCHES = 3
+_STATE_STABILIZATION_MATCHES = 2
+_STABILIZATION_BACKOFF_SECONDS = (0.04, 0.08, 0.12, 0.2)
+_DEFAULT_STABILIZATION_CEILING_SECONDS = 1.5
+_MIN_POST_CHANGE_SETTLE_SECONDS = 0.5
+_DEADLINE_EPSILON_SECONDS = 1e-6
 _VALUE_VERIFICATION_ATTEMPTS = 4
 _LAUNCH_ATTEMPTS = 100
 _FOCUS_BEFORE_SET_ROLES = frozenset({"AXComboBox", "AXSearchField", "AXTextField"})
@@ -179,6 +182,11 @@ class AccessibilityState:
     truncated: bool
     stability: Literal["stable", "unstable", "truncated"] = "stable"
 
+    @property
+    def fingerprint(self) -> str:
+        """Return the structural stability fingerprint excluding passive volatile elements."""
+        return state_fingerprint(self)
+
     def element_ref(self, index: int) -> str:
         """Return the opaque reference for an element in this exact snapshot."""
         return hashlib.sha256(f"{self.state_id}:{index}".encode()).hexdigest()[:24]
@@ -272,7 +280,15 @@ class AccessibilityBackend(Protocol):
         """Launch or unhide one exact allowlisted application without stealing foreground focus."""
         ...
 
-    def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
+    def get_app_state(
+        self,
+        app_id: str,
+        *,
+        include_elements: bool = True,
+        previous_fingerprint: str | None = None,
+        wait_budget_ms: int = 0,
+        deadline_monotonic: float | None = None,
+    ) -> AccessibilityState:
         """Capture and cache one fresh semantic state."""
         ...
 
@@ -413,60 +429,165 @@ class MacAccessibilityBackend:
             if stored.public.app_id == app_id:
                 del self._states[state_id]
 
-    def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
+    def get_app_state(
+        self,
+        app_id: str,
+        *,
+        include_elements: bool = True,
+        previous_fingerprint: str | None = None,
+        wait_budget_ms: int = 0,
+        deadline_monotonic: float | None = None,
+    ) -> AccessibilityState:
         """Retain bounded observations for 120 monotonic seconds after collection."""
         self._require_allowed(app_id)
         if app_id == PRIMARY_SCREEN_APP_ID:
             state = _primary_screen_state(self._screen_size(), state_id=uuid4().hex)
-            self._remember_state(_StoredMacState(state, _state_fingerprint(state), (), None, None))
+            self._remember_state(_StoredMacState(state, state_fingerprint(state), (), None, None))
             return state
         state_id = uuid4().hex
         if not include_elements:
-            application, window_element, window, window_id = self._resolve_window(app_id)
-            state = AccessibilityState(
-                state_id=state_id,
-                app_id=app_id,
-                app_name=_application_name(application, app_id),
-                window=window,
-                elements=(),
-                truncated=False,
-                stability="stable",
-            )
-            self._remember_state(
-                _StoredMacState(
-                    state,
-                    _state_fingerprint(state),
-                    (),
-                    application,
-                    window_element,
-                    tree_captured=False,
-                    window_id=window_id,
-                ),
-            )
-            return state
+            return self._collect_window_only_state(app_id, state_id=state_id)
+        start = time.monotonic()
+        wait_budget_seconds = max(0.0, wait_budget_ms / 1000.0) if previous_fingerprint is not None else 0.0
+        total_window_seconds = (
+            max(_DEFAULT_STABILIZATION_CEILING_SECONDS, wait_budget_seconds + _MIN_POST_CHANGE_SETTLE_SECONDS)
+            if wait_budget_seconds > 0.0
+            else _DEFAULT_STABILIZATION_CEILING_SECONDS
+        )
+        stabilization_deadline = start + total_window_seconds
         candidate = self._collect_app_state(app_id, state_id=state_id)
         if candidate.public.truncated:
-            candidate.public = replace(candidate.public, stability="truncated")
-            self._remember_state(candidate)
-            return candidate.public
-        matching_observations = 0
-        for _ in range(_STATE_STABILIZATION_ATTEMPTS):
-            time.sleep(_STATE_STABILIZATION_DELAY_SECONDS)
-            application = candidate.application
-            if application is None or candidate.window_reference is None:
-                break
-            current = self._collect_app_state(
+            return self._remember_truncated(candidate)
+        consecutive_matches = 1
+        phase1_slept = 0.0
+        if (
+            previous_fingerprint is not None
+            and wait_budget_seconds > 0.0
+            and candidate.fingerprint == previous_fingerprint
+        ):
+            candidate, consecutive_matches, phase1_slept = self._wait_for_state_change(
                 app_id,
                 state_id=state_id,
-                expected_pid=application.processIdentifier(),
-                expected_window=candidate.window_reference,
+                candidate=candidate,
+                previous_fingerprint=previous_fingerprint,
+                wait_budget_seconds=wait_budget_seconds,
+                phase_deadline=start + wait_budget_seconds,
+                deadline_monotonic=deadline_monotonic,
             )
-            if current.fingerprint == candidate.fingerprint:
-                matching_observations += 1
-            else:
-                matching_observations = 0
+        return self._stabilize_app_state(
+            app_id,
+            state_id=state_id,
+            candidate=candidate,
+            consecutive_matches=consecutive_matches,
+            remaining_budget_seconds=max(0.0, total_window_seconds - phase1_slept),
+            stabilization_deadline=stabilization_deadline,
+            deadline_monotonic=deadline_monotonic,
+        )
+
+    def _collect_window_only_state(self, app_id: str, *, state_id: str) -> AccessibilityState:
+        application, window_element, window, window_id = self._resolve_window(app_id)
+        state = AccessibilityState(
+            state_id=state_id,
+            app_id=app_id,
+            app_name=_application_name(application, app_id),
+            window=window,
+            elements=(),
+            truncated=False,
+            stability="stable",
+        )
+        self._remember_state(
+            _StoredMacState(
+                state,
+                state_fingerprint(state),
+                (),
+                application,
+                window_element,
+                tree_captured=False,
+                window_id=window_id,
+            ),
+        )
+        return state
+
+    def _remember_truncated(self, stored: _StoredMacState) -> AccessibilityState:
+        stored.public = replace(stored.public, stability="truncated")
+        self._remember_state(stored)
+        return stored.public
+
+    def _wait_for_state_change(
+        self,
+        app_id: str,
+        *,
+        state_id: str,
+        candidate: _StoredMacState,
+        previous_fingerprint: str,
+        wait_budget_seconds: float,
+        phase_deadline: float,
+        deadline_monotonic: float | None,
+    ) -> tuple[_StoredMacState, int, float]:
+        consecutive_matches = 1
+        slept = 0.0
+        step = 0
+        while True:
+            remaining = _remaining_seconds(
+                now=time.monotonic(),
+                budget_remaining=wait_budget_seconds - slept,
+                phase_deadline=phase_deadline,
+                hard_deadline=deadline_monotonic,
+            )
+            if remaining <= _DEADLINE_EPSILON_SECONDS:
+                return candidate, consecutive_matches, slept
+            delay = min(_backoff_delay(step), remaining)
+            time.sleep(delay)
+            slept += delay
+            step += 1
+            current = self._collect_app_state(app_id, state_id=state_id)
+            if current.public.truncated:
+                return current, 1, slept
+            if current.fingerprint != previous_fingerprint or not _same_window_target(candidate, current):
+                return current, 1, slept
+            consecutive_matches += 1
             candidate = current
-            if matching_observations >= _STATE_STABILIZATION_MATCHES:
+
+    def _stabilize_app_state(
+        self,
+        app_id: str,
+        *,
+        state_id: str,
+        candidate: _StoredMacState,
+        consecutive_matches: int,
+        remaining_budget_seconds: float,
+        stabilization_deadline: float,
+        deadline_monotonic: float | None,
+    ) -> AccessibilityState:
+        if candidate.public.truncated:
+            return self._remember_truncated(candidate)
+        if consecutive_matches >= _STATE_STABILIZATION_MATCHES:
+            self._remember_state(candidate)
+            return candidate.public
+        slept = 0.0
+        step = 0
+        while True:
+            remaining = _remaining_seconds(
+                now=time.monotonic(),
+                budget_remaining=remaining_budget_seconds - slept,
+                phase_deadline=stabilization_deadline,
+                hard_deadline=deadline_monotonic,
+            )
+            if remaining <= _DEADLINE_EPSILON_SECONDS:
+                break
+            delay = min(_backoff_delay(step), remaining)
+            time.sleep(delay)
+            slept += delay
+            step += 1
+            current = self._collect_app_state(app_id, state_id=state_id)
+            if current.public.truncated:
+                return self._remember_truncated(current)
+            if current.fingerprint == candidate.fingerprint and _same_window_target(candidate, current):
+                consecutive_matches += 1
+            else:
+                consecutive_matches = 1
+            candidate = current
+            if consecutive_matches >= _STATE_STABILIZATION_MATCHES:
                 self._remember_state(current)
                 return current.public
         candidate.public = replace(
@@ -695,7 +816,7 @@ class MacAccessibilityBackend:
         stored = self._stored_state(app_id, state_id)
         if app_id == PRIMARY_SCREEN_APP_ID:
             current = _primary_screen_state(self._screen_size(), state_id=state_id)
-            if _state_fingerprint(current) != stored.fingerprint:
+            if state_fingerprint(current) != stored.fingerprint:
                 self._states.pop(state_id, None)
                 msg = "Accessibility state changed; request get_app_state again before acting."
                 raise AccessibilityError(msg)
@@ -865,7 +986,7 @@ class MacAccessibilityBackend:
         )
         return _StoredMacState(
             state,
-            _state_fingerprint(state),
+            state_fingerprint(state),
             references,
             application,
             window_element,
@@ -1190,9 +1311,17 @@ class ScreenshotOnlyAccessibilityBackend:
         msg = "Application launch is currently available only on macOS."
         raise AccessibilityError(msg)
 
-    def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
+    def get_app_state(
+        self,
+        app_id: str,
+        *,
+        include_elements: bool = True,
+        previous_fingerprint: str | None = None,
+        wait_budget_ms: int = 0,
+        deadline_monotonic: float | None = None,
+    ) -> AccessibilityState:
         """Create an empty state bound to the current primary-screen geometry."""
-        del include_elements
+        del include_elements, previous_fingerprint, wait_budget_ms, deadline_monotonic
         self._require_primary(app_id)
         self._state = _primary_screen_state(self._screen_size(), state_id=uuid4().hex)
         return self._state
@@ -1226,7 +1355,7 @@ class ScreenshotOnlyAccessibilityBackend:
             msg = "Desktop state is stale; request get_app_state again before acting."
             raise AccessibilityError(msg)
         current = _primary_screen_state(self._screen_size(), state_id=state_id)
-        if _state_fingerprint(current) != _state_fingerprint(self._state):
+        if state_fingerprint(current) != state_fingerprint(self._state):
             self._state = None
             msg = "Desktop geometry changed; request get_app_state again before acting."
             raise AccessibilityError(msg)
@@ -1364,7 +1493,31 @@ def _passive_volatile_element(element: AccessibilityElement) -> bool:
     )
 
 
-def _state_fingerprint(state: AccessibilityState) -> str:
+def _backoff_delay(step: int) -> float:
+    return _STABILIZATION_BACKOFF_SECONDS[min(step, len(_STABILIZATION_BACKOFF_SECONDS) - 1)]
+
+
+def _remaining_seconds(
+    *,
+    now: float,
+    budget_remaining: float,
+    phase_deadline: float,
+    hard_deadline: float | None,
+) -> float:
+    deadline = phase_deadline if hard_deadline is None else min(phase_deadline, hard_deadline)
+    return min(budget_remaining, deadline - now)
+
+
+def _same_window_target(left: _StoredMacState, right: _StoredMacState) -> bool:
+    left_pid = None if left.application is None else left.application.processIdentifier()
+    right_pid = None if right.application is None else right.application.processIdentifier()
+    return (
+        left_pid == right_pid and left.window_reference == right.window_reference and left.window_id == right.window_id
+    )
+
+
+def state_fingerprint(state: AccessibilityState) -> str:
+    """Return the structural stability fingerprint of an observation, ignoring passive volatile updates."""
     structural = {
         "app_id": state.app_id,
         "window": state.window.to_result(),
@@ -1392,6 +1545,37 @@ def _state_fingerprint(state: AccessibilityState) -> str:
     }
     encoded = json.dumps(structural, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()
+
+
+def matches_wait_condition(
+    state: AccessibilityState,
+    *,
+    text: str | None = None,
+    role: str | None = None,
+    absent: bool = False,
+) -> bool:
+    """Evaluate whether an accessibility state satisfies a declarative wait condition."""
+    if text is None and role is None:
+        msg = "wait_for requires at least one of text or role."
+        raise ValueError(msg)
+    needle = text.casefold() if text is not None else None
+    found = any(_element_matches_wait_condition(element, needle=needle, role=role) for element in state.elements)
+    return (not found) if absent else found
+
+
+def _element_matches_wait_condition(
+    element: AccessibilityElement,
+    *,
+    needle: str | None,
+    role: str | None,
+) -> bool:
+    if role is not None and element.role != role:
+        return False
+    if needle is None:
+        return True
+    return (isinstance(element.name, str) and needle in element.name.casefold()) or (
+        isinstance(element.value, str) and needle in element.value.casefold()
+    )
 
 
 def _enqueue_children(
@@ -1484,4 +1668,6 @@ __all__ = [
     "ScreenshotOnlyAccessibilityBackend",
     "app_targetable",
     "create_accessibility_backend",
+    "matches_wait_condition",
+    "state_fingerprint",
 ]

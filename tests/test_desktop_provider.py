@@ -147,15 +147,32 @@ class FakeAccessibilityBackend:
     keyboard_focus_checks_left: int | None = None
     fallback_window_flags: list[tuple[str, bool]] = field(default_factory=list)
     include_elements_calls: list[bool] = field(default_factory=list)
+    get_app_state_kwargs: list[dict[str, object]] = field(default_factory=list)
 
     def launch_app(self, app_id: str) -> None:
         """Record one allowlisted application launch."""
         self.calls.append(("launch_app", app_id))
 
-    def get_app_state(self, app_id: str, *, include_elements: bool = True) -> AccessibilityState:
-        """Record state capture and include_elements flag."""
+    def get_app_state(
+        self,
+        app_id: str,
+        *,
+        include_elements: bool = True,
+        previous_fingerprint: str | None = None,
+        wait_budget_ms: int = 0,
+        deadline_monotonic: float | None = None,
+    ) -> AccessibilityState:
+        """Record state capture and adaptive wait keyword arguments."""
         self.calls.append(("get_app_state", app_id))
         self.include_elements_calls.append(include_elements)
+        self.get_app_state_kwargs.append(
+            {
+                "include_elements": include_elements,
+                "previous_fingerprint": previous_fingerprint,
+                "wait_budget_ms": wait_budget_ms,
+                "deadline_monotonic": deadline_monotonic,
+            },
+        )
         return AccessibilityState("state-1", app_id, "Editor", self.window, (), False)
 
     def prepare_capture(self, app_id: str, state_id: str) -> AccessibilityCapture:
@@ -1114,4 +1131,24 @@ def test_provider_forwards_include_elements_and_allow_window_fallback() -> None:
         ("fallback", True),
         ("keyboard", True),
         ("keyboard", True),
+    ]
+
+
+def test_provider_forwards_change_aware_wait_kwargs_to_accessibility_backend() -> None:
+    """PyAutoGuiDesktopProvider passes previous_fingerprint, wait_budget_ms, and deadline_monotonic through."""
+    provider, _, accessibility = _provider()
+    provider.get_app_state(
+        "com.example.Editor",
+        include_elements=True,
+        previous_fingerprint="abc123",
+        wait_budget_ms=450,
+        deadline_monotonic=123.5,
+    )
+    assert accessibility.get_app_state_kwargs == [
+        {
+            "include_elements": True,
+            "previous_fingerprint": "abc123",
+            "wait_budget_ms": 450,
+            "deadline_monotonic": 123.5,
+        },
     ]
