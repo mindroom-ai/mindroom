@@ -1181,6 +1181,9 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     ``narrowed_tools`` keeps only the toolkits and functions it names; an authored persona's list also refuses to start
     without every entry it names.
     """
+    if minimal_mode:
+        # Minimal Bash already runs Python and calls tools through the CLI; it has no nested run_code.
+        disabled_tool_names |= {"code_execution"}
     config = agent_tools.config
     agent_name = agent_tools.agent_name
     # Only a top-level agent's own calls can become jobs: a nested subagent's run inside its parent's job, a minimal
@@ -2409,7 +2412,10 @@ def create_agent(
                 tool_assembly.local_tool_names,
                 minimal=True,
             ),
-            toolkit_names=(*roster, *(deferred.name for deferred in tool_assembly.cli_deferred)),
+            toolkit_names=(
+                *(name for name in roster if name != "code_execution"),
+                *(deferred.name for deferred in tool_assembly.cli_deferred),
+            ),
             memory_root=(
                 workspace.file_memory_path.relative_to(workspace.root)
                 if workspace.file_memory_path is not None

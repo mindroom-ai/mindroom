@@ -5,12 +5,10 @@ from __future__ import annotations
 import ast
 import json
 import linecache
-import os
 import sys
 import traceback
+from pathlib import Path
 from typing import TYPE_CHECKING
-
-from mindroom import workflow
 
 if TYPE_CHECKING:
     from typing import TextIO
@@ -47,6 +45,14 @@ class _Stdout:
 
 
 def _execute(code: str) -> None:
+    # A fresh worker venv does not install MindRoom. Keep its site-packages first, then use
+    # the package that owns this runner, never a package found in the snippet's workspace.
+    package_root = str(Path(__file__).resolve().parents[2])
+    if package_root not in sys.path:
+        sys.path.append(package_root)
+    from mindroom import workflow  # noqa: PLC0415 - bootstrap the trusted package path first.
+
+    sys.path.append(str(Path.cwd()))
     namespace = {name: getattr(workflow, name) for name in _HELPERS} | {"__name__": "__main__"}
     tree = ast.parse(code, filename=_FILENAME, mode="exec")
     last = tree.body[-1] if tree.body else None
@@ -76,10 +82,8 @@ def _execute(code: str) -> None:
 def main() -> int:
     """Execute the literal --code argument (including strings starting with a dash)."""
     if len(sys.argv) != 3 or sys.argv[1] != "--code":
-        sys.stderr.write("Usage: python -P -m mindroom.agent_cli.ptc_runner --code CODE\n")
+        sys.stderr.write("Usage: python -P ptc_runner.py --code CODE\n")
         return 2
-    # Workspace imports come after the installed package and its SDK (Python is launched with -P).
-    sys.path.append(os.getcwd())  # noqa: PTH109 - sys.path needs a string.
     code = sys.argv[2]
     linecache.cache[_FILENAME] = (len(code), None, code.splitlines(keepends=True), _FILENAME)
     try:

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
+import venv
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
@@ -24,6 +27,7 @@ from mindroom.tool_system.tool_environment import ToolEnvironment, collected_too
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, agent_workspace_root_path
+from mindroom.tools import code_execution as code_execution_module
 from mindroom.tools.code_execution import code_execution_tools
 from mindroom.workers.named import NamedWorkerError, named_worker_owner
 from mindroom.workers.protocol import CallEnvironment
@@ -42,8 +46,18 @@ if TYPE_CHECKING:
 
 
 @pytest.mark.asyncio
-async def test_run_code_prints_expression_and_loads_workspace_modules(tmp_path: Path) -> None:
-    """Use the installed SDK before the workspace, but still allow ordinary workspace imports."""
+@pytest.mark.parametrize("fresh_worker", [False, True], ids=["installed", "fresh-worker"])
+async def test_run_code_prints_expression_and_loads_workspace_modules(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    fresh_worker: bool,
+) -> None:
+    """Bootstrap the SDK even in a worker venv with no MindRoom install, and never from the workspace."""
+    if fresh_worker:
+        worker_venv = tmp_path / "worker-venv"
+        await asyncio.to_thread(venv.create, worker_venv)
+        monkeypatch.setattr(code_execution_module, "sys", SimpleNamespace(executable=str(worker_venv / "bin/python")))
     (tmp_path / "local_helper.py").write_text("value = 6\n")
     (tmp_path / "mindroom").mkdir()
     (tmp_path / "mindroom" / "__init__.py").write_text("raise AssertionError('shadowed')\n")
@@ -53,9 +67,16 @@ async def test_run_code_prints_expression_and_loads_workspace_modules(tmp_path: 
         allow_without_worker=True,
         runtime_paths=replace(test_runtime_paths(tmp_path), process_env={"PYTHONPATH": str(tmp_path)}),
     )
-    assert await toolkit.run_code('from local_helper import value\nprint("stdout", end="")\n{"✓": value}') == (
-        'stdout\n{"✓": 6}'
-    )
+    code = """\
+import os
+from mindroom.workflow import tool as sdk_tool
+from local_helper import value
+assert "PYTHONPATH" not in os.environ
+assert sdk_tool is tool
+print("stdout", end="")
+{"✓": value}
+"""
+    assert await toolkit.run_code(code) == 'stdout\n{"✓": 6}'
     assert await toolkit.run_code('print("once")') == "once"
     assert await toolkit.run_code('{"not JSON"}') == "{'not JSON'}"
     assert await toolkit.run_code("raise SystemExit(0)") == ""

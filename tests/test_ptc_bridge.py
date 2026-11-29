@@ -6,7 +6,10 @@ import asyncio
 import threading
 import time
 from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 from uuid import uuid4
 
 import httpx
@@ -16,11 +19,13 @@ from mindroom import agents
 from mindroom.agent_cli import turn as cli_turn
 from mindroom.agent_cli.cli_shell_agent import bind_standard_cli
 from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE
+from mindroom.agent_cli.client import AgentCliClient, AgentCliRefusedError
 from mindroom.agent_cli.events import stream_cli_events
 from mindroom.agent_cli.lifetime import response_cli_lifetime
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.session import CliTurnOwner
 from mindroom.agent_cli.shell_contract import AGENT_CLI_WINDOW_HEADER, AgentCliShellEnv
+from mindroom.agent_cli.workflow_bridge import CliBackend
 from mindroom.config.models import ToolConfigEntry
 from mindroom.custom_tools.job import JobTools
 from mindroom.llm.events import ToolCompleted
@@ -34,6 +39,7 @@ from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tools.code_execution import code_execution_tools
 from mindroom.tools.shell import shell_tools
+from mindroom.workflow import ToolError
 from tests.conftest import live_turn_tools_for_test, test_runtime_paths
 from tests.minimal_agent_fixtures import ScriptedProvider
 from tests.test_agent_cli_authority import _catalog as catalog_for_runtime
@@ -45,7 +51,6 @@ from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
-    from pathlib import Path
 
     from mindroom.agent_cli.session import TurnToolRegistry
     from mindroom.agent_cli.turn import LiveTurnTools
@@ -300,6 +305,49 @@ assert json.loads(receipt["output"])["mindroom_tool_output"]["path"] == "explici
         assert not (tmp_path / "mindroom_tool_outputs").exists()
     finally:
         await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_raw_receipt_normalizes_python_values(
+    tmp_path: Path,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """Raw receipts normalize values and mapping keys the same way as durable workflows."""
+
+    async def inspect_values() -> dict[object, object]:
+        return {1: Path("report.txt"), "at": datetime(2026, 11, 28, tzinfo=UTC), "labels": {"done"}}
+
+    owner = await _owner(tmp_path, running_api, [_toolkit("test", inspect_values)])
+    operation = ToolCallOperation(
+        operation="tools.call",
+        call_id=uuid4(),
+        toolkit="test",
+        function="inspect_values",
+        raw_result=True,
+    )
+    try:
+        async with owner._window("inline"):
+            await owner.operation(operation, window="inline")
+            receipt = await owner.get_call(str(operation.call_id), window="inline", wait=5)
+            assert receipt["status"] == "completed"
+            assert receipt["outcome"] == {"1": "report.txt", "at": "2026-11-28 00:00:00+00:00", "labels": ["done"]}
+    finally:
+        await owner.close()
+
+
+def test_refused_poll_is_indeterminate_and_names_the_submitted_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A grant refusal when reading a receipt cannot prove the admitted call never ran."""
+    client = Mock(spec=AgentCliClient)
+    client.operation.return_value = {"status": "queued"}
+    client.receipt.side_effect = AgentCliRefusedError("grant expired")
+    monkeypatch.setattr("mindroom.agent_cli.workflow_bridge.AgentCliClient", Mock(return_value=client))
+    with pytest.raises(ToolError, match="grant expired") as caught:
+        CliBackend(ToolError).tool("test", "mutate", {})
+    client.operation.assert_called_once()
+    call_id = client.operation.call_args.args[0]["call_id"]
+    client.receipt.assert_called_once_with(call_id, wait=25)
+    assert caught.value.kind == "indeterminate"
+    assert call_id in str(caught.value)
 
 
 @pytest.mark.asyncio

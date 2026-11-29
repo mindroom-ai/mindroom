@@ -54,9 +54,8 @@ class CliBackend:
                 receipt = self.client.receipt(call_id, wait=25)
             if status == "completed":
                 return self.client.call_result(call_id) if receipt.get("result_ref") else receipt.get("outcome")
-        except (ValueError, AgentCliRefusedError) as exc:
-            raise self._error_type(str(exc), kind="failed") from exc
-        except AgentCliUnavailableError as exc:
+        except (AgentCliUnavailableError, ValueError) as exc:
+            # Refusing a receipt or result read says nothing about the submitted call's effects.
             msg = f"Tool call {call_id}: {exc}"
             raise self._error_type(msg, kind="indeterminate") from exc
         raise self._error_type(str(receipt.get("outcome") or f"The call ended {status}."), kind=str(status))

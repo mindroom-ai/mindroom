@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from mindroom.agent_cli.shell_contract import CODE_EXECUTION_FUNCTION
@@ -26,10 +27,11 @@ from mindroom.tools.shell import (
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.tool_function import ToolFunction
+
+
+_PTC_RUNNER = str(Path(__file__).resolve().parents[1] / "agent_cli" / "ptc_runner.py")
 
 
 class _CodeExecutionTools(ShellExecutionToolkit):
@@ -123,7 +125,7 @@ class _CodeExecutionTools(ShellExecutionToolkit):
             return _not_started(f"Error: {exc}")
         destination, spill = self._output_policies(mount_read_only)
         result = await self._command_runner(bg_scope=None, timeout=None, log_root=None)(
-            argv=[sys.executable, "-P", "-m", "mindroom.agent_cli.ptc_runner", "--code", code],
+            argv=[sys.executable, "-P", _PTC_RUNNER, "--code", code],
             env=subprocess_env,
             cwd=cwd,
             tail=tail,

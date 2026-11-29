@@ -59,6 +59,7 @@ from mindroom.tool_system.progress import structured_result_requested, structure
 from mindroom.tool_system.runtime_context import CallOutputStream, call_progress_sink_scope
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, search_tool_metadata, tool_definition
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
+from mindroom.tool_system.worker_proxy_client import to_json_compatible
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
@@ -1210,7 +1211,8 @@ class LiveTurnTools(TurnToolBridge):
                 update={"status": "cancelled", "outcome": "Command window closed before the tool result was delivered"},
             )
         try:
-            raw = json.dumps(value, allow_nan=False, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()
+            normalized = to_json_compatible(value)
+            raw = json.dumps(normalized, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode()
         except (TypeError, ValueError, RecursionError):
             error = "Tool result must be strict JSON"
         else:

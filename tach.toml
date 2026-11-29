@@ -468,6 +468,7 @@ depends_on = [
     "mindroom.llm",
     "mindroom.tool_system.tool_function",
     "mindroom.tool_system.invocation",
+    "mindroom.tool_system.worker_proxy_client",
     "mindroom.background_tasks",
 ]
 visibility = [
@@ -8863,6 +8864,7 @@ depends_on = [
     "mindroom.runtime_env_policy",
 ]
 visibility = [
+    "mindroom.agent_cli.turn",
     "mindroom.mcp_gateway.tools",
     "mindroom.tool_system.sandbox_proxy",
     "mindroom.tool_system.worker_media",
