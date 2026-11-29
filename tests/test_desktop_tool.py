@@ -856,7 +856,11 @@ def test_desktop_exposes_folder_actions_and_separate_run_desktop_shell_tool() ->
     assert read_fn.parameters["required"] == ["action"]
     assert control_fn.parameters["required"] == ["action", "app"]
     assert len(properties) == 8
-    assert len(control_properties) == 21
+    assert len(control_properties) == 22
+    assert "batch" in control_properties["action"]["enum"]
+    assert control_properties["steps"]["type"] == "array"
+    assert (control_properties["steps"]["minItems"], control_properties["steps"]["maxItems"]) == (1, 10)
+    assert control_properties["steps"]["items"]["additionalProperties"] is False
     assert properties["observation"]["enum"] == ["tree", "screenshot", "both"]
     assert control_properties["observation"]["enum"] == ["none", "tree", "screenshot", "both"]
     assert "default" not in control_properties["observation"]
@@ -874,6 +878,8 @@ def test_desktop_exposes_folder_actions_and_separate_run_desktop_shell_tool() ->
     read_desc = read_fn.description or ""
     control_desc = control_fn.description or ""
     assert "run_desktop_shell" in control_desc
+    assert "action='batch'" in control_desc
+    assert "Never issue multiple desktop_control calls in parallel" in control_desc
     assert "check_shell" not in read_desc
     assert "kill_shell" not in read_desc
     assert "gui_mode (observe_only/control) covers app control only" in read_desc
@@ -1929,3 +1935,248 @@ async def test_observation_none_settle_ms_validation_wire_omission_and_legacy_co
 
     assert json.loads((await click(observation="both")).content)["status"] == "partial"
     assert json.loads((await click(observation="none")).content)["status"] == "partial"
+
+
+@pytest.mark.asyncio
+async def test_batch_and_element_targeted_keypress_validation_and_wire_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch mutual exclusion, wait/settle budgets, and element-targeted keypress validate locally before delivery."""
+    ok_tree = {
+        "action": "batch",
+        "action_completed": True,
+        "completed_steps": 3,
+        "total_steps": 3,
+        "observation": {"mode": "tree"},
+        "state": {"state_id": "s2", "elements": []},
+    }
+    ok_keypress = {
+        "action": "keypress",
+        "action_completed": True,
+        "observation": {"mode": "tree"},
+        "state": {"state_id": "s3", "elements": []},
+    }
+    ok_none = {
+        "action": "batch",
+        "action_completed": True,
+        "completed_steps": 1,
+        "total_steps": 1,
+        "observation": {"mode": "none"},
+    }
+    request = _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse("r1", "s", True, result=ok_keypress),
+        DesktopResponse("r2", "s", True, result=ok_tree),
+        DesktopResponse("r3", "s", True, result=ok_none),
+    )
+    tool = _configured_tool(monkeypatch)
+
+    # Mutual exclusion & local validation errors fail before Matrix delivery.
+    for call in (
+        tool.desktop_control(
+            "click",
+            app="com.example.Editor",
+            state_id="s1",
+            x=10,
+            y=10,
+            steps=[{"action": "wait", "ms": 10}],
+        ),
+        tool.desktop_control(
+            "batch",
+            app="com.example.Editor",
+            state_id="s1",
+            x=10,
+            steps=[{"action": "wait", "ms": 10}],
+        ),
+        tool.desktop_control(
+            "batch",
+            app="com.example.Editor",
+            state_id="s1",
+            value="hi",
+            steps=[{"action": "wait", "ms": 10}],
+        ),
+        tool.desktop_control(
+            "batch",
+            app="com.example.Editor",
+            state_id="s1",
+            element_ref="ref0",
+            steps=[{"action": "wait", "ms": 10}],
+        ),
+        tool.desktop_control(
+            "batch",
+            app="com.example.Editor",
+            state_id="s1",
+            button="right",
+            steps=[{"action": "wait", "ms": 10}],
+        ),
+        tool.desktop_control("batch", app="com.example.Editor", state_id="s1", steps=[]),
+        tool.desktop_control("batch", app="com.example.Editor", steps=[{"action": "wait", "ms": 100}]),
+        tool.desktop_control(
+            "batch",
+            app="com.example.Editor",
+            steps=[{"action": "click_element", "element_index": 0}],
+        ),
+        tool.desktop_control(
+            "batch",
+            app="com.example.Editor",
+            state_id="s1",
+            steps=[{"action": "wait", "ms": 2_000}],
+            settle_ms=1_500,
+        ),
+        tool.desktop_control(
+            "keypress",
+            app="com.example.Editor",
+            state_id="s1",
+            keys=["return"],
+            element_index=-1,
+        ),
+    ):
+        assert json.loads((await call).content)["status"] == "error"
+
+    short = DesktopTools(
+        timeout_seconds=1.5,
+        credentials_manager=MagicMock(spec=CredentialsManager),
+        worker_target=_desktop_target(),
+    )
+    short_res = json.loads(
+        (
+            await short.desktop_control(
+                "batch",
+                app="com.example.Editor",
+                state_id="s1",
+                steps=[{"action": "wait", "ms": 1_000}],
+                settle_ms=600,
+            )
+        ).content,
+    )
+    assert (short_res["status"], "shorter than the request timeout" in short_res["message"]) == ("error", True)
+    request.assert_not_awaited()
+
+    # Valid element-targeted keypress sends element_ref on the wire.
+    kp_res = await tool.desktop_control(
+        "keypress",
+        app="com.example.Editor",
+        state_id="s1",
+        element_ref="ref-field",
+        keys=["Return"],
+        observation="tree",
+    )
+    assert json.loads(kp_res.content)["status"] == "ok"
+    assert request.await_args_list[0].args[1].parameters == {
+        "app": "com.example.Editor",
+        "state_id": "s1",
+        "element_ref": "ref-field",
+        "keys": ["return"],
+        "observation": "tree",
+    }
+
+    # Valid batch normalizes steps and transmits settle_ms/observation.
+    batch_res = await tool.desktop_control(
+        "batch",
+        app="com.example.Editor",
+        state_id="s1",
+        steps=[
+            {"action": "set_value", "element_ref": "ref-field", "value": "hello"},
+            {"action": "wait", "ms": 200},
+            {"action": "keypress", "element_ref": "ref-field", "keys": ["Return"]},
+        ],
+        observation="tree",
+        settle_ms=300,
+    )
+    assert json.loads(batch_res.content)["status"] == "ok"
+    assert request.await_args_list[1].args[1].parameters == {
+        "app": "com.example.Editor",
+        "state_id": "s1",
+        "steps": [
+            {"action": "set_value", "element_ref": "ref-field", "value": "hello"},
+            {"action": "wait", "ms": 200},
+            {"action": "keypress", "element_ref": "ref-field", "keys": ["return"]},
+        ],
+        "observation": "tree",
+        "settle_ms": 300,
+    }
+
+    # Valid batch with per-step state_id (no top-level state_id) and observation="none".
+    per_step_res = await tool.desktop_control(
+        "batch",
+        app="com.example.Editor",
+        steps=[{"action": "click_element", "state_id": "s1", "element_index": 0}],
+        observation="none",
+    )
+    assert (json.loads(per_step_res.content)["status"], bool(per_step_res.images)) == ("ok", False)
+    assert request.await_args_list[2].args[1].parameters == {
+        "app": "com.example.Editor",
+        "steps": [{"action": "click_element", "state_id": "s1", "element_index": 0}],
+        "observation": "none",
+    }
+
+
+@pytest.mark.asyncio
+async def test_batch_partial_outcome_maps_screenshot_and_state_to_partial_tool_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Partial batch responses always return status='partial' and attach the decrypted follow-up screenshot when present."""
+    partial_body = {
+        "action": "batch",
+        "action_completed": False,
+        "action_outcome": "partial",
+        "completed_steps": 1,
+        "total_steps": 2,
+        "failed_step": {"index": 1, "action": "click", "error": "Accessibility state changed."},
+        "warning": "Desktop batch completed 1 of 2 steps before step 1 (click) failed.",
+        "observation": {"mode": "both"},
+        "state": {"state_id": "fresh-2", "elements": [], "truncated": False, "stability": "stable"},
+    }
+    screenshot = EncryptedDesktopMedia(
+        url="mxc://example.org/shot",
+        key="k",
+        iv="iv",
+        sha256="hash",
+        mime_type="image/jpeg",
+        size=12,
+    )
+    _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse("r1", "s", True, result=partial_body, screenshot=screenshot),
+        DesktopResponse("r2", "s", True, result={**partial_body, "observation": {"mode": "tree"}}),
+        DesktopResponse("r3", "s", True, result=partial_body, screenshot=screenshot),
+    )
+    downloads = [b"jpeg-bytes", DesktopMediaError("bad key")]
+
+    async def fake_download(*_args: object, **_kwargs: object) -> bytes:
+        outcome = downloads.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr("mindroom.custom_tools.desktop.download_encrypted_screenshot", fake_download)
+    tool = _configured_tool(monkeypatch)
+    steps = [{"action": "click_element", "element_index": 0}, {"action": "click", "x": 10, "y": 10}]
+
+    # 1. Partial batch with screenshot -> status="partial" + image attached + fresh state preserved.
+    with_shot = await tool.desktop_control("batch", app="com.example.Editor", state_id="s1", steps=steps)
+    payload1 = json.loads(with_shot.content)
+    assert payload1["status"] == "partial"
+    assert payload1["result"]["completed_steps"] == 1
+    assert payload1["result"]["state"]["state_id"] == "fresh-2"
+    assert len(with_shot.images) == 1
+    assert (with_shot.images[0].content, with_shot.images[0].mime_type) == (b"jpeg-bytes", "image/jpeg")
+
+    # 2. Partial batch without screenshot (tree mode) -> status="partial" without erroring on missing screenshot.
+    tree_only = await tool.desktop_control(
+        "batch",
+        app="com.example.Editor",
+        state_id="s1",
+        steps=steps,
+        observation="tree",
+    )
+    payload2 = json.loads(tree_only.content)
+    assert (payload2["status"], bool(tree_only.images)) == ("partial", False)
+    assert payload2["result"]["failed_step"]["index"] == 1
+
+    # 3. Partial batch when screenshot decryption fails -> status="partial" without claiming full completion.
+    dec_fail = await tool.desktop_control("batch", app="com.example.Editor", state_id="s1", steps=steps)
+    payload3 = json.loads(dec_fail.content)
+    assert (payload3["status"], bool(dec_fail.images)) == ("partial", False)
+    assert "1 of 2 steps" in payload3["message"]
+    assert "The desktop action completed," not in payload3["message"]
