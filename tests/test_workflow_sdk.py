@@ -127,6 +127,21 @@ def test_agent_sends_its_turn_and_returns_the_answer(gateway: FakeWorkflowGatewa
 
 
 @pytest.mark.usefixtures("in_main")
+def test_agent_and_spawn_forward_explicit_nondedicated_sandbox_options(
+    gateway: FakeWorkflowGateway,
+    sdk: ModuleType,
+) -> None:
+    """The SDK sends contradictory options so the engine can reject them instead of picking a placement."""
+    sdk.agent("Check the draft.", dedicated_worker=False, sandbox=True)
+    sdk.spawn("reviewer", dedicated_worker=False, sandbox=True)
+
+    assert [(node["kind"], node["args"]) for node in gateway.nodes] == [
+        ("agent", {"prompt": "Check the draft.", "dedicated_worker": False, "sandbox": True}),
+        ("session", {"name": "reviewer", "dedicated_worker": False, "sandbox": True}),
+    ]
+
+
+@pytest.mark.usefixtures("in_main")
 def test_agent_sends_an_empty_list_as_none_of_them(gateway: FakeWorkflowGateway, sdk: ModuleType) -> None:
     """`tools=[]` asks for a copy without tools: only an option that was not given is left out of the call."""
     sdk.agent("Summarize", system="Only summarize.", tools=[], skills=[], knowledge=[], minimal=False)

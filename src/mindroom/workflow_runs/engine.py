@@ -1128,12 +1128,15 @@ class WorkflowEngine:
             return text
         all_nodes = await asyncio.to_thread(self.store.nodes, run.run_id, light=True)
         bad = (WorkflowNodeState.FAILED, WorkflowNodeState.INDETERMINATE)
-        failed = [f"n{node.seq}" for node in all_nodes if node.state in bad]
+        failed = [f"n{node.seq}" for node in all_nodes if node.kind != "group" and node.state in bad]
         if not failed:
             return text
         named = ", ".join(failed[:_MAX_FAILED_NAMED]) + (", ..." if len(failed) > _MAX_FAILED_NAMED else "")
         calls = "call" if len(failed) == 1 else "calls"
-        return f'{len(failed)} {calls} failed ({named}); workflow_read(action="get", run_id=..., nodes="failed") shows them.\n\n{text}'
+        return (
+            f"{len(failed)} {calls} failed, handled by script ({named}); "
+            f'workflow_read(action="get", run_id=..., nodes="failed") shows them.\n\n{text}'
+        )
 
     def node_prompt(self, run_id: str, key: str | None, generation: int | None) -> str | None:
         """Return the initial prompt for a live agent node generation, or None once ended/stopped."""

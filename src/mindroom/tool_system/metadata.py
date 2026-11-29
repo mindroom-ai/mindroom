@@ -188,6 +188,7 @@ def get_tool_by_name(
     ``workspace_in_worker`` says whether the agent's workspace-path tools run in a worker, where attachments are saved;
     None follows the sandbox settings for those tools.
     ``in_sandbox_request`` is set only by the sandbox runner building a toolkit for the request it executes.
+    ``sandbox`` describes that request's isolation, independently of the tool method's arguments.
     """
     tool_name = canonical_tool_name(tool_name)
     factory = tools.factory(tool_name)
@@ -250,6 +251,7 @@ def get_tool_by_name(
         proxy_tool_init_overrides = dict(settings.tool_init_overrides or {})
         if tool_name == "shell":
             init_kwargs["runs_in_worker"] = routed
+            init_kwargs["sandbox"] = sandbox
             shell_path_prepend = init_kwargs.get("shell_path_prepend")
             if isinstance(shell_path_prepend, str):
                 proxy_tool_init_overrides["shell_path_prepend"] = shell_path_prepend

@@ -3579,6 +3579,7 @@ expose = [
     "WorkflowNodeState",
     "WorkflowRun",
     "WorkflowRunState",
+    "display_run_status",
     "new_workflow_run_id",
     "validated_workflow_run_id",
 ]
@@ -8098,6 +8099,7 @@ depends_on = [
     "mindroom.tool_system.worker_routing",
     "mindroom.workflow_runs.answers",
     "mindroom.workflow_runs.graph",
+    "mindroom.workflow_runs.models",
     "mindroom.workflow_runs.saved",
     "mindroom.tool_jobs.client_cancel",
     "mindroom.tool_jobs.runtime",

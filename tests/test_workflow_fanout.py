@@ -97,7 +97,9 @@ async def test_completed_run_with_caught_failures_says_so_in_the_delivery(stack:
 
     [job] = [job for job in stack.jobs.retained_jobs() if job.job_id == handle["job_id"]]
     first, _, report = str(await stack.collect(job)).partition("\n\n")
-    assert first == '2 calls failed (n3, n4); workflow_read(action="get", run_id=..., nodes="failed") shows them.'
+    assert first == (
+        '2 calls failed, handled by script (n3, n4); workflow_read(action="get", run_id=..., nodes="failed") shows them.'
+    )
     assert (report, stack.store.get_run(stack.run_id).result) == ("the report", "the report")
     # The run's own record keeps the report as the script returned it.
     assert json.loads(await stack.call("workflow_read", action="get", run_id=stack.run_id))["result"] == "the report"

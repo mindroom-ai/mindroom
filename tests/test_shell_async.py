@@ -894,6 +894,21 @@ def test_shell_subprocess_env_prefers_worker_home_contract_over_base_dir(tmp_pat
     assert env["HOME"] == str(contract_workspace)
 
 
+@pytest.mark.parametrize("sandbox", [False, True], ids=["ordinary-runner", "sandbox"])
+def test_shell_strips_runner_state_from_sandboxed_call_overlays_only(sandbox: bool) -> None:
+    """The final scrub covers per-call overlays without affecting other runner calls."""
+    runner_key = "MINDROOM_SANDBOX_DEDICATED_WORKER_KEY"
+    subprocess_env = shell_subprocess_env(
+        {},
+        call_environment=ToolEnvironment(values={runner_key: "worker-key", "NO_PROXY": "localhost"}),
+        process_environ={},
+        in_sandbox_request=True,
+        sandbox=sandbox,
+    )
+    assert subprocess_env.get(runner_key) == (None if sandbox else "worker-key")
+    assert subprocess_env["NO_PROXY"] == "localhost"
+
+
 @pytest.mark.asyncio
 async def test_local_shell_replaces_stale_agent_workspace_env(tmp_path: Path) -> None:
     """Local shell execution should replace a stale process workspace with base_dir."""
