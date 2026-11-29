@@ -160,6 +160,38 @@
           }
         },
         {
+          "name": "read_tool_output",
+          "description": "Read pruned tool output from this conversation. Page by character offset or search for literal text.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "tool_call_id": {
+                "type": "string",
+                "description": "Tool call ID from the pruned output placeholder."
+              },
+              "offset": {
+                "type": "integer",
+                "description": "Start at this zero-based character offset."
+              },
+              "limit": {
+                "type": "integer",
+                "description": "Maximum output text characters, excluding labels (default 8000, max 16000)."
+              },
+              "query": {
+                "type": "string",
+                "description": "Optional case-insensitive literal text to find and show with context."
+              },
+              "message_id": {
+                "type": "string",
+                "description": "Message ID from the placeholder, required if the call ID is ambiguous."
+              }
+            },
+            "required": [
+              "tool_call_id"
+            ]
+          }
+        },
+        {
           "name": "run_subagent",
           "description": "Run one allowed configured agent as a fresh subagent and wait for its result.\nAllowed subagents for this caller: assistant, researcher.\nUse only these agent names. Include full context, constraints, and expected output in task; the child does not inherit this conversation, but keeps its configured tools, workspace, and memory. Selecting your own name starts a fresh copy of yourself (omit/null agent_name also selects you if allowed).\nAvailable models: default. Omit/null model for normal selection. The caller waits; this does not create a Matrix thread. Use continue_subagent(subagent_id) for follow-ups (keeps model and mode).\nAuthoring: pass system_prompt to replace your role/instructions on a fresh copy of yourself, plus optional subsets of tools (toolkit or toolkit.function), skills, and knowledge (omitting tools keeps all; listing tools restricts skills/knowledge to those listed; keeps workspace, credentials, approvals). Or pass profile for a workspace subagents/<name>.md (YAML frontmatter description + optional tools/skills/knowledge/model/mode, body = system_prompt); explicit model overrides profile. Follow-ups keep the initial prompt.\nSaved profiles:\n- critic: Finds the biggest risk in a plan.\nIn Matrix, approval-required child tools pause for the user's approval before continuing. Returns the child's answer, stable subagent ID, and child-scoped audit reference.",
           "parameters": {
@@ -347,6 +379,38 @@
             "required": [
               "subagent_id",
               "message"
+            ]
+          }
+        },
+        {
+          "name": "read_tool_output",
+          "description": "Read pruned tool output from this conversation. Page by character offset or search for literal text.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "tool_call_id": {
+                "type": "string",
+                "description": "Tool call ID from the pruned output placeholder."
+              },
+              "offset": {
+                "type": "integer",
+                "description": "Start at this zero-based character offset."
+              },
+              "limit": {
+                "type": "integer",
+                "description": "Maximum output text characters, excluding labels (default 8000, max 16000)."
+              },
+              "query": {
+                "type": "string",
+                "description": "Optional case-insensitive literal text to find and show with context."
+              },
+              "message_id": {
+                "type": "string",
+                "description": "Message ID from the placeholder, required if the call ID is ambiguous."
+              }
+            },
+            "required": [
+              "tool_call_id"
             ]
           }
         },
@@ -572,6 +636,38 @@
           }
         },
         {
+          "name": "read_tool_output",
+          "description": "Read pruned tool output from this conversation. Page by character offset or search for literal text.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "tool_call_id": {
+                "type": "string",
+                "description": "Tool call ID from the pruned output placeholder."
+              },
+              "offset": {
+                "type": "integer",
+                "description": "Start at this zero-based character offset."
+              },
+              "limit": {
+                "type": "integer",
+                "description": "Maximum output text characters, excluding labels (default 8000, max 16000)."
+              },
+              "query": {
+                "type": "string",
+                "description": "Optional case-insensitive literal text to find and show with context."
+              },
+              "message_id": {
+                "type": "string",
+                "description": "Message ID from the placeholder, required if the call ID is ambiguous."
+              }
+            },
+            "required": [
+              "tool_call_id"
+            ]
+          }
+        },
+        {
           "name": "run_subagent",
           "description": "Run one allowed configured agent as a fresh subagent and wait for its result.\nAllowed subagents for this caller: assistant, researcher.\nUse only these agent names. Include full context, constraints, and expected output in task; the child does not inherit this conversation, but keeps its configured tools, workspace, and memory. Selecting your own name starts a fresh copy of yourself (omit/null agent_name also selects you if allowed).\nAvailable models: default. Omit/null model for normal selection. The caller waits; this does not create a Matrix thread. Use continue_subagent(subagent_id) for follow-ups (keeps model and mode).\nAuthoring: pass system_prompt to replace your role/instructions on a fresh copy of yourself, plus optional subsets of tools (toolkit or toolkit.function), skills, and knowledge (omitting tools keeps all; listing tools restricts skills/knowledge to those listed; keeps workspace, credentials, approvals). Or pass profile for a workspace subagents/<name>.md (YAML frontmatter description + optional tools/skills/knowledge/model/mode, body = system_prompt); explicit model overrides profile. Follow-ups keep the initial prompt.\nSaved profiles:\n- critic: Finds the biggest risk in a plan.\nIn Matrix, approval-required child tools pause for the user's approval before continuing. Returns the child's answer, stable subagent ID, and child-scoped audit reference.",
           "parameters": {
@@ -722,6 +818,38 @@
             },
             "required": []
           }
+        },
+        {
+          "name": "read_tool_output",
+          "description": "Read pruned tool output from this conversation. Page by character offset or search for literal text.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "tool_call_id": {
+                "type": "string",
+                "description": "Tool call ID from the pruned output placeholder."
+              },
+              "offset": {
+                "type": "integer",
+                "description": "Start at this zero-based character offset."
+              },
+              "limit": {
+                "type": "integer",
+                "description": "Maximum output text characters, excluding labels (default 8000, max 16000)."
+              },
+              "query": {
+                "type": "string",
+                "description": "Optional case-insensitive literal text to find and show with context."
+              },
+              "message_id": {
+                "type": "string",
+                "description": "Message ID from the placeholder, required if the call ID is ambiguous."
+              }
+            },
+            "required": [
+              "tool_call_id"
+            ]
+          }
         }
       ],
       "tool_choice": null,
@@ -804,6 +932,38 @@
               }
             },
             "required": []
+          }
+        },
+        {
+          "name": "read_tool_output",
+          "description": "Read pruned tool output from this conversation. Page by character offset or search for literal text.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "tool_call_id": {
+                "type": "string",
+                "description": "Tool call ID from the pruned output placeholder."
+              },
+              "offset": {
+                "type": "integer",
+                "description": "Start at this zero-based character offset."
+              },
+              "limit": {
+                "type": "integer",
+                "description": "Maximum output text characters, excluding labels (default 8000, max 16000)."
+              },
+              "query": {
+                "type": "string",
+                "description": "Optional case-insensitive literal text to find and show with context."
+              },
+              "message_id": {
+                "type": "string",
+                "description": "Message ID from the placeholder, required if the call ID is ambiguous."
+              }
+            },
+            "required": [
+              "tool_call_id"
+            ]
           }
         }
       ],

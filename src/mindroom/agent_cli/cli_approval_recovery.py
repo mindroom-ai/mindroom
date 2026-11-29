@@ -23,6 +23,7 @@ from mindroom.history.interrupted_replay import (
     split_interrupted_tool_trace,
     stored_turn_input,
 )
+from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.hooks import EnrichmentItem
 from mindroom.llm.events import ToolCallOrigin, ToolCompleted, ToolStarted
 from mindroom.media_inputs import MediaInputs
@@ -130,6 +131,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         metadata=deepcopy(persisted.metadata),
         model_name=continuation.runtime_model_name,
         compaction_requests=None,
+        tool_output_reader=bind_tool_output_reader(storage),
     )
     turn = ResponseTurnContext(
         entity_label=continuation.entity_name,

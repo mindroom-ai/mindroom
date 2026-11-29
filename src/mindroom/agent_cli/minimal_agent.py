@@ -1,7 +1,7 @@
-"""Minimal mode: the agent's whole build behind one provider-facing Bash function.
+"""Minimal mode: the agent's build behind one provider-facing Bash function.
 
-A minimal turn sends the bootstrap message and offers only Bash; the build's own tools, its deferred toolkits, and
-its full context stay reachable through `mindroom-agent` inside each Bash command, bound to the same live turn.
+Ordinary minimal turns reach their tools and context through `mindroom-agent` inside Bash. Sandboxed Bash has no
+CLI, so the scoped history lookup stays provider-facing beside it when offered.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from mindroom.agent_cli.response_owner import bind_response_owner, tool_catalog
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.prompt import join_sections
+from mindroom.custom_tools.read_tool_output import READ_TOOL_OUTPUT_NAME
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
 from mindroom.failure_text import failure_text
 from mindroom.hooks import render_enrichment_block, render_system_enrichment_block, render_transient_context
@@ -37,8 +38,10 @@ if TYPE_CHECKING:
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.run_storage import RunStorage
     from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
+    from mindroom.tool_system.invocation import ToolMiddleware
     from mindroom.tool_system.output_files import ToolOutputFilePolicy
     from mindroom.tool_system.skills import Skill
+    from mindroom.tool_system.tool_function import AdaptedToolkit
 
 __all__ = [
     "MinimalTurn",
@@ -99,8 +102,9 @@ def _skill_document(skill: Skill, policy: ToolOutputFilePolicy | None) -> str:
 def _minimal_sandbox_note(build: AgentBuild) -> str:
     sandbox = build.surface.worker_sandbox
     assert sandbox is not None
+    bash = "Bash runs" if READ_TOOL_OUTPUT_NAME in build.spec.functions else "Bash is your only tool and runs"
     return (
-        "Bash is your only tool and runs inside an isolated Kubernetes sandbox.\n"
+        f"{bash} inside an isolated Kubernetes sandbox.\n"
         f"{sandbox.workspace_description()}\n"
         "No credentials, memory, knowledge bases, skills, shared directories, workspace outside the mounted "
         "directory, or external CLI exist in this sandbox."
@@ -166,15 +170,32 @@ def minimal_turn(
     )
 
 
-def presented_build(build: AgentBuild) -> AgentBuild:
-    """Return ``build`` as a minimal turn's requests present it: the Bash facade is its only tool."""
-    return replace(
-        build,
-        spec=replace(
-            build.spec,
-            toolkits=(minimal_bash_toolkit(sandboxed=build.surface.worker_sandbox is not None),),
+def _minimal_wire_toolkits(
+    build: AgentBuild,
+    bash: AdaptedToolkit,
+    middleware: tuple[ToolMiddleware, ...] = (),
+) -> tuple[AdaptedToolkit, ...]:
+    if build.surface.worker_sandbox is None:
+        return (bash,)
+    return (
+        bash,
+        *(
+            replace(
+                toolkit,
+                functions=tuple(
+                    replace(function, middleware=(*middleware, *function.middleware)) for function in toolkit.functions
+                ),
+            )
+            for toolkit in build.spec.toolkits
+            if toolkit.name == READ_TOOL_OUTPUT_NAME
         ),
     )
+
+
+def presented_build(build: AgentBuild) -> AgentBuild:
+    """Return the provider-facing build: Bash plus scoped lookup for a sandbox that cannot use the CLI."""
+    bash = minimal_bash_toolkit(sandboxed=build.surface.worker_sandbox is not None)
+    return replace(build, spec=replace(build.spec, toolkits=_minimal_wire_toolkits(build, bash)))
 
 
 def _failure(build: AgentBuild, delegation_depth: int, reason: str) -> str:
@@ -268,10 +289,10 @@ async def minimal_attempt(
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     run_child: ChildResponseRunner | None = None,
 ) -> tuple[AgentSpec, LoopHooks]:
-    """Bind the attempt's CLI owner, then return the spec and hooks of a run that offers only its Bash facade.
+    """Bind the attempt's CLI owner, then return the spec and hooks with the provider-facing tools.
 
-    Each provider batch is checkpointed before its Bash calls run. The build's tool policy runs around the calls
-    Bash makes through the CLI, not around Bash itself.
+    Each provider batch is checkpointed before its calls run. The build's tool policy runs around the calls Bash
+    makes through the CLI and any direct lookup, not around Bash itself.
     """
     sandbox_only = build.surface.worker_sandbox is not None
     lifetime = current_cli_lifetime()
@@ -299,7 +320,8 @@ async def minimal_attempt(
     except BaseException as exc:
         await catalog.close()
         _raise_failure(build, delegation_depth, exc)
+    bash = minimal_bash_toolkit(owner.execute_bash, sandboxed=sandbox_only)
     return (
-        replace(spec, toolkits=(minimal_bash_toolkit(owner.execute_bash, sandboxed=sandbox_only),)),
+        replace(spec, toolkits=_minimal_wire_toolkits(build, bash, hooks.tool_middleware)),
         replace(hooks, tool_middleware=(), before_dispatch=owner.checkpoint.capture),
     )

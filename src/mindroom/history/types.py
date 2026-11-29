@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, cast
 
 from mindroom.constants import MINDROOM_HISTORY_METADATA_KEY
+from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -485,3 +486,5 @@ class PreparedHistoryState:
     resolved_inputs: HistoryPreparationInputs | None = None
     # A scheduled replay budget does not grant permission to mark scope history for future turns.
     allow_tool_output_pruning: bool = True
+    # Renderer for new marks only; existing marks retain their stored versions.
+    pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION

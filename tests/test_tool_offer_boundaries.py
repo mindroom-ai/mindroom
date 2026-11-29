@@ -108,11 +108,21 @@ def _offered(build: AgentBuild) -> str:
 @pytest.mark.parametrize(
     ("agent", "persona_tools", "expected"),
     [
-        pytest.param({"tools": ["shell", "file", _CALC]}, ("shell", "calculator"), "calculator shell", id="deferred"),
-        pytest.param(_MESSAGES, ("matrix_message", "attachments"), "attachments matrix_message", id="implied"),
-        pytest.param(_FILE_CALC, ("calculator.calculate",), "calculator", id="function-entry"),
-        pytest.param(_DELEGATE, ("delegate",), "delegate", id="injected-delegate"),
-        pytest.param(_FILE_CALC, None, "calculator dynamic_tools filesystem", id="no-tool-list"),
+        pytest.param(
+            {"tools": ["shell", "file", _CALC]},
+            ("shell", "calculator"),
+            "calculator read_tool_output shell",
+            id="deferred",
+        ),
+        pytest.param(
+            _MESSAGES,
+            ("matrix_message", "attachments"),
+            "attachments matrix_message read_tool_output",
+            id="implied",
+        ),
+        pytest.param(_FILE_CALC, ("calculator.calculate",), "calculator read_tool_output", id="function-entry"),
+        pytest.param(_DELEGATE, ("delegate",), "delegate read_tool_output", id="injected-delegate"),
+        pytest.param(_FILE_CALC, None, "calculator dynamic_tools filesystem read_tool_output", id="no-tool-list"),
     ],
 )
 def test_a_persona_tool_list_builds_exactly_the_named_toolkits_eagerly(
@@ -121,30 +131,38 @@ def test_a_persona_tool_list_builds_exactly_the_named_toolkits_eagerly(
     persona_tools: tuple[str, ...] | None,
     expected: str,
 ) -> None:
-    """A persona tool list builds only the toolkits it names, deferred ones eager, without search."""
+    """A persona tool list makes named tools and scoped lookup eager, with no other tools or search."""
     persona = SubagentPersona(source_kind="inline", source_name="", system_prompt="P", tools=persona_tools)
     build = _build(tmp_path, agent, persona=persona)
     assert _offered(build) == expected
-    assert bool(build.request_template.deferred_tools.names) is (persona_tools is None)
+    expected_deferred = frozenset({"calculate", "read_tool_output"}) if persona_tools is None else frozenset()
+    assert build.request_template.deferred_tools.names == expected_deferred
 
 
 @pytest.mark.parametrize(
     ("tools", "identity", "options", "attached", "deferred"),
     [
-        pytest.param(_CALC_TOOLS, "room", {}, "filesystem shell", "calculator", id="initial"),
-        pytest.param(_CALC_TOOLS, "room", _REQUIRE_CALC, "calculator filesystem shell", "", id="required"),
-        pytest.param(_CALC_TOOLS, "room", _EAGER, "calculator filesystem shell", "", id="eager"),
-        pytest.param(_MESSAGE_TOOLS, "room", {}, "shell", _TRIO, id="implied"),
+        pytest.param(_CALC_TOOLS, "room", {}, "filesystem read_tool_output shell", "calculator", id="initial"),
+        pytest.param(
+            _CALC_TOOLS,
+            "room",
+            _REQUIRE_CALC,
+            "calculator filesystem read_tool_output shell",
+            "",
+            id="required",
+        ),
+        pytest.param(_CALC_TOOLS, "room", _EAGER, "calculator filesystem read_tool_output shell", "", id="eager"),
+        pytest.param(_MESSAGE_TOOLS, "room", {}, "read_tool_output shell", _TRIO, id="implied"),
         pytest.param(
             _MESSAGE_TOOLS,
             "room",
             _REQUIRE_MESSAGE,
-            "attachments matrix_message matrix_room shell",
+            "attachments matrix_message matrix_room read_tool_output shell",
             "",
             id="required-implied",
         ),
-        pytest.param(_MESSAGE_TOOLS, "roomless", {}, "shell", "attachments", id="roomless-hides"),
-        pytest.param(_MESSAGE_TOOLS, "none", {}, "shell", _TRIO, id="identity-less-keeps"),
+        pytest.param(_MESSAGE_TOOLS, "roomless", {}, "read_tool_output shell", "attachments", id="roomless-hides"),
+        pytest.param(_MESSAGE_TOOLS, "none", {}, "read_tool_output shell", _TRIO, id="identity-less-keeps"),
     ],
 )
 def test_minimal_mode_attaches_initial_required_or_eager_deferred_toolkits_and_defers_the_rest(
@@ -163,18 +181,39 @@ def test_minimal_mode_attaches_initial_required_or_eager_deferred_toolkits_and_d
 
 @pytest.mark.parametrize("identity", ["room", "roomless", "none"])
 def test_the_minimal_roster_names_every_surface_toolkit_whatever_the_turn(tmp_path: Path, identity: str) -> None:
-    """The minimal roster lists the whole authored surface, even room tools a roomless turn hid."""
+    """The minimal roster lists lookup and all authored tools, even room tools hidden for the turn."""
     build = _build(tmp_path, {"tools": _MESSAGE_TOOLS}, identity, agent_mode="minimal")
     # today: deferred toolkits appear twice in toolkit_names; the rendered roster deduplicates them.
-    assert sorted(set(build.surface.toolkit_names)) == ["attachments", "matrix_message", "matrix_room", "shell"]
+    assert sorted(set(build.surface.toolkit_names)) == [
+        "attachments",
+        "matrix_message",
+        "matrix_room",
+        "read_tool_output",
+        "shell",
+    ]
 
 
 @pytest.mark.parametrize(
     ("identity", "tools", "expected"),
     [
-        pytest.param("none", ["matrix_message"], "attachments matrix_message matrix_room", id="identity-less"),
-        pytest.param("api-room", ["matrix_message"], "attachments matrix_message matrix_room", id="non-matrix-room"),
-        pytest.param("roomless", ["invite_router", "calculator"], "calculator invite_router", id="roomless-authored"),
+        pytest.param(
+            "none",
+            ["matrix_message"],
+            "attachments matrix_message matrix_room read_tool_output",
+            id="identity-less",
+        ),
+        pytest.param(
+            "api-room",
+            ["matrix_message"],
+            "attachments matrix_message matrix_room read_tool_output",
+            id="non-matrix-room",
+        ),
+        pytest.param(
+            "roomless",
+            ["invite_router", "calculator"],
+            "calculator invite_router read_tool_output",
+            id="roomless-authored",
+        ),
     ],
 )
 def test_room_context_tools_need_only_a_room(
