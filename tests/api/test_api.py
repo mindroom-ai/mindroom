@@ -1402,6 +1402,46 @@ def test_get_tools(test_client: TestClient) -> None:
     assert shell_tool["agent_override_fields"] == [
         {
             "authored_override": True,
+            "default": "off",
+            "description": (
+                "Run host shell commands inside bubblewrap (Linux) or Seatbelt (macOS). "
+                "Ignored when this agent runs in a worker."
+            ),
+            "env": [],
+            "label": "Local OS Sandbox",
+            "name": "local_sandbox",
+            "options": [
+                {"label": "Off", "value": "off"},
+                {"label": "Read-only", "value": "read_only"},
+                {"label": "Workspace write", "value": "workspace_write"},
+            ],
+            "placeholder": None,
+            "required": False,
+            "type": "select",
+            "validation": None,
+        },
+        {
+            "authored_override": True,
+            "default": "off",
+            "description": (
+                "Network access inside the local OS sandbox. Ignored when this agent runs in a worker; "
+                "broker-only needs egress_credentials and a running broker."
+            ),
+            "env": [],
+            "label": "Local Sandbox Network",
+            "name": "local_sandbox_network",
+            "options": [
+                {"label": "Off", "value": "off"},
+                {"label": "Egress broker only", "value": "broker_only"},
+                {"label": "Full", "value": "full"},
+            ],
+            "placeholder": None,
+            "required": False,
+            "type": "select",
+            "validation": None,
+        },
+        {
+            "authored_override": True,
             "default": None,
             "description": "Extra env var names or glob patterns exposed to shell execution for this agent only.",
             "env": [],
