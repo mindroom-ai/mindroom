@@ -20,6 +20,7 @@ Use these tools to inspect and edit files, run shell commands or Python, manage 
 - [`shared_directories`] - Directories an agent creates and invites other agents to read.
 - [`docker`] - Docker container, image, volume, and network management.
 - [`calculator`] - Exact arithmetic without code execution.
+- [`python_sandbox`] - Sandboxed Python for in-memory calculations, data parsing, dates, and text processing.
 - [`reasoning`] - `think` and `analyze` scratchpad steps.
 - [`file_generation`] - JSON, CSV, PDF, DOCX, HTML, text, and source-code file exports.
 - [`visualization`] - Matplotlib charts.
@@ -29,10 +30,12 @@ Use these tools to inspect and edit files, run shell commands or Python, manage 
 
 None of these tools needs credentials or dashboard setup; `docker` needs Docker daemon access in the runtime that runs it.
 `docker`, `file_generation`, and `visualization` depend on the `docker`, `reportlab` and `python-docx`, and `matplotlib` packages, which install on first use unless [automatic dependency installation](index.md#automatic-dependency-installation) is disabled.
+`python_sandbox` needs `pydantic-monty`, available through the `mindroom[python_sandbox]` extra.
 
 ### Where these tools run
 
 `filesystem`, `shell` and `docker` run in a worker by default when a worker backend or sandbox proxy is configured, and `reasoning` always runs in the primary process.
+`python_sandbox` runs in the primary runtime by default and does not require a worker or `allow_shell_without_worker`.
 Whether the other tools here also run in a worker depends on the [execution mode](../deployment/sandbox-proxy.md#execution-modes).
 Change this with `defaults.worker_tools` or `agents.<name>.worker_tools`, as described in [Worker Routing](../deployment/sandbox-proxy.md#worker-routing).
 `worker_scope` decides how worker runtimes are shared between agents and users; see [Worker scopes](../deployment/sandbox-proxy.md#worker-scopes).
@@ -560,6 +563,20 @@ calculate("divide", 22, 7)
 calculate("factorial", 6)
 calculate("is_prime", 97)
 ```
+
+## [`python_sandbox`]
+
+Add `python_sandbox` to an agent's `tools` to run `python_sandbox(code, timeout=None)` for in-memory tasks such as parsing JSON, summing data, or computing dates.
+Each call runs a fresh Monty sandbox supporting a subset of Python 3.14 and its standard library.
+It cannot access the filesystem, network, or environment variables, start subprocesses, or import third-party packages such as NumPy or pandas.
+The tool returns printed text and the last expression's value, if any.
+The optional `timeout` is in seconds and can shorten, but not raise, the configured timeout.
+
+| Option | Type | Default | Valid values |
+| --- | --- | --- | --- |
+| `max_memory_mb` | number | `64` | `8`–`512` MiB |
+| `timeout_seconds` | number | `10` | `0.5`–`60` seconds |
+| `max_output_bytes` | integer | `51200` (50 KiB) | `1024`–`1048576` bytes |
 
 ## [`reasoning`]
 

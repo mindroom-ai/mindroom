@@ -34,8 +34,27 @@ def _encoded_size(value: object) -> int:
     return len(json.dumps(value, ensure_ascii=False).encode())
 
 
-def project_cli_result(result: object, policy: ToolOutputFilePolicy | None, tool_name: str) -> object:
-    """Save large text through the normal output policy without changing execution status."""
+def _inline_only_result(result: object) -> object:
+    if _encoded_size(result) <= _INLINE_BUDGET:
+        return result
+    if not isinstance(result, str):
+        return {"error": "Result exceeds the CLI inline limit and output files are disabled."}
+    suffix = "... (truncated)"
+    preview = result[: _INLINE_BUDGET - len(suffix) - 2]
+    while _encoded_size(preview + suffix) > _INLINE_BUDGET:
+        preview = preview[: len(preview) // 2]
+    return preview + suffix
+
+
+def project_cli_result(
+    result: object,
+    policy: ToolOutputFilePolicy | None,
+    tool_name: str,
+    allow_output_files: bool = True,
+) -> object:
+    """Keep CLI results within the receipt budget without writing files for opted-out tools."""
+    if not allow_output_files:
+        return _inline_only_result(result)
     if policy is None:
         return result
     # ToolExecution already separated media. Don't save an existing receipt as another output file.

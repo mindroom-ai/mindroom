@@ -139,6 +139,8 @@ def approval_can_run_as_job(function: ToolFunction, toolkit: Toolkit) -> bool:
         isinstance(toolkit, JobTools | SubagentParentTools | WorkflowPeerTools | ManagedJobToolkit)
         or function.controls_run
         or function.require_explicit_approval
+        # Collected jobs can save their results, so file-free functions need inline approvals too.
+        or not function.allow_output_files
         # Mid-turn compaction acts on the enclosing model loop, never from a detached job.
         or function.registered_toolkit == "compact_context"
         # A connection opened for one run must finish its calls inside that run.
@@ -172,6 +174,7 @@ def wait_mode(
         isinstance(tool.toolkit, JobTools | SubagentParentTools | WorkflowPeerTools)
         or tool.function.registered_toolkit == "compact_context"
         or (tool.function.registered_toolkit == "delegate" and tool.function.name == STEER_SUBAGENT)
+        or not tool.function.allow_output_files  # Collecting a job can save its result to the workspace.
         or _is_background_job_excluded(tool, context)
         # A connection opened for one run must finish its calls inside that run.
         or requires_connect(tool.toolkit)

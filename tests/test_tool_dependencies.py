@@ -400,7 +400,9 @@ def test_auto_install_optional_extra_for_import_retry_skips_cache_invalidation_w
 
 
 def test_every_builtin_tool_dependency_resolves_to_its_own_installed_module() -> None:
-    """With every extra installed, each declared dependency this platform installs passes the construction pre-check, on a module of that package."""
+    """Each installed dependency passes the construction pre-check and resolves to its expected import owner."""
+    # Monty's metapackage pins both halves; only the client distribution contains the Python module.
+    import_owners = {"pydantic-monty": "pydantic-monty-client"}
     base_dependencies = _base_dependency_names()
     module_packages = importlib_metadata.packages_distributions()
     wrong: dict[str, list[str]] = {}
@@ -412,7 +414,7 @@ def test_every_builtin_tool_dependency_resolves_to_its_own_installed_module() ->
         foreign = [
             dep
             for dep in declared
-            if canonicalize_name(dep)
+            if import_owners.get(dep, canonicalize_name(dep))
             not in {
                 canonicalize_name(package)
                 for package in module_packages.get(_pip_name_to_import(dep).split(".")[0], [])

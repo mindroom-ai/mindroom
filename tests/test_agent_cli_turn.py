@@ -1768,11 +1768,16 @@ async def test_context_page_caps_complete_unicode_envelope(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("large_result", [False, True])
+@pytest.mark.parametrize(
+    ("large_result", "allow_output_files"),
+    [(False, True), (True, True), (True, False)],
+    ids=["small", "auto-saved", "inline-only"],
+)
 async def test_live_call_retains_frozen_arguments_and_bounds_terminal_output(
     tmp_path: Path,
     *,
     large_result: bool,
+    allow_output_files: bool,
 ) -> None:
 
     called = []
@@ -1784,7 +1789,10 @@ async def test_live_call_retains_frozen_arguments_and_bounds_terminal_output(
     async def authorize(key, arguments):
         return None
 
-    catalog = await _catalog(tmp_path, [_toolkit("state", change)])
+    toolkit = _toolkit("state", change)
+    (function,) = toolkit.functions
+    toolkit = replace(toolkit, functions=(replace(function, allow_output_files=allow_output_files),))
+    catalog = await _catalog(tmp_path, [toolkit])
     (tmp_path / "workspace").mkdir()
     owner = live_turn_tools_for_test(
         CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
@@ -1807,7 +1815,13 @@ async def test_live_call_retains_frozen_arguments_and_bounds_terminal_output(
     assert called == ["original"]
     assert receipt["status"] == "completed"
     outcome = ToolCallReceipt.model_validate(receipt).outcome
-    if large_result:
+    if large_result and not allow_output_files:
+        assert isinstance(outcome, str)
+        assert outcome.startswith("xxxx")
+        assert outcome.endswith("... (truncated)")
+        assert len(canonical_json(outcome).encode()) <= 16 * 1024
+        assert not list((tmp_path / "workspace").iterdir())
+    elif large_result:
         # The full output is saved to the agent's workspace, and the receipt that fits its budget references it.
         assert isinstance(outcome, dict)
         saved = outcome["mindroom_tool_output"]
@@ -1817,6 +1831,57 @@ async def test_live_call_retains_frozen_arguments_and_bounds_terminal_output(
     else:
         assert outcome == "original"
     await owner.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_result", [False, True], ids=["ordinary", "raw"])
+async def test_live_call_without_output_files_retains_parent_media(tmp_path: Path, raw_result: bool) -> None:
+    """Opted-out CLI calls return media to the shell without writing text or media to its workspace."""
+    text = "x" * (64 * 1024)
+    image = Image(content=b"png", mime_type="image/png")
+
+    async def produce() -> ToolValue:
+        return ToolValue(content=text, images=(image,))
+
+    toolkit = _toolkit("state", produce)
+    (function,) = toolkit.functions
+    toolkit = replace(toolkit, functions=(replace(function, allow_output_files=False),))
+    owner = await _native_owner(tmp_path, [], _allow, extra_toolkits=(toolkit,))
+
+    async def command() -> str:
+        window = cli_window()
+        operation = ToolCallOperation(
+            operation="tools.call",
+            call_id=uuid4(),
+            toolkit="state",
+            function="produce",
+            raw_result=raw_result,
+        )
+        await owner.operation(window=window, operation=operation)
+        call_id = str(operation.call_id)
+        receipt = await owner.get_call(call_id, wait=SETTLE_TIMEOUT_SECONDS, window=window)
+        assert (receipt["status"], receipt["error_kind"]) == ("completed", None)
+        if raw_result:
+            assert receipt["result_ref"] is True
+            assert json.loads(owner.get_call_result(call_id, window=window)) == {
+                "content": text,
+                "attachments": [{"kind": "image", "mime_type": "image/png"}],
+            }
+        else:
+            outcome = receipt["outcome"]
+            assert isinstance(outcome, str)
+            assert outcome.endswith("... (truncated)")
+            assert len(canonical_json(outcome).encode()) <= 16 * 1024
+        return "shell done"
+
+    try:
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            result = await owner.run_native_shell(command)
+    finally:
+        await owner.close()
+    assert isinstance(result, ToolValue)
+    assert result.images == (image,)
+    assert not list((tmp_path / "workspace").iterdir())
 
 
 @pytest.mark.asyncio
