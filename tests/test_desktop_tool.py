@@ -1852,7 +1852,7 @@ async def test_desktop_split_boundaries_and_fail_closed_migration(
 async def test_observation_none_settle_ms_validation_wire_omission_and_legacy_compat(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """observation='none' and settle_ms validate locally, omit settle_ms=0, translate legacy errors, and reject forged receipts."""
+    """observation='none' and settle_ms validate locally, omit settle_ms=0, and reject forged receipts."""
     ok_none = {"action": "click", "action_completed": True, "observation": {"mode": "none"}}
     ok_tree = {
         "action": "click",
@@ -1865,10 +1865,8 @@ async def test_observation_none_settle_ms_validation_wire_omission_and_legacy_co
         DesktopResponse("r1", "s", True, result=ok_none),
         DesktopResponse("r2", "s", True, result=ok_tree),
         DesktopResponse("r3", "s", True, result=ok_tree),
-        DesktopResponse("r4", "s", False, error="Desktop observation must be tree, screenshot, or both."),
-        DesktopResponse("r5", "s", False, error="Unexpected desktop parameters: settle_ms."),
-        DesktopResponse("r6", "s", True, result=ok_none),
-        DesktopResponse("r7", "s", True, result={**ok_none, "state": {"state_id": "s"}}),
+        DesktopResponse("r4", "s", True, result=ok_none),
+        DesktopResponse("r5", "s", True, result={**ok_none, "state": {"state_id": "s"}}),
     )
     tool = _configured_tool(monkeypatch)
     click = lambda **kw: tool.desktop_control("click", app="com.example.Editor", state_id="s1", x=10, y=10, **kw)  # noqa: E731
@@ -1920,12 +1918,339 @@ async def test_observation_none_settle_ms_validation_wire_omission_and_legacy_co
     assert json.loads((await click(observation="tree", settle_ms=500)).content)["status"] == "ok"
     assert request.await_args_list[2].args[1].parameters["settle_ms"] == 500
 
-    for idx_count, kwargs in ((4, {"observation": "none"}), (5, {"settle_ms": 500})):
-        legacy = json.loads((await click(**kwargs)).content)
-        assert legacy["status"] == "error"
-        assert "older version" in legacy["message"]
-        assert "No action was executed" in legacy["message"]
-        assert request.await_count == idx_count
-
     assert json.loads((await click(observation="both")).content)["status"] == "partial"
     assert json.loads((await click(observation="none")).content)["status"] == "partial"
+
+
+@pytest.mark.asyncio
+async def test_cached_capabilities_downgrade_optimization_flags_and_refresh_on_upgrade(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cached status capabilities downgrade only pure optimization flags pre-send and refresh when helper upgrades."""
+    ok_both = {
+        "action": "click",
+        "action_completed": True,
+        "observation": {"mode": "both"},
+        "state": {"state_id": "s2", "elements": []},
+    }
+    ok_tree = {
+        "action": "click",
+        "action_completed": True,
+        "observation": {"mode": "tree"},
+        "state": {"state_id": "s3", "elements": []},
+    }
+    ok_none = {"action": "click", "action_completed": True, "observation": {"mode": "none"}}
+    request = _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse(
+            "st-legacy",
+            "s",
+            True,
+            result={"bridge": {"version": "2026.10.100", "observation_modes": ["tree", "screenshot", "both"]}},
+        ),
+        DesktopResponse("c1", "s", True, result=ok_both, screenshot=MEDIA),
+        DesktopResponse("c2", "s", True, result=ok_tree),
+        DesktopResponse(
+            "st-clamped",
+            "s",
+            True,
+            result={
+                "bridge": {
+                    "version": "2026.11.740",
+                    "observation_modes": ["tree", "screenshot", "both"],
+                    "max_settle_ms": 1000,
+                },
+            },
+        ),
+        DesktopResponse("c3", "s", True, result=ok_tree),
+        DesktopResponse(
+            "st-new",
+            "s",
+            True,
+            result={
+                "bridge": {
+                    "version": "2026.11.751",
+                    "observation_modes": ["tree", "screenshot", "both", "none"],
+                    "max_settle_ms": 2000,
+                },
+            },
+        ),
+        DesktopResponse("c4", "s", True, result=ok_none),
+        DesktopResponse("c5", "s", True, result=ok_tree),
+    )
+    monkeypatch.setattr("mindroom.custom_tools.desktop.download_encrypted_screenshot", AsyncMock(return_value=b"jpeg"))
+    tool = _configured_tool(monkeypatch)
+    click = lambda **kw: tool.desktop_control("click", app="com.example.Editor", state_id="s1", x=10, y=10, **kw)  # noqa: E731
+
+    # 1. Legacy status caches unsupported observation="none" and missing max_settle_ms.
+    assert json.loads((await tool.desktop_read("status")).content)["status"] == "ok"
+
+    # observation="none" is stripped pre-send (single request, no wasted rejection) with non-fatal notice.
+    res_none = await click(observation="none")
+    payload_none = json.loads(res_none.content)
+    assert payload_none["status"] == "ok"
+    assert len(res_none.images) == 1
+    assert "2026.10.100" in payload_none["notice"]
+    assert "observation='none'" in payload_none["notice"]
+    assert "observation" not in request.await_args_list[1].args[1].parameters
+    assert request.await_count == 2
+
+    # settle_ms is stripped pre-send while supported observation="tree" is preserved.
+    payload_settle = json.loads((await click(observation="tree", settle_ms=500)).content)
+    assert payload_settle["status"] == "ok"
+    assert "settle_ms" in payload_settle["notice"]
+    assert request.await_args_list[2].args[1].parameters["observation"] == "tree"
+    assert "settle_ms" not in request.await_args_list[2].args[1].parameters
+
+    # 2. Helper advertising smaller max_settle_ms clamps settle_ms instead of failing.
+    assert json.loads((await tool.desktop_read("status")).content)["status"] == "ok"
+    payload_clamped = json.loads((await click(observation="tree", settle_ms=1500)).content)
+    assert payload_clamped["status"] == "ok"
+    assert "1500->1000" in payload_clamped["notice"]
+    assert request.await_args_list[4].args[1].parameters["settle_ms"] == 1000
+
+    # 3. Upgraded helper status refreshes capabilities; full flags pass through with no notice.
+    assert json.loads((await tool.desktop_read("status")).content)["status"] == "ok"
+    payload_new_none = json.loads((await click(observation="none")).content)
+    assert payload_new_none["status"] == "ok"
+    assert "notice" not in payload_new_none
+    assert request.await_args_list[6].args[1].parameters["observation"] == "none"
+
+    payload_new_settle = json.loads((await click(observation="tree", settle_ms=1500)).content)
+    assert payload_new_settle["status"] == "ok"
+    assert "notice" not in payload_new_settle
+    assert request.await_args_list[7].args[1].parameters["settle_ms"] == 1500
+
+
+@pytest.mark.asyncio
+async def test_lazy_skew_fallback_retries_once_and_caches_across_turns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cold-start pre-execution skew retries ONCE, caches device limits, and shares router cache across turns."""
+    ok_both = {
+        "action": "click",
+        "action_completed": True,
+        "observation": {"mode": "both"},
+        "state": {"state_id": "s2", "elements": []},
+    }
+    ok_tree = {
+        "action": "click",
+        "action_completed": True,
+        "observation": {"mode": "tree"},
+        "state": {"state_id": "s3", "elements": []},
+    }
+    monkeypatch.setattr("mindroom.custom_tools.desktop.download_encrypted_screenshot", AsyncMock(return_value=b"jpeg"))
+
+    request = _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse("r1", "s", False, error="Desktop observation must be tree, screenshot, or both."),
+        DesktopResponse("r2", "s", True, result=ok_both, screenshot=MEDIA),
+        DesktopResponse("r3", "s", True, result=ok_both, screenshot=MEDIA),
+        DesktopResponse("r4", "s", False, error="Unexpected desktop parameters: settle_ms."),
+        DesktopResponse("r5", "s", True, result=ok_tree),
+        DesktopResponse("r6", "s", True, result=ok_tree),
+    )
+    tool = _configured_tool(monkeypatch)
+    click = lambda **kw: tool.desktop_control("click", app="com.example.Editor", state_id="s1", x=10, y=10, **kw)  # noqa: E731
+
+    first = await click(observation="none")
+    first_payload = json.loads(first.content)
+    assert (first_payload["status"], len(first.images), request.await_count) == ("ok", 1, 2)
+    assert "observation='none'" in first_payload["notice"]
+    cmd_initial, cmd_retry = request.await_args_list[0].args[1], request.await_args_list[1].args[1]
+    assert cmd_initial.parameters["observation"] == "none"
+    assert "observation" not in cmd_retry.parameters
+    assert (cmd_retry.request_id != cmd_initial.request_id, cmd_retry.sequence) == (True, cmd_initial.sequence + 1)
+
+    # Warm cache avoids a second rejected round-trip.
+    second = json.loads((await click(observation="none")).content)
+    assert (second["status"], request.await_count) == ("ok", 3)
+    assert "observation" not in request.await_args_list[2].args[1].parameters
+
+    # settle_ms skew preserves observation="tree", retries once, and caches max_settle_ms=0.
+    settle_first = json.loads((await click(observation="tree", settle_ms=500)).content)
+    assert (settle_first["status"], request.await_count) == ("ok", 5)
+    assert "settle_ms" in settle_first["notice"]
+    assert request.await_args_list[4].args[1].parameters["observation"] == "tree"
+    assert "settle_ms" not in request.await_args_list[4].args[1].parameters
+    assert json.loads((await click(observation="tree", settle_ms=500)).content)["status"] == "ok"
+    assert request.await_count == 6
+
+    # Shared router.capabilities persists across separate DesktopTools instances (turns).
+    from mindroom.desktop.client import DeviceCapabilitiesCache  # noqa: PLC0415
+
+    shared_req = AsyncMock(
+        side_effect=[
+            DesktopResponse("sh1", "s", False, error="Desktop observation must be tree, screenshot, or both."),
+            DesktopResponse("sh2", "s", True, result=ok_both, screenshot=MEDIA),
+            DesktopResponse("sh3", "s", True, result=ok_both, screenshot=MEDIA),
+        ],
+    )
+    shared_router = SimpleNamespace(request=shared_req, capabilities=DeviceCapabilitiesCache())
+    monkeypatch.setattr("mindroom.custom_tools.desktop.desktop_response_router", lambda _client: shared_router)
+    turn1, turn2 = _configured_tool(monkeypatch), _configured_tool(monkeypatch)
+    assert (
+        json.loads(
+            (
+                await turn1.desktop_control(
+                    "click",
+                    app="com.example.Editor",
+                    state_id="s1",
+                    x=10,
+                    y=10,
+                    observation="none",
+                )
+            ).content,
+        )["status"]
+        == "ok"
+    )
+    turn2_payload = json.loads(
+        (
+            await turn2.desktop_control(
+                "click",
+                app="com.example.Editor",
+                state_id="s1",
+                x=10,
+                y=10,
+                observation="none",
+            )
+        ).content,
+    )
+    assert (turn2_payload["status"], shared_req.await_count) == ("ok", 3)
+    assert "observation='none'" in turn2_payload["notice"]
+
+
+@pytest.mark.asyncio
+async def test_lazy_skew_fallback_handles_combined_and_clamped_skew_while_failing_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Combined/clamped pre-execution skew retries once; unknown, completed, or semantic errors never retry."""
+    ok_both = {
+        "action": "click",
+        "action_completed": True,
+        "observation": {"mode": "both"},
+        "state": {"state_id": "s2", "elements": []},
+    }
+    ok_tree = {
+        "action": "click",
+        "action_completed": True,
+        "observation": {"mode": "tree"},
+        "state": {"state_id": "s3", "elements": []},
+    }
+    monkeypatch.setattr("mindroom.custom_tools.desktop.download_encrypted_screenshot", AsyncMock(return_value=b"jpeg"))
+
+    # Ancient helper rejecting both observation and settle_ms retries once with both stripped.
+    ancient_req = _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse("a1", "s", False, error="Unexpected desktop parameters: observation, settle_ms."),
+        DesktopResponse("a2", "s", True, result=ok_both, screenshot=MEDIA),
+    )
+    ancient_payload = json.loads(
+        (
+            await _configured_tool(monkeypatch).desktop_control(
+                "click",
+                app="com.example.Editor",
+                state_id="s1",
+                x=10,
+                y=10,
+                observation="tree",
+                settle_ms=500,
+            )
+        ).content,
+    )
+    assert (ancient_payload["status"], ancient_req.await_count) == ("ok", 2)
+    assert "observation='tree'" in ancient_payload["notice"]
+    assert "settle_ms" in ancient_payload["notice"]
+    assert "observation" not in ancient_req.await_args_list[1].args[1].parameters
+    assert "settle_ms" not in ancient_req.await_args_list[1].args[1].parameters
+
+    # Lower max_settle_ms range error clamps settle_ms and retries once.
+    clamp_req = _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse("cl1", "s", False, error="Desktop settle_ms must be an integer from 0 to 1000."),
+        DesktopResponse("cl2", "s", True, result=ok_tree),
+    )
+    clamp_payload = json.loads(
+        (
+            await _configured_tool(monkeypatch).desktop_control(
+                "click",
+                app="com.example.Editor",
+                state_id="s1",
+                x=10,
+                y=10,
+                observation="tree",
+                settle_ms=1500,
+            )
+        ).content,
+    )
+    assert (clamp_payload["status"], clamp_req.await_count) == ("ok", 2)
+    assert "1500->1000" in clamp_payload["notice"]
+    assert clamp_req.await_args_list[1].args[1].parameters["settle_ms"] == 1000
+
+    # Fail-closed invariants: NEVER retry on timeout/unknown, completed action, non-optimization params, or unsupported action.
+    for failure, call_kwargs in (
+        (DesktopRequestError("timed out", request_id="req-unknown"), {"observation": "none"}),
+        (
+            DesktopResponse(
+                "f1",
+                "s",
+                False,
+                error="Desktop observation must be tree, screenshot, or both.",
+                result={"action_completed": True},
+            ),
+            {"observation": "none"},
+        ),
+        (
+            DesktopResponse(
+                "f2",
+                "s",
+                False,
+                error="Unexpected desktop parameters: settle_ms.",
+                result={"action_outcome": "unknown"},
+            ),
+            {"observation": "tree", "settle_ms": 500},
+        ),
+        (
+            DesktopResponse("f3", "s", False, error="Unexpected desktop parameters: extra, settle_ms."),
+            {"observation": "tree", "settle_ms": 500},
+        ),
+        (
+            DesktopResponse("f4", "s", False, error="Unsupported desktop action: click."),
+            {"observation": "tree", "settle_ms": 500},
+        ),
+    ):
+        guard_req = _route_desktop_requests(monkeypatch, failure)
+        guard_payload = json.loads(
+            (
+                await _configured_tool(monkeypatch).desktop_control(
+                    "click",
+                    app="com.example.Editor",
+                    state_id="s1",
+                    x=10,
+                    y=10,
+                    **call_kwargs,
+                )
+            ).content,
+        )
+        assert (guard_payload["status"], guard_req.await_count) == ("error", 1)
+
+    # Retry itself failing never loops past one retry and surfaces the retry error.
+    retry_fail_req = _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse("rf1", "s", False, error="Desktop observation must be tree, screenshot, or both."),
+        DesktopResponse("rf2", "s", False, error="Control lease expired."),
+    )
+    retry_fail_payload = json.loads(
+        (
+            await _configured_tool(monkeypatch).desktop_control(
+                "click",
+                app="com.example.Editor",
+                state_id="s1",
+                x=10,
+                y=10,
+                observation="none",
+            )
+        ).content,
+    )
+    assert (retry_fail_payload["status"], retry_fail_req.await_count) == ("error", 2)
+    assert "Control lease expired" in retry_fail_payload["message"]

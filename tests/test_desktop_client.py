@@ -10,7 +10,14 @@ from unittest.mock import AsyncMock
 import pytest
 from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 
-from mindroom.desktop.client import _ROUTERS, DesktopRequestError, DesktopResponseRouter, desktop_response_router
+from mindroom.desktop.client import (
+    _ROUTERS,
+    DesktopRequestError,
+    DesktopResponseRouter,
+    DeviceCapabilities,
+    DeviceCapabilitiesCache,
+    desktop_response_router,
+)
 from mindroom.desktop.protocol import DESKTOP_RESPONSE_EVENT_TYPE, DesktopCommand, DesktopResponse
 from mindroom.matrix.olm_to_device import PinnedMatrixDevice
 
@@ -497,3 +504,133 @@ async def test_kill_shell_request_id_scoping_in_router(monkeypatch: pytest.Monke
     results = await asyncio.gather(run_task, k1, k2, k_handle)
     assert [r.result["ok"] for r in results] == ["start-1", "k1", "k2", "k-handle"]
     assert not router._pending
+
+
+def test_capabilities_cache_ttl_lru_status_parsing_and_unsupported_merging() -> None:
+    """Capability cache parses current/legacy status, merges skew observations, expires by TTL, and bounds size."""
+    now = [100.0]
+    cache = DeviceCapabilitiesCache(ttl_seconds=60.0, max_entries=2, clock=lambda: now[0])
+    d1 = PinnedMatrixDevice("@d1:example.org", "DEV1", "ed1")
+    d2 = PinnedMatrixDevice("@d2:example.org", "DEV2", "ed2")
+    d3 = PinnedMatrixDevice("@d3:example.org", "DEV3", "ed3")
+
+    assert cache.update_from_status(d1, {"online": True}) is None
+    assert cache.get(d1) is None
+
+    # Pre-#4478 helper status omits "none", max_settle_ms, and version.
+    legacy = cache.update_from_status(
+        d1,
+        {
+            "bridge": {
+                "gui_mode": "control",
+                "observation_modes": ["tree", "screenshot", "both"],
+                "durable_commands": True,
+            },
+        },
+    )
+    assert legacy == DeviceCapabilities(
+        observation_modes=frozenset({"tree", "screenshot", "both"}),
+        max_settle_ms=0,
+        version=None,
+        durable_commands=True,
+        recorded_at=100.0,
+    )
+
+    # Very old helper omitting observation_modes defaults to {"both"} and max_settle_ms=0.
+    ancient = cache.update_from_status(d2, {"bridge": {"gui_mode": "observe_only", "version": "2026.9.1"}})
+    assert ancient == DeviceCapabilities(
+        observation_modes=frozenset({"both"}),
+        max_settle_ms=0,
+        version="2026.9.1",
+        durable_commands=None,
+        recorded_at=100.0,
+    )
+
+    # Access d1 so d2 becomes least-recently-used; adding d3 evicts d2.
+    assert cache.get(d1) == legacy
+    cache.set(
+        d3,
+        DeviceCapabilities(observation_modes=frozenset({"both", "tree"}), max_settle_ms=1000, version="2026.11.750"),
+    )
+    assert cache.get(d2) is None
+    assert cache.get(d1) is not None
+
+    # Merging unsupported limits narrows capabilities while keeping version.
+    merged = cache.record_unsupported(d3, max_settle_ms=0)
+    assert merged.observation_modes == frozenset({"both", "tree"})
+    assert merged.max_settle_ms == 0
+    assert merged.version == "2026.11.750"
+
+    # TTL expiration clears stale capabilities so upgraded helpers are re-probed.
+    now[0] = 161.0
+    assert cache.get(d1) is None
+    assert cache.get(d3) is None
+
+
+@pytest.mark.asyncio
+async def test_router_refreshes_device_capabilities_on_status_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Successful status replies update DesktopResponseRouter.capabilities while error replies do not."""
+    client = FakeClient()
+    router = DesktopResponseRouter(client)
+    monkeypatch.setattr("mindroom.desktop.client.authenticated_sender_matches", lambda *_args: True)
+    monkeypatch.setattr("mindroom.desktop.client.send_encrypted_to_device", AsyncMock())
+
+    # Failed status does not populate cache.
+    t_fail = asyncio.create_task(
+        router.request(TARGET, _command(request_id="s-fail", action="status"), timeout_seconds=1),
+    )
+    await asyncio.sleep(0)
+    router.on_to_device_event(_event(DesktopResponse("s-fail", "session-1", False, error="offline")))
+    await t_fail
+    assert router.capabilities.get(TARGET) is None
+
+    # Legacy status populates cache, and a subsequent upgraded status overwrites it.
+    t1 = asyncio.create_task(router.request(TARGET, _command(request_id="s-1", action="status"), timeout_seconds=1))
+    await asyncio.sleep(0)
+    router.on_to_device_event(
+        _event(
+            DesktopResponse(
+                "s-1",
+                "session-1",
+                True,
+                result={"bridge": {"observation_modes": ["tree", "screenshot", "both"]}},
+            ),
+        ),
+    )
+    await t1
+    caps = router.capabilities.get(TARGET)
+    assert caps is not None
+    assert (caps.observation_modes, caps.max_settle_ms, caps.version) == (
+        frozenset({"tree", "screenshot", "both"}),
+        0,
+        None,
+    )
+
+    t2 = asyncio.create_task(router.request(TARGET, _command(request_id="s-2", action="status"), timeout_seconds=1))
+    await asyncio.sleep(0)
+    router.on_to_device_event(
+        _event(
+            DesktopResponse(
+                "s-2",
+                "session-1",
+                True,
+                result={
+                    "bridge": {
+                        "version": "2026.11.751",
+                        "observation_modes": ["tree", "screenshot", "both", "none"],
+                        "max_settle_ms": 2000,
+                        "durable_commands": True,
+                    },
+                },
+            ),
+        ),
+    )
+    await t2
+    upgraded = router.capabilities.get(TARGET)
+    assert upgraded is not None
+    assert (upgraded.observation_modes, upgraded.max_settle_ms, upgraded.version, upgraded.durable_commands) == (
+        frozenset({"tree", "screenshot", "both", "none"}),
+        2000,
+        "2026.11.751",
+        True,
+    )

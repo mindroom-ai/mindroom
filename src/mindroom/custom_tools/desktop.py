@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import asdict, dataclass, replace
 from itertools import count
@@ -15,7 +16,12 @@ from mindroom.custom_tools.desktop_attachment import (
 )
 from mindroom.custom_tools.desktop_shell import desktop_setup_error, run_desktop_shell_command
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
-from mindroom.desktop.client import DesktopRequestError, desktop_response_router
+from mindroom.desktop.client import (
+    DesktopRequestError,
+    DeviceCapabilities,
+    DeviceCapabilitiesCache,
+    desktop_response_router,
+)
 from mindroom.desktop.configuration import (
     DesktopConfigurationState,
     DesktopConfigurationStatus,
@@ -25,6 +31,7 @@ from mindroom.desktop.credentials import load_desktop_credentials
 from mindroom.desktop.input import DESKTOP_SCROLL_DIRECTIONS, normalize_key_chord
 from mindroom.desktop.media import DesktopMediaError, download_encrypted_media, download_encrypted_screenshot
 from mindroom.desktop.protocol import (
+    DESKTOP_APP_ACTIONS,
     DESKTOP_APP_CONTROL_ACTIONS,
     DESKTOP_CONTROL_ACTIONS,
     DESKTOP_FILE_ACTIONS,
@@ -50,6 +57,7 @@ from mindroom.tool_system.worker_routing import ResolvedWorkerTarget  # noqa: TC
 if TYPE_CHECKING:
     import nio
 
+    from mindroom.matrix.olm_to_device import PinnedMatrixDevice
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
 
@@ -239,6 +247,7 @@ class DesktopTools(Toolkit):
         self._worker_target = worker_target
         self._command_session_id = uuid4().hex
         self._command_sequences = count()
+        self._fallback_capabilities = DeviceCapabilitiesCache()
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
         """Close run_desktop_shell's parameters schema."""
@@ -385,25 +394,15 @@ class DesktopTools(Toolkit):
                 settle_ms=app_arguments.settle_ms,
                 timeout_seconds=transport_timeout,
             )
-            if mode != "both":
-                parameters["observation"] = mode
-            if resolved_settle_ms > 0:
-                parameters["settle_ms"] = resolved_settle_ms
-            now_ms = round(time.time() * 1000)
-            desktop_command = DesktopCommand(
-                request_id=uuid4().hex,
-                session_id=self._command_session_id,
-                sequence=next(self._command_sequences),
-                issued_at_ms=now_ms,
-                expires_at_ms=now_ms + round(transport_timeout * 1000),
-                action=action,  # ty: ignore[invalid-argument-type] - validated by the action parameter builders.
+            response, effective_mode, effective_settle_ms, notice = await self._dispatch_with_downgrade(
+                client=context.client,
+                target=configuration.target,
+                action=action,
                 requester_id=requester_id,
                 agent_name=agent_name,
                 parameters=parameters,
-            )
-            response = await desktop_response_router(context.client).request(
-                configuration.target,
-                desktop_command,
+                mode=mode,
+                settle_ms=resolved_settle_ms,
                 timeout_seconds=transport_timeout,
             )
             result = await _tool_result_from_response(
@@ -413,8 +412,9 @@ class DesktopTools(Toolkit):
                 timeout_seconds=configuration.timeout_seconds,
                 context=context,
                 return_attachment=return_attachment,
-                requested_mode=mode,
-                requested_settle_ms=resolved_settle_ms,
+                requested_mode=effective_mode,
+                requested_settle_ms=effective_settle_ms,
+                notice=notice,
             )
         except DesktopRequestError as exc:
             result = ToolValue(
@@ -473,6 +473,77 @@ class DesktopTools(Toolkit):
             credential_scope=credential_scope,
             configuration=configuration,
         )
+
+    async def _dispatch_with_downgrade(
+        self,
+        *,
+        client: nio.AsyncClient,
+        target: PinnedMatrixDevice,
+        action: str,
+        requester_id: str,
+        agent_name: str,
+        parameters: dict[str, object],
+        mode: DesktopObservationMode,
+        settle_ms: int,
+        timeout_seconds: float,
+    ) -> tuple[DesktopResponse, DesktopObservationMode, int, str | None]:
+        router = desktop_response_router(client)
+        capabilities_cache = self._capabilities_cache(router)
+        cached_caps = capabilities_cache.get(target)
+        effective_mode, effective_settle_ms, downgraded_flags = _apply_capability_downgrade(
+            action,
+            mode=mode,
+            settle_ms=settle_ms,
+            capabilities=cached_caps,
+        )
+
+        async def _send(send_mode: DesktopObservationMode, send_settle_ms: int) -> DesktopResponse:
+            wire_params = dict(parameters)
+            if send_mode != "both":
+                wire_params["observation"] = send_mode
+            if send_settle_ms > 0:
+                wire_params["settle_ms"] = send_settle_ms
+            now_ms = round(time.time() * 1000)
+            cmd = DesktopCommand(
+                request_id=uuid4().hex,
+                session_id=self._command_session_id,
+                sequence=next(self._command_sequences),
+                issued_at_ms=now_ms,
+                expires_at_ms=now_ms + round(timeout_seconds * 1000),
+                action=action,  # ty: ignore[invalid-argument-type] - validated by the action parameter builders.
+                requester_id=requester_id,
+                agent_name=agent_name,
+                parameters=wire_params,
+            )
+            return await router.request(target, cmd, timeout_seconds=timeout_seconds)
+
+        response = await _send(effective_mode, effective_settle_ms)
+        skew = _detect_skew_limits(action, response, sent_mode=effective_mode, sent_settle_ms=effective_settle_ms)
+        if skew is not None:
+            updated = capabilities_cache.record_unsupported(target, observation_modes=skew[0], max_settle_ms=skew[1])
+            retry_mode, retry_settle_ms, retry_flags = _apply_capability_downgrade(
+                action,
+                mode=effective_mode,
+                settle_ms=effective_settle_ms,
+                capabilities=updated,
+            )
+            if (retry_mode, retry_settle_ms) != (effective_mode, effective_settle_ms):
+                effective_mode, effective_settle_ms = retry_mode, retry_settle_ms
+                downgraded_flags = (*downgraded_flags, *retry_flags)
+                response = await _send(effective_mode, effective_settle_ms)
+        if action == "status" and response.ok:
+            capabilities_cache.update_from_status(target, response.result)
+        active_caps = cached_caps or capabilities_cache.get(target)
+        notice = (
+            _downgrade_notice(downgraded_flags, helper_version=active_caps.version if active_caps else None)
+            if downgraded_flags
+            else None
+        )
+        return response, effective_mode, effective_settle_ms, notice
+
+    def _capabilities_cache(self, router: object) -> DeviceCapabilitiesCache:
+        cache = getattr(router, "capabilities", None)
+        return cache if isinstance(cache, DeviceCapabilitiesCache) else self._fallback_capabilities
 
     def _credential_scope(self, context: ToolRuntimeContext | None) -> tuple[str, str] | None:
         return desktop_credential_scope(context, self._worker_target)
@@ -549,6 +620,87 @@ def _resolve_observation_and_settle(
     return mode, resolved_settle_ms
 
 
+_SETTLE_RANGE_ERROR_RE = re.compile(r"^Desktop settle_ms must be an integer from 0 to (\d+)\.$")
+_UNEXPECTED_PARAMETERS_PREFIX = "Unexpected desktop parameters: "
+
+
+def _apply_capability_downgrade(
+    action: str,
+    *,
+    mode: DesktopObservationMode,
+    settle_ms: int,
+    capabilities: DeviceCapabilities | None,
+) -> tuple[DesktopObservationMode, int, tuple[str, ...]]:
+    """Strip or clamp only pure-optimization flags known unsupported by the cached helper."""
+    if capabilities is None or action not in DESKTOP_APP_ACTIONS:
+        return mode, settle_ms, ()
+    effective_mode, effective_settle_ms = mode, settle_ms
+    flags: list[str] = []
+    if mode != "both" and capabilities.observation_modes is not None and mode not in capabilities.observation_modes:
+        effective_mode = "both"
+        flags.append(f"observation={mode!r}")
+    if settle_ms > 0 and capabilities.max_settle_ms is not None:
+        if capabilities.max_settle_ms <= 0:
+            effective_settle_ms = 0
+            flags.append("settle_ms")
+        elif settle_ms > capabilities.max_settle_ms:
+            effective_settle_ms = capabilities.max_settle_ms
+            flags.append(f"settle_ms={settle_ms}->{effective_settle_ms}")
+    return effective_mode, effective_settle_ms, tuple(flags)
+
+
+def _detect_skew_limits(
+    action: str,
+    response: DesktopResponse,
+    *,
+    sent_mode: DesktopObservationMode,
+    sent_settle_ms: int,
+) -> tuple[frozenset[str] | None, int | None] | None:
+    """Return ``(observation_modes, max_settle_ms)`` ONLY on proven pre-execution optimization skew."""
+    error = response.error
+    if (
+        action not in DESKTOP_APP_ACTIONS
+        or response.ok
+        or response.result.get("action_completed") is True
+        or response.result.get("action_outcome") not in (None, "not_sent")
+        or not isinstance(error, str)
+        or not error
+    ):
+        return None
+    if sent_mode == "none" and error == "Desktop observation must be tree, screenshot, or both.":
+        return frozenset({"tree", "screenshot", "both"}), None
+    if error.startswith(_UNEXPECTED_PARAMETERS_PREFIX) and error.endswith("."):
+        unexpected = frozenset(
+            p.strip() for p in error[len(_UNEXPECTED_PARAMETERS_PREFIX) : -1].split(",") if p.strip()
+        )
+        sent_opt = frozenset(
+            k for k, on in (("observation", sent_mode != "both"), ("settle_ms", sent_settle_ms > 0)) if on
+        )
+        if unexpected and unexpected <= sent_opt:
+            return (
+                frozenset({"both"}) if "observation" in unexpected else None,
+                0 if "settle_ms" in unexpected else None,
+            )
+    if sent_settle_ms > 0 and (match := _SETTLE_RANGE_ERROR_RE.match(error)) is not None:
+        helper_max = int(match.group(1))
+        if 0 <= helper_max < sent_settle_ms:
+            return None, helper_max
+    return None
+
+
+def _downgrade_notice(downgraded_flags: tuple[str, ...], *, helper_version: str | None = None) -> str:
+    label = f"Older desktop helper ({helper_version})" if helper_version else "Older desktop helper"
+    verb = (
+        "with adjusted optimization flags"
+        if any("->" in flag for flag in downgraded_flags)
+        else "without unsupported optimization flags"
+    )
+    return (
+        f"{label} detected; executed {verb} ({', '.join(downgraded_flags)}). "
+        "Upgrade the desktop helper for faster chained steps."
+    )
+
+
 def _failed_response_error(
     action: str,
     response: DesktopResponse,
@@ -580,6 +732,7 @@ async def _tool_result_from_response(
     return_attachment: bool,
     requested_mode: DesktopObservationMode = "both",
     requested_settle_ms: int = 0,
+    notice: str | None = None,
 ) -> ToolValue:
     if not response.ok:
         return _failed_response_error(
@@ -594,11 +747,13 @@ async def _tool_result_from_response(
             if action == "request_status"
             else _ok_result(action, response.result)
         )
+    notice_fields: dict[str, object] = {"notice": notice} if notice is not None else {}
     content = custom_tool_payload(
         "desktop",
         "ok",
         action=action,
         result=response.result,
+        **notice_fields,
     )
     if response.screenshot is None:
         return _result_without_screenshot(
@@ -606,6 +761,7 @@ async def _tool_result_from_response(
             response=response,
             content=content,
             requested_mode=requested_mode,
+            notice=notice,
         )
     try:
         image_bytes = await download_encrypted_screenshot(
@@ -623,6 +779,7 @@ async def _tool_result_from_response(
                     "Accessibility state was returned, but its app screenshot could not be decrypted; "
                     "request get_app_state again before acting."
                 ),
+                **notice_fields,
             )
         if action not in DESKTOP_CONTROL_ACTIONS:
             raise
@@ -638,6 +795,7 @@ async def _tool_result_from_response(
                 "The desktop action completed, but its follow-up screenshot could not be decrypted; "
                 f"do not repeat the action automatically. {follow_up}"
             ),
+            **notice_fields,
         )
     if return_attachment:
         attachment = register_runtime_screenshot_attachment(
@@ -650,6 +808,7 @@ async def _tool_result_from_response(
             "ok",
             action=action,
             result=response.result,
+            **notice_fields,
             **screenshot_attachment_result_fields(attachment),
         )
     return ToolValue(
@@ -664,6 +823,7 @@ def _result_without_screenshot(
     response: DesktopResponse,
     content: str,
     requested_mode: DesktopObservationMode = "both",
+    notice: str | None = None,
 ) -> ToolValue:
     if action in {"status", "list_apps"}:
         return ToolValue(content=content)
@@ -683,8 +843,14 @@ def _result_without_screenshot(
         and "warning" not in response.result
     ):
         return ToolValue(content=content)
+    notice_fields: dict[str, object] = {"notice": notice} if notice is not None else {}
     if action == "get_app_state" and isinstance(response.result.get("warning"), str):
-        return _partial_result(action, result=response.result, message=_partial_warning(response.result))
+        return _partial_result(
+            action,
+            result=response.result,
+            message=_partial_warning(response.result),
+            **notice_fields,
+        )
     action_may_have_run = (
         response.result.get("action_completed") is True or response.result.get("action_outcome") == "unknown"
     )
@@ -693,6 +859,7 @@ def _result_without_screenshot(
             action,
             result=response.result,
             message=_partial_warning(response.result),
+            **notice_fields,
         )
     return _error_result(action, "Desktop response did not include the required app screenshot.")
 
