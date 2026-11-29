@@ -19,6 +19,7 @@ from mindroom.llm.errors import (
     InvalidRequest,
     ProviderError,
     RateLimited,
+    fails_over,
 )
 from mindroom.llm.provider import ModelIdentity, ToolCallReady, TurnCompleted
 from mindroom.providers.assistant_turn import TurnTimer
@@ -89,6 +90,20 @@ async def test_repeated_unoffered_batches_fail_without_waiting_for_idle() -> Non
     ("fields", "diagnostic", "kind", "reply_kind", "hint"),
     [
         ({"statusCode": 403}, "", AuthenticationFailed, "authentication_failed", "sign-in and model access"),
+        (
+            {"errorType": "authorization", "errorCode": "org_policy", "statusCode": 403},
+            "Copilot policy denied model access",
+            AuthenticationFailed,
+            "authentication_failed",
+            "sign-in and model access",
+        ),
+        (
+            {"errorType": "authentication", "statusCode": 403},
+            "",
+            AuthenticationFailed,
+            "authentication_failed",
+            "sign-in",
+        ),
         ({"errorType": "AuthenticationFailed"}, "", AuthenticationFailed, "authentication_failed", "sign-in"),
         ({"statusCode": 429}, "account quota exhausted", ProviderError, "quota_exhausted", "quota is exhausted"),
         ({"providerErrorCode": "rate_limit_error"}, "", RateLimited, "rate_limited", "rate limited"),
@@ -130,6 +145,8 @@ async def test_session_error_classifies_diagnostics_without_showing_them_in_repl
     assert type(error) is kind
     reply = describe_reply_error(error)
     assert reply.kind == reply_kind
+    if kind is AuthenticationFailed:
+        assert fails_over(error) is True
     if reply_kind == "quota_exhausted":
         assert error.code == QUOTA_EXHAUSTED
     assert all(

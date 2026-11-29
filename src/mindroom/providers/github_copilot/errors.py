@@ -6,6 +6,7 @@ import re
 
 from mindroom.llm.errors import (
     QUOTA_EXHAUSTED,
+    SAFEGUARD_REFUSAL,
     AuthenticationFailed,
     ContextWindowExceeded,
     InvalidRequest,
@@ -41,7 +42,10 @@ def classify_copilot_error(
     detail = diagnostic.casefold().replace("_", " ")
     if dlp_block or re.search(r"\b(?:dlp[ -]block(?:ed)?|inline[ -]restricted|data loss prevention)\b", detail):
         hint = "GitHub Copilot blocked the request under its data loss prevention policy. Remove restricted content."
-        return ProviderError(hint, provider=provider, status_code=status_code, code="dlp_blocked")
+        return ProviderError(hint, provider=provider, status_code=status_code, code=SAFEGUARD_REFUSAL)
+    if error_type == "policy" or code == "safety" or re.search(r"policy_violation|content_filter", code or ""):
+        hint = "GitHub Copilot rejected the request under its policy."
+        return ProviderError(hint, provider=provider, status_code=status_code, code=SAFEGUARD_REFUSAL)
     if status_code == 402 or re.search(r"\b(?:402|quota)\b", detail):
         status_code = 402
     elif status_code == 403 or re.search(r"\b(?:403|forbidden|entitlements?)\b", detail):

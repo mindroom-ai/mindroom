@@ -1,4 +1,4 @@
-"""Only MindRoom tools can reach inference; isolated session state is deleted before process stop."""
+"""Only MindRoom tools can reach inference; isolated session state is removed on process cleanup."""
 # ruff: noqa: D103
 
 from __future__ import annotations
@@ -28,16 +28,17 @@ _MESSAGES = [Message(role="system", content="Only do the requested lookup."), Me
 _GATE = ["session.tools.initializeAndValidate", "session.tools.getCurrentMetadata"]
 
 
-def _assert_deleted_before_exit(cli: FakeCli) -> None:
+def _assert_detached_before_exit(cli: FakeCli) -> None:
     [created] = cli.rpc("session.create")
-    assert cli.rpc("session.delete") == [{"sessionId": created["sessionId"]}]
+    assert cli.rpc("session.detach") == [{"sessionId": created["sessionId"]}]
+    assert cli.rpc("session.delete") == []
     records = cli.entries()
-    deleted = next(index for index, entry in enumerate(records) if entry.get("method") == "session.delete")
+    detached = next(index for index, entry in enumerate(records) if entry.get("method") == "session.detach")
     assert cli.rpc("runtime.shutdown") == [{}]
     stopping = next(index for index, entry in enumerate(records) if entry.get("method") == "runtime.shutdown")
     exited = next(index for index, entry in enumerate(records) if entry["kind"] == "exit")
-    assert deleted < stopping < exited
-    assert records[deleted]["pid"] == records[stopping]["pid"] == records[exited]["pid"]
+    assert detached < stopping < exited
+    assert records[detached]["pid"] == records[stopping]["pid"] == records[exited]["pid"]
     assert list((cli.storage / "github_copilot").iterdir()) == []
 
 
@@ -123,7 +124,7 @@ async def test_create_uses_only_mindroom_prompt_and_tools_in_both_credential_mod
         *_GATE,
         "session.send",
     ]
-    _assert_deleted_before_exit(cli)
+    _assert_detached_before_exit(cli)
 
 
 async def test_tool_inventory_gate_fails_closed_on_a_same_count_tool_substitution(tmp_path: Path) -> None:
@@ -136,4 +137,4 @@ async def test_tool_inventory_gate_fails_closed_on_a_same_count_tool_substitutio
     for method in _GATE:
         assert len(cli.rpc(method)) == 1
     assert cli.rpc("session.send") == []
-    _assert_deleted_before_exit(cli)
+    _assert_detached_before_exit(cli)

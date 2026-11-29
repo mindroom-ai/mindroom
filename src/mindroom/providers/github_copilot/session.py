@@ -70,7 +70,6 @@ class _Runtime:
     provider: str
     queue: asyncio.Queue[SessionEvent | Exception] = field(default_factory=asyncio.Queue)
     rpc: JsonRpcClient | None = None
-    session_id: str | None = None
     session: CopilotSession | None = None
     closing: bool = False
 
@@ -115,16 +114,6 @@ class _Runtime:
                 with suppress(Exception):
                     async with asyncio.timeout(_DELETE_SECONDS):
                         await self.session.disconnect()
-            # delete_session can start a new process if no transport is installed. Never do that here.
-            if self.session_id is not None and self.client._client is self.rpc and self.rpc is not None:
-                try:
-                    async with asyncio.timeout(_DELETE_SECONDS):
-                        await self.client.delete_session(self.session_id)
-                except Exception as error:
-                    # The RPC can look under COPILOT_HOME instead of config_directory; we remove scratch below.
-                    missing_session_file = isinstance(error, JsonRpcError) and "Session file not found" in error.message
-                    if not self.disconnected and not missing_session_file:
-                        logger.warning("github_copilot_session_delete_failed")
         finally:
             try:
                 async with asyncio.timeout(_STOP_SECONDS):
@@ -135,6 +124,7 @@ class _Runtime:
                 except Exception:
                     logger.warning("github_copilot_runtime_stop_failed")
             finally:
+                # The session's config directory is inside scratch, so no SDK deletion is needed.
                 await asyncio.to_thread(_remove_scratch, self.scratch)
 
 
@@ -246,7 +236,7 @@ class LiveSession(LiveProcess):
         return not self._runtime.disconnected
 
     async def close(self) -> None:
-        """Delete the session and stop its runtime."""
+        """Detach the session, stop its runtime, and remove its scratch state."""
         await self._runtime.close()
 
 
@@ -265,10 +255,9 @@ async def _launch(
             if system is None:
                 return None
             names = tool_names(tools, options.provider)
-            runtime.session_id = str(uuid4())
             isolated = isolated_options(
                 model=options.model,
-                session_id=runtime.session_id,
+                session_id=str(uuid4()),
                 system=system,
                 scratch=runtime.scratch,
                 tools=tools,
@@ -278,7 +267,6 @@ async def _launch(
             )
             session = await runtime.client.create_session(**isolated)
             runtime.session = session
-            runtime.session_id = session.session_id
             await verify_isolation(session, names, options.provider)
         if not runtime.disconnected:
             live = LiveSession(session, runtime.queue, names, options.provider, runtime)

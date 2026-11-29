@@ -10,7 +10,6 @@ from unittest.mock import AsyncMock, Mock, create_autospec
 import pytest
 from copilot import CopilotClient, CopilotSession, GetAuthStatusResponse, JsonRpcError, Model, ModelCapabilities
 from copilot._jsonrpc import JsonRpcClient
-from structlog.testing import capture_logs
 
 from mindroom.llm.errors import AuthenticationFailed, ProviderError, ProviderUnavailable
 from mindroom.llm.provider import ToolSpec
@@ -38,7 +37,6 @@ class _Clients:
         self.modes: list[CopilotClientMode] = []
         self.use_login: list[bool | None] = []
         self.auth: GetAuthStatusResponse | Exception = GetAuthStatusResponse(True)
-        self.delete_error: JsonRpcError | None = None
         self.metadata: list[dict[str, object]] | None = []
         self.rpcs: list[JsonRpcClient] = []
         self.created: list[CreateSessionOptions] = []
@@ -64,13 +62,7 @@ class _Clients:
         client._client = rpc
         client.start.side_effect = lambda: self.lifecycle.append(("start", index))
         client.stop.side_effect = lambda: self.lifecycle.append(("stop", index))
-
-        def delete(_session_id: str) -> None:
-            self.lifecycle.append(("delete", index))
-            if self.delete_error is not None:
-                raise self.delete_error
-
-        client.delete_session.side_effect = delete
+        client.delete_session.side_effect = lambda _session_id: self.lifecycle.append(("delete", index))
         if isinstance(self.auth, Exception):
             client.get_auth_status.side_effect = self.auth
         else:
@@ -137,7 +129,7 @@ async def test_evicts_oldest_idle_before_parked_without_evicting_active(
     assert SESSIONS.claim(newer_key) is newer_idle
     assert SESSIONS.claim(parked_key) is parked
     assert SESSIONS.live == {parked, newer_idle, active, successor}
-    assert clients.lifecycle[-3:] == [("delete", 1), ("stop", 1), ("start", 4)]
+    assert clients.lifecycle[-2:] == [("stop", 1), ("start", 4)]
 
 
 async def test_idle_and_parked_sessions_have_distinct_expiry(
@@ -161,11 +153,11 @@ async def test_idle_and_parked_sessions_have_distinct_expiry(
     await SESSIONS.close_expired()
     assert SESSIONS.claim(parked_key) is None
     assert not list((tmp_path / "github_copilot").iterdir())
-    assert clients.lifecycle[-4:] == [("delete", 0), ("stop", 0), ("delete", 1), ("stop", 1)]
+    assert clients.lifecycle[-2:] == [("stop", 0), ("stop", 1)]
 
 
-async def test_close_cleans_up_when_delete_cannot_find_session(tmp_path: Path, clients: _Clients) -> None:
-    """The delete RPC can miss state stored under the session's private config directory."""
+async def test_close_detaches_and_removes_scratch_without_delete_rpc(tmp_path: Path, clients: _Clients) -> None:
+    """Removing scratch also removes session state under the private config directory."""
     live = await _start(tmp_path)
     session_id = live.session.session_id
     config = clients.created[0]["config_directory"]
@@ -173,19 +165,13 @@ async def test_close_cleans_up_when_delete_cannot_find_session(tmp_path: Path, c
     scratch = Path(config).parent
     state = Path(config) / "session-state" / session_id
     state.mkdir(parents=True)
-    clients.delete_error = JsonRpcError(
-        -32603,
-        f"Request session.delete failed with message: Session file not found for {session_id}",
-    )
 
-    with capture_logs() as logs:
-        await SESSIONS.close_all()
+    await SESSIONS.close_all()
 
     request = clients.rpcs[0].request
     assert isinstance(request, AsyncMock)
     request.assert_any_await("session.detach", {"sessionId": session_id})
-    assert clients.lifecycle == [("start", 0), ("delete", 0), ("stop", 0)]
-    assert not any(entry["event"] == "github_copilot_session_delete_failed" for entry in logs)
+    assert clients.lifecycle == [("start", 0), ("stop", 0)]
     assert not scratch.exists()
 
 
@@ -229,7 +215,7 @@ async def test_refuses_untrusted_tool_inventory(
     with pytest.raises(ProviderError, match="did not expose exactly MindRoom's tools"):
         await _start(tmp_path, *tools)
 
-    assert clients.lifecycle == [("start", 0), ("delete", 0), ("stop", 0)]
+    assert clients.lifecycle == [("start", 0), ("stop", 0)]
     assert not list((tmp_path / "github_copilot").iterdir())
 
 

@@ -142,6 +142,9 @@ class Runtime:
         )
         assert 0 < self.turn_index <= len(turns), "Unexpected extra inference request"
         self.turn = turns[self.turn_index - 1]
+        if error := self.turn.get("session_error"):
+            self.event("session.error", **error)
+            return
         self.pending.clear()
         self.results.clear()
         turn_id = str(self.turn_index)

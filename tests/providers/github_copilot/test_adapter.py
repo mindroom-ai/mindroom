@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import traceback
+from functools import partial
 from typing import TYPE_CHECKING
 
 import pytest
@@ -14,12 +15,14 @@ from mindroom.agent_loop.tools import media_follow_up
 from mindroom.error_handling import describe_reply_error
 from mindroom.llm.errors import (
     QUOTA_EXHAUSTED,
+    SAFEGUARD_REFUSAL,
     AuthenticationFailed,
     ContextWindowExceeded,
     InvalidRequest,
     ProviderError,
     ProviderUnavailable,
     RateLimited,
+    fails_over,
 )
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message, ModelProvenance
@@ -34,6 +37,8 @@ from mindroom.llm.provider import (
     complete,
 )
 from mindroom.llm.usage import TokenCounts
+from mindroom.providers.pipeline.media import media_fallback_stream
+from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.fakes.scripted_model import tool_call
 from tests.providers.bare_adapter import completed, drain, drain_into
@@ -152,7 +157,7 @@ async def test_out_of_order_external_requests_yield_one_ordered_batch_and_resume
     ]
     assert external == ["call_b", "call_a"]
     assert cli.rpc("session.tools.handlePendingToolCall") == []
-    assert cli.rpc("session.delete") == []
+    assert cli.rpc("session.detach") == []
 
     # The stores may return a processed batch out of order. One result also failed.
     results = [_result("call_b", "no marker b", error=True), _result("call_a", "LILAC-HERON")]
@@ -218,7 +223,7 @@ async def test_a_stale_parked_process_is_retired_and_tool_results_are_replayed_c
     assert rebuilt["prompt"].startswith("<conversation-checkpoint>")
     for text in (current, "call_a", "LILAC-HERON"):
         assert text in rebuilt["prompt"]
-    assert {"sessionId": first["sessionId"]} in cli.rpc("session.delete")
+    assert {"sessionId": first["sessionId"]} in cli.rpc("session.detach")
     assert len(cli.entries("spawn")) == 2
     delivered = cli.rpc("session.tools.handlePendingToolCall")
     if rewritten:
@@ -310,13 +315,50 @@ async def test_runtime_crash_interrupts_the_stream_without_idle_or_a_false_compl
 
 
 @pytest.mark.parametrize(
+    ("fields", "hint"),
+    [
+        pytest.param({"dlpBlock": "inline_restricted"}, "data loss prevention", id="dlp"),
+        pytest.param(
+            {"errorType": "policy", "errorCode": "misalignment_policy_violation"},
+            "under its policy",
+            id="policy",
+        ),
+        pytest.param({"errorType": "policy"}, "under its policy", id="policy-type-only"),
+        pytest.param({"errorCode": "misalignment_policy_violation"}, "under its policy", id="policy-code-only"),
+        pytest.param({"errorCode": "content_filter"}, "under its policy", id="content-filter"),
+        pytest.param({"errorCode": "safety"}, "under its policy", id="safety"),
+    ],
+)
+async def test_session_refusals_do_not_retry_without_the_image(
+    tmp_path: Path,
+    fields: dict[str, str],
+    hint: str,
+) -> None:
+    error = {"errorType": "runtime", "statusCode": 403, "message": "Rejected by the runtime.", **fields}
+    cli = fake_cli(tmp_path, {"session_error": error}, {"text": ["Answered without the image."]})
+    provider = WrappedProvider(cli.provider(), partial(media_fallback_stream, fallback_prompt="Image omitted."))
+    image = Image(content=base64.b64decode(_PNG), format="png")
+    request = ModelRequest(messages=[Message(role="user", content="Inspect this image.", images=[image])])
+
+    async with asyncio.timeout(10):
+        with pytest.raises(ProviderError, match=hint) as raised:
+            await complete(provider, request)
+
+    assert type(raised.value) is ProviderError
+    assert (raised.value.status_code, raised.value.code) == (403, SAFEGUARD_REFUSAL)
+    assert fails_over(raised.value) is False
+    [sent] = cli.rpc("session.send")
+    assert sent["attachments"][0]["data"] == _PNG
+
+
+@pytest.mark.parametrize(
     ("code", "diagnostic", "kind", "status", "marker"),
     [
         (401, "rejected credential", AuthenticationFailed, 401, None),
         (-32603, "missing entitlement", AuthenticationFailed, 403, None),
         (-32603, "rate_limit_error", RateLimited, 429, None),
         (429, "account quota exceeded", ProviderError, 402, QUOTA_EXHAUSTED),
-        (403, "prompt_dlp_blocked", ProviderError, 403, "dlp_blocked"),
+        (403, "prompt_dlp_blocked", ProviderError, 403, SAFEGUARD_REFUSAL),
         (-32603, "maximum context length exceeded", ContextWindowExceeded, None, None),
         (-32602, "parameters rejected", InvalidRequest, 400, None),
         (-32603, "unrecognized RPC failure", ProviderError, None, None),
