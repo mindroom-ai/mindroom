@@ -106,6 +106,7 @@ class ApprovalCardView:
     responder_entity_name: str | None
     offers_timed_approval: bool
     any_arguments_offered: bool
+    explicit_confirmation: bool = False
     # The principal of the account that sends and edits the card; None for a card the router sent before upgrade.
     sender_principal_id: str | None = None
 
@@ -659,6 +660,7 @@ _VIEW_COLUMNS = f"""
     calls.expires_at_ns AS expires_at_ns, calls.decision AS decision, calls.invoking_agent AS invoking_agent,
     paused_reply.entity_name AS responder_entity_name,
     scope.delivery_id AS scope_delivery_id,
+    initial.payload_json AS initial_payload,
     scheduled.any_arguments_offered AS any_arguments_offered
 """
 # LEGACY_COMPAT: Approval cards the router sent, stored without a sender; see legacy_approval_records.py.
@@ -707,6 +709,11 @@ def _view(row: Row, card_event_id: str | None) -> ApprovalCardView:
         invoking_agent=cast("str | None", row["invoking_agent"]),
         responder_entity_name=cast("str | None", row["responder_entity_name"]),
         offers_timed_approval=row["scope_delivery_id"] is not None,
+        explicit_confirmation=(
+            row["initial_payload"] is not None
+            and decode_object_payload(row["initial_payload"], description="approval card").get("explicit_confirmation")
+            is True
+        ),
         any_arguments_offered=bool(row["any_arguments_offered"]),
         sender_principal_id=cast("str | None", row["sender_principal_id"]),
     )

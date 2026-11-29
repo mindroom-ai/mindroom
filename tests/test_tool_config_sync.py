@@ -66,7 +66,7 @@ IGNORED_AGNO_PARAMS = {
     "zep": {"add_instructions"},
     # MindRoom sets them from `defaults.allow_shell_without_worker` and the agent's `named_workers`, never from the
     # tool's own settings.
-    "shell": {"allow_without_worker", "named_workers"},
+    "shell": {"allow_without_worker", "named_workers", "runs_in_worker"},
 }
 # Words tool-call parsing reads as None or a boolean; a string parameter keeps them, except that one with a default
 # reads the null words as left out.

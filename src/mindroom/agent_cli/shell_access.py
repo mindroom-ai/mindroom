@@ -20,6 +20,7 @@ from mindroom.runtime_state import get_api_server_address
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.settings import resolve_tool_settings
 from mindroom.tools.shell import shell_refuses_commands
 from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
 from mindroom.workers.backends.docker_config import DOCKER_HOST_ALIAS
@@ -27,6 +28,7 @@ from mindroom.workers.backends.docker_config import DOCKER_HOST_ALIAS
 if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
 __all__ = ["agent_cli_shell_env", "minimal_shell_problems"]
 
@@ -146,12 +148,41 @@ def _worker_problems(runtime_paths: RuntimePaths) -> list[str]:
     return problems
 
 
-def minimal_shell_problems(config: Config, runtime_paths: RuntimePaths, agent_name: str) -> list[str]:
+def minimal_shell_problems(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    agent_name: str,
+    *,
+    worker_target: ResolvedWorkerTarget | None = None,
+) -> list[str]:
     """Return what keeps minimal Bash from reaching MindRoom where this agent's shell runs, each phrased as its fix."""
+    runs_in_primary = _shell_runs_in_primary(config, runtime_paths, agent_name)
+    if runs_in_primary:
+        tools = config_plugins(config, runtime_paths).tools
+        try:
+            for entry in resolve_agent_tools(config, agent_name, tools).candidates():
+                if entry.name != "shell":
+                    continue
+                settings = resolve_tool_settings(
+                    "shell",
+                    runtime_paths,
+                    tools=tools,
+                    worker_target=worker_target,
+                    tool_config_overrides=entry.tool_config_overrides,
+                    allowed_shared_services=(
+                        config.get_worker_grantable_credentials()
+                        if worker_target is not None and worker_target.worker_scope is not None
+                        else None
+                    ),
+                )
+                if settings.values.get("local_sandbox", "off") != "off":
+                    return ["Use standard mode: a local OS-sandboxed shell cannot run minimal Bash."]
+        except ValueError:
+            return [f"Fix the `shell` tool configuration of `{agent_name}` so it loads."]
     # Only this process's API serves the response grants, wherever the shell runs.
     if get_api_server_address() is None:
         return ["Run MindRoom with its API server (without `--no-api`), because the CLI calls back through it."]
-    if not _shell_runs_in_primary(config, runtime_paths, agent_name):
+    if not runs_in_primary:
         return _worker_problems(runtime_paths)
     if shell_refuses_commands(runtime_paths, allow_without_worker=config.defaults.allow_shell_without_worker):
         return [

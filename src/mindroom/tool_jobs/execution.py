@@ -137,6 +137,7 @@ def approval_can_run_as_job(function: ToolFunction, toolkit: Toolkit) -> bool:
         # A toolkit that prepares its calls' jobs is asked only once the call has its approval, as any call is.
         isinstance(toolkit, JobTools | SubagentParentTools | WorkflowPeerTools | ManagedJobToolkit)
         or function.controls_run
+        or function.require_explicit_approval
         # Mid-turn compaction acts on the enclosing model loop, never from a detached job.
         or function.registered_toolkit == "compact_context"
         # A connection opened for one run must finish its calls inside that run.
@@ -175,7 +176,14 @@ def wait_mode(
     ):
         return "native"
     # A call a CLI command makes returns to that command, whose own result is what the reply saves.
-    if inline_only or job_owns_execution() or depth > 0 or tool.function.controls_run or cli_dispatch_active():
+    if (
+        inline_only
+        or job_owns_execution()
+        or depth > 0
+        or tool.function.controls_run
+        or tool.function.require_explicit_approval
+        or cli_dispatch_active()
+    ):
         return "inline"
     return "managed"
 
@@ -345,6 +353,9 @@ def _wait_budget(call: ToolCall, *, mode: ToolWaitMode, depth: int, inline_only:
             call.arguments,
             owned_execution=inline_only or job_owns_execution() or depth > 0,
         )
+    if call.function.require_explicit_approval and background_after is not None:
+        msg = f"{BACKGROUND_AFTER} is not supported for tools that require explicit approval"
+        raise ValueError(msg)
     if call.function.controls_run and background_after is not None:
         msg = f"{BACKGROUND_AFTER} is not supported for tools that can stop the current model step"
         raise ValueError(msg)

@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING
 from mindroom.config.models import EffectiveToolConfig
 from mindroom.config.resolution import agent_policy, agent_tool_facts, expanded_tool_names
 from mindroom.constants import MAX_DELEGATION_DEPTH
+from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
+from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.settings import (
     offered_functions,
@@ -209,7 +211,16 @@ class AgentTools:
             allowed_shared_services=allowed,
             tool_config_overrides=entry.tool_config_overrides,
         )
-        return offered_functions(self.tools.entries[entry.name], settings.values, validate_filters=validate_filters)
+        runs_in_worker = entry.name == "shell" and (
+            paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
+            or self.runs_in_worker(entry.name, tool_placement(paths, self.tools))
+        )
+        return offered_functions(
+            self.tools.entries[entry.name],
+            settings.values,
+            validate_filters=validate_filters,
+            runs_in_worker=runs_in_worker,
+        )
 
     def explicit_include_tools(
         self,

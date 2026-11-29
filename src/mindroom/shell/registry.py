@@ -274,6 +274,7 @@ class ProcessRegistry:
         finally:
             if isinstance(started, ActiveCommand):
                 started.close_spill()
+                started.close_captures()
             if handle is not None:
                 self._reservations.discard(handle)
 
@@ -455,6 +456,7 @@ class ProcessRegistry:
             max_runtime_seconds=max_runtime_seconds,
             log_file=log_file,
         )
+        active.output_capture = None
         monitor_task = asyncio.create_task(self._monitor_process(record, active.stdout_reader, active.stderr_reader))
         record.monitor_task = monitor_task
         self._records[handle] = record
@@ -466,8 +468,7 @@ class ProcessRegistry:
             try:
                 await active.cancel_and_cleanup()
             finally:
-                if log_file is not None:
-                    log_file.finish()
+                _kill_record(record)
             with contextlib.suppress(asyncio.CancelledError):
                 await monitor_task
             raise

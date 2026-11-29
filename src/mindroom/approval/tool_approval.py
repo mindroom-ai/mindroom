@@ -342,6 +342,7 @@ def human_gate(
     approver_id: str | None,
     room_id: str | None,
     thread_id: str | None,
+    allow_auto_approve_window: bool = True,
 ) -> ToolApprovalDecision | None:
     """Decide a gated call that no person needs to or can answer, or return None to ask its approver.
 
@@ -349,7 +350,8 @@ def human_gate(
     reason.
     """
     if (
-        auto_approve_expires_at(runtime_paths, room_id=room_id, thread_id=thread_id, requester_id=approver_id)
+        allow_auto_approve_window
+        and auto_approve_expires_at(runtime_paths, room_id=room_id, thread_id=thread_id, requester_id=approver_id)
         is not None
     ):
         return ToolApprovalDecision(approved=True)

@@ -2719,6 +2719,7 @@ def _job_call(
     approver: str | None = None,
     thread: str | None = "$thread",
     operation: str | None = "binding:shell",
+    explicit_confirmation: bool = False,
 ) -> asyncio.Task[BackgroundApprovalDecision]:
     """Ask about one gated call the way a background job does, through a card the job owns."""
     return asyncio.create_task(
@@ -2741,6 +2742,7 @@ def _job_call(
             timeout_seconds=600,
             entity_name=agent,
             grant_operation=None if operation is None else ApprovalOperation(operation, "shell"),
+            explicit_confirmation=explicit_confirmation,
         ),
     )
 
@@ -2798,6 +2800,40 @@ async def test_job_card_offers_timed_approval_when_a_paused_reply_card_would(
                 CallKey.detached("tool-job:first", "call-first"),
             )
             assert decision is None
+    finally:
+        await _stop(waiting)
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_explicit_job_card_cannot_use_active_grant_or_auto_approve_sweep(
+    journal_database: Callable[[], EventJournalStore],
+    tmp_path: Path,
+) -> None:
+    """Even if passed a matching grant operation by mistake, this card needs its own answer."""
+    journal = journal_database()
+    manager = _manager(journal, tmp_path)
+    waiting = [_job_call(manager, "grant")]
+    try:
+        await _posted_job_card(journal, "grant")
+        assert (await _approve(manager, _job_card_event_id("grant"))).consumed
+        assert (await asyncio.wait_for(waiting[0], timeout=_JOB_DECISION_WAIT_SECONDS)).status == "approved"
+        waiting.append(_job_call(manager, "explicit", explicit_confirmation=True))
+        card = await _posted_job_card(journal, "explicit")
+        assert card.explicit_confirmation
+        assert not card.offers_timed_approval
+        assert (
+            await manager.pending_card_event_ids(
+                room_id="!room:test",
+                thread_id="$thread",
+                approver_user_id="@human:test",
+            )
+            == ()
+        )
+        assert not waiting[-1].done()
+        assert not (await _approve(manager, _job_card_event_id("explicit"))).consumed
+        assert (await _approve(manager, _job_card_event_id("explicit"), seconds=None)).consumed
+        assert (await asyncio.wait_for(waiting[-1], timeout=_JOB_DECISION_WAIT_SECONDS)).status == "approved"
     finally:
         await _stop(waiting)
         await manager.shutdown()

@@ -337,6 +337,34 @@ _STORAGE_RUNNER = {**_SCRATCH_RUNNER, "MINDROOM_STATIC_RUNNER_AGENT_STORAGE": "t
 
 
 @pytest.mark.parametrize(
+    ("mode", "env", "other_tools", "files"),
+    [
+        ("read_only", _PRIMARY, [], "read"),
+        ("workspace_write", _PRIMARY, [], "write"),
+        ("off", _PRIMARY, [], "write"),
+        ("read_only", _STORAGE_RUNNER, [], "write"),
+        ("read_only", _PRIMARY, ["filesystem"], "write"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_workspace_files_reflect_local_shell_sandbox_mode(
+    tmp_path: Path,
+    mode: str,
+    env: dict[str, str],
+    other_tools: list[str],
+    files: str,
+) -> None:
+    """Only a primary-local read-only shell stops counting as a workspace writer."""
+    helper = AgentConfig(
+        display_name="Helper",
+        tools=[{"shell": {"local_sandbox": mode}}, *other_tools],
+        access={"users": [ALICE]},
+    )
+    room = _room(tmp_path, {"helper": helper}, **env)
+    assert _access(await room.agents(ALICE)) == [("helper", files, "none")]
+
+
+@pytest.mark.parametrize(
     ("terminals", "env", "alice", "bob"),
     [
         ("type", {}, "type", "watch"),

@@ -17,6 +17,15 @@ MindRoom therefore never filters the paths, commands, or imports of code-executi
 
 An agent whose code-execution tools run in the primary process is trusted with everything that process can reach, so restricting its other tools protects nothing.
 The `shell` tool refuses commands in the primary process unless [`defaults.allow_shell_without_worker`](../configuration/agents.md#defaults) records that trust; other code-execution tools have no such setting.
+Operators who trust an agent to run locally can opt its shell into OS-level defense in depth through [`local_sandbox`](../tools/execution-and-coding.md#shell); this does not isolate the agent's other tools or replace worker isolation.
+See [Workers vs. Local OS Sandbox](../tools/execution-and-coding.md#workers-vs-local-os-sandbox) to choose among container isolation, local shell sandboxing, and trusted host execution.
+Treat configured writable roots, their contents, and passed-through values as intentional grants; on Linux a filesystem Unix socket in a mounted directory can still reach its host peer even without IP networking.
+Linux `full` shares the host network namespace; on both platforms `full` permits local IP connections such as the MindRoom API port without giving the command `MINDROOM_API_KEY`.
+The sandbox hides MindRoom's config, storage, and configured file-backed secrets, but separately managed operator files may remain readable under read-only system mounts such as `/etc`.
+Repository metadata outside the sandbox's readable paths, such as an external gitdir used by a Git worktree, is unavailable.
+On macOS, detached process groups can outlive the command without a kernel PID namespace, but remain subject to Seatbelt.
+Only an exact, explicitly approved foreground call may use the local shell's unsandboxed escalation; timed grants, auto-approve windows, background jobs, scripts, and scheduled calls cannot use it.
+An approved host command can execute code planted in a writable workspace, such as `.git/hooks`, so review its executable inputs as well as its text.
 
 An agent whose code-execution tools run in a worker must not reach more through its primary-process tools than its worker can.
 Tools such as `browser`, `attachments`, `matrix_message`, `gmail`, and `google_drive` run in the primary process by default even then, so they follow the agent's [`file_access`](#file-access) setting, which by default keeps them inside the agent workspace.

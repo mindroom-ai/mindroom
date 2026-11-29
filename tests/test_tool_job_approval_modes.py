@@ -48,7 +48,13 @@ from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, ToolJob
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.construction import ToolConstruction
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE, AdaptedToolkit, ToolFunction, ToolGate
+from mindroom.tool_system.tool_function import (
+    EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
+    POLICY_CONFIRMATION_APPROVAL_TYPE,
+    AdaptedToolkit,
+    ToolFunction,
+    ToolGate,
+)
 from tests.conftest import FakeApprovalTransport
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
@@ -226,6 +232,7 @@ class _Cards:
     toolkits: list[str] = field(default_factory=list)
     # The entity and operation each card binds its timed approvals to.
     grants: list[tuple[str | None, ApprovalOperation | None]] = field(default_factory=list)
+    explicit_confirmations: list[bool] = field(default_factory=list)
     # Each posted card's run and call.
     calls: list[tuple[str, str]] = field(default_factory=list)
     # The reply event each card names as the one whose call started its job.
@@ -242,6 +249,7 @@ class _Cards:
         entity_name: str | None = None,
         grant_operation: ApprovalOperation | None = None,
         response_event_id: str | None = None,
+        explicit_confirmation: bool = False,
         **_kwargs: object,
     ) -> BackgroundApprovalDecision:
         assert owner_kind == "job"
@@ -251,6 +259,7 @@ class _Cards:
         self.requested.append((origin.run_id, tool_name, arguments))
         self.toolkits.append(origin.toolkit_name)
         self.grants.append((entity_name, grant_operation))
+        self.explicit_confirmations.append(explicit_confirmation)
         self.posted.set()
         return await asyncio.shield(self.decision)
 
@@ -1297,7 +1306,11 @@ async def test_job_cards_offer_timed_approval_only_for_calls_the_policy_gated(
             requires_confirmation=True,
             approval_type=approval_type,
         )
-        for call_id, approval_type in (("policy", POLICY_CONFIRMATION_APPROVAL_TYPE), ("authored", None))
+        for call_id, approval_type in (
+            ("policy", POLICY_CONFIRMATION_APPROVAL_TYPE),
+            ("authored", None),
+            ("explicit", EXPLICIT_CONFIRMATION_APPROVAL_TYPE),
+        )
     ]
     calls = [
         ApprovalCall(
@@ -1332,5 +1345,10 @@ async def test_job_cards_offer_timed_approval_only_for_calls_the_policy_gated(
         await runtime.wait("job-1", owner=owner, depth=0, claim=claim)
     finally:
         await runtime.shutdown()
-    assert decided == [(True, None), (True, None)]
-    assert cards.grants == [("parent", grant_operation(config, "write_report", {"title": "policy"})), ("parent", None)]
+    assert decided == [(True, None)] * 3
+    assert cards.grants == [
+        ("parent", grant_operation(config, "write_report", {"title": "policy"})),
+        ("parent", None),
+        ("parent", None),
+    ]
+    assert cards.explicit_confirmations == [False, False, True]

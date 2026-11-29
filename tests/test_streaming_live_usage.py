@@ -866,7 +866,7 @@ async def test_cli_approval_recovery_preserves_checkpointed_attempt_spend_live_a
         scripts={"default": [gated_answer("Recovered ", follow_up_gate, "answer.", metrics=usage(2_000, 200))]},
     )
     turn.bot.config.background_tool_jobs.enabled = False
-    monkeypatch.setattr("mindroom.agent_cli.response_owner.minimal_shell_problems", lambda *_args: [])
+    monkeypatch.setattr("mindroom.agent_cli.response_owner.minimal_shell_problems", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(
         "mindroom.agent_cli.response_owner.agent_cli_shell_env",
         lambda _config, _runtime_paths, _agent_name, token: AgentCliShellEnv("http://127.0.0.1:8765", token),
