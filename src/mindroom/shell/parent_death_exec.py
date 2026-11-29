@@ -53,8 +53,6 @@ def _main(argv: list[str]) -> int:
     elif sys.platform == "darwin":
         # The supervisor starts the watchdog as group leader. Keep the script and watchdog in
         # that dedicated group so the supervisor's SIGTERM and SIGKILL also reach the script.
-        if os.getpgrp() != os.getpid():
-            os.setpgrp()
         signal.signal(signal.SIGTERM, _keep_watchdog_alive)
     else:
         message = "Parent-death supervision requires Linux or macOS."
