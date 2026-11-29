@@ -861,12 +861,19 @@ class OAuthProvider:
             else self.default_redirect_uri(runtime_paths),
         )
 
-    async def require_client_config_async(self, runtime_paths: RuntimePaths) -> OAuthClientConfig:
-        """Return client settings after lazy bootstrap or raise a safe configuration error."""
+    async def require_client_config_async(
+        self,
+        runtime_paths: RuntimePaths,
+        *,
+        token_url: str | None = None,
+    ) -> OAuthClientConfig:
+        """Return client settings after lazy bootstrap, enforcing endpoint binding if a URL is supplied."""
         resolution = await self.client_config_resolution_async(runtime_paths)
-        if resolution is not None:
-            return resolution.config
-        raise self._missing_client_config_error()
+        if resolution is None:
+            raise self._missing_client_config_error()
+        if token_url is not None and resolution.bound_token_url is not None and resolution.bound_token_url != token_url:
+            raise OAuthTokenEndpointChangedError(resolution.bound_token_url, token_url)
+        return resolution.config
 
     async def _require_client_config_for_token_url(
         self,
@@ -939,12 +946,7 @@ class OAuthProvider:
         code_verifier: str | None = None,
     ) -> str:
         """Build the provider authorization URL from endpoints the caller resolved and bound to the state."""
-        resolution = await self.client_config_resolution_async(runtime_paths)
-        if resolution is None:
-            raise self._missing_client_config_error()
-        if resolution.bound_token_url is not None and resolution.bound_token_url != endpoints.token_url:
-            raise OAuthTokenEndpointChangedError(resolution.bound_token_url, endpoints.token_url)
-        client_config = resolution.config
+        client_config = await self.require_client_config_async(runtime_paths, token_url=endpoints.token_url)
         from authlib.integrations.requests_client import OAuth2Session  # noqa: PLC0415
 
         client = OAuth2Session(
