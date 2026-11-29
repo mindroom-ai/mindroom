@@ -55,6 +55,7 @@ def _policy(root: Path) -> LocalSandboxPolicy:
     ("authored", "error"),
     [
         ("local_sandbox: off", 'write "off" in quotes'),
+        ("local_sandbox_network: off", 'write "off" in quotes'),
         ("local_sandbox: typo", "expected one of off, read_only, workspace_write"),
         ("local_sandbox: 'off'\nlocal_sandbox_network: full", "local_sandbox_network must be"),
         ("local_sandbox_network: 'online'", "expected one of off, broker_only, full"),
@@ -68,6 +69,24 @@ def test_invalid_authored_select(authored: str, error: str) -> None:
             yaml.safe_load(authored),
             tool_metadata=builtin_tool_registry().entries,
         )
+
+
+def test_browser_select_keeps_constructor_normalization(tmp_path: Path) -> None:
+    """Only shell sandbox modes require exact option values before construction."""
+    tools = builtin_tool_registry()
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
+    mixed_case = {"default_target": "Host"}
+    assert validate_authored_tool_entry_overrides("browser", mixed_case, tool_metadata=tools.entries) == mixed_case
+    assert (
+        resolve_tool_settings(
+            "browser",
+            paths,
+            tools=tools,
+            worker_target=None,
+            credential_overrides=mixed_case,
+        ).values["default_target"]
+        == "Host"
+    )
 
 
 def test_stored_select_and_effective_combination(tmp_path: Path) -> None:

@@ -31,6 +31,7 @@ from mindroom.response_sources import ResponseSources
 from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_jobs.execution import approval_can_run_as_job
 from mindroom.tool_system.agent_tool_calls import AgentToolCallStep, AgentToolCallWaiting, execute_agent_tool_call
+from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_function import EXPLICIT_CONFIRMATION_APPROVAL_TYPE, ToolGate, ToolOutcome
@@ -50,6 +51,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.shell.local_sandbox import LocalSandboxMode
+    from mindroom.tool_system.tool_function import AdaptedToolkit
 
 _REQUESTER = "@human:test"
 _ROOM = "!room:test"
@@ -309,19 +311,40 @@ async def test_minimal_uses_scoped_settings_for_discovery_preflight_and_turn_gra
 
 
 @pytest.mark.asyncio
-async def test_managed_job_neither_offers_nor_can_call_host_escalation(tmp_path: Path) -> None:
-    """Do not offer a call the job cannot run, even if it retained an earlier tool binding."""
+async def test_job_hides_escalation_after_configured_include_tools_are_built(tmp_path: Path) -> None:
+    """Honor the authored include list without dropping the ordinary shell from managed subagents."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
-    cls = shell_tools()
-    options = {"runtime_paths": paths, "base_dir": tmp_path, "local_sandbox": "read_only", "allow_without_worker": True}
-    inline = toolkit_function(cls(**options), _ESCALATE)
-    assert inline is not None
+    config = Config.model_validate({"defaults": {"allow_shell_without_worker": True}})
+    tools = builtin_tool_registry()
+
+    def build() -> AdaptedToolkit:
+        toolkit = get_tool_by_name(
+            "shell",
+            paths,
+            tools=tools,
+            worker_target=None,
+            runs_in_worker=False,
+            runtime_config=config,
+            tool_config_overrides={"local_sandbox": "read_only", "include_tools": [_SHELL, _ESCALATE]},
+            tool_init_overrides={"base_dir": tmp_path},
+        )
+        assert toolkit_function_names(toolkit) == (_SHELL, _ESCALATE)
+        return apply_tool_approval_capability(
+            adapt_toolkit(toolkit, key="shell"),
+            toolkit,
+            config,
+            tools=tools,
+            registered_tool_name="shell",
+            resumable=True,
+            approvals_as_jobs=True,
+        )
+
+    shell, escalate = build().functions
+    assert (shell.name, escalate.name) == (_SHELL, _ESCALATE)
     with job_control_context(JobControl()):
-        job_toolkit = cls(**options)
-        assert toolkit_function_names(job_toolkit) == (_SHELL,)
-        shell_function = toolkit_function(job_toolkit, _SHELL)
-        assert shell_function is not None
-        assert _ESCALATE not in (shell_function.description or "")
-        outcome = await inline.entrypoint(args=["true"], justification="A retained binding must still refuse.")
+        [job_shell] = build().functions
+        assert job_shell.name == _SHELL
+        assert _ESCALATE not in (job_shell.description or "")
+        outcome = await escalate.entrypoint(args=["true"], justification="A retained binding must still refuse.")
     assert isinstance(outcome, ToolOutcome)
     assert "only inline" in outcome.content

@@ -84,7 +84,10 @@ class LocalSandboxError(RuntimeError):
 
 @dataclass(frozen=True, kw_only=True)
 class LocalSandboxPolicy:
-    """The operator's mounts and environment restrictions, not values from command arguments."""
+    """The operator's mounts and environment restrictions, not values from command arguments.
+
+    Workspace and workdir roots are the canonical paths pinned when the toolkit was built.
+    """
 
     mode: LocalSandboxMode
     network: LocalSandboxNetwork
@@ -144,7 +147,7 @@ def _canonical_paths(paths: Iterable[Path]) -> tuple[Path, ...]:
 
 
 def _sensitive_paths(policy: LocalSandboxPolicy) -> tuple[Path, ...]:
-    workspace = policy.workspace.resolve()
+    workspace = policy.workspace
     return _canonical_paths(
         (
             *_host_secret_paths(policy.host_home),
@@ -173,6 +176,12 @@ def _sensitive_paths(policy: LocalSandboxPolicy) -> tuple[Path, ...]:
             *policy.deny_paths,
         ),
     )
+
+
+def protected_output_paths(policy: LocalSandboxPolicy) -> tuple[str, ...]:
+    """Keep the host's output writer out of sandbox denies, except for the reopened workspace itself."""
+    hidden = (path for path in _canonical_paths(_reopenable_roots(policy)) if not policy.workspace.is_relative_to(path))
+    return tuple(map(str, (*hidden, *_sensitive_paths(policy))))
 
 
 def _runtime_secret_files(paths: RuntimePaths) -> tuple[Path, ...]:
@@ -329,7 +338,7 @@ def _mounts(
     sensitive: tuple[Path, ...],
 ) -> tuple[Path, list[tuple[Path, bool]]]:
     writable = policy.mode == "workspace_write"
-    workspace = policy.workspace.resolve(strict=True)
+    workspace = policy.workspace
     roots = [(workspace, writable), *policy.shared_roots]
     if policy.workdir_root is not None:
         roots.append((policy.workdir_root, writable))
@@ -337,6 +346,9 @@ def _mounts(
     mounts: dict[Path, bool] = {}
     for root, write in roots:
         path = root.resolve(strict=True)
+        if root in (workspace, policy.workdir_root) and path != root:
+            msg = "An authorized local shell sandbox root changed after toolkit construction."
+            raise LocalSandboxError(msg)
         if (
             not path.is_dir()
             or any(p.is_relative_to(path) for p in protected)
@@ -438,9 +450,9 @@ def prepare_local_sandbox(
                 raise LocalSandboxError(msg)  # noqa: TRY301 - ExitStack cleans the overlapping stage.
             temp = stage / "tmp"
             env = dict(env)
-            env.update(_home_environment(policy.workspace.resolve() if policy.mode == "workspace_write" else temp))
+            env.update(_home_environment(policy.workspace if policy.mode == "workspace_write" else temp))
             env.update(
-                MINDROOM_AGENT_WORKSPACE=str(policy.workspace.resolve()),
+                MINDROOM_AGENT_WORKSPACE=str(policy.workspace),
                 TMPDIR=str(temp),
                 TMP=str(temp),
                 TEMP=str(temp),

@@ -70,6 +70,7 @@ from mindroom.shared_directories.paths import describe_agent_pending_invitations
 from mindroom.system_prompt import render_session_context
 from mindroom.timing import timed, timed_block
 from mindroom.tool_jobs.authorization import authority_snapshot
+from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_jobs.execution import JobActor, approval_can_run_as_job, assembled_job_tools, with_job_admission
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled, toolkit_is_background_excluded
 from mindroom.tool_system import toolkit_builder
@@ -863,11 +864,15 @@ def apply_tool_approval_capability(
         if not may_gate:
             return function
         alias = toolkit_approval_alias(config, tools, registered_tool_name, function.name)
-        if alias is None or not alias.allow_non_resumable_passthrough:
-            return None
-        return _wrap_non_resumable_alias_entrypoint(function, config=config, alias=alias)
+        return (
+            _wrap_non_resumable_alias_entrypoint(function, config=config, alias=alias)
+            if alias is not None and alias.allow_non_resumable_passthrough
+            else None
+        )
 
     def offered(function: ToolFunction) -> ToolFunction | None:
+        if function.require_explicit_approval and job_owns_execution():
+            return None
         policy_names = approval_policy_names(config, tools, registered_tool_name, function.name)
         own_may_gate = function.name in policy_names and tool_may_require_approval(
             config,

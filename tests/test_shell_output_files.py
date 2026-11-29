@@ -28,6 +28,7 @@ from mindroom.shell import output_capture
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.shell.output import ShellOutputBuffer, SpoolCapture
 from mindroom.shell.output_capture import (
+    ShellOutputCapture,
     ShellOutputDestination,
     ShellOutputSpill,
     ShellSpillPolicy,
@@ -1278,3 +1279,27 @@ async def test_adoption_disables_spill_even_if_not_yet_active(
         assert not (tmp_path / "mindroom_tool_outputs").exists()
     finally:
         registry.kill_all()
+
+
+@pytest.mark.parametrize("late_alias", [False, True])
+def test_capture_rechecks_protected_output_before_publication(tmp_path: Path, late_alias: bool) -> None:
+    """Publication rechecks the policy and does not follow a link that appeared after capture began."""
+    root = tmp_path.resolve()
+    protected = root / "protected.txt"
+    protected.write_text("original")
+    target = root / "redirect.txt" if late_alias else protected
+    capture = ShellOutputCapture(
+        ShellOutputDestination(str(root), target.name, max_bytes=1024, blocked_paths=(str(protected),)),
+    )
+    try:
+        capture.stdout.append("output")
+        capture.stdout.reached_eof = capture.stderr.reached_eof = True
+        if late_alias:
+            target.symlink_to(protected.name)
+        result = json.loads(capture.publish(0))["mindroom_tool_output"]
+        assert result["status"] == "error"
+        assert ("symlink" if late_alias else "protected paths") in result["error"]
+        assert target.is_symlink() == late_alias
+        assert protected.read_text() == "original"
+    finally:
+        capture.close()

@@ -47,6 +47,7 @@ _MEDIA_MODEL_DEFAULT_FIELDS = {
 }
 
 _SAFE_TOOL_INIT_OVERRIDE_FIELDS = frozenset({"base_dir", "shell_path_prepend"})
+_SHELL_SANDBOX_FIELDS = frozenset({"local_sandbox", "local_sandbox_network"})
 _TEXT_CONFIG_FIELD_TYPES = frozenset({"select", "string[]", "text", "url"})
 _TOOLKIT_FILTER_CONFIG_FIELDS = (
     ConfigField(
@@ -199,7 +200,7 @@ def _validate_authored_override_value(
     if value is None or value == AUTHORED_OVERRIDE_INHERIT:
         return value
 
-    if field.type == "select" and field.options:
+    if metadata.name == "shell" and field.name in _SHELL_SANDBOX_FIELDS:
         _validate_select(field, value, full_path)
         return value
 
@@ -467,10 +468,11 @@ def _apply_tool_config_init_values(
             value = _coerce_number_tool_config_value(tool_name, field.name, value)
             if value is None:
                 continue
-        elif field.type == "select" and field.options and value is not None:
-            _validate_select(field, value, f"{tool_name}.{field.name}")
-        elif value is None and tool_name == "shell" and field.name in {"local_sandbox", "local_sandbox_network"}:
-            value = field.default
+        elif tool_name == "shell" and field.name in _SHELL_SANDBOX_FIELDS:
+            if value is None:
+                value = field.default
+            else:
+                _validate_select(field, value, f"{tool_name}.{field.name}")
         elif field.type == "boolean":
             value = _coerce_boolean_tool_config_value(tool_name, field.name, value)
         init_kwargs[field.name] = value

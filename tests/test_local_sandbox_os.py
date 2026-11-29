@@ -607,3 +607,89 @@ print('protected')
     assert isinstance(result, str), result
     assert "protected" in result
     assert token.read_text() == dotenv_token.read_text() == "test-only credential"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_backend")
+@pytest.mark.parametrize("pinned", ["workspace", "workdir"])
+async def test_sandbox_refuses_a_retargeted_authorized_root(
+    policy: LocalSandboxPolicy,
+    tmp_path: Path,
+    pinned: str,
+) -> None:
+    """Keep the same toolkit across calls while a disposable directory fixture changes."""
+    workdir = policy.workspace / "thread" if pinned == "workdir" else None
+    base_dir = workdir or policy.workspace
+    base_dir.mkdir(exist_ok=True)
+    sibling = tmp_path / "ungranted"
+    sibling.mkdir()
+    paths = resolve_runtime_paths(
+        config_path=policy.config_dir / "config.yaml",
+        storage_path=policy.storage_root,
+        process_env={},
+    )
+    with tool_workdir(workdir):
+        toolkit = get_tool_by_name(
+            "shell",
+            paths,
+            tools=builtin_tool_registry(),
+            worker_target=None,
+            runs_in_worker=False,
+            runtime_config=Config.model_validate({"defaults": {"allow_shell_without_worker": True}}),
+            tool_config_overrides={"local_sandbox": "workspace_write"},
+            tool_init_overrides={"base_dir": base_dir},
+            tool_output_workspace_root=policy.workspace,
+        )
+    function = toolkit_function(toolkit, "run_shell_command")
+    assert function is not None
+    argv = [str(Path(sys.executable).resolve()), "-I", "-c", "print('started')"]
+    assert "started" in await function.entrypoint(args=argv)
+    base_dir.rename(base_dir.with_name(base_dir.name + "-original"))
+    base_dir.symlink_to(sibling, target_is_directory=True)
+    result = await function.entrypoint(args=argv)
+    assert isinstance(result, ToolOutcome)
+    assert "authorized local shell sandbox root changed" in result.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_backend")
+async def test_output_redirect_cannot_overwrite_a_sandboxed_credential(policy: LocalSandboxPolicy) -> None:
+    """The primary's writer must honor the same file-backed secret mask as the child."""
+    credential = policy.workspace / "test-token"
+    credential.write_text("original")
+    alias = policy.workspace / "test-token-alias"
+    alias.symlink_to(credential.name)
+    paths = resolve_runtime_paths(
+        config_path=policy.config_dir / "config.yaml",
+        storage_path=policy.storage_root,
+        process_env={"MATRIX_APPSERVICE_TOKEN_FILE": str(credential)},
+    )
+    toolkit = get_tool_by_name(
+        "shell",
+        paths,
+        tools=builtin_tool_registry(),
+        worker_target=None,
+        runs_in_worker=False,
+        runtime_config=Config.model_validate({"defaults": {"allow_shell_without_worker": True}}),
+        tool_config_overrides={"local_sandbox": "workspace_write"},
+        tool_init_overrides={"base_dir": policy.workspace},
+        tool_output_workspace_root=policy.workspace,
+    )
+    function = toolkit_function(toolkit, "run_shell_command")
+    assert function is not None
+    argv = [
+        str(Path(sys.executable).resolve()),
+        "-I",
+        "-c",
+        "import pathlib; pathlib.Path('started').touch(); print('ok')",
+    ]
+    result = await function.entrypoint(args=argv, mindroom_output_path=credential.name)
+    assert isinstance(result, ToolOutcome)
+    assert "protected paths" in result.content
+    result = await function.entrypoint(args=argv, mindroom_output_path=alias.name)
+    assert result["mindroom_tool_output"]["status"] == "error"
+    assert not (policy.workspace / "started").exists()
+    assert credential.read_text() == "original"
+    assert alias.is_symlink()
+    await function.entrypoint(args=argv, mindroom_output_path="ordinary.txt")
+    assert (policy.workspace / "ordinary.txt").read_text() == "ok\n"

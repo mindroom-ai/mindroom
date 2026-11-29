@@ -1080,6 +1080,7 @@ depends_on = [
     "mindroom.approval.tool_approval",
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.authorization",
+    "mindroom.tool_jobs.control",
     "mindroom.tool_jobs.settings",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.dynamic_toolkits",
@@ -13096,6 +13097,7 @@ visibility = [
 path = "mindroom.tool_jobs.control"
 depends_on = []
 visibility = [
+    "mindroom.agents",
     "mindroom.custom_tools.subagent_parent",
     "mindroom.custom_tools.workflow",
     "mindroom.delegation.execution",
