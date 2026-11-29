@@ -10,12 +10,19 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mindroom.constants import (
+    DEFAULT_MAX_TOOL_ARG_VALUE_PREVIEW_CHARS,
+    DEFAULT_MAX_TOOL_ARGS_PREVIEW_CHARS,
+    DEFAULT_MAX_TOOL_RESULT_DISPLAY_CHARS,
     DURABLE_DELIVERY_ID_KEY,
+    MAX_TOOL_TRACE_PREVIEW_CHARS,
     NONTERMINAL_STREAM_STATUSES,
     STREAM_STATUS_KEY,
     STREAM_VISIBLE_BODY_KEY,
+    TOOL_TRACE_CONTENT_KEY,
 )
-from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
+from mindroom.constants import DEFAULT_TOOL_TRACE_PREVIEW_LIMITS as DEFAULT_TOOL_TRACE_PREVIEW_LIMITS  # noqa: PLC0414
+from mindroom.constants import ToolTracePreviewLimits as ToolTracePreviewLimits  # noqa: PLC0414
+from mindroom.redaction import REDACTION_FAILED, redact_sensitive_data, redact_sensitive_text
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -23,7 +30,7 @@ if TYPE_CHECKING:
     from mindroom.llm.events import ReportedCall, ToolCallOrigin
     from mindroom.llm.runs import ToolExecution
 
-_TOOL_TRACE_KEY = "io.mindroom.tool_trace"
+_TOOL_TRACE_KEY = TOOL_TRACE_CONTENT_KEY
 # Version 3 is what Matrix gets: text without marker lines, each call's place as ``body_line`` and ``at`` on its entry.
 _TOOL_TRACE_VERSION = 3
 # Version 2 has its markers in the text, as the pipeline builds a reply before sending it.
@@ -31,12 +38,16 @@ _MARKED_TEXT_VERSION = 2
 # The text of a streaming reply of calls alone, whose version-3 trace says so with ``placeholder_body``.
 _PLACEHOLDER_BODY = "Thinking..."
 
-_MAX_TOOL_ARGS_PREVIEW_CHARS = 1200
-_MAX_TOOL_ARG_VALUE_PREVIEW_CHARS = 250
-_MAX_TOOL_RESULT_DISPLAY_CHARS = 500
-# Live frames serialize a reply's whole trace ten times a second; a preview's redaction depends only on its text.
-_redact_preview = lru_cache(maxsize=4096)(redact_sensitive_text)
+_MAX_TOOL_ARGS_PREVIEW_CHARS = DEFAULT_MAX_TOOL_ARGS_PREVIEW_CHARS
+_MAX_TOOL_ARG_VALUE_PREVIEW_CHARS = DEFAULT_MAX_TOOL_ARG_VALUE_PREVIEW_CHARS
+_MAX_TOOL_RESULT_DISPLAY_CHARS = DEFAULT_MAX_TOOL_RESULT_DISPLAY_CHARS
 _TRUNCATABLE_RESULT_ITEM_FIELDS = frozenset({"body_preview"})
+# The bounded redactor uses its logging suffix; trace previews use a single ellipsis instead.
+_REDACTION_TRUNCATION_SUFFIX = "... [truncated]"
+# Screen for the array key, including JSON-escaped spellings, without decoding unrelated objects.
+_ROOM_THREADS_KEY_PATTERN = re.compile(
+    '"' + "".join(rf"(?:{letter}|\\u{ord(letter):04x})" for letter in "threads") + r'"[ \t\r\n]*+:[ \t\r\n]*+\[',
+)
 _TOOL_REF_ICON = "🔧"
 _TOOL_PENDING_MARKER = " ⏳"
 _VISIBLE_TOOL_MARKER_LINE_PATTERN = re.compile(r"^\s*🔧 `[^`]+` \[\d+\](?: ⏳)?\s*$")
@@ -122,6 +133,7 @@ class StreamingToolTracker:
 
     pending_tools: list[_PendingStreamingTool] = field(default_factory=list)
     completed_tools: list[ToolTraceEntry] = field(default_factory=list)
+    preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS
 
     def start(
         self,
@@ -140,7 +152,12 @@ class StreamingToolTracker:
             for pending in self.pending_tools
         ):
             return "", None
-        visible_text, trace_entry = format_tool_started_event(call, tool_index=tool_index, origin=origin)
+        visible_text, trace_entry = format_tool_started_event(
+            call,
+            tool_index=tool_index,
+            origin=origin,
+            preview_limits=self.preview_limits,
+        )
         trace_entry.member_id = member_id
         trace_entry.started_at = time.time()
         self.pending_tools.append(
@@ -165,7 +182,7 @@ class StreamingToolTracker:
         """Record one completed tool call; return the pending slot it completes, if any, and its completed trace."""
         pending_pos = self._find_pending_tool_index(member_id=member_id, call=call)
         pending_tool = self.pending_tools.pop(pending_pos) if pending_pos is not None else None
-        completed_trace = format_tool_completed_event(call, origin=origin)
+        completed_trace = format_tool_completed_event(call, origin=origin, preview_limits=self.preview_limits)
         completed_trace.member_id = member_id
         self.completed_tools.append(completed_trace)
         return pending_tool, completed_trace
@@ -246,13 +263,15 @@ class CollectedStreamPresentation:
     document_state: dict[str, object] | None = None
     # Whether a text chunk replaces the collected text, as in a team's stream of whole documents, instead of continuing it.
     replaces_text: bool = False
+    preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS
     # The latest output of each running call, by call ID, which a live reply shows and nothing stores.
     tool_progress: dict[str, str] = field(default_factory=dict, init=False)
-    tool_tracker: StreamingToolTracker = field(default_factory=StreamingToolTracker, init=False)
+    tool_tracker: StreamingToolTracker = field(init=False)
     separate_next_text: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         """Restore pending tool identity from the durable trace."""
+        self.tool_tracker = StreamingToolTracker(preview_limits=self.preview_limits)
         self.tool_tracker.restore_pending(self.tool_trace)
         self.separate_next_text = bool(self.response_text and self.tool_tracker.pending_tools)
 
@@ -367,15 +386,16 @@ def _as_structured_result_list(value: object) -> _StructuredResultList | None:
     return cast("_StructuredResultList", value)
 
 
-def _parse_structured_result(value: object) -> _StructuredResultDict | None:
-    parsed = _as_structured_result_dict(value)
-    if isinstance(value, str):
-        try:
-            decoded = json.loads(value)
-        except json.JSONDecodeError:
+def _parse_structured_result(result: object) -> _StructuredResultDict | None:
+    if isinstance(result, str):
+        if not result.lstrip().startswith("{") or _ROOM_THREADS_KEY_PATTERN.search(result) is None:
             return None
-        parsed = _as_structured_result_dict(decoded)
+        try:
+            result = json.loads(result)
+        except (ValueError, RecursionError):
+            return None
 
+    parsed = _as_structured_result_dict(result)
     if parsed is None:
         return None
 
@@ -391,12 +411,32 @@ def _parse_structured_result(value: object) -> _StructuredResultDict | None:
     return parsed if are_threads_valid else None
 
 
-def _truncate(text: str, limit: int) -> tuple[str, bool]:
-    if len(text) <= limit:
+def _bounded_rendered_preview(text: str, limit: int) -> tuple[str, bool]:
+    """Scan with the redactor's conservative input bound, since rendered mapping keys may still hold secrets."""
+    scan_limit = min(limit + len(_REDACTION_TRUNCATION_SUFFIX), MAX_TOOL_TRACE_PREVIEW_CHARS)
+    safe = redact_sensitive_text(text, max_length=scan_limit)
+    head = safe.removesuffix(_REDACTION_TRUNCATION_SUFFIX)
+    return head, head != safe or (safe == REDACTION_FAILED and len(text) > limit)
+
+
+# Serialization also defends against supplied previews, and repeatedly sees the same text.
+_redact_preview = lru_cache(maxsize=4096)(redact_sensitive_text)
+
+
+def _truncate_preview(text: str, limit: int, *, cut: bool = False) -> tuple[str, bool]:
+    """Fit already safe text without exposing a partial credential or expanding the budget."""
+    if len(text) <= limit and not cut:
         return text, False
     if limit <= 1:
         return "…", True
-    return f"{text[: limit - 1]}…", True
+    preview = f"{text[: limit - 1]}…"
+    checked = redact_sensitive_text(preview)
+    if len(checked) <= limit:
+        return checked, True
+    # The cut shortened a redacted assignment so that its whole marker no longer fits. Keep only the label.
+    end = max(preview.rfind("="), preview.rfind(":"))
+    label = f"{preview[:end]}…" if end >= 0 else "…"
+    return (label if redact_sensitive_text(label) == label else "…"), True
 
 
 def _truncate_result_item_field(
@@ -408,7 +448,7 @@ def _truncate_result_item_field(
     if not isinstance(value, str):
         return item, False
 
-    truncated_value, truncated = _truncate(value, limit)
+    truncated_value, truncated = _truncate_preview(value, limit)
     if not truncated:
         return item, False
 
@@ -441,7 +481,7 @@ def _fit_structured_result_item(
             continue
 
         low = 0
-        high = len(field_value)
+        high = min(len(field_value), limit)
         while low <= high:
             mid = (low + high) // 2
             candidate_item, field_truncated = _truncate_result_item_field(item_dict, field_name, mid)
@@ -485,7 +525,7 @@ def _shrink_last_structured_result_item(
                 continue
 
             low = 0
-            high = len(field_value)
+            high = min(len(field_value), limit)
             best_item: object | None = None
             while low <= high:
                 mid = (low + high) // 2
@@ -511,14 +551,25 @@ def _shrink_last_structured_result_item(
     return False
 
 
-def _format_structured_result_preview(result: object) -> tuple[str, bool] | None:  # noqa: C901, PLR0912
+def _format_structured_result_preview(  # noqa: C901, PLR0912
+    result: object,
+    *,
+    preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
+) -> tuple[str, bool] | None:
+    """Fit an already-redacted room-thread result supplied as a dict or JSON text."""
+    limit = preview_limits.max_result_chars
     structured_result = _parse_structured_result(result)
     if structured_result is None:
         return None
 
     full_text = _to_compact_text(structured_result)
-    if len(full_text) <= _MAX_TOOL_RESULT_DISPLAY_CHARS:
-        return full_text, False
+    safe_text, cut = _bounded_rendered_preview(full_text, limit)
+    if (
+        not cut
+        and len(safe_text) <= limit
+        and (safe_text == full_text or _parse_structured_result(safe_text) is not None)
+    ):
+        return safe_text, False
 
     list_keys = [key for key, value in structured_result.items() if _as_structured_result_list(value) is not None]
     if not list_keys:
@@ -543,7 +594,7 @@ def _format_structured_result_preview(result: object) -> tuple[str, bool] | None
                 list_key,
                 kept_items,
                 item,
-                _MAX_TOOL_RESULT_DISPLAY_CHARS,
+                limit,
             )
             if fitted_item is None:
                 dropped_entries = True
@@ -559,11 +610,11 @@ def _format_structured_result_preview(result: object) -> tuple[str, bool] | None
 
     if dropped_entries:
         preview_payload["truncated"] = True
-        while len(_to_compact_text(preview_payload)) > _MAX_TOOL_RESULT_DISPLAY_CHARS:
+        while len(_to_compact_text(preview_payload)) > limit:
             if _shrink_last_structured_result_item(
                 preview_payload,
                 list_keys,
-                _MAX_TOOL_RESULT_DISPLAY_CHARS,
+                limit,
             ):
                 continue
             if not _drop_last_structured_result_item(preview_payload, list_keys):
@@ -571,20 +622,27 @@ def _format_structured_result_preview(result: object) -> tuple[str, bool] | None
         truncated = True
 
     preview_text = _to_compact_text(preview_payload)
-    if len(preview_text) > _MAX_TOOL_RESULT_DISPLAY_CHARS:
-        return None
+    if len(preview_text) <= limit:
+        safe_text = redact_sensitive_text(preview_text)
+        if len(safe_text) <= limit and (safe_text == preview_text or _parse_structured_result(safe_text) is not None):
+            return safe_text, truncated
+    return None
 
-    return preview_text, truncated
 
-
-def _format_tool_result_preview(result: object) -> tuple[str, bool]:
-    result = redact_sensitive_data(result)
-    structured_preview = _format_structured_result_preview(result)
-    if structured_preview is not None:
-        return structured_preview
-
-    result_text = _to_compact_text(result)
-    return _truncate(result_text, _MAX_TOOL_RESULT_DISPLAY_CHARS)
+def _format_tool_result_preview(
+    result: object,
+    *,
+    preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
+) -> tuple[str, bool]:
+    limit = preview_limits.max_result_chars
+    safe_result = redact_sensitive_data(result)
+    if (structured := _format_structured_result_preview(safe_result, preview_limits=preview_limits)) is not None:
+        return structured
+    text = _to_compact_text(safe_result)
+    if isinstance(result, str):
+        return _truncate_preview(text, limit)
+    text, cut = _bounded_rendered_preview(text, limit)
+    return _truncate_preview(text, limit, cut=cut)
 
 
 def _neutralize_mentions(text: str) -> str:
@@ -898,8 +956,18 @@ def tool_markers_in_text[C: Mapping[str, Any]](content: C) -> C | dict[str, Any]
 
 
 def has_tool_trace(content: Mapping[str, object]) -> bool:
-    """Whether a message carries a tool trace, which proves its marker lines are MindRoom chrome."""
-    return isinstance(content.get(_TOOL_TRACE_KEY), dict)
+    """Whether a message or its Matrix replacement carries a trace proving its markers are MindRoom chrome."""
+    if isinstance(content.get(_TOOL_TRACE_KEY), dict):
+        return True
+    relation = content.get("m.relates_to")
+    replacement = content.get("m.new_content")
+    return (
+        isinstance(relation, dict)
+        and relation.get("rel_type") == "m.replace"
+        and isinstance(relation.get("event_id"), str)
+        and isinstance(replacement, dict)
+        and isinstance(replacement.get(_TOOL_TRACE_KEY), dict)
+    )
 
 
 def body_without_tool_markers(body: str, content: Mapping[str, object]) -> str:
@@ -1035,37 +1103,67 @@ def tool_markers_match_trace(text: str, tool_trace: Sequence[ToolTraceEntry]) ->
     return visible_markers == _trace_marker_lines(tool_trace)
 
 
-def _format_tool_args(tool_args: dict[str, object]) -> tuple[str, bool]:
+def _format_tool_args(
+    tool_args: dict[str, object],
+    *,
+    preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
+) -> tuple[str, bool]:
+    limit = preview_limits.max_args_chars
+    value_limit = min(preview_limits.max_arg_value_chars, limit)
     parts: list[str] = []
     truncated = False
     redacted_args = redact_sensitive_data(tool_args)
-    assert isinstance(redacted_args, dict)
+    if not isinstance(redacted_args, dict) or redacted_args == {"__redaction_failed__": REDACTION_FAILED}:
+        return _truncate_preview(REDACTION_FAILED, limit)
     # Preserve insertion order for easier debugging of tool-call construction.
     for key, value in redacted_args.items():
-        value_text = _to_compact_text(value)
-        # Collapse newlines so previews stay single-line.
-        value_text = value_text.replace("\n", " ")
-        value_preview, value_truncated = _truncate(value_text, _MAX_TOOL_ARG_VALUE_PREVIEW_CHARS)
-        if value_truncated:
+        safe_key, key_cut = _bounded_rendered_preview(key, limit)
+        if key_cut or len(safe_key) >= limit:
+            # An omitted suffix may be a secret label. Do not attach its value to the shorter key.
+            parts.append(_truncate_preview(safe_key, limit, cut=True)[0])
             truncated = True
-        parts.append(f"{key}={value_preview}")
+            continue
+        prefix = f"{safe_key}="
+        remaining = limit - len(prefix)
+        if isinstance(value, str) and isinstance(tool_args.get(key), str):
+            value_text, value_cut = value[:remaining], len(value) > remaining
+        else:
+            scan_limit = min(value_limit, remaining)
+            value_text, value_cut = _bounded_rendered_preview(_to_compact_text(value), scan_limit)
+            if len(value_text) > scan_limit:
+                value_text, value_cut = value_text[:scan_limit], True
+        # Rendering can introduce patterns not present in the original, e.g. a password split from '=' by a newline.
+        part = redact_sensitive_text(prefix + value_text.replace("\n", " "))
+        part_limit = min(limit, value_limit + (len(prefix) if part.startswith(prefix) else 0))
+        part, part_truncated = _truncate_preview(part, part_limit, cut=value_cut)
+        parts.append(part)
+        truncated = truncated or part_truncated
 
-    args_preview, args_truncated = _truncate(", ".join(parts), _MAX_TOOL_ARGS_PREVIEW_CHARS)
+    text = ", ".join(parts)
+    if len(text) <= limit:
+        text = redact_sensitive_text(text)
+    args_preview, args_truncated = _truncate_preview(text, limit)
     return args_preview, truncated or args_truncated
 
 
-def tool_args_chat_preview(tool_args: dict[str, object]) -> str:
-    """Return a call's arguments as a reply's tool trace shows them: redacted, values cut at 250 and the whole at 1200."""
-    return redact_sensitive_text(_format_tool_args(tool_args)[0])
+def tool_args_chat_preview(
+    tool_args: dict[str, object],
+    *,
+    preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
+) -> str:
+    """Return the redacted argument preview a reply's trace shows, within the configured value and total limits."""
+    return _format_tool_args(tool_args, preview_limits=preview_limits)[0]
 
 
 def _format_tool_started(
     tool_name: str,
     tool_args: dict[str, object],
     tool_index: int | None = None,
+    *,
+    preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
 ) -> tuple[str, ToolTraceEntry]:
-    """Format a tool-call start marker and return associated trace metadata."""
-    args_preview, truncated = _format_tool_args(tool_args)
+    """Format a tool-call start marker and its bounded trace preview."""
+    args_preview, truncated = _format_tool_args(tool_args, preview_limits=preview_limits)
     trace = ToolTraceEntry(
         type="tool_call_started",
         tool_name=tool_name,
@@ -1082,12 +1180,13 @@ def format_tool_combined(
     tool_index: int | None = None,
     *,
     is_error: bool = False,
+    preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
 ) -> tuple[str, ToolTraceEntry]:
-    """Format a complete tool call marker and associated trace metadata, marked failed when ``is_error``."""
-    args_preview, truncated = _format_tool_args(tool_args)
+    """Format a complete tool call marker and its bounded previews, marked failed when ``is_error``."""
+    args_preview, truncated = _format_tool_args(tool_args, preview_limits=preview_limits)
     result_display = ""
     if result is not None and result != "":
-        result_display, result_truncated = _format_tool_result_preview(result)
+        result_display, result_truncated = _format_tool_result_preview(result, preview_limits=preview_limits)
         truncated = truncated or result_truncated
 
     trace = ToolTraceEntry(
@@ -1155,15 +1254,32 @@ def format_tool_started_event(
     tool_index: int | None = None,
     *,
     origin: ToolCallOrigin | None = None,
+    preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
 ) -> tuple[str, ToolTraceEntry]:
-    """Format a tool-call start into display text and trace metadata."""
-    text, trace = _format_tool_started(call.tool_name, _tool_args(call), tool_index=tool_index)
+    """Format a tool-call start into display text and a bounded trace preview."""
+    text, trace = _format_tool_started(
+        call.tool_name,
+        _tool_args(call),
+        tool_index=tool_index,
+        preview_limits=preview_limits,
+    )
     return text, _identified(trace, call, origin)
 
 
-def format_tool_completed_event(call: ReportedCall, *, origin: ToolCallOrigin | None = None) -> ToolTraceEntry:
-    """Return a tool-call completion's trace metadata."""
-    _, trace = format_tool_combined(call.tool_name, _tool_args(call), call.result, is_error=call.is_error is True)
+def format_tool_completed_event(
+    call: ReportedCall,
+    *,
+    origin: ToolCallOrigin | None = None,
+    preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
+) -> ToolTraceEntry:
+    """Return a tool-call completion's bounded trace previews."""
+    _, trace = format_tool_combined(
+        call.tool_name,
+        _tool_args(call),
+        call.result,
+        is_error=call.is_error is True,
+        preview_limits=preview_limits,
+    )
     return _identified(trace, call, origin)
 
 

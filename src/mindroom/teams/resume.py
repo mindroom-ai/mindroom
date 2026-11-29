@@ -452,6 +452,7 @@ async def continue_paused_team_run(
             show_tool_calls=show_tool_calls,
             state=prior_presentation_state,
             tool_trace=prior_tool_trace,
+            preview_limits=config.defaults.tool_trace_preview.to_limits(),
         )
         storage = scope_run_storage(scope)
         attempt = TeamAttempt(

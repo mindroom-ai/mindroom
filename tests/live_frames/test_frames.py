@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from mindroom.live_frames import frames
 from mindroom.live_frames.frames import LiveDocs, fitted_tools, live_delta, live_frame, new_publisher_id
 
 _FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "live-frames-v1.json").read_text(encoding="utf-8"))
@@ -136,6 +137,24 @@ def test_a_job_handle_result_keeps_its_handle_in_frames() -> None:
     assert fitted_tools((short,), bare=0) == (short,)
     (short_bare,) = fitted_tools((short,), bare=1)
     assert json.loads(short_bare["result_preview"]) == minimal
+
+
+def test_recover_job_handle_does_not_cache_results(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Recovery never retains unredacted tool results in the frame cache."""
+    frames._parse_job_handle.cache_clear()
+    try:
+        currsize = frames._parse_job_handle.cache_info().currsize
+        saved = '{"summary"…'
+        assert frames.recover_job_handle(saved, '{"summary": "ordinary output"}') is None
+        minimal = {"job_id": "j1", "tool": "réindex", "status": "running"}
+        raw = json.dumps({"summary": "job details", **minimal}).replace('"job_id"', r'"job_\u0069d"')
+        assert frames.recover_job_handle(saved, raw) == json.dumps(minimal, ensure_ascii=False)
+        failed = {**minimal, "status": frames.REDACTION_FAILED}
+        monkeypatch.setattr(frames, "redact_sensitive_data", lambda _: failed)
+        assert frames.recover_job_handle(saved, raw) is None
+        assert frames._parse_job_handle.cache_info().currsize == currsize
+    finally:
+        frames._parse_job_handle.cache_clear()
 
 
 def test_a_bare_entry_is_never_bigger_than_its_cut_form() -> None:

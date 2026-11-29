@@ -20,7 +20,12 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from mindroom.llm.events import TextDelta, ToolCompleted, ToolStarted
-from mindroom.tool_system.events import FailedReply, format_tool_completed_event, format_tool_started_event
+from mindroom.tool_system.events import (
+    DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
+    FailedReply,
+    format_tool_completed_event,
+    format_tool_started_event,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -29,6 +34,7 @@ if TYPE_CHECKING:
     from starlette.types import Receive, Scope, Send
 
     from mindroom.ai import AIStreamChunk
+    from mindroom.tool_system.events import ToolTracePreviewLimits
 
 SSE_DONE = "data: [DONE]\n\n"
 
@@ -167,6 +173,7 @@ class ToolStreamState:
 
     next_tool_id: int = 1
     tool_ids_by_call_id: dict[str, str] = field(default_factory=dict)
+    preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS
 
 
 def new_completion_id() -> str:
@@ -184,9 +191,19 @@ class CompletionStreamState:
     tool_state: ToolStreamState = field(default_factory=ToolStreamState)
 
     @classmethod
-    def begin(cls, model: str) -> CompletionStreamState:
+    def begin(
+        cls,
+        model: str,
+        *,
+        preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
+    ) -> CompletionStreamState:
         """Start stream state for one completion with a fresh ID and timestamp."""
-        return cls(completion_id=new_completion_id(), created=int(time.time()), model=model)
+        return cls(
+            completion_id=new_completion_id(),
+            created=int(time.time()),
+            model=model,
+            tool_state=ToolStreamState(preview_limits=preview_limits),
+        )
 
 
 def sse_chunk(
@@ -221,7 +238,11 @@ def format_stream_tool_event(event: ToolStarted | ToolCompleted, tool_state: Too
         tool_state.next_tool_id += 1
         if started:
             ids[tool_call_id] = tool_id
-    trace = format_tool_started_event(event.call)[1] if started else format_tool_completed_event(event.call)
+    trace = (
+        format_tool_started_event(event.call, preview_limits=tool_state.preview_limits)[1]
+        if started
+        else format_tool_completed_event(event.call, preview_limits=tool_state.preview_limits)
+    )
     message = f"{escape(trace.tool_name, quote=True)}({escape(trace.args_preview or '', quote=True)})"
     if not started:
         message += f"\n{escape(trace.result_preview or '', quote=True)}"

@@ -6410,6 +6410,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.matrix.client_delivery"
 depends_on = [
+    "mindroom.constants",
     "mindroom.llm",
     "mindroom.matrix.client_session",
     "mindroom.matrix.guarded_rooms",
@@ -10875,10 +10876,12 @@ from = ["mindroom.history.turn_recorder"]
 [[interfaces]]
 expose = [
     "CollectedStreamPresentation",
+    "DEFAULT_TOOL_TRACE_PREVIEW_LIMITS",
     "FailedReply",
     "StreamingToolTracker",
     "StructuredStreamChunk",
     "ToolTraceEntry",
+    "ToolTracePreviewLimits",
     "append_stream_text",
     "body_with_tool_tags",
     "body_without_tool_markers",
@@ -11786,7 +11789,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.live_frames.frames"
-depends_on = []
+depends_on = ["mindroom.redaction"]
 
 [[modules]]
 path = "mindroom.live_frames.publisher"
@@ -17877,7 +17880,7 @@ depends_on = ["mindroom.bounded_bytes", "mindroom.server_fetch_url"]
 
 [[modules]]
 path = "mindroom.redaction"
-depends_on = []
+depends_on = ["mindroom.constants"]
 
 [[modules]]
 path = "mindroom.requester_identity"

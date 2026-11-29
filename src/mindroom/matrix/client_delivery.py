@@ -15,6 +15,7 @@ from nio import crypto
 from nio.api import Api
 from nio.exceptions import OlmTrustError
 
+from mindroom.constants import EDIT_REPLACEMENT_ONLY_CONTENT_KEYS
 from mindroom.llm.media import named_mime_type
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_session import MindRoomAsyncClient
@@ -1106,7 +1107,9 @@ def build_edit_event_content(
         },
     )
     if extra_content:
-        edit_content.update(extra_content)
+        edit_content.update(
+            {key: value for key, value in extra_content.items() if key not in EDIT_REPLACEMENT_ONLY_CONTENT_KEYS},
+        )
     return edit_content
 
 

@@ -257,6 +257,7 @@ async def _continue_persisted_agent(
         # The calls before the pause stay whole, so a stop later in the turn replays them as a finished turn would.
         tool_trace=with_stored_calls(paused_answer.tool_trace, persisted.tools or ()),
         track_hidden_tools=True,
+        preview_limits=config.defaults.tool_trace_preview.to_limits(),
     )
     collected = await _collect_agent_continuation(events, presentation, run_id=continuation.run_id, progress=progress)
     response = collected.response

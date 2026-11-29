@@ -1359,7 +1359,11 @@ async def ai_response(
     body, _tool_trace = await collect_streamed_response_content(
         stream_agent_response(ctx, runtime_paths, config, sinks=reporting, resume=resume),
         # Hidden tool calls still separate the text around them, as a streamed reply shows it.
-        presentation=CollectedStreamPresentation(show_tool_calls=ctx.show_tool_calls, track_hidden_tools=True),
+        presentation=CollectedStreamPresentation(
+            show_tool_calls=ctx.show_tool_calls,
+            track_hidden_tools=True,
+            preview_limits=config.defaults.tool_trace_preview.to_limits(),
+        ),
     )
     return TurnResult(
         text=body,
@@ -1591,7 +1595,9 @@ async def stream_agent_response(  # noqa: C901, PLR0915
             prepared_run=prepared_run,
             prior_usage=tuple(run.prior_usage.values()),
         )
-        state = _StreamingAttemptState()
+        state = _StreamingAttemptState(
+            tool_tracker=StreamingToolTracker(preview_limits=config.defaults.tool_trace_preview.to_limits()),
+        )
         storage, attempt = _begin_attempt(run, run_context, continuation_state, stream_state=state)
         attempt_stream = _stream_agent_attempt_chunks(
             run_context=run_context,

@@ -130,9 +130,9 @@ def _complete(
     is_error: bool = False,
     update_text: bool = False,
 ) -> None:
-    pending, done = tracker.complete(
-        ReportedCall(tool_call_id, "run_shell", {"cmd": "x"}, result=result, is_error=is_error),
-    )
+    started = next(slot.trace_entry.call for slot in tracker.pending_tools if slot.tool_call_id == tool_call_id)
+    assert started is not None
+    pending, done = tracker.complete(replace(started, result=result, is_error=is_error))
     assert pending is not None
     if update_text and pending.visible_tool_index is not None:
         streaming.accumulated_text = events_module.complete_pending_tool_block(
@@ -324,7 +324,7 @@ async def test_idle_ticks_do_zero_work(tmp_path: Path, monkeypatch: pytest.Monke
 
 @pytest.mark.asyncio
 async def test_single_entry_changes_touch_one_entry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Single progress change, clear, append, and completion each re-serialize and re-fit only 1 entry."""
+    """Progress reuses serialization and refits one entry; append and completion also serialize that entry."""
     streaming, tracker, harness = _streaming(tmp_path), StreamingToolTracker(), _Harness(monkeypatch)
     for i in range(50):
         _start(streaming, tracker, f"call-{i}", f"echo {i}")
@@ -332,9 +332,9 @@ async def test_single_entry_changes_touch_one_entry(tmp_path: Path, monkeypatch:
     serialize_calls = _count(monkeypatch, streaming_module, "serialize_tool_trace_entry")
     fit_calls = _count(monkeypatch, frames_module, "_fitted_entry")
     cases: list[tuple[Callable[[], Any], LiveSendOutcome | None, tuple[int, int]]] = [
-        (lambda: streaming.set_tool_progress("call-49", "50%"), LiveSendOutcome.SENT, (1, 1)),
+        (lambda: streaming.set_tool_progress("call-49", "50%"), LiveSendOutcome.SENT, (0, 1)),
         (lambda: streaming.set_tool_progress("call-49", "50%"), None, (0, 0)),
-        (lambda: streaming.clear_tool_progress("call-49"), LiveSendOutcome.SENT, (1, 1)),
+        (lambda: streaming.clear_tool_progress("call-49"), LiveSendOutcome.SENT, (0, 1)),
         (lambda: _start(streaming, tracker, "call-50"), LiveSendOutcome.SENT, (1, 1)),
         (lambda: _complete(streaming, tracker, "call-49"), LiveSendOutcome.SENT, (1, 1)),
     ]

@@ -1944,12 +1944,14 @@ class TestAgentBot(AgentBotTestBase):
         assert "io.mindroom.tool_trace" not in content
 
     @pytest.mark.asyncio
-    async def test_non_streaming_visible_tool_calls_are_passed_to_ai_response(
+    @pytest.mark.parametrize("streaming", [False, True], ids=["collected", "streaming"])
+    async def test_tool_trace_previews_use_config_in_the_saved_matrix_reply(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
+        streaming: bool,
     ) -> None:
-        """A reply delivered without streaming that shows its tool calls sends the trace ``ai_response`` collected."""
+        """Streaming and collected replies both save the bounded tool previews inside the Matrix edit."""
         config = _runtime_bound_config(
             Config(
                 agents={
@@ -1962,6 +1964,9 @@ class TestAgentBot(AgentBotTestBase):
             ),
             tmp_path,
         )
+        config.defaults.tool_trace_preview.max_arg_value_chars = 5
+        config.defaults.tool_trace_preview.max_args_chars = 8
+        config.defaults.tool_trace_preview.max_result_chars = 3
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
         install_direct_response_admission(bot)
         bot.client = _make_matrix_client_mock()
@@ -2000,17 +2005,21 @@ class TestAgentBot(AgentBotTestBase):
                         user_id="@user:localhost",
                     ),
                 ),
+                streaming=streaming,
             )
 
         assert delivery.event_id == "$response1"
-        content = bot.client.room_send.await_args.kwargs["content"]["m.new_content"]
+        wire = bot.client.room_send.await_args.kwargs["content"]
+        assert TOOL_TRACE_CONTENT_KEY not in wire
+        content = wire["m.new_content"]
         assert content["body"] == "Final answer"
         assert content[TOOL_TRACE_CONTENT_KEY]["events"] == [
             {
                 "type": "tool_call_completed",
                 "tool_name": "run_shell_command",
-                "args_preview": "cmd=git status",
-                "result_preview": "clean",
+                "args_preview": "cmd=git…",
+                "result_preview": "cl…",
+                "truncated": True,
                 "tool_call_id": "call-1",
                 # The call's marker opens the reply, before its first line and block.
                 "body_line": 0,

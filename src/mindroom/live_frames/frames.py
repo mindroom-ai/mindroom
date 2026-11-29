@@ -8,11 +8,15 @@ import time
 from dataclasses import dataclass
 from functools import lru_cache
 
+from mindroom.redaction import REDACTION_FAILED, redact_sensitive_data
+
 LIVE_EVENT_TYPE = "io.mindroom.live"
 LIVE_CHECKPOINT_KEY = "io.mindroom.live_checkpoint"
 FRAME_VERSION = 1
 # Each tool preview a frame shows at most, so a long tool-heavy turn's trace fits; durable edits keep whole previews.
 _FRAME_PREVIEW_CHARACTERS = 200
+# Job summaries are small; do not decode or cache arbitrary multi-megabyte tool results on the streaming path.
+_MAX_JOB_RESULT_CHARACTERS = 64 * 1024
 _PREVIEW_KEYS = ("args_preview", "result_preview")
 
 
@@ -131,17 +135,46 @@ def _fitted_entry(entry: dict[str, object], *, bare: bool) -> dict[str, object]:
     return {**others, **kept, "clipped": True}
 
 
-@lru_cache(maxsize=2048)
-def _parse_job_handle(text: str) -> str | None:
+def _extract_job_handle(text: str) -> dict[str, str] | None:
     if not text.lstrip().startswith("{"):
+        return None
+    # A JSON key can also be spelled with Unicode escapes.
+    if '"job_id"' not in text and "\\u" not in text:
         return None
     try:
         value = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(value, dict) or not all(isinstance(value.get(key), str) for key in ("job_id", "tool", "status")):
         return None
-    return json.dumps({key: value[key] for key in ("job_id", "tool", "status")})
+    return {key: value[key] for key in ("job_id", "tool", "status")}
+
+
+@lru_cache(maxsize=2048)
+def _parse_job_handle(text: str) -> str | None:
+    """Cache handle projections only for the frame fitter's already-redacted previews."""
+    handle = _extract_job_handle(text)
+    return json.dumps(handle) if handle is not None else None
+
+
+def recover_job_handle(saved: str | None, result: str | None) -> str | None:
+    """Recover a redacted live handle without caching recovery inputs."""
+    if result is None or len(result) > _MAX_JOB_RESULT_CHARACTERS:
+        return None
+    if saved is not None and (len(saved) > _MAX_JOB_RESULT_CHARACTERS or _extract_job_handle(saved) is not None):
+        return None
+    handle = _extract_job_handle(result)
+    if handle is None:
+        return None
+    safe = redact_sensitive_data(handle)
+    if (
+        not isinstance(safe, dict)
+        or safe.keys() != handle.keys()
+        or any(not isinstance(value, str) or value == REDACTION_FAILED for value in safe.values())
+    ):
+        return None
+    minimal = json.dumps(safe, ensure_ascii=False)
+    return minimal if len(minimal) <= _FRAME_PREVIEW_CHARACTERS else None
 
 
 def _job_handle(text: str | None, *, whole: bool) -> str | None:
@@ -149,7 +182,7 @@ def _job_handle(text: str | None, *, whole: bool) -> str | None:
 
     With ``whole``, a result within the preview cap stays as it is; otherwise only those three fields are kept.
     """
-    if text is None or (minimal := _parse_job_handle(text)) is None:
+    if text is None or len(text) > _MAX_JOB_RESULT_CHARACTERS or (minimal := _parse_job_handle(text)) is None:
         return None
     return text if whole and len(text) <= _FRAME_PREVIEW_CHARACTERS else minimal
 

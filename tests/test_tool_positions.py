@@ -21,6 +21,7 @@ from mindroom.config.main import Config
 from mindroom.config.matrix import MindRoomUserConfig
 from mindroom.constants import (
     DURABLE_DELIVERY_ID_KEY,
+    INLINE_MEDIA_CONTENT_KEY,
     STREAM_STATUS_COMPLETED,
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
@@ -60,7 +61,7 @@ from mindroom.matrix.large_messages import (
 )
 from mindroom.matrix.media import decrypt_media_bytes
 from mindroom.matrix.mentions import format_message_with_mentions
-from mindroom.matrix.message_builder import markdown_to_html
+from mindroom.matrix.message_builder import build_matrix_edit_content, markdown_to_html
 from mindroom.matrix.message_content import (
     extract_and_resolve_message,
     extract_edit_body,
@@ -79,6 +80,8 @@ from mindroom.tool_system.events import (
     ToolTraceEntry,
     _html_block_spans,
     body_without_tool_markers,
+    has_tool_trace,
+    message_tool_trace,
     tool_markers_in_text,
     tool_markers_out_of_text,
 )
@@ -183,6 +186,41 @@ async def test_a_send_puts_the_fixture_wire_content_on_matrix(case: dict[str, An
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("via_extra", [False, True], ids=["builder", "delivery-extra"])
+async def test_edit_rich_metadata_is_only_in_the_replacement(via_extra: bool) -> None:
+    """Fallbacks omit the expensive metadata; readers of replacements and legacy layers still see the trace."""
+    marked = _marked("With tools.\n\n🔧 `shell` [1]\n\nAnswer.", [_SHELL])
+    extras = {
+        _TRACE_KEY: marked.pop(_TRACE_KEY),
+        INLINE_MEDIA_CONTENT_KEY: {"attachments": []},
+        "io.mindroom.example": True,
+    }
+    if via_extra:
+        edit = build_edit_event_content(
+            event_id="$reply",
+            new_content=marked,
+            new_text=marked["body"],
+            extra_content=extras,
+        )
+    else:
+        edit = build_matrix_edit_content("$reply", {**marked, **extras})
+        # This lower-level builder does not add the Matrix text fallback prefix.
+        edit["body"] = f"* {marked['body']}"
+    wire = tool_markers_out_of_text(edit)
+    assert wire["m.new_content"][INLINE_MEDIA_CONTENT_KEY] == extras[INLINE_MEDIA_CONTENT_KEY]
+    assert wire["m.new_content"][_TRACE_KEY]["version"] == 3
+    assert not ({_TRACE_KEY, INLINE_MEDIA_CONTENT_KEY} & wire.keys())
+    assert wire["io.mindroom.example"] is True
+    assert await extract_edit_body(_event(wire, "$edit")) == (marked["body"], edit["m.new_content"])
+
+    assert has_tool_trace(edit)
+    assert not has_tool_trace({**edit, "m.relates_to": {"rel_type": "m.thread", "event_id": "$reply"}})
+    assert not has_tool_trace({**edit, "m.relates_to": {"rel_type": "m.replace"}})
+    assert message_tool_trace(edit) is None  # Single-layer reader.
+    assert body_without_tool_markers(edit["body"], edit) == "* With tools.\n\nAnswer."
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("prefix", ["", "Intro.\n\n"])
 async def test_an_edit_goes_out_with_the_fallback_of_its_converted_replacement(prefix: str) -> None:
     """The fallback repeats the replacement after "* ", where an opening marker is no line of its own."""
@@ -196,7 +234,7 @@ async def test_an_edit_goes_out_with_the_fallback_of_its_converted_replacement(p
     assert wire["m.new_content"] == tool_markers_out_of_text(replacement)
     assert wire["m.new_content"]["body"] == f"{prefix}Answer."
     assert (wire["body"], wire["formatted_body"]) == (f"* {prefix}Answer.", wire["m.new_content"]["formatted_body"])
-    assert wire[_TRACE_KEY] == wire["m.new_content"][_TRACE_KEY]
+    assert _TRACE_KEY not in wire
     assert tool_markers_in_text(wire) == edit
     assert delivered is not None
     assert delivered.content_sent == edit
@@ -271,7 +309,8 @@ async def test_an_edit_bound_to_its_target_when_its_row_is_claimed_sends_no_mark
     for layer in (wire, wire["m.new_content"]):
         assert "🔧" not in layer["body"]
         assert "🔧" not in layer["formatted_body"]
-        assert layer[_TRACE_KEY]["version"] == 3
+    assert _TRACE_KEY not in wire
+    assert wire["m.new_content"][_TRACE_KEY]["version"] == 3
     assert (wire["body"], wire["m.new_content"]["body"]) == ("* Reading done.", "Reading done.")
     assert tool_markers_in_text(wire) == row
 
@@ -479,7 +518,9 @@ async def test_an_outbox_row_of_calls_alone_is_sent_with_its_markers_while_its_r
     for layer in (wire, wire.get("m.new_content", wire)):
         assert layer[DURABLE_DELIVERY_ID_KEY]["delivery_id"] == "$turn"
         assert layer["body"].endswith("🔧 `shell` [1] ⏳")
-        assert layer[_TRACE_KEY] == {"version": 2, "events": built[_TRACE_KEY]["events"]}
+    assert wire.get("m.new_content", wire)[_TRACE_KEY] == built[_TRACE_KEY]
+    if row != "create":
+        assert _TRACE_KEY not in wire
     # The same reply without the row's identity is a progress write, which says it is thinking.
     held = tool_markers_out_of_text(direct)
     progress = held.get("m.new_content", held)
@@ -884,8 +925,7 @@ async def test_every_way_into_the_backend_reads_an_agents_reply_as_it_was_built(
     sent, wire = _sent(case), _wire(case)
     edit = build_edit_event_content(event_id="$reply", new_content=sent, new_text=sent["body"])
     # The edit as Matrix holds it: the fallback repeats the replacement, which a reply of calls alone no longer sends.
-    its_layer = {key: wire[key] for key in ("formatted_body", _TRACE_KEY)}
-    wire_edit = {**edit, "m.new_content": wire, "body": f"* {wire['body']}", **its_layer}
+    wire_edit = {**edit, "m.new_content": wire, "body": f"* {wire['body']}", "formatted_body": wire["formatted_body"]}
     assert tool_markers_out_of_text(edit) == (wire_edit if case.get("written", True) else edit)
 
     views = ingestion_timeline_views(
@@ -1304,13 +1344,19 @@ def test_reading_html_that_never_closes_a_tag_takes_time_in_proportion_to_its_si
     assert (read is content) == ("at" not in call)
 
 
-def test_an_edit_has_its_html_read_once_on_its_way_out_and_once_on_its_way_in(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("legacy", [False, True], ids=["nested-only", "legacy-duplicated"])
+def test_an_edit_has_its_html_read_once_on_its_way_out_and_once_on_its_way_in(
+    monkeypatch: pytest.MonkeyPatch,
+    legacy: bool,
+) -> None:
     """An edit's fallback shows its replacement's HTML, so that HTML is read once for both of them.
 
     A send reads it a second time, without its markers, to check that the content reads back exactly.
     """
     sent = _sent(_case(_BETWEEN))
     edit = build_edit_event_content(event_id="$reply", new_content=sent, new_text=sent["body"])
+    if legacy:
+        edit[_TRACE_KEY] = sent[_TRACE_KEY]
     read: list[str] = []
     block_spans = events._html_block_spans
     monkeypatch.setattr(events, "_html_block_spans", lambda html: read.append(html) or block_spans(html))
@@ -1318,6 +1364,7 @@ def test_an_edit_has_its_html_read_once_on_its_way_out_and_once_on_its_way_in(mo
     wire = tool_markers_out_of_text(edit)
 
     assert wire is not edit
+    assert (_TRACE_KEY in wire) is legacy
     assert read == [sent["formatted_body"], wire["formatted_body"]]
     read.clear()
     assert tool_markers_in_text(wire) == edit
@@ -1373,7 +1420,8 @@ def test_placeholder_body_reader_restores_non_streaming_placeholders_and_legacy_
         _TRACE_KEY: non_streaming_placeholder[_TRACE_KEY],
         "m.new_content": non_streaming_placeholder,
     }
-    assert tool_markers_in_text(placeholder_edit) == edit
+    # The reader restores the matching legacy fallback trace alongside the replacement's trace.
+    assert tool_markers_in_text(placeholder_edit) == {**edit, _TRACE_KEY: sent[_TRACE_KEY]}
 
 
 @pytest.mark.parametrize("edit", [False, True])
