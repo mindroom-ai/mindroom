@@ -11530,7 +11530,7 @@ With `return_attachment=true`, `screenshot` also returns an `att_*` handle that 
 - `keypress` supports navigation keys, shift plus navigation, command or ctrl plus a, c, x, v, z, or f, and command or ctrl plus shift plus z.
   App-switching, quit, launch, and address-bar shortcuts are rejected because they could reach apps outside the allowlist.
 
-Pass `observation="tree"` to skip the screenshot when semantic state is enough, `observation="screenshot"` to omit the element list, or `observation="none"` on intermediate `desktop_control` actions (reusing `state_id`) to skip follow-up capture altogether; `action="screenshot"` defaults to `observation="screenshot"` and other app actions default to `both`. On `desktop_control` actions that capture a follow-up observation, optional `settle_ms` (`0`–`2000`) waits after input before taking the fresh observation.
+Pass `observation="tree"` to skip the screenshot when semantic state is enough, `observation="screenshot"` to omit the element list, or `observation="none"` on intermediate `desktop_control` actions (reusing `state_id`) to skip follow-up capture altogether; `action="screenshot"` defaults to `observation="screenshot"` and other app actions default to `both`. On `desktop_control` actions that capture a follow-up observation, optional `settle_ms` (`0`–`2000`) waits after input before taking the fresh observation. If the paired desktop helper is an older version without `observation="none"` or `settle_ms`, MindRoom transparently downgrades those optimization flags with a non-fatal notice rather than failing the action; `desktop_read(action="status")` reports `bridge.version`, `observation_modes`, and `max_settle_ms`.
 
 Element references expire after 120 seconds or when the app's window or target element changes; when the bridge reports stale state, observe again instead of reusing the old reference or coordinate.
 Coordinate input, typing without an element, `scroll`, and `keypress` need a fresh, complete, stable observation, so let the UI settle and observe again first.
@@ -11623,7 +11623,8 @@ Never resubmit or rephrase a rejected or expired shell command.
 
 ## Require Matrix Approval for App Control
 
-The local lease is the hard authority boundary, but MindRoom's [tool approval](https://docs.mindroom.chat/tool-approval/#tool-approval) cards can add per-action confirmation in the Matrix conversation because read and control actions are separate functions (`desktop_read` vs `desktop_control`):
+The local lease is the hard authority boundary, and `desktop_control` instructs the agent never to solve CAPTCHAs or human-verification challenges autonomously and to ask before irreversible UI actions (permanent deletions, external sends or posts, payments or purchases, and account, security, or permission changes).
+To enforce per-action confirmation in the Matrix conversation as a hard policy rather than prompt guidance alone, use MindRoom's [tool approval](https://docs.mindroom.chat/tool-approval/#tool-approval) cards—read and control actions are separate functions (`desktop_read` vs `desktop_control`):
 
 ```yaml
 tool_approval:
@@ -11633,7 +11634,21 @@ tool_approval:
       action: require_approval
 ```
 
-Observation and read-only folder access (`desktop_read`) stay immediate while each app-control action (`desktop_control`) waits for the original requester's approval in Matrix.
+To keep low-risk navigation immediate while still gating clicks, typing, and value edits (fail-closed allowlist; `launch_app` is still restricted to locally allowlisted apps unless [full control](#full-control) is active), place an `auto_approve` rule before the fallback `desktop_control` rule:
+
+```yaml
+tool_approval:
+  default: auto_approve
+  rules:
+    - match: desktop_control
+      arguments:
+        action: [launch_app, hover, scroll, scroll_element]
+      action: auto_approve
+    - match: desktop_control
+      action: require_approval
+```
+
+Observation and read-only folder access (`desktop_read`) stay immediate while matched app-control actions (`desktop_control`) wait for the original requester's approval in Matrix.
 Matrix approval does not replace an absent or expired local lease, and it does not cover the separate `browser` tool.
 Adding a rule matching `run_desktop_shell` adds a chat confirmation before a shell request is sent, and the command still waits for approval on the computer.
 
