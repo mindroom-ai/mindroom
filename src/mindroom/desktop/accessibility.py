@@ -48,12 +48,13 @@ class _Workspace(Protocol):
 
 
 PRIMARY_SCREEN_APP_ID = "primary-screen"
-MAX_ACCESSIBILITY_ELEMENTS = 128
+MAX_ACCESSIBILITY_ELEMENTS = 350
 MAX_RETAINED_STATES = 128
 STATE_TTL_SECONDS = 120.0
+_ELEMENT_REF_HEX_CHARS = 8
 _MAX_ACCESSIBILITY_DEPTH = 12
 _MAX_RAW_ACCESSIBILITY_DEPTH = 40
-_MAX_VISITED_ELEMENTS = 512
+_MAX_VISITED_ELEMENTS = 2_000
 _OPEN_APPLICATION_TIMEOUT_SECONDS = 5.0
 _MAX_TEXT_LENGTH = 160
 _STATE_STABILIZATION_ATTEMPTS = 12
@@ -96,6 +97,29 @@ _CONTAINER_ROLES = frozenset(
 )
 _PRESENTATION_ONLY_ACTIONS = frozenset({"AXShowAlternateUI", "AXShowDefaultUI"})
 _PASSIVE_VOLATILE_ROLES = frozenset({"AXStaticText", "AXProgressIndicator", "AXBusyIndicator"})
+_PASSIVE_BOUNDS_ROLES = frozenset(
+    {
+        "AXApplication",
+        "AXBusyIndicator",
+        "AXColumn",
+        "AXGroup",
+        "AXHeading",
+        "AXImage",
+        "AXLayoutArea",
+        "AXList",
+        "AXOutline",
+        "AXProgressIndicator",
+        "AXScrollArea",
+        "AXSplitGroup",
+        "AXSplitter",
+        "AXStaticText",
+        "AXTable",
+        "AXToolbar",
+        "AXUnknown",
+        "AXWebArea",
+        "AXWindow",
+    },
+)
 
 
 class _UnsetType:
@@ -142,15 +166,19 @@ class AccessibilityElement:
     settable: bool
     bounds: DesktopRect | None
     actions: tuple[str, ...]
+    description: str | None = None
 
-    def to_result(self) -> dict[str, object]:
-        """Return the bounded semantic fields sent through Matrix."""
+    def to_result(
+        self,
+        *,
+        window: DesktopRect | None = None,
+        include_bounds: bool = False,
+    ) -> dict[str, object]:
+        """Return the condensed semantic fields sent through Matrix."""
         result: dict[str, object] = {
             "index": self.index,
             "depth": self.depth,
             "role": self.role,
-            "settable": self.settable,
-            "actions": list(self.actions),
         }
         if self.parent_index is not None:
             result["parent_index"] = self.parent_index
@@ -160,10 +188,18 @@ class AccessibilityElement:
             result["name"] = self.name
         if self.value is not None:
             result["value"] = self.value
-        if self.enabled is not None:
-            result["enabled"] = self.enabled
-        if self.bounds is not None:
-            result["bounds"] = self.bounds.to_result()
+        if self.enabled is False:
+            result["enabled"] = False
+        if self.settable:
+            result["settable"] = True
+        if self.actions:
+            result["actions"] = list(self.actions)
+        if self.bounds is not None and (include_bounds or not _is_passive_bounds_node(self)):
+            result["bounds"] = (
+                _compact_bounds(self.bounds, window)
+                if window is not None
+                else [self.bounds.x, self.bounds.y, self.bounds.width, self.bounds.height]
+            )
         return result
 
 
@@ -178,12 +214,31 @@ class AccessibilityState:
     elements: tuple[AccessibilityElement, ...]
     truncated: bool
     stability: Literal["stable", "unstable", "truncated"] = "stable"
+    filtered: bool = False
+
+    def element_refs(self) -> dict[int, str]:
+        """Return unique 8-char state-bound opaque references for all elements in this snapshot."""
+        refs: dict[int, str] = {}
+        used: set[str] = set()
+        for element in self.elements:
+            token = _raw_element_ref(self.state_id, element.index)
+            salt = 1
+            while token in used:
+                token = _raw_element_ref(self.state_id, element.index, salt=salt)
+                salt += 1
+            refs[element.index] = token
+            used.add(token)
+        return refs
 
     def element_ref(self, index: int) -> str:
         """Return the opaque reference for an element in this exact snapshot."""
-        return hashlib.sha256(f"{self.state_id}:{index}".encode()).hexdigest()[:24]
+        if self.elements:
+            refs = self.element_refs()
+            if index in refs:
+                return refs[index]
+        return _raw_element_ref(self.state_id, index)
 
-    def to_result(self, *, include_elements: bool = True) -> dict[str, object]:
+    def to_result(self, *, include_elements: bool = True, include_bounds: bool = False) -> dict[str, object]:
         """Return the app state sent to the model."""
         result: dict[str, object] = {
             "state_id": self.state_id,
@@ -191,15 +246,18 @@ class AccessibilityState:
             "window": self.window.to_result(),
         }
         if include_elements:
+            refs = self.element_refs()
             result["elements"] = [
                 {
-                    **element.to_result(),
-                    "ref": self.element_ref(element.index),
+                    **element.to_result(window=self.window, include_bounds=include_bounds),
+                    "ref": refs[element.index],
                 }
                 for element in self.elements
             ]
         result["truncated"] = self.truncated
         result["stability"] = "truncated" if self.truncated else self.stability
+        if self.filtered:
+            result["filtered"] = True
         return result
 
 
@@ -928,6 +986,7 @@ class MacAccessibilityBackend:
                         settable=settable,
                         bounds=self._element_rect(reference),
                         actions=actions,
+                        description=_bounded_text(raw_labels[1]),
                     ),
                 )
                 references.append(reference)
@@ -1356,11 +1415,41 @@ def _fallback_identity(stored: _StoredMacState) -> tuple[tuple[object, tuple[obj
     )
 
 
+def _has_interactive_action(actions: tuple[str, ...]) -> bool:
+    return any(action not in _PRESENTATION_ONLY_ACTIONS for action in actions)
+
+
+def _is_passive_bounds_node(element: AccessibilityElement) -> bool:
+    return (
+        not element.settable and not _has_interactive_action(element.actions) and element.role in _PASSIVE_BOUNDS_ROLES
+    )
+
+
+def _clamp_normalized(value: int) -> int:
+    return max(0, min(1000, value))
+
+
+def _compact_bounds(bounds: DesktopRect, window: DesktopRect) -> list[int]:
+    """Return ``[x, y, w, h]`` normalized to ``0..1000`` relative to ``window``."""
+    if window.width <= 0 or window.height <= 0:
+        return [0, 0, 0, 0]
+    left = _clamp_normalized(round((bounds.x - window.x) * 1000 / window.width))
+    top = _clamp_normalized(round((bounds.y - window.y) * 1000 / window.height))
+    right = _clamp_normalized(round((bounds.x + bounds.width - window.x) * 1000 / window.width))
+    bottom = _clamp_normalized(round((bounds.y + bounds.height - window.y) * 1000 / window.height))
+    return [left, top, max(0, right - left), max(0, bottom - top)]
+
+
+def _raw_element_ref(state_id: str, index: int, *, salt: int = 0) -> str:
+    seed = f"{state_id}:{index}" if salt == 0 else f"{state_id}:{index}:{salt}"
+    return hashlib.sha256(seed.encode()).hexdigest()[:_ELEMENT_REF_HEX_CHARS]
+
+
 def _passive_volatile_element(element: AccessibilityElement) -> bool:
     return (
         element.role in _PASSIVE_VOLATILE_ROLES
         and not element.settable
-        and not any(action not in _PRESENTATION_ONLY_ACTIONS for action in element.actions)
+        and not _has_interactive_action(element.actions)
     )
 
 

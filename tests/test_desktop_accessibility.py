@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 from mindroom.desktop.accessibility import (
+    MAX_ACCESSIBILITY_ELEMENTS,
     PRIMARY_SCREEN_APP_ID,
     AccessibilityActionOutcomeUnknownError,
     AccessibilityCapture,
@@ -323,7 +324,8 @@ def test_accessibility_state_serializes_bounded_semantic_fields() -> None:
     result = state.to_result()
     element_ref = result["elements"][0].pop("ref")
     assert isinstance(element_ref, str)
-    assert element_ref
+    assert len(element_ref) == 8
+    assert all(ch in "0123456789abcdef" for ch in element_ref)
     assert element_ref == state.to_result()["elements"][0]["ref"]
     assert element_ref != replace(state, state_id="state-2").to_result()["elements"][0]["ref"]
     assert result == {
@@ -337,15 +339,124 @@ def test_accessibility_state_serializes_bounded_semantic_fields() -> None:
                 "parent_index": 1,
                 "role": "AXButton",
                 "name": "Save",
-                "enabled": True,
-                "settable": False,
-                "bounds": {"x": 10, "y": 20, "width": 30, "height": 40},
+                "bounds": [12, 33, 38, 67],
                 "actions": ["AXPress"],
             },
         ],
         "truncated": False,
         "stability": "stable",
     }
+
+
+def test_accessibility_state_condenses_defaults_bounds_and_disambiguates_refs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default fields and passive bounds are omitted unless requested, bounds normalize 0-1000, and refs never collide."""
+    window = DesktopRect(100, 50, 800, 600)
+    elements = (
+        AccessibilityElement(0, 0, None, "AXWindow", None, "Editor", None, True, False, window, ()),
+        AccessibilityElement(
+            1,
+            1,
+            0,
+            "AXStaticText",
+            None,
+            "Ready",
+            None,
+            True,
+            False,
+            DesktopRect(180, 110, 80, 60),
+            (),
+        ),
+        AccessibilityElement(
+            2,
+            1,
+            0,
+            "AXGroup",
+            None,
+            "Sidebar",
+            None,
+            True,
+            False,
+            DesktopRect(100, 50, 200, 600),
+            (),
+        ),
+        AccessibilityElement(
+            3,
+            1,
+            0,
+            "AXButton",
+            None,
+            "Disabled",
+            None,
+            False,
+            False,
+            DesktopRect(60, 50, 120, 60),
+            (),
+        ),
+        AccessibilityElement(
+            4,
+            1,
+            0,
+            "AXTextField",
+            None,
+            "Title",
+            "hello",
+            True,
+            True,
+            DesktopRect(500, 350, 100, 30),
+            (),
+        ),
+        AccessibilityElement(
+            5,
+            1,
+            0,
+            "AXGroup",
+            None,
+            "Clickable Card",
+            None,
+            True,
+            False,
+            DesktopRect(180, 110, 80, 60),
+            ("AXPress",),
+        ),
+    )
+    state = AccessibilityState("state-1", "com.example.Editor", "Editor", window, elements, False)
+
+    condensed = state.to_result()
+    by_index = {item["index"]: item for item in condensed["elements"]}
+    assert condensed["window"] == {"x": 100, "y": 50, "width": 800, "height": 600}
+    assert "bounds" not in by_index[0]
+    assert "bounds" not in by_index[1]
+    assert "bounds" not in by_index[2]
+    assert "enabled" not in by_index[1]
+    assert "settable" not in by_index[1]
+    assert "actions" not in by_index[1]
+    assert by_index[3]["enabled"] is False
+    assert by_index[3]["bounds"] == [0, 0, 100, 100]
+    assert by_index[4]["settable"] is True
+    assert by_index[4]["bounds"] == [500, 500, 125, 50]
+    assert by_index[5]["bounds"] == [100, 100, 100, 100]
+    assert by_index[5]["actions"] == ["AXPress"]
+
+    with_bounds = state.to_result(include_bounds=True)
+    with_bounds_by_index = {item["index"]: item for item in with_bounds["elements"]}
+    assert with_bounds_by_index[0]["bounds"] == [0, 0, 1000, 1000]
+    assert with_bounds_by_index[1]["bounds"] == [100, 100, 100, 100]
+    assert with_bounds_by_index[2]["bounds"] == [0, 0, 250, 1000]
+
+    def colliding_ref(_state_id: str, index: int, *, salt: int = 0) -> str:
+        if salt == 0 and index in {0, 1}:
+            return "deadbeef"
+        return f"{salt:04x}{index:04x}"
+
+    monkeypatch.setattr("mindroom.desktop.accessibility._raw_element_ref", colliding_ref)
+    refs = state.element_refs()
+    assert len(set(refs.values())) == len(elements)
+    assert all(len(ref) == 8 for ref in refs.values())
+    assert refs[0] == "deadbeef"
+    assert refs[1] != "deadbeef"
+    assert state.element_ref(1) == refs[1]
 
 
 def test_mac_tree_accepts_native_sequences_and_hides_secure_values() -> None:
@@ -401,7 +512,7 @@ def test_mac_tree_uses_visible_rows_for_outline() -> None:
 def test_mac_truncated_state_skips_costly_stabilization() -> None:
     """A bounded partial tree remains usable without repeatedly walking a very large app."""
     backend, services, _ = _fake_mac_backend()
-    children = UserList([f"button-{index}" for index in range(128)])
+    children = UserList([f"button-{index}" for index in range(MAX_ACCESSIBILITY_ELEMENTS)])
     services.attributes["window-1"]["children"] = children
     for child in children:
         services.attributes[child] = {"role": "AXButton", "title": child}
@@ -410,7 +521,7 @@ def test_mac_truncated_state_skips_costly_stabilization() -> None:
 
     assert state.truncated
     assert state.to_result()["stability"] == "truncated"
-    assert len(state.elements) == 128
+    assert len(state.elements) == MAX_ACCESSIBILITY_ELEMENTS
     assert services.collection_count == 1
     target = next(element for element in state.elements if element.name == "button-0")
     services.attributes["button-0"]["title"] = "changed"
@@ -1187,11 +1298,11 @@ def test_mac_flatten_avoids_duplicate_label_and_action_ipcs() -> None:
 
 
 def test_mac_flatten_caps_queued_children_bounds_app_name_and_formats_refs() -> None:
-    """Excess children are capped to the remaining visit budget, app_name is bounded, and refs are 24 hex chars."""
+    """Excess children are capped to the remaining visit budget, app_name is bounded, and refs are 8 hex chars."""
     backend, services, workspace = _fake_mac_backend()
     workspace.applications[0].localizedName = lambda: "X" * 300  # type: ignore[method-assign]
-    services.attributes["window-1"]["children"] = UserList([f"child-{i}" for i in range(600)])
-    for i in range(600):
+    services.attributes["window-1"]["children"] = UserList([f"child-{i}" for i in range(2_100)])
+    for i in range(2_100):
         services.attributes[f"child-{i}"] = {"role": "AXGroup", "value": ""}
 
     stored = backend._collect_app_state("com.example.Editor", state_id="s1")
@@ -1199,7 +1310,7 @@ def test_mac_flatten_caps_queued_children_bounds_app_name_and_formats_refs() -> 
     assert stored.public.truncated is True
     assert len(stored.public.app_name) == 160
     ref = stored.public.element_ref(0)
-    assert len(ref) == 24
+    assert len(ref) == 8
     assert all(ch in "0123456789abcdef" for ch in ref)
     without_elements = stored.public.to_result(include_elements=False)
     assert "elements" not in without_elements
@@ -1305,7 +1416,7 @@ def test_mac_window_fallback_revalidates_window_without_activating(
     if kind == "screenshot_only":
         state = backend.get_app_state("com.example.Editor", include_elements=False)
     elif kind == "truncated":
-        children = UserList([f"button-{index}" for index in range(128)])
+        children = UserList([f"button-{index}" for index in range(MAX_ACCESSIBILITY_ELEMENTS)])
         services.attributes["window-1"]["children"] = children
         for child in children:
             services.attributes[child] = {"role": "AXButton", "title": child}
