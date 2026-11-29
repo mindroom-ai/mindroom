@@ -11,7 +11,7 @@ import asyncio
 import json
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from time import monotonic
+from time import monotonic, time
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -287,6 +287,7 @@ class _RequestAttempt:
 
     provider_attempt_id: str | None = None
     started_at: float = 0.0
+    started_monotonic: float = 0.0
     time_to_first_token_ms: float | None = None
     # Set only once the request record is written; a response record joins only a logged request.
     logged_path: Path | None = None
@@ -310,7 +311,7 @@ class _RequestAttempt:
             and self.time_to_first_token_ms is None
             and isinstance(event, TextDelta | ReasoningDelta | ToolCallReady)
         ):
-            self.time_to_first_token_ms = (monotonic() - self.started_at) * 1000
+            self.time_to_first_token_ms = (monotonic() - self.started_monotonic) * 1000
 
     def record(
         self,
@@ -333,7 +334,7 @@ class _RequestAttempt:
                     parent_run_id=sink.parent_run_id,
                     workflow_run_id=sink.workflow_run_id,
                     started_at=self.started_at,
-                    duration_ms=(monotonic() - self.started_at) * 1000,
+                    duration_ms=(monotonic() - self.started_monotonic) * 1000,
                     time_to_first_token_ms=self.time_to_first_token_ms,
                     outcome=self.outcome,
                     tokens=usage.tokens if usage is not None else None,
@@ -402,7 +403,8 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
             previous, attempt = attempt, _RequestAttempt()
             await previous.finish(inner=inner, log=log, sink=request.provider_call_sink, context=context)
         attempt.provider_attempt_id = request_log_id = uuid4().hex
-        attempt.started_at = monotonic()
+        attempt.started_at = time()
+        attempt.started_monotonic = monotonic()
         if not log.debug.log_llm_requests:
             return
         log_path = _daily_log_path(log.debug.llm_request_log_dir, log.storage_root, datetime.now().astimezone())

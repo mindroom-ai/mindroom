@@ -425,16 +425,10 @@ def _common_from_dict(data: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def provider_calls_from_dicts(value: object) -> tuple[ProviderCall, ...] | None:
-    """Read an optional attempt list without letting malformed detail affect the rest of a run."""
+    """Keep usable attempts without letting malformed detail affect the rest of a run."""
     if not isinstance(value, list):
         return None
-    calls: list[ProviderCall] = []
-    for item in value:
-        call = ProviderCall.from_dict(item)
-        if call is None:
-            return None
-        calls.append(call)
-    return tuple(calls)
+    return tuple(call for item in value if (call := ProviderCall.from_dict(item)) is not None) or None
 
 
 @dataclass(kw_only=True)

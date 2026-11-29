@@ -7,7 +7,7 @@ import json
 import math
 from contextlib import contextmanager
 from dataclasses import dataclass
-from time import perf_counter
+from time import monotonic, time
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
@@ -248,8 +248,9 @@ class JudgmentClient:
             sink = current_provider_call_sink.get()
             outcome: Literal["completed", "failed", "interrupted"] = "failed"
             answer: JudgmentResponse[T] | None = None
-            started_at = perf_counter()
             attempt_id = uuid4().hex if sink is not None else None
+            started_at = time()
+            started_monotonic = monotonic()
             try:
                 response = await client.send(outbound, stream=True)
                 try:
@@ -279,7 +280,7 @@ class JudgmentClient:
                             provider=self._wire.provider,
                             model_id=answer.model if answer is not None else None,
                             started_at=started_at,
-                            duration_ms=(perf_counter() - started_at) * 1000,
+                            duration_ms=(monotonic() - started_monotonic) * 1000,
                             outcome=outcome,
                             tokens=tokens,
                         ),

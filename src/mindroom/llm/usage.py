@@ -8,7 +8,7 @@ The aggregate metrics' ``to_dict`` omits None, zero integers, and empty containe
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, fields, replace
-from math import isfinite
+from sys import float_info
 from time import time
 from typing import TYPE_CHECKING, Any, Literal, Self
 
@@ -307,36 +307,11 @@ class RequestUsage:
 type ProviderCallOutcome = Literal["completed", "failed", "interrupted"]
 
 
-def _finite_time(value: object) -> float | None:
-    """Read a JSON number as a finite float without accepting bools or overflowing."""
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return None
-    try:
-        number = float(value)
-    except OverflowError:
-        return None
-    return number if isfinite(number) else None
-
-
-def _valid_provider_call_labels(values: Mapping[str, object]) -> bool:
-    """Check the required labels and the types of optional ones."""
-    outcome = values.get("outcome")
-    return (
-        isinstance(outcome, str)
-        and outcome in ("completed", "failed", "interrupted")
-        and all(isinstance(value := values.get(name), str) and value for name in ("provider_attempt_id", "provider"))
-        and all(
-            values.get(name) is None or isinstance(values[name], str)
-            for name in ("model_name", "model_id", "run_id", "parent_run_id", "workflow_run_id")
-        )
-    )
-
-
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ProviderCall:
     """One dispatched provider attempt, with no content or usage carried over from other attempts.
 
-    ``started_at`` is the dispatch time on the monotonic clock; durations are in milliseconds. An interrupted
+    ``started_at`` is the dispatch time in Unix epoch seconds; durations are in milliseconds. An interrupted
     attempt can report tokens even without completing; ``tokens=None`` means no usage was reported.
     """
 
@@ -359,27 +334,37 @@ class ProviderCall:
 
     @classmethod
     def from_dict(cls, data: object) -> Self | None:
-        """Read an attempt from JSON values; reject unknown fields and malformed values."""
+        """Read a stored attempt, ignoring unknown fields and skipping malformed attempts."""
         if not isinstance(data, dict):
             return None
         values = _known_fields(cls, data)
-        if values.keys() != data.keys() or not _valid_provider_call_labels(values):
+        if (
+            values.get("outcome") not in ("completed", "failed", "interrupted")
+            or any(
+                not isinstance(values.get(name), str) or not values[name]
+                for name in ("provider_attempt_id", "provider")
+            )
+            or any(
+                values.get(name) is not None and not isinstance(values[name], str)
+                for name in ("model_name", "model_id", "run_id", "parent_run_id", "workflow_run_id")
+            )
+        ):
             return None
-        started_at = _finite_time(values.get("started_at"))
-        duration_ms = _finite_time(values.get("duration_ms"))
-        if started_at is None or duration_ms is None or duration_ms < 0:
-            return None
-        if (ttft := values.get("time_to_first_token_ms")) is not None:
-            ttft = _finite_time(ttft)
-            if ttft is None or ttft < 0:
+        for name in ("started_at", "duration_ms", "time_to_first_token_ms"):
+            value = values.get(name)
+            if name == "time_to_first_token_ms" and value is None:
+                continue
+            minimum = -float_info.max if name == "started_at" else 0
+            if isinstance(value, bool) or not isinstance(value, int | float) or not minimum <= value <= float_info.max:
                 return None
+            values[name] = float(value)
         if (tokens := values.get("tokens")) is not None:
-            if not isinstance(tokens, dict) or any(
-                key not in TOKEN_FIELDS or type(count) is not int or count < 0 for key, count in tokens.items()
-            ):
+            if not isinstance(tokens, dict):
                 return None
-            values["tokens"] = TokenCounts(**tokens)
-        values.update(started_at=started_at, duration_ms=duration_ms, time_to_first_token_ms=ttft)
+            counts = _known_fields(TokenCounts, tokens)
+            if any(type(count) is not int or count < 0 for count in counts.values()):
+                return None
+            values["tokens"] = TokenCounts(**counts)
         return cls(**values)
 
 
