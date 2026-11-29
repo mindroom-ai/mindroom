@@ -16730,6 +16730,7 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.browser.call_limit",
     "mindroom.browser.fetch_guard",
+    "mindroom.browser.page_controller",
     "mindroom.logging_config",
     "mindroom.runtime_env_policy",
     "mindroom.server_fetch_url",
@@ -17799,6 +17800,10 @@ depends_on = []
 [[modules]]
 path = "mindroom.browser.fetch_guard"
 depends_on = ["mindroom.server_fetch_url"]
+
+[[modules]]
+path = "mindroom.browser.page_controller"
+depends_on = []
 
 [[modules]]
 path = "mindroom.callbacks.script"

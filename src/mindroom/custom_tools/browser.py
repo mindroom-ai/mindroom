@@ -28,6 +28,108 @@ from mindroom.atomic_file import atomic_write_bytes_at, atomic_write_file_at
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
 from mindroom.browser.call_limit import BROWSER_FUNCTION_NAMES, HOST_CALL_TIMEOUT_SECONDS, HostCallTimeLimitError
 from mindroom.browser.fetch_guard import continue_or_abort_browser_fetch, run_browser_tool_url_check
+from mindroom.browser.page_controller import (
+    ACT_REQUEST_KINDS as _ACT_REQUEST_KINDS,
+)
+from mindroom.browser.page_controller import (
+    DEFAULT_AI_SNAPSHOT_MAX_CHARS,
+)
+from mindroom.browser.page_controller import (
+    DEFAULT_TIMEOUT_MS as _DEFAULT_TIMEOUT_MS,
+)
+from mindroom.browser.page_controller import (
+    MAX_STAGED_UPLOAD_BYTES as _MAX_STAGED_UPLOAD_BYTES,
+)
+from mindroom.browser.page_controller import (
+    TAB_TITLE_TIMEOUT_SECONDS as _TAB_TITLE_TIMEOUT_SECONDS,
+)
+from mindroom.browser.page_controller import (
+    VIEWPORT_HEIGHT as _VIEWPORT_HEIGHT,
+)
+from mindroom.browser.page_controller import (
+    VIEWPORT_WIDTH as _VIEWPORT_WIDTH,
+)
+from mindroom.browser.page_controller import (
+    BrowserTabState as _BrowserTabState,
+)
+from mindroom.browser.page_controller import (
+    append_console as _append_console,
+)
+from mindroom.browser.page_controller import (
+    arm_dialog as _arm_dialog,
+)
+from mindroom.browser.page_controller import (
+    attach_staged_upload as _attach_staged_upload,
+)
+from mindroom.browser.page_controller import (
+    capture_pdf as _capture_pdf,
+)
+from mindroom.browser.page_controller import (
+    capture_screenshot as _capture_screenshot,
+)
+from mindroom.browser.page_controller import (
+    capture_snapshot as _capture_snapshot,
+)
+from mindroom.browser.page_controller import (
+    clean_str as _clean_str,
+)
+from mindroom.browser.page_controller import (
+    collect_console as _collect_console,
+)
+from mindroom.browser.page_controller import (
+    copy_within_limit as _copy_within_limit,
+)
+from mindroom.browser.page_controller import (
+    evaluate_script as _evaluate_script,
+)
+from mindroom.browser.page_controller import (
+    execute_act as _execute_act,
+)
+from mindroom.browser.page_controller import (
+    find_existing_tab as _find_existing_tab,
+)
+from mindroom.browser.page_controller import (
+    friendly_playwright_browser_error_message as _friendly_playwright_browser_error_message,
+)
+from mindroom.browser.page_controller import (
+    give_chromium_a_short_tmpdir as _give_chromium_a_short_tmpdir,
+)
+from mindroom.browser.page_controller import (
+    goto_page as _goto,
+)
+from mindroom.browser.page_controller import (
+    handle_dialog as _handle_dialog,
+)
+from mindroom.browser.page_controller import (
+    list_tabs as _list_tabs,
+)
+from mindroom.browser.page_controller import (
+    navigate_tab as _navigate_tab,
+)
+from mindroom.browser.page_controller import (
+    record_console as _record_console,
+)
+from mindroom.browser.page_controller import (
+    record_page_error as _record_page_error,
+)
+from mindroom.browser.page_controller import (
+    register_tab as _register_tab,
+)
+from mindroom.browser.page_controller import (
+    remove_tab as _remove_tab,
+)
+from mindroom.browser.page_controller import (
+    resolve_selector as _resolve_selector,
+)
+from mindroom.browser.page_controller import (
+    resolve_snapshot_max_chars as _resolve_snapshot_max_chars,
+)
+from mindroom.browser.page_controller import (
+    stage_upload_files as _stage_upload_files,
+)
+from mindroom.browser.page_controller import (
+    within_seconds as _within_seconds,
+)
 from mindroom.browser.profile_locks import clear_stale_singleton_locks
 from mindroom.credentials.manager import CredentialsManager  # noqa: TC001 - runtime constructor reflection
 from mindroom.custom_tools.attachments import resolve_context_attachment_path
@@ -69,7 +171,6 @@ from mindroom.worker_computer.browser_proxy import (
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Mapping
-    from typing import BinaryIO
 
     from playwright.async_api import Download
 
@@ -79,25 +180,9 @@ if TYPE_CHECKING:
     from mindroom.worker_computer.browser_proxy import BrowserEgress
 
 _DEFAULT_PROFILE = "mindroom"
-_DEFAULT_SNAPSHOT_LIMIT = 200
-_DEFAULT_AI_SNAPSHOT_MAX_CHARS = 12_000
-_DEFAULT_TIMEOUT_MS = 30_000
-# A page whose script never yields cannot even give its title, so a tab listing waits only this long for each tab.
-_TAB_TITLE_TIMEOUT_SECONDS = 2.0
-_MAX_CONSOLE_ENTRIES = 200
+_DEFAULT_AI_SNAPSHOT_MAX_CHARS = DEFAULT_AI_SNAPSHOT_MAX_CHARS
 # A self-contained page an agent wrote, with embedded images; a larger file is not a page to check.
 _MAX_OPEN_FILE_BYTES = 16 * 1024 * 1024
-# Upload snapshots stay on disk until their tab closes, so bound what one browser holds at once.
-_MAX_STAGED_UPLOAD_BYTES = 256 * 1024 * 1024
-_VIEWPORT_WIDTH = 1280
-_VIEWPORT_HEIGHT = 720
-_PLAYWRIGHT_INSTALL_COMMAND = "uv run playwright install chromium"
-# Chromium binds its SingletonSocket in a new directory under TMPDIR, and a Unix
-# socket path holds at most 107 bytes. Under a long inherited TMPDIR, such as a worker
-# state path when the worker cannot link its temp directory into /tmp, Chromium aborts
-# at startup with "Socket path too long".
-_CHROMIUM_SINGLETON_SOCKET_SUFFIX = "/org.chromium.Chromium.XXXXXX/SingletonSocket"
-_UNIX_SOCKET_PATH_MAX_BYTES = 107
 
 logger = get_logger(__name__)
 
@@ -135,19 +220,6 @@ _STOPPED_PROFILE_READ_ERROR = (
 )
 
 
-_ACT_REQUEST_KINDS = (
-    "click",
-    "type",
-    "press",
-    "hover",
-    "drag",
-    "select",
-    "fill",
-    "resize",
-    "wait",
-    "evaluate",
-    "close",
-)
 _ACT_REQUEST_DESCRIPTION = (
     'For action=act only: {"kind":"click","ref":"e1"}. '
     "Kinds: click{ref,doubleClick?,button?,modifiers?}; type{ref,text,submit?,slowly?}; press{key}; hover{ref}; "
@@ -240,130 +312,6 @@ _BROWSER_ACTION_TABLE: tuple[tuple[str, str], ...] = (
     ("actions", "Alias for help."),
 )
 
-_SNAPSHOT_JS = """
-({ selector, limit, depth, interactiveOnly }) => {
-  const root = selector ? document.querySelector(selector) : (document.body || document.documentElement);
-  if (!root) return [];
-
-  const maxItems = Math.max(1, Number.isFinite(limit) ? Number(limit) : 200);
-  const maxDepth = Math.max(1, Number.isFinite(depth) ? Number(depth) : 12);
-
-  const isVisible = (el) => {
-    if (!(el instanceof HTMLElement)) return false;
-    const style = window.getComputedStyle(el);
-    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
-    const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
-  };
-
-  const isInteractive = (el) => {
-    const tag = el.tagName.toLowerCase();
-    if (["a", "button", "input", "select", "textarea", "summary", "option", "label"].includes(tag)) return true;
-    if (el.hasAttribute("contenteditable")) return true;
-    if (el.hasAttribute("onclick")) return true;
-    const role = (el.getAttribute("role") || "").trim();
-    return role.length > 0;
-  };
-
-  const inferRole = (el) => {
-    const explicit = (el.getAttribute("role") || "").trim();
-    if (explicit) return explicit;
-    const tag = el.tagName.toLowerCase();
-    if (tag === "a") return "link";
-    if (tag === "button") return "button";
-    if (tag === "input") return "input";
-    if (tag === "select") return "select";
-    if (tag === "textarea") return "textbox";
-    return "";
-  };
-
-  const selectorFor = (el) => {
-    if (el.id) return `#${CSS.escape(el.id)}`;
-    const parts = [];
-    let node = el;
-    let safety = 0;
-    while (node && node.nodeType === Node.ELEMENT_NODE && safety < 12) {
-      let part = node.tagName.toLowerCase();
-      const parent = node.parentElement;
-      if (parent) {
-        const siblings = Array.from(parent.children).filter((sib) => sib.tagName === node.tagName);
-        if (siblings.length > 1) {
-          const idx = siblings.indexOf(node) + 1;
-          part += `:nth-of-type(${idx})`;
-        }
-      }
-      parts.unshift(part);
-      if (node.id) {
-        parts[0] = `#${CSS.escape(node.id)}`;
-        break;
-      }
-      node = parent;
-      safety += 1;
-    }
-    return parts.join(" > ");
-  };
-
-  const depthFromRoot = (el) => {
-    let d = 0;
-    let node = el;
-    while (node && node !== root) {
-      d += 1;
-      node = node.parentElement;
-      if (d > 200) break;
-    }
-    return d;
-  };
-
-  const candidates = [root, ...root.querySelectorAll("*")];
-  const rows = [];
-  for (const el of candidates) {
-    if (!(el instanceof HTMLElement)) continue;
-    if (!isVisible(el)) continue;
-    if (depthFromRoot(el) > maxDepth) continue;
-    if (interactiveOnly && !isInteractive(el)) continue;
-    const text = (
-      el.getAttribute("aria-label") ||
-      el.getAttribute("alt") ||
-      el.getAttribute("title") ||
-      el.innerText ||
-      el.textContent ||
-      el.getAttribute("value") ||
-      ""
-    ).replace(/\\s+/g, " ").trim();
-    rows.push({
-      selector: selectorFor(el),
-      role: inferRole(el),
-      name: text.slice(0, 140),
-      tag: el.tagName.toLowerCase(),
-      type: (el.getAttribute("type") || "").trim(),
-    });
-    if (rows.length >= maxItems) break;
-  }
-  return rows;
-}
-"""
-
-
-@dataclass(frozen=True, slots=True)
-class _PendingDialog:
-    """How a tab answers its next dialog."""
-
-    accept: bool
-    prompt_text: str | None
-
-
-@dataclass
-class _BrowserTabState:
-    """State for one browser tab."""
-
-    target_id: str
-    page: Page
-    refs: dict[str, str] = field(default_factory=dict)
-    pending_dialog: _PendingDialog | None = None
-    console: list[dict[str, Any]] = field(default_factory=list)
-    upload_staging: list[TemporaryDirectory[str]] = field(default_factory=list)
-    upload_staged_bytes: int = 0
-
 
 @dataclass
 class _BrowserProfileState:
@@ -413,14 +361,6 @@ class _BrowserSession:
 _PROFILE_SESSIONS: defaultdict[Path, _BrowserSession] = defaultdict(_BrowserSession)
 
 
-def _clean_str(value: object) -> str | None:
-    """Normalize a value to a stripped string."""
-    if not isinstance(value, str):
-        return None
-    cleaned = value.strip()
-    return cleaned or None
-
-
 def _profile_dir(profiles_root: Path, profile_name: str) -> Path:
     """Return the persistent Playwright profile directory directly below its owner's profile root."""
     normalized_profile = _clean_str(profile_name) or _DEFAULT_PROFILE
@@ -463,14 +403,6 @@ def _persistent_launch_kwargs(
     return launch_kwargs
 
 
-def _give_chromium_a_short_tmpdir(launch_kwargs: dict[str, Any]) -> None:
-    """Point Chromium at ``/tmp`` when its singleton socket would not fit under the inherited TMPDIR."""
-    env: Mapping[str, str] = launch_kwargs.get("env", os.environ)
-    tmpdir = env.get("TMPDIR")
-    if tmpdir and len(os.fsencode(tmpdir + _CHROMIUM_SINGLETON_SOCKET_SUFFIX)) > _UNIX_SOCKET_PATH_MAX_BYTES:
-        launch_kwargs["env"] = {**env, "TMPDIR": "/tmp"}  # noqa: S108
-
-
 def _browser_help_payload(action: str) -> dict[str, Any]:
     """Return a compact browser action discovery payload."""
     return {
@@ -492,16 +424,6 @@ def _browser_help_payload(action: str) -> dict[str, Any]:
     }
 
 
-async def _within_seconds[T](seconds: float, call: Awaitable[T]) -> T:
-    """Await a browser call, stopping it with ``TimeoutError`` once ``seconds`` pass.
-
-    The call runs in its own task, because Playwright drops a request it waits on only when the task that sent it ends
-    cancelled; a limit on the caller's own task turns that cancellation into ``TimeoutError``, which leaves the request
-    to fail later with an error nobody reads.
-    """
-    return await asyncio.wait_for(asyncio.ensure_future(call), seconds)
-
-
 async def _host_call_within_time_limit[T](action: str, call: Awaitable[T]) -> T:
     """Stop a host call at its time limit, since the reply that started it, or started its job, may wait for it."""
     task = asyncio.ensure_future(call)
@@ -517,14 +439,6 @@ async def _host_call_within_time_limit[T](action: str, call: Awaitable[T]) -> T:
             "and otherwise take a snapshot before acting on it again."
         )
         raise HostCallTimeLimitError(msg) from None
-
-
-async def _tab_title(page: Page) -> str | None:
-    """Return a tab's title, or None when its page cannot answer, such as one a script froze or whose renderer crashed."""
-    try:
-        return await _within_seconds(_TAB_TITLE_TIMEOUT_SECONDS, page.title())
-    except (TimeoutError, PlaywrightError):
-        return None
 
 
 def _desktop_browser_parameters(  # noqa: C901
@@ -584,114 +498,13 @@ def _desktop_browser_parameters(  # noqa: C901
     return {}
 
 
-def _playwright_cache_root(expected_executable_path: Path | None) -> Path | None:
-    """Return the Playwright browser cache root for an executable path."""
-    if expected_executable_path is None:
-        return None
-    for parent in expected_executable_path.parents:
-        if parent.name == "ms-playwright":
-            return parent
-    return None
-
-
-def _playwright_revision_dir_name(expected_executable_path: Path | None) -> str | None:
-    """Return the expected Playwright revision directory from an executable path."""
-    if expected_executable_path is None:
-        return None
-    for parent in expected_executable_path.parents:
-        if re.fullmatch(r"(chromium|chromium_headless_shell)-\d+", parent.name):
-            return parent.name
-    return None
-
-
-def _installed_playwright_chromium_revisions(cache_root: Path | None) -> list[str]:
-    """List locally cached Playwright Chromium revisions."""
-    if cache_root is None or not cache_root.is_dir():
-        return []
-    return sorted(
-        entry.name
-        for entry in cache_root.iterdir()
-        if entry.is_dir() and re.fullmatch(r"(chromium|chromium_headless_shell)-\d+", entry.name)
-    )
-
-
-def _friendly_playwright_browser_error_message(exc: PlaywrightError) -> str | None:
-    """Translate Playwright's install banner into MindRoom-specific guidance."""
-    raw_message = str(exc)
-    expected_path: Path | None = None
-    executable_match = re.search(r"Executable doesn't exist at (?P<path>[^\n]+)", raw_message)
-    if executable_match is not None:
-        expected_path = Path(executable_match.group("path").strip()).expanduser()
-    elif "Looks like Playwright was just installed or updated" not in raw_message:
-        return None
-
-    cache_root = _playwright_cache_root(expected_path)
-    expected_revision = _playwright_revision_dir_name(expected_path)
-    installed_revisions = _installed_playwright_chromium_revisions(cache_root)
-
-    expected_text = (
-        f"Expected Chromium runtime revision {expected_revision}"
-        if expected_revision is not None
-        else "Expected the Chromium runtime revision pinned by the installed Playwright package"
-    )
-    cache_text = f" in {cache_root}" if cache_root is not None else ""
-    installed_text = (
-        f" Cached Chromium revisions: {', '.join(installed_revisions)}."
-        if installed_revisions
-        else " No cached Chromium runtime for that revision was found."
-    )
-    return (
-        f"{expected_text}{cache_text}.{installed_text} Run `{_PLAYWRIGHT_INSTALL_COMMAND}` from the MindRoom checkout."
-    )
-
-
-async def _goto(page: Page, target_url: str) -> None:
-    """Load one URL, saying when the relay or egress proxy may have refused its destination."""
-    try:
-        await page.goto(target_url, wait_until="domcontentloaded", timeout=_DEFAULT_TIMEOUT_MS)
-    except PlaywrightError as exc:
-        if "net::ERR_SOCKS_CONNECTION_FAILED" not in exc.message:
-            raise
-        msg = (
-            f"{exc.message}\nThe browser's proxy could not connect to this destination; outbound access to its host "
-            "or port may not be allowed from this browser."
-        )
-        raise RuntimeError(msg) from exc
-
-
-def _copy_within_limit(source: BinaryIO, output: BinaryIO, max_bytes: int) -> int:
-    """Copy one file and return its size, refusing it as soon as it passes ``max_bytes``."""
-    copied = 0
-    while chunk := source.read(1024 * 1024):
-        copied += len(chunk)
-        if copied > max_bytes:
-            msg = (
-                f"Browser uploads keep at most {_MAX_STAGED_UPLOAD_BYTES // (1024 * 1024)} MiB of files "
-                "until their tabs close; close tabs to release earlier uploads."
-            )
-            raise ValueError(msg)
-        output.write(chunk)
-    return copied
-
-
 def _stage_browser_upload_paths(
     sources: list[AuthorizedFile],
     staging_dir: Path,
     max_bytes: int,
 ) -> tuple[list[str], int]:
     """Snapshot authorized descriptors to private paths that Playwright can reopen, and return their total size."""
-    staged_paths: list[str] = []
-    staged_bytes = 0
-    for index, source_file in enumerate(sources):
-        # Open the canonical file relative to the root that authorized it, without following links.
-        # Resolving a replaced child here would grant trust to its new destination.
-        with source_file.open() as source:
-            destination = staging_dir / str(index) / source_file.name
-            destination.parent.mkdir(mode=0o700)
-            with destination.open("xb") as output:
-                staged_bytes += _copy_within_limit(source, output, max_bytes - staged_bytes)
-        staged_paths.append(str(destination))
-    return staged_paths, staged_bytes
+    return _stage_upload_files(sources, staging_dir, max_bytes, copy_fn=_copy_within_limit)
 
 
 class BrowserTools(Toolkit):
@@ -1488,25 +1301,7 @@ class BrowserTools(Toolkit):
         }
 
     async def _tab_list(self, state: _BrowserProfileState) -> list[dict[str, Any]]:
-        payload_tabs: list[dict[str, Any]] = []
-        stale: list[str] = []
-        for target_id, tab in list(state.tabs.items()):
-            if tab.page.is_closed():
-                stale.append(target_id)
-                continue
-            title = await _tab_title(tab.page)
-            entry = {
-                "active": target_id == state.active_target_id,
-                "targetId": target_id,
-                "title": title,
-                "url": tab.page.url,
-            }
-            if title is None:
-                entry["unresponsive"] = True
-            payload_tabs.append(entry)
-        for target_id in stale:
-            self._remove_tab(state, target_id)
-        return payload_tabs
+        return await _list_tabs(state, title_timeout_seconds=_TAB_TITLE_TIMEOUT_SECONDS)
 
     async def _running_profile(self, profile_name: str, *, action_label: str) -> _BrowserProfileState | None:
         session = self._session
@@ -1600,15 +1395,15 @@ class BrowserTools(Toolkit):
     async def _navigate(self, profile_name: str, target_url: str, target_id: str | None) -> dict[str, Any]:
         state = await self._ensure_profile(profile_name)
         resolved_target_id, tab = await self._resolve_tab(state, target_id)
-        await _goto(tab.page, target_url)
+        title, url = await _navigate_tab(tab, target_url, timeout_ms=_DEFAULT_TIMEOUT_MS)
         state.active_target_id = resolved_target_id
         return {
             "action": "navigate",
             "profile": profile_name,
             "status": "ok",
             "targetId": resolved_target_id,
-            "title": await tab.page.title(),
-            "url": tab.page.url,
+            "title": title,
+            "url": url,
         }
 
     async def _console(self, profile_name: str, target_id: str | None, level: str | None) -> dict[str, Any]:
@@ -1617,14 +1412,12 @@ class BrowserTools(Toolkit):
             entries: list[dict[str, Any]] = []
         elif target_id is not None:
             _, tab = self._resolve_read_tab(state, target_id, profile_name=profile_name)
-            entries = tab.console
+            entries = _collect_console(state.tabs, target_id=target_id, level=level, selected_tab=tab)
         else:
-            entries = [entry for tab in state.tabs.values() for entry in tab.console]
-        if level is not None:
-            entries = [entry for entry in entries if entry.get("level") == level]
+            entries = _collect_console(state.tabs, level=level)
         return {
             "action": "console",
-            "entries": entries[-_MAX_CONSOLE_ENTRIES:],
+            "entries": entries,
             "level": level,
             "profile": profile_name,
             "status": "ok",
@@ -1635,7 +1428,7 @@ class BrowserTools(Toolkit):
         state = await self._ensure_profile(profile_name)
         resolved_target_id, tab = await self._resolve_tab(state, target_id)
         output_path = self._next_output_path("pdf")
-        pdf_bytes = await tab.page.pdf()
+        pdf_bytes = await _capture_pdf(tab)
         await run_blocking_until_complete(self._publish_browser_artifact, output_path, pdf_bytes)
         return {
             "action": "pdf",
@@ -1663,7 +1456,6 @@ class BrowserTools(Toolkit):
             msg = "upload requires ref (snapshot ref or CSS selector)"
             raise ValueError(msg)
         sources = [self._resolve_upload_path(path) for path in paths]
-        locator = tab.page.locator(selector).first
         # Count this upload before another one measures the budget, so parallel uploads cannot each spend all of it.
         session = self._session
         async with session.upload_lock:
@@ -1683,16 +1475,15 @@ class BrowserTools(Toolkit):
             except BaseException:
                 staging.cleanup()
                 raise
-            try:
-                await locator.set_input_files(staged_paths, timeout=timeout_ms or _DEFAULT_TIMEOUT_MS)
-            finally:
-                # Chromium reads selected paths lazily, including during a later form submit, and a selection that
-                # failed or was stopped may already hold them, so keep snapshots until tab/profile teardown.
-                if state.cleanup_required or tab.page.is_closed():
-                    staging.cleanup()
-                else:
-                    tab.upload_staging.append(staging)
-                    tab.upload_staged_bytes += staged_bytes
+            await _attach_staged_upload(
+                tab,
+                selector=selector,
+                staged_paths=staged_paths,
+                staged_bytes=staged_bytes,
+                staging=staging,
+                timeout_ms=timeout_ms,
+                is_closing=lambda: state.cleanup_required,
+            )
         return {
             "action": "upload",
             "paths": [source.display_path for source in sources],
@@ -1713,7 +1504,7 @@ class BrowserTools(Toolkit):
     ) -> dict[str, Any]:
         state = await self._ensure_profile(profile_name)
         resolved_target_id, tab = await self._resolve_tab(state, target_id)
-        tab.pending_dialog = _PendingDialog(accept=accept, prompt_text=prompt_text)
+        _arm_dialog(tab, accept=accept, prompt_text=prompt_text)
         return {
             "accept": accept,
             "action": "dialog",
@@ -1752,13 +1543,14 @@ class BrowserTools(Toolkit):
             target_id,
             action_label="taking a screenshot",
         )
-        resolved_type = "jpeg" if image_type == "jpeg" else "png"
+        image_bytes, resolved_type, selector = await _capture_screenshot(
+            tab,
+            full_page=full_page,
+            ref=ref,
+            element=element,
+            image_type=image_type,
+        )
         output_path = self._next_output_path("jpg" if resolved_type == "jpeg" else "png")
-        selector = self._resolve_selector(tab, element or ref)
-        if selector is None:
-            image_bytes = await tab.page.screenshot(type=resolved_type, full_page=full_page)
-        else:
-            image_bytes = await tab.page.locator(selector).first.screenshot(type=resolved_type)
         await run_blocking_until_complete(self._publish_browser_artifact, output_path, image_bytes)
         return (
             {
@@ -1789,87 +1581,30 @@ class BrowserTools(Toolkit):
         depth: int | None,
         selector: str | None,
     ) -> dict[str, Any]:
-        resolved_target_id, tab = await self._require_running_read_tab(
+        _, tab = await self._require_running_read_tab(
             profile_name,
             target_id,
             action_label="taking a snapshot",
         )
-
-        fmt = "aria" if snapshot_format == "aria" else "ai"
-        resolved_limit = limit if limit is not None and limit > 0 else _DEFAULT_SNAPSHOT_LIMIT
-        resolved_depth = depth if depth is not None and depth > 0 else 12
-        interactive_only = interactive if interactive is not None else True
-        rows = await tab.page.evaluate(
-            _SNAPSHOT_JS,
-            {
-                "depth": resolved_depth,
-                "interactiveOnly": interactive_only,
-                "limit": resolved_limit,
-                "selector": selector,
-            },
+        payload = await _capture_snapshot(
+            tab,
+            snapshot_format=snapshot_format,
+            limit=limit,
+            max_chars=max_chars,
+            mode=mode,
+            refs_mode=refs_mode,
+            interactive=interactive,
+            compact=compact,
+            depth=depth,
+            selector=selector,
         )
-        if not isinstance(rows, list):
-            rows = []
-
-        ref_entries: list[dict[str, Any]] = []
-        tab.refs = {}
-        for index, row in enumerate(rows, start=1):
-            if not isinstance(row, dict):
-                continue
-            selector_value = _clean_str(row.get("selector"))
-            if selector_value is None:
-                continue
-            ref_id = f"e{index}"
-            tab.refs[ref_id] = selector_value
-            ref_entries.append(
-                {
-                    "name": _clean_str(row.get("name")) or "",
-                    "ref": ref_id,
-                    "role": _clean_str(row.get("role")) or "",
-                    "selector": selector_value,
-                    "tag": _clean_str(row.get("tag")) or "",
-                    "type": _clean_str(row.get("type")) or "",
-                },
-            )
-
-        title = await tab.page.title()
-        payload: dict[str, Any] = {
-            "action": "snapshot",
-            "count": len(ref_entries),
-            "format": fmt,
-            "interactive": interactive_only,
-            "mode": mode,
-            "profile": profile_name,
-            "refs": refs_mode or "role",
-            "status": "ok",
-            "targetId": resolved_target_id,
-            "title": title,
-            "url": tab.page.url,
-        }
-        if fmt == "aria":
-            return {**payload, "elements": ref_entries}
-
-        lines: list[str] = [f"URL: {tab.page.url}", f"Title: {title}", "Elements:"]
-        for entry in ref_entries:
-            role_or_tag = entry["role"] or entry["tag"] or "element"
-            name = entry["name"]
-            base = f"[{entry['ref']}] {role_or_tag}"
-            lines.append(f"{base}: {name}" if name else base)
-        snapshot_text = "\n".join(lines if not compact else lines[:2] + lines[3:])
-        resolved_max_chars = self._resolve_max_chars(max_chars=max_chars, mode=mode)
-        if resolved_max_chars is not None and len(snapshot_text) > resolved_max_chars:
-            snapshot_text = snapshot_text[:resolved_max_chars].rstrip() + "\n…"
-        return {**payload, "snapshot": snapshot_text}
+        return {**payload, "mode": mode, "profile": profile_name}
 
     @staticmethod
     def _resolve_max_chars(*, max_chars: int | None, mode: str | None) -> int | None:
-        if max_chars is not None:
-            return max_chars if max_chars > 0 else None
-        if mode == "efficient":
-            return None
-        return _DEFAULT_AI_SNAPSHOT_MAX_CHARS
+        return _resolve_snapshot_max_chars(max_chars=max_chars, mode=mode)
 
-    async def _act(  # noqa: C901, PLR0911, PLR0912, PLR0915
+    async def _act(
         self,
         *,
         profile_name: str,
@@ -1879,152 +1614,16 @@ class BrowserTools(Toolkit):
         state = await self._ensure_profile(profile_name)
         requested_target_id = _clean_str(request.get("targetId")) or fallback_target_id
         resolved_target_id, tab = await self._resolve_tab(state, requested_target_id)
-        kind = _clean_str(request.get("kind"))
-        if kind is None:
-            msg = "request.kind required"
-            raise ValueError(msg)
-
-        if kind == "click":
-            selector = self._resolve_selector(tab, _clean_str(request.get("ref")))
-            if selector is None:
-                msg = "click requires request.ref"
-                raise ValueError(msg)
-            click_kwargs: dict[str, Any] = {}
-            if request.get("doubleClick") is True:
-                click_kwargs["click_count"] = 2
-            button = _clean_str(request.get("button"))
-            if button is not None:
-                click_kwargs["button"] = button
-            modifiers = request.get("modifiers")
-            if isinstance(modifiers, list):
-                click_kwargs["modifiers"] = [str(modifier) for modifier in modifiers]
-            await tab.page.locator(selector).first.click(**click_kwargs)
-            return self._act_result(profile_name, resolved_target_id, kind)
-
-        if kind == "type":
-            selector = self._resolve_selector(tab, _clean_str(request.get("ref")))
-            if selector is None:
-                msg = "type requires request.ref"
-                raise ValueError(msg)
-            text = str(request.get("text", ""))
-            locator = tab.page.locator(selector).first
-            if request.get("slowly") is True:
-                await locator.type(text, delay=75)
-            else:
-                await locator.fill(text)
-            if request.get("submit") is True:
-                await locator.press("Enter")
-            return self._act_result(profile_name, resolved_target_id, kind, text=text)
-
-        if kind == "press":
-            key = _clean_str(request.get("key"))
-            if key is None:
-                msg = "press requires request.key"
-                raise ValueError(msg)
-            await tab.page.keyboard.press(key)
-            return self._act_result(profile_name, resolved_target_id, kind, key=key)
-
-        if kind == "hover":
-            selector = self._resolve_selector(tab, _clean_str(request.get("ref")))
-            if selector is None:
-                msg = "hover requires request.ref"
-                raise ValueError(msg)
-            await tab.page.locator(selector).first.hover()
-            return self._act_result(profile_name, resolved_target_id, kind)
-
-        if kind == "drag":
-            start_selector = self._resolve_selector(tab, _clean_str(request.get("startRef")))
-            end_selector = self._resolve_selector(tab, _clean_str(request.get("endRef")))
-            if start_selector is None or end_selector is None:
-                msg = "drag requires request.startRef and request.endRef"
-                raise ValueError(msg)
-            await tab.page.drag_and_drop(start_selector, end_selector)
-            return self._act_result(profile_name, resolved_target_id, kind)
-
-        if kind == "select":
-            selector = self._resolve_selector(tab, _clean_str(request.get("ref")))
-            values = request.get("values")
-            if selector is None or not isinstance(values, list) or not values:
-                msg = "select requires request.ref and request.values"
-                raise ValueError(msg)
-            await tab.page.select_option(selector, [str(value) for value in values])
-            return self._act_result(profile_name, resolved_target_id, kind, values=values)
-
-        if kind == "fill":
-            fields = request.get("fields")
-            if not isinstance(fields, list) or not fields:
-                msg = "fill requires request.fields"
-                raise ValueError(msg)
-            updated: list[dict[str, str]] = []
-            for field in fields:
-                if not isinstance(field, dict):
-                    continue
-                selector = self._resolve_selector(
-                    tab,
-                    _clean_str(field.get("ref")) or _clean_str(field.get("selector")),
-                )
-                if selector is None:
-                    continue
-                value = str(field.get("value", ""))
-                await tab.page.locator(selector).first.fill(value)
-                updated.append({"selector": selector, "value": value})
-            if not updated:
-                msg = "fill requires at least one field with a valid ref or selector"
-                raise ValueError(msg)
-            return self._act_result(profile_name, resolved_target_id, kind, fields=updated)
-
-        if kind == "resize":
-            width = request.get("width")
-            height = request.get("height")
-            if not isinstance(width, int) or not isinstance(height, int) or width <= 0 or height <= 0:
-                msg = "resize requires positive integer request.width and request.height"
-                raise ValueError(msg)
-            await tab.page.set_viewport_size({"height": height, "width": width})
-            return self._act_result(profile_name, resolved_target_id, kind, width=width, height=height)
-
-        if kind == "wait":
-            time_ms = request.get("timeMs")
-            text = _clean_str(request.get("text"))
-            text_gone = _clean_str(request.get("textGone"))
-            if isinstance(time_ms, int) and time_ms >= 0:
-                await tab.page.wait_for_timeout(time_ms)
-            elif text is not None:
-                await tab.page.wait_for_selector(f"text={text}", state="visible", timeout=_DEFAULT_TIMEOUT_MS)
-            elif text_gone is not None:
-                await tab.page.wait_for_selector(f"text={text_gone}", state="detached", timeout=_DEFAULT_TIMEOUT_MS)
-            else:
-                await tab.page.wait_for_timeout(500)
-            return self._act_result(profile_name, resolved_target_id, kind)
-
-        if kind == "evaluate":
-            fn = _clean_str(request.get("fn"))
-            if fn is None:
-                msg = "evaluate requires request.fn"
-                raise ValueError(msg)
-            selector = self._resolve_selector(tab, _clean_str(request.get("ref")))
-            result = await self._evaluate_script(tab, fn, selector)
-            return self._act_result(profile_name, resolved_target_id, kind, result=result)
-
-        if kind == "close":
-            await tab.page.close()
-            self._remove_tab(state, resolved_target_id)
-            return self._act_result(profile_name, resolved_target_id, kind)
-
-        msg = f"Unsupported act kind: {kind}"
-        raise ValueError(msg)
+        kind, extra = await _execute_act(
+            tab,
+            request,
+            on_close=lambda: self._remove_tab(state, resolved_target_id),
+        )
+        return self._act_result(profile_name, resolved_target_id, kind, **extra)
 
     @staticmethod
     async def _evaluate_script(tab: _BrowserTabState, fn: str, selector: str | None) -> Any:  # noqa: ANN401 - JS value
-        try:
-            return await tab.page.evaluate(fn) if selector is None else await tab.page.eval_on_selector(selector, fn)
-        except PlaywrightError as exc:
-            if "Illegal return statement" in str(exc):
-                msg = (
-                    "evaluate fn must be a JS expression (e.g. 'document.title') or arrow function "
-                    "(e.g. '() => { return ... }'), not a bare return statement."
-                )
-                raise ValueError(msg) from exc
-            raise
+        return await _evaluate_script(tab, fn, selector)
 
     @staticmethod
     def _act_result(profile_name: str, target_id: str, kind: str, **extra: object) -> dict[str, Any]:
@@ -2197,14 +1796,7 @@ class BrowserTools(Toolkit):
         state: _BrowserProfileState,
         target_id: str | None,
     ) -> _BrowserTabState | None:
-        tab = state.tabs.get(target_id or state.active_target_id or "")
-        if tab is None or tab.page.is_closed():
-            # A tab the caller named is the one it means to act on, so only a call naming none takes another tab.
-            if target_id is not None:
-                msg = f"tab not found: {target_id}"
-                raise ValueError(msg)
-            return next((candidate for candidate in state.tabs.values() if not candidate.page.is_closed()), None)
-        return tab
+        return _find_existing_tab(state, target_id)
 
     @staticmethod
     def _resolve_read_tab(
@@ -2241,19 +1833,11 @@ class BrowserTools(Toolkit):
         state.active_target_id = target_id
 
     def _register_tab(self, state: _BrowserProfileState, page: Page) -> str:
-        for tab in state.tabs.values():
-            if tab.page is page:
-                return tab.target_id
-        target_id = uuid4().hex[:8]
-        tab = _BrowserTabState(target_id=target_id, page=page)
-        state.tabs[target_id] = tab
-        page.on("console", lambda message: self._record_console(tab, message))
-        page.on("pageerror", lambda error: self._record_page_error(tab, error))
-        page.on("dialog", lambda dialog: asyncio.create_task(self._handle_dialog(tab, dialog)))
-        page.on("close", lambda _: self._remove_tab(state, target_id))
-        if self._worker_workspace is not None:
-            page.on("download", self._save_worker_download)
-        return target_id
+        return _register_tab(
+            state,
+            page,
+            on_download=self._save_worker_download if self._worker_workspace is not None else None,
+        )
 
     async def _save_worker_download(self, download: Download) -> None:
         """Copy completed downloads out of Playwright's context-owned temporary files."""
@@ -2285,44 +1869,23 @@ class BrowserTools(Toolkit):
 
     @staticmethod
     def _record_console(tab: _BrowserTabState, message: ConsoleMessage) -> None:
-        entry = {
-            "level": message.type,
-            "location": message.location,
-            "text": message.text,
-        }
-        BrowserTools._append_console(tab, entry)
+        _record_console(tab, message)
 
     @staticmethod
     def _record_page_error(tab: _BrowserTabState, error: PlaywrightError) -> None:
-        # Uncaught exceptions never reach console.*, yet they are what a broken page produces.
-        BrowserTools._append_console(
-            tab,
-            {"level": "error", "text": f"Uncaught {error.name or 'Error'}: {error.message}"},
-        )
+        _record_page_error(tab, error)
 
     @staticmethod
     def _append_console(tab: _BrowserTabState, entry: dict[str, Any]) -> None:
-        tab.console.append(entry)
-        if len(tab.console) > _MAX_CONSOLE_ENTRIES:
-            del tab.console[:-_MAX_CONSOLE_ENTRIES]
+        _append_console(tab, entry)
 
     @staticmethod
     async def _handle_dialog(tab: _BrowserTabState, dialog: Dialog) -> None:
-        behavior = tab.pending_dialog
-        if behavior is None:
-            await dialog.dismiss()
-            return
-        tab.pending_dialog = None
-        if behavior.accept:
-            await dialog.accept(behavior.prompt_text or "")
-            return
-        await dialog.dismiss()
+        await _handle_dialog(tab, dialog)
 
     @staticmethod
     def _resolve_selector(tab: _BrowserTabState, ref_or_selector: str | None) -> str | None:
-        if ref_or_selector is None:
-            return None
-        return tab.refs.get(ref_or_selector, ref_or_selector)
+        return _resolve_selector(tab, ref_or_selector)
 
     def _next_output_path(self, extension: str) -> Path:
         return self._resolve_output_dir() / f"{uuid4().hex}.{extension}"
@@ -2415,10 +1978,4 @@ class BrowserTools(Toolkit):
 
     @staticmethod
     def _remove_tab(state: _BrowserProfileState, target_id: str) -> None:
-        tab = state.tabs.pop(target_id, None)
-        if tab is not None:
-            for staging in tab.upload_staging:
-                staging.cleanup()
-            tab.upload_staging.clear()
-        if state.active_target_id == target_id:
-            state.active_target_id = next(iter(state.tabs.keys()), None)
+        _remove_tab(state, target_id)
