@@ -10678,6 +10678,11 @@ expose = [
 from = ["mindroom.tool_system.runtime_context"]
 
 [[interfaces]]
+expose = ["detached_authority_scope"]
+from = ["mindroom.tool_system.runtime_context"]
+visibility = ["mindroom.tool_system.agent_tool_calls"]
+
+[[interfaces]]
 expose = ["register_tool_runtime_media_attachment"]
 from = ["mindroom.tool_system.runtime_context"]
 visibility = ["mindroom.custom_tools.desktop_attachment"]

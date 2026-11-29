@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 from mindroom.agent_cli.session import (
     MAX_CLI_GRANT_LIFETIME_NS,
@@ -41,6 +41,10 @@ _RELOADED = (
     "This MindRoom call did not run: the configuration was reloaded after this turn's tools were built. "
     "A new turn's calls run under the reloaded configuration."
 )
+
+
+class _ShellEndpointOptions(TypedDict, total=False):
+    headless_base_url: str
 
 
 def tool_catalog(
@@ -127,7 +131,7 @@ def bind_response_owner(
     runtime = catalog.runtime_context
     detached = catalog.detached_authority
     endpoint = headless_agent_cli_endpoint(detached.execution_identity) if detached is not None else None
-    headless_base_url = endpoint.base_url if endpoint is not None else None
+    shell_options: _ShellEndpointOptions = {"headless_base_url": endpoint.base_url} if endpoint is not None else {}
     registry = endpoint.registry if endpoint is not None else None
     if runtime is not None and runtime.orchestrator is not None:
         registry = runtime.orchestrator.agent_cli_registry
@@ -137,14 +141,14 @@ def bind_response_owner(
     if (existing := lifetime.owner) is not None:
         existing.bind_catalog(catalog, context=context_documents)
         return existing
-    expected_target = catalog.resolve_worker_target()
+    expected_target = catalog.worker_target()
     if not sandbox_only and (
         problems := minimal_shell_problems(
             catalog.config,
             catalog.runtime_paths,
             catalog.agent_name,
             worker_target=expected_target,
-            headless_base_url=headless_base_url,
+            **shell_options,
         )
     ):
         # Check that Bash can reach MindRoom before any grant exists.
@@ -185,6 +189,6 @@ def bind_response_owner(
         catalog.runtime_paths,
         catalog.agent_name,
         grant.raw_token,
-        headless_base_url=headless_base_url,
+        **shell_options,
     )
     return new_owner

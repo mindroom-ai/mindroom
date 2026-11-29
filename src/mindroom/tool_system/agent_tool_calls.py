@@ -26,8 +26,7 @@ from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.invocation import execute_tool_call, model_tool_outcome, run_tool_call
 from mindroom.tool_system.progress import structured_result_requested
 from mindroom.tool_system.runtime_context import (
-    detached_requester_context,
-    detached_tool_scope,
+    detached_authority_scope,
     note_call_refusal,
     tool_runtime_context,
 )
@@ -226,10 +225,8 @@ class PreparedAgentToolCatalog:
         """Return the trusted identity of the agent's run."""
         return self.authority.execution_identity
 
-    def resolve_worker_target(self) -> ResolvedWorkerTarget:
-        """Resolve the agent's current routing, including any session-specific placement."""
-        if (runtime := self.runtime_context) is not None:
-            return runtime.resolve_worker_target()
+    def worker_target(self) -> ResolvedWorkerTarget:
+        """Resolve the bound agent's current routing, including any session-specific placement."""
         identity = self.effective_execution_identity
         target = resolve_agent_execution(
             identity.agent_name,
@@ -243,7 +240,7 @@ class PreparedAgentToolCatalog:
     def tool_scope(self) -> Iterator[None]:
         """Rebind this catalog's authority without manufacturing a Matrix conversation."""
         if (detached := self.detached_authority) is not None:
-            with detached_requester_context(detached.context), detached_tool_scope(detached.execution_identity):
+            with detached_authority_scope(detached.context, detached.execution_identity):
                 yield
         else:
             with tool_runtime_context(self.runtime_context):

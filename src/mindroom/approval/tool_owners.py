@@ -371,7 +371,7 @@ async def authorize_prepared_tool_call(
     ):
         msg = "Generated CLI function no longer belongs to its prepared Agent"
         raise PermissionError(msg)
-    current_worker_target = catalog.resolve_worker_target()
+    current_worker_target = catalog.worker_target()
     sandbox_placement_changed = (
         (expected_worker_target.placement is not None and expected_worker_target.placement.sandbox is not None)
         or (current_worker_target.placement is not None and current_worker_target.placement.sandbox is not None)
