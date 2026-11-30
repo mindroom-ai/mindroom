@@ -83,13 +83,14 @@ class Summarizer:
 
 @dataclass
 class ChunkState:
-    """Mutable per-compaction chunk state: active model, fallback, one-shot fork candidate, and shrunk budget."""
+    """Mutable state shared across summary chunks in one compaction."""
 
     current_model: SummaryModel
     fallback: SummaryModel | None
     fork: SummaryFork | None = None
     shrunk_budget_tokens: int | None = None
     xml_max_attempts: int | None = None
+    fallback_on_oversized_fork: bool = True
 
 
 @dataclass(frozen=True)
@@ -176,6 +177,11 @@ def load_summarizer(
     return Summarizer(primary, fallback, prompt, timeout, history_settings, session_id, scope, on_usage)
 
 
+def _summary_budget_error(tokens: int, max_summary_tokens: int) -> SummaryBudgetExceededError:
+    msg = f"The summary exceeds the history budget ({tokens} estimated tokens; {max_summary_tokens} available)."
+    return SummaryBudgetExceededError(msg)
+
+
 async def check_summary_budget(
     chunk: SummaryChunk,
     max_summary_tokens: int | None,
@@ -187,8 +193,7 @@ async def check_summary_budget(
     tokens = await asyncio.to_thread(estimate_summary_text_tokens, chunk.summary, model, upper_bound=True)
     if tokens <= max_summary_tokens:
         return None
-    msg = f"The summary exceeds the history budget ({tokens} estimated tokens; {max_summary_tokens} available)."
-    return SummaryBudgetExceededError(msg)
+    return _summary_budget_error(tokens, max_summary_tokens)
 
 
 def _after_native_checkpoint(previous_summary: str | None, runs: Sequence[AnyRunRecord]) -> _SummarySource | None:
@@ -290,6 +295,8 @@ async def _try_fork_summary(
     if max_summary_tokens is not None and model is not None:
         summary_tokens = await asyncio.to_thread(estimate_summary_text_tokens, summary, model, upper_bound=True)
         if summary_tokens > max_summary_tokens:
+            if not state.fallback_on_oversized_fork:
+                raise _summary_budget_error(summary_tokens, max_summary_tokens)
             log_outcome(
                 "Compaction fork summary exceeded history budget; falling back to XML summary",
                 compaction_strategy="xml",

@@ -398,10 +398,11 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901
 ) -> None:
     """Fold ``runs``, oldest first, into one appended summary row per chunk.
 
-    Tries ``fork`` once on the first pass (already budget-validated on success); otherwise summarizes XML chunks.
+    Tries ``fork`` once on the first pass and falls back to XML if it fails.
+    An oversized fork instead aborts idle compaction.
     """
     scope = owner_scope(persisted_session)
-    state = ChunkState(summarizer.model, summarizer.fallback, fork=fork)
+    state = ChunkState(summarizer.model, summarizer.fallback, fork=fork, fallback_on_oversized_fork=kind != "idle")
     last_chunk: SummaryChunk | None = None
     previous_summary = current_summary_text(persisted_session)
     remaining = list(runs)
