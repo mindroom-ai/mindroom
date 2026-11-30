@@ -298,6 +298,19 @@ async def test_waiting_question_stays_inside_the_cancellable_reply(
     assert "Yes" in turn.homeserver.bodies
 
 
+async def test_workflow_failure_ignores_an_empty_output_header(
+    direct: tuple[_Turn, WorkflowStack],  # noqa: F811 - pytest fixture
+) -> None:
+    """An exit with no script output still tells the requester what failed."""
+    turn, stack = direct
+    _, ended = _planner(turn)
+    task = await _start(turn, stack)
+    await stack.finish_attempt(error="Command exited with status 1.\nOutput:\n")
+    await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
+    assert turn.homeserver.bodies[-1] == "Workflow failed: Command exited with status 1."
+    assert ended[-1].outcome is TurnOutcome.FAILED
+
+
 @pytest.mark.parametrize("stop", ["cost-cap", "user"])
 async def test_workflow_partial_spend_survives_stop_or_cost_failure(
     direct: tuple[_Turn, WorkflowStack],  # noqa: F811 - pytest fixture

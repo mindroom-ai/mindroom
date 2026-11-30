@@ -12,8 +12,9 @@ from functools import partial
 from typing import TYPE_CHECKING, cast
 
 from mindroom.ai import run_delegated_child_response
-from mindroom.ai_run_metadata import prior_usage_by_run, turn_usage
+from mindroom.ai_run_metadata import merge_usage, prior_usage_by_run, turn_usage
 from mindroom.budgets.pricing import model_prices, run_cost_usd
+from mindroom.constants import LEGACY_COST_ID
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.cost import DIRECT_CHILD_RUNS_KEY, RECEIVED_DELEGATIONS_KEY, SubagentCost, stored_receipts
 from mindroom.delegation.execution import delegation_call_job
@@ -707,10 +708,20 @@ async def _spent(
         records.extend(await _received_runs(run, runtime, {run.run_id}))
     except Exception:
         logger.exception("workflow_child_evidence_unavailable", parent_run_id=run.run_id)
-    for child in records[1:]:
-        if metrics := turn_usage(tuple(prior_usage_by_run(child.metadata).values()), child.metrics):
-            tokens += metrics.tokens
-    tools = [tool for record in records for tool in record.tools or ()]
+    prior_views = []
+    children = records[1:]
+    for child in children:
+        prior = prior_usage_by_run(child.metadata)
+        # Legacy sums have no attempt ID and cannot be matched to another child's usage.
+        if legacy := prior.pop(LEGACY_COST_ID, None):
+            tokens += legacy.tokens
+        prior_views.append(prior)
+    own_views = {child.run_id: child.metrics for child in children if child.metrics is not None}
+    for metrics in merge_usage(*prior_views, own_views).values():
+        tokens += metrics.tokens
+    calls = [tool for record in records for tool in record.tools or ()]
+    keyed = {tool.tool_call_id: tool for tool in calls if tool.tool_call_id}
+    tools = [*keyed.values(), *(tool for tool in calls if not tool.tool_call_id)]
     return {
         "input_tokens": own_tokens.input_tokens,
         "output_tokens": own_tokens.output_tokens,

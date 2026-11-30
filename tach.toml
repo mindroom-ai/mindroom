@@ -3748,6 +3748,7 @@ path = "mindroom.workflow_runs.agent_nodes"
 depends_on = [
     "mindroom.ai",
     "mindroom.ai_run_metadata",
+    "mindroom.constants",
     "mindroom.delegation.background",
     "mindroom.delegation.cost",
     "mindroom.delegation.execution",

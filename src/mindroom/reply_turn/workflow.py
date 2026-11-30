@@ -78,7 +78,8 @@ def _start_arguments(
 def _workflow_text(run: WorkflowRun) -> str:
     text = run.outcome_text()
     if run.state is not WorkflowRunState.COMPLETED:
-        raise WorkflowRunStoreError(text.strip().rpartition("\n")[2])
+        lines = (line.strip() for line in reversed(text.splitlines()))
+        raise WorkflowRunStoreError(next((line for line in lines if line and line != "Output:"), ""))
     return text if text.strip() else "Workflow completed without text."
 
 
