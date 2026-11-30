@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import random
 import time
-from contextlib import contextmanager
 from contextvars import Context
 from functools import cached_property, partial
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -143,7 +142,7 @@ from .voice.readiness import VoiceReadiness
 from .voice.visible_voice_echo import VisibleVoiceEchoLifecycle
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine, Iterator
+    from collections.abc import Awaitable, Callable, Coroutine
     from contextlib import AbstractAsyncContextManager
     from datetime import datetime
     from pathlib import Path
@@ -1112,35 +1111,63 @@ class AgentBot:
 
         return sync_blocked, async_journal_blocked
 
-    @contextmanager
-    def watch_conversation_activity(
+    async def run_idle_compaction[Result](
         self,
-        room_id: str,
-        thread_id: str | None,
-        on_active: Callable[[], None],
-    ) -> Iterator[None]:
-        """Watch for new ingress and foreground lifecycle activity in the conversation."""
+        target: MessageTarget,
+        blockers: tuple[Callable[[], bool], Callable[[], Awaitable[bool]]],
+        compact: Callable[
+            [Callable[[Callable[[], Awaitable[bool]]], Awaitable[bool]]],
+            Coroutine[object, object, Result],
+        ],
+        *,
+        before_request: Callable[[], None],
+        activity_error: type[Exception],
+    ) -> Result:
+        """Watch for new activity and keep the final idle checks inside the existing lock admission."""
+        room_id, thread_id = target.room_id, target.resolved_thread_id
+        sync_blocked, journal_blocked = blockers
+        lifecycle = self._response_runner.lifecycle_coordinator
+        active = committing = False
+
+        def is_still_idle() -> bool:
+            before_request()
+            return not active and not sync_blocked()
+
+        async def guard_commit(operation: Callable[[], Awaitable[bool]]) -> bool:
+            async def commit() -> bool:
+                nonlocal committing
+                # Defer activity cancellation until the SQLite write finishes.
+                committing = True
+                try:
+                    return await operation()
+                finally:
+                    committing = False
+                    if active:
+                        task.cancel()
+
+            if await journal_blocked():
+                return False
+            return await lifecycle.run_idle_commit(room_id, thread_id, is_still_idle=is_still_idle, operation=commit)
+
+        def on_active() -> None:
+            nonlocal active
+            active = True
+            if not committing:
+                task.cancel()
+
+        task = asyncio.create_task(compact(guard_commit))
         with (
-            self._response_runner.lifecycle_coordinator.watch_conversation_activity(room_id, thread_id, on_active),
+            lifecycle.watch_conversation_activity(room_id, thread_id, on_active),
             self._coalescing_gate.watch_conversation_activity(room_id, thread_id, on_active),
         ):
-            yield
-
-    async def run_idle_commit(
-        self,
-        room_id: str,
-        thread_id: str | None,
-        *,
-        is_still_idle: Callable[[], bool],
-        operation: Callable[[], Awaitable[bool]],
-    ) -> bool:
-        """Try to commit under the conversation lock without waiting for foreground work."""
-        return await self._response_runner.lifecycle_coordinator.run_idle_commit(
-            room_id,
-            thread_id,
-            is_still_idle=is_still_idle,
-            operation=operation,
-        )
+            try:
+                return await task
+            except asyncio.CancelledError:
+                # A simultaneous service stop takes precedence over an activity-triggered child cancellation.
+                worker = asyncio.current_task()
+                if not active or (worker is not None and worker.cancelling()):
+                    raise
+                raise activity_error from None
 
     async def admit_job_follow_up(
         self,

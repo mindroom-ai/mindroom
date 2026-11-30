@@ -26,6 +26,7 @@ from mindroom.history.tool_pruning import (
 from mindroom.history.types import owner_scope
 from mindroom.llm.prompt_cache import assess_idle_prompt_cache, prompt_activity_window
 from mindroom.llm.provider import ModelRequest, answering_identity
+from mindroom.llm.runs import RunStatus
 from mindroom.model_usage import message_context_tokens
 from mindroom.native_compaction import native_checkpoint_id, native_replay
 from mindroom.providers.identity import model_identity
@@ -47,19 +48,24 @@ if TYPE_CHECKING:
     from mindroom.session_storage.types import ConversationSession
 
 
-_PLAIN_ANSWER_FRAMING_BOUND = 128
+_PLAIN_ANSWER_WRAPPER_BYTES = 128  # Heuristic allowance for the serialized reply envelope.
 
 
 @dataclass(frozen=True, slots=True)
 class _IdleCandidateDecision:
     """Whether a loaded conversation warrants a provider summary call, and the budgets used to decide."""
 
-    qualifies: bool
-    reason: str
-    idle_threshold_tokens: int | None = None
-    history_tokens: int | None = None
-    max_summary_tokens: int | None = None
-    cache_is_warm: bool = False
+    idle_threshold_tokens: int
+    history_tokens: int
+    max_summary_tokens: int | None
+    cache_is_warm: bool
+
+
+def idle_session_blocked(session: ConversationSession) -> bool:
+    """Keep idle compaction out of persisted forced-compaction and paused approval work."""
+    return read_scope_state(session).force_compact_before_next_run or any(
+        run.status is RunStatus.paused for run in session.runs
+    )
 
 
 def resolve_idle_compaction_threshold(
@@ -168,32 +174,9 @@ def fast_below_idle_threshold(
         return False
     # An ASCII JSON string bounds even escaped text on byte-level tokenizers. Allow room for the wire's wrapper.
     counts = answer.metrics.tokens
-    wire_bound = len(json.dumps(text, ensure_ascii=True)) + _PLAIN_ANSWER_FRAMING_BOUND
+    wire_bound = len(json.dumps(text, ensure_ascii=True)) + _PLAIN_ANSWER_WRAPPER_BYTES
     tail_bound = max(wire_bound, counts.output_tokens) + counts.reasoning_tokens
     return reported + tail_bound < idle_threshold
-
-
-async def evaluate_idle_candidate(
-    *,
-    session: ConversationSession,
-    visible_runs: Sequence[AnyRunRecord],
-    inputs: HistoryPreparationInputs,
-    model: ModelProvider,
-    model_config: ModelConfig | None,
-    idle_threshold: int,
-    cache_state: PromptCacheState,
-) -> _IdleCandidateDecision:
-    """Size an eligible, nonempty snapshot off the event loop and check its expected gain."""
-    return await asyncio.to_thread(
-        _size_candidate,
-        session,
-        visible_runs,
-        inputs,
-        model,
-        model_config.provider if model_config is not None else None,
-        idle_threshold,
-        cache_state,
-    )
 
 
 def _estimated_context_from_usage(
@@ -226,15 +209,19 @@ def _static_overhead(run: AnyRunRecord, model: ModelProvider, empty_tokens: int)
     return max(0, static - (model.request_tokens(ModelRequest(messages=inputs)) - empty_tokens))
 
 
-def _size_candidate(
+def evaluate_idle_candidate(
+    *,
     session: ConversationSession,
-    runs: Sequence[AnyRunRecord],
+    visible_runs: Sequence[AnyRunRecord],
     inputs: HistoryPreparationInputs,
     model: ModelProvider,
-    configured_provider: str | None,
-    threshold: int,
+    model_config: ModelConfig | None,
+    idle_threshold: int,
     cache_state: PromptCacheState,
-) -> _IdleCandidateDecision:
+) -> _IdleCandidateDecision | None:
+    """Size a nonempty snapshot and return its compaction budget only if it qualifies."""
+    runs, threshold = visible_runs, idle_threshold
+    configured_provider = model_config.provider if model_config is not None else None
     settings, plan = inputs.history_settings, inputs.execution_plan
     limit, identity = plan.limit_tokens, model.identity
     replay = partial(prompt_visible_history, session, settings)
@@ -260,31 +247,17 @@ def _size_candidate(
     cap = summary_cap_for_runs(runs, limit, identity) if limit is not None else None
     min_gain = tier1_min_headroom(threshold)
     has_cache = model.capabilities.prompt_cache is not None
-    reason = "qualifies"
-    if effective < threshold:
-        reason = "below_threshold"
-    elif uncompacted < min_gain:
-        reason = "below_min_gain"
-    elif has_cache and cache_state.is_cold and can_prune_tool_outputs(model, request, session.runs, allowed=True):
+    if effective < threshold or uncompacted < min_gain:
+        return None
+    if has_cache and cache_state.is_cold and can_prune_tool_outputs(model, request, session.runs, allowed=True):
         pruned = read_scope_state(session).pruned_tool_output_map()
         if native_history_route(native) is None and (ids := select_cold_turn_prune_ids(runs, already_pruned=pruned)):
             marks = {**dict.fromkeys(ids, PRUNED_TOOL_OUTPUT_VERSION), **pruned}
             projected = replace(request, messages=layout(history=replay(pruned_tool_outputs=marks)))
-            projected_tokens = model.request_tokens(projected) - empty_tokens
-            savings = max(0, history - projected_tokens)
-            effective, uncompacted = max(0, effective - savings), max(0, uncompacted - savings)
-            if effective < threshold:
-                reason = "cold_pruning_sufficient"
-            elif uncompacted < min_gain:
-                reason = "below_min_gain"
-    return _IdleCandidateDecision(
-        qualifies=reason == "qualifies",
-        reason=reason,
-        idle_threshold_tokens=threshold,
-        history_tokens=history,
-        max_summary_tokens=cap,
-        cache_is_warm=has_cache and cache_state.is_warm,
-    )
+            savings = max(0, history + empty_tokens - model.request_tokens(projected))
+            if max(0, effective - savings) < threshold or max(0, uncompacted - savings) < min_gain:
+                return None
+    return _IdleCandidateDecision(threshold, history, cap, has_cache and cache_state.is_warm)
 
 
 async def _identity_complete(outcome: CompactionOutcome) -> CompactionOutcome:
@@ -304,7 +277,7 @@ async def compact_idle_scope(
 ) -> CompactionOutcome | None:
     """Compact the sized snapshot, letting ``before_request`` veto each fork or XML summary attempt by raising."""
     storage, session, plan = context.storage, context.session, inputs.execution_plan
-    if session is None or not decision.qualifies:
+    if session is None:
         return None
     summarizer = await asyncio.to_thread(
         load_summarizer,
@@ -333,7 +306,7 @@ async def compact_idle_scope(
         summarizer=replace(summarizer, before_request=before_request),
         available_history_budget=decision.max_summary_tokens,
         max_summary_tokens=decision.max_summary_tokens,
-        before_tokens=decision.history_tokens or 0,
+        before_tokens=decision.history_tokens,
         replay_window_tokens=plan.replay_window_tokens,
         threshold_tokens=decision.idle_threshold_tokens,
         progress=None,

@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NotRequired, TypedDict
 
+from mindroom.history.storage import has_queued_force_compaction
 from mindroom.history.types import HistoryScope
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.session_storage.store import logged_runs
@@ -87,6 +88,37 @@ def updated_sessions(storage: ConversationStore, *, since: int) -> list[tuple[st
         for session_id, updated_at in storage.list_updated_sessions(since=since)
         if _WORKFLOW_SESSION_MARKER not in session_id
     ]
+
+
+def scan_idle_sessions(
+    storage: ConversationStore,
+    cursors: Mapping[str, Cursor],
+    *,
+    watermark: int,
+    now: float,
+    stale_before: int,
+    contact: Callable[[str], bool] | None,
+) -> tuple[int, list[tuple[str, int]]]:
+    """Return the due sessions and a watermark that retires only an expired, caught-up prefix."""
+    due = []
+    for session_id, updated_at in updated_sessions(storage, since=watermark - 1):
+        if session_id.startswith(DELEGATION_SESSION_PREFIX) or (contact is not None and contact(session_id)):
+            continue
+        cursor = cursors.get(session_id)
+        if cursor is not None and cursor["updated_at"] >= updated_at:
+            continue
+        stale_before = min(stale_before, updated_at)
+        ready = cursor is None or cursor["retry_at"] <= now or cursor.get("quiet_basis", updated_at) < updated_at
+        if ready and not has_queued_force_compaction(storage, session_id):
+            due.append((session_id, updated_at))
+    return max(watermark, stale_before), due
+
+
+def retire_idle_cursors(cursors: dict[str, Cursor], before: int) -> None:
+    """Forget caught-up snapshots below the watermark without dropping backoff or quiet waits."""
+    for session_id, cursor in cursors.copy().items():
+        if cursor["updated_at"] < before and not (cursor["retry_at"] or cursor["failures"]):
+            del cursors[session_id]
 
 
 def matrix_turns(storage: ConversationStore, session_id: str) -> list[LoggedRun]:

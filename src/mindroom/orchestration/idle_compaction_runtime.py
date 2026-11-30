@@ -9,7 +9,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
 from math import ceil
-from typing import TYPE_CHECKING, Literal, TypedDict
+from typing import TYPE_CHECKING, NamedTuple, TypedDict
 from uuid import uuid4
 
 from mindroom.background_tasks import SupervisedLoop, run_blocking_until_complete
@@ -23,6 +23,7 @@ from mindroom.history.idle_compaction import (
     compact_idle_scope,
     evaluate_idle_candidate,
     fast_below_idle_threshold,
+    idle_session_blocked,
     resolve_idle_compaction_threshold,
     resolve_idle_prompt_cache_policy,
 )
@@ -33,30 +34,23 @@ from mindroom.history.session_context import (
     load_scope_session,
     scope_session_database_path,
 )
-from mindroom.history.session_runs import DELEGATION_SESSION_PREFIX, Cursor, back_off, caught_up, updated_sessions
-from mindroom.history.storage import (
-    has_queued_force_compaction,
-    read_scope_state,
-    remove_history_of_redacted_events,
-)
+from mindroom.history.session_runs import Cursor, back_off, caught_up, retire_idle_cursors, scan_idle_sessions
+from mindroom.history.storage import remove_history_of_redacted_events
 from mindroom.history.types import HistoryScope
 from mindroom.llm.errors import ContextWindowExceeded, ModelSafeguardRefusal
-from mindroom.llm.runs import RunStatus
 from mindroom.logging_config import get_logger
 from mindroom.message_target import MessageTarget
 from mindroom.providers import registry as provider_registry
 from mindroom.requester_identity import agent_instances
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_ids import create_session_id
-from mindroom.tool_jobs.runtime import get_background_runtime
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine, Sequence
+    from collections.abc import Callable, Sequence
     from pathlib import Path
-    from typing import Any
 
     from mindroom.bot import AgentBot
     from mindroom.budgets.monitor import BudgetMonitor
@@ -65,7 +59,6 @@ if TYPE_CHECKING:
     from mindroom.history.compaction import CompactionCommitGuard
     from mindroom.history.types import CompactionOutcome
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 logger = get_logger(__name__)
@@ -100,6 +93,14 @@ class _IdleCompactionState(TypedDict):
     entities: dict[str, _EntityProgress | None]
 
 
+class _AttemptResult(NamedTuple):
+    """The result of sizing or compacting one snapshot; deferred attempts leave its cursor alone."""
+
+    compaction: CompactionOutcome | None = None
+    deadline: float | None = None
+    deferred: bool = False
+
+
 def _sweep_settings(config: Config) -> IdleCompactionConfig:
     defaults = config.defaults.compaction
     return (defaults.idle if defaults is not None else None) or _DEFAULT_SWEEP
@@ -120,12 +121,6 @@ def _matrix_location(session_id: str, runs: Sequence[AnyRunRecord]) -> tuple[str
 
 def _ready(bot: AgentBot) -> bool:
     return bot.running and bot.first_sync_complete and bot.accepting_work and bot.client is not None
-
-
-def _session_busy(session: ConversationSession) -> bool:
-    return read_scope_state(session).force_compact_before_next_run or any(
-        run.status is RunStatus.paused for run in session.runs
-    )
 
 
 @dataclass
@@ -195,51 +190,54 @@ class _IdleCompactionWorker:
             enabled = {name: progress for name, progress in self._state["entities"].items() if progress is not None}
             scopes = await asyncio.to_thread(self._enumerate_scopes, config, enabled)
             first_seen = max(self._state["started_at"], int(now) - settings.sweep_interval_seconds)
-            new = [scope for scope in scopes if scope.state_key not in scope.progress["watermarks"]]
-            for scope in new:
-                scope.progress["watermarks"][scope.state_key] = scope.progress["restarted_at"] or first_seen
-            if new:
+            for scope in scopes:
+                scope.progress["watermarks"].setdefault(scope.state_key, scope.progress["restarted_at"] or first_seen)
+        try:
+            start = self._passes % len(scopes) if scopes else 0
+            self._passes += 1
+            budget = settings.max_sessions_per_cycle
+            for scope in scopes[start:] + scopes[:start]:
+                if budget <= 0:
+                    break
+                bot = self.bot_provider(scope.entity_name)
+                if bot is None or not _ready(bot):
+                    continue
+                try:
+                    scope_config = self._require_enabled_config(scope)
+                    watermark, due = await asyncio.to_thread(self._due, scope_config, scope, now)
+                    async with self._state_lock:
+                        scope.progress["watermarks"][scope.state_key] = watermark
+                        cursors = scope.progress["scopes"].get(scope.state_key, {})
+                        retire_idle_cursors(cursors, watermark)
+                    floor = max(0, budget - settings.max_sessions_per_scope_per_cycle)
+                    for session_id, updated_at in due:
+                        live = self._require_enabled_config(scope)
+                        budget -= await self._process_session(live, scope, session_id, updated_at, now=now)
+                        if budget <= floor:
+                            break
+                except _IdleCompactionDisabledError:
+                    continue
+                except Exception:
+                    logger.exception(
+                        "Idle compaction scope sweep failed",
+                        entity=scope.entity_name,
+                        scope=scope.state_key,
+                    )
+        finally:
+            async with self._state_lock:
                 await self._persist(self._state)
 
-        start = self._passes % len(scopes) if scopes else 0
-        self._passes += 1
-        budget = settings.max_sessions_per_cycle
-        for scope in scopes[start:] + scopes[:start]:
-            if budget <= 0:
-                break
-            bot = self.bot_provider(scope.entity_name)
-            if bot is None or not _ready(bot):
-                continue
-            try:
-                scope_config = self._require_enabled_config(scope)
-                due = await asyncio.to_thread(self._due, scope_config, scope, now)
-                limit = min(budget, settings.max_sessions_per_scope_per_cycle)
-                for session_id, updated_at in due:
-                    attempt_config = self._require_enabled_config(scope)
-                    spent = await self._process_session(attempt_config, scope, session_id, updated_at, now=now)
-                    budget -= spent
-                    limit -= spent
-                    if limit <= 0:
-                        break
-            except _IdleCompactionDisabledError:
-                continue
-            except Exception:
-                logger.exception("Idle compaction scope sweep failed", entity=scope.entity_name, scope=scope.state_key)
-
-    def _due(self, config: Config, scope: _CompactionScope, now: float) -> list[tuple[str, int]]:
-        path = scope_session_database_path(
-            scope=scope.scope,
-            config=config,
-            runtime_paths=self.runtime_paths,
-            execution_identity=scope.execution_identity,
-        )
+    def _due(self, config: Config, scope: _CompactionScope, now: float) -> tuple[int, list[tuple[str, int]]]:
+        watermark = scope.progress["watermarks"][scope.state_key]
+        key, paths, identity = scope.scope, self.runtime_paths, scope.execution_identity
+        path = scope_session_database_path(scope=key, config=config, runtime_paths=paths, execution_identity=identity)
         if not path.is_file():
-            return []
+            return watermark, []
         storage = create_scope_session_storage(
-            scope=scope.scope,
+            scope=key,
             config=config,
-            runtime_paths=self.runtime_paths,
-            execution_identity=scope.execution_identity,
+            runtime_paths=paths,
+            execution_identity=identity,
         )
         cursors = scope.progress["scopes"].get(scope.state_key, {})
         contact = (
@@ -247,46 +245,13 @@ class _IdleCompactionWorker:
             if scope.scope.kind == "agent"
             else None
         )
-        since = scope.progress["watermarks"][scope.state_key] - 1
-        return [
-            (session_id, updated_at)
-            for session_id, updated_at in updated_sessions(storage, since=since)
-            if not session_id.startswith(DELEGATION_SESSION_PREFIX)
-            and not (contact is not None and contact(session_id))
-            and ((c := cursors.get(session_id)) is None or c["updated_at"] < updated_at)
-            and (c is None or c["retry_at"] <= now or c.get("quiet_basis", updated_at) < updated_at)
-            and not has_queued_force_compaction(storage, session_id)
-        ]
-
-    def _sync_busy(self, bot: AgentBot, entity_name: str, room_id: str, thread_id: str | None) -> bool:
-        if (
-            not _ready(bot)
-            or bot.client is None
-            or room_id not in bot.client.rooms
-            or bot.has_pending_coalesced_messages(room_id, thread_id)
-            or (bot.call_manager is not None and bot.call_manager.live_call(room_id) is not None)
-        ):
-            return True
-        runtime = get_background_runtime(self.runtime_paths)
-        if runtime is None:
-            return False
-
-        def matches(recipient: str, room: str | None, thread: str | None) -> bool:
-            return recipient == entity_name and room == room_id and (thread_id is None or thread == thread_id)
-
-        return any(
-            matches(job.owner.recipient, job.owner.room_id, job.owner.resolved_thread_id) for job in runtime.live_jobs()
-        ) or any(matches(*key[:3]) for key in runtime.follow_up_candidate_revisions())
-
-    async def _async_busy(self, bot: AgentBot, room_id: str, thread_id: str | None) -> bool:
-        store = bot.journal_principal()
-        return (
-            await store.room_history_recovery(room_id) is not None
-            or await store.has_pending_for_conversation(room_id=room_id, thread_id=thread_id)
-            or any(
-                reply.room_id == room_id and (thread_id is None or reply.thread_id == thread_id)
-                for reply in await store.replies.with_pending_work()
-            )
+        return scan_idle_sessions(
+            storage,
+            cursors,
+            watermark=watermark,
+            now=now,
+            stale_before=ceil(now - _sweep_settings(config).stale_ttl_seconds),
+            contact=contact,
         )
 
     async def _process_session(  # noqa: C901
@@ -302,11 +267,12 @@ class _IdleCompactionWorker:
         log = logger.bind(entity=scope.entity_name, scope=scope.state_key, session_id=session_id)
         deadline, spent, failed = None, 1, False
         try:
-            result = await self._attempt(config, scope, session_id, updated_at, now)
-            if result is False:
+            attempt = await self._attempt(config, scope, session_id, updated_at, now)
+            if attempt.deferred:
                 return 0
-            if result is None or isinstance(result, (int, float)):
-                deadline, spent = result, 0
+            deadline, result = attempt.deadline, attempt.compaction
+            if result is None:
+                spent = 0
             elif result.runs_after:
                 log.warning("Idle compaction stopped early", runs_after=result.runs_after)
                 failed = True
@@ -345,7 +311,6 @@ class _IdleCompactionWorker:
                 deadline is None or config is self.config_provider()
             ):
                 scope.progress["scopes"].setdefault(scope.state_key, {})[session_id] = entry
-                await self._persist(self._state)
         return spent
 
     async def _attempt(  # noqa: C901, PLR0911
@@ -355,11 +320,10 @@ class _IdleCompactionWorker:
         session_id: str,
         updated_at: int,
         now: float,
-    ) -> CompactionOutcome | Literal[False] | float | None:
-        """Return False if busy, a deadline if not quiet, None to skip, or the completed attempt."""
+    ) -> _AttemptResult:
         bot = self.bot_provider(scope.entity_name)
         if bot is None or not _ready(bot):
-            return False
+            return _AttemptResult(deferred=True)
         context = await run_blocking_until_complete(
             load_scope_session,
             scope.scope,
@@ -370,20 +334,17 @@ class _IdleCompactionWorker:
         )
         session = context.session
         if session is None:
-            return None
-        if _session_busy(session):
-            return False
+            return _AttemptResult()
+        if idle_session_blocked(session):
+            return _AttemptResult(deferred=True)
         runs = scope_visible_runs(session)
         location = _matrix_location(session_id, runs)
         if location is None:
-            return None
+            return _AttemptResult()
         room_id, thread_id, latest_requester = location
-        if (
-            self._sync_busy(bot, scope.entity_name, room_id, thread_id)
-            or bot.is_conversation_busy(room_id, thread_id)
-            or await self._async_busy(bot, room_id, thread_id)
-        ):
-            return False
+        sync_blocked, journal_blocked = bot.idle_blocker(room_id, thread_id)
+        if sync_blocked() or bot.is_conversation_busy(room_id, thread_id) or await journal_blocked():
+            return _AttemptResult(deferred=True)
 
         requester_id = scope.requester_id or latest_requester
         turn_model = resolve_turn_model(
@@ -404,7 +365,7 @@ class _IdleCompactionWorker:
             now=now,
         )
         if deadline > now:
-            return deadline
+            return _AttemptResult(deadline=deadline)
         # The context is already loaded to discover the Matrix target. Scrub that same snapshot before sizing it.
         if await remove_history_of_redacted_events(
             context.storage,
@@ -412,10 +373,10 @@ class _IdleCompactionWorker:
             partial(bot.redacted_history_events_for_room, room_id),
         ):
             runs = scope_visible_runs(session)
-            if _session_busy(session):
-                return False
+            if idle_session_blocked(session):
+                return _AttemptResult(deferred=True)
             if not runs:
-                return None
+                return _AttemptResult()
         inputs = resolve_history_preparation_inputs(
             config=config,
             history_settings=history,
@@ -429,7 +390,7 @@ class _IdleCompactionWorker:
             or not inputs.execution_plan.text_compaction_available
             or fast_below_idle_threshold(runs, model_config=model_config, idle_threshold=threshold)
         ):
-            return None
+            return _AttemptResult()
         model = await asyncio.to_thread(
             provider_registry.build_model_provider,
             config,
@@ -437,7 +398,8 @@ class _IdleCompactionWorker:
             turn_model.model_name,
             execution_identity=scope.execution_identity,
         )
-        decision = await evaluate_idle_candidate(
+        decision = await asyncio.to_thread(
+            evaluate_idle_candidate,
             session=session,
             visible_runs=runs,
             inputs=inputs,
@@ -446,14 +408,9 @@ class _IdleCompactionWorker:
             idle_threshold=threshold,
             cache_state=cache_state,
         )
-        if not decision.qualifies:
-            return None
-        if await self._async_busy(bot, room_id, thread_id) or self._sync_busy(
-            bot,
-            scope.entity_name,
-            room_id,
-            thread_id,
-        ):
+        if decision is None:
+            return _AttemptResult()
+        if await journal_blocked() or sync_blocked():
             raise ConversationChangedError
         target = MessageTarget.resolve(room_id, thread_id, None, room_mode=thread_id is None)
         tool_context = bot.tool_runtime_support.build_turn_context(
@@ -479,54 +436,15 @@ class _IdleCompactionWorker:
                     before_request=before_request,
                 )
 
-        return await self._watch_and_compact(bot, target, scope, compact)
-
-    async def _watch_and_compact(
-        self,
-        bot: AgentBot,
-        target: MessageTarget,
-        scope: _CompactionScope,
-        compact: Callable[[CompactionCommitGuard], Coroutine[Any, Any, CompactionOutcome | None]],
-    ) -> CompactionOutcome | None:
-        room_id, thread_id = target.room_id, target.resolved_thread_id
-        active = asyncio.Event()
-        committing = False
-
-        def is_still_idle() -> bool:
-            self._require_enabled_config(scope)
-            return not active.is_set() and not self._sync_busy(bot, scope.entity_name, room_id, thread_id)
-
-        async def guard_commit(operation: Callable[[], Awaitable[bool]]) -> bool:
-            async def commit() -> bool:
-                nonlocal committing
-                # Defer activity cancellation until the SQLite write finishes.
-                committing = True
-                try:
-                    return await operation()
-                finally:
-                    committing = False
-                    if active.is_set():
-                        task.cancel()
-
-            if await self._async_busy(bot, room_id, thread_id):
-                return False
-            return await bot.run_idle_commit(room_id, thread_id, is_still_idle=is_still_idle, operation=commit)
-
-        def on_active() -> None:
-            active.set()
-            if not committing:
-                task.cancel()
-
-        task = asyncio.create_task(compact(guard_commit))
-        with bot.watch_conversation_activity(room_id, thread_id, on_active):
-            try:
-                return await task
-            except asyncio.CancelledError:
-                # A simultaneous service stop takes precedence over an activity-triggered child cancellation.
-                worker = asyncio.current_task()
-                if not active.is_set() or (worker is not None and worker.cancelling()):
-                    raise
-                raise ConversationChangedError from None
+        return _AttemptResult(
+            compaction=await bot.run_idle_compaction(
+                target,
+                (sync_blocked, journal_blocked),
+                compact,
+                before_request=before_request,
+                activity_error=ConversationChangedError,
+            ),
+        )
 
     def _state_path(self) -> Path:
         return tracking_dir(self.runtime_paths) / "idle_compaction.json"

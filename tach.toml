@@ -14877,6 +14877,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.history.session_runs"
 depends_on = [
+    "mindroom.history.storage",
     "mindroom.history.types",
     "mindroom.llm",
     "mindroom.session_storage.store",

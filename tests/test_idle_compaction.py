@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
@@ -15,6 +14,7 @@ import pytest
 import pytest_asyncio
 from pydantic import ValidationError
 
+from mindroom.bot import AgentBot
 from mindroom.coalescing.batch import requester_coalescing_key
 from mindroom.coalescing.gate import CoalescingGate
 from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
@@ -71,10 +71,9 @@ from tests.journal_helpers import record_room_history_recovery
 from tests.providers.openai_family_support import responses_adapter
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator
+    from collections.abc import Callable
     from pathlib import Path
 
-    from mindroom.bot import AgentBot
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.history.session_runs import Cursor
@@ -104,6 +103,11 @@ class _Bot:
     accepting_work: bool = True
     first_sync_complete: bool = True
     call_manager = None
+    agent_name = "agent"
+
+    @property
+    def runtime_paths(self) -> RuntimePaths:
+        return self.paths
 
     def __post_init__(self) -> None:
         self.client.rooms = {_ROOM: object()}
@@ -112,44 +116,16 @@ class _Bot:
             debounce_seconds=lambda: 1,
             is_shutting_down=lambda: False,
         )
+        self._coalescing_gate = self.gate
+        self._response_runner = SimpleNamespace(lifecycle_coordinator=self.lifecycle)
         self.tool_runtime_support = self
 
     def journal_principal(self) -> PrincipalStore:
         return self.principal
 
-    def is_conversation_busy(self, room_id: str, thread_id: str | None) -> bool:
-        return self.lifecycle.is_conversation_busy(room_id, thread_id)
-
-    def has_pending_coalesced_messages(self, room_id: str, thread_id: str | None) -> bool:
-        return self.gate.has_pending_for_conversation(room_id, thread_id)
-
-    @contextmanager
-    def watch_conversation_activity(
-        self,
-        room_id: str,
-        thread_id: str | None,
-        on_active: Callable[[], None],
-    ) -> Iterator[None]:
-        with (
-            self.lifecycle.watch_conversation_activity(room_id, thread_id, on_active),
-            self.gate.watch_conversation_activity(room_id, thread_id, on_active),
-        ):
-            yield
-
-    async def run_idle_commit(
-        self,
-        room_id: str,
-        thread_id: str | None,
-        *,
-        is_still_idle: Callable[[], bool],
-        operation: Callable[[], Awaitable[bool]],
-    ) -> bool:
-        return await self.lifecycle.run_idle_commit(
-            room_id,
-            thread_id,
-            is_still_idle=is_still_idle,
-            operation=operation,
-        )
+    is_conversation_busy = AgentBot.is_conversation_busy
+    idle_blocker = AgentBot.idle_blocker
+    run_idle_compaction = AgentBot.run_idle_compaction
 
     async def redacted_history_events_for_room(self, room_id: str, event_ids: tuple[str, ...]) -> dict[str, str | None]:
         assert room_id == _ROOM
@@ -526,6 +502,54 @@ async def test_new_turn_after_thread_model_switch_replaces_the_saved_idle_deadli
     case.now += 1
     await case.sweep()
     assert len(case.summary.requests) == 1
+    assert _stored(store).summary is not None
+
+
+@pytest.mark.asyncio
+async def test_sweep_retires_expired_cursors_with_one_write_without_losing_a_quiet_wait(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Retire terminal history without paying again or dropping a newer long-cache conversation."""
+    case = idle_compaction_env
+    refused = f"{_ROOM}:$refused"
+    small = f"{_ROOM}:$small"
+    store = case.seed(_run("refused", session=refused))
+    case.seed(_run("small", "Thanks", session=small))
+    case.summary.turns.extend(summary_model(ModelSafeguardRefusal(provider="fake", usage=MessageMetrics())).turns)
+    persist = Mock(wraps=idle_compaction_runtime.write_json_file_durable)
+    monkeypatch.setattr(idle_compaction_runtime, "write_json_file_durable", persist)
+    await case.sweep()
+    assert case.cursor(refused) is not None
+    assert case.cursor(small) is not None
+    assert len(case.summary.requests) == 1
+    persist.assert_called_once()
+
+    assert case.config.defaults.compaction is not None
+    assert case.config.defaults.compaction.idle is not None
+    case.config.defaults.compaction.idle.idle_seconds = None
+    case.config.models["default"] = ModelConfig(
+        provider="ollama",
+        id="test-model",
+        context_window=12_000,
+        extra_kwargs={"keep_alive": "24h"},
+    )
+    last_touch = case.now + 1
+    case.seed(_run("waiting", at=last_touch), updated=last_touch)
+    case.now = last_touch + 3600
+    persist.reset_mock()
+    await case.sweep()
+    persist.assert_called_once()
+    assert case.cursor(refused) is None
+    assert case.cursor(small) is None
+    waiting = case.cursor()
+    assert waiting is not None
+    assert waiting["retry_at"] == last_touch + 86700
+
+    case.now = int(waiting["retry_at"])
+    await case.sweep()
+    assert len(case.summary.requests) == 2
+    assert _stored(store, refused).summary is None
     assert _stored(store).summary is not None
 
 
