@@ -51,15 +51,13 @@ _PLAIN_ANSWER_FRAMING_BOUND = 128
 
 
 @dataclass(frozen=True, slots=True)
-class IdleCandidateDecision:
+class _IdleCandidateDecision:
     """Whether a loaded conversation warrants a provider summary call, and the budgets used to decide."""
 
     qualifies: bool
     reason: str
     idle_threshold_tokens: int | None = None
-    effective_context_tokens: int | None = None
     history_tokens: int | None = None
-    uncompacted_tokens: int | None = None
     max_summary_tokens: int | None = None
     cache_is_warm: bool = False
 
@@ -85,7 +83,7 @@ def resolve_idle_prompt_cache_policy(config: Config, model_name: str) -> PromptC
     return configured_prompt_cache_policy(model_config) if model_config is not None else None
 
 
-def latest_assistant_touch(visible_runs: Sequence[AnyRunRecord]) -> float | None:
+def _latest_assistant_touch(visible_runs: Sequence[AnyRunRecord]) -> float | None:
     """Return the newest possible cache touch from an assistant response."""
     return max(
         (
@@ -107,7 +105,7 @@ def assess_conversation_quietness(
     now: float,
 ) -> tuple[float, PromptCacheState]:
     """Return the exact idle deadline and the route's current cache state."""
-    touched = max(float(updated_at), latest_assistant_touch(visible_runs) or 0.0)
+    touched = max(float(updated_at), _latest_assistant_touch(visible_runs) or 0.0)
     ttl = policy.cold_ttl_seconds if policy is not None else PROMPT_CACHE_IDLE_SECONDS
     return touched + (idle_seconds_override or ttl), assess_idle_prompt_cache(policy, last_touched_at=touched, now=now)
 
@@ -184,7 +182,7 @@ async def evaluate_idle_candidate(
     model_config: ModelConfig | None,
     idle_threshold: int,
     cache_state: PromptCacheState,
-) -> IdleCandidateDecision:
+) -> _IdleCandidateDecision:
     """Size an eligible, nonempty snapshot off the event loop and check its expected gain."""
     return await asyncio.to_thread(
         _size_candidate,
@@ -236,7 +234,7 @@ def _size_candidate(
     configured_provider: str | None,
     threshold: int,
     cache_state: PromptCacheState,
-) -> IdleCandidateDecision:
+) -> _IdleCandidateDecision:
     settings, plan = inputs.history_settings, inputs.execution_plan
     limit, identity = plan.limit_tokens, model.identity
     replay = partial(prompt_visible_history, session, settings)
@@ -279,13 +277,11 @@ def _size_candidate(
                 reason = "cold_pruning_sufficient"
             elif uncompacted < min_gain:
                 reason = "below_min_gain"
-    return IdleCandidateDecision(
+    return _IdleCandidateDecision(
         qualifies=reason == "qualifies",
         reason=reason,
         idle_threshold_tokens=threshold,
-        effective_context_tokens=effective,
         history_tokens=history,
-        uncompacted_tokens=uncompacted,
         max_summary_tokens=cap,
         cache_is_warm=has_cache and cache_state.is_warm,
     )
@@ -302,7 +298,7 @@ async def compact_idle_scope(
     model: ModelProvider,
     config: Config,
     runtime_paths: RuntimePaths,
-    decision: IdleCandidateDecision,
+    decision: _IdleCandidateDecision,
     guard_commit: CompactionCommitGuard,
     before_request: Callable[[], None] | None = None,
 ) -> CompactionOutcome | None:
