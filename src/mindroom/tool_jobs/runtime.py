@@ -1481,7 +1481,7 @@ class ToolJobRuntime:
         hot_ids: set[str],
         needed: int,
         *,
-        cutoff: tuple[int, str] | None,
+        hot_terminal: Sequence[tuple[int, BackgroundJob]],
     ) -> list[tuple[int, BackgroundJob]]:
         """Read cold rows until the terminal window is full or remaining rows cannot improve it."""
         assert owner.session_id
@@ -1509,8 +1509,13 @@ class ToolJobRuntime:
             if len(rows) < batch_size:
                 break
             after_updated_at_us, after_job_id = rows[-1].updated_at_us, rows[-1].job_id
-            if cutoff is not None and (-after_updated_at_us, after_job_id) >= cutoff:
-                break
+            remaining = needed - len(cold)
+            if 0 < remaining <= len(hot_terminal):
+                cutoff_us, cutoff_job = hot_terminal[remaining - 1]
+                # All visible cold rows seen so far sort at or before this cursor.
+                # If enough hot rows do too, no unread row can enter the window.
+                if (-after_updated_at_us, after_job_id) >= (-cutoff_us, cutoff_job.job_id):
+                    break
         return list(cold.values())
 
     async def list_jobs(
@@ -1548,14 +1553,9 @@ class ToolJobRuntime:
         if len(hot_active) < end:
             needed = end - len(hot_active)
             terminal = [(tool_job_updated_at_us(job.updated_at), job) for job in hot_terminal]
-            cutoff = None
-            if len(terminal) >= needed:
-                terminal.sort(key=lambda item: (-item[0], item[1].job_id))
-                # A saved row after the last hot job in the window cannot make the page.
-                updated_at_us, job = terminal[needed - 1]
-                cutoff = (-updated_at_us, job.job_id)
+            terminal.sort(key=lambda item: (-item[0], item[1].job_id))
             try:
-                terminal.extend(await self._list_cold_jobs(owner, depth, hot_ids, needed, cutoff=cutoff))
+                terminal.extend(await self._list_cold_jobs(owner, depth, hot_ids, needed, hot_terminal=terminal))
             except RuntimeError:
                 self._ensure_open()  # Shutdown can close the journal while an unlocked read waits.
                 raise

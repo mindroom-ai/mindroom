@@ -3097,6 +3097,45 @@ async def test_listing_stops_at_hot_terminal_cutoff(
 
 
 @pytest.mark.asyncio
+async def test_listing_stops_when_hot_and_cold_outcomes_fill_page(
+    journal_store: EventJournalStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mixed full page need not scan the rest of a session for the same requester."""
+    owner = job_owner()
+    store = journal_store.tool_jobs("runtime")
+    await store.take_ownership()
+    runtime = ToolJobRuntime(store, grant=lambda _: "allowed", authorize_execution=lambda *_: None, cancel=AsyncMock())
+    cold = runtime_module.BackgroundJob(
+        "visible-cold",
+        runtime._canonical_owner(owner),
+        "tool",
+        0,
+        status="completed",
+        consumed=True,
+        updated_at="2026-11-27T12:00:00+00:00",
+    )
+    hot_ids = [f"hot-{n:02}" for n in range(19)]
+    for job_id in hot_ids:
+        await store.accept(job_id, json.dumps(asdict(replace(cold, job_id=job_id))))
+        waited = await runtime.wait(job_id, owner=owner, depth=0)
+        await runtime.release_wait(job_id, waited.claim)
+    await store.accept(cold.job_id, json.dumps(asdict(cold)))
+    hidden = replace(cold, owner=replace(cold.owner, requester_id="@other:test"), updated_at="2026-11-27T11:59:59Z")
+    for n in range(200):
+        job = replace(hidden, job_id=f"hidden-{n:03}")
+        await store.accept(job.job_id, json.dumps(asdict(job)))
+
+    assert {job.job_id for job in runtime.retained_jobs()} == set(hot_ids)
+    load = AsyncMock(wraps=store.load_listable)
+    monkeypatch.setattr(ToolJobStore, "load_listable", load)
+
+    page = await runtime.list_jobs(owner=owner, depth=0, limit=20)
+    assert [job.job_id for job in page] == [*hot_ids, cold.job_id]
+    assert load.await_count <= 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("read_before_shutdown", [False, True])
 async def test_listing_reports_runtime_closed_when_shutdown_overlaps_cold_read(
     tmp_path: Path,

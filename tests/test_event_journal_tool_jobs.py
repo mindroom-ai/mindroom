@@ -333,9 +333,7 @@ async def test_legacy_tool_jobs_table_upgrades_and_backfills_metadata(
             "zzzzliststatus",
             "zzzzmissingowner",
             "zzzznul",
-            "zzzznulsession",
             "zzzzsurrogate",
-            "zzzzsurrogatesession",
         ]
         assert await jobs.load_ended_rooms() == frozenset({("code", "!inline:test"), ("team", "!team:test")})
         assert [row.job_id for row in await jobs.load_by_prefix("abcdef01")] == [
@@ -362,7 +360,7 @@ async def test_legacy_tool_jobs_table_upgrades_and_backfills_metadata(
                 inline_before=now - timedelta(days=1),
                 ended_before=now - timedelta(days=30),
             )
-        } == {"abcdef01coldinline", "abcdef01coldlist", "zzzzbadsession"}
+        } == {"abcdef01coldinline", "abcdef01coldlist", "zzzzbadsession", "zzzznulsession", "zzzzsurrogatesession"}
         assert [row.job_id for row in await jobs.load_by_delegation_ids(("deleg-cold-1", "missing"))] == [
             "abcdef02deleg",
         ]
@@ -386,13 +384,49 @@ async def test_legacy_tool_jobs_table_upgrades_and_backfills_metadata(
 
 
 @pytest.mark.asyncio
-async def test_recover_ignores_cold_legacy_job_with_non_string_session(
+async def test_tool_jobs_reupgrade_backfills_rows_written_after_rollback(
+    journal_database: Callable[[], EventJournalStore],
+) -> None:
+    """A rolled-back writer leaves session metadata NULL even though the column still exists."""
+    rolled_back = journal_database()
+    job_id, job_json = _legacy_row("after-rollback")
+
+    def legacy_write(tx: Transaction) -> None:
+        tx.execute(
+            "CREATE INDEX tool_jobs_list ON tool_jobs (recipient, room_id, updated_at_us DESC, job_id/*bytes*/) "
+            "WHERE cold AND NOT returned_inline",
+        )
+        tx.execute(
+            "INSERT INTO tool_jobs (job_id, job_json, cold, recipient, room_id) VALUES (?, ?, ?, ?, ?)",
+            (job_id, job_json, True, "code", "!hot:test"),
+        )
+
+    await rolled_back.backend.write(legacy_write)
+    await rolled_back.close()
+
+    reupgraded = journal_database()
+    jobs = reupgraded.tool_jobs("reader")
+    rows = await jobs.load_listable(recipient="code", room_id="!hot:test", session_id="session")
+    assert [row.job_id for row in rows] == [job_id]
+    # The old name is free on both backends after re-upgrade.
+    await reupgraded.backend.write(lambda tx: tx.execute("CREATE INDEX tool_jobs_list ON tool_jobs (job_id)"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("job_id", "session_id"),
+    [("zzzzbadsession", 1), ("zzzznulsession", "bad\x00session"), ("zzzzsurrogatesession", "bad\ud800session")],
+    ids=["non-string", "nul", "surrogate"],
+)
+async def test_recover_ignores_cold_legacy_job_with_unindexable_session(
+    job_id: str,
+    session_id: object,
     journal_database: Callable[[], EventJournalStore],
 ) -> None:
     """An unindexable session ID must not make an already consumed job block startup after upgrade."""
     row = _legacy_row(
-        "legacy-job",
-        owner={"channel": "matrix", "agent_name": "code", "room_id": "!hot:test", "session_id": 1},
+        job_id,
+        owner={"agent_name": "code", "room_id": "!hot:test", "session_id": session_id},
         tool_name="search",
         depth=0,
     )
@@ -411,7 +445,7 @@ async def test_recover_ignores_cold_legacy_job_with_non_string_session(
     runtime = ToolJobRuntime(jobs, grant=lambda _: "allowed", authorize_execution=lambda *_: None, cancel=AsyncMock())
     await runtime.recover()
     assert runtime.retained_jobs() == ()
-    assert await jobs.load_by_id("legacy-job", cold_only=True) is not None
+    assert await jobs.load_by_id(job_id, cold_only=True) is not None
     metadata = await upgraded.backend.read(lambda tx: tx.fetchone("SELECT session_id FROM tool_jobs"))
     assert metadata is not None
     assert metadata["session_id"] is None

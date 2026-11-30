@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from . import approval_calls
-from .schema import TOOL_JOB_METADATA_COLUMNS
+from .schema import SQLITE_DIALECT, TOOL_JOB_METADATA_COLUMNS
 from .turn_rows import fetch_in
 
 if TYPE_CHECKING:
@@ -22,17 +22,21 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled", "denied", "interrupted"})
 _BACKFILL_BATCH_SIZE = 1000
 _LOAD_ALL_SQL = "SELECT job_id, job_json FROM tool_jobs"
-_BACKFILL_FIRST_PAGE_SQL = "SELECT job_id, job_json FROM tool_jobs ORDER BY job_id LIMIT ?"
-_BACKFILL_NEXT_PAGE_SQL = "SELECT job_id, job_json FROM tool_jobs WHERE job_id > ? ORDER BY job_id LIMIT ?"
+_BACKFILL_FIRST_PAGE_SQL = "SELECT job_id, job_json FROM tool_jobs WHERE session_id IS NULL ORDER BY job_id LIMIT ?"
+_BACKFILL_NEXT_PAGE_SQL = (
+    "SELECT job_id, job_json FROM tool_jobs WHERE session_id IS NULL AND job_id > ? ORDER BY job_id LIMIT ?"
+)
 
 # LEGACY_COMPAT: tool_jobs rows stored before session-indexed list metadata.
 # Legacy format: three snapshot columns alone, or six additional metadata columns plus a room-wide list index.
+# Rollback recreates that index and leaves session_id NULL on new rows even when the column already exists.
 # Last legacy release: v2026.11.671 for the three-column schema; the six metadata columns shipped in v2026.11.689
 # and are replaced by the session-indexed schema in this unreleased upgrade. Recovery is schema-based.
-# Handling: add missing columns, drop the old index, and backfill in bounded batches, tolerating malformed JSON.
-# Non-string session IDs are indexed as NULL without sending already consumed jobs through recovery.
+# Handling: add missing columns, backfill NULL session metadata in bounded batches, and drop the old index.
+# Unindexable session IDs stay NULL without sending already consumed jobs through recovery.
 # Coverage: tests/test_event_journal_tool_jobs.py::test_legacy_tool_jobs_table_upgrades_and_backfills_metadata,
-# tests/test_event_journal_tool_jobs.py::test_recover_ignores_cold_legacy_job_with_non_string_session.
+# tests/test_event_journal_tool_jobs.py::test_tool_jobs_reupgrade_backfills_rows_written_after_rollback,
+# tests/test_event_journal_tool_jobs.py::test_recover_ignores_cold_legacy_job_with_unindexable_session.
 _METADATA_COLUMN_NAMES = tuple(name for name, _ddl in TOOL_JOB_METADATA_COLUMNS)
 _METADATA_COLUMNS = frozenset(_METADATA_COLUMN_NAMES)
 _METADATA_SET_SQL = ", ".join(f"{name} = ?" for name in _METADATA_COLUMN_NAMES)
@@ -142,7 +146,7 @@ def _extract_metadata(job_json: str) -> tuple[object, ...]:
         raw_session_id = owner.get("session_id")
     recipient, ok_recipient = _safe_text(raw_recipient)
     room_id, ok_room = _safe_text(raw_room_id)
-    session_id, ok_session = _safe_text(raw_session_id)
+    session_id, _ = _safe_text(raw_session_id)
     delegation_id, ok_deleg = _safe_text(job_delegation_id_from_payload(kind, adapter))
     status = raw.get("status")
     cold = (
@@ -150,7 +154,6 @@ def _extract_metadata(job_json: str) -> tuple[object, ...]:
         and isinstance(owner, dict)
         and ok_recipient
         and ok_room
-        and ok_session
         and ok_deleg
         and isinstance(status, str)
         and status in TERMINAL_STATUSES
@@ -176,12 +179,20 @@ def _saved_jobs(rows: Sequence[Row]) -> tuple[SavedToolJob, ...]:
 def upgrade_tool_jobs_metadata(transaction: Transaction, inspector: SchemaInspector) -> None:
     """Add indexed metadata columns to an existing tool_jobs table and backfill them in bounded batches."""
     columns = inspector.columns("tool_jobs")
-    if not columns or columns >= _METADATA_COLUMNS:
+    if not columns:
+        return
+    # The old index can reappear after rollback even though session_id still exists.
+    legacy_index = transaction.fetchone(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'tool_jobs' AND name = 'tool_jobs_list'"
+        if inspector.dialect is SQLITE_DIALECT
+        else "SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() "
+        "AND tablename = 'tool_jobs' AND indexname = 'tool_jobs_list'",
+    )
+    if columns >= _METADATA_COLUMNS and legacy_index is None:
         return
     for name, ddl in TOOL_JOB_METADATA_COLUMNS:
         if name not in columns:
             transaction.execute(f"ALTER TABLE tool_jobs ADD COLUMN {name} {ddl}")
-    transaction.execute("DROP INDEX IF EXISTS tool_jobs_list")
     after_job_id: str | None = None
     while True:
         rows = (
@@ -198,6 +209,8 @@ def upgrade_tool_jobs_metadata(transaction: Transaction, inspector: SchemaInspec
                 (*_extract_metadata(str(row["job_json"])), job_id),
             )
         after_job_id = str(rows[-1]["job_id"])
+    if legacy_index is not None:
+        transaction.execute("DROP INDEX tool_jobs_list")
 
 
 def take_ownership(transaction: Transaction, runtime_generation: str) -> None:
