@@ -67,7 +67,8 @@ triggers:
 | `max_replay_window_seconds` | int | `3600` | 30 to 3600 | Cap on any direct trigger's replay window. |
 | `default_max_body_bytes` | int | `65536` | 1024 to 262144 | Request body limit for new direct triggers that do not set their own. |
 | `max_body_bytes` | int | `262144` | 1024 to 262144 | Cap on any direct trigger's body limit. |
-| `max_triggers_per_owner` | int | `20` | 1 to 1000 | Direct trigger records one owner may hold, including unused callbacks. |
+| `max_triggers_per_owner` | int | `20` | 1 to 1000 | Direct trigger records one owner may hold, including unused, unexpired callbacks. |
+| `callback_ttl_seconds` | int | `86400` (24 hours) | 60 to 2592000 | Lifetime of a newly minted callback, in seconds. |
 | `max_reactive_triggers_per_owner` | int | `50` | 1 to 1000 | Reactive trigger rules one owner may hold. |
 | `max_fires_per_hour` | int | `60` | 1 to 600 | Cap on the per-rule `max_fires_per_hour` rate limit for reactive triggers. |
 | `admin_users` | list of Matrix IDs | `[]` | | Trigger-only administrators. |
@@ -656,7 +657,7 @@ A successful non-heartbeat request to a direct trigger (`POST /api/triggers/{tri
 | `401` | `Invalid external trigger signature` | Wrong private key, `key_id` mismatch, missing signature headers, or a timestamp outside the replay window; check the watcher's clock. |
 | `403` | `External trigger owner is not authorized for this target room` | The owner lost access to the target agent in that room. |
 | `403` | `External trigger owner is not joined to the target room` | The owner left the room; rejoin it. |
-| `404` | `External trigger not found` | Unknown, disabled, deleted, or consumed trigger, triggers disabled in policy, or a wrong callback token. |
+| `404` | `External trigger not found` | Unknown, disabled, deleted, consumed, or expired trigger, triggers disabled in policy, or a wrong callback token. |
 | `409` | `External trigger nonce has already been used` | The same signed request was sent twice; sign a new one. |
 | `409` | `External trigger event is already in progress` | Another request with this `event_id` is still being delivered. |
 | `413` | `External trigger body exceeds configured limit` | Shrink the body or raise `max_body_bytes`. |
@@ -715,15 +716,15 @@ agents:
       - callback_manager
 ```
 
-No callback-specific configuration exists.
-Callbacks follow `triggers` and count toward `max_triggers_per_owner` until used or deleted.
+Callbacks expire after `triggers.callback_ttl_seconds` and are removed automatically.
+They stop counting toward `triggers.max_triggers_per_owner` as soon as they expire, are used, or are deleted.
 
 ### Tool Result
 
-`mint_callback(label)` returns a script path and an instruction like this:
+`mint_callback(label)` returns the `script_path`, its expiry time (`expires_at`, in Unix seconds), and an instruction like this:
 
 ```text
-When finished, run: bash /path/to/callback_1234.sh "<short result summary>"
+When finished, run: bash /path/to/callback_0123456789abcdef.sh "<short result summary>"
 ```
 
 The script lives in the agent's workspace, and the path is where the agent's shell finds it in MindRoom, in a dedicated worker, or in a `static_runner` sandbox that mounts the agent workspaces, as the Kubernetes sidecar does.
@@ -731,7 +732,8 @@ The [Docker Compose `static_runner` sandbox](https://docs.mindroom.chat/deployme
 The script needs only Bash and curl.
 It posts the summary to the room and thread where the callback was minted, which wakes the agent.
 After a successful delivery the callback is used up and the script deletes itself; if delivery fails, the script remains so it can be run again.
-Unused callbacks never expire, so delete abandoned ones with `triggers_write(action="delete", trigger_id=...)`.
+Minting a new callback also tries to clean up leftover scripts in the same workspace for callbacks that are no longer usable.
+Legacy callbacks minted before expiry was supported have no `expires_at`; if unused, delete them manually with `triggers_write(action="delete", trigger_id=...)`.
 
 ### Network Access
 
