@@ -856,6 +856,125 @@
       }
     ]
   },
+  "boxd": {
+    "instructions": "You have a boxd cloud machine (Ubuntu with Python, Node.js, Docker, and git) that keeps its files between replies. Execute code on it and report the actual output.",
+    "guidance": "You have a boxd cloud machine (Ubuntu with Python, Node.js, Docker, and git) that keeps its files between replies. Execute code on it and report the actual output.",
+    "functions": [
+      {
+        "name": "boxd_run",
+        "description": "Run code or a shell command on the boxd machine.\nActions:\n- `code`: execute `code` in the configured language (default Python).\n- `shell`: execute bash `command` in the current working directory (standalone `cd <dir>` updates cwd).",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "code",
+                "shell"
+              ]
+            },
+            "code": {
+              "type": "string"
+            },
+            "command": {
+              "type": "string"
+            },
+            "mindroom_output_path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "action"
+          ]
+        },
+        "strict": false,
+        "gate": null,
+        "stop_after_tool_call": false
+      },
+      {
+        "name": "boxd_inspect",
+        "description": "Read-only inspection of files and directories on the boxd machine.\nActions:\n- `read_file`: read contents of `path` (relative to working directory or absolute).\n- `list_files`: list entries in `path` (defaults to current working directory).",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "read_file",
+                "list_files"
+              ]
+            },
+            "path": {
+              "type": "string"
+            },
+            "mindroom_output_path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "action"
+          ]
+        },
+        "strict": false,
+        "gate": null,
+        "stop_after_tool_call": false
+      },
+      {
+        "name": "boxd_files",
+        "description": "Create/overwrite files, delete files/directories, or change working directory on the boxd machine.\nActions:\n- `create_file`: write `content` to `path` (creating parent directories as needed).\n- `delete_file`: remove file or directory at `path`.\n- `change_directory`: switch per-reply working directory to `path`.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "create_file",
+                "delete_file",
+                "change_directory"
+              ]
+            },
+            "path": {
+              "type": "string"
+            },
+            "content": {
+              "type": "string"
+            },
+            "mindroom_output_path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "action",
+            "path"
+          ]
+        },
+        "strict": false,
+        "gate": null,
+        "stop_after_tool_call": false
+      }
+    ]
+  },
   "brandfetch": {
     "instructions": null,
     "guidance": null,

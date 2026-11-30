@@ -1931,6 +1931,227 @@
         {
           "authored_override": false,
           "default": null,
+          "description": "boxd API key",
+          "env": [
+            "BOXD_API_KEY"
+          ],
+          "label": "API Key",
+          "name": "api_key",
+          "options": null,
+          "placeholder": "bxd_...",
+          "required": false,
+          "type": "password",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": null,
+          "description": "boxd organization for the machine. If None, uses the API key's organization",
+          "env": [
+            "BOXD_ORG"
+          ],
+          "label": "Organization",
+          "name": "org",
+          "options": null,
+          "placeholder": "my-org",
+          "required": false,
+          "type": "text",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": null,
+          "description": "boxd region for the machine (fra, nyc). If None, uses the organization's default",
+          "env": [],
+          "label": "Region",
+          "name": "region",
+          "options": null,
+          "placeholder": "fra",
+          "required": false,
+          "type": "text",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": null,
+          "description": "Specific machine ID to use. If None, finds or creates one machine per MindRoom worker scope",
+          "env": [],
+          "label": "Machine ID",
+          "name": "machine_id",
+          "options": null,
+          "placeholder": null,
+          "required": false,
+          "type": "text",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": null,
+          "description": "Snapshot to create new machines from",
+          "env": [],
+          "label": "From Snapshot",
+          "name": "from_snapshot",
+          "options": null,
+          "placeholder": null,
+          "required": false,
+          "type": "text",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": null,
+          "description": "vCPUs x GiB of memory for new machines. If None, uses the organization's default",
+          "env": [],
+          "label": "Size",
+          "name": "size",
+          "options": [
+            {
+              "label": "1 vCPU / 4GB",
+              "value": "1x4"
+            },
+            {
+              "label": "2 vCPU / 8GB",
+              "value": "2x8"
+            },
+            {
+              "label": "4 vCPU / 16GB",
+              "value": "4x16"
+            },
+            {
+              "label": "8 vCPU / 32GB",
+              "value": "8x32"
+            }
+          ],
+          "placeholder": null,
+          "required": false,
+          "type": "select",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": null,
+          "description": "Seconds without network traffic before a new machine goes to standby (0 to disable)",
+          "env": [],
+          "label": "Auto Suspend Timeout",
+          "name": "auto_suspend_timeout",
+          "options": null,
+          "placeholder": null,
+          "required": false,
+          "type": "number",
+          "validation": null
+        },
+        {
+          "authored_override": false,
+          "default": null,
+          "description": "Environment variables for every command (JSON format)",
+          "env": [],
+          "label": "Machine Environment Variables",
+          "name": "machine_env_vars",
+          "options": null,
+          "placeholder": "{\"ENV_VAR\": \"value\"}",
+          "required": false,
+          "type": "password",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": "{}",
+          "description": "Labels for new machines, also used to find them again (JSON format)",
+          "env": [],
+          "label": "Machine Labels",
+          "name": "machine_labels",
+          "options": null,
+          "placeholder": "{\"label\": \"value\"}",
+          "required": false,
+          "type": "text",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": "mindroom",
+          "description": "Prefix of the names of new machines",
+          "env": [],
+          "label": "Machine Name Prefix",
+          "name": "machine_name_prefix",
+          "options": null,
+          "placeholder": null,
+          "required": false,
+          "type": "text",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": "python",
+          "description": "Language for the code action (python, javascript, typescript)",
+          "env": [],
+          "label": "Language",
+          "name": "language",
+          "options": null,
+          "placeholder": "python",
+          "required": false,
+          "type": "text",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": 300,
+          "description": "Timeout for machine operations in seconds",
+          "env": [],
+          "label": "Timeout",
+          "name": "timeout",
+          "options": null,
+          "placeholder": null,
+          "required": false,
+          "type": "number",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": null,
+          "description": "Custom instructions for the toolkit",
+          "env": [],
+          "label": "Instructions",
+          "name": "instructions",
+          "options": null,
+          "placeholder": "Custom guidelines for the toolkit",
+          "required": false,
+          "type": "text",
+          "validation": null
+        }
+      ],
+      "consumes_workspace_paths": false,
+      "default_execution_target": "primary",
+      "dependencies": [
+        "boxd"
+      ],
+      "description": "Execute code on persistent, isolated boxd cloud machines",
+      "display_name": "boxd",
+      "docs_url": "https://docs.mindroom.chat/tools/automation-and-platforms/#boxd",
+      "executes_code": false,
+      "file_access": "none",
+      "function_names": [
+        "boxd_files",
+        "boxd_inspect",
+        "boxd_run"
+      ],
+      "helper_text": null,
+      "icon": "FaTerminal",
+      "icon_color": "text-blue-600",
+      "name": "boxd",
+      "requires_conversation": false,
+      "requires_primary_runtime": true,
+      "requires_room_context": false,
+      "setup_type": "api_key",
+      "status": "requires_config"
+    },
+    {
+      "agent_override_fields": null,
+      "auth_provider": null,
+      "category": "development",
+      "config_fields": [
+        {
+          "authored_override": false,
+          "default": null,
           "description": null,
           "env": [
             "CALCOM_API_KEY"

@@ -599,6 +599,22 @@ wheels = [
 ]
 
 [[package]]
+name = "boxd"
+version = "0.3.8"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "grpcio" },
+    { name = "httpx" },
+    { name = "protobuf" },
+    { name = "pydantic" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/57/1d/d8d7c5428be05e7ea8ebe6ec5462d4c6c7c0fbf7d5608fa7281f8c32a625/boxd-0.3.8.tar.gz", hash = "sha256:3e5f170870df3d1f4a6efff973cd80713d9fac11c6ad1a080ff9e617fbe6eda7", size = 377527, upload-time = "2026-12-03T08:58:55.606Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/8f/0a/14a524971e2150509536529f8b811dee159d7e3271fcd827cce80aa30b74/boxd-0.3.8-py3-none-any.whl", hash = "sha256:97f7baa09e2f4f3f962c69faa94c3d2a5def365f4dd97fca9dcdad553c0ff365", size = 238120, upload-time = "2026-12-03T08:58:54.514Z" },
+]
+
+[[package]]
 name = "brotli"
 version = "1.2.1"
 source = { registry = "https://pypi.org/simple" }
@@ -4082,6 +4098,9 @@ baidusearch = [
 bitbucket = [
     { name = "requests" },
 ]
+boxd = [
+    { name = "boxd" },
+]
 brandfetch = [
     { name = "httpx" },
 ]
@@ -4475,6 +4494,7 @@ requires-dist = [
     { name = "boto3", marker = "extra == 'aws-bedrock'", specifier = ">=1.40.8" },
     { name = "boto3", marker = "extra == 'aws-lambda'", specifier = ">=1.40.8" },
     { name = "boto3", marker = "extra == 'aws-ses'", specifier = ">=1.40.8" },
+    { name = "boxd", marker = "extra == 'boxd'", specifier = ">=0.3.7,<1" },
     { name = "browserbase", marker = "extra == 'browserbase'" },
     { name = "cartesia", marker = "extra == 'cartesia'" },
     { name = "certifi", specifier = ">=2026.4.22" },
@@ -4658,7 +4678,7 @@ requires-dist = [
     { name = "youtube-transcript-api", marker = "extra == 'youtube'" },
     { name = "zep-cloud", marker = "extra == 'zep'", specifier = ">=3.3,<4" },
 ]
-provides-extras = ["agent-manager", "agentql", "airflow", "apify", "approved-egress", "arxiv", "atlassian", "attachments", "aws-bedrock", "aws-lambda", "aws-ses", "baidusearch", "bitbucket", "brandfetch", "brightdata", "browser", "browser-mcp", "browserbase", "cal-com", "calculator", "callback-manager", "cartesia", "chat-ui", "chromadb", "claude-agent", "clickup", "code-mode", "coding", "compact-context", "composio", "config-manager", "contacts", "crawl4ai", "csv", "custom-api", "daytona", "delegate", "desktop", "discord", "docker", "duckdb", "duckduckgo", "dynamic-tools", "dynamic-workflow", "e2b", "egress-credentials", "eleven-labs", "email", "email-invite", "exa", "external-trigger-manager", "fal", "file", "file-generation", "filesystem", "financial-datasets-api", "firecrawl", "gemini", "giphy", "github", "github-copilot", "gmail", "google-bigquery", "google-calendar", "google-docs", "google-drive", "google-maps", "google-scholar", "google-sheets", "google-tasks", "googlesearch", "groq", "hackernews", "homeassistant", "invite-router", "jina", "knowledge-graph", "kubernetes", "linear", "linkup", "lumalabs", "matrix-api", "matrix-calls", "matrix-e2ee", "matrix-message", "matrix-room", "matrix-user", "matrix-voice-message", "mem0", "memory", "microsoft-files", "microsoft-meetings", "microsoft-onenote", "microsoft-people", "microsoft-sharepoint", "microsoft-teams", "microsoft-todo", "modelslabs", "moviepy-video-tools", "neo4j", "newspaper", "notion", "numpy", "oauth-connections", "openai", "openbb", "openclaw-compat", "openweather", "outlook-calendar", "outlook-mail", "oxylabs", "pandas", "postgres", "pubmed", "python-sandbox", "react", "reasoning", "reddit", "redshift", "replicate", "report-publishing", "resend", "scheduler", "scrapegraph", "script", "searxng", "self-config", "sentence-transformers", "serpapi", "serper", "shared-directories", "shell", "shopify", "skill-manage", "slack", "sleep", "spider", "spotify", "sql", "stop-reply", "supabase", "tavily", "telegram", "temporary-secrets", "terminal", "thread-model", "thread-move", "thread-resolution", "thread-snooze", "thread-summary", "thread-tags", "todo", "todoist", "trafilatura", "trello", "triggers", "twilio", "unsplash", "update-awareness", "usage-stats", "visualization", "webex", "website", "whatsapp", "wikipedia", "workflow", "x", "yfinance", "youtube", "zendesk", "zep", "zoom"]
+provides-extras = ["agent-manager", "agentql", "airflow", "apify", "approved-egress", "arxiv", "atlassian", "attachments", "aws-bedrock", "aws-lambda", "aws-ses", "baidusearch", "bitbucket", "boxd", "brandfetch", "brightdata", "browser", "browser-mcp", "browserbase", "cal-com", "calculator", "callback-manager", "cartesia", "chat-ui", "chromadb", "claude-agent", "clickup", "code-mode", "coding", "compact-context", "composio", "config-manager", "contacts", "crawl4ai", "csv", "custom-api", "daytona", "delegate", "desktop", "discord", "docker", "duckdb", "duckduckgo", "dynamic-tools", "dynamic-workflow", "e2b", "egress-credentials", "eleven-labs", "email", "email-invite", "exa", "external-trigger-manager", "fal", "file", "file-generation", "filesystem", "financial-datasets-api", "firecrawl", "gemini", "giphy", "github", "github-copilot", "gmail", "google-bigquery", "google-calendar", "google-docs", "google-drive", "google-maps", "google-scholar", "google-sheets", "google-tasks", "googlesearch", "groq", "hackernews", "homeassistant", "invite-router", "jina", "knowledge-graph", "kubernetes", "linear", "linkup", "lumalabs", "matrix-api", "matrix-calls", "matrix-e2ee", "matrix-message", "matrix-room", "matrix-user", "matrix-voice-message", "mem0", "memory", "microsoft-files", "microsoft-meetings", "microsoft-onenote", "microsoft-people", "microsoft-sharepoint", "microsoft-teams", "microsoft-todo", "modelslabs", "moviepy-video-tools", "neo4j", "newspaper", "notion", "numpy", "oauth-connections", "openai", "openbb", "openclaw-compat", "openweather", "outlook-calendar", "outlook-mail", "oxylabs", "pandas", "postgres", "pubmed", "python-sandbox", "react", "reasoning", "reddit", "redshift", "replicate", "report-publishing", "resend", "scheduler", "scrapegraph", "script", "searxng", "self-config", "sentence-transformers", "serpapi", "serper", "shared-directories", "shell", "shopify", "skill-manage", "slack", "sleep", "spider", "spotify", "sql", "stop-reply", "supabase", "tavily", "telegram", "temporary-secrets", "terminal", "thread-model", "thread-move", "thread-resolution", "thread-snooze", "thread-summary", "thread-tags", "todo", "todoist", "trafilatura", "trello", "triggers", "twilio", "unsplash", "update-awareness", "usage-stats", "visualization", "webex", "website", "whatsapp", "wikipedia", "workflow", "x", "yfinance", "youtube", "zendesk", "zep", "zoom"]
 
 [package.metadata.requires-dev]
 desktop-helper = [

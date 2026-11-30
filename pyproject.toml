@@ -113,6 +113,9 @@ aws_bedrock = [
 bitbucket = [
   "requests",
 ]
+boxd = [
+  "boxd>=0.3.7,<1",
+]
 brandfetch = [
   "httpx>=0.27",
 ]

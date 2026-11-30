@@ -7827,6 +7827,7 @@ class TestWorkerToolsOverride:
         [
             "approved_egress",
             "attachments",
+            "boxd",
             "browserbase",
             "callback_manager",
             "chat_ui",

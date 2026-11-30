@@ -17765,6 +17765,18 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.tools.boxd"
+depends_on = [
+    "mindroom.path_confinement",
+    "mindroom.tool_system.authoring",
+    "mindroom.tool_system.declarations",
+    "mindroom.tool_system.registration",
+    "mindroom.tools.native_helpers",
+    "mindroom.tools.string_mapping",
+    "mindroom.logging_config",
+]
+
+[[modules]]
 path = "mindroom.tools.brandfetch"
 depends_on = [
     "mindroom.tool_system.authoring",
@@ -18350,6 +18362,7 @@ visibility = [
     "mindroom.tools.airflow",
     "mindroom.tools.aws_lambda",
     "mindroom.tools.bitbucket",
+    "mindroom.tools.boxd",
     "mindroom.tools.brandfetch",
     "mindroom.tools.brightdata",
     "mindroom.tools.browserbase",
@@ -18659,7 +18672,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.tools.string_mapping"
 depends_on = []
-visibility = ["mindroom.tools.custom_api", "mindroom.tools.daytona"]
+visibility = ["mindroom.tools.boxd", "mindroom.tools.custom_api", "mindroom.tools.daytona"]
 
 [[modules]]
 path = "mindroom.tools.tavily"
