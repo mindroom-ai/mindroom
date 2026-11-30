@@ -116,7 +116,9 @@ def _merge_idle_compaction(
     if "enabled" in idle.model_fields_set:
         merged["enabled"] = idle.enabled is True
     else:
-        merged["enabled"] = bool(authored) or (defaults_idle is not None and defaults_idle.enabled)
+        merged["enabled"] = any(value is not None for value in authored.values()) or (
+            defaults_idle is not None and defaults_idle.enabled
+        )
     return merged
 
 
