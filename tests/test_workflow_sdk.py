@@ -8,12 +8,14 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
-from typing import TYPE_CHECKING
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
 import mindroom.workflow as workflow_sdk
 from mindroom.script_runs.launch_contract import ENTRY_ENV, RUN_ID_ENV
+from mindroom.workflow_runs.replay import node_digest
 from tests.workflow_helpers import TOKEN, FakeWorkflowGateway, completed, failed, sdk_env
 
 if TYPE_CHECKING:
@@ -126,14 +128,18 @@ def test_plain_script_refuses_inline_discovery_even_with_cli_token(
 @pytest.mark.usefixtures("in_main")
 def test_keys_count_calls_in_the_root_lane(gateway: FakeWorkflowGateway, sdk: ModuleType) -> None:
     """Each call takes the next index of its lane, and a phase labels the calls after it."""
-    sdk.tool("files", "read", path="a.txt")
+    sdk.tool("files", "read", path="a.txt", label="payload")
     sdk.phase("Check")
     sdk.tool("files", "read", path="b.txt")
     assert [(node["key"], node["kind"], node["meta"].get("phase")) for node in gateway.nodes] == [
         ("@0", "tool", None),
         ("@1", "tool", "Check"),
     ]
-    assert gateway.nodes[0]["args"] == {"toolkit": "files", "function": "read", "arguments": {"path": "a.txt"}}
+    assert gateway.nodes[0]["args"] == {
+        "toolkit": "files",
+        "function": "read",
+        "arguments": {"path": "a.txt", "label": "payload"},
+    }
     assert gateway.nodes[0]["meta"] == {"cached": True}
 
 
@@ -160,6 +166,19 @@ def test_shell_reads_the_exit_status_from_the_receipt_and_sends_the_command_unch
         "function": "run_shell_command",
         "arguments": {"args": "pytest -x  # a trailing comment", "timeout": 3600, "tail": 2000},
     }
+
+
+def test_inline_shell_ignores_display_label(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A name is workflow metadata, not an argument the inline shell tool receives."""
+    monkeypatch.delenv(RUN_ID_ENV, raising=False)
+
+    def receive(toolkit: str, function: str, arguments: dict[str, object]) -> dict[str, object]:
+        assert (toolkit, function) == ("shell", "run_shell_command")
+        assert arguments == {"args": "echo ok", "timeout": 3600, "tail": 2000}
+        return {"exit_code": 0, "output": "ok"}
+
+    monkeypatch.setattr(workflow_sdk, "_inline_backend", lambda: SimpleNamespace(tool=receive))
+    assert workflow_sdk.shell("echo ok", name="Check").ok
 
 
 @pytest.mark.usefixtures("in_main")
@@ -564,6 +583,84 @@ def test_fan_out_inside_a_lane_opens_lanes_below_it(gateway: FakeWorkflowGateway
     lane = f"/0:{_item('a')}"
     assert (keys["first a"], keys["parallel"]) == (f"{lane}@0", f"{lane}@1")
     assert (keys["left a"], keys["right a"]) == (f"{lane}/1:p0@0", f"{lane}/1:p1@0")
+
+
+@pytest.mark.usefixtures("in_main")
+def test_labels_follow_immediate_lanes_in_nested_fan_outs(gateway: FakeWorkflowGateway, sdk: ModuleType) -> None:
+    """Groups and shell get their immediate branch labels, never a label from an outer lane."""
+    gateway.respond = lambda _request: completed({"exit_code": 0, "output": "ok"})
+    batch = {"name": "two\nlines", "label": False, "title": "  Batch  ", "id": 42}
+    parts = [" Part ", {"id": 7.5}, "", "x" * 61]
+
+    def _collect_parts() -> list[object]:
+        return sdk.foreach(parts, lambda _: sdk.shell("echo ok"))
+
+    def both(_batch: object) -> list[object]:
+        sdk.tool("files", "read", path="a.txt")
+        return sdk.parallel([_collect_parts, lambda: sdk.foreach([False], lambda _: sdk.shell("echo other"))])
+
+    sdk.foreach([batch], both)
+
+    outer = f"/0:{_item(batch)}"
+    named, unnamed = f"{outer}/1:p0", f"{outer}/1:p1"
+    leaves = [f"{named}/0:{_item(part)}" for part in parts]
+    other = f"{unnamed}/0:{_item(False)}"
+    assert {node["key"]: node["meta"] for node in gateway.nodes_of_kind("group")} == {
+        "@0": {"cached": True, "members": [outer]},
+        f"{outer}@1": {"cached": True, "members": [named, unnamed], "label": "Batch"},
+        f"{named}@0": {"cached": True, "members": leaves, "label": "collect parts"},
+        f"{unnamed}@0": {"cached": True, "members": [other]},
+    }
+    tools = gateway.nodes_of_kind("tool")
+    labels = {node["key"]: cast("dict[str, object]", node["meta"]).get("label") for node in tools}
+    assert labels == {f"{outer}@0": None, f"{other}@0": None} | dict(
+        zip((f"{lane}@0" for lane in leaves), ["Part · shell", "7.5 · shell", None, None], strict=True),
+    )
+
+
+@pytest.mark.usefixtures("in_main")
+def test_parallel_discards_all_inferred_labels_on_a_collision(gateway: FakeWorkflowGateway, sdk: ModuleType) -> None:
+    """Even a uniquely named sibling stays unnamed when two inferred labels collide."""
+
+    def collect_parts() -> list[object]:
+        return sdk.foreach([], str)
+
+    def _collect_parts() -> list[object]:
+        return sdk.foreach([], str)
+
+    def other() -> list[object]:
+        return sdk.foreach([], str)
+
+    sdk.parallel([collect_parts, _collect_parts, other])
+    assert all("label" not in cast("dict[str, object]", node["meta"]) for node in gateway.nodes)
+
+
+def test_renaming_labels_keeps_the_same_arguments_and_digests(
+    gateway: FakeWorkflowGateway,
+    run_source: Callable[[str], None],
+) -> None:
+    """Changing a display name on replay cannot change any of the three call identities."""
+    gateway.respond = lambda _request: completed({"exit_code": 0, "output": "ok"})
+    for name in ("Initial", "Renamed"):
+        gateway.args = name
+        run_source("""\
+from mindroom.workflow import foreach, parallel, shell
+
+def main(name):
+    foreach(["Part"], lambda _: shell("echo ok", name=name), name=name)
+    parallel([], name=name)
+""")
+
+    assert len(gateway.nodes) == 6
+    for original, renamed in zip(gateway.nodes[:3], gateway.nodes[3:], strict=True):
+        assert cast("dict[str, object]", original["meta"])["label"] == "Initial"
+        assert cast("dict[str, object]", renamed["meta"])["label"] == "Renamed"
+        assert (original["key"], original["kind"]) == (renamed["key"], renamed["kind"])
+        args = cast("dict[str, object]", original["args"])
+        renamed_args = cast("dict[str, object]", renamed["args"])
+        assert args == renamed_args
+        kind = str(original["kind"])
+        assert node_digest(kind, args) == node_digest(kind, renamed_args)
 
 
 @pytest.mark.usefixtures("in_main")

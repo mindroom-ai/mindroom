@@ -17,8 +17,9 @@ from mindroom.matrix.large_messages import fits_one_event
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.script_runs.reasons import PLUGIN_TOOLS_CHANGED
 from mindroom.workflow_runs import view as view_module
-from mindroom.workflow_runs.graph import graph_meta
-from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.graph import graph_meta, node_label
+from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.replay import split_key
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.subagent_activity_helpers import make_snapshot
 from tests.workflow_helpers import NodeFailed, StackRoom, WorkflowStack, set_run, tool_args, workflow_stack
@@ -57,6 +58,35 @@ async def _shown(stack: WorkflowStack) -> dict[str, Any]:
     return _cards(stack)[-1]
 
 
+def _complete_node(
+    stack: WorkflowStack,
+    key: str,
+    kind: str,
+    request: dict[str, object],
+    **fields: object,
+) -> WorkflowNode:
+    """Persist a completed call without running its agent or shell."""
+    lane, idx = split_key(key)
+    values: dict[str, Any] = {"label": node_label(kind, request), **fields}
+    saved = stack.store.put_node(
+        WorkflowNode(
+            run_id=stack.run_id,
+            key=key,
+            lane=lane,
+            idx=idx,
+            kind=kind,
+            request=request,
+            digest="placeholder",
+            state=WorkflowNodeState.COMPLETED,
+            attempt=1,
+            **values,
+        ),
+        stack.store.get_run(stack.run_id).epoch,
+    )
+    assert saved is not None
+    return saved
+
+
 def _frames(stack: WorkflowStack, monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, ...]]:
     """Turn live frames on, and return the list that gets what each view queues: account, room, run, meta, graph."""
     queued: list[tuple[Any, ...]] = []
@@ -68,12 +98,13 @@ def _frames(stack: WorkflowStack, monkeypatch: pytest.MonkeyPatch) -> list[tuple
 @pytest.mark.asyncio
 async def test_card_has_exactly_the_pinned_content_and_a_text_for_other_clients(stack: WorkflowStack) -> None:
     """The card is one notice of the run's agent in the run's thread, with the run's numbers and a plain text."""
-    assert await stack.result("@0", "value", _NOW)
+    _complete_node(stack, "@0", "agent", {"prompt": "Inspect samples."})
     card = await _shown(stack)
     event_id, event_type, content = _room(stack).events[0]
 
     assert card == {
         "run": stack.run_id,
+        "agent": "watcher",
         "job_id": "job-1",
         "requester": "@alice:example.test",
         "title": _TITLE,
@@ -111,6 +142,26 @@ async def test_card_has_exactly_the_pinned_content_and_a_text_for_other_clients(
     )
     assert content["m.relates_to"]["event_id"] == "$thread:example.test"
     assert stack.store.get_run(stack.run_id).card_event_id == event_id
+
+    # The terminal notice still names the original owner if a different account serves it.
+    stack.engine.served_by = lambda _run: "alternate-watcher"
+    await stack.finish_attempt("done")
+    final = await _shown(stack)
+    edit = _room(stack).events[-1][2]
+    assert WORKFLOW_RUN_CONTENT_KEY not in edit
+    assert edit["m.new_content"][WORKFLOW_RUN_CONTENT_KEY] == final
+    assert final["agent"] == "watcher"
+    assert final["graph"]["nodes"] == [
+        {
+            "id": "n1",
+            "kind": "agent",
+            "label": "Inspect samples.",
+            "status": "completed",
+            "order": [0, 0],
+            "turns": 1,
+            "usage": {"input_tokens": 0, "output_tokens": 0, "tool_calls": 0, "cost_usd": 0},
+        },
+    ]
 
 
 @pytest.mark.asyncio
@@ -460,7 +511,100 @@ async def test_final_card_edit_is_receivable_in_an_encrypted_room(tmp_path: Path
         assert 0 < len(card["graph"]["nodes"]) < 300
         assert len(card["graph"]["nodes"]) + card["graph"]["omitted"]["completed"] == 300
         assert card["graph"]["phases"] == card["phases"]
-        assert edit[WORKFLOW_RUN_CONTENT_KEY] == card
+        assert WORKFLOW_RUN_CONTENT_KEY not in edit
+        assert fits_one_event(room.client, room.room_id, edit, room_encrypted=True)
+        assert room.encrypted_size(edit) < 65_536
+        await stack.engine.close()
+
+
+@pytest.mark.asyncio
+async def test_encrypted_terminal_edit_keeps_all_35_calls_in_declared_fanout_order(tmp_path: Path) -> None:
+    """A realistic nested workload fits in one replacement; scheduling cannot reorder the declared branches."""
+    with workflow_stack(tmp_path, require_approval=()) as stack:
+        stack.show(encrypted=True)
+        await stack.start(title="Benchmark sample collections", job_id="job-1")
+        await _shown(stack)
+        expected: dict[str, tuple[str, str, list[int], str | None]] = {}
+        grouped: dict[str, tuple[str, list[int], tuple[str, ...]]] = {}
+
+        def group(key: str, kind: str, label: str, suffixes: list[str], branch: int = 0) -> tuple[str, ...]:
+            lane, idx = split_key(key)
+            members = tuple(f"{lane}/{idx}:{suffix}" for suffix in suffixes)
+            saved = _complete_node(stack, key, "group", {"op": kind}, label=label, members=members)
+            grouped[f"n{saved.seq}"] = (label, [branch, idx], members)
+            return members
+
+        def call(
+            key: str,
+            label: str,
+            branch: int,
+            *,
+            phase: str,
+            is_shell: bool = False,
+            sandbox: bool = False,
+        ) -> None:
+            if is_shell:
+                request = tool_args("shell", "run_shell_command", args=[f"/usr/bin/{label}", "sample.py", "literal"])
+                links = {"sandbox": "true", "worker_wait_ms": "1500"} if sandbox else {}
+            else:
+                request = {"prompt": label}
+                links = {"agent": "reader", "model": "fixture-instruct", "delegation_id": "del-" + "a" * 32}
+            output = (
+                "Collected the reproducible measurements for the placeholder sample collection. "
+                "All four baseline rows match; the final draft explains why each sample retained its expected score."
+            )
+            kind = "tool" if is_shell else "agent"
+            saved = _complete_node(
+                stack,
+                key,
+                kind,
+                request,
+                phase=phase,
+                links=links,
+                label=f"Sample {branch + 1} · shell" if sandbox else node_label(kind, request),
+                result={"output": output} if is_shell else output,
+                started_at="2026-11-22T10:00:00+00:00",
+                ended_at="2026-11-22T10:05:00+00:00",
+            )
+            shown_label = f"Sample {branch + 1} · shell" if sandbox else (f"Shell · {label}" if is_shell else label)
+            expected[f"n{saved.seq}"] = (kind, shown_label, [branch, saved.idx], output)
+
+        batches = group("@0", "foreach", "Candidate batches", ["b3", "a2", "e7", "d4", "c5", "f1"])
+        for batch, lane in reversed(list(enumerate(batches))):
+            variants = group(f"{lane}@0", "parallel", "Independent candidates", ["p0", "p1", "p2"], batch)
+            for variant, child in enumerate(variants):
+                call(f"{child}@0", f"Draft candidate {variant + 1} for batch {batch + 1}", variant, phase="Draft")
+        for i in range(6):
+            saved = _complete_node(stack, f"@{i + 1}", "value", {"op": "random"}, phase="Draft", result=i / 6)
+            expected[f"n{saved.seq}"] = ("value", "random", [0, i + 1], None)
+        call("@7", "python3", 0, phase="Ground truth", is_shell=True)
+        shells, judges = group("@8", "parallel", "Evaluate candidates", ["p0", "p1"])
+        # Judges obtain lower DB sequence IDs than shells, and foreach member lanes are not lexically sorted.
+        for i, lane in enumerate(group(f"{judges}@0", "foreach", "Judges", ["c3", "a1", "b2"], 1)):
+            call(f"{lane}@0", f"Judge sample {i + 1}", i, phase="Score")
+        for i, lane in reversed(list(enumerate(group(f"{shells}@0", "foreach", "Benchmarks", list("fedcba"))))):
+            call(f"{lane}@0", "python3", i, phase="Score", is_shell=True, sandbox=True)
+        call("@9", "Summarize the candidate comparisons", 0, phase="Report")
+
+        assert (built := stack.views._build(stack.run_id)) is not None
+        assert {f"n{node.seq}": node.members for node in built[1] if node.kind == "group"} == {
+            node_id: members for node_id, (_, _, members) in grouped.items()
+        }
+        await stack.finish_attempt("done")
+        graph = (await _shown(stack))["graph"]
+        room = _room(stack)
+        _, _, edit = room.events[-1]
+        assert graph["omitted"]["completed"] == 0
+        assert len(graph["nodes"]) == len(expected) == 35
+        assert {
+            row["id"]: (row["kind"], row["label"], row["order"], row.get("preview")) for row in graph["nodes"]
+        } == expected
+        assert {row["id"]: (row["label"], row["order"], row["branches"]) for row in graph["groups"]} == {
+            node_id: (label, order, len(members)) for node_id, (label, order, members) in grouped.items()
+        }
+        sandboxed = [row for row in graph["nodes"] if row.get("sandbox")]
+        assert (len(sandboxed), {row["worker_wait_ms"] for row in sandboxed}) == (6, {1500})
+        assert (len(room.events), WORKFLOW_RUN_CONTENT_KEY in edit) == (2, False)
         assert fits_one_event(room.client, room.room_id, edit, room_encrypted=True)
         assert room.encrypted_size(edit) < 65_536
         await stack.engine.close()

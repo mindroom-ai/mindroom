@@ -4179,6 +4179,43 @@ def test_a_worker_call_that_succeeded_is_not_known_to_be_unstarted_when_its_book
     assert facts == {"not_started": False}
 
 
+@pytest.mark.parametrize(
+    ("wait", "structured", "expected"),
+    [
+        (0.9994, True, {}),
+        (0.9999, True, {"worker_wait_ms": 1000}),
+        (1.2504, True, {"worker_wait_ms": 1250}),
+        (1.25, False, {}),
+    ],
+)
+def test_proxy_reports_only_structured_worker_wait_at_least_one_second(
+    monkeypatch: pytest.MonkeyPatch,
+    wait: float,
+    structured: bool,
+    expected: dict[str, object],
+) -> None:
+    """Measure worker request building even when it fails; do not time unstructured calls."""
+    runtime_paths = _configure_proxy_runtime(monkeypatch, proxy_url="http://worker.test")
+    ticks = iter([0.0, wait] if structured else [])
+    monkeypatch.setattr(sandbox_proxy_module, "monotonic", lambda: next(ticks), raising=False)
+
+    def _failed_build(*_args: object, **_kwargs: object) -> None:
+        msg = "worker did not start"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(sandbox_proxy_module, "_build_execute_request", _failed_build)
+    with structured_tool_result(enabled=structured) as facts, pytest.raises(RuntimeError, match="did not start"):
+        call_proxy_sync_for_test(
+            runtime_paths=runtime_paths,
+            tool_name="calculator",
+            function_name="calculate",
+            args=(),
+            kwargs={},
+            credentials_manager=None,
+        )
+    assert facts == ({"not_started": True, **expected} if structured else {})
+
+
 def test_proxy_holds_manager_lease_through_failure_bookkeeping(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

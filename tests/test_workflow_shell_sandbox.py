@@ -14,7 +14,9 @@ import pytest_asyncio
 
 from mindroom import workflow as sdk
 from mindroom.config.agent import AgentPrivateConfig
+from mindroom.script_runs.models import ScriptRunState
 from mindroom.tool_jobs.resources import execution_resources
+from mindroom.tool_system import sandbox_proxy
 from mindroom.tool_system.progress import report_tool_metadata
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.sandbox_proxy import WorkerStandIns, _named_worker_call
@@ -30,6 +32,7 @@ from mindroom.workers.backends.kubernetes_config import KUBERNETES_WORKER_BACKEN
 from mindroom.workers.models import WorkerSandboxConfig
 from mindroom.workers.named import named_worker_owner
 from mindroom.workers.runtime import idle_worker_cleanup_owner
+from mindroom.workflow_runs.graph import graph_rows
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.replay import node_digest
 from tests.conftest import SETTLE_TIMEOUT_SECONDS
@@ -533,24 +536,59 @@ async def test_malformed_sandbox_shell_arguments_fail_before_worker_routing(
 
 
 @pytest.mark.asyncio
-async def test_post_dispatch_lost_response_remains_indeterminate(
+@pytest.mark.parametrize("lost_response", [False, True])
+async def test_dispatched_sandboxed_shell_shows_worker_wait(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
+    lost_response: bool,
 ) -> None:
-    """Once dispatched (not_started=False), a lost worker response MUST settle INDETERMINATE."""
+    """The running node shows its sandbox, and both terminal outcomes keep the worker wait out of the result."""
+    ticks = iter([0.0, 1.25, 2.0, 4.0])
+    monkeypatch.setattr(sandbox_proxy, "monotonic", lambda: next(ticks), raising=False)
+    running_links: list[dict[str, str]] = []
 
-    def _dropping_proxy(_req: object, _handle: object) -> object:
+    def _proxy(_req: object, _handle: object) -> str:
+        node = stack.store.get_node(stack.run_id, "@0")
+        assert node is not None
+        assert node.state is WorkflowNodeState.RUNNING
+        running_links.append(node.links)
         report_tool_metadata(not_started=False)
-        msg = "connection dropped after dispatch"
-        raise RuntimeError(msg)
+        if lost_response:
+            msg = "connection dropped after dispatch"
+            raise RuntimeError(msg)
+        report_tool_metadata(exit_code=0)
+        return "sample"
 
-    with _k8s_shell_harness(stack, monkeypatch, proxy_handler=_dropping_proxy) as (backend, _requests, _workspace):
-        with pytest.raises(NodeFailed) as exc_info:
-            await stack.result("@0", "tool", _shell_call("rm -rf tmp", sandbox=True))
-        assert exc_info.value.kind == "indeterminate"
-        assert stack.store.get_node(stack.run_id, "@0").state is WorkflowNodeState.INDETERMINATE  # type: ignore[union-attr]
+    with _k8s_shell_harness(stack, monkeypatch, proxy_handler=_proxy) as (backend, _requests, _workspace):
+        args = _shell_call("echo sample", mount_dir="repo")
+        result = await stack.settled(await stack.submit("@0", "tool", args))
+        if lost_response:
+            assert result.state is WorkflowNodeState.INDETERMINATE
+        else:
+            assert (result.state, result.result) == (WorkflowNodeState.COMPLETED, {"output": "sample", "exit_code": 0})
+        node = stack.store.get_node(stack.run_id, "@0")
+        assert node is not None
+        assert running_links == [{"sandbox": "true"}]
+        assert node.links == {"sandbox": "true", "worker_wait_ms": "1250"}
+        assert node.handle is not None
+        script_id, _, call_id = node.handle.ref.partition(":")
+        facts = stack.script_store.get_call(script_id, call_id).metadata or {}
+        assert (facts.get("sandbox"), facts.get("worker_wait_ms")) == (True, 1250)
+        row = graph_rows([node], {}, [], []).nodes[0]
+        assert (row["sandbox"], row["worker_wait_ms"], node.digest) == (True, 1250, node_digest("tool", args))
         assert len(backend.specs) == 1
         await _wait_retired(backend, {backend.specs[0].worker_key})
+
+        if not lost_response:
+            follower = tool_args("counter", "count")
+            await stack.result("@1", "tool", follower)
+            await stack.end_attempt(ScriptRunState.FAILED)
+            await stack.resume(stack.run_id)
+            assert await stack.result("@0", "tool", args, {"cached": False}) == result.result
+            replayed = stack.store.get_node(stack.run_id, "@0")
+            assert replayed is not None
+            assert replayed.links["worker_wait_ms"] == "2000"
+            assert (await stack.submit("@1", "tool", follower)).cached
 
 
 @pytest.mark.asyncio

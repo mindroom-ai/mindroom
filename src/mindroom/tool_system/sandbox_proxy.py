@@ -14,6 +14,7 @@ import weakref
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 
 import httpx
@@ -948,7 +949,7 @@ def _build_execute_request(
     return request, worker_handle, admitted_sandbox
 
 
-def _call_proxy_sync(
+def _call_proxy_sync(  # noqa: C901
     *,
     stand_ins: WorkerStandIns,
     function_name: str,
@@ -982,17 +983,25 @@ def _call_proxy_sync(
         if pump is not None or reply_timing is not None or call_progress is not None
         else None
     )
+    structured = structured_result_requested()
     with lease_worker_manager(runtime_paths, proxy_config) as worker_manager:
-        request, worker_handle, admitted_sandbox = _build_execute_request(
-            stand_ins,
-            worker_manager=worker_manager,
-            function_name=function_name,
-            wire_args=wire_args,
-            wire_kwargs=wire_kwargs,
-            progress_sink=progress_sink,
-            named=named,
-            required_placement=required_placement,
-        )
+        started_at = monotonic() if structured else None
+        try:
+            request, worker_handle, admitted_sandbox = _build_execute_request(
+                stand_ins,
+                worker_manager=worker_manager,
+                function_name=function_name,
+                wire_args=wire_args,
+                wire_kwargs=wire_kwargs,
+                progress_sink=progress_sink,
+                named=named,
+                required_placement=required_placement,
+            )
+        finally:
+            if started_at is not None and (wait_ms := round((monotonic() - started_at) * 1000)) >= 1000:
+                report_tool_metadata(worker_wait_ms=wait_ms)
+        if structured and request.sandbox:
+            report_tool_metadata(sandbox=True)
         # A CLI call that asked for its command's raw output (`workers run`) gets it as frames while it runs.
         stream = get_call_output_stream() if tool_name == "shell" else None
         shell_scope = (
@@ -1064,7 +1073,7 @@ def _call_proxy_sync(
         elif tool_name == "browser_mcp" or is_media_result_envelope(result):
             decoded = decode_media_result(result)
             return finalize_tool_media(decoded) if isinstance(decoded, ToolValue) else decoded
-        if named is not None and worker_handle is not None and not structured_result_requested():
+        if named is not None and worker_handle is not None and not structured:
             return _format_named_worker_result(
                 result,
                 header=header or named.header(worker_handle),

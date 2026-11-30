@@ -707,6 +707,7 @@ class ScriptToolBroker:
         )
         correlation_id = f"background-script:{run.run_id}:{call.call_id}"
         execution_started = False
+        metadata: dict[str, object] | None = None
         try:
             prepared = await asyncio.to_thread(
                 self._prepare_execution,
@@ -749,6 +750,7 @@ class ScriptToolBroker:
                     call,
                     state=ScriptCallState.FAILED,
                     error=error,
+                    metadata=metadata or None,
                 )
             exit_code = (metadata or {}).get("exit_code") if structured_shell else None
             value = _strict_json_result(result.value, exit_code=exit_code)
@@ -764,7 +766,12 @@ class ScriptToolBroker:
             self._mark_script_check_tool_denied(run.run_id)
             return await self._publish_async(call, state=ScriptCallState.FAILED, error=_REVOKED_GRANT_ERROR)
         except _InvalidToolResultError:
-            return await self._publish_async(call, state=ScriptCallState.FAILED, error=_INVALID_RESULT_ERROR)
+            return await self._publish_async(
+                call,
+                state=ScriptCallState.FAILED,
+                error=_INVALID_RESULT_ERROR,
+                metadata=metadata or None,
+            )
         except (TypeError, ValueError) as exc:
             self._mark_script_check_tool_denied(run.run_id, when=isinstance(exc, _AuthorityMismatchError))
             return await self._publish_async(
@@ -775,10 +782,16 @@ class ScriptToolBroker:
                     "message": sanitize_failure_text(failure_text(exc)),
                     "retryable": False,
                 },
+                metadata=metadata or None,
             )
         except BaseException as exc:
             if execution_started:
-                return await self._publish_async(call, state=ScriptCallState.INDETERMINATE, error=_INDETERMINATE_ERROR)
+                return await self._publish_async(
+                    call,
+                    state=ScriptCallState.INDETERMINATE,
+                    error=_INDETERMINATE_ERROR,
+                    metadata=metadata or None,
+                )
             return await self._publish_async(
                 call,
                 state=ScriptCallState.FAILED,

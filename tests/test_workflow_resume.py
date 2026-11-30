@@ -929,3 +929,33 @@ async def test_cached_node_restamps_phase_on_reuse_without_invalidating_result(s
     assert (reused.cached, reused.result, stack.counting_tool.lines) == (True, "appended", ["a"])
     assert node is not None
     assert (node.phase, node.generation) == ("New", 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["foreach", "parallel", "shell"])
+async def test_cached_label_changes_without_rerunning(stack: WorkflowStack, operation: str) -> None:
+    """Adding or changing display-only names keeps the cached node and its subsequent calls."""
+    if operation == "shell":
+        kind, args = "tool", tool_args("shell", "run_shell_command", args="echo sample")
+        meta: dict[str, object] = {"label": "Old"}
+    else:
+        kind, args = "group", {"op": operation}
+        meta = {"members": ["sample"]}
+        if operation == "parallel":
+            meta["label"] = "Old"
+    result = await stack.result("@0", kind, args, meta)
+    before = _node(stack, "@0")
+    assert before.label == meta.get("label", operation)
+    await stack.result("@1", "tool", _A)
+    await _resume(stack)
+
+    reused = await stack.submit("@0", kind, args, {**meta, "label": "Updated"})
+    saved = _node(stack, "@0")
+    assert (reused.cached, reused.result, saved.label) == (True, result, "Updated")
+    assert (saved.handle, saved.generation, saved.digest) == (before.handle, before.generation, before.digest)
+    assert (await stack.submit("@1", "tool", _A)).cached
+
+    await _resume(stack)
+    meta.pop("label", None)
+    assert (await stack.submit("@0", kind, args, meta)).cached
+    assert _node(stack, "@0").label == "Updated"

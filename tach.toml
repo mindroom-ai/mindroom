@@ -6521,7 +6521,12 @@ visibility = [
 
 [[modules]]
 path = "mindroom.constants"
-depends_on = ["mindroom.atomic_file", "mindroom.providers.names", "mindroom.runtime_env_policy"]
+depends_on = [
+    "mindroom.atomic_file",
+    "mindroom.matrix.event_types",
+    "mindroom.providers.names",
+    "mindroom.runtime_env_policy",
+]
 
 [[modules]]
 path = "mindroom.matrix_identifiers"

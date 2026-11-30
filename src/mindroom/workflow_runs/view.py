@@ -77,6 +77,7 @@ def _card_content(run: WorkflowRun, meta: dict[str, Any], phases: list[str]) -> 
         error = redact_sensitive_text(run.error.strip().rpartition("\n")[2], max_length=_ERROR_CHARS)
     return {
         "run": run.run_id,
+        "agent": run.agent_name,
         "job_id": run.job_id,
         "requester": run.owner_user_id,
         **{name: meta[name] for name in ("title", "status", "counts", "usage")},

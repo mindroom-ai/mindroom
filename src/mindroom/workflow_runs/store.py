@@ -37,6 +37,7 @@ _BUSY_TIMEOUT_SECONDS = 10
 # The first SQLite release with a built-in ``octet_length``.
 _OCTET_LENGTH_VERSION = (3, 43, 0)
 _MAX_INLINE_RESULT_BYTES = 8 * 1024 * 1024
+_MAX_LIGHT_MEMBERS_BYTES = 512 * 1024
 _RESULT_PREVIEW_BYTES = 64 * 1024
 _MAX_PREVIEW_JSON_BYTES = 16 * 1024
 _PREVIEW_CHARS = 200
@@ -365,7 +366,7 @@ class WorkflowRunStore:
         """Return a run's nodes in the order they were first submitted.
 
         A *light* node is what a view of the run shows: its request holds only the operation of a group, and it has
-        neither its result nor its members, each of which can be megabytes.
+        no result. Only groups retain members, and only when their member list is small enough for a light read.
         """
         where = "run_id = ?" if include_stale else "run_id = ? AND stale = 0"
         return self._select_nodes(where, (run_id,), _LIGHT_COLUMNS if light else "*")
@@ -402,11 +403,13 @@ class WorkflowRunStore:
         state: WorkflowNodeState,
         result: object | None = None,
         error: dict[str, object] | None = None,
+        links: Mapping[str, str] | None = None,
         dirty_after: bool = False,
     ) -> bool:
         """Record how *generation* of a node ended, for the holder of *epoch*; false when it moved on or has an outcome.
 
         An unsettled node takes any end, and an `indeterminate` one takes the proven outcome of a late receipt.
+        Nonempty *links* augment the saved links, taking precedence on shared keys.
         """
         if state not in _ENDED_NODE_STATES:
             msg = f"A node settles into an ended state, not {state}."
@@ -426,10 +429,20 @@ class WorkflowRunStore:
             connection.execute(
                 """
                 UPDATE workflow_nodes
-                SET state = ?, result_json = ?, result_file = ?, error_json = ?, ended_at = ?, waiting_on = NULL
+                SET state = ?, result_json = ?, result_file = ?, error_json = ?, ended_at = ?, waiting_on = NULL,
+                    links_json = coalesce(json_patch(links_json, ?), links_json)
                 WHERE run_id = ? AND key = ?
                 """,
-                (state, _dumps(stored), result_file, _dumps(error), utc_timestamp(), run_id, key),
+                (
+                    state,
+                    _dumps(stored),
+                    result_file,
+                    _dumps(error),
+                    utc_timestamp(),
+                    _dumps(dict(links)) if links else None,
+                    run_id,
+                    key,
+                ),
             )
             _count_progress(connection, run_id, state)
             if dirty_after:
@@ -1083,11 +1096,18 @@ def _select_run_worker(connection: sqlite3.Connection, run_id: str, worker_name:
     return None if row is None else WorkflowRunWorker(*row)
 
 
-# What a light read takes in place of the columns that can be megabytes: of a request, the operation of a group.
+# A light read keeps only the group's operation and a bounded member list from potentially large inputs/results.
+_MEMBERS_BYTES = (
+    "octet_length(members_json)"
+    if sqlite3.sqlite_version_info >= _OCTET_LENGTH_VERSION
+    else "length(CAST(members_json AS BLOB))"
+)
 _LIGHT = {
     "request_json": "json_object('op', json_extract(request_json, '$.op'))",
     "result_json": "'null'",
-    "members_json": "'null'",
+    "members_json": (
+        f"CASE WHEN kind = 'group' AND {_MEMBERS_BYTES} <= {_MAX_LIGHT_MEMBERS_BYTES} THEN members_json ELSE 'null' END"
+    ),
 }
 _LIGHT_COLUMNS = ", ".join(
     f"{_LIGHT[column]} AS {column}" if column in _LIGHT else column
