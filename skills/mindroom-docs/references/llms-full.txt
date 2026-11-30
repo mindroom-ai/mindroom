@@ -9985,7 +9985,8 @@ Bare `python3` does not pre-import the helpers and may not have the SDK installe
 `tool()` returns the tool's raw JSON-compatible value to Python, not the formatted preview from `mindroom-agent tools call` or a result inserted into the model's context.
 A tool that returns a string still gives Python a string, even if it contains JSON.
 Only the shell window that requested a raw result can read it.
-A referenced result counts against the [live-turn size limit](#limits-approvals-and-security) until Python reads and acknowledges it or the shell window closes.
+Raw results count against the [live-turn size limit](#limits-approvals-and-security) until the shell window closes.
+For results delivered by reference, Python releases that space earlier by acknowledging the result after decoding it.
 
 When tool traces are shown in a streamed reply, each CLI tool call gets its own entry.
 For a tool that returns media, Python receives `{"content": ..., "attachments": [...]}` with attachment references rather than media bytes.

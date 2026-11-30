@@ -330,6 +330,7 @@ visibility = [
 from = ["mindroom.agent_cli.json_io"]
 expose = [
     "MAX_ENVELOPE_BYTES",
+    "MAX_LONG_POLL_SECONDS",
     "MAX_RAW_RESULT_BYTES",
     "canonical_json",
     "read_json",

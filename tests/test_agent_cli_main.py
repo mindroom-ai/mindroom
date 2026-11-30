@@ -8,7 +8,6 @@ import linecache
 import subprocess
 import sys
 from email.message import Message
-from http import HTTPStatus
 from io import BytesIO, StringIO, TextIOWrapper
 from urllib.error import HTTPError
 
@@ -19,7 +18,7 @@ from mindroom.agent_cli.main import main, parse_arguments, read_call_arguments
 from mindroom.script_runs.launch_contract import RUN_ID_ENV, digest_arguments
 from mindroom.script_runs.transport import ScriptGatewayTransport
 from mindroom.shell.output import format_shell_completion
-from tests.workers_run_frames import command_frames
+from tests.workers_run_frames import FakeHTTPResponse, command_frames
 
 
 def test_call_accepts_json_object() -> None:
@@ -726,27 +725,19 @@ def _unreachable_worker_client(
     url = "http://primary:8765"
     lines = [json.dumps(frame).encode() + b"\n" for frame in command_frames(b"shard ok\n")]
 
-    class Response(BytesIO):
-        status = HTTPStatus.OK
-        length = None
-
-        def isclosed(self) -> bool:
-            return self.closed
-
-    class Broken(Response):
+    class Broken(FakeHTTPResponse):
         def readline(self, size: int | None = -1) -> bytes:
             line = super().readline(size)
             if not line:
                 raise TimeoutError
             return line
 
-    def exchange(_client, _connection, route: str, data: bytes | None, *, timeout: float, reused: bool) -> Response:
-        assert not reused
+    def exchange(_client, _connection, route: str, data: bytes | None, *, timeout: float) -> FakeHTTPResponse:
         if data is not None:
             submissions.append(json.loads(data))
             if fail_submission:
                 raise TimeoutError
-            return Response(b'{"status":"running"}')
+            return FakeHTTPResponse(b'{"status":"running"}')
         assert route == f"/api/agent-cli/calls/{submissions[0]['call_id']}/stream"
         reads.append(clock.now)
         if failed_reads is None or len(reads) <= failed_reads:
@@ -754,7 +745,7 @@ def _unreachable_worker_client(
             if frames_before_failure:
                 return Broken(b"".join(lines[:frames_before_failure]))
             raise TimeoutError
-        return Response(b"".join(lines))
+        return FakeHTTPResponse(b"".join(lines))
 
     monkeypatch.setenv("MINDROOM_AGENT_CLI_URL", url)
     monkeypatch.setenv("MINDROOM_AGENT_CLI_TOKEN", "private-capability")

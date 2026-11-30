@@ -18,7 +18,6 @@ import termios
 import threading
 import time
 from contextlib import ExitStack, contextmanager, suppress
-from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO, TextIOWrapper
 from typing import TYPE_CHECKING, cast
@@ -46,7 +45,7 @@ from mindroom.workers.models import WorkerReadyProgress
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, live_turn_tools_for_test
 from tests.minimal_agent_fixtures import capture_bash_batch
 from tests.test_agent_tool_calls import _catalog, _function, _toolkit
-from tests.workers_run_frames import command_frames
+from tests.workers_run_frames import FakeHTTPResponse, command_frames
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -851,20 +850,12 @@ def test_cli_workers_run_splits_exit_255_unknown_from_exit_125_not_run(
 
     submissions: list[dict[str, object]] = []
 
-    class Response(BytesIO):
-        status = HTTPStatus.OK
-        length = None
-
-        def isclosed(self) -> bool:
-            return self.closed
-
-    def exchange(_client, _connection, route: str, data: bytes | None, *, timeout: float, reused: bool) -> Response:
-        assert not reused
+    def exchange(_client, _connection, route: str, data: bytes | None, *, timeout: float) -> FakeHTTPResponse:
         if data is None:
             raise TimeoutError
         assert route == "/api/agent-cli/operations"
         submissions.append(json.loads(data))
-        return Response(b'{"status":"running"}')
+        return FakeHTTPResponse(b'{"status":"running"}')
 
     monkeypatch.setattr("mindroom.agent_cli.main.AgentCliClient", AgentCliClient)
     monkeypatch.setenv("MINDROOM_AGENT_CLI_URL", "http://primary:8765")

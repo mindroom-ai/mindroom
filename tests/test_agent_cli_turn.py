@@ -2520,28 +2520,30 @@ async def test_tool_submission_waits_for_terminal_receipt_without_resubmitting(t
                 headers=headers,
             ) as client,
         ):
-            fast = {**request, "call_id": str(uuid4()), "arguments": {"block": False}}
-            response = await client.post("/api/agent-cli/operations", json=fast)
-            response.raise_for_status()
-            assert (response.json()["status"], response.json()["outcome"]) == ("completed", "done")
+            try:
+                fast = {**request, "call_id": str(uuid4()), "arguments": {"block": False}}
+                response = await client.post("/api/agent-cli/operations", json=fast)
+                response.raise_for_status()
+                assert (response.json()["status"], response.json()["outcome"]) == ("completed", "done")
 
-            slow = {**request, "call_id": str(uuid4()), "arguments": {"block": True}, "wait": 0.01}
-            response = await client.post("/api/agent-cli/operations", json=slow)
-            response.raise_for_status()
-            assert response.json()["status"] == "running"
-            with pytest.raises(CliCallConflictError):
-                await owner.operation(parse_operation({**slow, "arguments": {"block": False}}), window="batch")
-            async with asyncio.TaskGroup() as group:
-                retry = group.create_task(owner.operation(parse_operation({**slow, "wait": 1}), window="batch"))
-                await asyncio.sleep(0)  # Let the second submit enter its wait before the tool settles.
-                assert not retry.done()
-                # The in-flight POST uses the one waiter, so GET returns immediately without waiting.
-                async with asyncio.timeout(0.1):
-                    assert (await owner.get_call(slow["call_id"], wait=1, window="batch"))["status"] == "running"
+                slow = {**request, "call_id": str(uuid4()), "arguments": {"block": True}, "wait": 0.01}
+                response = await client.post("/api/agent-cli/operations", json=slow)
+                response.raise_for_status()
+                assert response.json()["status"] == "running"
+                with pytest.raises(CliCallConflictError):
+                    await owner.operation(parse_operation({**slow, "arguments": {"block": False}}), window="batch")
+                async with asyncio.TaskGroup() as group:
+                    retry = group.create_task(owner.operation(parse_operation({**slow, "wait": 1}), window="batch"))
+                    await asyncio.sleep(0)  # Let the second submit enter its wait before the tool settles.
+                    assert not retry.done()
+                    # The in-flight POST uses the one waiter, so GET returns immediately without waiting.
+                    async with asyncio.timeout(0.1):
+                        assert (await owner.get_call(slow["call_id"], wait=1, window="batch"))["status"] == "running"
+                    release.set()
+                assert retry.result()["status"] == "completed"
+            finally:
                 release.set()
-            assert retry.result()["status"] == "completed"
     finally:
-        release.set()
         await owner.close()
     assert executions == [False, True]
 

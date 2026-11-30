@@ -4,12 +4,24 @@ from __future__ import annotations
 
 import base64
 import io
+from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Buffer
 
-__all__ = ["FakeStream", "command_frames"]
+__all__ = ["FakeHTTPResponse", "FakeStream", "command_frames"]
+
+
+class FakeHTTPResponse(io.BytesIO):
+    """An HTTP 200 body for tests that substitute the CLI's transport exchange."""
+
+    status = HTTPStatus.OK
+    length = None
+
+    def isclosed(self) -> bool:
+        """Whether the response's stream was closed."""
+        return self.closed
 
 
 class _Recorded(io.BytesIO):

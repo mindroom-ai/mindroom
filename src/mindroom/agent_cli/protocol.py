@@ -16,6 +16,7 @@ from pydantic import (
     model_validator,
 )
 
+from mindroom.agent_cli.json_io import MAX_LONG_POLL_SECONDS
 from mindroom.agent_cli.json_io import canonical_json as _canonical_json
 from mindroom.config.tool_aliases import canonical_tool_name
 
@@ -73,7 +74,7 @@ class ToolCallOperation(_Operation):
     stream: bool = False
     # Return the structured value to the owning command window, by reference if too large for the receipt.
     raw_result: bool = False
-    wait: float | None = Field(default=None, ge=0, le=25, allow_inf_nan=False)
+    wait: float | None = Field(default=None, ge=0, le=MAX_LONG_POLL_SECONDS, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def _validate_result_mode(self) -> ToolCallOperation:
@@ -81,6 +82,11 @@ class ToolCallOperation(_Operation):
             msg = "Raw results cannot be used with streaming"
             raise ValueError(msg)
         return self
+
+    @property
+    def submit_wait(self) -> float:
+        """Long-poll only for calls that do not stream their output."""
+        return 0.0 if self.stream else (self.wait or 0.0)
 
     @property
     def canonical_arguments_json(self) -> str:

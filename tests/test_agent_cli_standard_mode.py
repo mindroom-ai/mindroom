@@ -63,7 +63,7 @@ def _helper_runtime(
         tools=["shell", "calculator"],
         memory_backend=memory_backend,
     )
-    runtime = replace(runtime, orchestrator=SimpleNamespace(agent_cli_registry=registry))
+    runtime = replace(runtime, orchestrator=SimpleNamespace(agent_cli_registry=registry, budgets=None))
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
     return runtime
 
@@ -517,10 +517,7 @@ async def test_subagent_shell_gets_its_own_cli_and_closes_with_its_run(
     cancel: bool,
 ) -> None:
     """The child calls a tool under its own grant, which cannot outlive the parent."""
-    runtime = replace(
-        _helper_runtime(tmp_path, running_api),
-        orchestrator=SimpleNamespace(agent_cli_registry=running_api, budgets=None),
-    )
+    runtime = _helper_runtime(tmp_path, running_api)
     runtime.config.agents["helper"].delegate_to = ["code"]
     runtime.config.agents["code"] = AgentConfig(display_name="Code", tools=["shell", "calculator"])
     with_responder_access(runtime.config, "code", users=[runtime.requester_id])
@@ -587,10 +584,7 @@ async def test_minimal_subagent_can_delegate_to_a_standard_grandchild_with_its_o
     running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
 ) -> None:
     """The minimal child delegates directly, not through native approval, and the grandchild still gets a grant."""
-    runtime = replace(
-        _helper_runtime(tmp_path, running_api),
-        orchestrator=SimpleNamespace(agent_cli_registry=running_api, budgets=None),
-    )
+    runtime = _helper_runtime(tmp_path, running_api)
     runtime.config.agents["helper"].tools = ["shell"]
     runtime.config.agents["helper"].delegate_to = ["middle"]
     runtime.config.agents["middle"] = AgentConfig(display_name="Middle", tools=["shell"], delegate_to=["code"])
@@ -636,8 +630,6 @@ async def test_cli_calls_share_state_with_the_run_a_subagent_result_continues(
 ) -> None:
     """After a subagent returns, CLI calls from the continued run's shell share that run's state with its native calls."""
     runtime = _helper_runtime(tmp_path, running_api)
-    # Delegation reads the managed runtime's spend monitor, which this harness leaves out.
-    runtime = replace(runtime, orchestrator=SimpleNamespace(agent_cli_registry=running_api, budgets=None))
     runtime.config.agents["helper"].delegate_to = ["code"]
     runtime.config.agents["code"] = AgentConfig(display_name="Code")
     with_responder_access(runtime.config, "code", users=[runtime.requester_id])

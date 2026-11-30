@@ -8,6 +8,7 @@ import math
 from mindroom.json_utils import object_with_unique_keys
 
 MAX_ENVELOPE_BYTES = 64 * 1024
+MAX_LONG_POLL_SECONDS = 25
 MAX_RAW_RESULT_BYTES = 8 * 1024 * 1024
 
 

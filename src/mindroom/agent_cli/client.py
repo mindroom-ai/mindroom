@@ -13,7 +13,13 @@ from urllib.parse import urlsplit
 from uuid import UUID
 from weakref import finalize
 
-from mindroom.agent_cli.json_io import MAX_ENVELOPE_BYTES, MAX_RAW_RESULT_BYTES, canonical_json, read_json
+from mindroom.agent_cli.json_io import (
+    MAX_ENVELOPE_BYTES,
+    MAX_LONG_POLL_SECONDS,
+    MAX_RAW_RESULT_BYTES,
+    canonical_json,
+    read_json,
+)
 from mindroom.agent_cli.shell_contract import (
     AGENT_CLI_TOKEN_ENV,
     AGENT_CLI_URL_ENV,
@@ -26,7 +32,6 @@ if TYPE_CHECKING:
     from http.client import HTTPResponse
 
 _HTTP_TIMEOUT_SECONDS = 30
-_MAX_LONG_POLL_SECONDS = 25
 _CANCEL_TIMEOUT_SECONDS = 8
 
 
@@ -110,9 +115,9 @@ class AgentCliClient:
         # At process exit the daemon forwarding stdin can still be using its socket.
         finalize(self, _close_connections, self._stdin, self._idle).atexit = False
 
-    def operation(self, payload: dict[str, object]) -> dict[str, object]:
+    def operation(self, payload: dict[str, object], *, timeout: float = _HTTP_TIMEOUT_SECONDS) -> dict[str, object]:
         """Submit an operation; any stale-socket retry sends the identical payload and call ID."""
-        return self._request("/api/agent-cli/operations", canonical_json(payload).encode("utf-8"))
+        return self._request("/api/agent-cli/operations", canonical_json(payload).encode("utf-8"), timeout=timeout)
 
     def receipt(
         self,
@@ -126,7 +131,7 @@ class AgentCliClient:
         route = f"/api/agent-cli/calls/{UUID(call_id)}"
         params: list[str] = []
         if wait is not None and wait > 0:
-            params.append(f"wait={min(wait, _MAX_LONG_POLL_SECONDS):g}")
+            params.append(f"wait={min(wait, MAX_LONG_POLL_SECONDS):g}")
         if after_progress is not None and after_progress >= 0:
             params.append(f"after_progress={after_progress}")
         if params:
@@ -139,9 +144,11 @@ class AgentCliClient:
         with self._response(f"/api/agent-cli/calls/{call_id}/result", timeout=timeout) as response:
             payload = _read_bounded(response, MAX_RAW_RESULT_BYTES)
         result = read_json(payload, max_bytes=MAX_RAW_RESULT_BYTES)
-        ack = canonical_json({"operation": "calls.result.ack", "call_id": call_id}).encode()
         with suppress(AgentCliUnavailableError, ValueError):
-            self._request("/api/agent-cli/operations", ack, timeout=min(timeout, _CANCEL_TIMEOUT_SECONDS))
+            self.operation(
+                {"operation": "calls.result.ack", "call_id": call_id},
+                timeout=min(timeout, _CANCEL_TIMEOUT_SECONDS),
+            )
         return result
 
     def cancel(self, call_id: str, *, timeout: float = _CANCEL_TIMEOUT_SECONDS) -> dict[str, object]:
@@ -160,7 +167,7 @@ class AgentCliClient:
             # The chunks share a connection; one the server closed is opened again when this chunk is sent again.
             self._stdin.request("POST", route, body, self._headers())
             response = self._stdin.getresponse()
-            payload = response.read(MAX_ENVELOPE_BYTES + 1)
+            payload = _read_bounded(response, MAX_ENVELOPE_BYTES)
         except (OSError, HTTPException) as exc:
             self._stdin.close()
             msg = f"Agent CLI transport outcome is unknown; check that this shell can reach {self._url}"
@@ -209,7 +216,7 @@ class AgentCliClient:
         connection = idle or self._connection_type(self._netloc, timeout=timeout)
         failure: ValueError | None = None
         try:
-            response = self._exchange(connection, route, data, timeout=timeout, reused=idle is not None)
+            response = self._exchange(connection, route, data, timeout=timeout)
             with response:
                 if response.status in {400, 409, 413, 422}:
                     failure = _rejection(response)
@@ -235,27 +242,28 @@ class AgentCliClient:
         if failure is not None:
             raise failure
 
-    def _exchange(
-        self,
-        connection: HTTPConnection,
-        route: str,
-        data: bytes | None,
-        *,
-        timeout: float,
-        reused: bool,
-    ) -> HTTPResponse:
+    def _exchange(self, connection: HTTPConnection, route: str, data: bytes | None, *, timeout: float) -> HTTPResponse:
         connection.timeout = timeout
-        if connection.sock is not None:
-            connection.sock.settimeout(timeout)
+        sock = connection.sock
+        if sock is not None:
+            sock.settimeout(timeout)
         method = "GET" if data is None else "POST"
         headers = self._headers()
-        try:
-            connection.request(method, route, data, headers)
-            return connection.getresponse()
-        except (RemoteDisconnected, BrokenPipeError, ConnectionResetError):
-            # Pooled routes are read-only or idempotent, including tools.call with its caller-generated ID.
-            if not reused:
-                raise
-            connection.close()
-        connection.request(method, route, data, headers)
-        return connection.getresponse()
+        replayed = False
+        while True:
+            try:
+                connection.request(method, route, data, headers)
+                response = connection.getresponse()
+            except (RemoteDisconnected, BrokenPipeError, ConnectionResetError):
+                # Pooled routes are read-only or idempotent, including tools.call with its caller-generated ID.
+                if replayed or sock is None:
+                    raise
+                replayed = True
+                connection.close()
+            else:
+                break
+        if replayed and method == "POST" and response.status == HTTPStatus.UNAUTHORIZED:
+            response.close()
+            msg = "Agent CLI transport outcome is unknown; authority was lost when retrying the request"
+            raise AgentCliUnavailableError(msg)
+        return response

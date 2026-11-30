@@ -16,7 +16,13 @@ from mindroom.agent_cli.approval import CliApprovalCall
 from mindroom.agent_cli.checkpoint import BatchCheckpoint
 from mindroom.agent_cli.delegation import advance_cli_delegation, approval_calls_for_cli_pause
 from mindroom.agent_cli.events import emit_cli_run_event, emit_cli_tool_event
-from mindroom.agent_cli.json_io import MAX_ENVELOPE_BYTES, MAX_RAW_RESULT_BYTES, canonical_json, read_json
+from mindroom.agent_cli.json_io import (
+    MAX_ENVELOPE_BYTES,
+    MAX_LONG_POLL_SECONDS,
+    MAX_RAW_RESULT_BYTES,
+    canonical_json,
+    read_json,
+)
 from mindroom.agent_cli.projection import (
     project_cli_result,
     project_tool_search,
@@ -87,7 +93,6 @@ if TYPE_CHECKING:
 _MAX_CALL_RECEIPTS = 1024
 _MAX_TURN_RAW_RESULT_BYTES = 32 * 1024 * 1024
 _MAX_ACTIVE_OPERATIONS = 64
-_MAX_LONG_POLL_SECONDS = 25.0
 _MAX_LONG_POLL_WAITERS = 64
 _CANCEL_SETTLE_TIMEOUT_SECONDS = 5.0
 _MAX_PROGRESS_LENGTH = 256
@@ -240,14 +245,12 @@ class LiveTurnTools(TurnToolBridge):
         self._delegation = asyncio.Lock()
         self._admission = asyncio.Lock()
         self._calls: dict[str, _Call] = {}
-        self._raw_size = 0
         self._long_poll_waiters = 0
         self._schema_documents: dict[ToolKey, str] = {}
         # Each admitted task belongs to the Bash window whose command made the call.
         self._active: dict[asyncio.Task[None], str] = {}
         # Open Bash windows, which may overlap, and the context their admitted calls run in.
         self._windows: dict[str, Context] = {}
-        self._closed = False
         self._binding_retired = False
         # Retired attempt catalogs that open shell windows still call through, closed with this owner.
         self._retired_catalogs: list[PreparedAgentToolCatalog] = []
@@ -274,7 +277,7 @@ class LiveTurnTools(TurnToolBridge):
             call.notify()
 
     def _check_live(self) -> None:
-        if self._closed or self._revoked:
+        if self._revoked:
             msg = "Agent CLI authority is unavailable"
             raise CliAuthenticationError(msg)
 
@@ -306,14 +309,14 @@ class LiveTurnTools(TurnToolBridge):
         if isinstance(operation, ContextReadOperation):
             return self._read_context(operation)
         if operation.operation == "calls.result.ack":
-            self._ack_result(str(operation.call_id), window)
+            call = self._owned_call(str(operation.call_id), window, usable=lambda entry: entry.receipt.result_ref)
+            self._release_raw_result(call)
             return {"acknowledged": True}
         if isinstance(operation, ToolCallOperation):
             async with self._admission:
                 self._check_live()
                 call = self._submit_call(operation, window)
-            wait = 0.0 if operation.stream else operation.wait or 0.0
-            return await self._poll_receipt(call, wait, window)
+            return await self._poll_receipt(call, operation.submit_wait, window)
         async with self._admission:
             self._check_live()
             window = self._require_bash_window(window)
@@ -371,7 +374,7 @@ class LiveTurnTools(TurnToolBridge):
             # run on.
             loop.call_later(_STREAM_ATTACH_SECONDS, lambda: call.read or self._request_cancel(call))
         self._calls[call_id] = call
-        self._admit(_Queued(operation.model_copy(deep=True)), window)
+        self._admit(_Queued(operation), window)
         return call
 
     def _require_bash_window(self, window: str | None) -> str:
@@ -421,7 +424,7 @@ class LiveTurnTools(TurnToolBridge):
     async def _wait_for_call(self, call: _Call, wait_seconds: float, *, keep_waiting: Callable[[], bool]) -> None:
         with suppress(TimeoutError):
             async with asyncio.timeout(wait_seconds):
-                while not self._closed and not self._revoked and keep_waiting():
+                while not self._revoked and keep_waiting():
                     await call.changed.wait()
 
     async def get_call(
@@ -433,14 +436,9 @@ class LiveTurnTools(TurnToolBridge):
         window: str | None = None,
     ) -> dict[str, object]:
         """Receipt reads do not acquire the mutation or window locks or consume active capacity."""
-        self._check_live()
-        call = self._calls.get(call_id)
-        if call is None:
-            msg = "Agent CLI authority is unavailable"
-            raise CliAuthenticationError(msg)
-        self._check_result_window(call, window)
+        call = self._owned_call(call_id, window)
         seen = call.receipt.progress_revision if after_progress is None else after_progress
-        return await self._poll_receipt(call, min(max(wait, 0.0), _MAX_LONG_POLL_SECONDS), window, seen)
+        return await self._poll_receipt(call, min(max(wait, 0.0), MAX_LONG_POLL_SECONDS), window, seen)
 
     async def _poll_receipt(
         self,
@@ -471,38 +469,29 @@ class LiveTurnTools(TurnToolBridge):
             msg = "Agent CLI authority is unavailable"
             raise CliAuthenticationError(msg)
 
-    def get_call_result(self, call_id: str, *, window: str | None) -> bytes:
-        """Return the buffered result only to its still-open command window."""
+    def _owned_call(self, call_id: str, window: str | None, *, usable: Callable[[_Call], bool] = bool) -> _Call:
         self._check_live()
         call = self._calls.get(call_id)
-        if call is not None:
-            self._check_result_window(call, window)
-            if call.raw_bytes is not None:
-                return call.raw_bytes
-        msg = "Agent CLI authority is unavailable"
-        raise CliAuthenticationError(msg)
+        if call is None or not usable(call):
+            msg = "Agent CLI authority is unavailable"
+            raise CliAuthenticationError(msg)
+        self._check_result_window(call, window)
+        return call
 
-    def _release_raw_result(self, call: _Call) -> None:
-        self._raw_size -= call.raw_size
+    def get_call_result(self, call_id: str, *, window: str | None) -> bytes:
+        """Return the buffered result only to its still-open command window."""
+        call = self._owned_call(call_id, window, usable=lambda entry: entry.raw_bytes is not None)
+        assert call.raw_bytes is not None
+        return call.raw_bytes
+
+    @staticmethod
+    def _release_raw_result(call: _Call) -> None:
         call.raw_size = 0
         call.raw_bytes = None
 
-    def _ack_result(self, call_id: str, window: str | None) -> None:
-        call = self._calls.get(call_id)
-        if call is None or not call.receipt.result_ref:
-            msg = "Agent CLI authority is unavailable"
-            raise CliAuthenticationError(msg)
-        self._check_result_window(call, window)
-        self._release_raw_result(call)
-
     async def cancel_call(self, call_id: str, *, window: str | None = None) -> dict[str, object]:
         """Idempotently cancel one owned call without cancelling siblings or needing capacity."""
-        self._check_live()
-        call = self._calls.get(call_id)
-        if call is None:
-            msg = "Agent CLI authority is unavailable"
-            raise CliAuthenticationError(msg)
-        self._check_result_window(call, window)
+        call = self._owned_call(call_id, window)
         self._request_cancel(call)
         # Only the first cancel request waits for the task to end, so repeats hold no waiters.
         waits, call.cancel_awaited = not call.cancel_awaited, True
@@ -549,11 +538,8 @@ class LiveTurnTools(TurnToolBridge):
         return "stopped" if call.stream is not None and call.stream.stopped else None
 
     def _streamed_call(self, call_id: str) -> tuple[_Call, CallOutputStream]:
-        self._check_live()
-        call = self._calls.get(call_id)
-        if call is None or call.stream is None:
-            msg = "Agent CLI authority is unavailable"
-            raise CliAuthenticationError(msg)
+        call = self._owned_call(call_id, None, usable=lambda entry: entry.stream is not None)
+        assert call.stream is not None
         return call, call.stream
 
     def stream_call(self, call_id: str) -> AsyncGenerator[dict[str, object]]:
@@ -576,7 +562,7 @@ class LiveTurnTools(TurnToolBridge):
         call.read = True
         revision = 0
         try:
-            while not self._closed and not self._revoked:
+            while not self._revoked:
                 receipt = call.receipt
                 if receipt.progress is not None and receipt.progress_revision > revision:
                     revision = receipt.progress_revision
@@ -1193,7 +1179,7 @@ class LiveTurnTools(TurnToolBridge):
                         call_id=call_id,
                     )
                 ]
-                data = call.receipt.model_dump() | {
+                data = call.receipt.model_dump(mode="json") | {
                     "status": status,
                     "error_kind": "named_worker_refusal" if refused and status == "failed" else None,
                     "cancel_outcome": self._cancel_outcome(call, never_ran=cancelled_never_ran or not started)
@@ -1202,7 +1188,7 @@ class LiveTurnTools(TurnToolBridge):
                     "attachments": attachments,
                 }
                 if operation.raw_result and status == "completed":
-                    call.receipt = self._raw_receipt(call, call_id, window, data, result)
+                    call.receipt = self._raw_receipt(call, window, data, result)
                 else:
                     data["outcome"] = (
                         str(result)[:2048]
@@ -1226,14 +1212,7 @@ class LiveTurnTools(TurnToolBridge):
                     call.stream.frames.shutdown()
                 call.notify()
 
-    def _raw_receipt(
-        self,
-        call: _Call,
-        call_id: str,
-        window: str,
-        data: dict[str, object],
-        value: object,
-    ) -> ToolCallReceipt:
+    def _raw_receipt(self, call: _Call, window: str, data: dict[str, object], value: object) -> ToolCallReceipt:
         if window not in self._windows:
             error = "Command window closed before the tool result was delivered"
         else:
@@ -1245,17 +1224,14 @@ class LiveTurnTools(TurnToolBridge):
             else:
                 if len(raw) > MAX_RAW_RESULT_BYTES:
                     error = f"Tool result exceeded the {MAX_RAW_RESULT_BYTES:,}-byte per-call limit"
-                elif len(raw) + self._raw_size > _MAX_TURN_RAW_RESULT_BYTES:
+                elif len(raw) + sum(entry.raw_size for entry in self._calls.values()) > _MAX_TURN_RAW_RESULT_BYTES:
                     error = f"Tool result exceeded the {_MAX_TURN_RAW_RESULT_BYTES:,}-byte live turn limit"
                 else:
-                    inline = (
-                        len(canonical_json({**data, "call_id": call_id}).encode()) + len(raw) <= MAX_ENVELOPE_BYTES // 2
-                    )
+                    inline = len(canonical_json(data).encode()) + len(raw) <= MAX_ENVELOPE_BYTES // 2
                     receipt = ToolCallReceipt.model_validate(
                         data | {"outcome": read_json(raw) if inline else None, "result_ref": not inline},
                     )
                     call.raw_size = len(raw)
-                    self._raw_size += call.raw_size
                     call.raw_bytes = None if inline else raw
                     return receipt
         return ToolCallReceipt.model_validate(
@@ -1303,7 +1279,6 @@ class LiveTurnTools(TurnToolBridge):
         """Revoke first, preserve cancellation reason, then settle all owned work."""
         if self._close_task is None:
             self.revoke()
-            self._closed = True
             self.close_for_shutdown = self._is_shutdown()
             self._close_task = asyncio.create_task(self._close(), name="agent-cli-turn-close")
         await wait_for_future_until_complete(self._close_task)
@@ -1318,7 +1293,6 @@ class LiveTurnTools(TurnToolBridge):
             await asyncio.gather(*tasks, return_exceptions=True)
         for call in self._calls.values():
             self._release_raw_result(call)
-            call.notify()
         self._calls.clear()
         for catalog in (*self._retired_catalogs, self.catalog):
             await catalog.close()

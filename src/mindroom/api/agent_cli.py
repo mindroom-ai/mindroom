@@ -62,9 +62,9 @@ def _response(payload: dict[str, object]) -> Response:
     return Response(canonical_json(payload), media_type="application/json")
 
 
-def _waited_response(request: Request, receipt: dict[str, object]) -> Response:
+def _waited_response(request: Request, receipt: dict[str, object], *, failure_status: int = 401) -> Response:
     """Answer a request that may have waited only if its bearer still holds: it can expire or be revoked meanwhile."""
-    _owner(request)
+    _owner(request, failure_status=failure_status)
     return _response(receipt)
 
 
@@ -85,11 +85,11 @@ async def submit_operation(request: Request) -> Response:
     waits = False
     try:
         operation = parse_operation(read_json(body))
-        waits = operation.operation == "tools.call" and not operation.stream and bool(operation.wait)
+        waits = operation.operation == "tools.call" and bool(operation.submit_wait)
         result = await owner.operation(operation, window=request.headers.get(AGENT_CLI_WINDOW_HEADER))
         if waits:
             # The grant can expire during the wait. Hide the receipt without claiming the call never ran.
-            _owner(request, failure_status=503)
+            return _waited_response(request, result, failure_status=503)
         return _response(result)
     except CliAuthenticationError:
         raise HTTPException(status_code=503 if waits else 401, detail="Agent CLI authority is unavailable") from None
