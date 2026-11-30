@@ -3,22 +3,29 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING
 
-from mindroom.ai_run_metadata import prepared_context_tokens_from_metadata
 from mindroom.constants import PROMPT_CACHE_IDLE_SECONDS
 from mindroom.history.compaction import compact_scope_history, scope_usage_recorder
-from mindroom.history.replay import estimate_prompt_visible_history_tokens, estimate_summary_tokens, scope_visible_runs
+from mindroom.history.replay import estimate_summary_tokens, prompt_visible_history, scope_visible_runs
+from mindroom.history.request_messages import request_layout
 from mindroom.history.runtime import extract_last_static_tokens, scope_fork_from_warm_frame, summary_cap_for_runs
 from mindroom.history.storage import read_scope_state
 from mindroom.history.summarizer import load_summarizer
-from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION, select_cold_turn_prune_ids, tier1_min_headroom
-from mindroom.history.types import owner_scope, with_pruned_tool_outputs
-from mindroom.llm.prompt_cache import PromptCachePolicy, assess_idle_prompt_cache, prompt_activity_window
-from mindroom.llm.provider import answering_identity
-from mindroom.llm.runs import RunStatus
+from mindroom.history.tool_pruning import (
+    PRUNED_TOOL_OUTPUT_VERSION,
+    can_prune_tool_outputs,
+    select_cold_turn_prune_ids,
+    tier1_min_headroom,
+)
+from mindroom.history.types import owner_scope
+from mindroom.llm.prompt_cache import assess_idle_prompt_cache, prompt_activity_window
+from mindroom.llm.provider import ModelRequest, answering_identity
 from mindroom.model_usage import message_context_tokens
+from mindroom.native_compaction import native_checkpoint_id
 from mindroom.providers.identity import model_identity
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 
@@ -31,10 +38,14 @@ if TYPE_CHECKING:
     from mindroom.history.compaction import CompactionCommitGuard
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.types import CompactionOutcome, HistoryPreparationInputs, ResolvedHistoryExecutionPlan
-    from mindroom.llm.prompt_cache import PromptCacheState
+    from mindroom.llm.messages import Message
+    from mindroom.llm.prompt_cache import PromptCachePolicy, PromptCacheState
     from mindroom.llm.provider import ModelIdentity, ModelProvider
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.types import ConversationSession
+
+
+_PLAIN_ANSWER_FRAMING_BOUND = 128
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,7 +59,7 @@ class IdleCandidateDecision:
     history_tokens: int | None = None
     uncompacted_tokens: int | None = None
     max_summary_tokens: int | None = None
-    cache_is_cold: bool = True
+    cache_is_warm: bool = False
 
 
 def resolve_idle_compaction_threshold(
@@ -66,16 +77,10 @@ def resolve_idle_compaction_threshold(
     return min(threshold, trigger, limit)
 
 
-def resolve_idle_prompt_cache_policy(
-    config: Config,
-    model_name: str,
-    idle_config: IdleCompactionConfig,
-) -> PromptCachePolicy:
-    """Get the configured cache bounds without opening a provider, or the quiet window for an uncached route."""
+def resolve_idle_prompt_cache_policy(config: Config, model_name: str) -> PromptCachePolicy | None:
+    """Get the route's actual configured cache bounds without opening a provider."""
     model_config = config.models.get(model_name)
-    policy = configured_prompt_cache_policy(model_config) if model_config is not None else None
-    threshold = float(idle_config.idle_seconds or PROMPT_CACHE_IDLE_SECONDS)
-    return policy or PromptCachePolicy(warm_ttl_seconds=threshold, cold_ttl_seconds=threshold)
+    return configured_prompt_cache_policy(model_config) if model_config is not None else None
 
 
 def latest_assistant_touch(visible_runs: Sequence[AnyRunRecord]) -> float | None:
@@ -95,46 +100,35 @@ def assess_conversation_quietness(
     updated_at: int,
     visible_runs: Sequence[AnyRunRecord],
     *,
-    policy: PromptCachePolicy,
+    policy: PromptCachePolicy | None,
     idle_seconds_override: int | None,
     now: float,
 ) -> tuple[bool, PromptCacheState]:
     """Use the latest storage or assistant activity for quietness, keeping cache warmth distinct on cached routes."""
     touched = max(float(updated_at), latest_assistant_touch(visible_runs) or 0.0)
     cache = assess_idle_prompt_cache(policy, last_touched_at=touched, now=now)
-    return (cache.is_cold if idle_seconds_override is None else now - touched >= idle_seconds_override), cache
+    if idle_seconds_override is None and policy is not None:
+        return cache.is_cold, cache
+    return now - touched >= (idle_seconds_override or PROMPT_CACHE_IDLE_SECONDS), cache
 
 
-def _reported_context_tokens(
-    runs: Sequence[AnyRunRecord],
+def _latest_usage_anchor(
+    run: AnyRunRecord,
     identity: ModelIdentity,
     configured_provider: str | None,
-) -> int | None:
-    if not runs or (runs[-1].model, runs[-1].model_provider) != (identity.id, identity.provider):
+) -> tuple[Message, int] | None:
+    if (run.model, run.model_provider) != (identity.id, identity.provider):
         return None
-    run = runs[-1]
     last = next((msg for msg in reversed(run.messages) if msg.role == "assistant" and not msg.from_history), None)
-    if last is not None and answering_identity(last, identity) == identity:
-        reported = message_context_tokens(
-            last,
-            provider=identity.provider,
-            configured_provider=configured_provider,
-            model_id=identity.id,
-        )
-        if reported is not None:
-            return reported.tokens
-    return prepared_context_tokens_from_metadata(run.metadata)
-
-
-def reported_context_tokens_for_runs(
-    visible_runs: Sequence[AnyRunRecord],
-    *,
-    model_config: ModelConfig | None,
-) -> int | None:
-    """Read the newest run's same-model reported context or its saved pre-flight estimate."""
-    if model_config is None:
+    if last is None or answering_identity(last, identity) != identity:
         return None
-    return _reported_context_tokens(visible_runs, model_identity(model_config), model_config.provider)
+    reported = message_context_tokens(
+        last,
+        provider=identity.provider,
+        configured_provider=configured_provider,
+        model_id=identity.id,
+    )
+    return (last, reported.tokens) if reported is not None else None
 
 
 def fast_below_idle_threshold(
@@ -143,9 +137,38 @@ def fast_below_idle_threshold(
     model_config: ModelConfig | None,
     idle_threshold: int,
 ) -> bool:
-    """Reject a small latest context without initializing a provider or tokenizer."""
-    reported = reported_context_tokens_for_runs(visible_runs, model_config=model_config)
-    return reported is not None and reported < idle_threshold
+    """Reject only when usage plus a cheap upper bound on its replay suffix stays below the threshold."""
+    if not visible_runs or model_config is None:
+        return False
+    run = visible_runs[-1]
+    anchor = _latest_usage_anchor(run, model_identity(model_config), model_config.provider)
+    if anchor is None:
+        return False
+    answer, reported = anchor
+    text = answer.content
+    if answer is not run.messages[-1] or not isinstance(text, str) or len(text) >= idle_threshold - reported:
+        return False
+    if any(
+        (
+            answer.compressed_content,
+            answer.name,
+            answer.tool_calls,
+            answer.reasoning_content,
+            answer.redacted_reasoning_content,
+            answer.provider_data,
+            answer.images,
+            answer.audio,
+            answer.videos,
+            answer.files,
+            native_checkpoint_id(answer),
+        )
+    ):
+        return False
+    # An ASCII JSON string bounds even escaped text on byte-level tokenizers. Allow room for the wire's wrapper.
+    counts = answer.metrics.tokens
+    wire_bound = len(json.dumps(text, ensure_ascii=True)) + _PLAIN_ANSWER_FRAMING_BOUND
+    tail_bound = max(wire_bound, counts.output_tokens) + counts.reasoning_tokens
+    return reported + tail_bound < idle_threshold
 
 
 async def evaluate_idle_candidate(
@@ -155,34 +178,38 @@ async def evaluate_idle_candidate(
     inputs: HistoryPreparationInputs,
     model: ModelProvider,
     model_config: ModelConfig | None,
-    idle_config: IdleCompactionConfig,
-    cache_is_cold: bool,
+    idle_threshold: int,
+    cache_state: PromptCacheState,
 ) -> IdleCandidateDecision:
-    """Size the loaded candidate off the event loop and reject idle compaction with insufficient gain."""
-    plan = inputs.execution_plan
-    threshold = resolve_idle_compaction_threshold(plan, idle_config)
-    if not inputs.history_settings.idle_compaction_enabled or not idle_config.enabled:
-        reason = "disabled"
-    elif threshold is None or not plan.text_compaction_available:
-        reason = "unavailable"
-    elif any(run.status is RunStatus.paused for run in session.runs):
-        reason = "paused_run"
-    elif read_scope_state(session).force_compact_before_next_run:
-        reason = "forced_pending"
-    elif not visible_runs:
-        reason = "no_visible_runs"
-    else:
-        return await asyncio.to_thread(
-            _size_candidate,
-            session,
-            visible_runs,
-            inputs,
-            model,
-            model_config,
-            threshold,
-            cache_is_cold,
-        )
-    return IdleCandidateDecision(False, reason, cache_is_cold=cache_is_cold)
+    """Size an eligible, nonempty snapshot off the event loop and check its expected gain."""
+    return await asyncio.to_thread(
+        _size_candidate,
+        session,
+        visible_runs,
+        inputs,
+        model,
+        model_config.provider if model_config is not None else None,
+        idle_threshold,
+        cache_state,
+    )
+
+
+def _estimated_context_from_usage(
+    run: AnyRunRecord,
+    model: ModelProvider,
+    configured_provider: str | None,
+    request: ModelRequest,
+    history_tokens: int,
+) -> int | None:
+    if (anchor := _latest_usage_anchor(run, model.identity, configured_provider)) is None:
+        return None
+    answer, reported = anchor
+    for index in range(len(request.messages) - 1, -1, -1):
+        if request.messages[index].id == answer.id:
+            # As in RequestSizer, usage measures the input, not the answer and any later replayed messages.
+            tail = model.request_tokens(request, start=index) if index else history_tokens
+            return reported + tail
+    return None
 
 
 def _size_candidate(
@@ -190,17 +217,24 @@ def _size_candidate(
     runs: Sequence[AnyRunRecord],
     inputs: HistoryPreparationInputs,
     model: ModelProvider,
-    model_config: ModelConfig | None,
+    configured_provider: str | None,
     threshold: int,
-    cache_is_cold: bool,
+    cache_state: PromptCacheState,
 ) -> IdleCandidateDecision:
     settings, limit, identity = inputs.history_settings, inputs.execution_plan.limit_tokens, model.identity
-    history = estimate_prompt_visible_history_tokens(session=session, history_settings=settings, model=model)
+    replay = partial(prompt_visible_history, session, settings)
+    layout = partial(request_layout, summary=session.summary)
+    request = ModelRequest(messages=layout(history=replay()))
+    empty_tokens = model.request_tokens(ModelRequest(messages=()))
+    history = model.request_tokens(request) - empty_tokens
     uncompacted = max(0, history - estimate_summary_tokens(session, model))
-    reported = _reported_context_tokens(runs, identity, model_config.provider if model_config else None)
-    effective = reported if reported is not None else extract_last_static_tokens(runs, identity) + history
+    effective = _estimated_context_from_usage(runs[-1], model, configured_provider, request, history)
+    if effective is None:
+        # A saved pre-flight estimate may predate the entire tool loop; reuse only its non-history share.
+        effective = extract_last_static_tokens(runs, identity) + history
     cap = summary_cap_for_runs(runs, limit, identity) if limit is not None else None
     min_gain = tier1_min_headroom(threshold)
+    has_cache = model.capabilities.prompt_cache is not None
     reason = "qualifies"
     if effective < threshold:
         reason = "below_threshold"
@@ -208,16 +242,18 @@ def _size_candidate(
         reason = "below_min_gain"
     elif cap == 0:
         reason = "no_summary_budget"
-    elif cache_is_cold and settings.replays_whole_history and model.native_history_route is None:
+    elif (
+        has_cache
+        and cache_state.is_cold
+        and settings.replays_whole_history
+        and model.native_history_route is None
+        and can_prune_tool_outputs(model, request, session.runs, allowed=True)
+    ):
         pruned = read_scope_state(session).pruned_tool_output_map()
         if ids := select_cold_turn_prune_ids(runs, already_pruned=pruned):
             marks = {**dict.fromkeys(ids, PRUNED_TOOL_OUTPUT_VERSION), **pruned}
-            projected = replace(session, metadata=with_pruned_tool_outputs(session.metadata, marks))
-            projected_tokens = estimate_prompt_visible_history_tokens(
-                session=projected,
-                history_settings=settings,
-                model=model,
-            )
+            projected = replace(request, messages=layout(history=replay(pruned_tool_outputs=marks)))
+            projected_tokens = model.request_tokens(projected) - empty_tokens
             savings = max(0, history - projected_tokens)
             effective, uncompacted = max(0, effective - savings), max(0, uncompacted - savings)
             if effective < threshold:
@@ -232,7 +268,7 @@ def _size_candidate(
         history_tokens=history,
         uncompacted_tokens=uncompacted,
         max_summary_tokens=cap,
-        cache_is_cold=cache_is_cold,
+        cache_is_warm=has_cache and cache_state.is_warm,
     )
 
 
@@ -265,7 +301,7 @@ async def compact_idle_scope(
         on_usage=scope_usage_recorder(storage, session.session_id),
     )
     fork = None
-    if not decision.cache_is_cold:
+    if decision.cache_is_warm:
         fork = await scope_fork_from_warm_frame(
             context,
             plan,
