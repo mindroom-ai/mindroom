@@ -150,7 +150,7 @@ async def _read_authorized_parent_summary(
             return None
         allow_segment = auth.allow_segment
     if allow_segment is not None:
-        parent_history = await _countable_thread_history(conversation_reader, parent_room_id, reference.thread_id)
+        parent_history = await read_countable_thread_history(conversation_reader, parent_room_id, reference.thread_id)
         if parent_history is None or await allow_segment(parent_history) is not CrossRoomForkDecision.ALLOWED:
             return None
         return current_thread_summary_from_history(
@@ -457,7 +457,7 @@ async def _deliver_generated_summary(
     return event_id is not None and is_enrichment_pass
 
 
-async def _countable_thread_history(
+async def read_countable_thread_history(
     conversation_reader: ConversationReader,
     room_id: str,
     thread_id: str,
@@ -698,7 +698,7 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
             baselines.is_finalized(room_id, thread_id) or baselines.in_failure_cooldown(room_id, thread_id)
         ):
             return
-        projected = await _countable_thread_history(conversation_reader, room_id, thread_id)
+        projected = await read_countable_thread_history(conversation_reader, room_id, thread_id)
         if projected is None:
             return
         # When queued at delivery time, sync may not have echoed the answer yet. Include it in the title's context

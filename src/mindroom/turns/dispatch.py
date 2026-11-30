@@ -24,6 +24,7 @@ from mindroom.constants import (
     ROUTE_TOO_LARGE_KEY,
     ROUTE_TOO_LARGE_NOTICE,
     ROUTE_VOICE_TRANSCRIPTS_KEY,
+    ROUTER_AGENT_NAME,
     SCHEDULED_HISTORY_LIMIT_KEY,
     SCHEDULED_MODEL_KEY,
     VOICE_PREFIX,
@@ -61,7 +62,11 @@ from mindroom.router.relay import execute_router_relay
 from mindroom.teams.formation import TeamIntent, select_ad_hoc_team_mode
 from mindroom.teams.spec import TeamMode
 from mindroom.thread_models import apply_root_thread_model, copy_thread_model_override
-from mindroom.thread_summary.automatic import maybe_generate_prompt_summary, maybe_generate_thread_summary
+from mindroom.thread_summary.automatic import (
+    maybe_generate_prompt_summary,
+    maybe_generate_thread_summary,
+    read_countable_thread_history,
+)
 from mindroom.thread_summary.schedule import (
     first_reply_reaches_first_threshold,
     should_queue_thread_summary,
@@ -568,10 +573,16 @@ class TurnDispatcher:
             return
         event_info = EventInfo.from_event(event.source)
         thread_id = event_info.thread_id
-        if not event_info.is_thread or thread_id is None or thread_id == event.event_id:
-            return
         timestamp_ms = normalize_timestamp_ms(event.server_timestamp)
-        if timestamp_ms is not None and time.time() * 1000 - timestamp_ms > _PASSIVE_THREAD_SUMMARY_MAX_EVENT_AGE_MS:
+        if (
+            not event_info.is_thread
+            or thread_id is None
+            or thread_id == event.event_id
+            or (
+                timestamp_ms is not None
+                and time.time() * 1000 - timestamp_ms > _PASSIVE_THREAD_SUMMARY_MAX_EVENT_AGE_MS
+            )
+        ):
             return
 
         # A successful handoff also returns None, but records its sources as answered.
@@ -582,15 +593,27 @@ class TurnDispatcher:
             available_responders = await policy.responder_candidates_for_room(room, dispatch.requester_user_id)
         except ReplyMembershipPendingError:
             return  # Unknown membership does not mean nobody will answer.
-        history = dispatch.context.thread_history
+        if available_responders and config.get_room_reply_mode(paths, room_id) != "mentions":
+            return
+
+        reader = self.deps.resolver.deps.conversation_reader
+        history = dispatch.context.thread_history if dispatch.target.source_thread_id == thread_id else None
+        if available_responders and history is None:
+            # Room-level dispatch context cannot prove who has replied in a native thread.
+            history = await read_countable_thread_history(reader, room_id, thread_id)
         if available_responders and (
-            config.get_room_reply_mode(paths, room_id) != "mentions"
+            history is None
             or get_agents_in_thread(history, config, paths, room_id=room_id)
+            or any(
+                thread_id in bot.active_thread_ids_for_room(room_id)
+                for name, bot in self.deps.runtime.orchestrator.agent_bots.items()
+                if name != ROUTER_AGENT_NAME
+            )
         ):
             return
 
         count_hint = None
-        if dispatch.target.source_thread_id == thread_id:
+        if history is not None:
             trusted_sender_ids = current_internal_sender_ids(config, paths)
             count_hint = max(0, thread_summary_message_count_hint(history, trusted_sender_ids=trusted_sender_ids) - 1)
         if should_queue_thread_summary(room_id, thread_id, config, paths, message_count_hint=count_hint):
@@ -601,7 +624,7 @@ class TurnDispatcher:
                     thread_id,
                     config,
                     paths,
-                    conversation_reader=self.deps.resolver.deps.conversation_reader,
+                    conversation_reader=reader,
                     entity_name=self.deps.agent_name,
                     membership_index=self.deps.runtime.agent_reply_memberships,
                     delivered_response=None,

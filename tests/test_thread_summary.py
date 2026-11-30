@@ -1049,34 +1049,37 @@ class TestMaybeGenerateThreadSummary:
             "standalone",
             "room-reply",
             "mentions-agent",
+            "human-mention",
             "auto-with-agent",
             "mentions-with-agent",
             "agent-in-thread",
+            "agent-active",
+            "room-mode-agent-replied",
             "below-queue-threshold",
         ],
     )
     async def test_passive_title_for_unanswered_native_thread_replies(self, case: str) -> None:
         """The steward titles the real thread only if no responder owns the turn."""
+        room_mode = case in {"room-mode", "room-mode-agent-replied"}
+        mentions_mode = case in {"mentions-with-agent", "agent-in-thread", "agent-active", "room-mode-agent-replied"}
         config = Config(
             defaults=DefaultsConfig(
                 thread_summary_first_threshold=5 if case in {"room-mode", "below-queue-threshold"} else 1,
                 **({} if case == "default-off" else {"thread_summary_passive": True}),
             ),
             agents={"helper": AgentConfig(display_name="Helper", role="Help plan trips")},
-            rooms={
-                _ROOM: RoomConfig(
-                    reply_mode="mentions" if case in {"mentions-with-agent", "agent-in-thread"} else "auto",
-                ),
-            },
+            rooms={_ROOM: RoomConfig(reply_mode="mentions" if mentions_mode else "auto")},
         )
         persist_entity_accounts(config, self.rp)
         agent = entity_identity_registry(config, self.rp).current_id("helper")
         human = "@alice:example.org"
-        content = {"m.relates_to": {"rel_type": "m.thread", "event_id": _THREAD}}
+        content: dict[str, object] = {"m.relates_to": {"rel_type": "m.thread", "event_id": _THREAD}}
         if case == "standalone":
             content = {}
         elif case == "room-reply":
             content = {"m.relates_to": {"m.in_reply_to": {"event_id": _THREAD}}}
+        if case == "human-mention":
+            content["m.mentions"] = {"user_ids": ["@bob:example.org"]}
         event = PreparedIngress(
             sender=human,
             event_id="$reply",
@@ -1088,20 +1091,30 @@ class TestMaybeGenerateThreadSummary:
         )
         history = [
             ResolvedVisibleMessage.synthetic(
-                sender=agent.full_id if case == "agent-in-thread" else "@bob:example.org",
+                sender="@bob:example.org",
                 body="How should we get there?",
                 event_id=_THREAD,
                 timestamp=0,
             ),
             ResolvedVisibleMessage.synthetic(sender=human, body=event.body, event_id=event.event_id, timestamp=1),
         ]
+        if case in {"agent-in-thread", "room-mode-agent-replied"}:
+            history.insert(
+                1,
+                ResolvedVisibleMessage.synthetic(
+                    sender=agent.full_id,
+                    body="There is a direct train",
+                    event_id="$agent-reply",
+                    timestamp=1,
+                ),
+            )
         if case == "room-mode":
             history[1:1] = _make_thread_history(3)
         if case in {"room-mode", "below-queue-threshold"}:
             # Vocabulary upkeep can queue a pass regardless of the count; use a room where it isn't due.
             assert claim_vocabulary_check(_ROOM, config, self.rp, now=datetime.now(UTC))
         self._history(history)
-        source_thread_id = None if case == "room-mode" else _THREAD
+        source_thread_id = None if room_mode else _THREAD
         target = MessageTarget(_ROOM, source_thread_id, source_thread_id, event.event_id, "test")
         facts = IngressFacts(physical_sender=human, lane_requester_id=human, source_kind=MESSAGE_SOURCE_KIND)
         record = TurnRecord.create([event.event_id])
@@ -1124,7 +1137,7 @@ class TestMaybeGenerateThreadSummary:
                     thread_id=source_thread_id,
                     thread_history=history if source_thread_id else (),
                     mentioned_agents=[agent] if case == "mentions-agent" else [],
-                    has_non_agent_mentions=False,
+                    has_non_agent_mentions=case == "human-mention",
                 ),
                 target=target,
                 correlation_id=event.event_id,
@@ -1132,23 +1145,29 @@ class TestMaybeGenerateThreadSummary:
             ),
             dispatch_started_at=0,
         )
+        responders = [agent] if mentions_mode or case == "auto-with-agent" else []
+        responder_bot = MagicMock(
+            active_thread_ids_for_room=MagicMock(return_value=frozenset({_THREAD} if case == "agent-active" else ())),
+        )
         deps = MagicMock(
             spec=TurnDispatchDeps,
             runtime_paths=self.rp,
             agent_name="router",
-            runtime=MagicMock(config=config, client=self.client, agent_reply_memberships=AgentReplyMembershipIndex()),
-            resolver=MagicMock(),
-            turn_policy=MagicMock(),
+            runtime=MagicMock(
+                config=config,
+                client=self.client,
+                agent_reply_memberships=AgentReplyMembershipIndex(),
+                orchestrator=MagicMock(agent_bots={"helper": responder_bot} if responders else {}),
+            ),
+            resolver=MagicMock(deps=MagicMock(conversation_reader=self.conversation_reader)),
+            turn_policy=MagicMock(
+                is_room_steward=MagicMock(return_value=case != "not-steward"),
+                responder_candidates_for_room=AsyncMock(return_value=responders),
+            ),
             turn_store=MagicMock(),
-            visible_responses=MagicMock(),
-        )
-        deps.resolver.deps.conversation_reader = self.conversation_reader
-        deps.turn_policy.is_room_steward.return_value = case != "not-steward"
-        deps.turn_policy.responder_candidates_for_room = AsyncMock(
-            return_value=[agent] if case in {"auto-with-agent", "mentions-with-agent", "agent-in-thread"} else [],
+            visible_responses=MagicMock(settle_source_events_ignored=AsyncMock()),
         )
         deps.turn_store.handled_among = AsyncMock(return_value={event.event_id} if case == "handed-off" else set())
-        deps.visible_responses.settle_source_events_ignored = AsyncMock()
         dispatcher = TurnDispatcher(deps)
         model = self._summarizer(_title("🚆 Travel by train"))
 
@@ -1162,13 +1181,16 @@ class TestMaybeGenerateThreadSummary:
             )
         assert await wait_for_background_tasks(owner=deps.runtime)
 
-        if case in {"ignored", "empty-route", "room-mode", "mentions-with-agent"}:
+        if case in {"ignored", "empty-route", "room-mode", "mentions-with-agent", "human-mention"}:
             (notice,) = _sent_summaries(self.client)
             assert notice["message_count"] == len(history)
             assert event.body in _prompt(model.requests[0])
             assert self.client.room_send.await_args.kwargs["content"]["m.relates_to"]["event_id"] == _THREAD
         else:
-            self.conversation_reader.read_strict.assert_not_awaited()  # type: ignore[attr-defined]
+            if case == "room-mode-agent-replied":
+                self.conversation_reader.read_strict.assert_awaited_once()  # type: ignore[attr-defined]
+            else:
+                self.conversation_reader.read_strict.assert_not_awaited()  # type: ignore[attr-defined]
             assert not model.requests
             assert not _sent_summaries(self.client)
 
