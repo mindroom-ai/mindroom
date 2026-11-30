@@ -2257,7 +2257,7 @@ The [macOS app's local model setup](https://docs.mindroom.chat/installation/maco
 | `fallbacks` | No | `[]` | Other model names under `models:`, in order, to answer with when this model's provider cannot serve a request; no repeats, no self-reference, no cycles (see [Fallback Models](#fallback-models)) |
 
 The mapping key, such as `default` below, is the stable name agents, teams, the router, and commands use.
-It may contain only letters, digits, `:`, `_`, and `-`, so a key such as `gpt-6.1` fails config load; name it `gpt-6-1` instead and set `display_name` to show the dotted name.
+It may contain only letters, digits, `:`, `_`, and `-`, so a key such as `gpt-6.2` fails config load; name it `gpt-6-2` instead and set `display_name` to show the dotted name.
 `display_name` and `icon` only change how clients show the model and are never sent to the provider:
 
 ```yaml
@@ -2663,13 +2663,14 @@ A reply fails with a message that names the fix in these cases:
 
 ## Models with GitHub Copilot
 
-Use `provider: github_copilot` with the exact model ID available to your Copilot account. For example, if your account offers `gpt-5-mini`:
+Use `provider: github_copilot` with the exact model ID available to your Copilot account.
+For example, if your account offers `claude-sonnet-5.5`:
 
 ```yaml
 models:
   default:
     provider: github_copilot
-    id: gpt-5-mini
+    id: claude-sonnet-5.5
 ```
 
 Use `id: auto` for automatic model selection across Copilot plans, including GitHub Copilot Free, where individual named models may not be listed.
@@ -2991,7 +2992,7 @@ For a local model, pick a value above its slowest queue wait plus model load; se
 models:
   local:
     provider: openai
-    id: qwen3-coder
+    id: unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL
     extra_kwargs:
       base_url: http://localhost:8080/v1
     stream_idle_timeout_seconds: 1800  # longest wait for a queued request plus model load
@@ -4610,7 +4611,7 @@ Strong rerankers need a GPU or a hosted API to answer quickly: Vertex AI ranked 
 ```yaml
 reranker:
   provider: cohere                 # or sentence_transformers, vertex_ai, typesafe, openai_decisions
-  model: rerank-v3.5
+  model: rerank-v5.0-pro
 ```
 
 Earlier releases named this setting `knowledge_reranker`; that name still loads, but a config that sets both fails.
@@ -28311,7 +28312,7 @@ Smaller changes that need operator action:
 - **Unknown config keys**: every section of `config.yaml` except free-form maps, such as a plugin's `settings` and `memory.llm.config`, rejects keys MindRoom does not define, so a misspelled or leftover key, such as one under `memory`, `models`, `knowledge_bases`, `voice`, `router`, `plugins`, `authorization`, or an agent's `private` or `compaction`, fails config load with `Unknown key` even when nothing uses it; before upgrading, run the new release's `mindroom config validate` and delete or correct each key it names.
 - **Sandbox runner release**: a `static_runner` sandbox runner from a release with another worker protocol, such as a Compose `sandbox-runner` service that was not pulled again, is refused and the calls routed to it fail, so upgrade it together with the primary (see [Keeping worker versions matched](https://docs.mindroom.chat/deployment/sandbox-proxy/#keeping-worker-versions-matched)).
 - **Model providers**: a model whose `provider` is not one of the [supported providers](https://docs.mindroom.chat/configuration/models/#supported-providers) fails config load, even when no agent uses it, so `mindroom run` and the dashboard do not start until you fix or delete that model in `config.yaml`; this includes models saved earlier with Together, Mistral, Perplexity, Cohere, or xAI.
-- **Model names**: a model key under `models` may contain only letters, digits, `:`, `_`, and `-`, so a key such as `gpt-6.1` fails config load even when no agent uses it, and `mindroom run` and the dashboard do not start until you rename it, as [Model Config Fields](https://docs.mindroom.chat/configuration/models/#model-config-fields) describes, and update every reference to it.
+- **Model names**: a model key under `models` may contain only letters, digits, `:`, `_`, and `-`, so a key such as `gpt-6.2` fails config load even when no agent uses it, and `mindroom run` and the dashboard do not start until you rename it, as [Model Config Fields](https://docs.mindroom.chat/configuration/models/#model-config-fields) describes, and update every reference to it.
 - **Restart resume setting**: `defaults.auto_resume_after_restart` is removed and fails validation, so delete it from `config.yaml`; a reply interrupted by a restart always continues in the same message.
 - **Delegation records**: a delegation still running during the upgrade finishes normally, but its workspace `run.json`, `events.jsonl`, and `transcript.md` stop updating.
 - **Background tool jobs on by default**: a config without `background_tool_jobs` turns on [background jobs](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs), so a tool call can continue in the background and most gated calls ask from their job instead of pausing the reply until the decision; to keep replies waiting for every call and pausing for approvals, set `background_tool_jobs.enabled: false` and restart MindRoom.

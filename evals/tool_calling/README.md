@@ -32,7 +32,7 @@ uv run --extra browser python -m evals.tool_calling.run \
   --model local:inkling-2:mini-vllm \
   --base-url http://llama.local/v1 \
   --model openrouter:google/gemma-4-31b-it \
-  --model openrouter:openai/gpt-5-mini \
+  --model openrouter:openai/gpt-6-luna \
   --out /tmp/tool-calling-eval.json
 
 # Run a subset of cases with custom turn cap:
