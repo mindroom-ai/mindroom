@@ -1394,7 +1394,10 @@ async def _invoke_resolved_entrypoint(
                 is_error = result.is_error
                 counts_as_tool_failure = result.counts_as_tool_failure
                 if not any(result.media()):
-                    result = result.saved_output if result.saved_output is not None else result.content
+                    if result.saved_output is not None:
+                        result = result.saved_output
+                    elif result.structured_content is None:
+                        result = result.content
             result = await asyncio.to_thread(serialize_worker_tool_result, result)
         except OAuthConnectionRequired as exc:
             return _oauth_connection_required_response(prepared, exc)

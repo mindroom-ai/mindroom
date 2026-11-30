@@ -43,9 +43,9 @@ from mindroom.redaction import REDACTED
 from mindroom.secret_requests import _TemporarySecrets, secret_holder
 from mindroom.tool_system import sandbox_proxy
 from mindroom.tool_system.call_record import recording_tool_calls
-from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
+from mindroom.tool_system.invocation import ToolCallContext, client_tool_result, execute_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
-from mindroom.tool_system.progress import report_tool_progress, tool_progress_reporter
+from mindroom.tool_system.progress import report_tool_progress, structured_tool_result, tool_progress_reporter
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import detached_tool_scope, tool_runtime_context
 from mindroom.tool_system.tool_environment import ToolEnvironment, current_tool_environment
@@ -1023,8 +1023,8 @@ async def test_a_structured_result_loses_a_given_secret_too(tmp_path: Path, give
     "value",
     [
         ToolValue(
-            content="raw:open-sesame-123",
-            structured_content={"open-sesame-123": ["raw:open-sesame-123", {"ok": True}]},
+            content="raw:open-sesame-123, PIN: 184627",
+            structured_content={"open-sesame-123": ["raw:open-sesame-123", 184627, {"ok": True, "count": 3}]},
         ),
         ToolOutcome(content="failed with open-sesame-123", is_error=True, stop_after_call=True),
     ],
@@ -1037,6 +1037,7 @@ async def test_a_tool_value_loses_a_given_secret_in_text_and_structured_content(
 ) -> None:
     """ToolValue has no unmasked payload beside its checked presentation text."""
     given("PASSPHRASE", "open-sesame-123")
+    given("PIN", "184627")
     shell = _local_shell(tmp_path)
     recorded: list[object] = []
 
@@ -1051,11 +1052,16 @@ async def test_a_tool_value_loses_a_given_secret_in_text_and_structured_content(
         return value
 
     function = replace(shell.function, middleware=(answer,))
-    with recording_tool_calls(_Recorder()):
+    masked = value.content.replace("open-sesame-123", REDACTED).replace("184627", REDACTED)
+    structured = (
+        None
+        if value.structured_content is None
+        else {REDACTED: [f"raw:{REDACTED}", REDACTED, {"ok": True, "count": 3}]}
+    )
+    with structured_tool_result(), recording_tool_calls(_Recorder()):
         outcome = await shell.call(HookRegistry.empty(), {"args": ["true"]}, function=function)
+        assert client_tool_result(outcome) == (masked if structured is None else structured)
 
-    masked = value.content.replace("open-sesame-123", REDACTED)
-    structured = None if value.structured_content is None else {REDACTED: [f"raw:{REDACTED}", {"ok": True}]}
     assert recorded == [replace(value, content=masked, structured_content=structured)]
     assert outcome.content == masked
     assert outcome.structured_content == structured

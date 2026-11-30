@@ -832,11 +832,9 @@ def _without_given_secrets(
 ) -> Callable[..., Awaitable[_ToolHookResult]]:
     """Return the tool with the exact copies of the conversation's given secrets removed from what it shows.
 
-    Every call in the conversation is covered, since a later call may read what a command wrote. The reply's record
-    of the call, its tool trace, its hooks and the model all read the result this returns, masked in its text, in the
-    text of a value that carries media, and in the texts of a mapping or a list, such as the receipt of output saved
-    to a file; live reply frames read the progress it reports. Best effort, like all redaction: a command that encodes the value passes, and so does
-    what a command, or MindRoom on its behalf, writes to a file in the workspace.
+    Every call in the conversation is covered, since a later call may read what a command wrote. The call record,
+    tool trace, hooks, and callers see masked text and results. Explicit structured results also mask keys and
+    numbers; live reply frames see masked progress. Encoded secrets and files written in the workspace are not masked.
     """
     if not given:
         return func
@@ -846,27 +844,29 @@ def _without_given_secrets(
     def masked_text(text: str) -> str:
         return reduce(lambda current, value: current.replace(value, REDACTED), values, text)
 
-    def masked(result: object, *, mask_keys: bool = False) -> object:
-        if isinstance(result, str):
-            return masked_text(result)
+    def masked(result: object, *, structured: bool = False) -> object:
+        if isinstance(result, str) or (structured and type(result) in (int, float)):
+            text = str(result)
+            redacted = masked_text(text)
+            return result if redacted == text else redacted
         if isinstance(result, ToolValue):
-            structured = masked(result.structured_content, mask_keys=True)
+            structured_content = masked(result.structured_content, structured=True)
             if isinstance(result, ToolOutcome) and result.saved_output is not None:
                 masked_saved = cast("dict[str, object]", masked(result.saved_output))
                 return replace(
                     result,
                     content=masked_text(str(masked_saved)),
                     saved_output=masked_saved,
-                    structured_content=structured,
+                    structured_content=structured_content,
                 )
-            return replace(result, content=masked_text(result.content), structured_content=structured)
+            return replace(result, content=masked_text(result.content), structured_content=structured_content)
         if isinstance(result, dict):
             return {
-                (masked_text(key) if mask_keys and isinstance(key, str) else key): masked(item, mask_keys=mask_keys)
+                (masked_text(key) if structured and isinstance(key, str) else key): masked(item, structured=structured)
                 for key, item in result.items()
             }
         if isinstance(result, list):
-            return [masked(item, mask_keys=mask_keys) for item in result]
+            return [masked(item, structured=structured) for item in result]
         return result
 
     async def without_given_secrets(**arguments: Any) -> _ToolHookResult:  # noqa: ANN401 - the tool's own arguments

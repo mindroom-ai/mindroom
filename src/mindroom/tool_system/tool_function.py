@@ -118,15 +118,6 @@ class ToolFunction:
         """Return the model-facing definition a provider adapter formats; a field the tool never set is None."""
         return ToolSpec(name=self.name, description=self.description, parameters=self.parameters, strict=self.strict)
 
-    def output_metadata(self) -> dict[str, object]:
-        """Return the declared result shape for discovery, omitting metadata the tool did not declare."""
-        metadata: dict[str, object] = {}
-        if self.output_schema is not None:
-            metadata["output_schema"] = self.output_schema
-        if self.returns is not None:
-            metadata["returns"] = self.returns
-        return metadata
-
     def is_read_only_call(self, arguments: Mapping[str, Any] | None) -> bool:
         """Whether the tool body is read-only and the call does not explicitly request a write."""
         return self.read_only and normalize_output_path_argument((arguments or {}).get(OUTPUT_PATH_ARGUMENT)) is None

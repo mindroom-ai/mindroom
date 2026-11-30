@@ -55,7 +55,6 @@ def test_website_return_hint_is_discovery_metadata_only() -> None:
     function = toolkit_function(website_tools()(), "website_read_url")
     assert function is not None
     assert function.returns == "JSON string: list of {name, meta_data: {url, chunk, chunk_size}, content}."
-    assert function.output_metadata() == {"returns": function.returns}
     assert "returns" not in tool_definition(function.definition())
 
 

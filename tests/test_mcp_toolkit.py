@@ -247,7 +247,6 @@ async def test_mcp_toolkit_registers_async_functions_and_calls_manager() -> None
     )
     function = _offered(toolkit, "demo_echo")
     assert function.output_schema == output_schema
-    assert function.output_metadata() == {"output_schema": output_schema}
     assert asdict(function.definition()) == {
         "name": "demo_echo",
         "description": "Echo",

@@ -377,7 +377,7 @@ _SIGNATURES = {
         "cli_approval_handler, hook_source, tool_output_paths, tool_calls_shown, turn_id, parent_turn_id, "
         "fork_parent_scopes, automation_origin)"
     ),
-    "ToolValue": "(*, content, images, audios, videos, files)",
+    "ToolValue": "(*, content, structured_content, images, audios, videos, files)",
     "Toolkit": "(*, name, tools, instructions)",
     "TranscriptLine": "(role, sender, display_name, text)",
     "TurnLifecycleContext": f"({_HOOK}, envelope, outcome, *, {_HOOK_HELPERS}, run, routing_metadata)",
@@ -450,7 +450,7 @@ _SIGNATURES = {
     "resolve_turn_model": "(config, runtime_paths, scope, budget)",
     "shared_room_ids": "(context, *, contact_room_ok)",
     "stop_worker_service": "(context, service, target)",
-    "tool": "(function, /, *, name, description, offer_background_after, offer_output_path, read_only)",
+    "tool": "(function, /, *, name, description, returns, offer_background_after, offer_output_path, read_only)",
     "toolkit_functions": "(toolkit)",
     "write_agent_file": "(raw_path, payload, *, workspace_root, file_access)",
     "write_file_within_root": "(root, relative_path, payload, *, file_mode, dir_mode, exclusive)",
@@ -781,7 +781,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 45), "558807b43a56d5ea59cdabdf70ef0a312bc81fd228c047f6292ead61267133e7")
+_PINNED_VERSION = ((1, 46), "57c70ce68cb55cbfcfe8c12299a3c79a3ee4f6c329bc7870fd58ac6ff1f25671")
 
 
 def _is_enum(obj: object) -> bool:

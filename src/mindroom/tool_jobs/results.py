@@ -100,6 +100,8 @@ def _encode(value: Any, allowance: _FileAllowance, ancestors: frozenset[int]) ->
     if isinstance(value, ToolValue):
         media = (value.images, value.audios, value.videos, value.files)
         fields: dict[str, Any] = {"content": value.content}
+        if value.structured_content is not None:
+            fields["structured_content"] = value.structured_content
         fields.update({name: list(items) for name, items in zip(_TOOL_VALUE_MEDIA, media, strict=True)})
         return {"type": "ToolValue", "value": _encode(fields, allowance, ancestors)}
     if isinstance(value, (Image, Audio, Video, File)):
@@ -150,7 +152,7 @@ def _decode(value: Any) -> Any:  # noqa: ANN401, PLR0911 - One explicit branch p
         fields = _decode(data)
         # A legacy value saves null in place of an empty media list; see legacy_results.
         media = {name: tuple(fields[name] or ()) for name in _TOOL_VALUE_MEDIA}
-        return ToolValue(content=fields["content"], **media)
+        return ToolValue(content=fields["content"], structured_content=fields.get("structured_content"), **media)
     if kind in _MEDIA:
         return _media(_MEDIA[kind], _decode(data))
     msg = f"Unsupported durable tool result tag: {kind}"

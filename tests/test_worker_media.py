@@ -21,7 +21,7 @@ from mindroom.providers.openai.media import chat_audio_part, chat_file_part, res
 from mindroom.tool_system import media_transport
 from mindroom.tool_system.media_transport import decode_media_result
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.tool_function import ToolValue, read_tool_value
+from mindroom.tool_system.tool_function import ToolOutcome, ToolValue, read_tool_value
 from mindroom.tool_system.worker_media import serialize_worker_tool_result
 
 if TYPE_CHECKING:
@@ -69,6 +69,51 @@ async def test_invalid_media_is_a_tool_failure(tmp_path: Path, monkeypatch: pyte
     assert response.failure_kind == "tool"
     assert response.error is not None
     assert "media" in response.error
+
+
+@pytest.mark.parametrize("structured_content", [{}, [], 0, False, {"rows": [[None, 7]]}])
+def test_worker_preserves_explicit_json_alongside_media(structured_content: object) -> None:
+    """The JSON result survives materialization and the worker wire alongside inline media."""
+    image = Image(id="image", content=b"data", mime_type="image/png")
+    result = ToolValue(content="Generated image", structured_content=structured_content, images=(image,))
+
+    decoded = decode_media_result(json.loads(json.dumps(serialize_worker_tool_result(result))))
+
+    assert decoded == result
+    assert isinstance(decoded, ToolValue)
+    assert type(decoded.structured_content) is type(structured_content)
+
+
+def test_worker_structured_content_shares_the_text_budget() -> None:
+    """The optional field does not increase the maximum text and JSON size on the wire."""
+    result_limit = 4 * 1024 * 1024
+    with pytest.raises(ValueError, match="worker tool result"):
+        serialize_worker_tool_result(ToolValue(content="Text", structured_content="x" * (result_limit - 2)))
+
+
+@pytest.mark.asyncio
+async def test_worker_outcome_without_media_preserves_explicit_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The worker request path does not flatten an authored ToolOutcome before encoding it."""
+
+    async def answer(*_args: object, **_kwargs: object) -> ToolOutcome:
+        return ToolOutcome(content="Nothing found", structured_content=[])
+
+    monkeypatch.setattr(sandbox_runner, "_run_toolkit_entrypoint", answer)
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "storage",
+        process_env={"MINDROOM_SANDBOX_RUNNER_MODE": "true"},
+    )
+    request = sandbox_runner.PreparedSandboxRunnerExecuteRequest(tool_name="calculator", function_name="calculate")
+    config = validate_config_with_runtime({}, paths)
+
+    response = await sandbox_runner._execute_prepared_request_inprocess(request, paths, config, builtin_tool_registry())
+
+    assert response.ok
+    assert decode_media_result(response.result) == ToolValue(content="Nothing found", structured_content=[])
 
 
 def test_worker_file_result_becomes_inline_bytes(tmp_path: Path) -> None:

@@ -623,6 +623,7 @@ def _worker_error_outcome(result: object, *, counts_as_tool_failure: bool = True
     value = decoded if isinstance(decoded, ToolValue) else ToolValue(content=str(decoded))
     return ToolOutcome(
         content=value.content,
+        structured_content=value.structured_content,
         images=value.images,
         audios=value.audios,
         videos=value.videos,
