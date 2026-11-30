@@ -4,26 +4,34 @@ from __future__ import annotations
 
 import asyncio
 from typing import TYPE_CHECKING, cast
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import nio
 import pytest
 
+from mindroom.approval.tool_approval import shutdown_approval_runtime
+from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import ModelConfig
+from mindroom.event_journal import EventClass, EventKind
 from mindroom.hooks import EVENT_REACTION_RECEIVED, EVENT_TURN_RESOLVE_PLAN, TurnPlan, hook
+from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.reply_lifecycle import ReplyState, SpanOutcome
 from mindroom.turn_record import SourceEventMetadata, TurnRecord
 from tests.bot_helpers import dispatch_reaction_durably, make_test_agent_bot
-from tests.conftest import TEST_PASSWORD, make_matrix_client_mock
-from tests.fakes.scripted_model import answer
+from tests.conftest import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD, drain_coalescing, make_matrix_client_mock
+from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
+from tests.journal_helpers import admit_dispatch_event
 from tests.response_runner_helpers import _plain_request, _target
-from tests.test_reply_endings_characterization import _turn
+from tests.test_reply_endings_characterization import _ECHO_TOOL, _require_echo_approval, _turn, echo_tool  # noqa: F401
 from tests.test_turn_lifecycle_events import _publish_hooks
 
 if TYPE_CHECKING:
+    from collections.abc import Coroutine
     from pathlib import Path
+    from typing import Any
 
     from mindroom.bot import AgentBot
     from mindroom.hooks import ReactionReceivedContext, TurnPlanContext, TurnRerunResult
@@ -33,7 +41,14 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.asyncio
 
 
-async def _original(turn: _Turn, *, mixed: bool = False, echo: bool = False) -> str:
+async def _original(
+    turn: _Turn,
+    *,
+    mixed: bool = False,
+    echo: bool = False,
+    routed: bool = False,
+    legacy: bool = False,
+) -> str:
     request = _plain_request(_target(thread_id="$root"))
     store = turn.bot._turn_store
     record = await store.get_turn_record("$event")
@@ -42,6 +57,8 @@ async def _original(turn: _Turn, *, mixed: bool = False, echo: bool = False) -> 
         await store.record_pending_turn(
             TurnRecord.create(
                 ["$event"],
+                has_media=None if legacy else False,
+                discovery_event_ids=["$visible"] if routed else [],
                 source_event_prompts={"$event": request.prompt},
                 source_event_metadata={"$event": SourceEventMetadata("@other:localhost" if mixed else request.user_id)},
                 visible_echoes={"$event": "$echo"} if echo else None,
@@ -176,6 +193,8 @@ async def test_rerun_creates_a_new_reply_and_durable_deduplication_survives_task
     [
         ("voice-echo", "not_found"),
         ("not-owner", "unauthorized"),
+        ("admin", "unauthorized"),
+        ("legacy-provenance", "not_regenerable"),
         ("managed", "unauthorized"),
         ("invalid-model", "invalid_model"),
         ("invalid-level", "invalid_model"),
@@ -192,7 +211,12 @@ async def test_rerun_refuses_targets_or_requests_that_cannot_be_replayed(
 ) -> None:
     """Refusals are reported to the hook and do not enqueue a response."""
     turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={"default": [answer("Original.")]})
-    original = await _original(turn, mixed=kind == "mixed-speaker", echo=kind == "voice-echo")
+    original = await _original(
+        turn,
+        mixed=kind == "mixed-speaker",
+        echo=kind == "voice-echo",
+        legacy=kind == "legacy-provenance",
+    )
     model = {"invalid-model": "missing", "invalid-level": "default@missing"}.get(kind)
     seen: list[TurnRerunResult] = []
 
@@ -201,7 +225,10 @@ async def test_rerun_refuses_targets_or_requests_that_cannot_be_replayed(
         seen.append(await ctx.request_rerun(model_name=model))
 
     _publish_hooks(turn.bot, [rerun])
+    if kind == "admin":
+        turn.bot.config.administrators = ["@other:localhost"]
     sender = {
+        "admin": "@other:localhost",
         "not-owner": "@other:localhost",
         "managed": turn.bot.matrix_id.full_id,
     }.get(kind, "@user:localhost")
@@ -266,3 +293,172 @@ async def test_reaction_on_a_peer_reply_uses_the_owner_and_the_resolved_requeste
     assert plan_requesters == ["@user:localhost"]
     assert "Retry." in turn.homeserver.bodies
     assert await peer.journal_principal().replies.for_sources(("rerun:$reaction",)) is None
+
+
+def _room_message(event_id: str, ts: int, *, image: bool = False) -> nio.RoomMessage:
+    content = {"msgtype": "m.text", "body": "A question"}
+    if image:
+        content.update({"msgtype": "m.image", "body": "photo.jpg", "url": "mxc://localhost/photo"})
+    event = nio.Event.parse_event(
+        {
+            "type": "m.room.message",
+            "event_id": event_id,
+            "sender": "@user:localhost",
+            "origin_server_ts": ts,
+            "content": {
+                **content,
+                "m.relates_to": {"rel_type": "m.thread", "event_id": "$root"},
+                "m.mentions": {"user_ids": ["@mindroom_general:localhost"]},
+            },
+        },
+    )
+    assert isinstance(event, nio.RoomMessage)
+    return event
+
+
+async def test_an_image_turn_cannot_be_rerun_as_placeholder_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Matrix image handled by real ingress keeps its media marker after its journal source settles."""
+    turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={"default": [answer("Original image reply.")]})
+    bot = turn.bot
+    await bot.journal_principal().settle("$event")
+    room = nio.MatrixRoom("!room:localhost", bot.matrix_id.full_id)
+    dispatcher = bot._journal_dispatcher
+    dispatcher.release_turn_replay()
+    image = _room_message("$image", 10, image=True)
+    await admit_dispatch_event(dispatcher, room, image, EventKind.MEDIA, EventClass.ACTIONABLE)
+    await dispatcher.drain_once()
+    await drain_coalescing(bot)
+    row = await bot._turn_store.get_turn_record(image.event_id)
+    reply = await bot.journal_principal().replies.for_sources((image.event_id,))
+    assert row is not None
+    assert row.has_media is True
+    assert reply is not None
+    assert reply.event_id is not None
+    assert not await bot.journal_principal().is_pending(image.event_id)
+    seen: list[TurnRerunResult] = []
+
+    @hook(EVENT_REACTION_RECEIVED)
+    async def attempt(ctx: ReactionReceivedContext) -> None:
+        seen.append(await ctx.request_rerun())
+
+    _publish_hooks(bot, [attempt])
+    await _emit(bot, reply.event_id)
+    assert [result.status for result in seen] == ["not_regenerable"]
+    assert await bot.journal_principal().load_event("rerun:$reaction") is None
+
+
+async def test_a_routed_reply_uses_its_visible_source_for_freshness(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The hidden route never appears in visible history, but the human message it names does."""
+    turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={"default": [answer("Original.")]})
+    original = await _original(turn, routed=True)
+    principal = turn.bot.journal_principal()
+    for event in (_room_message("$visible", 10), _room_message("$later", 20)):
+        await principal.admit(
+            _inbound_event("!room:localhost", event, EventKind.MESSAGE, EventClass.CONTEXT_ONLY),
+            _projected_event("!room:localhost", event, EventKind.MESSAGE, self_sender=turn.bot.matrix_id.full_id),
+        )
+    seen: list[TurnRerunResult] = []
+
+    @hook(EVENT_REACTION_RECEIVED)
+    async def attempt(ctx: ReactionReceivedContext) -> None:
+        seen.append(await ctx.request_rerun())
+
+    _publish_hooks(turn.bot, [attempt])
+    await _emit(turn.bot, original)
+    assert [result.status for result in seen] == ["not_latest"]
+    assert await principal.load_event("rerun:$reaction") is None
+
+
+@pytest.mark.usefixtures("echo_tool")
+async def test_an_approval_gated_rerun_pauses_and_resumes_on_its_own_journal_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The rerun owns its approval continuation and can finish without touching the original reply."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        tools=[_ECHO_TOOL],
+        scripts={
+            "default": [answer("Original."), calls(tool_call("echo", "approve-me", text="hi")), answer("Approved.")],
+        },
+    )
+    original = await _original(turn)
+    before = await turn.reply()
+    seen: list[TurnRerunResult] = []
+
+    @hook(EVENT_REACTION_RECEIVED)
+    async def attempt(ctx: ReactionReceivedContext) -> None:
+        seen.append(await ctx.request_rerun())
+
+    _publish_hooks(turn.bot, [attempt])
+    _require_echo_approval(turn)
+    principal = turn.bot.journal_principal()
+    try:
+        with patch("mindroom.approval.response.evaluate_tool_approval", AsyncMock(return_value=(False, 60.0))):
+            await _emit(turn.bot, original, journal=True)
+            await turn.runner.inbox.wait_for_source_owned_inbox_responses()
+            assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
+    finally:
+        await shutdown_approval_runtime()
+    [result] = seen
+    assert result.status == "scheduled"
+    assert result.rerun_id is not None
+    reply = await principal.replies.for_sources((result.rerun_id,))
+    assert reply is not None
+    assert reply.state is ReplyState.COMPLETED
+    assert [span.outcome for span in await principal.replies.spans(reply.reply_id)] == [
+        SpanOutcome.PAUSED,
+        SpanOutcome.COMPLETED,
+    ]
+    assert not await principal.is_pending(result.rerun_id)
+    assert await turn.reply() == before
+
+
+async def test_a_journaled_rerun_can_replay_if_its_first_handoff_is_lost(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A crash after admission but before generation does not lose the rerun or its bound model."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        scripts={"default": [answer("Original.")], "other": [answer("Recovered.")]},
+    )
+    original = await _original(turn)
+    turn.bot.config.models["other"] = ModelConfig(provider="openai", id="alternative")
+    statuses: list[str] = []
+
+    @hook(EVENT_REACTION_RECEIVED)
+    async def attempt(ctx: ReactionReceivedContext) -> None:
+        statuses.append((await ctx.request_rerun(model_name="other")).status)
+
+    def lose_task(response: Coroutine[Any, Any, None], **_kwargs: object) -> None:
+        response.close()
+
+    _publish_hooks(turn.bot, [attempt])
+    with patch.object(turn.runner.inbox, "track_inbox_response", side_effect=lose_task):
+        await _emit(turn.bot, original)
+    principal = turn.bot.journal_principal()
+    rerun_id = "rerun:$reaction"
+    assert statuses == ["scheduled"]
+    assert await principal.is_pending(rerun_id)
+    assert await principal.replies.for_sources((rerun_id,)) is None
+
+    dispatcher = turn.bot._journal_dispatcher
+    dispatcher.release_turn_replay()
+    await dispatcher.drain_once()
+    await turn.runner.inbox.wait_for_source_owned_inbox_responses()
+    assert not await principal.is_pending(rerun_id)
+    assert "Recovered." in turn.homeserver.bodies
+    await _emit(turn.bot, original)
+    assert statuses == ["scheduled", "duplicate"]
+    assert len(turn.models["other"].requests) == 1

@@ -151,7 +151,6 @@ class ResponseRequest:
     requested_at: datetime = field(default_factory=lambda: datetime.now(UTC), compare=False)
 
     rerun_of_event_id: str | None = None
-    rerun_trigger_event_id: str | None = None
 
     def __post_init__(self) -> None:
         """Require the envelope to name the source driving this response."""
@@ -176,6 +175,15 @@ class ResponseRequest:
     def thread_id(self) -> str | None:
         """Return the canonical resolved response thread root."""
         return self.response_envelope.target.resolved_thread_id
+
+    @property
+    def has_media(self) -> bool:
+        """Count prepared media as well as any deferred attachment registration."""
+        return bool(
+            self.attachment_ids
+            or (self.media is not None and self.media.has_any())
+            or (self.payload_preparation is not None and self.payload_preparation.payload_inputs.has_media),
+        )
 
     @property
     def quiet(self) -> bool:

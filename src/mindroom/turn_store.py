@@ -655,6 +655,7 @@ class TurnStore:
         *,
         history_scope: HistoryScope | None,
         conversation_target: MessageTarget,
+        has_media: bool | None = None,
     ) -> TurnRecord:
         """Attach the persisted regeneration context for one response."""
         return canonicalize_turn_record(
@@ -662,6 +663,7 @@ class TurnStore:
             response_owner=self.deps.turn_records.agent_name,
             history_scope=history_scope,
             conversation_target=conversation_target,
+            has_media=has_media if has_media is not None else turn_record.has_media,
         )
 
     def build_run_metadata(self, turn_record: TurnRecord) -> dict[str, Any] | None:

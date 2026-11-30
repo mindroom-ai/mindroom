@@ -17,6 +17,7 @@ from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
     ORIGINAL_SENDER_KEY,
     ROUTE_EVENT_TYPE,
+    ROUTE_HAS_MEDIA_KEY,
     ROUTE_PROMPT_FILE_KEY,
     ROUTE_PROMPT_STRUCTURED_KEY,
     ROUTE_REVISION_KEY,
@@ -798,10 +799,15 @@ class TurnDispatcher:
             raw_audio_fallback=prepared.turn.payload.raw_audio_fallback is True,
             voice_transcript=prepared.turn.payload.voice_transcript is True,
         )
+        routed_media = (
+            prepared.turn.event.source.get(ROUTE_HAS_MEDIA_KEY) if prepared.turn.facts.router_relay else False
+        )
+        has_media = payload_inputs.has_media or payload_inputs.voice_transcript
         handled_turn = self.deps.turn_store.attach_response_context(
             prepared.handled_turn,
             history_scope=response_history_scope,
             conversation_target=prepared.dispatch.target,
+            has_media=True if has_media else routed_media if isinstance(routed_media, bool) else None,
         )
         pending_turn = await self.deps.turn_store.record_pending_turn(handled_turn)
         if pending_turn is None or await visible_responses.settle_deleted_sources(pending_turn, room_id=room.room_id):

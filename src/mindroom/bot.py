@@ -131,7 +131,7 @@ from .tool_jobs.client_cancel import cancel_room_jobs, cancel_stopped_reply_jobs
 from .tool_jobs.follow_ups import follow_up_event, has_working_jobs_for_reply
 from .tool_jobs.runtime import get_background_runtime
 from .turn_policy import TurnPolicy, TurnPolicyDeps
-from .turn_rerun import bind_turn_rerunner
+from .turn_rerun import bind_turn_rerunner, handoff_turn_rerun
 from .turn_store import TurnStore, TurnStoreDeps
 from .turns.dispatch import TurnDispatchDeps, TurnDispatcher
 from .turns.ingress import TurnIngress, TurnIngressDeps
@@ -152,7 +152,7 @@ if TYPE_CHECKING:
     from nio.durable import DurableSync, SyncRecord
 
     from mindroom.config.main import Config
-    from mindroom.event_journal import AdmissionFacts, IngestionRecordAdmission
+    from mindroom.event_journal import AdmissionFacts, IngestionRecordAdmission, JournalEvent
     from mindroom.event_journal.approval_signals import EndedApproval
     from mindroom.matrix.identity import MatrixID
     from mindroom.matrix.media import MatrixMediaEvent
@@ -554,7 +554,7 @@ class AgentBot:
                 ),
                 turn_has_live_claim=lambda event_id: self._turn_store.has_live_turn_claim(event_id),
                 replies_ended=self._replies_ended,
-                on_runtime_source=lambda event: self._response_runner.handoff_runtime_source(event),
+                on_runtime_source=self._handoff_runtime_source,
                 before_room_event=self._refresh_room_settings,
                 runtime_source_parked=lambda event: self._response_runner.runtime_source_parked(event),
             ),
@@ -2257,6 +2257,13 @@ class AgentBot:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _handoff_runtime_source(self, event: JournalEvent) -> None:
+        """Send each durable runtime source to the collaborator that owns it."""
+        if event.kind is EventKind.TURN_RERUN:
+            handoff_turn_rerun(self, event)
+        else:
+            await self._response_runner.handoff_runtime_source(event)
 
     def _room_for_journal_event(self, room_id: str) -> nio.MatrixRoom:
         """Resolve one recovery room without depending on a new sync response."""

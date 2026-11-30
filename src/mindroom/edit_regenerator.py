@@ -120,7 +120,7 @@ class EditRegenerator:
         return await self.deps.store.later_message_exists(
             room_id=target.room_id,
             thread_id=target.resolved_thread_id,
-            source_event_ids=record.source_event_ids,
+            source_event_ids=record.indexed_event_ids,
             excluded_senders=persisted_bot_user_ids(self.deps.runtime_paths),
             # In room mode the room is one conversation, threads included.
             whole_room=self.deps.resolver.room_is_one_conversation(target.room_id),
@@ -234,7 +234,7 @@ class EditRegenerator:
             source_event_revisions={**(registered.source_event_revisions or {}), prompt_source: revision},
         )
         live_sources = tuple(source for source in record.source_event_ids if source not in deleted)
-        prompt, structured = self.reconstruct_prompt(room, record, live_sources, single_source_text=edited_content)
+        prompt, structured = self._prompt(room, record, live_sources, edited_content)
         if prompt is None:
             # A sibling's text is no longer known: nothing regenerates from a partial turn.
             return None
@@ -253,6 +253,16 @@ class EditRegenerator:
         )
         self._regenerate(request)
         return True
+
+    def _prompt(
+        self,
+        room: nio.MatrixRoom,
+        record: TurnRecord,
+        live_sources: tuple[str, ...],
+        edited_content: str,
+    ) -> tuple[str | None, bool]:
+        """Reconstruct an edit with its current text for the single-source case."""
+        return self.reconstruct_prompt(room, record, live_sources, single_source_text=edited_content)
 
     def reconstruct_prompt(
         self,

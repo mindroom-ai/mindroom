@@ -126,6 +126,7 @@ Matrix sync callback
 | `pending_event_worker.py` | Decides when pending journal work runs, and wakes itself again whenever a pass stops early |
 | `command_turn_executor.py` | Command execution and durable command/config mutation journals |
 | `reaction_dispatch.py` | Durable semantic routing for Matrix reactions, and the `reaction:received` hooks for reactions no built-in consumer took |
+| `turn_plan.py` | Builds the planner context and applies the winning per-turn proposal without changing conversation settings |
 | `turn_rerun.py` | Validates a reaction against the reply and its source turn, then admits a new reply without editing the original |
 | `user_stop_reconciliation.py` | Records a Stop reaction on the reply it stops |
 | `visible_response_reconciliation.py` | Visible Matrix response recovery, adoption, and replay reconciliation, and the settlement of the sources a turn's response left unclaimed |

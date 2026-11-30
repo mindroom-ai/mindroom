@@ -637,6 +637,7 @@ visibility = [
     "mindroom.thread_auto_reopen",
     "mindroom.tool_jobs.runtime",
     "mindroom.turn_policy",
+    "mindroom.turn_rerun",
     "mindroom.turn_store",
     "mindroom.turns.ingress",
     "mindroom.voice.visible_voice_echo",
@@ -5492,6 +5493,7 @@ visibility = [
     "mindroom.response_runner",
     "mindroom.turns.dispatch",
     "mindroom.turns.interactive_selection",
+    "mindroom.turn_plan",
 ]
 
 [[modules]]
@@ -5549,12 +5551,6 @@ expose = ["InboxResponses"]
 [[modules]]
 path = "mindroom.response_runner"
 depends_on = [
-    "mindroom.agent_cli.minimal_mode_preflight",
-    "mindroom.config.models",
-    "mindroom.hooks",
-    "mindroom.llm",
-    "mindroom.providers.prompt_cache_policy",
-    "mindroom.tool_system.plugins",
     "mindroom.bot_runtime_view",
     "mindroom.conversation_resolver",
     "mindroom.event_journal",
@@ -5629,6 +5625,7 @@ depends_on = [
     "mindroom.turn_origin",
     "mindroom.hooks.execution",
     "mindroom.run_telemetry",
+    "mindroom.turn_plan",
 ]
 
 [[modules]]
@@ -9344,6 +9341,22 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.turn_plan"
+depends_on = [
+    "mindroom.agent_cli.minimal_mode_preflight",
+    "mindroom.agent_modes",
+    "mindroom.hooks",
+    "mindroom.judgment.cold_cache",
+    "mindroom.llm",
+    "mindroom.providers.prompt_cache_policy",
+    "mindroom.reply_turn.request",
+    "mindroom.runtime_resolution",
+    "mindroom.tool_system.agent_tools",
+    "mindroom.tool_system.plugins",
+]
+visibility = ["mindroom.response_runner"]
+
+[[modules]]
 path = "mindroom.turn_rerun"
 depends_on = [
     "mindroom.config.models",
@@ -9357,6 +9370,8 @@ depends_on = [
     "mindroom.response_admission",
     "mindroom.response_sources",
     "mindroom.turn_store",
+    "mindroom.event_journal",
+    "mindroom.turns.facts",
 ]
 visibility = ["mindroom.bot"]
 
@@ -14288,7 +14303,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.providers.prompt_cache_policy",
 ]
-visibility = ["mindroom.response_runner"]
+visibility = ["mindroom.response_runner", "mindroom.turn_plan"]
 
 [[modules]]
 path = "mindroom.participation_judgment"

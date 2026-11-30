@@ -292,10 +292,13 @@ Custom events default to 1000 ms.
   OpenAI-compatible `model="auto"` routing has no room, agent, or turn, so its judgments match only subscribers that omit `scope`, `agents`, and `rooms`.
 - **`reaction:received`**: `ctx.target_run_id` comes only from the current locally visible projection of the message being reacted to. It is `None` on a miss, redaction, or unavailable projection. The lookup reads projected `io.mindroom.ai_run` metadata without verifying the message sender, and makes no Matrix request.
   `ctx.agent_name` names the emitter; `ctx.target_entity_name` names the owner of the target reply when known.
-  `await ctx.request_rerun(model_name=...)` can schedule a new reply in the same conversation for the requester or a platform administrator reacting to a recent, completed agent reply.
+  `await ctx.request_rerun(model_name=...)` can schedule a new reply in the same conversation when the original requester reacts to a recent, completed agent reply to a text-only turn.
+  Administrators cannot rerun another person's turn.
+  Older replies without a record of whether their inputs included media cannot be rerun.
   Omit `model_name` to let normal planning run; `.accepted` means the request was scheduled, and `.status` explains a refusal.
   Reruns do not edit the original reply, and another reaction to the new reply cannot rerun it again.
-- Plugins requiring these observability fields or `judgment:completed` declare `"mindroom_plugin_api": "1.43"` in their manifest.
+- Plugins using `turn:resolve_plan`, `ReactionReceivedContext.agent_name` or `target_entity_name`, or `request_rerun()` declare `"mindroom_plugin_api": "1.44"` in their manifest.
+- Plugins using the other observability fields above or `judgment:completed` need at least `"mindroom_plugin_api": "1.43"`.
 - **`agent:started` with `required=True`**: use a short, separate required hook for initialization the bot must not run without, and keep optional work such as backfill or welcome messages in ordinary hooks.
   A failure or timeout stops the remaining startup hooks and fails that bot's startup like any other startup error.
 - **Sessions and compaction**: `ctx.scope.key` identifies the history scope, and `ctx.session_id` identifies the persisted session within it.

@@ -26,7 +26,8 @@ Switch one agent's tool interface for its next Matrix responses in the current c
 !mode helper reset
 ```
 
-`standard` and `reset` both remove the saved choice and restore standard mode.
+`standard` pins standard mode for the conversation.
+`reset` removes the pin so the agent uses its normal per-turn mode selection.
 You must be authorized to use the named agent.
 For agents using threads, run the command inside an existing thread and keep talking to the agent in that thread.
 For agents using `thread_mode: room`, the choice applies to the whole room, including commands sent from a thread.

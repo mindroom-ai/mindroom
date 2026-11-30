@@ -5178,6 +5178,7 @@ async def test_scheduled_new_thread_survives_router_handoff_in_room_mode(
         "entity": _entity_user_id(config, "general"),
         "event_ids": [scheduled_event.event_id],
         "thread_id": scheduled_event.event_id,
+        "has_media": False,
     }
     # The route carries the prompt its steward read, the task's own text.
     assert route["body"] == scheduled_event.body
@@ -9328,6 +9329,7 @@ async def test_an_upload_with_a_long_caption_is_routed_and_answered_whole(
 
     [route] = steward.gateway.routes
     assert route[constants.ROUTE_EVENT_TYPE]["event_ids"] == [upload.event_id, text.event_id]
+    assert route[constants.ROUTE_EVENT_TYPE]["has_media"] is True
     assert caption in route["body"]
 
     responder = _build_harness(config, tmp_path / "responder")
@@ -9336,6 +9338,9 @@ async def test_an_upload_with_a_long_caption_is_routed_and_answered_whole(
 
     [request] = responder.runner.requests
     assert request.prompt == route["body"]
+    recorded = await responder.turn_store.get_turn_record(request.response_envelope.source_event_id)
+    assert recorded is not None
+    assert recorded.has_media is True
     responder.runtime.client.room_get_event.assert_not_awaited()
 
 

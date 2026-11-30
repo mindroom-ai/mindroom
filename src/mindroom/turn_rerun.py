@@ -7,26 +7,29 @@ from typing import TYPE_CHECKING
 
 from mindroom.config.models import unsupported_level_message
 from mindroom.contacts.turns import contact_room
+from mindroom.event_journal import AdmissionResult, EventClass, EventKind, InboundEvent
 from mindroom.hooks import MessageEnvelope, TurnRerunResult
 from mindroom.logging_config import get_logger
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.reply_lifecycle import ReplyState
 from mindroom.reply_turn.request import ResponseRequest, requester_remains_authorized
-from mindroom.requester_identity import is_human_requester_id, is_platform_administrator, resolve_human_requester_alias
+from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
 from mindroom.response_admission import ResponseAdmissionRefusedError
-from mindroom.response_sources import ResponseSources
+from mindroom.response_sources import ResponseSources, Unclaimed
 from mindroom.turn_store import SourcePreparation
+from mindroom.turns.facts import IngressFacts
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Coroutine, Sequence
+    from typing import Any
 
     import nio
 
     from mindroom.bot import AgentBot
+    from mindroom.event_journal import JournalEvent
     from mindroom.hooks import BoundTurnRerunner, TurnRerunStatus
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.turn_record import TurnRecord
-    from mindroom.turns.facts import IngressFacts
 
 
 logger = get_logger(__name__)
@@ -60,6 +63,7 @@ async def bind_turn_rerunner(
 ) -> tuple[str | None, BoundTurnRerunner]:
     """Bind the classified event's identities, not the mutable hook context fields."""
     room_id, target_id, trigger_id = room.room_id, event.reacts_to.strip(), event.event_id
+    timestamp = event.server_timestamp
     try:
         bot, record = await _find_target(emitter, room_id, target_id)
     except Exception:
@@ -86,7 +90,16 @@ async def bind_turn_rerunner(
             return TurnRerunResult("unsupported_target")
         try:
             async with bot.admission_fence():
-                return await _schedule_rerun(bot, room, room_id, target_id, trigger_id, facts, record, model_name)
+                return await _schedule_rerun(
+                    bot,
+                    room,
+                    target_id,
+                    trigger_id,
+                    facts.physical_sender,
+                    timestamp,
+                    record,
+                    model_name,
+                )
         except ResponseAdmissionRefusedError:
             return TurnRerunResult("unavailable")
 
@@ -103,22 +116,24 @@ def _sources_can_be_reconstructed(record: TurnRecord) -> bool:
     )
 
 
-async def _schedule_rerun(  # noqa: C901, PLR0911 - one status per refusal
+async def _prepare_rerun(  # noqa: C901, PLR0911 - one status per refusal
     bot: AgentBot,
     room: nio.MatrixRoom,
-    room_id: str,
     target_id: str,
     trigger_id: str,
-    facts: IngressFacts,
+    sender: str,
     record: TurnRecord,
     model_name: str | None,
-) -> TurnRerunResult:
-    """Validate local evidence and enqueue; the reaction hook does not wait for a lock or any Matrix or model IO."""
+) -> ResponseRequest | TurnRerunResult:
+    """Prepare one authorized rerun from local durable evidence, without sending or claiming a reply."""
+    room_id = room.room_id
     config, paths, agent = bot.config, bot.runtime_paths, bot.agent_name
     target = record.conversation_target
-    assert target is not None
     if (
-        agent not in config.agents
+        target is None
+        or target.room_id != room_id
+        or record.response_event_id != target_id
+        or agent not in config.agents
         or record.response_owner != agent
         or record.history_scope is None
         or record.history_scope.kind != "agent"
@@ -126,41 +141,41 @@ async def _schedule_rerun(  # noqa: C901, PLR0911 - one status per refusal
         or contact_room(config, paths, room_id, agent) is not None
     ):
         return TurnRerunResult("unsupported_target")
-    requester = resolve_human_requester_alias(facts.physical_sender, config, paths)
-    if not requester_remains_authorized(
-        requester,
-        room_id,
-        owner_entity_name=agent,
-        config=config,
-        runtime_paths=paths,
-        membership_index=bot.orchestrator.agent_reply_memberships,
-    ) or not (requester == record.requester_id or is_platform_administrator(requester, config, paths)):
-        return TurnRerunResult("unauthorized")
-
-    runner, store = bot._response_runner, bot._turn_store
-    replies = bot.journal_principal().replies
-    rerun_id = f"{_RERUN_PREFIX}{trigger_id}"
-    reply = await replies.for_event(target_id)
+    requester = resolve_human_requester_alias(sender, config, paths)
     if (
-        not record.completed
-        or reply is None
-        or reply.state is not ReplyState.COMPLETED
-        or reply.placeholder_only
-        or reply.room_id != room_id
-        or reply.thread_id != target.resolved_thread_id
-        or reply.approval_id is not None
+        requester != record.requester_id
+        or not is_human_requester_id(sender, config, paths)
+        or not requester_remains_authorized(
+            requester,
+            room_id,
+            owner_entity_name=agent,
+            config=config,
+            runtime_paths=paths,
+            membership_index=bot.orchestrator.agent_reply_memberships,
+        )
     ):
-        return TurnRerunResult("not_regenerable")
+        return TurnRerunResult("unauthorized")
+    if record.has_media is not False:
+        return TurnRerunResult("not_regenerable", reason="The original turn is not known to be text-only.")
+
+    store = bot._turn_store
+    principal = bot.journal_principal()
+    rerun_id = f"{_RERUN_PREFIX}{trigger_id}"
     if not _sources_can_be_reconstructed(record):
         return TurnRerunResult("not_regenerable")
 
     async def source_problem() -> TurnRerunStatus | None:
-        current = await store.turn_record_for_response_event_id(
-            target_id,
-            principal_id=bot.journal_principal().principal_id,
-        )
+        current = await store.turn_record_for_response_event_id(target_id, principal_id=principal.principal_id)
+        reply = await principal.replies.for_event(target_id)
         if (
             current != record
+            or not record.completed
+            or reply is None
+            or reply.state is not ReplyState.COMPLETED
+            or reply.placeholder_only
+            or reply.room_id != room_id
+            or reply.thread_id != target.resolved_thread_id
+            or reply.approval_id is not None
             or await store.deleted_sources(record)
             or await store.redacted_event_ids(room_id, (target_id, trigger_id))
         ):
@@ -179,7 +194,7 @@ async def _schedule_rerun(  # noqa: C901, PLR0911 - one status per refusal
         # A source can be redacted, edited, or superseded while waiting for the conversation lock.
         return SourcePreparation(invalid=(rerun_id,)) if await source_problem() else SourcePreparation()
 
-    request = ResponseRequest(
+    return ResponseRequest(
         thread_history=(),
         member_display_names=room_member_display_names(room),
         prompt=prompt,
@@ -190,7 +205,7 @@ async def _schedule_rerun(  # noqa: C901, PLR0911 - one status per refusal
             attachment_ids=(),
             mentioned_agents=(),
             agent_name=agent,
-            origin=replace(facts.origin, requester_id=requester, source_kind="rerun"),
+            origin=IngressFacts(sender, "rerun", requester).origin,
         ),
         # A synthetic source belongs only to this reply. Neither the original sources nor the reaction journal
         # callback (possibly on another bot) may be claimed, edited, or settled by it.
@@ -203,22 +218,91 @@ async def _schedule_rerun(  # noqa: C901, PLR0911 - one status per refusal
         turn_id=rerun_id,
         scheduled_model=model_name,
         rerun_of_event_id=target_id,
-        rerun_trigger_event_id=trigger_id,
         current_prompt_is_structured=structured,
         prepare_source_turn=prepare,
     )
 
-    async def run() -> None:
-        await runner.generate_response(request)
 
-    # Check the durable source and then the live inbox immediately before handoff.
-    if await replies.for_sources((rerun_id,)) is not None or runner.inbox.has_live_inbox_response(rerun_id):
-        return TurnRerunResult("duplicate", agent_name=agent, rerun_id=rerun_id)
-    runner.inbox.track_inbox_response(
-        run(),
+async def _schedule_rerun(
+    bot: AgentBot,
+    room: nio.MatrixRoom,
+    target_id: str,
+    trigger_id: str,
+    sender: str,
+    timestamp: int,
+    record: TurnRecord,
+    model_name: str | None,
+) -> TurnRerunResult:
+    request = await _prepare_rerun(bot, room, target_id, trigger_id, sender, record, model_name)
+    if isinstance(request, TurnRerunResult):
+        return request
+    rerun_id = request.turn_id
+    admitted = await bot.journal_principal().admit(
+        InboundEvent(
+            event_id=rerun_id,
+            room_id=request.room_id,
+            thread_id=request.thread_id,
+            kind=EventKind.TURN_RERUN,
+            event_class=EventClass.ACTIONABLE,
+            sender=sender,
+            origin_server_ts=timestamp,
+            source={"target_event_id": target_id, "model_name": model_name},
+        ),
+    )
+    if admitted is AdmissionResult.DUPLICATE:
+        return TurnRerunResult("duplicate", agent_name=bot.agent_name, rerun_id=rerun_id)
+    if admitted is not AdmissionResult.ADMITTED:
+        return TurnRerunResult("unavailable")
+    bot._journal_dispatcher.wake()
+    _track(bot, request.room_id, rerun_id, _run_rerun(bot, rerun_id, request))
+    return TurnRerunResult("scheduled", agent_name=bot.agent_name, rerun_id=rerun_id)
+
+
+def _track(bot: AgentBot, room_id: str, rerun_id: str, run: Coroutine[Any, Any, None]) -> None:
+    inbox = bot._response_runner.inbox
+    if inbox.has_live_inbox_response(rerun_id):
+        run.close()
+        return
+    inbox.track_inbox_response(
+        run,
         name=rerun_id,
         room_id=room_id,
         recovery_proof_ready=lambda: True,
         source_event_ids=(rerun_id,),
     )
-    return TurnRerunResult("scheduled", agent_name=agent, rerun_id=rerun_id)
+
+
+async def _run_rerun(bot: AgentBot, rerun_id: str, request: ResponseRequest | TurnRerunResult) -> None:
+    if isinstance(request, TurnRerunResult) or isinstance(
+        await bot._response_runner.generate_response(request),
+        Unclaimed,
+    ):
+        await bot._journal_dispatcher.settle_intentionally_ignored_turn_sources((rerun_id,))
+
+
+def handoff_turn_rerun(bot: AgentBot, event: JournalEvent) -> None:
+    """Recover a journaled rerun that has neither a live task nor an approval continuation."""
+    _track(bot, event.room_id, event.event_id, _replay_rerun(bot, event))
+
+
+async def _replay_rerun(bot: AgentBot, event: JournalEvent) -> None:
+    target_id, model = event.source.get("target_event_id"), event.source.get("model_name")
+    principal = bot.journal_principal()
+    request: ResponseRequest | TurnRerunResult = TurnRerunResult("not_found")
+    if isinstance(target_id, str) and (model is None or (isinstance(model, str) and model in bot.config.models)):
+        async with bot.admission_fence():
+            record = await bot._turn_store.turn_record_for_response_event_id(
+                target_id,
+                principal_id=principal.principal_id,
+            )
+            if record is not None:
+                request = await _prepare_rerun(
+                    bot,
+                    bot._room_for_journal_event(event.room_id),
+                    target_id,
+                    event.event_id.removeprefix(_RERUN_PREFIX),
+                    event.sender,
+                    record,
+                    model,
+                )
+    await _run_rerun(bot, event.event_id, request)

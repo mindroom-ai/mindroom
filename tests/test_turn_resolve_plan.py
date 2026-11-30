@@ -9,8 +9,10 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from mindroom.agent_modes import resolve_agent_mode_override, set_agent_mode
-from mindroom.config.models import ModelConfig
+from mindroom.agent_modes import resolve_agent_mode_override
+from mindroom.commands.mode_commands import handle_mode_command
+from mindroom.config.models import ModelConfig, ReasoningConfig
+from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.hooks import (
     EVENT_TURN_ENDED,
     EVENT_TURN_RESOLVE_PLAN,
@@ -25,6 +27,7 @@ from mindroom.llm.prompt_cache import PromptCacheStatus
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.thread_models import resolve_thread_model_override
 from mindroom.turn_model import TurnModel
+from mindroom.turn_plan import resolve_turn_plan
 from tests.bot_helpers import _hook_plugin
 from tests.conftest import test_runtime_paths
 from tests.fakes.scripted_model import answer
@@ -44,6 +47,17 @@ def test_plan_hook_requires_agent_scope(scope: str) -> None:
     """Room and service hooks cannot propose a plan for an agent turn."""
     with pytest.raises(ValueError, match="only supports scope='agent'"):
         hook(EVENT_TURN_RESOLVE_PLAN, scope=scope)
+
+
+def test_legacy_router_filter_cannot_compile_a_room_plan_hook() -> None:
+    """A router-filtered plan is not converted into a room-scoped hook."""
+
+    @hook(EVENT_TURN_RESOLVE_PLAN, agents=(ROUTER_AGENT_NAME,))
+    async def propose(_ctx: TurnPlanContext) -> TurnPlan:
+        return TurnPlan()
+
+    registry = HookRegistry.from_plugins([_hook_plugin("planner", [propose])])
+    assert registry.hooks_for(EVENT_TURN_RESOLVE_PLAN) == ()
 
 
 def _context(tmp_path: Path) -> TurnPlanContext:
@@ -111,7 +125,7 @@ async def test_first_valid_whole_plan_wins_in_registry_order(tmp_path: Path) -> 
     @hook(EVENT_TURN_RESOLVE_PLAN, priority=10)
     async def winner(ctx: TurnPlanContext) -> TurnPlan:
         seen.append(ctx.plugin_name)
-        return TurnPlan(model_name="selected", routing_metadata=metadata)
+        return TurnPlan(model_name="default", routing_metadata=metadata)
 
     @hook(EVENT_TURN_RESOLVE_PLAN, priority=10)
     async def ignored(_ctx: TurnPlanContext) -> TurnPlan:
@@ -121,13 +135,43 @@ async def test_first_valid_whole_plan_wins_in_registry_order(tmp_path: Path) -> 
         [
             _hook_plugin("winning", [winner]),
             _hook_plugin("ignored", [ignored]),
-            _hook_plugin("failed", [too_large, wrong_room, fails, wrong_type, times_out, non_json, wrong_agent]),
+            _hook_plugin(
+                "failed",
+                [
+                    too_large,
+                    wrong_room,
+                    fails,
+                    wrong_type,
+                    times_out,
+                    non_json,
+                    wrong_agent,
+                ],
+            ),
         ],
     )
     result = await emit_turn_plan(registry, _context(tmp_path))
     metadata["label"].append("mutated")
     assert seen == ["fails", "times_out", "wrong_type", "winning"]
-    assert result == (TurnPlan(model_name="selected", routing_metadata={"label": ["first"]}), "winning")
+    assert result == (TurnPlan(model_name="default", routing_metadata={"label": ["first"]}), "winning")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", ["unknown", "default@unsupported"])
+async def test_bad_model_proposal_does_not_claim_the_turn(tmp_path: Path, invalid: str) -> None:
+    """Unknown aliases and unsupported effort levels cannot beat a supported model reference."""
+    context = _context(tmp_path)
+    context.config.models["default"].reasoning = ReasoningConfig(levels=["low", "high"], default="low")
+
+    @hook(EVENT_TURN_RESOLVE_PLAN, priority=1)
+    async def first(_ctx: TurnPlanContext) -> TurnPlan:
+        return TurnPlan(model_name=invalid)
+
+    @hook(EVENT_TURN_RESOLVE_PLAN, priority=2)
+    async def second(_ctx: TurnPlanContext) -> TurnPlan:
+        return TurnPlan(model_name="default@high")
+
+    registry = HookRegistry.from_plugins([_hook_plugin("invalid", [first]), _hook_plugin("valid", [second])])
+    assert await emit_turn_plan(registry, context) == (TurnPlan(model_name="default@high"), "valid")
 
 
 @pytest.mark.asyncio
@@ -205,29 +249,39 @@ async def test_a_plan_changes_only_this_turn_and_reports_namespaced_metadata(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("pin", "available", "expected"),
-    [(None, True, "minimal"), (None, False, "standard"), ("standard", True, "standard")],
+    ("action", "available", "expected"),
+    [(None, True, "minimal"), (None, False, "standard"), ("standard", True, "standard"), ("reset", True, "minimal")],
 )
 async def test_planned_mode_is_clamped_and_never_persists(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    pin: str | None,
+    action: str | None,
     available: bool,
     expected: str,
 ) -> None:
     """Explicit choices and the minimal-mode preflight limit the proposal without saving it."""
     turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={})
     bot, runner = turn.bot, turn.runner
-    target = _target()
+    bot.config.agents[bot.agent_name].thread_mode = "thread"
+    target = _target(thread_id="$root")
     request = _plain_request(target)
     identity = runner.deps.tool_runtime.build_execution_identity(target=target, user_id=request.user_id)
     state_root = resolve_agent_storage(bot.agent_name, bot.config, bot.runtime_paths, identity).state_root
-    if pin is not None:
-        set_agent_mode(bot.runtime_paths, state_root, bot.agent_name, target.session_id, pin)
+    if action is not None:
+        command = {
+            "config": bot.config,
+            "runtime_paths": bot.runtime_paths,
+            "target": target,
+            "requester_id": request.response_envelope.requester_id,
+            "membership_index": bot.orchestrator.agent_reply_memberships,
+        }
+        assert "uses `standard`" in handle_mode_command("general standard", **command)
+        if action == "reset":
+            assert "uses `standard`" in handle_mode_command("general reset", **command)
 
     @hook(EVENT_TURN_RESOLVE_PLAN)
     async def plan(ctx: TurnPlanContext) -> TurnPlan:
-        assert ctx.mode_locked is (pin is not None)
+        assert ctx.mode_locked is (action == "standard")
         assert ctx.default_agent_mode == "standard"
         assert ctx.minimal_mode_available is available
         assert ctx.model_locked
@@ -244,12 +298,14 @@ async def test_planned_mode_is_clamped_and_never_persists(
     bot.config.models["other"] = ModelConfig(provider="openai", id="alternative")
     _publish_hooks(bot, [plan])
     with (
-        patch("mindroom.response_runner.minimal_mode_problems", return_value=[] if available else ["No shell"]),
+        patch("mindroom.turn_plan.minimal_mode_problems", return_value=[] if available else ["No shell"]),
         patch("mindroom.response_runner.stream_agent_response", streamed_answer(respond)),
     ):
         await runner.generate_response(replace(request, scheduled_model="default"))
     assert modes == [expected]
-    assert resolve_agent_mode_override(bot.runtime_paths, state_root, bot.agent_name, target.session_id) == pin
+    assert resolve_agent_mode_override(bot.runtime_paths, state_root, bot.agent_name, target.session_id) == (
+        "standard" if action == "standard" else None
+    )
 
 
 @pytest.mark.asyncio
@@ -278,10 +334,35 @@ async def test_skipped_planners_do_not_load_preflight(
         target=request.response_envelope.target,
         user_id=request.user_id,
     )
-    with patch("mindroom.response_runner.minimal_mode_problems") as preflight:
-        assert await runner._resolve_turn_plan(request, TurnModel("default", "default", None, False), identity) == (
+    with patch("mindroom.turn_plan.minimal_mode_problems") as preflight:
+        assert await resolve_turn_plan(
+            runner.deps.tool_runtime,
+            request,
+            TurnModel("default", "default", None, False),
+            identity,
+        ) == (
             None,
             None,
             None,
         )
     preflight.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preflight", ["minimal_mode_problems", "resolve_agent_tools"])
+async def test_planner_context_failures_do_not_fail_the_response(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    preflight: str,
+) -> None:
+    """A broken planning-only collaborator still leaves the ordinary model path usable."""
+    turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={"default": [answer("Vanilla reply.")]})
+
+    @hook(EVENT_TURN_RESOLVE_PLAN)
+    async def do_not_plan(_ctx: TurnPlanContext) -> TurnPlan:
+        pytest.fail("planning should not run without a complete context")
+
+    _publish_hooks(turn.bot, [do_not_plan])
+    with patch(f"mindroom.turn_plan.{preflight}", side_effect=ValueError("missing prerequisite")):
+        await turn.runner.generate_response(_plain_request(_target()))
+    assert "Vanilla reply." in turn.homeserver.bodies

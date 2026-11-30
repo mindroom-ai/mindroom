@@ -322,8 +322,8 @@ async def _router_handoff_with_attachments(
     event: DispatchEvent,
     media_events: Sequence[MediaDispatchEvent],
     extra_content: dict[str, Any],
-) -> dict[str, Any]:
-    """Register routed media and return handoff metadata with attachment IDs."""
+) -> bool:
+    """Register routed attachments and report whether any original media was present."""
     routed_media_events = list(media_events)
     if not routed_media_events:
         if isinstance(event, PreparedIngress) and event.raw_event is not None:
@@ -331,7 +331,7 @@ async def _router_handoff_with_attachments(
         elif is_matrix_media_dispatch_event(event):
             routed_media_events.append(event)
     if not routed_media_events:
-        return extra_content
+        return False
     register = deps.normalizer.register_routed_attachment
     registered = await asyncio.gather(
         *(register(room_id=room_id, thread_id=thread_id, event=media_event) for media_event in routed_media_events),
@@ -344,7 +344,7 @@ async def _router_handoff_with_attachments(
         extra_content[ATTACHMENT_IDS_KEY] = routed_attachment_ids
     else:
         extra_content.pop(ATTACHMENT_IDS_KEY, None)
-    return extra_content
+    return True
 
 
 async def _voice_transcripts(deps: _RouterRelaySupport, event_ids: list[str]) -> dict[str, dict[str, str]]:
@@ -432,7 +432,7 @@ async def execute_router_relay(  # noqa: PLR0911
         thread_event_id=thread_event_id,
         mid_turn_mode=mid_turn_mode,
     )
-    routed_extra_content = await _router_handoff_with_attachments(
+    has_media = await _router_handoff_with_attachments(
         deps,
         room_id=room.room_id,
         thread_id=thread_event_id,
@@ -458,7 +458,12 @@ async def execute_router_relay(  # noqa: PLR0911
     # Every message of the routed batch, the one the answer replies to last.
     event_ids = [*(i for i in turn.source_event_ids if i != event.event_id), event.event_id]
     thread = {} if thread_event_id is None else {"thread_id": thread_event_id}
-    route = {"entity": entity, "event_ids": event_ids, **thread}
+    route = {
+        "entity": entity,
+        "event_ids": event_ids,
+        "has_media": has_media,
+        **thread,
+    }
     if action.form_team is not None:
         route["entities"] = [member.full_id for member in action.form_team.eligible_members]
     transcripts = await _voice_transcripts(deps, event_ids)

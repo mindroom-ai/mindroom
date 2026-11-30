@@ -154,8 +154,8 @@ def resolve_turn_model(
 ) -> TurnModel:
     """Return the model one entity's turn runs.
 
-    Precedence: an explicit choice, the thread's saved choice for the entity, the room's `model` setting, the authored
-    a per-turn plan, the `room_models` entry, then the entity's authored model; the requester's budget may then swap in its fallback.
+    Precedence: an explicit choice, the thread's saved choice for the entity, the room's `model` setting, a per-turn
+    plan, the authored `room_models` entry, then the agent's authored model; the budget may then swap in its fallback.
     ``budget`` None skips the budget, for a turn that runs a model already budgeted or no requester's turn.
     """
     requested, source = _requested_choice(config, runtime_paths, scope)

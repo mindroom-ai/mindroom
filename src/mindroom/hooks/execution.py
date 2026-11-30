@@ -368,7 +368,15 @@ async def emit_turn_plan(registry: HookRegistry, context: TurnPlanContext) -> tu
             proposal = (await _invoke_hook(hook, hook_context)).value
             if proposal is None:
                 continue
-            if isinstance(proposal, TurnPlan) and isinstance(proposal.routing_metadata, dict):
+            if (
+                isinstance(proposal, TurnPlan)
+                and isinstance(proposal.routing_metadata, dict)
+                and (
+                    proposal.model_name is None
+                    or (isinstance(proposal.model_name, str) and proposal.model_name in context.config.models)
+                )
+                and proposal.agent_mode in (None, "standard", "minimal")
+            ):
                 try:
                     encoded = json.dumps(proposal.routing_metadata, allow_nan=False, separators=(",", ":"))
                     if len(encoded) <= _MAX_ROUTING_METADATA_BYTES:
