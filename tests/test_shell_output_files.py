@@ -831,6 +831,39 @@ async def test_failed_shell_auto_save_preserves_is_error_and_saved_output(
 
 
 @pytest.mark.asyncio
+async def test_large_background_handoff_auto_saves_with_live_controls(
+    shell_toolkit: Toolkit,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An adopted command leaves its oversized handoff to the tool output wrapper."""
+    configure_toolkit_functions(
+        shell_toolkit,
+        output_files=ToolOutputFilePolicy(tmp_path, auto_save_threshold_bytes=1024),
+    )
+    monkeypatch.setattr("mindroom.shell.policy._DEFAULT_RUN_TIMEOUT_SECONDS", 1)
+    script = (
+        "import sys, time; print('out-' + 'x' * 480, flush=True); "
+        "print('err-' + 'y' * 480, file=sys.stderr, flush=True); time.sleep(30)"
+    )
+    async with shell_background_scope() as scope:
+        result = await _run(shell_toolkit, {"args": [sys.executable, "-c", script]})
+        assert scope.had_backgrounded
+        receipt = _receipt(result.result)
+        assert receipt["auto_saved"] is True
+        assert receipt["threshold_bytes"] == 1024
+        preview = str(receipt["preview"])
+        assert len(preview.encode()) > 1024
+        assert re.search(r"moved to the background \(PID [0-9]+\)\.", preview)
+        assert "\nLog: .mindroom/shell/" in preview
+        assert "\nWait: " in preview
+        assert "\nStop: kill -- -" in preview
+        assert "out-" + "x" * 480 in preview
+        assert "err-" + "y" * 480 in preview
+        assert (tmp_path / str(receipt["path"])).read_text() == preview
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("stdout_cap", "stderr_cap", "exit_code"),
     [(True, False, 0), (False, True, 0), (False, True, 3), (True, True, 3)],

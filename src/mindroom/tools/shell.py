@@ -849,7 +849,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 if result.failed
                 else result.message
             )
-            if saved is not None or result.output_file_handled or spill_policy is not None:
+            if saved is not None or result.output_file_handled or (spill_policy is not None and result.handle is None):
                 return ToolOutputFileHandled(value)
             return value
 
