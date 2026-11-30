@@ -2581,6 +2581,72 @@ async def test_one_unreachable_run_stays_retryable_without_blocking_later_reconc
     assert reconciled == [second.run_id]
 
 
+def _finalize_and_prune_run(store: ScriptRunStore, run_id: str) -> None:
+    terminal = store.finalize_cleaned_run(run_id, state=ScriptRunState.EXITED)
+    assert terminal.finished_at is not None
+    assert store.prune_terminal_run(run_id, finished_before=terminal.finished_at)
+
+
+@pytest.mark.asyncio
+async def test_run_pruned_during_reconciliation_does_not_abort_pass(tmp_path: Path) -> None:
+    """A run pruned after listing does not block other runs or follow-up maintenance."""
+    runtime_paths = _runtime_paths(tmp_path)
+    store = ScriptRunStore(runtime_paths)
+    pruned = _stored_run(store, runtime_paths)
+    remaining = _stored_run(store, runtime_paths, run_id="run-2")
+    reconciled: list[str] = []
+
+    async def reconcile_durable(*, run_id: str) -> ScriptRunRecord:
+        if run_id == pruned.run_id:
+            _finalize_and_prune_run(store, run_id)
+        run = store.get_run(run_id)
+        reconciled.append(run_id)
+        return run
+
+    runtime = _lifecycle(runtime_paths, store=store, manager=_manager_stub(reconcile_durable=reconcile_durable))
+    after_reconcile = runtime.after_reconcile = AsyncMock()
+
+    await _reconcile_once(runtime)
+
+    assert reconciled == [remaining.run_id]
+    after_reconcile.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+async def test_unauthorized_run_pruned_before_revocation_does_not_abort_pass(tmp_path: Path) -> None:
+    """A run pruned before its authorization revocation needs no further cleanup."""
+    runtime_paths = _runtime_paths(tmp_path)
+    store = ScriptRunStore(runtime_paths)
+    pruned = _stored_run(store, runtime_paths)
+    authorized = _stored_run(store, runtime_paths, run_id="run-2")
+
+    def request_revocation(*, run_id: str, reason: str) -> ScriptRunRecord:
+        assert run_id == pruned.run_id
+        _finalize_and_prune_run(store, run_id)
+        return store.request_cancel(run_id, reason=reason)
+
+    manager = _manager_stub(
+        request_revocation=request_revocation,
+        revoke=AsyncMock(side_effect=store.request_cancel),
+        reconcile_revoked_process=AsyncMock(side_effect=store.get_run),
+        reconcile_durable=AsyncMock(side_effect=store.get_run),
+    )
+    runtime = _lifecycle(
+        runtime_paths,
+        store=store,
+        manager=manager,
+        resolver=SimpleNamespace(is_authorized=lambda run, **_kwargs: run.run_id != pruned.run_id),
+    )
+    after_reconcile = runtime.after_reconcile = AsyncMock()
+
+    with capture_logs() as logs:
+        await _reconcile_once(runtime)
+
+    assert not any(log["log_level"] == "warning" and log.get("run_id") == pruned.run_id for log in logs)
+    manager.reconcile_durable.assert_awaited_once_with(run_id=authorized.run_id)
+    after_reconcile.assert_awaited_once_with()
+
+
 @pytest.mark.asyncio
 async def test_backend_provider_failure_does_not_abort_run_reconciliation(tmp_path: Path) -> None:
     """A typed provider failure leaves durable run reconciliation independent."""
