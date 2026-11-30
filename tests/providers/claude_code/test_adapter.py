@@ -26,6 +26,7 @@ from structlog.testing import capture_logs
 
 from mindroom.agent_loop.tools import media_follow_up
 from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.budgets.pricing import price_provider_calls
 from mindroom.llm.errors import (
     QUOTA_EXHAUSTED,
     AuthenticationFailed,
@@ -37,6 +38,7 @@ from mindroom.llm.media import Image
 from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
 from mindroom.llm.provider import (
     ModelRequest,
+    ProviderCallSink,
     ReasoningDelta,
     RequestOverrides,
     TextDelta,
@@ -67,11 +69,13 @@ from tests.providers.claude_code.support import (
     text_turn,
     user,
 )
+from tests.providers.golden_support import pipeline_provider
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.llm.provider import StreamEvent
+    from mindroom.llm.usage import ProviderCall
 
 
 pytestmark = pytest.mark.asyncio
@@ -1203,6 +1207,28 @@ async def test_claude_code_turn_failures_keep_their_error_shape(
     assert (error.retryable, error.status_code) == (retryable, status)
     if error_type is AuthenticationFailed:
         assert "claude auth login" in str(error)
+
+
+async def test_claude_code_expired_login_after_init_is_not_interrupted(tmp_path: Path) -> None:
+    turn = [
+        {"text": "Invalid API key · Please run /login", "error": "authentication_failed"},
+        {"result": {"is_error": True}},
+    ]
+    cli = fake_cli(tmp_path, {"turns": [turn]})
+    attempts: list[ProviderCall] = []
+    request = ModelRequest(
+        messages=[user("Hi")],
+        tools=[LOOKUP],
+        provider_call_sink=ProviderCallSink(record=attempts.append),
+    )
+
+    with pytest.raises(AuthenticationFailed):
+        await complete(pipeline_provider(cli.provider()), request)
+    await _closed()
+
+    priced, unknown = price_provider_calls(attempts, {})
+    [call] = priced
+    assert (call.outcome, call.tokens, unknown) == ("failed", None, False)
 
 
 async def test_a_process_that_cannot_take_the_request_is_a_retryable_failure(

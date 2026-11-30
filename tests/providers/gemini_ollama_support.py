@@ -25,6 +25,7 @@ from tests.providers.golden_support import (
     encoded_response,
     ndjson_response,
     normalized_request,
+    pipeline_provider,
     replay_through_pipeline,
     sse_response,
 )
@@ -110,6 +111,22 @@ async def replay(golden: Golden, root: Path) -> Replay:
 def gemini_sse(*chunks: dict[str, Any], status: int = 200) -> httpx.Response:
     """Return a streamed Gemini reply made of ``chunks``."""
     return sse_response(chunks, status=status)
+
+
+def gemini_without_final_usage(model: ModelConfig, root: Path) -> ModelProvider:
+    """Stream an actual Gemini reply with usage on a text chunk but not on its terminal STOP."""
+    root.mkdir()
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        return gemini_sse(
+            {
+                "candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": "Done."}]}}],
+                "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 3},
+            },
+            {"candidates": [{"index": 0, "finishReason": "STOP"}]},
+        )
+
+    return pipeline_provider(build_adapter(model.model_dump(exclude_none=True), root, respond))
 
 
 def ollama_ndjson(*chunks: dict[str, Any], status: int = 200) -> httpx.Response:

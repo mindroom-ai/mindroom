@@ -16,7 +16,7 @@ from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.ai_run_metadata import model_payload, prior_usage_by_run, prompt_input_tokens, turn_usage
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.budgets.pricing import model_prices, price_provider_calls, run_cost_summary
+from mindroom.budgets.pricing import model_prices, price_run_usage
 from mindroom.config.models import unsupported_level_message
 from mindroom.constants import MAX_DELEGATION_DEPTH, runtime_matrix_homeserver
 from mindroom.delegation.activity import ActivityFeed
@@ -441,12 +441,13 @@ def child_own_usage(
     """
     usage = turn_usage(tuple(prior_usage_by_run(record.metadata).values()), record.metrics)
     provider, model_id = record.model_provider, record.model
-    prices = model_prices(config)
-    cost, unknown = run_cost_summary(usage, model_provider=provider, model_id=model_id, prices=prices)
-    calls, calls_unknown = price_provider_calls((*earlier_calls, *record.provider_calls), prices)
-    unknown |= calls_unknown
-    if cost is None and calls and not unknown:
-        cost = 0.0
+    cost, unknown, _ = price_run_usage(
+        usage,
+        (*earlier_calls, *record.provider_calls),
+        model_provider=provider,
+        model_id=model_id,
+        prices=model_prices(config),
+    )
     if usage is None:
         return None, cost, unknown
     input_tokens = prompt_input_tokens(usage, provider=provider, model_id=model_id, config=config)

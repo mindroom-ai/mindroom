@@ -176,8 +176,8 @@ async def test_retry_and_fallback_keep_three_unmerged_records_and_the_same_run_t
 
     assert len({call.provider_attempt_id for call in calls}) == 3
     assert [(call.model_id, call.outcome, call.tokens) for call in calls] == [
-        ("main-route", "interrupted", partial_1.tokens),
-        ("main-route", "interrupted", partial_2.tokens),
+        ("main-route", "failed", partial_1.tokens),
+        ("main-route", "failed", partial_2.tokens),
         ("backup-route", "completed", final.tokens),
     ]
     assert metrics.tokens == partial_1.tokens + partial_2.tokens + final.tokens

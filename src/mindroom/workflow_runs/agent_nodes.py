@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, cast
 
 from mindroom.ai import run_delegated_child_response
 from mindroom.ai_run_metadata import merge_usage, prior_usage_by_run, turn_usage
-from mindroom.budgets.pricing import model_prices, price_provider_calls, run_cost_summary
+from mindroom.budgets.pricing import model_prices, price_provider_calls, price_run_usage
 from mindroom.constants import LEGACY_COST_ID
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
 from mindroom.delegation.cost import SubagentCost, received_delegation_ids, stored_direct_runs, stored_receipts
@@ -52,6 +52,7 @@ from mindroom.tool_jobs.runtime import TERMINAL_STATUSES, JobAccessError
 from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_execution_scope
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
+from mindroom.workflow_runs.graph import redacted_title
 from mindroom.workflow_runs.limits import budget_exceeded
 from mindroom.workflow_runs.models import (
     LIVE_NODE_STATES,
@@ -607,14 +608,27 @@ async def _read_claimed_job(
         await runtime.jobs.release_wait(job.job_id, claim)
         if isinstance(exc, OSError | sqlite3.OperationalError):
             logger.exception("workflow_agent_outcome_unreadable", run_id=node.run_id, key=node.key)
-            return ("indeterminate", str(exc)), unreadable_turn_usage(node, cost=delegation_child(job).cost_usd), None
+            attempt = run.attempt if job.adapter.get(SPENT_RUNS_KEY) else node.attempt
+            usage = unreadable_turn_usage(node, cost=delegation_child(job).cost_usd, attempt=attempt)
+            return ("indeterminate", str(exc)), usage, None
         raise
     return outcome, usage, claim
 
 
-def unreadable_turn_usage(node: WorkflowNode, *, cost: float | None = None) -> _TurnUsage:
+def unreadable_turn_usage(
+    node: WorkflowNode,
+    *,
+    cost: float | None = None,
+    attempt: int | None = None,
+) -> _TurnUsage:
     """Keep an idempotent ledger entry for dispatched work whose outcome cannot be read."""
-    return [(int(node.links.get("turn", 1)), node.attempt, {"cost_usd": cost, "cost_unknown": True})]
+    return [
+        (
+            int(node.links.get("turn", 1)),
+            node.attempt if attempt is None else attempt,
+            {"cost_usd": cost, "cost_unknown": True},
+        ),
+    ]
 
 
 async def write_turn_usage(store: WorkflowRunStore, node: WorkflowNode, epoch: int, usage: _TurnUsage) -> None:
@@ -653,8 +667,7 @@ async def _job_outcome(
         else (record.handover_content if record is not None else None) or job.result or _NO_ANSWER
     )
     usage: _TurnUsage = []
-    prices = model_prices(runtime.config)
-    node_name = node.name or node.key
+    node_name = redacted_title(node.name) or node.key
     for turn, rec in zip(turns, (*cut_short, record), strict=True):
         is_final = turn is child
         # A continued job charges a cut-short turn to the preceding attempt.
@@ -667,19 +680,17 @@ async def _job_outcome(
             continue
         prior = prior_usage_by_run(rec.metadata)
         used = turn_usage(tuple(prior.values()), rec.metrics)
-        own, cost_unknown = run_cost_summary(used, model_provider=rec.model_provider, model_id=rec.model, prices=prices)
         tools = {run_id: tool_evidence.get(run_id, []) for run_id in (rec.run_id, *prior)}
-        worked = own is not None or any(tools.values()) or _did_model_work(rec, used)
+        worked = any(tools.values()) or _did_model_work(rec, used)
         if worked or (is_final and job.status == "completed"):
             entry = await _spent(
                 rec,
                 used,
-                own,
                 runtime,
                 reading.run_id,
                 node_name=node_name,
                 evidence=tools,
-                cost_unknown=cost_unknown or (is_final and child.subagents_cost_unknown),
+                cost_unknown=is_final and child.subagents_cost_unknown,
             )
             usage.append((key, attempt, entry))
         theirs = child.subagents_cost_usd if is_final else SubagentCost(stored_receipts(rec.metadata)).usd
@@ -751,7 +762,6 @@ async def _received_runs(
 async def _spent(
     run: RunRecord,
     used: RunMetrics | None,
-    cost: float | None,
     runtime: AgentRuntime,
     workflow: str,
     *,
@@ -780,21 +790,19 @@ async def _spent(
     for metrics in merge_usage(*prior_views, own_views).values():
         tokens += metrics.tokens
     tools = [tool for tools in tool_evidence.values() for tool in tools]
-    calls, calls_unknown = price_provider_calls(
-        (
-            replace(
-                call,
-                workflow_run_id=call.workflow_run_id or workflow,
-                node_name=node_name if record is run else call.node_name,
-            )
-            for record in (run, *children)
-            for call in record.provider_calls
-        ),
-        model_prices(runtime.config),
+    prices = model_prices(runtime.config)
+    cost, own_unknown, own_calls = price_run_usage(
+        used,
+        run.provider_calls,
+        model_provider=run.model_provider,
+        model_id=run.model,
+        prices=prices,
     )
-    cost_unknown |= calls_unknown or bool(received_delegation_ids(run.metadata))
-    if cost is None and not cost_unknown and run.provider_calls:
-        cost = 0.0
+    child_calls, children_unknown = price_provider_calls(
+        (call for child in children for call in child.provider_calls),
+        prices,
+    )
+    cost_unknown |= own_unknown or children_unknown or bool(received_delegation_ids(run.metadata))
     return {
         "input_tokens": own_tokens.input_tokens,
         "output_tokens": own_tokens.output_tokens,
@@ -805,7 +813,15 @@ async def _spent(
         "tokens": tokens.to_dict(),
         "tools": len(tools),
         "tool_errors": sum(tool.is_error is True for tool in tools),
-        "provider_calls": [call.to_dict() for call in calls],
+        "provider_calls": [
+            replace(
+                call,
+                workflow_run_id=call.workflow_run_id or workflow,
+                node_name=node_name if own else call.node_name,
+            ).to_dict()
+            for own, calls in ((True, own_calls), (False, child_calls))
+            for call in calls
+        ],
     }
 
 

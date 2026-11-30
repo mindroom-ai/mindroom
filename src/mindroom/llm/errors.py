@@ -56,6 +56,8 @@ class ProviderError(Exception):
     """
 
     retryable: ClassVar[bool] = False
+    # An HTTP or stream rejection is an explicit answer, unlike a lost connection.
+    explicit_rejection: bool = False
 
     def __init__(
         self,
@@ -104,7 +106,7 @@ class RateLimited(ProviderError):  # noqa: N818
 
 
 class ProviderUnavailable(ProviderError):  # noqa: N818
-    """The provider or the network failed before a response completed; retryable."""
+    """A retryable provider rejection or loss of transport before the response completed."""
 
     retryable = True
 

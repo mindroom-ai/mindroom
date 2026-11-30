@@ -71,7 +71,7 @@ def node_label(kind: str, args: Mapping[str, object], name: object = None) -> st
 
 
 def redacted_title(title: str | None) -> str | None:
-    """Return a room-safe run title, redacted and capped at 80 characters as the run card shows it."""
+    """Return a room-safe workflow title or node name, redacted and capped at 80 characters."""
     return redact_sensitive_text(title, max_length=_NAME_CHARS) if title else None
 
 
@@ -185,7 +185,7 @@ def graph_rows(
             "id": ids[node.key],
             "kind": node.kind,
             "label": node.label,
-            "name": redact_sensitive_text(node.name, max_length=_NAME_CHARS) if node.name else None,
+            "name": redacted_title(node.name),
             "phase": phases.index(node.phase) if node.phase else None,
             "group": ids.get(parent_group(node.lane) or "") if parent_group(node.lane) in groups else None,
             "status": state.value,

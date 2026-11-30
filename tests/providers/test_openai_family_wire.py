@@ -27,8 +27,9 @@ from openai.types.responses import ResponseOutputItemAddedEvent, ResponseReasoni
 from pydantic import BaseModel
 from structlog.testing import capture_logs
 
+from mindroom.budgets.pricing import model_prices, price_provider_calls
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig
+from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.error_handling import describe_reply_error
@@ -1928,23 +1929,41 @@ async def test_responses_error_event_is_classified_by_its_code(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
-async def test_failed_response_reports_its_usage_before_raising(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("code", "error_type"),
+    [("context_length_exceeded", ContextWindowExceeded), ("server_error", ProviderUnavailable)],
+)
+async def test_failed_response_reports_its_usage_before_raising(
+    tmp_path: Path,
+    code: str,
+    error_type: type[ProviderError],
+) -> None:
     failed = {
         "type": "response.failed",
         "sequence_number": 2,
-        "response": _response("failed", error={"code": "context_length_exceeded", "message": "too long"}),
+        "response": _response("failed", error={"code": code, "message": "Rejected"}),
     }
     built = _Built(tmp_path, _OPENAI_RESPONSES, _responses_reply(_text_events("")[0], failed))
     events: list[Any] = []
+    attempts: list[ProviderCall] = []
+    request = ModelRequest(
+        messages=[_user()],
+        provider_call_sink=ProviderCallSink(record=attempts.append),
+        overrides=RequestOverrides(transient_retries="caller"),
+    )
 
     async def drain() -> None:
-        async for event in built.adapter.stream(ModelRequest(messages=[_user()])):
+        async for event in built.provider.stream(request):
             events.append(event)  # noqa: PERF401 - the events before the raise are the subject
 
-    with pytest.raises(ContextWindowExceeded):
+    with pytest.raises(error_type):
         await drain()
 
     assert [event.usage.tokens.input_tokens for event in events if isinstance(event, UsageReported)] == [42]
+    model = ModelConfig(**_OPENAI_RESPONSES, pricing=ModelPricing(input=1, output=1))
+    priced, unknown = price_provider_calls(attempts, model_prices(Config(models={"default": model})))
+    [call] = priced
+    assert (call.outcome, call.cost_usd, unknown) == ("failed", 0.000054, False)
 
 
 _REASONING_ITEM = {"id": "rs_1", "type": "reasoning", "summary": [{"type": "summary_text", "text": "Rain is likely."}]}

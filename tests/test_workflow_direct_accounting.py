@@ -16,7 +16,7 @@ from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.ai_run_metadata import with_prior_usage
 from mindroom.budgets.pricing import model_prices
 from mindroom.budgets.spend import collect_monthly_spend
-from mindroom.config.models import ModelPricing
+from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import DIRECT_CHILD_RUNS_KEY, RECEIVED_DELEGATIONS_KEY
 from mindroom.delegation.background import child_snapshot, delegation_child
 from mindroom.delegation.recovery import read_child_run
@@ -40,9 +40,10 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.workflow_runs import agent_nodes
+from mindroom.workflow_runs.graph import redacted_title
 from mindroom.workflow_runs.models import WorkflowRunState
 from mindroom.workflow_runs.saved import save_source
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.conftest import SETTLE_TIMEOUT_SECONDS, install_model_providers
 from tests.fakes.scripted_model import answer, calls, tool_call, usage
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
     agent_cli_api,
@@ -51,6 +52,7 @@ from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a py
     settled_receipt,
     shell_cli_owner,
 )
+from tests.providers.gemini_ollama_support import gemini_without_final_usage
 from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _plain_request, _target
 from tests.scripted_agent_helpers import raising
@@ -332,6 +334,42 @@ async def test_workflow_settles_attempt_cost_once(
     assert not replayed.cost_unknown
 
 
+async def test_workflow_reply_keeps_gemini_provisional_spend_and_redacts_node_name(
+    direct: tuple[_Turn, WorkflowStack],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ledger and terminal hook keep the same lower bound and never expose a credential in a node name."""
+    turn, stack = direct
+    _, ended = _planner(turn)
+    model = ModelConfig(
+        provider="gemini",
+        id="gemini-test",
+        api_key="test-key",
+        pricing=ModelPricing(input=1, output=2),
+    )
+    turn.bot.config.models["default"] = model
+    install_model_providers(monkeypatch, {"default": gemini_without_final_usage(model, tmp_path / "gemini")})
+    task = await _start(turn, stack)
+    sample = "sk-inventedinventedinvented1234"
+    name = f"Review api_key={sample}"
+    assert await stack.result("@0", "agent", {"prompt": "Work."}, {"name": name}) == "Done."
+    [entry] = stack.store.tree_usage_entries(stack.run_id)
+    assert entry["cost_usd"] == pytest.approx(0.000016)
+    assert entry["cost_unknown"] is True
+    await stack.finish_attempt("Done.")
+    await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
+
+    report = ended[-1].run
+    assert report is not None
+    assert report.cost_unknown
+    assert report.subagents_cost_usd == Decimal("0.000016")
+    [call] = report.provider_calls
+    assert call.cost_usd == pytest.approx(0.000016)
+    assert call.node_name == redacted_title(name)
+    assert sample not in str(call.node_name)
+
+
 @pytest.mark.parametrize("entry_flag", [True, False], ids=["ledger-flag", "unpriced-attempt"])
 async def test_workflow_known_spend_can_be_incomplete(direct: tuple[_Turn, WorkflowStack], entry_flag: bool) -> None:
     """A positive ledger sum does not hide unknown spend from the hook or the Matrix payload."""
@@ -413,7 +451,6 @@ async def test_received_job_does_not_count_an_attempt_twice_when_final_run_carri
     entry = await agent_nodes._spent(
         parent,
         None,
-        None,
         runtime,
         "workflow",
         node_name="node",
@@ -435,7 +472,6 @@ async def test_count_each_tool_execution_when_a_run_reuses_a_call_id(direct: tup
     runtime = agent_nodes.AgentRuntime(stack.jobs, stack.context.config, stack.context.runtime_paths)
     entry = await agent_nodes._spent(
         run,
-        None,
         None,
         runtime,
         "workflow",
@@ -477,7 +513,6 @@ async def test_independent_children_can_reuse_a_tool_call_id(direct: tuple[_Turn
     runtime = agent_nodes.AgentRuntime(stack.jobs, config, paths)
     entry = await agent_nodes._spent(
         parent,
-        None,
         None,
         runtime,
         "workflow",

@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from mindroom.constants import llm_request_log_dir
+from mindroom.llm.errors import ProviderUnavailable
 from mindroom.llm.provider import ReasoningDelta, ReportedUsage, TextDelta, ToolCallReady, TurnCompleted, UsageReported
 from mindroom.llm.request_context import REQUEST_ATTRIBUTION_FIELDS, current_llm_request_log_context, json_safe
 from mindroom.llm.usage import ProviderCall
@@ -434,9 +435,12 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
             async for event in events:
                 attempt.observe(event)
                 yield event
-    except Exception:
-        # Progress (including buffered tool arguments) or partial usage means the provider began a response.
-        if not attempt.saw_response:
+    except Exception as error:
+        disconnected = isinstance(error, ConnectionError | TimeoutError) or (
+            isinstance(error, ProviderUnavailable) and error.status_code is None and not error.explicit_rejection
+        )
+        # Stream progress plus a disconnect leaves usage incomplete; a provider rejection is a definitive outcome.
+        if not (attempt.saw_response and disconnected):
             attempt.outcome = "failed"
         raise
     finally:

@@ -180,6 +180,27 @@ def run_cost_summary(
     return cost, unknown
 
 
+def price_run_usage(
+    metrics: RunMetrics | None,
+    calls: Iterable[ProviderCall],
+    *,
+    model_provider: str | None,
+    model_id: str | None,
+    prices: Mapping[tuple[str, str], PricedModel],
+) -> tuple[float | None, bool, tuple[ProviderCall, ...]]:
+    """Price a run's own usage and attempts without adding the same spend twice."""
+    cost, unknown = run_cost_summary(metrics, model_provider=model_provider, model_id=model_id, prices=prices)
+    priced, calls_unknown = price_provider_calls({call.provider_attempt_id: call for call in calls}.values(), prices)
+    unknown |= calls_unknown
+    if not cost:
+        # A provisional report can be priced even if the provider ended the run without final usage.
+        if (calls_usd := sum((call.cost_usd or 0.0 for call in priced), 0.0)) > 0.0:
+            return calls_usd, True, priced
+        if cost is None and priced and not unknown:
+            cost = 0.0
+    return cost, unknown, priced
+
+
 def format_cost_usd(value: float) -> str:
     """Return a USD amount as a micro-dollar decimal string, because Matrix event JSON forbids floats."""
     return f"{value:.6f}".rstrip("0").rstrip(".")

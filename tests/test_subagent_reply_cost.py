@@ -64,6 +64,7 @@ from tests.delegation_helpers import (
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.identity_helpers import entity_ids
+from tests.providers.gemini_ollama_support import gemini_without_final_usage
 from tests.providers.golden_support import pipeline_provider
 from tests.team_turn_helpers import collect_team_reply
 from tests.tool_job_helpers import (
@@ -364,6 +365,30 @@ async def test_missing_usage_on_a_childs_empty_retry_makes_its_priced_receipt_in
     assert saved.own_cost_unknown
     assert telemetry.run is not None
     assert telemetry.run.subagents_cost_usd == Decimal(str(_CHILD_USD))
+    assert telemetry.run.cost_unknown
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conversation", ["native"], indirect=True)
+async def test_a_child_keeps_provisional_gemini_spend_without_final_usage(conversation: _Conversation) -> None:
+    """A successful child with only a provisional report gives its parent the known lower bound, not zero."""
+    await conversation.open()
+    model = ModelConfig(
+        provider="gemini",
+        id="gemini-test",
+        api_key="test-key",
+        pricing=ModelPricing(input=1, output=2),
+    )
+    conversation.config.models["cheap"] = model
+    conversation.agents.models = {"mid": gemini_without_final_usage(model, conversation.tmp_path / "gemini")}
+    telemetry = TurnTelemetry(conversation.config, "default", None)
+    await conversation.reply(_delegate("delegate", "mid"), answer("Done", _LEADER_REQUEST), telemetry=telemetry)
+
+    [child] = conversation.saved_children()
+    assert child.cost_usd == pytest.approx(0.000016)
+    assert child.own_cost_unknown
+    assert telemetry.run is not None
+    assert telemetry.run.subagents_cost_usd == Decimal("0.000016")
     assert telemetry.run.cost_unknown
 
 
