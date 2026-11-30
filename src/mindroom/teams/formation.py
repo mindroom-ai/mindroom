@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 
 from mindroom.agent_loop.helper import complete_prompt
 from mindroom.agent_policy import unsupported_team_agent_message
-from mindroom.config.resolution import router_judgment
+from mindroom.config.judgment_resolution import router_judgment
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.helper_usage import record_system_usage
 from mindroom.judgment.evaluator import create_choice_evaluator

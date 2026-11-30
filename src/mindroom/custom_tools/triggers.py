@@ -18,7 +18,7 @@ from mindroom.authorization import (
     is_sender_allowed_for_agent_reply_in_room,
 )
 from mindroom.background_tasks import run_blocking_until_complete
-from mindroom.config.judgment import DEFAULT_JUDGMENT
+from mindroom.config.judgment_resolution import resolve_judgment
 from mindroom.config.triggers import (
     Ed25519EventSourceConfig,
     GitHubEventSourceConfig,
@@ -62,6 +62,7 @@ from mindroom.reactive_triggers.management import (
     can_view_reactive_trigger,
     delete_trigger_sync,
     get_trigger_record,
+    is_trigger_owner,
     read_thread_tag_present,
     refresh_reactive_state_on_reenable,
     set_trigger_enabled_sync,
@@ -879,7 +880,8 @@ class TriggersTools(Toolkit):
         """Inspect triggers, recent firing history, or dry-run a trigger.
 
         Actions (pass only parameters for the chosen action):
-        - `list`: list triggers and authorized `event_sources` (optional `include_disabled`, default true).
+        - `list`: list triggers and authorized `event_sources` (optional `include_disabled`, default true). Any
+          `unreadable_trigger_ids` are stored rules that cannot run and can only be deleted.
         - `history`: recent firings (optional `trigger_id`, `limit` 1..100 default 20).
         - `test`: dry-run matching/triage for `trigger_id` with sample `text`, `actor`, `kind`, `sample_data`.
         """
@@ -1313,7 +1315,7 @@ class TriggersTools(Toolkit):
 
         def _create_direct() -> ExternalTriggerRecord:
             with trigger_id_creation_lock(context.runtime_paths):
-                if reactive_store.get_trigger(resolved_trigger_id) is not None:
+                if reactive_store.get_trigger_row_identity(resolved_trigger_id) is not None:
                     msg = f"external trigger already exists: {resolved_trigger_id}"
                     raise ExternalTriggerStoreError(msg)
                 return external_store.create_record(
@@ -1351,6 +1353,7 @@ class TriggersTools(Toolkit):
             list[ExternalTriggerRecord],
             list[ReactiveTriggerRecord],
             dict[str, ScriptCheckCheckpoint],
+            list[str],
         ]:
             reactive_store = ReactiveTriggerStore(context.runtime_paths)
             ext = [
@@ -1369,9 +1372,12 @@ class TriggersTools(Toolkit):
                     cp = reactive_store.get_script_check_checkpoint(r.trigger_id)
                     if cp is not None:
                         checkpoints[r.trigger_id] = cp
-            return ext, reactive, checkpoints
+            unreadable_ids = reactive_store.list_unreadable_trigger_ids(owner_user_ids=None if is_admin else owner_ids)
+            return ext, reactive, checkpoints, unreadable_ids
 
-        external_records, reactive_records, checkpoints = await run_blocking_until_complete(_load_records)
+        external_records, reactive_records, checkpoints, unreadable_ids = await run_blocking_until_complete(
+            _load_records,
+        )
         external_payloads = [self._record_payload(record) for record in external_records]
         event_sources = _event_sources_registry(context)
         room_state_cache: dict[str, RoomStateSnapshot | None] = {}
@@ -1404,6 +1410,7 @@ class TriggersTools(Toolkit):
             external_triggers=external_payloads,
             reactive_triggers=reactive_payloads,
             event_sources=await _visible_event_sources_payload(context),
+            **({"unreadable_trigger_ids": unreadable_ids} if unreadable_ids else {}),
         )
 
     async def _update_trigger(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
@@ -1503,6 +1510,17 @@ class TriggersTools(Toolkit):
 
     async def _delete_trigger(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
         resolved_trigger_id = _require_non_empty_arg(args["trigger_id"], "trigger_id", "delete")
+
+        def _authorize_unreadable_owner(owner_user_id: str) -> None:
+            if not self._is_admin(context) and not is_trigger_owner(
+                context.requester_id,
+                owner_user_id,
+                context.config,
+                context.runtime_paths,
+            ):
+                msg = f"external trigger not found: {resolved_trigger_id}"
+                raise ReactiveTriggerStoreError(msg)
+
         await run_blocking_until_complete(
             partial(
                 delete_trigger_sync,
@@ -1511,6 +1529,7 @@ class TriggersTools(Toolkit):
                 resolved_trigger_id,
                 actor_user_id=context.requester_id,
                 authorize_reactive=partial(self._require_reactive_owner_or_admin, context),
+                authorize_unreadable_owner=_authorize_unreadable_owner,
             ),
         )
         return self._payload("ok", action="delete", trigger_id=resolved_trigger_id)
@@ -2574,14 +2593,17 @@ def _resolve_unique_reactive_trigger_id(
         if not stripped or TRIGGER_ID_PATTERN.fullmatch(stripped) is None:
             msg = "trigger_id must match ^[A-Za-z0-9_-]{1,64}$"
             raise ValueError(msg)
-        if external_store.get_record(stripped) is not None or reactive_store.get_trigger(stripped) is not None:
+        if (
+            external_store.get_record(stripped) is not None
+            or reactive_store.get_trigger_row_identity(stripped) is not None
+        ):
             msg = f"Trigger already exists: {stripped}"
             raise ReactiveTriggerDuplicateError(msg)
         return stripped
 
     for _ in range(10):
         candidate = generate_trigger_id()
-        if external_store.get_record(candidate) is None and reactive_store.get_trigger(candidate) is None:
+        if external_store.get_record(candidate) is None and reactive_store.get_trigger_row_identity(candidate) is None:
             return candidate
     msg = "Failed to generate a unique trigger_id."
     raise ReactiveTriggerStoreError(msg)
@@ -2607,13 +2629,12 @@ def _build_triage_spec(
     if triage_threshold is not None:
         values["threshold"] = triage_threshold
     spec = TriageSpec.model_validate(values)
-    alias = spec.judgment or DEFAULT_JUDGMENT
-    if alias not in context.config.judgments:
+    if resolve_judgment(context.config, spec.judgment) is None:
         available = ", ".join(sorted(context.config.judgments)) or "(none)"
         if spec.judgment is None:
             msg = f"No triage_judgment specified and judgments.default is not configured. Available judgment aliases: {available}"
         else:
-            msg = f"Unknown triage_judgment {alias!r}. Available judgment aliases: {available}"
+            msg = f"Unknown triage_judgment {spec.judgment!r}. Available judgment aliases: {available}"
         raise ValueError(msg)
     return spec
 

@@ -20,6 +20,7 @@ export interface SchemaHint {
   key_placeholder?: string;
   secret?: boolean;
   multiline?: boolean;
+  explicit_null?: boolean;
   /** Error-path tag of a union variant whose discriminator has no fixed value. */
   union_tag?: string;
 }

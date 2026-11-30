@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 
 from mindroom.agent_descriptions import describe_agent
 from mindroom.agent_loop.helper import complete_prompt
-from mindroom.config.resolution import router_judgment
+from mindroom.config.judgment_resolution import router_judgment
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.helper_usage import record_system_usage

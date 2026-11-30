@@ -330,6 +330,7 @@ async def test_reranker_threshold_is_independent_of_the_registry(
         paths,
         owner="agent",
         question_id=question.id,
+        threshold=0.8,
     )
     assert evaluate is not None
     request = build_judgment_request(question, (JudgmentMessage("user", "Hello"),), instructions="")

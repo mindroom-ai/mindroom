@@ -85,6 +85,7 @@ Matrix sync callback
 | `participation_hook.py` | The reply's participation check as a pre-request loop hook: the configured judgment backend on a projection with tool calls and files as placeholders, or a decision request on the reply's exact messages, ending the run when it stays silent |
 | `judgment/` | Backend-independent boolean and choice questions, minimized context, shared execution limits, the bounded HTTP client, and LLM, System One, and OpenAI Decisions adapters |
 | `config/judgment.py` | Provider definitions for the named `judgments` registry; probability thresholds belong to each use site |
+| `config/judgment_resolution.py` | Named judgment lookup and inheritance for agent participation, mid-turn, and cold-cache settings |
 | `config/participation.py` | Inheritable adaptive participation settings, including the judgment alias and threshold |
 | `participation_judgment.py` | Bind the participation rubric to the resolved judge and map its result to a participation decision |
 | `mid_turn.py` | Per-response finish-or-wrap-up decisions over immutable queued-message snapshots |
@@ -303,7 +304,7 @@ Matrix sync callback
 | `config/main.py` | Root Pydantic schema, validation, and serialization without loading providers or building tool registries |
 | `config/runtime.py` | Load authored YAML, expand the agent roster, and validate against providers and tool registries |
 | `config/authored_overrides.py` | Layers authored tool overrides and defines the sentinel that clears an inherited override |
-| `config/resolution.py` | What one agent, team, or scope gets from the config, including inherited feature settings and named judgment lookup (`resolve_scope`, `resolve_agent`, and one function per fact) |
+| `config/resolution.py` | What one agent, team, or scope gets from the config, with inherited settings applied (`resolve_scope`, `resolve_agent`, and one function per fact) |
 | `config/personal_rooms.py` | Opt-in personal-room settings and validation for commands, aliases, and message templates |
 | `config/personal_agents.py` | `personal_agents` templates, the roster store, and expansion of roster entries into ordinary agents before config validation |
 | `config/slack.py` | The top-level `slack:` section: the email domain and Matrix user ID template that map Slack workspace members to Matrix users; also validates the `slack` tool's `channels` and `room` across agents and lists the agents that answer Slack channels |

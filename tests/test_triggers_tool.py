@@ -6,7 +6,9 @@ import asyncio
 import json
 import math
 import re
+import sqlite3
 import time
+from contextlib import closing
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -758,6 +760,51 @@ async def test_unified_list_disable_delete_and_rotate(tmp_path: Path) -> None:
         assert _payload(await tool.triggers_write(action="delete", trigger_id="reactive-1"))["status"] == "ok"
         assert _payload(await tool.triggers_write(action="delete", trigger_id="direct-1"))["status"] == "ok"
         assert _payload(await tool.triggers_read(action="list"))["triggers"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deleter", ["@owner:example.org", "@admin:example.org"], ids=["owner", "admin"])
+async def test_list_and_delete_unreadable_reactive_trigger(tmp_path: Path, deleter: str) -> None:
+    """Only the owner and administrators can discover and delete an incompatible rule."""
+    _record_rooms(tmp_path)
+    config = _config(admin_users=["@admin:example.org"])
+    tool = TriggersTools()
+    owner = _context(tmp_path, config=config)
+    with tool_runtime_context(owner):
+        for trigger_id in ("old_rule", "room_watch"):
+            created = _payload(await tool.triggers_write(action="watch_room", trigger_id=trigger_id, prompt="Watch"))
+            assert created["status"] == "ok", created
+
+    store = ReactiveTriggerStore(owner.runtime_paths)
+    legacy = {"instructions": "Decide if relevant", "provider": "llm", "model": "haiku", "timeout_seconds": 5.0}
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.execute(
+            "UPDATE reactive_triggers SET spec_json = json_set(spec_json, '$.triage', json(?)) WHERE trigger_id = ?",
+            (json.dumps(legacy), "old_rule"),
+        )
+
+    with tool_runtime_context(owner):
+        listed = _payload(await tool.triggers_read(action="list"))
+        assert [r["trigger_id"] for r in listed["triggers"]] == ["room_watch"]
+        assert listed["unreadable_trigger_ids"] == ["old_rule"]
+        duplicate = _payload(await tool.triggers_write(action="create", trigger_id="old_rule", public_key=_PUBLIC_KEY))
+        assert "already exists" in duplicate["message"]
+
+    with tool_runtime_context(_context(tmp_path, requester_id="@other-owner:example.org", config=config)):
+        listed = _payload(await tool.triggers_read(action="list"))
+        assert listed["status"] == "ok"
+        assert "unreadable_trigger_ids" not in listed
+        denied = _payload(await tool.triggers_write(action="delete", trigger_id="old_rule"))
+        assert denied["status"] == "error"
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        assert conn.execute("SELECT 1 FROM reactive_triggers WHERE trigger_id = 'old_rule'").fetchone() is not None
+
+    with tool_runtime_context(_context(tmp_path, requester_id=deleter, config=config)):
+        assert _payload(await tool.triggers_read(action="list"))["unreadable_trigger_ids"] == ["old_rule"]
+        assert _payload(await tool.triggers_write(action="delete", trigger_id="old_rule"))["status"] == "ok"
+        assert "unreadable_trigger_ids" not in _payload(await tool.triggers_read(action="list"))
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        assert conn.execute("SELECT 1 FROM reactive_triggers WHERE trigger_id = 'old_rule'").fetchone() is None
 
 
 def test_triggers_registration_alias_and_deferral_policy(tmp_path: Path) -> None:

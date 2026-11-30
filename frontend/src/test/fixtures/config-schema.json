@@ -1349,7 +1349,10 @@
           ],
           "default": null,
           "description": "Idle seconds before a thread counts as cold; unset uses the route's cache lifetime, or 3600 without one",
-          "title": "Idle Seconds"
+          "title": "Idle Seconds",
+          "x-mindroom": {
+            "explicit_null": true
+          }
         },
         "judgment": {
           "anyOf": [
@@ -1366,6 +1369,7 @@
           "description": "Judgment alias; unset inherits judgments.default. If there is no default, or judgment is disabled, ask the cheap model itself",
           "title": "Judgment",
           "x-mindroom": {
+            "explicit_null": true,
             "reference": "judgment_or_disabled"
           }
         },
@@ -4393,6 +4397,7 @@
           "description": "Judgment alias; unset inherits judgments.default",
           "title": "Judgment",
           "x-mindroom": {
+            "explicit_null": true,
             "reference": "judgment"
           }
         },
@@ -4427,7 +4432,10 @@
           ],
           "default": null,
           "description": "Reaction such as \ud83d\udc40 added when a queued message can wait; the message remains queued",
-          "title": "Defer Reaction"
+          "title": "Defer Reaction",
+          "x-mindroom": {
+            "explicit_null": true
+          }
         }
       },
       "title": "MidTurnConfig",
@@ -4756,7 +4764,10 @@
           ],
           "default": null,
           "description": "Reaction such as \ud83d\udc4d added to a deliberately declined message; unset keeps declines invisible",
-          "title": "Decline Reaction"
+          "title": "Decline Reaction",
+          "x-mindroom": {
+            "explicit_null": true
+          }
         },
         "judgment": {
           "anyOf": [
@@ -4773,6 +4784,7 @@
           "description": "Judgment alias; unset inherits judgments.default. If there is no default, or judgment is disabled, use the agent's reply model",
           "title": "Judgment",
           "x-mindroom": {
+            "explicit_null": true,
             "reference": "judgment_or_disabled"
           }
         },

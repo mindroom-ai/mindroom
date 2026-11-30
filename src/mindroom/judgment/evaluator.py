@@ -48,7 +48,7 @@ def create_judgment_evaluator(
     *,
     owner: str,
     question_id: str,
-    threshold: float = 0.8,
+    threshold: float,
     summary_question_id: str | None = None,
 ) -> _JudgmentEvaluator[bool] | None:
     """Bind a boolean backend without starting an inference request."""
@@ -75,7 +75,7 @@ def create_choice_evaluator(
     *,
     owner: str,
     question_id: str,
-    threshold: float = 0.8,
+    threshold: float,
 ) -> _JudgmentEvaluator[ChoiceDecision] | None:
     """Bind a choice backend without starting an inference request."""
     if isinstance(settings, LLMJudgmentConfig):

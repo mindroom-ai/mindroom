@@ -11,8 +11,9 @@ from pydantic import ValidationError
 from structlog.testing import capture_logs
 
 from mindroom.config.judgment import LLMJudgmentConfig
+from mindroom.config.judgment_resolution import cold_cache_judgment
 from mindroom.config.main import Config
-from mindroom.config.resolution import cheap_model, cold_cache_judgment
+from mindroom.config.resolution import cheap_model
 from mindroom.judgment.answers import JudgmentResult
 from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_cache_model
 from mindroom.judgment.state import MAX_REQUEST_BYTES, JudgmentMessage

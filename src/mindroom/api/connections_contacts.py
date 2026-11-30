@@ -14,7 +14,7 @@ from mindroom.api import config_lifecycle
 from mindroom.api.auth import require_connections_user
 from mindroom.api.connection_agents import CONNECTIONS_HEADERS, EmptyMutation, require_connections_same_origin
 from mindroom.background_tasks import run_blocking_until_complete
-from mindroom.config.resolution import contacts_judgment
+from mindroom.config.judgment_resolution import contacts_judgment
 from mindroom.contacts import flow
 from mindroom.contacts.parties import agent_party, owner_contact_agents, party_name
 from mindroom.contacts.store import (

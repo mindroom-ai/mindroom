@@ -15,7 +15,7 @@ class MidTurnConfig(BaseModel):
     judgment: JudgmentAlias | None = Field(
         default=None,
         description="Judgment alias; unset inherits judgments.default",
-        json_schema_extra=dashboard_hint(reference="judgment"),
+        json_schema_extra=dashboard_hint(reference="judgment", explicit_null=True),
     )
     threshold: JudgmentThreshold = Field(
         default=0.8,
@@ -32,6 +32,7 @@ class MidTurnConfig(BaseModel):
         max_length=64,
         pattern=r"\S",
         description="Reaction such as 👀 added when a queued message can wait; the message remains queued",
+        json_schema_extra=dashboard_hint(explicit_null=True),
     )
 
     @field_validator("judgment")

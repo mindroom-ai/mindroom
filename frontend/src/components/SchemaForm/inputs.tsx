@@ -43,9 +43,9 @@ export const NONE_OPTION = "__none__";
 const SELECT_CLASS =
   "glass-control h-10 w-full px-3 text-sm focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-50";
 
-// Nullable fields whose default is null only need "set or not"; nullable
-// fields with another default, or none reported, also need an explicit null,
-// as do authored nulls.
+// Nullable fields whose default is null only need "set or not" unless the
+// schema distinguishes explicit null from omission (for example, inheritable
+// overrides). Other defaults and already authored nulls also need three states.
 export function presenceMode(
   node: SchemaNode,
   required: boolean,
@@ -58,6 +58,7 @@ export function presenceMode(
     !required &&
     node.hasDefault &&
     node.defaultValue === null &&
+    !node.hint.explicit_null &&
     value !== null
   ) {
     return "toggle";

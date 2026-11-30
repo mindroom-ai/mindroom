@@ -326,6 +326,7 @@ async def update_room_trigger(
 async def delete_room_trigger(request: Request, member: _Member, room_id: str, trigger_id: str) -> Response:
     """Delete one trigger belonging to ``room_id``; owner only."""
     config, runtime_paths = _require_trigger_runtime(request)
+    # An unreadable rule has no verifiable room association. Leave its cleanup to the owner-scoped tool.
     await _require_owned_room_trigger(request, runtime_paths, config, room_id, trigger_id, member.user_id)
     await _run_store(
         lambda: delete_trigger_sync(

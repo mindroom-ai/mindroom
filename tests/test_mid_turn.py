@@ -22,10 +22,10 @@ from mindroom.ai_runtime import (
     told_to_pause,
 )
 from mindroom.config.agent import AgentConfig
+from mindroom.config.judgment_resolution import mid_turn, mid_turn_judgment
 from mindroom.config.main import Config
 from mindroom.config.mid_turn import MidTurnConfig
 from mindroom.config.models import BackgroundToolJobsConfig
-from mindroom.config.resolution import mid_turn, mid_turn_judgment
 from mindroom.constants import ATTACHMENT_IDS_KEY, ORIGINAL_SENDER_KEY
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.custom_tools.job import JobTools

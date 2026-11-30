@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 # The dashboard's configSchema.ts understands exactly this hint vocabulary.
 HINT_KEY = "x-mindroom"
-_HINT_FIELDS = {"reference", "key_reference", "key_placeholder", "secret", "multiline"}
+_HINT_FIELDS = {"reference", "key_reference", "key_placeholder", "secret", "multiline", "explicit_null"}
 _REFERENCE_KINDS = {"model", "agent", "personal_room_agent", "room", "tool", "judgment", "judgment_or_disabled"}
 
 
@@ -271,3 +271,20 @@ def test_judgment_aliases_use_judgment_pickers() -> None:
         "ContactsConfig": "judgment_or_disabled",
     }
     assert Config.model_json_schema()["properties"]["judgments"][HINT_KEY] == {"key_placeholder": "default"}
+
+
+def test_inheritable_nullable_overrides_allow_explicit_null() -> None:
+    """Only fields where omission can inherit a different value advertise explicit null."""
+    assert {
+        (model.__name__, name)
+        for model, name, field in _walk_fields()
+        if cast("dict[str, dict[str, object]]", field.json_schema_extra or {}).get(HINT_KEY, {}).get("explicit_null")
+        is True
+    } == {
+        ("ParticipationConfig", "decline_reaction"),
+        ("ParticipationConfig", "judgment"),
+        ("MidTurnConfig", "defer_reaction"),
+        ("MidTurnConfig", "judgment"),
+        ("ColdCacheConfig", "idle_seconds"),
+        ("ColdCacheConfig", "judgment"),
+    }

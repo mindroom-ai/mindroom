@@ -7,8 +7,8 @@ from pydantic import ValidationError
 
 from mindroom.config.agent import AgentConfig
 from mindroom.config.contacts import CONTACT_CONTROL_TOOLS, ContactsConfig
+from mindroom.config.judgment_resolution import contacts_judgment
 from mindroom.config.main import Config
-from mindroom.config.resolution import contacts_judgment
 
 
 def test_contacts_are_off_by_default() -> None:

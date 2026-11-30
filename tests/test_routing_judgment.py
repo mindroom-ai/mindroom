@@ -14,9 +14,9 @@ from structlog.testing import capture_logs
 from mindroom import routing
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.judgment import LLMJudgmentConfig
+from mindroom.config.judgment_resolution import router_judgment
 from mindroom.config.main import Config
 from mindroom.config.models import RouterConfig
-from mindroom.config.resolution import router_judgment
 from mindroom.constants import ROUTER_AGENT_NAME, SOURCE_KIND_KEY, TEAM_MEMBERS_CONTENT_KEY, THREAD_SUMMARY_CONTENT_KEY
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND

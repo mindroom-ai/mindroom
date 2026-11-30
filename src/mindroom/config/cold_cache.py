@@ -16,6 +16,7 @@ class ColdCacheConfig(BaseModel):
         default=None,
         ge=1,
         description="Idle seconds before a thread counts as cold; unset uses the route's cache lifetime, or 3600 without one",
+        json_schema_extra=dashboard_hint(explicit_null=True),
     )
     judgment: JudgmentAlias | None = Field(
         default=None,
@@ -23,7 +24,7 @@ class ColdCacheConfig(BaseModel):
             "Judgment alias; unset inherits judgments.default. If there is no default, or judgment is disabled, "
             "ask the cheap model itself"
         ),
-        json_schema_extra=dashboard_hint(reference="judgment_or_disabled"),
+        json_schema_extra=dashboard_hint(reference="judgment_or_disabled", explicit_null=True),
     )
     threshold: JudgmentThreshold = Field(
         default=0.8,

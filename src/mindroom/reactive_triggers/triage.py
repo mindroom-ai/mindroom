@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from mindroom.config.judgment import DEFAULT_JUDGMENT
+from mindroom.config.judgment_resolution import resolve_judgment
 from mindroom.judgment.evaluator import create_judgment_evaluator
 from mindroom.judgment.state import (
     JudgmentMessage,
@@ -58,8 +58,7 @@ async def evaluate_triage(
     if triage is None:
         return TriageOutcome(act=True, reason=None, failure=None)
 
-    alias = triage.judgment or DEFAULT_JUDGMENT
-    judgment_cfg = config.judgments.get(alias)
+    judgment_cfg = resolve_judgment(config, triage.judgment)
     if judgment_cfg is None:
         return TriageOutcome(act=False, reason=None, failure="unknown_judgment")
 

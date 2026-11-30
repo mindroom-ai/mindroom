@@ -3,9 +3,9 @@
 import pytest
 from pydantic import ValidationError
 
+from mindroom.config.judgment_resolution import participation, participation_judgment
 from mindroom.config.main import Config
 from mindroom.config.participation import ParticipationConfig
-from mindroom.config.resolution import participation, participation_judgment
 
 
 @pytest.mark.parametrize("settings", [None, {}])

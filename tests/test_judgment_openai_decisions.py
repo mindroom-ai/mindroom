@@ -329,8 +329,14 @@ async def test_evaluators_use_the_shared_openai_credential(tmp_path: Path, monke
     """The backend authenticates with the OpenAI key MindRoom models use and is skipped without one."""
     paths = test_runtime_paths(tmp_path)
     settings = OpenAIDecisionsJudgmentConfig(provider="openai_decisions", timeout_seconds=2)
-    assert create_judgment_evaluator(settings, Config(), paths, owner="agent", question_id="simple_task") is None
-    assert create_choice_evaluator(settings, Config(), paths, owner="router", question_id="responder") is None
+    assert (
+        create_judgment_evaluator(settings, Config(), paths, owner="agent", question_id="simple_task", threshold=0.8)
+        is None
+    )
+    assert (
+        create_choice_evaluator(settings, Config(), paths, owner="router", question_id="responder", threshold=0.8)
+        is None
+    )
 
     get_runtime_shared_credentials_manager(paths).save_credentials("openai", {"api_key": "stored-openai-key"})
     calls: list[tuple[str, str]] = []
@@ -369,7 +375,10 @@ async def test_named_credentials_service_replaces_the_openai_credential(
     credentials = get_runtime_shared_credentials_manager(paths)
     credentials.save_credentials("openai", {"api_key": "proxy-key"})
     settings = OpenAIDecisionsJudgmentConfig(provider="openai_decisions", credentials_service="openai_direct")
-    assert create_judgment_evaluator(settings, Config(), paths, owner="agent", question_id="simple_task") is None
+    assert (
+        create_judgment_evaluator(settings, Config(), paths, owner="agent", question_id="simple_task", threshold=0.8)
+        is None
+    )
 
     credentials.save_credentials("openai_direct", {"api_key": "direct-key"})
     calls: list[str] = []
@@ -380,7 +389,14 @@ async def test_named_credentials_service_replaces_the_openai_credential(
         return response
 
     install_judgment_post(monkeypatch, post)
-    evaluate = create_judgment_evaluator(settings, Config(), paths, owner="agent", question_id="simple_task")
+    evaluate = create_judgment_evaluator(
+        settings,
+        Config(),
+        paths,
+        owner="agent",
+        question_id="simple_task",
+        threshold=0.8,
+    )
     assert evaluate is not None
     assert (await evaluate(_request())).decision is True
     assert calls == ["direct-key"]

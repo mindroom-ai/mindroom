@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import sqlite3
 import time
+from contextlib import closing
 from dataclasses import asdict, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -553,6 +555,23 @@ def test_owner_only_patch_and_delete_reject_admins_and_foreign_room_triggers(tmp
     assert h.req("DELETE", ROOM_A, ALICE_BRIDGE, "wh_room_a").status_code == 204
     assert h.req("DELETE", ROOM_A, ALICE_BRIDGE, "tr_watch_a_to_b").status_code == 204
     assert h.req("GET", ROOM_A, ALICE).json() == {"triggers": []}
+
+
+def test_room_api_cannot_manage_unreadable_rule_without_room_association(tmp_path: Path) -> None:
+    """A broken row cannot hide a room's other rules or bypass room-scoped authorization."""
+    h = _Harness(tmp_path, admins=[BOB])
+    source = RoomMessageSourceSpec(room_id=ROOM_A)
+    unreadable = h.add_reactive("tr_unreadable", source)
+    h.add_reactive("tr_readable", source)
+    with closing(sqlite3.connect(h.reactive_store.db_path)) as conn, conn:
+        conn.execute("UPDATE reactive_triggers SET spec_json = '{}' WHERE trigger_id = ?", (unreadable.trigger_id,))
+
+    for caller in (ALICE, BOB):
+        listed = h.req("GET", ROOM_A, caller)
+        assert listed.status_code == 200
+        assert [row["trigger_id"] for row in listed.json()["triggers"]] == ["tr_readable"]
+        assert h.req("DELETE", ROOM_A, caller, unreadable.trigger_id).status_code == 404
+    assert h.reactive_store.get_trigger_row_identity(unreadable.trigger_id) == (unreadable.rule_uid, ALICE)
 
 
 def test_reenable_refreshes_cursor_and_tag_checkpoint_wakes_drain_and_bounds_tag_read(

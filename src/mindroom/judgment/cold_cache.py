@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from mindroom.config.resolution import cold_cache_judgment
+from mindroom.config.judgment_resolution import cold_cache_judgment
 from mindroom.constants import PROMPT_CACHE_IDLE_SECONDS
 from mindroom.judgment.evaluator import create_judgment_evaluator
 from mindroom.judgment.state import JudgmentMessage, JudgmentQuestion, fit_judgment_request

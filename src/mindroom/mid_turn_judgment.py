@@ -6,7 +6,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.config.judgment import LLMJudgmentConfig
-from mindroom.config.resolution import mid_turn, mid_turn_judgment
+from mindroom.config.judgment_resolution import mid_turn, mid_turn_judgment
 from mindroom.judgment.evaluator import create_judgment_evaluator
 from mindroom.logging_config import get_logger
 from mindroom.mid_turn import MID_TURN_QUESTION, MidTurnGate, message_text_for_judgment

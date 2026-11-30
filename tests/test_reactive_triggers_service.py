@@ -2260,8 +2260,9 @@ async def test_drain_refreshes_config_per_firing_and_after_triage(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_corrupt_spec_json_marks_pending_firing_failed_without_blocking_healthy_firings(tmp_path: Path) -> None:
-    """A corrupt spec_json row fails immediately instead of staying pending forever and blocking healthy firings."""
+@pytest.mark.parametrize("claimed", [False, True], ids=["pending", "claimed"])
+async def test_corrupt_spec_json_fails_firing_without_blocking_healthy_firings(tmp_path: Path, claimed: bool) -> None:
+    """An unreadable rule fails its firings immediately while healthy rules continue to deliver."""
     config, runtime_paths = _make_config(tmp_path)
     store = ReactiveTriggerStore(runtime_paths)
     bot = _make_fake_bot()
@@ -2270,6 +2271,8 @@ async def test_corrupt_spec_json_marks_pending_firing_failed_without_blocking_he
     store.create_trigger(_external_event_rule("tr_healthy"))
     store.enqueue_firing("tr_corrupt", "deliv-corrupt", _external_event("deliv-corrupt"))
     store.enqueue_firing("tr_healthy", "deliv-healthy", _external_event("deliv-healthy"))
+    if claimed:
+        assert store.claim_firing(1, now=time.time()) == "claimed"
     with store._write_transaction() as conn:
         conn.execute("UPDATE reactive_triggers SET spec_json = '{not valid json' WHERE trigger_id = 'tr_corrupt'")
 
@@ -2291,7 +2294,7 @@ async def test_corrupt_spec_json_marks_pending_firing_failed_without_blocking_he
     assert f_corrupt is not None
     assert f_corrupt.status == "failed"
     assert f_corrupt.next_retry_at is None
-    assert f_corrupt.error_message == "unexpected_error:ValidationError"
+    assert f_corrupt.error_message == "unreadable_rule"
     assert f_healthy is not None
     assert f_healthy.status == "delivered"
     assert store.list_due_firings() == []

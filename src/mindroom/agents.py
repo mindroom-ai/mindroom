@@ -31,8 +31,9 @@ from mindroom.approval.tool_approval import (
     tool_may_require_approval,
     toolkit_approval_alias,
 )
+from mindroom.config.judgment_resolution import participation
 from mindroom.config.models import EffectiveToolConfig
-from mindroom.config.resolution import memory_backend, participation
+from mindroom.config.resolution import memory_backend
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.computer_announcement import computer_announcement_middleware
 from mindroom.custom_tools.job import JobTools

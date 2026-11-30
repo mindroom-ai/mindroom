@@ -71,10 +71,18 @@ const ROOT: JsonSchema = {
           default: "",
           "x-mindroom": { multiline: true },
         },
+        decline_reaction: {
+          anyOf: [{ type: "string" }, { type: "null" }],
+          default: null,
+          "x-mindroom": { explicit_null: true },
+        },
         judgment: {
           anyOf: [{ type: "string" }, { type: "null" }],
           default: null,
-          "x-mindroom": { reference: "judgment_or_disabled" },
+          "x-mindroom": {
+            reference: "judgment_or_disabled",
+            explicit_null: true,
+          },
         },
         threshold: { type: "number", default: 0.5 },
       },
@@ -494,6 +502,24 @@ describe("SchemaFields", () => {
     expect(lastValue()).toEqual({});
   });
 
+  it("distinguishes an inherited reaction from an explicit none and a string", () => {
+    const { lastValue } = renderFixture({ participation: {} });
+    const reaction = screen.getByRole("textbox", { name: "Decline reaction" });
+    const none = screen.getByLabelText("Set to none", {
+      selector: `[id="${reaction.id}-none"]`,
+    });
+    fireEvent.click(none);
+    expect(lastValue()).toEqual({ participation: { decline_reaction: null } });
+    expect(reaction).toBeDisabled();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reset Decline reaction" }),
+    );
+    expect(lastValue()).toEqual({ participation: {} });
+    fireEvent.change(reaction, { target: { value: "👍" } });
+    expect(lastValue()).toEqual({ participation: { decline_reaction: "👍" } });
+  });
+
   it("merges judgment aliases with extra references and keeps disabled last", () => {
     const { lastValue } = renderFixture({ participation: {} });
     const judgment = screen.getByRole<HTMLSelectElement>("combobox", {
@@ -501,11 +527,16 @@ describe("SchemaFields", () => {
     });
     expect(Array.from(judgment.options, (option) => option.value)).toEqual([
       "__default__",
+      "__none__",
       "default",
       "fast",
       "helper",
       "disabled",
     ]);
+    fireEvent.change(judgment, { target: { value: "__none__" } });
+    expect(lastValue()).toEqual({ participation: { judgment: null } });
+    fireEvent.change(judgment, { target: { value: "__default__" } });
+    expect(lastValue()).toEqual({ participation: {} });
     fireEvent.change(judgment, { target: { value: "disabled" } });
     expect(lastValue()).toEqual({ participation: { judgment: "disabled" } });
   });
@@ -903,6 +934,7 @@ describe("SchemaSection", () => {
     const { container } = renderSection([
       "debounce_seconds",
       "instructions",
+      "decline_reaction",
       "judgment",
       "threshold",
     ]);

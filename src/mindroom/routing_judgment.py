@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.agent_descriptions import describe_agent
 from mindroom.config.judgment import LLMJudgmentConfig
-from mindroom.config.resolution import router_judgment
+from mindroom.config.judgment_resolution import router_judgment
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.judgment.conversation import message_judgment_text

@@ -16,7 +16,8 @@ from mindroom import reply_lifecycle as rl
 from mindroom.ai_runtime import bind_mid_turn_conversation_context
 from mindroom.automations.steps import is_automation_hook_source
 from mindroom.background_tasks import create_background_task
-from mindroom.config.resolution import memory_backend, mid_turn
+from mindroom.config.judgment_resolution import mid_turn
+from mindroom.config.resolution import memory_backend
 from mindroom.constants import CONTINUED_RUNS_METADATA_KEY
 from mindroom.contacts.turns import contact_room
 from mindroom.conversation_resolver import read_fresh_thread_history

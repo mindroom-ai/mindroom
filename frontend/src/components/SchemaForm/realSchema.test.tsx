@@ -60,11 +60,7 @@ function expandEverything() {
 function judgmentChoices() {
   return screen
     .getAllByRole<HTMLSelectElement>("combobox", { name: "Judgment" })
-    .map((select) =>
-      Array.from(select.options, (option) => option.value).filter(
-        (value) => !value.startsWith("__"),
-      ),
-    );
+    .map((select) => Array.from(select.options, (option) => option.text));
 }
 
 function StatefulSection({ definition }: { definition: string }) {
@@ -132,7 +128,7 @@ describe("forms rendered from the real configuration schema", () => {
       fireEvent.click(screen.getByRole("button", { name: section.title }));
       expandEverything();
       if (section.id === "router") {
-        expect(judgmentChoices()).toEqual([["fast", "disabled"]]);
+        expect(judgmentChoices()).toEqual([["Not set", "fast", "disabled"]]);
         expect(
           screen.getByRole("spinbutton", { name: "Threshold" }),
         ).toHaveAttribute("placeholder", "Default: 0.65");
@@ -169,9 +165,9 @@ describe("forms rendered from the real configuration schema", () => {
       expect(savedDefault()).toEqual({ provider });
     }
     expect(judgmentChoices()).toEqual([
-      ["default", "fast", "disabled"], // participation
-      ["default", "fast"], // mid_turn
-      ["default", "fast", "disabled"], // cold_cache
+      ["Not set", "None", "default", "fast", "disabled"], // participation
+      ["Not set", "None", "default", "fast"], // mid_turn
+      ["Not set", "None", "default", "fast", "disabled"], // cold_cache
     ]);
     expect(
       screen.getByRole("combobox", { name: "Cheap model" }),
@@ -281,11 +277,21 @@ describe("forms rendered from the real configuration schema", () => {
       expect(
         screen.getByRole("spinbutton", { name: "Debounce seconds" }),
       ).toBeInTheDocument();
+      const reaction = screen.getByRole("textbox", { name: "Decline reaction" });
+      const none = screen.getByLabelText("Set to none", {
+        selector: `[id="${reaction.id}-none"]`,
+      });
+      fireEvent.click(none);
+      expect(reaction).toBeDisabled();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Reset Decline reaction" }),
+      );
+      expect(reaction).toBeEnabled();
       expect(judgmentChoices()).toEqual([
-        ["fast", "disabled"], // participation
-        ["fast", "disabled"], // contacts
-        ["fast"], // mid_turn
-        ["fast", "disabled"], // cold_cache
+        ["Not set", "None", "fast", "disabled"], // participation
+        ["Not set", "fast", "disabled"], // contacts
+        ["Not set", "None", "fast"], // mid_turn
+        ["Not set", "None", "fast", "disabled"], // cold_cache
       ]);
       expect(
         screen.getAllByRole("spinbutton", { name: "Threshold" }),

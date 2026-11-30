@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from mindroom.config.judgment import DEFAULT_JUDGMENT
-from mindroom.config.resolution import cold_cache_cheap_model_issue
+from mindroom.config.judgment_resolution import cold_cache_cheap_model_issue
 from mindroom.logging_config import get_logger
 from mindroom.orchestration.rooms import warn_about_foreign_homeserver_authorities
 from mindroom.script_runs.manager import script_execution_uses_worker

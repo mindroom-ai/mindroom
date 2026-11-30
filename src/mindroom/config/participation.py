@@ -30,6 +30,7 @@ class ParticipationConfig(BaseModel):
         max_length=64,
         pattern=r"\S",
         description="Reaction such as 👍 added to a deliberately declined message; unset keeps declines invisible",
+        json_schema_extra=dashboard_hint(explicit_null=True),
     )
     judgment: JudgmentAlias | None = Field(
         default=None,
@@ -37,7 +38,7 @@ class ParticipationConfig(BaseModel):
             "Judgment alias; unset inherits judgments.default. If there is no default, or judgment is disabled, "
             "use the agent's reply model"
         ),
-        json_schema_extra=dashboard_hint(reference="judgment_or_disabled"),
+        json_schema_extra=dashboard_hint(reference="judgment_or_disabled", explicit_null=True),
     )
     threshold: JudgmentThreshold = Field(
         default=0.5,
