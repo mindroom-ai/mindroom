@@ -6,16 +6,31 @@ import asyncio
 import os
 import re
 import sys
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, Protocol
+from typing import TYPE_CHECKING, Any, BinaryIO, Literal, Protocol
+
+from mindroom.browser.browser_ax_snapshot import capture_cdp_ax_snapshot
+from mindroom.browser.browser_dom_snapshot import SNAPSHOT_JS
+from mindroom.browser.browser_snapshot_models import (
+    REDACTED_VALUE,
+    ActiveDialog,
+    SnapshotElement,
+    format_virtual_dialog,
+    is_sensitive_field,
+    redact_secrets,
+)
+from mindroom.browser.browser_state_diff import SnapshotBaseline, compute_snapshot_diff
+from mindroom.browser.cdp_targeting import ResolvedRef, cdp_screenshot, cdp_set_input_files
 
 if TYPE_CHECKING:
+    import weakref
     from collections.abc import Awaitable, Callable, Mapping, Sequence
     from contextlib import AbstractContextManager
     from tempfile import TemporaryDirectory
 
-    from playwright.async_api import ConsoleMessage, Dialog, Page
+    from playwright.async_api import ConsoleMessage, Dialog, Frame, Page
 
 DEFAULT_SNAPSHOT_LIMIT = 200
 DEFAULT_AI_SNAPSHOT_MAX_CHARS = 12_000
@@ -31,109 +46,6 @@ PLAYWRIGHT_INSTALL_COMMAND = "uv run playwright install chromium"
 # at startup with "Socket path too long".
 _CHROMIUM_SINGLETON_SOCKET_SUFFIX = "/org.chromium.Chromium.XXXXXX/SingletonSocket"
 _UNIX_SOCKET_PATH_MAX_BYTES = 107
-
-SNAPSHOT_JS = """
-({ selector, limit, depth, interactiveOnly }) => {
-  const root = selector ? document.querySelector(selector) : (document.body || document.documentElement);
-  if (!root) return [];
-
-  const maxItems = Math.max(1, Number.isFinite(limit) ? Number(limit) : 200);
-  const maxDepth = Math.max(1, Number.isFinite(depth) ? Number(depth) : 12);
-
-  const isVisible = (el) => {
-    if (!(el instanceof HTMLElement)) return false;
-    const style = window.getComputedStyle(el);
-    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
-    const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
-  };
-
-  const isInteractive = (el) => {
-    const tag = el.tagName.toLowerCase();
-    if (["a", "button", "input", "select", "textarea", "summary", "option", "label"].includes(tag)) return true;
-    if (el.hasAttribute("contenteditable")) return true;
-    if (el.hasAttribute("onclick")) return true;
-    const role = (el.getAttribute("role") || "").trim();
-    return role.length > 0;
-  };
-
-  const inferRole = (el) => {
-    const explicit = (el.getAttribute("role") || "").trim();
-    if (explicit) return explicit;
-    const tag = el.tagName.toLowerCase();
-    if (tag === "a") return "link";
-    if (tag === "button") return "button";
-    if (tag === "input") return "input";
-    if (tag === "select") return "select";
-    if (tag === "textarea") return "textbox";
-    return "";
-  };
-
-  const selectorFor = (el) => {
-    if (el.id) return `#${CSS.escape(el.id)}`;
-    const parts = [];
-    let node = el;
-    let safety = 0;
-    while (node && node.nodeType === Node.ELEMENT_NODE && safety < 12) {
-      let part = node.tagName.toLowerCase();
-      const parent = node.parentElement;
-      if (parent) {
-        const siblings = Array.from(parent.children).filter((sib) => sib.tagName === node.tagName);
-        if (siblings.length > 1) {
-          const idx = siblings.indexOf(node) + 1;
-          part += `:nth-of-type(${idx})`;
-        }
-      }
-      parts.unshift(part);
-      if (node.id) {
-        parts[0] = `#${CSS.escape(node.id)}`;
-        break;
-      }
-      node = parent;
-      safety += 1;
-    }
-    return parts.join(" > ");
-  };
-
-  const depthFromRoot = (el) => {
-    let d = 0;
-    let node = el;
-    while (node && node !== root) {
-      d += 1;
-      node = node.parentElement;
-      if (d > 200) break;
-    }
-    return d;
-  };
-
-  const candidates = [root, ...root.querySelectorAll("*")];
-  const rows = [];
-  for (const el of candidates) {
-    if (!(el instanceof HTMLElement)) continue;
-    if (!isVisible(el)) continue;
-    if (depthFromRoot(el) > maxDepth) continue;
-    if (interactiveOnly && !isInteractive(el)) continue;
-    const text = (
-      el.getAttribute("aria-label") ||
-      el.getAttribute("alt") ||
-      el.getAttribute("title") ||
-      el.innerText ||
-      el.textContent ||
-      el.getAttribute("value") ||
-      ""
-    ).replace(/\\s+/g, " ").trim();
-    rows.push({
-      selector: selectorFor(el),
-      role: inferRole(el),
-      name: text.slice(0, 140),
-      tag: el.tagName.toLowerCase(),
-      type: (el.getAttribute("type") || "").trim(),
-    });
-    if (rows.length >= maxItems) break;
-  }
-  return rows;
-}
-"""
 
 
 class UploadSource(Protocol):
@@ -169,6 +81,9 @@ class BrowserTabState:
     target_id: str
     page: Page
     refs: dict[str, str] = field(default_factory=dict)
+    ref_targets: dict[str, ResolvedRef] = field(default_factory=dict)
+    snapshot_baseline: SnapshotBaseline | None = None
+    active_dialog: ActiveDialog | None = None
     pending_dialog: PendingDialog | None = None
     console: list[dict[str, Any]] = field(default_factory=list)
     upload_staging: list[TemporaryDirectory[str]] = field(default_factory=list)
@@ -284,11 +199,43 @@ def friendly_playwright_browser_error_message(
     )
 
 
+def record_active_dialog(tab: BrowserTabState, dialog: object) -> ActiveDialog:
+    """Record an open JS dialog on ``tab`` so snapshots can virtualize it."""
+    active = ActiveDialog.from_playwright(dialog)
+    tab.active_dialog = active
+    return active
+
+
+def get_active_dialog(tab: BrowserTabState) -> ActiveDialog | None:
+    """Return the active JS dialog currently tracked on ``tab``, if any."""
+    return tab.active_dialog
+
+
+def clear_active_dialog(tab: BrowserTabState) -> None:
+    """Clear any active JS dialog recorded on ``tab``."""
+    tab.active_dialog = None
+
+
+def resolve_ref(tab: BrowserTabState, ref_or_selector: str | None) -> ResolvedRef | None:
+    """Resolve a snapshot ref (including CDP ``backend_dom_node_id`` targets) or raw CSS selector."""
+    if ref_or_selector is None:
+        return None
+    if (target := tab.ref_targets.get(ref_or_selector)) is not None:
+        return target
+    if (selector := tab.refs.get(ref_or_selector)) is not None:
+        return ResolvedRef(ref=ref_or_selector, selector=selector)
+    return ResolvedRef(ref=None, selector=ref_or_selector)
+
+
 def resolve_selector(tab: BrowserTabState, ref_or_selector: str | None) -> str | None:
     """Resolve a snapshot ref (e.g. 'e1') or fall back to a raw CSS selector."""
     if ref_or_selector is None:
         return None
-    return tab.refs.get(ref_or_selector, ref_or_selector)
+    if ref_or_selector in tab.refs:
+        return tab.refs[ref_or_selector]
+    if (target := tab.ref_targets.get(ref_or_selector)) is not None:
+        return target.selector
+    return ref_or_selector
 
 
 def record_console(tab: BrowserTabState, message: ConsoleMessage) -> None:
@@ -339,6 +286,61 @@ def resolve_snapshot_max_chars(*, max_chars: int | None, mode: str | None) -> in
     return DEFAULT_AI_SNAPSHOT_MAX_CHARS
 
 
+def _fallback_rows_to_elements(rows: list[Any]) -> tuple[SnapshotElement, ...]:
+    elements: list[SnapshotElement] = []
+    for index, row in enumerate(rows, start=1):
+        if not isinstance(row, dict):
+            continue
+        selector_value = clean_str(row.get("selector"))
+        if selector_value is None:
+            continue
+        input_type = clean_str(row.get("type")) or ""
+        autocomplete = clean_str(row.get("autocomplete")) or ""
+        raw_val = clean_str(row.get("value"))
+        value: str | None = None
+        if raw_val is not None:
+            value = (
+                REDACTED_VALUE
+                if is_sensitive_field(input_type=input_type, autocomplete=autocomplete)
+                else redact_secrets(raw_val)
+            )
+        elements.append(
+            SnapshotElement(
+                ref=f"e{index}",
+                role=clean_str(row.get("role")) or "",
+                name=redact_secrets(clean_str(row.get("name")) or ""),
+                value=value,
+                selector=selector_value,
+                tag=clean_str(row.get("tag")) or "",
+                input_type=input_type,
+            ),
+        )
+    return tuple(elements)
+
+
+async def _capture_dom_fallback(
+    tab: BrowserTabState,
+    *,
+    limit: int,
+    depth: int,
+    interactive_only: bool,
+    selector: str | None,
+) -> tuple[str, str, tuple[SnapshotElement, ...]]:
+    try:
+        rows = await tab.page.evaluate(
+            SNAPSHOT_JS,
+            {"depth": depth, "interactiveOnly": interactive_only, "limit": limit, "selector": selector},
+        )
+    except Exception:
+        if tab.active_dialog is None:
+            raise
+        rows = []
+    title = ""
+    with suppress(Exception):
+        title = await (within_seconds(1.0, tab.page.title()) if tab.active_dialog is not None else tab.page.title())
+    return str(tab.page.url), title, _fallback_rows_to_elements(rows if isinstance(rows, list) else [])
+
+
 async def capture_snapshot(
     tab: BrowserTabState,
     *,
@@ -351,67 +353,84 @@ async def capture_snapshot(
     compact: bool | None = None,
     depth: int | None = None,
     selector: str | None = None,
+    diff: bool = True,
 ) -> dict[str, Any]:
-    """Capture a model-friendly snapshot and refresh ``tab.refs``."""
+    """Capture a CDP AX + DOMSnapshot (or DOM fallback) snapshot and refresh tab ref targets."""
     fmt = "aria" if snapshot_format == "aria" else "ai"
     resolved_limit = limit if limit is not None and limit > 0 else DEFAULT_SNAPSHOT_LIMIT
     resolved_depth = depth if depth is not None and depth > 0 else 12
     interactive_only = interactive if interactive is not None else True
-    rows = await tab.page.evaluate(
-        SNAPSHOT_JS,
-        {
-            "depth": resolved_depth,
-            "interactiveOnly": interactive_only,
-            "limit": resolved_limit,
-            "selector": selector,
-        },
-    )
-    if not isinstance(rows, list):
-        rows = []
 
-    ref_entries: list[dict[str, Any]] = []
-    tab.refs = {}
-    for index, row in enumerate(rows, start=1):
-        if not isinstance(row, dict):
-            continue
-        selector_value = clean_str(row.get("selector"))
-        if selector_value is None:
-            continue
-        ref_id = f"e{index}"
-        tab.refs[ref_id] = selector_value
-        ref_entries.append(
-            {
-                "name": clean_str(row.get("name")) or "",
-                "ref": ref_id,
-                "role": clean_str(row.get("role")) or "",
-                "selector": selector_value,
-                "tag": clean_str(row.get("tag")) or "",
-                "type": clean_str(row.get("type")) or "",
-            },
+    cdp_snap = await capture_cdp_ax_snapshot(
+        tab.page,
+        limit=resolved_limit,
+        depth=resolved_depth,
+        interactive_only=interactive_only,
+        selector=selector,
+        active_dialog=tab.active_dialog,
+    )
+    frame_refs: dict[str, weakref.ref[Frame]] = {}
+    if cdp_snap is not None:
+        url, title, raw_elements, frame_refs = cdp_snap.url, cdp_snap.title, cdp_snap.elements, cdp_snap.frame_refs
+    else:
+        url, title, raw_elements = await _capture_dom_fallback(
+            tab,
+            limit=resolved_limit,
+            depth=resolved_depth,
+            interactive_only=interactive_only,
+            selector=selector,
         )
 
-    title = await tab.page.title()
+    diff_result = compute_snapshot_diff(
+        tab.snapshot_baseline,
+        url=url,
+        title=title,
+        elements=raw_elements,
+        active_dialog=tab.active_dialog,
+        snapshot_format=fmt,
+        interactive=interactive_only,
+        compact=bool(compact),
+        selector=selector,
+        diff_enabled=diff,
+    )
+    tab.snapshot_baseline = diff_result.baseline
+    tab.refs = {el.ref: el.selector for el in diff_result.elements if el.selector is not None}
+    tab.ref_targets = {
+        el.ref: ResolvedRef.from_element(el, oopif_frame=frame_refs.get(el.frame_id or ""))
+        for el in diff_result.elements
+    }
+
     payload: dict[str, Any] = {
         "action": "snapshot",
-        "count": len(ref_entries),
+        "count": len(diff_result.elements),
+        "diff": diff_result.is_diff,
         "format": fmt,
         "interactive": interactive_only,
+        "refCount": len(diff_result.elements),
         "refs": refs_mode or "role",
+        "revision": diff_result.revision,
         "status": "ok",
         "targetId": tab.target_id,
         "title": title,
-        "url": tab.page.url,
+        "url": url,
     }
     if fmt == "aria":
-        return {**payload, "elements": ref_entries}
+        aria_elements = [el.to_aria_dict() for el in diff_result.elements]
+        if tab.active_dialog is not None:
+            aria_elements.insert(
+                0,
+                {
+                    "name": format_virtual_dialog(tab.active_dialog),
+                    "ref": "dialog",
+                    "role": "dialog",
+                    "selector": "",
+                    "tag": "",
+                    "type": tab.active_dialog.dialog_type,
+                },
+            )
+        return {**payload, "elements": aria_elements}
 
-    lines: list[str] = [f"URL: {tab.page.url}", f"Title: {title}", "Elements:"]
-    for entry in ref_entries:
-        role_or_tag = entry["role"] or entry["tag"] or "element"
-        name = entry["name"]
-        base = f"[{entry['ref']}] {role_or_tag}"
-        lines.append(f"{base}: {name}" if name else base)
-    snapshot_text = "\n".join(lines if not compact else lines[:2] + lines[3:])
+    snapshot_text = diff_result.text
     resolved_max_chars = resolve_snapshot_max_chars(max_chars=max_chars, mode=mode)
     if resolved_max_chars is not None and len(snapshot_text) > resolved_max_chars:
         snapshot_text = snapshot_text[:resolved_max_chars].rstrip() + "\n…"
@@ -427,13 +446,14 @@ async def capture_screenshot(
     image_type: str | None = None,
 ) -> tuple[bytes, str, str | None]:
     """Capture a viewport, full-page, or element screenshot from one bound tab."""
-    resolved_type = "jpeg" if image_type == "jpeg" else "png"
-    selector = resolve_selector(tab, element or ref)
-    if selector is None:
-        image_bytes = await tab.page.screenshot(type=resolved_type, full_page=full_page)
-    else:
-        image_bytes = await tab.page.locator(selector).first.screenshot(type=resolved_type)
-    return image_bytes, resolved_type, selector
+    resolved_type: Literal["png", "jpeg"] = "jpeg" if image_type == "jpeg" else "png"
+    target = resolve_ref(tab, element or ref)
+    if target is None:
+        return await tab.page.screenshot(type=resolved_type, full_page=full_page), resolved_type, None
+    if target.needs_cdp_targeting:
+        return await cdp_screenshot(tab.page, target, image_type=resolved_type), resolved_type, target.display_target
+    assert target.selector is not None
+    return await tab.page.locator(target.selector).first.screenshot(type=resolved_type), resolved_type, target.selector
 
 
 async def capture_pdf(tab: BrowserTabState) -> bytes:
@@ -485,11 +505,17 @@ async def attach_staged_upload(
     staging: TemporaryDirectory[str],
     timeout_ms: int | None,
     is_closing: Callable[[], bool],
+    target: ResolvedRef | None = None,
 ) -> None:
     """Apply staged paths to a file input and retain staging until tab/session teardown."""
-    locator = tab.page.locator(selector).first
     try:
-        await locator.set_input_files(staged_paths, timeout=timeout_ms or DEFAULT_TIMEOUT_MS)
+        if target is not None and target.needs_cdp_targeting:
+            await cdp_set_input_files(tab.page, target, staged_paths)
+        else:
+            await tab.page.locator(selector).first.set_input_files(
+                staged_paths,
+                timeout=timeout_ms or DEFAULT_TIMEOUT_MS,
+            )
     finally:
         if is_closing() or tab.page.is_closed():
             staging.cleanup()
@@ -508,8 +534,10 @@ __all__ = [
     "SNAPSHOT_JS",
     "VIEWPORT_HEIGHT",
     "VIEWPORT_WIDTH",
+    "ActiveDialog",
     "BrowserTabState",
     "PendingDialog",
+    "ResolvedRef",
     "UploadSource",
     "append_console",
     "attach_staged_upload",
@@ -517,14 +545,18 @@ __all__ = [
     "capture_screenshot",
     "capture_snapshot",
     "clean_str",
+    "clear_active_dialog",
     "collect_console",
     "copy_within_limit",
     "friendly_playwright_browser_error_message",
+    "get_active_dialog",
     "give_chromium_a_short_tmpdir",
     "is_playwright_error",
     "playwright_error_types",
+    "record_active_dialog",
     "record_console",
     "record_page_error",
+    "resolve_ref",
     "resolve_selector",
     "resolve_snapshot_max_chars",
     "stage_upload_files",

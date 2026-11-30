@@ -7,12 +7,23 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 
+from mindroom.browser.cdp_targeting import (
+    ResolvedRef,
+    cdp_evaluate,
+    dispatch_click,
+    dispatch_drag,
+    dispatch_fill,
+    dispatch_hover,
+    dispatch_select,
+    dispatch_type,
+)
 from mindroom.browser.page_snapshot import (
     DEFAULT_AI_SNAPSHOT_MAX_CHARS,
     DEFAULT_TIMEOUT_MS,
     MAX_STAGED_UPLOAD_BYTES,
     VIEWPORT_HEIGHT,
     VIEWPORT_WIDTH,
+    ActiveDialog,
     BrowserTabState,
     PendingDialog,
     attach_staged_upload,
@@ -20,13 +31,17 @@ from mindroom.browser.page_snapshot import (
     capture_screenshot,
     capture_snapshot,
     clean_str,
+    clear_active_dialog,
     collect_console,
     copy_within_limit,
     friendly_playwright_browser_error_message,
+    get_active_dialog,
     give_chromium_a_short_tmpdir,
     is_playwright_error,
+    record_active_dialog,
     record_console,
     record_page_error,
+    resolve_ref,
     resolve_selector,
     resolve_snapshot_max_chars,
     stage_upload_files,
@@ -300,15 +315,19 @@ async def list_tabs(
 
 async def handle_dialog(tab: BrowserTabState, dialog: Dialog) -> None:
     """Answer one browser dialog using any armed behavior or dismiss by default."""
-    behavior = tab.pending_dialog
-    if behavior is None:
+    record_active_dialog(tab, dialog)
+    try:
+        behavior = tab.pending_dialog
+        if behavior is None:
+            await dialog.dismiss()
+            return
+        tab.pending_dialog = None
+        if behavior.accept:
+            await dialog.accept(behavior.prompt_text or "")
+            return
         await dialog.dismiss()
-        return
-    tab.pending_dialog = None
-    if behavior.accept:
-        await dialog.accept(behavior.prompt_text or "")
-        return
-    await dialog.dismiss()
+    finally:
+        clear_active_dialog(tab)
 
 
 def arm_dialog(
@@ -347,9 +366,17 @@ def arm_dialog(
         tab.page.on("dialog", on_armed_dialog)
 
 
-async def evaluate_script(tab: BrowserTabState, fn: str, selector: str | None) -> Any:  # noqa: ANN401 - JS value
+async def evaluate_script(
+    tab: BrowserTabState,
+    fn: str,
+    selector: str | None,
+    *,
+    target: ResolvedRef | None = None,
+) -> Any:  # noqa: ANN401 - JS value
     """Evaluate a JS expression or arrow function on the page or one selected element."""
     try:
+        if target is not None and target.needs_cdp_targeting:
+            return await cdp_evaluate(tab.page, target, fn)
         return await tab.page.evaluate(fn) if selector is None else await tab.page.eval_on_selector(selector, fn)
     except Exception as exc:
         if is_playwright_error(exc) and "Illegal return statement" in str(exc):
@@ -361,38 +388,30 @@ async def evaluate_script(tab: BrowserTabState, fn: str, selector: str | None) -
         raise
 
 
-def validate_act_request(tab: BrowserTabState, request: Mapping[str, Any]) -> str:  # noqa: C901, PLR0912, PLR0915
+def validate_act_request(tab: BrowserTabState, request: Mapping[str, Any]) -> str:  # noqa: C901, PLR0912
     """Validate an ``act`` request against a bound tab before dispatching any mutation."""
     kind = clean_str(request.get("kind"))
     if kind is None:
         msg = "request.kind required"
         raise ValueError(msg)
-    if kind == "click":
-        if resolve_selector(tab, clean_str(request.get("ref"))) is None:
-            msg = "click requires request.ref"
-            raise ValueError(msg)
-    elif kind == "type":
-        if resolve_selector(tab, clean_str(request.get("ref"))) is None:
-            msg = "type requires request.ref"
+    if kind in {"click", "type", "hover"}:
+        if resolve_ref(tab, clean_str(request.get("ref"))) is None:
+            msg = f"{kind} requires request.ref"
             raise ValueError(msg)
     elif kind == "press":
         if clean_str(request.get("key")) is None:
             msg = "press requires request.key"
             raise ValueError(msg)
-    elif kind == "hover":
-        if resolve_selector(tab, clean_str(request.get("ref"))) is None:
-            msg = "hover requires request.ref"
-            raise ValueError(msg)
     elif kind == "drag":
         if (
-            resolve_selector(tab, clean_str(request.get("startRef"))) is None
-            or resolve_selector(tab, clean_str(request.get("endRef"))) is None
+            resolve_ref(tab, clean_str(request.get("startRef"))) is None
+            or resolve_ref(tab, clean_str(request.get("endRef"))) is None
         ):
             msg = "drag requires request.startRef and request.endRef"
             raise ValueError(msg)
     elif kind == "select":
         values = request.get("values")
-        if resolve_selector(tab, clean_str(request.get("ref"))) is None or not isinstance(values, list) or not values:
+        if resolve_ref(tab, clean_str(request.get("ref"))) is None or not isinstance(values, list) or not values:
             msg = "select requires request.ref and request.values"
             raise ValueError(msg)
     elif kind == "fill":
@@ -402,15 +421,14 @@ def validate_act_request(tab: BrowserTabState, request: Mapping[str, Any]) -> st
             raise ValueError(msg)
         has_valid = any(
             isinstance(item, dict)
-            and resolve_selector(tab, clean_str(item.get("ref")) or clean_str(item.get("selector"))) is not None
+            and resolve_ref(tab, clean_str(item.get("ref")) or clean_str(item.get("selector"))) is not None
             for item in fields
         )
         if not has_valid:
             msg = "fill requires at least one field with a valid ref or selector"
             raise ValueError(msg)
     elif kind == "resize":
-        width = request.get("width")
-        height = request.get("height")
+        width, height = request.get("width"), request.get("height")
         if (
             isinstance(width, bool)
             or isinstance(height, bool)
@@ -441,31 +459,22 @@ async def execute_act(  # noqa: C901, PLR0911, PLR0912, PLR0915
     kind = validate_act_request(tab, request)
 
     if kind == "click":
-        selector = resolve_selector(tab, clean_str(request.get("ref")))
-        assert selector is not None
-        click_kwargs: dict[str, Any] = {}
-        if request.get("doubleClick") is True:
-            click_kwargs["click_count"] = 2
-        button = clean_str(request.get("button"))
-        if button is not None:
-            click_kwargs["button"] = button
-        modifiers = request.get("modifiers")
-        if isinstance(modifiers, list):
-            click_kwargs["modifiers"] = [str(modifier) for modifier in modifiers]
-        await tab.page.locator(selector).first.click(**click_kwargs)
+        target = resolve_ref(tab, clean_str(request.get("ref")))
+        assert target is not None
+        await dispatch_click(tab.page, target, request)
         return kind, {}
 
     if kind == "type":
-        selector = resolve_selector(tab, clean_str(request.get("ref")))
-        assert selector is not None
+        target = resolve_ref(tab, clean_str(request.get("ref")))
+        assert target is not None
         text = str(request.get("text", ""))
-        locator = tab.page.locator(selector).first
-        if request.get("slowly") is True:
-            await locator.type(text, delay=75)
-        else:
-            await locator.fill(text)
-        if request.get("submit") is True:
-            await locator.press("Enter")
+        await dispatch_type(
+            tab.page,
+            target,
+            text=text,
+            slowly=request.get("slowly") is True,
+            submit=request.get("submit") is True,
+        )
         return kind, {"text": text}
 
     if kind == "press":
@@ -475,25 +484,25 @@ async def execute_act(  # noqa: C901, PLR0911, PLR0912, PLR0915
         return kind, {"key": key}
 
     if kind == "hover":
-        selector = resolve_selector(tab, clean_str(request.get("ref")))
-        assert selector is not None
-        await tab.page.locator(selector).first.hover()
+        target = resolve_ref(tab, clean_str(request.get("ref")))
+        assert target is not None
+        await dispatch_hover(tab.page, target)
         return kind, {}
 
     if kind == "drag":
-        start_selector = resolve_selector(tab, clean_str(request.get("startRef")))
-        end_selector = resolve_selector(tab, clean_str(request.get("endRef")))
-        assert start_selector is not None
-        assert end_selector is not None
-        await tab.page.drag_and_drop(start_selector, end_selector)
+        start = resolve_ref(tab, clean_str(request.get("startRef")))
+        end = resolve_ref(tab, clean_str(request.get("endRef")))
+        assert start is not None
+        assert end is not None
+        await dispatch_drag(tab.page, start, end)
         return kind, {}
 
     if kind == "select":
-        selector = resolve_selector(tab, clean_str(request.get("ref")))
+        target = resolve_ref(tab, clean_str(request.get("ref")))
         values = request.get("values")
-        assert selector is not None
+        assert target is not None
         assert isinstance(values, list)
-        await tab.page.select_option(selector, [str(value) for value in values])
+        await dispatch_select(tab.page, target, [str(value) for value in values])
         return kind, {"values": values}
 
     if kind == "fill":
@@ -503,27 +512,22 @@ async def execute_act(  # noqa: C901, PLR0911, PLR0912, PLR0915
         for field_item in fields:
             if not isinstance(field_item, dict):
                 continue
-            selector = resolve_selector(
-                tab,
-                clean_str(field_item.get("ref")) or clean_str(field_item.get("selector")),
-            )
-            if selector is None:
+            target = resolve_ref(tab, clean_str(field_item.get("ref")) or clean_str(field_item.get("selector")))
+            if target is None:
                 continue
             value = str(field_item.get("value", ""))
-            await tab.page.locator(selector).first.fill(value)
-            updated.append({"selector": selector, "value": value})
+            await dispatch_fill(tab.page, target, value)
+            updated.append({"selector": target.display_target, "value": value})
         return kind, {"fields": updated}
 
     if kind == "resize":
-        width = request["width"]
-        height = request["height"]
+        width, height = request["width"], request["height"]
         await tab.page.set_viewport_size({"height": height, "width": width})
         return kind, {"width": width, "height": height}
 
     if kind == "wait":
         time_ms = request.get("timeMs")
-        text = clean_str(request.get("text"))
-        text_gone = clean_str(request.get("textGone"))
+        text, text_gone = clean_str(request.get("text")), clean_str(request.get("textGone"))
         if isinstance(time_ms, int) and not isinstance(time_ms, bool) and time_ms >= 0:
             await tab.page.wait_for_timeout(time_ms)
         elif text is not None:
@@ -537,8 +541,8 @@ async def execute_act(  # noqa: C901, PLR0911, PLR0912, PLR0915
     if kind == "evaluate":
         fn = clean_str(request.get("fn"))
         assert fn is not None
-        selector = resolve_selector(tab, clean_str(request.get("ref")))
-        result = await evaluate_script(tab, fn, selector)
+        target = resolve_ref(tab, clean_str(request.get("ref")))
+        result = await evaluate_script(tab, fn, target.selector if target is not None else None, target=target)
         return kind, {"result": result}
 
     assert kind == "close"
@@ -555,9 +559,11 @@ __all__ = [
     "TAB_TITLE_TIMEOUT_SECONDS",
     "VIEWPORT_HEIGHT",
     "VIEWPORT_WIDTH",
+    "ActiveDialog",
     "BrowserTabRegistry",
     "BrowserTabState",
     "PendingDialog",
+    "ResolvedRef",
     "TabRegistryState",
     "arm_dialog",
     "attach_dialog_listener",
@@ -566,20 +572,24 @@ __all__ = [
     "capture_screenshot",
     "capture_snapshot",
     "clean_str",
+    "clear_active_dialog",
     "collect_console",
     "copy_within_limit",
     "evaluate_script",
     "execute_act",
     "find_existing_tab",
     "friendly_playwright_browser_error_message",
+    "get_active_dialog",
     "give_chromium_a_short_tmpdir",
     "goto_page",
     "handle_dialog",
     "is_playwright_error",
     "list_tabs",
     "navigate_tab",
+    "record_active_dialog",
     "register_tab",
     "remove_tab",
+    "resolve_ref",
     "resolve_selector",
     "resolve_snapshot_max_chars",
     "stage_upload_files",
