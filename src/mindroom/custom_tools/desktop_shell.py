@@ -393,7 +393,7 @@ class _DesktopShellRunner:
     def _interrupt_or_return(self, message: str, exit_code: int | None = None) -> _Result:
         if self.capture is None:
             return message
-        self.capture.incomplete = True
+        self.capture.spool.incomplete = True
         self.capture.interruption = message
         return ToolOutputFileHandled(json.dumps(self.capture.publish(exit_code)))
 
@@ -537,4 +537,4 @@ async def run_desktop_shell_command(
         return runner._interrupt_or_return(f"Error: {detail}" if capture is None else detail)
     finally:
         if capture is not None:
-            capture.close()
+            capture.spool.close()

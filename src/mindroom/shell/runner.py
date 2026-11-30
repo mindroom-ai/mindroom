@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING
 from mindroom.background_tasks import run_blocking_or_compensate
 from mindroom.shell.local_sandbox import LocalSandboxError, prepare_local_sandbox
 from mindroom.shell.output import (
-    MAX_BUFFER_BYTES,
     ShellOutputBuffer,
     ShellOutputProgress,
     SpoolCapture,
@@ -32,6 +31,9 @@ if TYPE_CHECKING:
     from mindroom.shell.output_capture import ShellOutputDestination, ShellSpillPolicy
 
 POST_EXIT_READER_GRACE_SECONDS = 0.5
+SUPERVISOR_MAX_LINE_BYTES = 4 * 1024 * 1024
+# Two buffers can appear in one JSON frame, with up to six encoded bytes per raw byte.
+_MAX_BUFFER_BYTES = SUPERVISOR_MAX_LINE_BYTES // 16
 
 
 @dataclass(frozen=True)
@@ -89,11 +91,7 @@ async def _launch_failure(
     return_code, said = failure
     if capture is None:
         message = format_shell_completion("", said, return_code=return_code)
-        saved = (
-            await asyncio.to_thread(publish_launch_failure, spill_policy, message, return_code)
-            if spill_policy
-            else None
-        )
+        saved = await publish_launch_failure(spill_policy, message, return_code) if spill_policy else None
         return _result_with_output(message, return_code, saved)
     capture.stderr.append(f"{said}\n")
     capture.stdout.reached_eof = capture.stderr.reached_eof = True
@@ -183,7 +181,7 @@ class ActiveCommand:
             if prepared is not None:
                 prepared.cleanup()
             if capture is not None:
-                capture.close()
+                capture.spool.close()
             return ShellRunResult(f"Error: {exc}", execution_error=True, not_started=prepared is not None)
 
         try:
@@ -208,13 +206,13 @@ class ActiveCommand:
                 if prepared is not None:
                     prepared.cleanup()
                 if capture is not None:
-                    capture.close()
+                    capture.spool.close()
 
         active_spool = capture.spool if capture is not None else spool
         buffer_bytes = ShellOutputBuffer.max_bytes
         if spill_policy is not None:
             # Progress redaction needs the context above its visible tail, independent of the save threshold.
-            buffer_bytes = max(buffer_bytes, min(spill_policy.auto_save_threshold_bytes, MAX_BUFFER_BYTES))
+            buffer_bytes = max(buffer_bytes, min(spill_policy.auto_save_threshold_bytes, _MAX_BUFFER_BYTES))
         buffer_lines = max(ShellOutputBuffer.max_lines, min(tail or 0, 10_000))
         stdout_buf, stderr_buf = (ShellOutputBuffer(max_bytes=buffer_bytes, max_lines=buffer_lines) for _ in range(2))
         stdout_sinks: list[Callable[[str], None]] = []
@@ -291,13 +289,13 @@ class ActiveCommand:
                 return True
             if self.kill_group_after_exit or (self.managed.returncode is not None and self.managed.returncode < 0):
                 try:
-                    if self.output_capture is not None and not self.output_capture.closed:
+                    if self.output_capture is not None and not self.output_capture.spool.closed:
                         # Group cleanup can create EOF by killing a writer; decide completeness first.
                         _, pending = await asyncio.wait(
                             [self.stdout_reader, self.stderr_reader],
                             timeout=POST_EXIT_READER_GRACE_SECONDS,
                         )
-                        self.output_capture.incomplete |= bool(pending)
+                        self.output_capture.spool.incomplete |= bool(pending)
                 finally:
                     self.managed.kill_tree()
             await self._drain_readers()
@@ -325,12 +323,12 @@ class ActiveCommand:
         )
         if self.output_capture is None:
             return await _inline_result(message, self.spill, self.managed.returncode, timed_out=True)
-        self.output_capture.incomplete = True
+        self.output_capture.spool.incomplete = True
         self.output_capture.interruption = message
         try:
             return _redirected_result(self.output_capture, self.managed.returncode, timed_out=True)
         finally:
-            self.output_capture.close()
+            self.output_capture.spool.close()
 
     async def cancel_and_cleanup(self) -> None:
         """Stop an unfinished command on cancellation and clean up reader tasks and engine-owned captures."""
@@ -361,7 +359,7 @@ class ActiveCommand:
             self.sandbox_cleanup()
             self.sandbox_cleanup = None
         if self.output_capture is not None:
-            self.output_capture.close()
+            self.output_capture.spool.close()
 
     async def finish_result(self) -> ShellRunResult:
         """Format or publish the result of a command that finished in the foreground."""
@@ -383,11 +381,11 @@ class ActiveCommand:
         if self.spool is not None:
             self.spool.incomplete |= readers_cancelled
         if self.output_capture is not None:
-            self.output_capture.incomplete |= readers_cancelled
+            self.output_capture.spool.incomplete |= readers_cancelled
             try:
                 return _redirected_result(self.output_capture, return_code)
             finally:
-                self.output_capture.close()
+                self.output_capture.spool.close()
         message = (
             format_shell_completion(*self._render_partial(), return_code=return_code)
             if return_code

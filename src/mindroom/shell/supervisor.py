@@ -31,10 +31,9 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mindroom.logging_config import get_logger
 from mindroom.shell.background_log import BackgroundLogPolicy
-from mindroom.shell.output import SUPERVISOR_MAX_LINE_BYTES
 from mindroom.shell.output_capture import ShellOutputDestination, ShellSpillPolicy
 from mindroom.shell.registry import ProcessRegistry, ProcessStatus, SignalResult
-from mindroom.shell.runner import ShellRunResult, run_foreground
+from mindroom.shell.runner import SUPERVISOR_MAX_LINE_BYTES, ShellRunResult, run_foreground
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
@@ -243,12 +242,10 @@ async def _handle_connection(
         result = await _dispatch_request(registry, json.loads(line), reader, writer)
         if result is None:
             return
-        payload = asdict(result)
-        frame = json.dumps(payload).encode()
-        # Bounded shell buffers fit each frame even with escaping. Guard other fields too (e.g. an echoed handle).
+        frame = json.dumps(asdict(result)).encode()
         if len(frame) >= SUPERVISOR_MAX_LINE_BYTES:
-            payload["message"] = "Error: Shell supervisor reply exceeds its wire limit."
-            frame = json.dumps(payload).encode()
+            msg = "Shell supervisor reply exceeds its wire limit."
+            raise ValueError(msg)  # noqa: TRY301 - Reuse the bounded wire error below.
         writer.write(frame + b"\n")
         await writer.drain()
     except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:

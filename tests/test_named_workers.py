@@ -2173,6 +2173,7 @@ async def test_sandboxed_writable_mount_dir_rewrites_saved_output_receipt_paths(
             "path": "scratch/job1/mindroom_tool_outputs/2026-11-23/followup.txt",
             "bytes": 128,
             "format": "text",
+            "worker": "[worker: sbx-rw]",
         },
     }
     assert nested_saved == {
@@ -2181,6 +2182,7 @@ async def test_sandboxed_writable_mount_dir_rewrites_saved_output_receipt_paths(
             "path": "mindroom_tool_outputs/mindroom_tool_outputs/2026-11-23/nested.txt",
             "bytes": 64,
             "format": "text",
+            "worker": "[worker: sbx-nested, started]",
         },
     }
     assert (agent_workspace / auto_saved["mindroom_tool_output"]["path"]).read_text(

@@ -1757,7 +1757,7 @@ async def test_kill_namespace_gracefully_flushes_sigterm_trap_and_preserves_othe
         b"{not-json\n",
         b"\xff\xfe\n",
         b'{"message": 123, "handle": null, "output_file_handled": false}\n',
-        b"x" * (shell_supervisor._REQUEST_LIMIT_BYTES + 64) + b"\n",
+        b"x" * (shell_supervisor.SUPERVISOR_MAX_LINE_BYTES + 64) + b"\n",
     ],
     ids=["eof", "invalid-json", "invalid-utf8", "invalid-fields", "oversized-line"],
 )

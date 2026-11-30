@@ -1928,7 +1928,7 @@ async def test_stale_sweep_skips_finished_record_with_active_spool(
         assert spool_record.finished_at is not None
         assert capture_record.finished_at is not None
         assert capture_record.output_capture is not None
-        assert capture_record.output_capture.closed is True
+        assert capture_record.output_capture.spool.closed is True
         assert (tmp_path / "captured.txt").read_text(encoding="utf-8") == "captured\n"
 
         spool_record.finished_at -= 700

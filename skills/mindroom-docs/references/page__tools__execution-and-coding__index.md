@@ -144,6 +144,7 @@ Command strings run through non-login `bash -c`; pass `["bash", "-lc", "command"
 The tool returns stdout, then any stderr under `Stderr:`.
 Without `tail`, foreground output above 50 KiB (the default byte threshold) or 2,000 lines combined is saved to `mindroom_tool_outputs/` when a writable workspace is available.
 Set `tail=N` to request the last `N` lines of each stream; earlier lines alone do not trigger a save if the requested tail fits inline.
+Failed or timed-out commands still show all retained stderr.
 An auto-save returns the file path and a bounded tail preview; use `read_file` with `offset` and `limit`, or search the file for what you need.
 Stdout and stderr share the saved-output byte limit, and the receipt reports if only the first part was saved.
 When `tail` or the cap leaves lines out of a successful result, it starts with a notice for each stream that lost lines, such as `[Showing the last 100 of 230 lines. Pass a larger tail, or narrow the command.]` or `[Showing the last 100 of 230 stderr lines. ...]`.

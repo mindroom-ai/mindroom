@@ -24,9 +24,6 @@ if TYPE_CHECKING:
 
 _DEFAULT_MAX_OUTPUT_LINES = 2_000
 _MAX_OUTPUT_BYTES = 50 * 1024
-SUPERVISOR_MAX_LINE_BYTES = 4 * 1024 * 1024
-# Two buffers can appear in one JSON frame, with up to six encoded bytes per raw byte.
-MAX_BUFFER_BYTES = SUPERVISOR_MAX_LINE_BYTES // 16
 _STREAM_READ_CHUNK_BYTES = 65536
 # Pause pipe reads briefly after each burst once an uncapped redirect is not active and the buffer is rotating.
 _CAPPED_STREAM_BURST_READS = 16
@@ -337,12 +334,7 @@ def format_shell_completion(stdout: str, stderr: str | None, *, return_code: int
     The exit code comes first so a bounded job summary still shows that the command failed.
     ``stderr`` is None when the command printed nothing to it, so stderr of only blank lines keeps its section.
     """
-    lines = [f"Exit code {return_code}"] if return_code else []
-    if stdout:
-        lines += ["Output:", stdout] if return_code else [stdout]
-    if stderr is not None:
-        lines += ["Stderr:", stderr]
-    return "\n".join(lines)
+    return format_shell_output(stdout, stderr, status=f"Exit code {return_code}" if return_code else "")
 
 
 def format_shell_timeout(stdout: str, stderr: str | None, *, timeout: float, no_output_file: bool = False) -> str:
@@ -351,9 +343,15 @@ def format_shell_timeout(stdout: str, stderr: str | None, *, timeout: float, no_
     ``stderr`` is None when the command printed nothing to it, as for `format_shell_completion`.
     ``no_output_file`` says the call asked for an output file, which a stopped command does not save.
     """
-    lines = [f"Stopped after {timeout:g}s." + (" No output file was saved." if no_output_file else "")]
+    status = f"Stopped after {timeout:g}s." + (" No output file was saved." if no_output_file else "")
+    return format_shell_output(stdout, stderr, status=status)
+
+
+def format_shell_output(stdout: str, stderr: str | None, *, status: str = "") -> str:
+    """Format stdout and stderr after an optional failure or timeout status line."""
+    lines = [status] if status else []
     if stdout:
-        lines += ["Output:", stdout]
+        lines += ["Output:", stdout] if status else [stdout]
     if stderr is not None:
         lines += ["Stderr:", stderr]
     return "\n".join(lines)

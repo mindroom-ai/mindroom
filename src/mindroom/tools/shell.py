@@ -637,8 +637,8 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
         ) -> str | ToolOutcome | ToolOutputFileHandled:
             """Run a command via non-login Bash (prepared env; pass ``["bash", "-lc", cmd]`` only if login startup is needed).
 
-            Returns stdout then stderr, or the last ``tail`` lines of each if set. Large output is saved to a file with
-            a tail preview. Waits up to 120s in foreground:
+            Returns stdout then stderr. Set ``tail`` for just the last lines; failure keeps all retained stderr.
+            Large output is saved to a file with a tail preview. Waits up to 120s in foreground:
             ``timeout`` <= 120 stops the process group inline and returns output so far; if still running at 120s, calls
             with ``background_after`` (unset) return a job handle (runs until done, ``timeout``, or cancel), while other
             calls (including subagents) background with PID/log/wait/stop commands and stop at ``timeout`` or turn end.

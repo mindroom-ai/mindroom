@@ -15,11 +15,9 @@ from mindroom.llm.media import File
 from mindroom.tool_system.output_files import (
     ToolOutputFileRequest,
     finalize_tool_output_file,
-    publish_output_stream,
     saved_output_envelope,
     write_bytes_to_output_path,
 )
-from mindroom.tool_system.progress import structured_result_requested
 from mindroom.tool_system.tool_function import media_reference
 
 if TYPE_CHECKING:
@@ -64,30 +62,18 @@ def project_cli_result(
         return result
     # ToolExecution already separated media. Don't save an existing receipt as another output file.
     threshold = min(policy.auto_save_threshold_bytes, _INLINE_BUDGET)
+    tail_preview = None
     if isinstance(result, str):
-        over_wire_budget = _encoded_size(result) > _INLINE_BUDGET
-        if tool_name == SHELL_FUNCTION and not structured_result_requested():
-            payload = result.encode()
-            if over_wire_budget or len(payload) > threshold:
-                header = _tail_header(result)
-                prefix_bytes = len(header.encode())
-                preview = header + payload[max(prefix_bytes, len(payload) - 8192 + prefix_bytes) :].decode(
-                    errors="ignore",
-                )
-                saved = publish_output_stream(
-                    replace(policy, auto_save_threshold_bytes=threshold),
-                    tool_name,
-                    payload,
-                    preview=preview,
-                    metadata={"preview_position": "tail"},
-                )
-                return _bound_saved_preview(saved)
-        if over_wire_budget:
+        if _encoded_size(result) > _INLINE_BUDGET:
             threshold = 0
-    bounded = replace(policy, auto_save_threshold_bytes=threshold)
+        if tool_name == SHELL_FUNCTION:
+            header = _tail_header(result)
+            body = result[len(header) :].encode()
+            tail_preview = header + body[-8192 + len(header.encode()) :].decode(errors="ignore")
     projected = saved_output_envelope(result) or finalize_tool_output_file(
-        ToolOutputFileRequest(bounded, tool_name, None),
+        ToolOutputFileRequest(replace(policy, auto_save_threshold_bytes=threshold), tool_name, None),
         result,
+        tail_preview=tail_preview,
     )
     return _bound_saved_preview(projected)
 

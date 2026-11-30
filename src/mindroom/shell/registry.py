@@ -138,7 +138,7 @@ def _adopted_message(
 
 def _kill_record(record: BackgroundProcess, *, stop_reason: StopReason | None = None) -> None:
     if record.output_capture is not None:
-        record.output_capture.close()
+        record.output_capture.spool.close()
     was_running = not record.finished
     if was_running:
         record.stop_reason = record.stop_reason or stop_reason
@@ -435,7 +435,7 @@ class ProcessRegistry:
             else:
                 if active.output_capture is not None:
                     output_path_notice = active.output_capture.destination.path
-                    active.output_capture.close()
+                    active.output_capture.spool.close()
                 record_capture = None
         if rejection is not None:
             await active.discard_unregistered()
@@ -547,11 +547,11 @@ class ProcessRegistry:
                 if (live := self._records.get(handle)) is not None:
                     if (spool := live._active_spool) is not None and not spool.closed:
                         spool.incomplete |= stdout_reader.cancelled() or stderr_reader.cancelled()
-                    if (capture := live.output_capture) is not None and not capture.closed:
+                    if (capture := live.output_capture) is not None and not capture.spool.closed:
                         try:
                             capture.publish(managed.returncode)
                         finally:
-                            capture.close()
+                            capture.spool.close()
                 record.finished = True
                 record.finished_at = time.monotonic()
                 record.return_code = managed.returncode

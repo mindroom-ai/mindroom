@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, cast
 
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.path_confinement import MAX_READ_BYTES
-from mindroom.shell.output import ShellOutputBuffer, SpoolCapture, format_shell_completion
+from mindroom.shell.output import ShellOutputBuffer, SpoolCapture, format_shell_output
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -67,20 +67,6 @@ class ShellOutputCapture:
         # Why incomplete output went unsaved, when its owner knows better than "interrupted".
         self.interruption: str | None = None
 
-    @property
-    def incomplete(self) -> bool:
-        """Return whether stream capture ended before full command output was collected."""
-        return self.spool.incomplete
-
-    @incomplete.setter
-    def incomplete(self, value: bool) -> None:
-        self.spool.incomplete = value
-
-    @property
-    def closed(self) -> bool:
-        """Return whether the underlying spool files have been closed."""
-        return self.spool.closed
-
     def publish(self, return_code: int | None) -> dict[str, object]:
         """Revalidate and atomically publish the spool or return an error receipt."""
         # Keep the supervisor's ordinary startup independent of tool-output imports.
@@ -99,7 +85,7 @@ class ShellOutputCapture:
         if return_code and self.stdout.byte_count + self.stderr.byte_count > self.destination.max_bytes:
             error = f"Redirected shell output exceeds the {self.destination.max_bytes} byte limit."
         if (
-            self.incomplete
+            self.spool.incomplete
             or not self.stdout.reached_eof
             or not self.stderr.reached_eof
             or return_code is None
@@ -122,10 +108,6 @@ class ShellOutputCapture:
             output_path=self.destination.path,
             metadata=metadata,
         )
-
-    def close(self) -> None:
-        """Release unlinked capture files on completion, cancellation, or eviction."""
-        self.spool.close()
 
 
 @dataclass(frozen=True)
@@ -238,9 +220,9 @@ class ShellOutputSpill:
         spool = self._spool
         if self._tail is None:
             stdout, stderr = out.text(), err.text()
-            data = b"" if spool else _framed_output(stdout, stderr)
-            if spool is None and (
-                max(len(data), len(message.encode())) <= self._policy.auto_save_threshold_bytes
+            source = spool or _framed_output(stdout, stderr)
+            if isinstance(source, bytes) and (
+                max(len(source), len(message.encode())) <= self._policy.auto_save_threshold_bytes
                 and len(out) + len(err) + bool(stderr) <= ShellOutputBuffer.max_lines
             ):
                 return None
@@ -248,12 +230,15 @@ class ShellOutputSpill:
             stderr_tail = None if status else self._tail
             stdout, stderr = out.render_parts(tail=self._tail)[1], err.render_parts(tail=stderr_tail)[1]
             # Ignore omitted-line notices; on failure stderr is not tailed.
-            selected = format_shell_completion(stdout, stderr if err else None, return_code=0)
-            size = len(selected.encode()) + (len(status) + 1 + (len("Output:\n") if stdout else 0) if status else 0)
+            selected = format_shell_output(stdout, stderr if err else None, status=status)
             stderr_fits = err.contains_tail(stderr_tail) if stderr_tail is not None else not err._capped
-            if out.contains_tail(self._tail) and stderr_fits and size <= self._policy.auto_save_threshold_bytes:
+            if (
+                out.contains_tail(self._tail)
+                and stderr_fits
+                and len(selected.encode()) <= self._policy.auto_save_threshold_bytes
+            ):
                 return None
-            data = b"" if spool else _framed_output(out.text(), err.text())
+            source = spool or _framed_output(out.text(), err.text())
         self._closed, self._spool = True, None
         preview = _tail_preview(
             self._policy.auto_save_threshold_bytes,
@@ -265,8 +250,7 @@ class ShellOutputSpill:
             asyncio.to_thread(
                 _publish_capture,
                 self._policy,
-                spool,
-                data,
+                source,
                 preview,
                 return_code,
                 timed_out,
@@ -274,14 +258,14 @@ class ShellOutputSpill:
         )
 
 
-def publish_launch_failure(policy: ShellSpillPolicy, message: str, return_code: int) -> dict[str, object] | None:
+async def publish_launch_failure(policy: ShellSpillPolicy, message: str, return_code: int) -> dict[str, object] | None:
     """Publish a launch diagnostic over budget without creating a spool or rolling buffers."""
-    status, _, stderr = message.partition("\nStderr:\n")
-    data = _framed_output("", stderr + "\n")
     if len(message.encode()) <= policy.auto_save_threshold_bytes:
         return None
+    status, _, stderr = message.partition("\nStderr:\n")
     preview = _tail_preview(policy.auto_save_threshold_bytes, status, "", stderr)
-    return _publish_capture(policy, None, data, preview, return_code, False)
+    source = _framed_output("", stderr + "\n")
+    return await asyncio.to_thread(_publish_capture, policy, source, preview, return_code, False)
 
 
 def _tail_preview(threshold: int, status: str, stdout: str, stderr: str) -> str:
@@ -301,8 +285,7 @@ def _framed_output(stdout: str, stderr: str) -> bytes:
 
 def _publish_capture(
     spill: ShellSpillPolicy,
-    spool: SpoolCapture | None,
-    data: bytes,
+    captured: SpoolCapture | bytes,
     preview: str,
     return_code: int | None,
     timed_out: bool,
@@ -320,14 +303,14 @@ def _publish_capture(
         metadata["timed_out"] = True
     cap = min(spill.max_bytes, MAX_READ_BYTES)
     try:
-        if spool is not None:
-            if spool.stdout.error or spool.stderr.error:
+        if isinstance(captured, SpoolCapture):
+            if captured.stdout.error or captured.stderr.error:
                 return None
-            source: bytes | Callable[[BinaryIO], object] = partial(_write_spill, spool)
-            clipped = spool.stdout.truncated or spool.stderr.truncated
+            source: bytes | Callable[[BinaryIO], object] = partial(_write_spill, captured)
+            clipped = captured.stdout.truncated or captured.stderr.truncated
         else:
-            clipped = len(data) > cap
-            source = data[:cap].decode("utf-8", errors="ignore").encode() if clipped else data
+            clipped = len(captured) > cap
+            source = captured[:cap].decode("utf-8", errors="ignore").encode() if clipped else captured
         if clipped:
             metadata["truncated_at_bytes"] = cap
         policy = ToolOutputFilePolicy(
@@ -340,8 +323,8 @@ def _publish_capture(
             publish_output_stream(policy, SHELL_FUNCTION, source, preview=preview, metadata=metadata),
         )
     finally:
-        if spool is not None:
-            spool.close()
+        if isinstance(captured, SpoolCapture):
+            captured.close()
 
 
 def _utf8_tail(text: str, limit: int) -> str:

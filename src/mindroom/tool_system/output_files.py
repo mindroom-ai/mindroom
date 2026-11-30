@@ -572,7 +572,13 @@ def _auto_save_payload(result: object, policy: ToolOutputFilePolicy) -> _Seriali
     return serialized
 
 
-def _publish_serialized(request: ToolOutputFileRequest, serialized: _SerializedToolOutput, original: object) -> object:
+def _publish_serialized(
+    request: ToolOutputFileRequest,
+    serialized: _SerializedToolOutput,
+    original: object,
+    *,
+    tail_preview: str | None = None,
+) -> object:
     try:
         return publish_output_stream(
             request.policy,
@@ -580,6 +586,8 @@ def _publish_serialized(request: ToolOutputFileRequest, serialized: _SerializedT
             serialized.payload,
             output_path=request.path,
             output_format=serialized.format,
+            preview=tail_preview,
+            metadata={"preview_position": "tail"} if tail_preview is not None else None,
         )
     except Exception as exc:
         if request.path is not None:
@@ -615,7 +623,12 @@ def _wrap_finalized_outcome(result: object, finalized: object) -> object:
     return finalized
 
 
-def finalize_tool_output_file(request: ToolOutputFileRequest, result: object) -> object:
+def finalize_tool_output_file(
+    request: ToolOutputFileRequest,
+    result: object,
+    *,
+    tail_preview: str | None = None,
+) -> object:
     """Apply the shared explicit redirect or large-result policy after execution."""
     if isinstance(result, ToolOutputFileHandled):
         return result.result
@@ -627,7 +640,7 @@ def finalize_tool_output_file(request: ToolOutputFileRequest, result: object) ->
     finalized = (
         output_error_receipt(serialized)
         if isinstance(serialized, str)
-        else _publish_serialized(request, serialized, result)
+        else _publish_serialized(request, serialized, result, tail_preview=tail_preview)
     )
     return _wrap_finalized_outcome(result, finalized)
 
