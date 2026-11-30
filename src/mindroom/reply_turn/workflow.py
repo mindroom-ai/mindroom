@@ -8,7 +8,9 @@ from functools import partial
 from time import perf_counter
 from typing import TYPE_CHECKING
 
+from mindroom.cancellation import current_task_is_process_shutdown
 from mindroom.constants import AI_RUN_METADATA_KEY
+from mindroom.history.interrupted_replay import persist_interrupted_replay_snapshot
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.logging_config import get_logger
@@ -27,12 +29,15 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
     from typing import Any
 
+    from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import HistoryScope
     from mindroom.hooks.types import WorkflowPlan
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_turn import TurnSinks
+    from mindroom.run_telemetry import RunTelemetry
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.workflow_runs.engine import WorkflowEngine
 
 
 @contextmanager
@@ -46,7 +51,81 @@ def _observing(run_id: str, status: RunStatus, phase: str) -> Iterator[None]:
         get_logger(__name__).exception("workflow_reply_observation_failed", run_id=run_id, phase=phase)
 
 
-async def stream_workflow_reply(  # noqa: C901, PLR0915 - one attempt, one terminal snapshot
+def _start_arguments(
+    selection: WorkflowPlan | WorkflowRun,
+    context: ToolRuntimeContext,
+    engine: WorkflowEngine,
+    origin: str,
+) -> dict[str, Any]:
+    if isinstance(selection, WorkflowRun):
+        identity = serialize_tool_execution_identity(context.execution_identity)
+        same_owner = selection.owner == origin and selection.execution_identity == identity
+        access = engine.authorize(selection) if same_owner else None
+        if access is None or isinstance(access, str) or context.persona is not None:
+            msg = "This turn no longer has access to its workflow."
+            raise WorkflowRunStoreError(msg)
+        name = selection.title
+    else:
+        name = selection.name
+    call = {"name": name, "args": selection.args, "title": name}
+    if selection.max_cost_usd is not None:
+        call["max_cost_usd"] = selection.max_cost_usd
+    return call
+
+
+def _workflow_text(run: WorkflowRun) -> str:
+    text = run.outcome_text()
+    if run.state is not WorkflowRunState.COMPLETED:
+        raise WorkflowRunStoreError(text.strip().rpartition("\n")[2])
+    return text if text.strip() else "Workflow completed without text."
+
+
+async def _settle_reply(
+    sinks: TurnSinks,
+    recorder: TurnRecorder,
+    storage: Callable[[], ConversationStore],
+    session: ConversationSession,
+    record: RunRecord,
+    summary: Callable[[], tuple[RunTelemetry, dict[str, Any]]],
+) -> None:
+    run_id, status = record.run_id, record.status
+    if status != RunStatus.completed and not current_task_is_process_shutdown():
+        with _observing(run_id, status, "history"):
+            recorder.record_interrupted(
+                run_id=run_id,
+                run_metadata=record.metadata,
+                assistant_text=record.content or "",
+                original_status=status,
+            )
+            if sinks.persist_interrupted:
+                event_id = sinks.response_event_id() if sinks.response_event_id is not None else None
+                snapshot = recorder.interrupted_snapshot(response_event_id=event_id)
+                persist = partial(
+                    persist_interrupted_replay_snapshot,
+                    session=session,
+                    run_id=run_id,
+                    snapshot=snapshot,
+                )
+                await run_session_storage_operation(storage, lambda store: persist(storage=store))
+    assert recorder.telemetry is not None
+    assert sinks.run_metadata_collector is not None
+    with _observing(run_id, status, "summary"):
+        telemetry, payload = await asyncio.to_thread(summary)
+        recorder.telemetry.run = telemetry
+        sinks.run_metadata_collector[AI_RUN_METADATA_KEY] = payload
+        if sinks.live_ai_run is not None:
+            sinks.live_ai_run.set_workflow_progress(payload)
+
+
+def _failed_reply(error: Exception, run_id: str) -> FailedReply:
+    if isinstance(error, WorkflowRunStoreError):
+        detail = redact_sensitive_text(str(error), max_length=240)
+        return FailedReply(f"Workflow failed: {detail}" if detail else "Workflow failed.", error)
+    get_logger(__name__).exception("workflow_reply_failed", run_id=run_id)
+    return FailedReply("Workflow failed.", error)
+
+
+async def stream_workflow_reply(
     context: ToolRuntimeContext,
     sinks: TurnSinks,
     *,
@@ -73,79 +152,58 @@ async def stream_workflow_reply(  # noqa: C901, PLR0915 - one attempt, one termi
     )
     recorder = sinks.turn_recorder
     assert recorder is not None
-    assert recorder.telemetry is not None
-    assert sinks.run_metadata_collector is not None
-    status, after, call_error = RunStatus.error, None, None
+    recorder.start(
+        user_message=request.prompt,
+        user_message_is_structured=request.current_prompt_is_structured,
+        run_metadata=metadata,
+    )
+    scope_id = history_scope.scope_id
+    session = ConversationSession(session_id=target.session_id, kind=history_scope.kind, owner_id=scope_id)
+    record = RunRecord(
+        run_id=run_id,
+        session_id=session.session_id,
+        agent_id=scope_id,
+        user_id=context.requester_id,
+        metadata=metadata,
+        status=RunStatus.error,
+    )
+    after = call_error = None
     started_at = perf_counter()
-    saved = selection if isinstance(selection, WorkflowRun) else None
     try:
-        if saved is not None:
-            identity = serialize_tool_execution_identity(context.execution_identity)
-            same_owner = saved.owner == origin and saved.execution_identity == identity
-            access = engine.authorize(saved) if same_owner else None
-            if access is None or isinstance(access, str) or context.persona is not None:
-                msg = "This turn no longer has access to its workflow."
-                raise WorkflowRunStoreError(msg)  # noqa: TRY301
-        name = selection.title if isinstance(selection, WorkflowRun) else selection.name
-        arguments = {"name": name, "args": selection.args, "title": name}
-        if selection.max_cost_usd is not None:
-            arguments["max_cost_usd"] = selection.max_cost_usd
+        arguments = _start_arguments(selection, context, engine, origin)
         after = await authorize_direct_start(context, arguments)
         limits = await asyncio.to_thread(workflow_limits, context, context.agent_name)
 
-        async def reserve() -> WorkflowRun:
-            return saved or await reserve_workflow(limits, engine, context, origin, arguments)
+        reserve_saved = partial(reserve_workflow, limits, engine, context, origin, arguments)
 
-        run = await engine.attend(origin, reserve, context, limits)
-        if run.state is not WorkflowRunState.COMPLETED:
-            failure = WorkflowRunStoreError(run.outcome_text().strip().rpartition("\n")[2])
-            raise failure  # noqa: TRY301 - a terminal workflow error uses the same reply as start refusal.
-        text = run.outcome_text()
-        text = text if text.strip() else "Workflow completed without text."
-        metadata["workflow_run_id"] = run.run_id
-        record = RunRecord(
-            run_id=run_id,
-            session_id=target.session_id,
-            status=RunStatus.completed,
-            agent_id=history_scope.scope_id,
-        )
-        record.user_id, record.content, record.metadata = context.requester_id, text, metadata
+        async def reserve() -> WorkflowRun:
+            run = selection if isinstance(selection, WorkflowRun) else await reserve_saved()
+            metadata["workflow_run_id"] = run.run_id
+            return run
+
+        text = _workflow_text(await engine.attend(origin, reserve, context, limits))
+        record.content, record.status = text, RunStatus.completed
         record.messages = [Message(role="user", content=request.prompt), Message(role="assistant", content=text)]
-        session = ConversationSession(
-            session_id=target.session_id,
-            kind=history_scope.kind,
-            owner_id=history_scope.scope_id,
-        )
         await run_session_storage_operation(storage, lambda store: store.save_run(session, record, record_usage=False))
         recorder.record_completed(run_id=run_id, run_metadata=metadata, assistant_text=text, completed_tools=())
-        status, result = RunStatus.completed, text
+        result = text
     except asyncio.CancelledError as error:
-        status, call_error = RunStatus.cancelled, error
+        record.status, record.content, call_error = RunStatus.cancelled, None, error
         raise
     except Exception as error:
         call_error = error
-        if not isinstance(error, WorkflowRunStoreError):
-            get_logger(__name__).exception("workflow_reply_failed", run_id=run_id)
-        detail = redact_sensitive_text(str(error), max_length=240) if isinstance(error, WorkflowRunStoreError) else ""
-        text = f"Workflow failed: {detail}" if detail else "Workflow failed."
-        result = FailedReply(text, error)
+        result = _failed_reply(error, run_id)
+        record.status, record.content = RunStatus.error, result.text
     finally:
-        if status != RunStatus.completed:
-            recorder.record_interrupted(run_id=run_id, run_metadata=metadata, original_status=status)
+        status = record.status
         duration_ms = (perf_counter() - started_at) * 1000
-        observe = partial(_observing, run_id, status)
+        owner = origin if after is not None else None
+        summary = partial(workflow_reply_summary, engine.store, owner, run_id, session.session_id, status)
         try:
-            with observe("summary"):
-                owner = origin if after is not None else None
-                snapshot = partial(workflow_reply_summary, engine.store, owner, run_id, target.session_id, status)
-                telemetry, payload = await asyncio.to_thread(snapshot)
-                recorder.telemetry.run = telemetry
-                sinks.run_metadata_collector[AI_RUN_METADATA_KEY] = payload
-                if sinks.live_ai_run is not None:
-                    sinks.live_ai_run.set_workflow_progress(payload)
+            await _settle_reply(sinks, recorder, storage, session, record, summary)
         finally:
             if after is not None:
-                with observe("after_call"):
+                with _observing(run_id, status, "after_call"):
                     output = result if status == RunStatus.completed else None
                     await after(result=output, error=call_error, duration_ms=duration_ms)
     yield result

@@ -27,7 +27,7 @@ from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.limits import WorkflowLimits, run_usage
-from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.models import LIVE_RUN_STATES, WorkflowNodeState, WorkflowRunState
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.workflow_helpers import NodeFailed, WorkflowStack, tool_args, workflow_stack
 
@@ -240,6 +240,32 @@ async def test_stop_of_the_parent_cancels_a_nested_run_nobody_waits_for(
 
     assert stack.store.get_run(child.run_id).state is WorkflowRunState.CANCELLED
     assert locked == [(parent, False), (child.run_id, False)]
+
+
+@pytest.mark.asyncio
+async def test_orphan_reply_reservation_never_starts_in_recovery(stack: WorkflowStack) -> None:
+    """The maintenance pass cannot launch a reply's reservation as unattended background work."""
+    orphan = stack.reserve(_SOURCE, {"text": "answer"}, owner="turn:reply:delivery")
+    assert await stack.maintain() == []
+    assert stack.store.get_run(orphan.run_id).state is WorkflowRunState.INTERRUPTED
+    assert stack.scripts.launched == []
+
+
+@pytest.mark.asyncio
+async def test_recovery_does_not_launch_a_nested_run_of_an_unattended_reply(stack: WorkflowStack) -> None:
+    """The newest-first recovery pass cannot give the nested script a head start before stopping its reply's run."""
+    root = stack.reserve(_SOURCE, owner="turn:reply:delivery")
+    await stack.engine.launch(root.run_id, stack.context)
+    stack.child_script(calls(_START), answer("never"))
+    await stack.submit("@0", "agent", _PROMPT)
+    child = await _nested(stack, root.run_id)
+    await stack.restart()
+    assert await stack.recover() == []
+    assert stack.scripts.launched == []
+    assert stack.store.get_run(root.run_id).state is WorkflowRunState.INTERRUPTED
+    nested = stack.store.get_run(child.run_id)
+    assert nested.state not in LIVE_RUN_STATES
+    assert nested.attempt == 1
 
 
 @pytest.mark.asyncio

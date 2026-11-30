@@ -38,10 +38,12 @@ from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_jobs.runtime import TERMINAL_STATUSES, get_background_runtime
+from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.delegation.cost import DirectChildRun
     from mindroom.event_journal import ApprovalContinuation
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.store import ConversationStore
@@ -103,46 +105,53 @@ def _job_still_runs(child: DelegationChild, runtime_paths: RuntimePaths) -> bool
     )
 
 
-def _child_storage(child: DelegationChild, config: Config, paths: RuntimePaths) -> ConversationStore:
-    """Open the child's agent-scope storage, frozen at delegation; ``config`` already carries the child's bindings."""
+def _child_storage(config: Config, paths: RuntimePaths, identity: ToolExecutionIdentity) -> ConversationStore:
+    """Open the retained agent storage without resolving any execution grants."""
     return create_scope_session_storage(
-        scope=child_scope(child),
+        scope=HistoryScope(kind="agent", scope_id=identity.agent_name),
         config=config,
         runtime_paths=paths,
-        execution_identity=child_execution_identity(child),
+        execution_identity=identity,
     )
 
 
 async def read_child_run(
-    child: DelegationChild,
+    child: DelegationChild | DirectChildRun,
     config: Config,
     paths: RuntimePaths,
     *,
     evidence: bool = False,
 ) -> RunRecord | None:
     """Read one exact run from the frozen child storage and validate its requester."""
-    config = delegation_storage_config(config, child.storage_bindings)
+    if isinstance(child, DelegationChild):
+        identity, bindings, run_id = child_execution_identity(child), child.storage_bindings, child.run_id
+    else:
+        identity = parse_tool_execution_identity_payload(child["execution_identity"])
+        bindings, run_id = child["storage_bindings"], child["run_id"]
+    session_id = identity.session_id
+    if session_id is None:
+        msg = "Delegation execution identity has no session"
+        raise RuntimeError(msg)
+    storage = partial(_child_storage, delegation_storage_config(config, bindings), paths, identity)
 
     def read(storage: ConversationStore) -> RunRecord | None:
         # Each turn owns its exact run even after later follow-ups reuse the session.
-        response = storage.get_run(child.run_id)
+        response = storage.get_run(run_id)
         if not isinstance(response, RunRecord):
             return None
         if evidence and (prior := tuple(prior_usage_by_run(response.metadata))):
-            calls = storage.run_provider_calls(child.session_id, prior, include_members=False)
+            calls = storage.run_provider_calls(session_id, prior, include_members=False)
             tools = {tool.tool_call_id: tool for tool in response.tools or ()}
-            for run_id in prior:
-                if (earlier := storage.get_run(run_id)) is not None and earlier.session_id == child.session_id:
+            for earlier_id in prior:
+                if (earlier := storage.get_run(earlier_id)) is not None and earlier.session_id == session_id:
                     for tool in earlier.tools or ():
                         tools.setdefault(tool.tool_call_id, tool)
             return replace(response, provider_calls=[*calls, *response.provider_calls], tools=list(tools.values()))
         return response
 
-    response = await run_session_storage_operation(partial(_child_storage, child, config, paths), read)
+    response = await run_session_storage_operation(storage, read)
     if response is not None and (
-        not response.run_id
-        or response.session_id != child.session_id
-        or response.user_id != child_execution_identity(child).requester_id
+        not response.run_id or response.session_id != session_id or response.user_id != identity.requester_id
     ):
         msg = "Delegation session contains an outcome outside its requester identity"
         raise RuntimeError(msg)
@@ -254,7 +263,10 @@ async def interrupt_child(
 
         # The save runs in the parent's context; the child's run keeps its own stored cost, not the parent's.
         with receiving_subagent_cost(SubagentCost()):
-            await run_session_storage_operation(partial(_child_storage, child, config, runtime_paths), persist)
+            await run_session_storage_operation(
+                partial(_child_storage, config, runtime_paths, child_execution_identity(child)),
+                persist,
+            )
     if response is not None:
         # What the cut-short turn spent stands as its cost, which the turn that receives its job's result adds.
         price_child(child, response, child_own_usage(response, config)[1])

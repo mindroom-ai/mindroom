@@ -9,12 +9,14 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from mindroom.constants import LEGACY_COST_ID, SUBAGENT_COST_RUN_METADATA_KEY, SUBAGENT_RECEIPTS_RUN_METADATA_KEY
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping
+
+    from mindroom.delegation.state import DelegationChild
 
 
 def merge_by_key[T](views: Iterable[Mapping[str, T]], size: Callable[[T], float]) -> dict[str, T]:
@@ -46,6 +48,14 @@ def stored_by_id(metadata: Mapping[str, Any] | None, key: str, sum_key: str) -> 
     return {} if metadata.get(sum_key) is None else {LEGACY_COST_ID: metadata[sum_key]}
 
 
+class DirectChildRun(TypedDict):
+    """A retained direct child's read-only storage address, not a delegation grant."""
+
+    run_id: str
+    execution_identity: dict[str, object]
+    storage_bindings: dict[str, dict[str, object]]
+
+
 @dataclass
 class SubagentCost:
     """The priced cost of the subagent turns one turn received, by delegation id, so a receipt it holds twice counts once.
@@ -56,6 +66,7 @@ class SubagentCost:
     receipts: dict[str, float] = field(default_factory=dict)
     unknown: bool = False
     received: set[str] = field(default_factory=set)
+    direct: dict[str, DirectChildRun] = field(default_factory=dict)
 
     @property
     def usd(self) -> float | None:
@@ -68,6 +79,7 @@ class SubagentCost:
 
 
 RECEIVED_DELEGATIONS_KEY = "mindroom_received_delegations"
+DIRECT_CHILD_RUNS_KEY = "mindroom_direct_child_runs"
 
 
 _RECEIVING: ContextVar[SubagentCost | None] = ContextVar("received_subagent_cost", default=None)
@@ -83,10 +95,16 @@ def receiving_subagent_cost(cost: SubagentCost) -> Iterator[None]:
         _RECEIVING.reset(token)
 
 
-def receive_subagent_cost(delegation_id: str, usd: float | None) -> None:
-    """Add settled child turn ``delegation_id``'s cost to the turn receiving its result; an unknown cost adds nothing."""
+def receive_subagent_cost(delegation_id: str, usd: float | None, *, direct: DelegationChild | None = None) -> None:
+    """Record a received child's known cost and, for a direct child, where to read its evidence."""
     cost = _RECEIVING.get()
     if cost is not None:
+        if direct is not None:
+            cost.direct[direct.run_id] = DirectChildRun(
+                run_id=direct.run_id,
+                execution_identity=direct.execution_identity,
+                storage_bindings=direct.storage_bindings,
+            )
         if usd is not None:
             cost.add({delegation_id: usd})
         else:
@@ -152,4 +170,9 @@ def subagent_cost_metadata(*stored: Mapping[str, Any] | None) -> dict[str, Any]:
     metadata = receipts_metadata(*map(stored_receipts, stored), cost.receipts if cost is not None else {})
     received = {key for record in stored for key in (record or {}).get(RECEIVED_DELEGATIONS_KEY, ())}
     received.update(cost.received if cost is not None else ())
-    return {**metadata, RECEIVED_DELEGATIONS_KEY: sorted(received)} if received else metadata
+    direct = {key: ref for record in stored for key, ref in (record or {}).get(DIRECT_CHILD_RUNS_KEY, {}).items()}
+    if direct := direct | (cost.direct if cost is not None else {}):
+        metadata[DIRECT_CHILD_RUNS_KEY] = direct
+    if received:
+        metadata[RECEIVED_DELEGATIONS_KEY] = sorted(received)
+    return metadata

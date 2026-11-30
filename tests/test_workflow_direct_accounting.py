@@ -1,0 +1,323 @@
+"""Accounting for workflow replies and their nested workflows and delegated turns."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+import pytest
+import pytest_asyncio
+
+from mindroom.agent_cli.protocol import ToolCallOperation
+from mindroom.budgets.pricing import model_prices
+from mindroom.budgets.spend import collect_monthly_spend
+from mindroom.config.models import ModelPricing
+from mindroom.constants import AI_RUN_METADATA_KEY
+from mindroom.delegation.background import delegation_child
+from mindroom.delegation.cost import DIRECT_CHILD_RUNS_KEY, RECEIVED_DELEGATIONS_KEY
+from mindroom.delegation.recovery import read_child_run
+from mindroom.delegation.state import DelegationState
+from mindroom.hooks import (
+    EVENT_TURN_ENDED,
+    EVENT_TURN_PAUSED,
+    EVENT_TURN_RESOLVE_PLAN,
+    TurnPlan,
+    WorkflowPlan,
+    hook,
+)
+from mindroom.llm.errors import ProviderError
+from mindroom.matrix.visible_body import visible_content_from_content
+from mindroom.script_runs import manager
+from mindroom.workflow_runs.models import WorkflowRunState
+from mindroom.workflow_runs.saved import save_source
+from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.delegation_helpers import ScriptedAgents
+from tests.fakes.scripted_model import answer, calls, tool_call, usage
+from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
+    agent_cli_api,
+    cli_window,
+    install_scripted_shell,
+    settled_receipt,
+    shell_cli_owner,
+)
+from tests.providers.golden_support import pipeline_provider
+from tests.response_runner_helpers import _plain_request, _target
+from tests.scripted_agent_helpers import raising
+from tests.streaming_metadata_helpers import assert_no_json_floats
+from tests.test_reply_endings_characterization import _turn
+from tests.test_turn_lifecycle_events import _publish_hooks
+from tests.test_workflow_local_integration import local_stack  # noqa: F401 - pytest fixture
+from tests.test_workflow_nested import _nested, _report, _settled
+from tests.usage_helpers import usage_rows
+from tests.workflow_helpers import tool_args, workflow_stack
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+    from pathlib import Path
+    from typing import Any
+
+    from mindroom.hooks import TurnLifecycleContext, TurnPlanContext
+    from mindroom.response_sources import SourceFate
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from tests.test_reply_endings_characterization import _Turn
+    from tests.workflow_helpers import WorkflowStack
+
+pytestmark = pytest.mark.asyncio
+_SOURCE = 'def main(args):\n    return args["text"]\n'
+
+
+def _wire(turn: _Turn, stack: WorkflowStack) -> ToolRuntimeContext:
+    """Give the reply and the script gateway the same live agent, requester, and workflow engine."""
+    config = turn.bot.config
+    config.defaults.allow_shell_without_worker = True
+    config.background_tool_jobs.enabled = True
+    turn.bot.orchestrator._workflow_runtime.engine = stack.engine
+    context = turn.runner.deps.tool_runtime.build_turn_context(_target(), user_id="@user:localhost", turn_id=None)
+    assert context is not None
+    stack.context = stack.resolver.context = context
+    stack.engine.served_by = lambda _: context.agent_name
+    workspace = context.agent_workspace_root(create=True)
+    save_source(workspace, "report", _SOURCE)
+    return context
+
+
+@pytest_asyncio.fixture
+async def direct(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[tuple[_Turn, WorkflowStack]]:
+    """Use the real reply, job and workflow stores; tests play the workflow process over its existing gateway seam."""
+    monkeypatch.setattr(manager, "background_script_supervision_supported", lambda: True)
+    turn = await _turn(tmp_path / "bot", monkeypatch, streaming=True, scripts={"default": []}, tools=("workflow",))
+    with workflow_stack(tmp_path / "workflow") as stack:
+        _wire(turn, stack)
+        await stack.open_jobs()
+        try:
+            yield turn, stack
+        finally:
+            await stack.close()
+
+
+def _planner(
+    turn: _Turn,
+    *extra: object,
+    cap: float | None = None,
+    name: str = "report",
+) -> tuple[list[TurnPlanContext], list[TurnLifecycleContext]]:
+    plans, terminal = [], []
+
+    @hook(EVENT_TURN_RESOLVE_PLAN)
+    async def plan(ctx: TurnPlanContext) -> TurnPlan:
+        plans.append(ctx)
+        return TurnPlan(workflow=WorkflowPlan(name=name, args={"text": "Saved answer"}, max_cost_usd=cap))
+
+    @hook(EVENT_TURN_ENDED)
+    async def ended(ctx: TurnLifecycleContext) -> None:
+        terminal.append(ctx)
+
+    @hook(EVENT_TURN_PAUSED)
+    async def paused(ctx: TurnLifecycleContext) -> None:
+        terminal.append(ctx)
+
+    _publish_hooks(turn.bot, [plan, ended, paused, *extra])
+    return plans, terminal
+
+
+async def _start(turn: _Turn, stack: WorkflowStack) -> asyncio.Task[SourceFate]:
+    task = asyncio.create_task(turn.runner.generate_response(_plain_request(_target())))
+
+    def running() -> bool:
+        return any(run.state is WorkflowRunState.RUNNING for run in stack.store.list_runs())
+
+    await stack.until(lambda: task.done() or running())
+    assert running(), (await task, stack.store.list_runs(), turn.homeserver.bodies)
+    (run,) = stack.store.list_runs()
+    stack.run_id = run.run_id
+    return task
+
+
+def _payload(turn: _Turn) -> dict[str, Any]:
+    payload = next(
+        content[AI_RUN_METADATA_KEY]
+        for write in reversed(turn.homeserver.writes)
+        if AI_RUN_METADATA_KEY in (content := visible_content_from_content(write))
+    )
+    assert_no_json_floats(payload)
+    if "usage" in payload:
+        usage = payload["usage"]
+        assert isinstance(usage["duration"], str)
+        assert Decimal(usage["duration"]) >= 0
+        assert "duration_ms" not in usage
+        assert 0 not in usage.values()
+    return payload
+
+
+async def test_parallel_and_nested_attempt_evidence_is_not_billed_to_reply(
+    direct: tuple[_Turn, WorkflowStack],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Parallel child nodes and a nested workflow contribute their exact dispatched attempts, even unpriced failures."""
+    turn, stack = direct
+    _, ended = _planner(turn)
+    turn.bot.config.models["default"].pricing = ModelPricing(input=1, output=2)
+    failure = ProviderError("No result", provider="OpenAI")
+    child = stack.child_script(
+        answer("First.", usage(12, 3, cache_read_tokens=2)),
+        [raising(failure)],
+        answer("Nested.", usage(6, 2)),
+        agent="general",
+    )
+    stack.script_agents(monkeypatch)
+    ScriptedAgents({"general": pipeline_provider(child)}).install(monkeypatch)
+    task = await _start(turn, stack)
+    parent = stack.run_id
+    first = await stack.submit("@0", "agent", {"prompt": "First."})
+    await stack.until(lambda: len(child.requests) == 1)
+    second = await stack.submit("@1", "agent", {"prompt": "Second."})
+    assert (await _settled(stack, first)).state == "completed"
+    assert (await _settled(stack, second)).state == "failed"
+    nested = await stack.submit("@2", "tool", tool_args("workflow", "workflow_write", action="start", source=_SOURCE))
+    inner = await _nested(stack, parent)
+    stack.run_id = inner.run_id
+    assert await stack.result("@0", "agent", {"prompt": "Nested."}) == "Nested."
+    jobs = [stack.node_job("@0")]
+    await _report(stack, inner.run_id, "Nested result.")
+    stack.run_id = parent
+    assert (await _settled(stack, nested)).state == "completed"
+    jobs.extend((stack.node_job("@0"), stack.node_job("@1")))
+    records = [await read_child_run(delegation_child(job), turn.bot.config, turn.bot.runtime_paths) for job in jobs]
+    expected = {call.provider_attempt_id for record in records if record for call in record.provider_calls}
+    assert len(expected) == 3
+    await stack.finish_attempt("All done.")
+    await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
+    telemetry = ended[-1].run
+    assert telemetry is not None
+    assert {call.provider_attempt_id for call in telemetry.provider_calls} == expected
+    assert {call.outcome for call in telemetry.provider_calls} == {"completed", "failed"}
+    assert telemetry.tokens is not None
+    assert telemetry.tokens.cache_read_tokens == 2
+    assert telemetry.cost_usd is None
+    assert telemetry.subagents_cost_usd is not None
+    payload = _payload(turn)
+    assert payload["cost_unknown"]
+    assert "usd" not in payload["cost"]
+    assert "model" not in payload
+    storage = turn.runner.deps.state_writer.create_storage(stack.context.execution_identity)
+    assert telemetry.run_id is not None
+    assert usage_rows(storage, telemetry.run_id) == []
+    config, paths = turn.bot.config, turn.bot.runtime_paths
+    budget = collect_monthly_spend(config, paths, datetime.now(UTC), model_prices(config))
+    assert budget.spend_usd[stack.context.requester_id] == pytest.approx(float(telemetry.subagents_cost_usd))
+
+
+async def test_unpriced_received_grandchild_attempt_is_reported_without_granting_workflow_authority(
+    direct: tuple[_Turn, WorkflowStack],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A result received through an ordinary delegation contributes evidence without relabelling its child grant."""
+    turn, stack = direct
+    turn.bot.config.agents["general"].tools = ["workflow", "delegate"]
+    turn.bot.config.agents["general"].delegate_to = ["writer"]
+    _, ended = _planner(turn)
+    parent = stack.child_script(
+        calls(tool_call("run_subagent", "c1", task="Try.", agent_name="writer"), metrics=usage(2, 1)),
+        answer("Finished."),
+        agent="general",
+    )
+    grandchild = stack.child_script([raising(ProviderError("Rejected", provider="OpenAI"))], agent="writer")
+    stack.script_agents(monkeypatch)
+    ScriptedAgents({"general": pipeline_provider(parent), "writer": pipeline_provider(grandchild)}).install(monkeypatch)
+    task = await _start(turn, stack)
+    assert await stack.result("@0", "agent", {"prompt": "Use a collaborator."}) == "Finished."
+    record = await read_child_run(delegation_child(stack.node_job("@0")), turn.bot.config, turn.bot.runtime_paths)
+    assert record is not None
+    assert record.metadata is not None
+    [worker] = DelegationState.from_metadata(record.metadata).children
+    assert worker.delegation_id in record.metadata[RECEIVED_DELEGATIONS_KEY]
+    assert worker.workflow_run_id is None
+    child_record = await read_child_run(worker, turn.bot.config, turn.bot.runtime_paths)
+    assert child_record is not None
+    [failed] = child_record.provider_calls
+    await stack.finish_attempt("All done.")
+    await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
+    report = ended[-1].run
+    assert report is not None
+    assert {call.provider_attempt_id for call in report.provider_calls} == {
+        failed.provider_attempt_id,
+        *(call.provider_attempt_id for call in record.provider_calls),
+    }
+    projected = next(call for call in report.provider_calls if call.provider_attempt_id == failed.provider_attempt_id)
+    assert projected.workflow_run_id == stack.run_id
+
+
+@pytest.mark.usefixtures("agent_cli_api")
+async def test_minimal_workflow_agent_accounts_for_its_direct_cli_delegation(
+    direct: tuple[_Turn, WorkflowStack],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The CLI's direct child has no job or inline wait, but contributes its stored provider evidence once."""
+    turn, stack = direct
+    turn.bot.config.agents["general"].tools = ["workflow", "delegate", "shell"]
+    turn.bot.config.agents["general"].delegate_to = ["writer"]
+    turn.bot.config.models["default"].pricing = ModelPricing(input=1, output=2)
+    _, ended = _planner(turn)
+
+    receipts = []
+
+    async def run_shell_command(args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ARG001, ASYNC109
+        owner = shell_cli_owner(turn.bot.orchestrator.agent_cli_registry)
+        call_id = uuid4()
+        await owner.operation(
+            window=cli_window(),
+            operation=ToolCallOperation(
+                operation="tools.call",
+                toolkit="delegate",
+                function="run_subagent",
+                arguments={"agent_name": "writer", "task": "Gather evidence.", "title": "Gather evidence"},
+                call_id=call_id,
+            ),
+        )
+        receipt = await settled_receipt(owner, str(call_id))
+        receipts.append(receipt)
+        assert "Evidence returned." in str(receipt["outcome"])
+        return str(receipt["outcome"])
+
+    install_scripted_shell(monkeypatch, run_shell_command)
+    parent = stack.child_script(
+        calls(tool_call("bash", "b1", command="delegate"), metrics=usage(2, 1)),
+        answer("Finished.", usage(3, 1)),
+        agent="general",
+    )
+    leaf = stack.child_script(answer("Evidence returned.", usage(8, 1)), agent="writer")
+    stack.script_agents(monkeypatch)
+    ScriptedAgents({"general": pipeline_provider(parent), "writer": pipeline_provider(leaf)}).install(monkeypatch)
+    task = await _start(turn, stack)
+    assert await stack.result("@0", "agent", {"prompt": "Delegate work.", "minimal": True}) == "Finished."
+    record = await read_child_run(delegation_child(stack.node_job("@0")), turn.bot.config, turn.bot.runtime_paths)
+    assert record is not None
+    assert record.metadata is not None
+    assert DelegationState.from_metadata(record.metadata).children == []
+    (receipt,) = receipts
+    assert receipt["status"] == "completed", receipt
+    assert len(leaf.requests) == 1
+    assert DIRECT_CHILD_RUNS_KEY in record.metadata, record.metadata
+    [ref] = record.metadata[DIRECT_CHILD_RUNS_KEY].values()
+    assert "workflow_run_id" not in ref
+    delegated = await read_child_run(ref, turn.bot.config, turn.bot.runtime_paths)
+    assert delegated is not None
+    [call] = delegated.provider_calls
+    assert call.workflow_run_id is None
+    expected = {call.provider_attempt_id, *(item.provider_attempt_id for item in record.provider_calls)}
+    [usage_entry] = [entry for entry in stack.store.tree_usage_entries(stack.run_id) if "provider_calls" in entry]
+    assert {item["provider_attempt_id"] for item in usage_entry["provider_calls"]} == expected
+    assert usage_entry["tokens"]["input_tokens"] == 13
+    await stack.finish_attempt("Done.")
+    await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
+    report = ended[-1].run
+    assert report is not None
+    assert {item.provider_attempt_id for item in report.provider_calls} == expected
+    assert report.tokens == usage(13, 3).tokens
+    config, paths = turn.bot.config, turn.bot.runtime_paths
+    spend = collect_monthly_spend(config, paths, datetime.now(UTC), model_prices(config))
+    assert spend.spend_usd[stack.context.requester_id] == pytest.approx(0.000019)
+    assert report.subagents_cost_usd == Decimal("0.000019")

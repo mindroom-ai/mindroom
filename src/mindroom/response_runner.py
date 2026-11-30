@@ -1904,12 +1904,10 @@ class ResponseRunner:
             placeholder_model_name = team_models.team_model_name if team_models is not None else None
         # A planner (or resumed workflow) may answer without a model.
         handle = current_span()
-        assert handle is not None
+        replay = handle is not None and handle.span.kind is rl.SpanKind.REPLAY
         has_planner = self.deps.tool_runtime.hook_context.registry.has_hooks(EVENT_TURN_RESOLVE_PLAN)
         self._set_span_reply_model(
-            placeholder_model_name
-            if team is not None or not (has_planner or handle.span.kind is rl.SpanKind.REPLAY)
-            else None,
+            placeholder_model_name if team is not None or not (has_planner or replay) else None,
         )
         activate_run(participation)
         placeholder_event_id = await self._send_placeholder(

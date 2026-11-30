@@ -3,23 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
 import pytest
-import pytest_asyncio
 
-from mindroom.budgets.pricing import model_prices
-from mindroom.budgets.spend import collect_monthly_spend
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import ModelConfig, ModelPricing
-from mindroom.constants import AI_RUN_METADATA_KEY, MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
-from mindroom.delegation.background import delegation_child
-from mindroom.delegation.cost import RECEIVED_DELEGATIONS_KEY
-from mindroom.delegation.recovery import read_child_run
-from mindroom.delegation.state import DelegationState
+from mindroom.constants import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
+from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.run_visibility import replays_in_scope
 from mindroom.history.storage import remove_history_of_redacted_events
 from mindroom.hooks import (
@@ -28,16 +21,12 @@ from mindroom.hooks import (
     EVENT_TOOL_AFTER_CALL,
     EVENT_TOOL_BEFORE_CALL,
     EVENT_TURN_ENDED,
-    EVENT_TURN_PAUSED,
-    EVENT_TURN_RESOLVE_PLAN,
     ToolAfterCallContext,
     ToolBeforeCallContext,
     TurnOutcome,
-    TurnPlan,
-    WorkflowPlan,
     hook,
 )
-from mindroom.llm.errors import ProviderError
+from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.reply_lifecycle import ReplyState
@@ -47,121 +36,31 @@ from mindroom.tool_jobs.instances import tool_job_instance
 from mindroom.workflow_runs import start as workflow_start
 from mindroom.workflow_runs.answers import answer_question
 from mindroom.workflow_runs.models import WorkflowRunState
-from mindroom.workflow_runs.recovery import recover_runs
 from mindroom.workflow_runs.saved import save_source
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 from mindroom.workflow_runs.view import RunViews
 from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.delegation_helpers import ScriptedAgents
-from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
+from tests.fakes.scripted_model import Await, answer, usage
 from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _plain_request, _target
-from tests.scripted_agent_helpers import raising
-from tests.streaming_metadata_helpers import assert_no_json_floats
 from tests.test_reply_endings_characterization import _stop, _turn
-from tests.test_turn_lifecycle_events import _publish_hooks
 from tests.test_turn_rerun import _emit, _original
+from tests.test_workflow_direct_accounting import _SOURCE, _payload, _planner, _start, _wire, direct  # noqa: F401
 from tests.test_workflow_local_integration import local_stack  # noqa: F401 - pytest fixture
-from tests.test_workflow_nested import _nested, _report, _settled
+from tests.test_workflow_nested import _settled
 from tests.usage_helpers import usage_rows
-from tests.workflow_helpers import tool_args, workflow_stack
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
     from pathlib import Path
     from typing import Any
 
-    from mindroom.hooks import BeforeResponseContext, ReactionReceivedContext, TurnLifecycleContext, TurnPlanContext
-    from mindroom.response_sources import SourceFate
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.hooks import BeforeResponseContext, ReactionReceivedContext
     from tests.test_reply_endings_characterization import _Turn
     from tests.test_workflow_local_integration import LocalWorkflowStack
     from tests.workflow_helpers import WorkflowStack
 
 pytestmark = pytest.mark.asyncio
-_SOURCE = 'def main(args):\n    return args["text"]\n'
-
-
-def _wire(turn: _Turn, stack: WorkflowStack) -> ToolRuntimeContext:
-    """Give the reply and the script gateway the same live agent, requester, and workflow engine."""
-    config = turn.bot.config
-    config.defaults.allow_shell_without_worker = True
-    config.background_tool_jobs.enabled = True
-    turn.bot.orchestrator._workflow_runtime.engine = stack.engine
-    context = turn.runner.deps.tool_runtime.build_turn_context(_target(), user_id="@user:localhost", turn_id=None)
-    assert context is not None
-    stack.context = stack.resolver.context = context
-    stack.engine.served_by = lambda _: context.agent_name
-    workspace = context.agent_workspace_root(create=True)
-    save_source(workspace, "report", _SOURCE)
-    return context
-
-
-@pytest_asyncio.fixture
-async def direct(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[tuple[_Turn, WorkflowStack]]:
-    """Use the real reply, job and workflow stores; tests play the workflow process over its existing gateway seam."""
-    monkeypatch.setattr(manager, "background_script_supervision_supported", lambda: True)
-    turn = await _turn(tmp_path / "bot", monkeypatch, streaming=True, scripts={"default": []}, tools=("workflow",))
-    with workflow_stack(tmp_path / "workflow") as stack:
-        _wire(turn, stack)
-        await stack.open_jobs()
-        try:
-            yield turn, stack
-        finally:
-            await stack.close()
-
-
-def _planner(
-    turn: _Turn,
-    *extra: object,
-    cap: float | None = None,
-) -> tuple[list[TurnPlanContext], list[TurnLifecycleContext]]:
-    plans, terminal = [], []
-
-    @hook(EVENT_TURN_RESOLVE_PLAN)
-    async def plan(ctx: TurnPlanContext) -> TurnPlan:
-        plans.append(ctx)
-        return TurnPlan(workflow=WorkflowPlan(name="report", args={"text": "Saved answer"}, max_cost_usd=cap))
-
-    @hook(EVENT_TURN_ENDED)
-    async def ended(ctx: TurnLifecycleContext) -> None:
-        terminal.append(ctx)
-
-    @hook(EVENT_TURN_PAUSED)
-    async def paused(ctx: TurnLifecycleContext) -> None:
-        terminal.append(ctx)
-
-    _publish_hooks(turn.bot, [plan, ended, paused, *extra])
-    return plans, terminal
-
-
-async def _start(turn: _Turn, stack: WorkflowStack) -> asyncio.Task[SourceFate]:
-    task = asyncio.create_task(turn.runner.generate_response(_plain_request(_target())))
-
-    def running() -> bool:
-        return any(run.state is WorkflowRunState.RUNNING for run in stack.store.list_runs())
-
-    await stack.until(lambda: task.done() or running())
-    assert running(), (await task, stack.store.list_runs(), turn.homeserver.bodies)
-    (run,) = stack.store.list_runs()
-    stack.run_id = run.run_id
-    return task
-
-
-def _payload(turn: _Turn) -> dict[str, Any]:
-    payload = next(
-        content[AI_RUN_METADATA_KEY]
-        for write in reversed(turn.homeserver.writes)
-        if AI_RUN_METADATA_KEY in (content := visible_content_from_content(write))
-    )
-    assert_no_json_floats(payload)
-    if "usage" in payload:
-        usage = payload["usage"]
-        assert isinstance(usage["duration"], str)
-        assert Decimal(usage["duration"]) >= 0
-        assert "duration_ms" not in usage
-        assert 0 not in usage.values()
-    return payload
 
 
 def _tool_hooks(events: list[ToolBeforeCallContext | ToolAfterCallContext], *, veto: str = "") -> tuple[object, object]:
@@ -255,8 +154,26 @@ async def test_saved_workflow_creates_one_reply_and_an_independent_graph_card(
     assert storage.get_run(record.run_id) is None
 
 
+async def _assert_interruption(turn: _Turn, stack: WorkflowStack, status: RunStatus) -> RunRecord:
+    (record,) = turn.agent_runs()
+    scope = turn.runner.deps.state_writer.history_scope()
+    assert isinstance(record, RunRecord)
+    assert is_interrupted_replay_run(record)
+    assert replays_in_scope(record, scope)
+    assert record.metadata is not None
+    assert record.metadata["mindroom_original_status"] == status.name
+    assert record.metadata[MATRIX_RESPONSE_EVENT_ID_METADATA_KEY] == (await turn.reply()).event_id
+    assert _plain_request(_target()).prompt in str(record.messages[0].content)
+    storage = turn.runner.deps.state_writer.create_storage(stack.context.execution_identity, scope=scope)
+    assert usage_rows(storage, record.run_id) == []
+    return record
+
+
 @pytest.mark.parametrize("refusal", ["approval", "veto", "jobs", "tool"])
-async def test_start_boundary_never_runs_a_refused_workflow(direct: tuple[_Turn, WorkflowStack], refusal: str) -> None:
+async def test_start_boundary_never_runs_a_refused_workflow(
+    direct: tuple[_Turn, WorkflowStack],  # noqa: F811 - pytest fixture
+    refusal: str,
+) -> None:
     """A selected workflow cannot evade the start gate, and absent discovery falls through to a model plan."""
     turn, stack = direct
     config = turn.bot.config
@@ -289,6 +206,7 @@ async def test_start_boundary_never_runs_a_refused_workflow(direct: tuple[_Turn,
         assert turn.homeserver.bodies[-1] == "Normal reply"
     else:
         assert ended[-1].outcome is TurnOutcome.FAILED
+        await _assert_interruption(turn, stack, RunStatus.error)
         assert turn.models["default"].requests == []
         assert _payload(turn)["status"] == "error"
         assert "model" not in _payload(turn)
@@ -302,7 +220,9 @@ async def test_start_boundary_never_runs_a_refused_workflow(direct: tuple[_Turn,
         assert events == []
 
 
-async def test_waiting_question_stays_inside_the_cancellable_reply(direct: tuple[_Turn, WorkflowStack]) -> None:
+async def test_waiting_question_stays_inside_the_cancellable_reply(
+    direct: tuple[_Turn, WorkflowStack],  # noqa: F811 - pytest fixture
+) -> None:
     """A workflow question can be answered without first releasing the agent's reply lock."""
     turn, stack = direct
     _, ended = _planner(turn)
@@ -345,7 +265,7 @@ async def test_waiting_question_stays_inside_the_cancellable_reply(direct: tuple
 
 @pytest.mark.parametrize("stop", ["cost-cap", "user"])
 async def test_workflow_partial_spend_survives_stop_or_cost_failure(
-    direct: tuple[_Turn, WorkflowStack],
+    direct: tuple[_Turn, WorkflowStack],  # noqa: F811 - pytest fixture
     monkeypatch: pytest.MonkeyPatch,
     stop: str,
 ) -> None:
@@ -382,12 +302,17 @@ async def test_workflow_partial_spend_survives_stop_or_cost_failure(
     assert not after.blocked
     assert isinstance(after.error, asyncio.CancelledError if needs_stop else WorkflowRunStoreError)
     assert stack.store.get_run(stack.run_id).state is not WorkflowRunState.RUNNING
+    record = await _assert_interruption(turn, stack, RunStatus.cancelled if needs_stop else RunStatus.error)
+    assert record.metadata is not None
+    assert record.metadata["workflow_run_id"] == stack.run_id
     if needs_stop:
         assert stack.node_job("@1").status == "cancelled"
+    else:
+        assert "Stopped at the cost limit" in str(record.content)
 
 
 async def test_replay_joins_saved_run_before_plugins_and_never_reads_changed_file(
-    direct: tuple[_Turn, WorkflowStack],
+    direct: tuple[_Turn, WorkflowStack],  # noqa: F811 - pytest fixture
 ) -> None:
     """A crash between completion and delivery reuses both the reservation and the no-model record."""
     turn, stack = direct
@@ -417,16 +342,9 @@ async def test_replay_joins_saved_run_before_plugins_and_never_reads_changed_fil
     assert len(turn.agent_runs()) == 1
 
 
-async def test_orphan_reply_reservation_never_starts_in_recovery(direct: tuple[_Turn, WorkflowStack]) -> None:
-    """The maintenance pass cannot launch a reply's reservation as unattended background work."""
-    _, stack = direct
-    orphan = stack.reserve(_SOURCE, {"text": "answer"}, owner="turn:reply:delivery")
-    assert await recover_runs(stack.engine, lambda _: "absent", lambda _: asyncio.Lock()) == []
-    assert stack.store.get_run(orphan.run_id).state is WorkflowRunState.INTERRUPTED
-    assert stack.scripts.launched == []
-
-
-async def test_rerun_of_workflow_reply_uses_only_the_requested_model(direct: tuple[_Turn, WorkflowStack]) -> None:
+async def test_rerun_of_workflow_reply_uses_only_the_requested_model(
+    direct: tuple[_Turn, WorkflowStack],  # noqa: F811 - pytest fixture
+) -> None:
     """An authorized reaction rerun runs one model, not the completed workflow a second time."""
     turn, stack = direct
     turn.bot.config.models["other"] = ModelConfig(provider="openai", id="another-model")
@@ -450,106 +368,8 @@ async def test_rerun_of_workflow_reply_uses_only_the_requested_model(direct: tup
     assert len(plans) == len(stack.scripts.launched) == len(turn.models["other"].requests) == 1
 
 
-async def test_parallel_and_nested_attempt_evidence_is_not_billed_to_reply(
-    direct: tuple[_Turn, WorkflowStack],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Parallel child nodes and a nested workflow contribute their exact dispatched attempts, even unpriced failures."""
-    turn, stack = direct
-    _, ended = _planner(turn)
-    turn.bot.config.models["default"].pricing = ModelPricing(input=1, output=2)
-    failure = ProviderError("No result", provider="OpenAI")
-    child = stack.child_script(
-        answer("First.", usage(12, 3, cache_read_tokens=2)),
-        [raising(failure)],
-        answer("Nested.", usage(6, 2)),
-        agent="general",
-    )
-    stack.script_agents(monkeypatch)
-    ScriptedAgents({"general": pipeline_provider(child)}).install(monkeypatch)
-    task = await _start(turn, stack)
-    parent = stack.run_id
-    first = await stack.submit("@0", "agent", {"prompt": "First."})
-    await stack.until(lambda: len(child.requests) == 1)
-    second = await stack.submit("@1", "agent", {"prompt": "Second."})
-    assert (await _settled(stack, first)).state == "completed"
-    assert (await _settled(stack, second)).state == "failed"
-    nested = await stack.submit("@2", "tool", tool_args("workflow", "workflow_write", action="start", source=_SOURCE))
-    inner = await _nested(stack, parent)
-    stack.run_id = inner.run_id
-    assert await stack.result("@0", "agent", {"prompt": "Nested."}) == "Nested."
-    jobs = [stack.node_job("@0")]
-    await _report(stack, inner.run_id, "Nested result.")
-    stack.run_id = parent
-    assert (await _settled(stack, nested)).state == "completed"
-    jobs.extend((stack.node_job("@0"), stack.node_job("@1")))
-    records = [await read_child_run(delegation_child(job), turn.bot.config, turn.bot.runtime_paths) for job in jobs]
-    expected = {call.provider_attempt_id for record in records if record for call in record.provider_calls}
-    assert len(expected) == 3
-    await stack.finish_attempt("All done.")
-    await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
-    telemetry = ended[-1].run
-    assert telemetry is not None
-    assert {call.provider_attempt_id for call in telemetry.provider_calls} == expected
-    assert {call.outcome for call in telemetry.provider_calls} == {"completed", "failed"}
-    assert telemetry.tokens is not None
-    assert telemetry.tokens.cache_read_tokens == 2
-    assert telemetry.cost_usd is None
-    assert telemetry.subagents_cost_usd is not None
-    payload = _payload(turn)
-    assert payload["cost_unknown"]
-    assert "usd" not in payload["cost"]
-    assert "model" not in payload
-    storage = turn.runner.deps.state_writer.create_storage(stack.context.execution_identity)
-    assert telemetry.run_id is not None
-    assert usage_rows(storage, telemetry.run_id) == []
-    config, paths = turn.bot.config, turn.bot.runtime_paths
-    budget = collect_monthly_spend(config, paths, datetime.now(UTC), model_prices(config))
-    assert budget.spend_usd[stack.context.requester_id] == pytest.approx(float(telemetry.subagents_cost_usd))
-
-
-async def test_unpriced_received_grandchild_attempt_is_reported_without_granting_workflow_authority(
-    direct: tuple[_Turn, WorkflowStack],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A result received through an ordinary delegation contributes evidence without relabelling its child grant."""
-    turn, stack = direct
-    turn.bot.config.agents["general"].tools = ["workflow", "delegate"]
-    turn.bot.config.agents["general"].delegate_to = ["writer"]
-    _, ended = _planner(turn)
-    parent = stack.child_script(
-        calls(tool_call("run_subagent", "c1", task="Try.", agent_name="writer"), metrics=usage(2, 1)),
-        answer("Finished."),
-        agent="general",
-    )
-    grandchild = stack.child_script([raising(ProviderError("Rejected", provider="OpenAI"))], agent="writer")
-    stack.script_agents(monkeypatch)
-    ScriptedAgents({"general": pipeline_provider(parent), "writer": pipeline_provider(grandchild)}).install(monkeypatch)
-    task = await _start(turn, stack)
-    assert await stack.result("@0", "agent", {"prompt": "Use a collaborator."}) == "Finished."
-    record = await read_child_run(delegation_child(stack.node_job("@0")), turn.bot.config, turn.bot.runtime_paths)
-    assert record is not None
-    assert record.metadata is not None
-    [worker] = DelegationState.from_metadata(record.metadata).children
-    assert worker.delegation_id in record.metadata[RECEIVED_DELEGATIONS_KEY]
-    assert worker.workflow_run_id is None
-    child_record = await read_child_run(worker, turn.bot.config, turn.bot.runtime_paths)
-    assert child_record is not None
-    [failed] = child_record.provider_calls
-    await stack.finish_attempt("All done.")
-    await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
-    report = ended[-1].run
-    assert report is not None
-    assert {call.provider_attempt_id for call in report.provider_calls} == {
-        failed.provider_attempt_id,
-        *(call.provider_attempt_id for call in record.provider_calls),
-    }
-    projected = next(call for call in report.provider_calls if call.provider_attempt_id == failed.provider_attempt_id)
-    assert projected.workflow_run_id == stack.run_id
-
-
 async def test_observation_failures_do_not_mask_stop(
-    direct: tuple[_Turn, WorkflowStack],
+    direct: tuple[_Turn, WorkflowStack],  # noqa: F811 - pytest fixture
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A failure reading the terminal snapshot or dispatching the after observer cannot turn Stop into a reply."""
@@ -577,3 +397,55 @@ async def test_observation_failures_do_not_mask_stop(
     assert ended[-1].outcome is TurnOutcome.CANCELLED
     (error,) = observed
     assert isinstance(error, asyncio.CancelledError)
+
+
+@pytest.mark.parametrize("match", [{"source": "*"}, {"name": "brief"}], ids=["inline-only", "named"])
+async def test_approval_matches_the_exact_saved_workflow_call(
+    direct: tuple[_Turn, WorkflowStack],  # noqa: F811 - pytest fixture
+    match: dict[str, str],
+) -> None:
+    """A saved start has no inline source argument; a rule naming that saved workflow still refuses it."""
+    turn, stack = direct
+    save_source(stack.context.agent_workspace_root(), "brief", _SOURCE)
+    rule = ApprovalRuleConfig(match="workflow_write", arguments={"action": "start", **match}, action="require_approval")
+    turn.bot.config.tool_approval = ToolApprovalConfig(rules=[rule])
+    _, ended = _planner(turn, name="brief")
+    if "source" in match:
+        task = await _start(turn, stack)
+        await stack.finish_attempt("Brief ready.")
+        await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
+        assert ended[-1].outcome is TurnOutcome.COMPLETED
+    else:
+        await turn.runner.generate_response(_plain_request(_target()))
+        assert ended[-1].outcome is TurnOutcome.FAILED
+        assert stack.store.list_runs() == []
+        assert "requires tool approval" in turn.homeserver.bodies[-1]
+
+
+async def test_shutdown_during_workflow_leaves_history_empty_until_replay(
+    direct: tuple[_Turn, WorkflowStack],  # noqa: F811 - pytest fixture
+) -> None:
+    """A shutdown saves no interruption into scoped history and leaves the reply to its successor."""
+    turn, stack = direct
+    plans, _ = _planner(turn)
+    task = await _start(turn, stack)
+    run = stack.store.get_run(stack.run_id)
+    turn.bot.orchestrator.running = False
+    request_task_cancel(task, process_shutdown=True)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        turn.bot.orchestrator.running = True
+    assert turn.agent_runs() == []
+    assert await turn.pending()
+    turn.bot._reply_runtime.generation += "-replacement"
+    await turn.bot._reply_runtime.start()
+    replay = asyncio.create_task(turn.runner.generate_response(_plain_request(_target())))
+    await stack.until(lambda: stack.engine.attended(run.owner))
+    await stack.finish_attempt("Saved answer")
+    await asyncio.wait_for(replay, SETTLE_TIMEOUT_SECONDS)
+    assert len(plans) == len(stack.scripts.launched) == 1
+    (answer_record,) = turn.agent_runs()
+    assert not is_interrupted_replay_run(answer_record)
+    assert answer_record.content == "Saved answer"

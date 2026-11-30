@@ -4991,6 +4991,7 @@ visibility = [
     "mindroom.history.turn_recorder",
     "mindroom.matrix_rtc.call_tools",
     "mindroom.reply_turn.enrichment",
+    "mindroom.reply_turn.workflow",
     "mindroom.teams",
     "mindroom.history.conversation_text",
     "mindroom.response_turn",
@@ -5552,6 +5553,8 @@ depends_on = [
     "mindroom.session_storage.lanes",
     "mindroom.workflow_runs.models",
     "mindroom.constants",
+    "mindroom.cancellation",
+    "mindroom.history.interrupted_replay",
 ]
 visibility = ["mindroom.response_runner"]
 
@@ -12830,6 +12833,7 @@ depends_on = [
     "mindroom.history.storage",
     "mindroom.session_storage.lanes",
     "mindroom.ai_run_metadata",
+    "mindroom.tool_system.worker_routing",
 ]
 visibility = [
     "mindroom.orchestration.tool_job_runtime",

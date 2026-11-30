@@ -22,6 +22,7 @@ from mindroom.matrix.guarded_rooms import detached_room_guard_context
 from mindroom.script_runs.launch_contract import MAX_SCRIPT_TOOL_REQUEST_BYTES
 from mindroom.timing import elapsed_ms_since
 from mindroom.tool_system.tool_environment import ToolEnvironment
+from mindroom.workflow_runs.limits import validate_max_cost_usd
 from mindroom.workflow_runs.saved import validate_workflow_name
 
 from .context import (
@@ -378,8 +379,6 @@ def _snapshot_workflow(plan: TurnPlan, context: TurnPlanContext) -> WorkflowPlan
     ):
         msg = "Invalid workflow proposal"
         raise ValueError(msg)
-    from mindroom.workflow_runs.limits import validate_max_cost_usd  # noqa: PLC0415
-
     args = _json_snapshot(workflow.args, MAX_SCRIPT_TOOL_REQUEST_BYTES)
     return replace(workflow, args=args, max_cost_usd=validate_max_cost_usd(workflow.max_cost_usd))
 

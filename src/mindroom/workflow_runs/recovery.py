@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from mindroom.workflow_runs.engine import WorkflowEngine
+    from mindroom.workflow_runs.models import WorkflowRun
 
 logger = get_logger(__name__)
 
@@ -41,6 +42,17 @@ AUTO_RESUME_REASONS = frozenset(
 
 NO_ACCESS = "The requester no longer has access."
 _JOB_STOPPED = "The run's job was stopped before its next attempt started."
+
+
+def _root_run(engine: WorkflowEngine, run: WorkflowRun) -> WorkflowRun | None:
+    """Read the root without following corrupt parent cycles."""
+    seen = {run.run_id}
+    while (parent := run.parent_run_id) is not None:
+        if parent in seen:
+            return None
+        seen.add(parent)
+        run = engine.store.get_run(parent)
+    return run
 
 
 async def recover_runs(  # noqa: C901
@@ -69,10 +81,15 @@ async def recover_runs(  # noqa: C901
     for listed in await asyncio.to_thread(engine.store.list_runs, include_finished=False):
         try:
             run = engine.store.get_run(listed.run_id)
-            reply_owned = (run.owner or "").startswith("turn:")
-            if reply_owned and not engine.attended(run.owner):
+            if (root := _root_run(engine, run)) is None:
+                continue
+            reply_owner = root.owner if (root.owner or "").startswith("turn:") else None
+            if reply_owner is not None and not engine.attended(reply_owner):
+                if run.parent_run_id is not None and root.state in LIVE_RUN_STATES:
+                    # Ending the root stops its nested runs too. Do not start any while waiting for its turn in this pass.
+                    continue
                 settled = await engine.settle(run)
-                if settled.state in LIVE_RUN_STATES and not engine.attended(run.owner):
+                if settled.state in LIVE_RUN_STATES and not engine.attended(reply_owner):
                     ending.append(
                         engine.cancel_as_task(
                             run.run_id,
@@ -96,9 +113,8 @@ async def recover_runs(  # noqa: C901
             elif (settled := await engine.settle(run, replay=True)).state is WorkflowRunState.STARTING:
                 # What was asked about is the owner the run had: a run that another one took since is left to it.
                 mine = standing in ("ended", "absent") and settled.owner == run.owner and not engine.attended(run.owner)
-                launched = (
-                    mine and not reply_owned and await engine.launch(run.run_id, owner=run.owner, epoch=settled.epoch)
-                )
+                may_launch = reply_owner is None or (run.parent_run_id is not None and engine.attended(reply_owner))
+                launched = mine and may_launch and await engine.launch(run.run_id, owner=run.owner, epoch=settled.epoch)
                 if launched and launched.attempt > settled.attempt:
                     resumed.append(run.run_id)
         except WorkflowRunNotFoundError:

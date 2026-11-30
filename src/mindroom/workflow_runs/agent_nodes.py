@@ -15,7 +15,7 @@ from mindroom.ai import run_delegated_child_response
 from mindroom.ai_run_metadata import prior_usage_by_run, turn_usage
 from mindroom.budgets.pricing import model_prices, run_cost_usd
 from mindroom.delegation.background import delegation_child
-from mindroom.delegation.cost import RECEIVED_DELEGATIONS_KEY, SubagentCost, stored_receipts
+from mindroom.delegation.cost import DIRECT_CHILD_RUNS_KEY, RECEIVED_DELEGATIONS_KEY, SubagentCost, stored_receipts
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.lifecycle import (
     DelegationPendingError,
@@ -29,6 +29,7 @@ from mindroom.delegation.state import (
     RESTART_INTERRUPTION_REASON,
     RUN_SUBAGENT,
     SPENT_RUNS_KEY,
+    DelegationChild,
     DelegationState,
     SubagentPersona,
 )
@@ -84,7 +85,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.delegation.state import DelegationChild
+    from mindroom.delegation.cost import DirectChildRun
     from mindroom.llm.runs import RunRecord, ToolExecution
     from mindroom.llm.usage import RunMetrics
     from mindroom.tool_jobs.runtime import BackgroundJob, JobClaim, JobSpec, ToolJobRuntime
@@ -670,17 +671,19 @@ def _did_model_work(run: RunRecord, used: RunMetrics | None) -> bool:
 async def _received_runs(run: RunRecord, runtime: AgentRuntime, seen: set[str]) -> list[RunRecord]:
     """Read descendants whose results a turn received, not jobs it merely started."""
     received = set((run.metadata or {}).get(RECEIVED_DELEGATIONS_KEY, ())) | stored_receipts(run.metadata).keys()
-    children = [
+    children: list[DelegationChild | DirectChildRun] = [
         child for child in DelegationState.from_metadata(run.metadata).children if child.delegation_id in received
     ]
     for job in await runtime.jobs.delegation_jobs(tuple(received)):
         child = delegation_child(job)
         children.extend(replace(child, run_id=run_id) for run_id in job.adapter.get(SPENT_RUNS_KEY, ()))
         children.append(child)
+    children.extend((run.metadata or {}).get(DIRECT_CHILD_RUNS_KEY, {}).values())
     records = []
     for child in children:
-        if child.run_id not in seen:
-            seen.add(child.run_id)
+        run_id = child.run_id if isinstance(child, DelegationChild) else child["run_id"]
+        if run_id not in seen:
+            seen.add(run_id)
             if (record := await read_child_run(child, runtime.config, runtime.paths, evidence=True)) is not None:
                 records.extend((record, *await _received_runs(record, runtime, seen)))
     return records

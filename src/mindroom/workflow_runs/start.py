@@ -8,7 +8,7 @@ from dataclasses import fields
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
-from mindroom.approval.tool_approval import tool_may_require_approval
+from mindroom.approval.tool_approval import ToolApprovalScriptError, evaluate_tool_approval
 from mindroom.background_tasks import run_blocking_or_compensate
 from mindroom.config.resolution import authored_tool_entries
 from mindroom.delegation.lifecycle import running_child_run
@@ -55,7 +55,11 @@ async def authorize_direct_start(
         msg = "This turn cannot start workflows."
         raise WorkflowRunStoreError(msg)
     call = {"action": "start", **arguments}
-    if tool_may_require_approval(config, "workflow_write", agent_name=agent, fixed_arguments=call):
+    try:
+        needs_approval, _ = await evaluate_tool_approval(config, paths, "workflow_write", call, agent, None)
+    except ToolApprovalScriptError:
+        needs_approval = True
+    if needs_approval:
         msg = "Starting this workflow requires tool approval."
         raise WorkflowRunStoreError(msg)
     hooks = partial(
