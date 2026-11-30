@@ -378,6 +378,7 @@ async def test_workflow_partial_spend_survives_stop_or_cost_failure(
     assert record.metadata is not None
     assert record.metadata["workflow_run_id"] == stack.run_id
     if needs_stop:
+        assert stack.store.get_run(stack.run_id).state is WorkflowRunState.CANCELLED
         assert stack.node_job("@1").status == "cancelled"
     else:
         assert "Stopped at the cost limit" in str(record.content)
@@ -491,6 +492,36 @@ async def test_approval_matches_the_exact_saved_workflow_call(
         assert ended[-1].outcome is TurnOutcome.FAILED
         assert stack.store.list_runs() == []
         assert "requires tool approval" in turn.homeserver.bodies[-1]
+
+
+async def test_bot_replacement_replays_the_running_workflow_without_relaunching_it(
+    direct: tuple[_Turn, WorkflowStack],  # noqa: F811 - pytest fixture
+) -> None:
+    """A bot replacement hands off the reply without stopping the orchestrator or the script."""
+    turn, stack = direct
+    plans, _ = _planner(turn)
+    task = await _start(turn, stack)
+    run = stack.store.get_run(stack.run_id)
+    assert turn.bot.orchestrator.running
+
+    request_task_cancel(task, process_shutdown=True)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert turn.bot.orchestrator.running
+    assert stack.store.get_run(run.run_id).state is WorkflowRunState.RUNNING
+    assert await turn.pending()
+
+    turn.bot._reply_runtime.generation += "-replacement"
+    await turn.bot._reply_runtime.start()
+    replay = asyncio.create_task(turn.runner.generate_response(_plain_request(_target())))
+    await stack.until(lambda: stack.engine.attended(run.owner))
+    await stack.finish_attempt("Saved answer")
+    await asyncio.wait_for(replay, SETTLE_TIMEOUT_SECONDS)
+    reply = await turn.reply()
+    spans = await turn.bot.journal_principal().replies.spans(reply.reply_id)
+    assert spans[-1].kind is SpanKind.REPLAY
+    assert reply.state is ReplyState.COMPLETED
+    assert len(plans) == len(stack.scripts.launched) == turn.homeserver.bodies.count("Saved answer") == 1
 
 
 @pytest.mark.parametrize("stopped", [False, True], ids=["reply-still-open", "stop-recorded"])

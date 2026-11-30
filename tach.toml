@@ -3920,6 +3920,7 @@ expose = [
 [[modules]]
 path = "mindroom.workflow_runs.engine"
 depends_on = [
+    "mindroom.cancellation",
     "mindroom.delegation.personas",
     "mindroom.tool_jobs.resources",
     "mindroom.workflow_runs.agent_nodes",

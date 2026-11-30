@@ -21,6 +21,7 @@ from mindroom.background_tasks import (
     run_coroutine_until_complete,
     wait_for_future_until_complete,
 )
+from mindroom.cancellation import current_task_is_process_shutdown
 from mindroom.delegation.personas import persona_allows
 from mindroom.logging_config import get_logger
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
@@ -1052,11 +1053,9 @@ class WorkflowEngine:
     ) -> WorkflowRun:
         """Reserve, launch and wait for a run that is no job, as one of the calls of *origin* that wait for it.
 
-        A cancelled call only stops waiting, and its reservation still ends. Whenever a call leaves, however it ends,
-        and no other call of *origin* is left while MindRoom is not stopping, nobody can receive the report, so the
-        engine cancels the run. A call whose reservation is refused holds the run only until that refusal. *origin*
-        is the key of the call, the owner its reservation gave the run: a run that is another invocation's by now is
-        neither waited for nor cancelled.
+        When the last waiter leaves, the engine cancels its run unless shutdown or bot replacement hands the reply
+        to a successor. *origin* is the owner recorded at reservation: a run taken by another invocation is neither
+        waited for nor cancelled.
         """
         self._attending[origin] += 1
         reserving = asyncio.ensure_future(reserve())
@@ -1068,7 +1067,12 @@ class WorkflowEngine:
             if not reserving.cancelled() and not reserving.exception():
                 self._inline_runs[origin] = reserving.result().run_id
             self._attending -= Counter({origin: 1})
-            stopping = self.closed or context.orchestrator is None or not context.orchestrator.running
+            stopping = (
+                self.closed
+                or context.orchestrator is None
+                or not context.orchestrator.running
+                or current_task_is_process_shutdown()
+            )
             if not self._attending[origin] and (run_id := self._inline_runs.pop(origin, None)) and not stopping:
                 # A run that ended is left as it ended.
                 await run_coroutine_until_complete(self.cancel(run_id, reason=_ABANDONED, owner=origin))
