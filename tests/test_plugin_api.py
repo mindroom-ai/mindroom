@@ -77,8 +77,8 @@ _EXPORTS = [
     "AtlassianConnectionConfig",
     "Audio",
     "AutomationContext",
-    "BoundTurnRerunner",
     "BeforeResponseContext",
+    "BoundTurnRerunner",
     "CancelledResponseContext",
     "CompactionHookContext",
     "Config",
@@ -113,8 +113,8 @@ _EXPORTS = [
     "MessageReceivedContext",
     "MessageTarget",
     "ModelProvider",
-    "ModelSelectionSource",
     "ModelScope",
+    "ModelSelectionSource",
     "OAuthConnectionRequired",
     "OAuthConsentGroup",
     "OAuthDiscoveryConfig",
@@ -323,7 +323,7 @@ _SIGNATURES = {
     "PublicFetchResult": "(url, content_type, content)",
     "ReactionReceivedContext": (
         f"({_HOOK}, room_id, event_id, sender_id, reaction_key, target_event_id, thread_id, *, {_HOOK_HELPERS}, "
-        "target_run_id, agent_name, target_entity_name, _turn_rerunner)"
+        "target_run_id, agent_name, target_entity_name)"
     ),
     "ResolvedWorkerTarget": (
         "(worker_scope, routing_agent_name, execution_identity, tenant_id, account_id, worker_key, private_agent_names, "
@@ -468,8 +468,6 @@ _ANNOTATION_TYPES = [
 
 # Plugins use the enums through their members, so each member name is pinned in definition order.
 _ENUM_MEMBERS = {
-    "mindroom.plugin_api.ReactionReceivedContext": {"request_rerun": "(self, *, model_name)"},
-    "mindroom.plugin_api.TurnRerunResult": {"accepted": "property"},
     "SenderKind": ["USER", "MANAGED_ENTITY"],
     "SetupType": ["NONE", "API_KEY", "OAUTH", "SPECIAL"],
     "ToolCategory": [
@@ -781,7 +779,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 44), "8c93ae4535ae7c15e7dbe90bf87c135eb00bc6b61acda56fc6e1952d4ee8aaf1")
+_PINNED_VERSION = ((1, 44), "c664aaa32e5dc46ac3208c18ea7cedc29b068c816eb0b4bc21bc1ba98564c1f3")
 
 
 def _is_enum(obj: object) -> bool:

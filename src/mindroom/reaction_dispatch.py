@@ -47,9 +47,13 @@ class ReactionDispatcherDeps:
     hook_context: HookContextSupport
     resolver: ConversationResolver
     config_confirmation: ConfigConfirmationContext
-    bind_turn_rerunner: Callable[
-        [nio.MatrixRoom, nio.ReactionEvent, IngressFacts], Awaitable[tuple[str | None, BoundTurnRerunner]]
-    ] | None = None
+    bind_turn_rerunner: (
+        Callable[
+            [nio.MatrixRoom, nio.ReactionEvent, IngressFacts],
+            Awaitable[tuple[str | None, BoundTurnRerunner]],
+        ]
+        | None
+    ) = None
 
 
 @dataclass

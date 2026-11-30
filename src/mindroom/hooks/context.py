@@ -70,7 +70,14 @@ if TYPE_CHECKING:
 
     from .registry import HookRegistrySource
     from .sender import HookMessageSender
-    from .types import BoundTurnRerunner, HookMatrixAdmin, HookRoomStatePutter, HookRoomStateQuerier, ModelSelectionSource, TurnAgentMode
+    from .types import (
+        BoundTurnRerunner,
+        HookMatrixAdmin,
+        HookRoomStatePutter,
+        HookRoomStateQuerier,
+        ModelSelectionSource,
+        TurnAgentMode,
+    )
 
     class HookAgentMessageSnapshotReader(Protocol):
         """Callable contract for hook-facing agent-message snapshot reads."""
@@ -1050,7 +1057,10 @@ def _message_received_depth_for_hook_send(context: HookContext) -> int:
 
 def message_envelope_for_hook_context(context: HookContext) -> MessageEnvelope | None:
     """Return the message envelope carried by one hook context when present."""
-    if isinstance(context, MessageReceivedContext | MessageEnrichContext | SystemEnrichContext | TurnLifecycleContext | TurnPlanContext):
+    if isinstance(
+        context,
+        MessageReceivedContext | MessageEnrichContext | SystemEnrichContext | TurnLifecycleContext | TurnPlanContext,
+    ):
         return context.envelope
     if isinstance(context, BeforeResponseContext | FinalResponseTransformContext):
         return context.draft.envelope

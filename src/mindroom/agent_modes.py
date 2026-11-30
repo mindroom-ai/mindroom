@@ -42,7 +42,10 @@ def resolve_agent_mode(runtime_paths: RuntimePaths, state_root: Path, agent_name
 
 
 def resolve_agent_mode_override(
-    runtime_paths: RuntimePaths, state_root: Path, agent_name: str, session_id: str,
+    runtime_paths: RuntimePaths,
+    state_root: Path,
+    agent_name: str,
+    session_id: str,
 ) -> AgentMode | None:
     """Return the explicit conversation pin, including a pin to standard mode."""
     path = _path(runtime_paths, state_root)

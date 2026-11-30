@@ -10953,6 +10953,16 @@ visibility = ["mindroom.workers.named"]
 
 [[interfaces]]
 expose = [
+    "EVENT_TURN_RESOLVE_PLAN",
+    "BoundTurnRerunner",
+    "ModelSelectionSource",
+    "TurnAgentMode",
+    "TurnPlan",
+    "TurnPlanContext",
+    "TurnPromptCacheEstimate",
+    "TurnRerunStatus",
+    "TurnRerunResult",
+    "emit_turn_plan",
     "BUILTIN_EVENT_NAMES",
     "EVENT_AGENT_STARTED",
     "EVENT_AGENT_STOPPED",

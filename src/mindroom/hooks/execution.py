@@ -372,7 +372,9 @@ async def emit_turn_plan(registry: HookRegistry, context: TurnPlanContext) -> tu
                 try:
                     encoded = json.dumps(proposal.routing_metadata, allow_nan=False, separators=(",", ":"))
                     if len(encoded) <= _MAX_ROUTING_METADATA_BYTES:
-                        return replace(proposal, routing_metadata=json.loads(encoded)), hook.plugin_name
+                        snapshot = json.loads(encoded)
+                        if snapshot == proposal.routing_metadata:
+                            return replace(proposal, routing_metadata=snapshot), hook.plugin_name
                 except (TypeError, ValueError, RecursionError):
                     pass
             hook_context.logger.warning("Ignoring invalid turn plan", correlation_id=context.correlation_id)

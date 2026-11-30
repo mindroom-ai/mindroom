@@ -20,11 +20,13 @@ from mindroom.hooks import (
     EVENT_MESSAGE_CANCELLED,
     EVENT_TURN_ENDED,
     EVENT_TURN_PAUSED,
+    EVENT_TURN_RESOLVE_PLAN,
     EVENT_TURN_RESUMED,
     EVENT_TURN_STARTED,
     AfterResponseContext,
     CancelledResponseContext,
     TurnLifecycleContext,
+    TurnPlan,
     hook,
 )
 from mindroom.llm.errors import AuthenticationFailed
@@ -54,12 +56,13 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
+    from mindroom.hooks import TurnPlanContext
     from mindroom.run_telemetry import RunTelemetry
 
 pytestmark = pytest.mark.asyncio
 
 
-def _observe(bot: AgentBot) -> list[tuple[str, RunTelemetry | None]]:
+def _observe(bot: AgentBot, extra_hooks: tuple[object, ...] = ()) -> list[tuple[str, RunTelemetry | None]]:
     """Record lifecycle and delivery notifications with the run each can see."""
     seen: list[tuple[str, RunTelemetry | None]] = []
 
@@ -73,15 +76,18 @@ def _observe(bot: AgentBot) -> list[tuple[str, RunTelemetry | None]]:
     _publish_hooks(
         bot,
         [
-            record(event)
-            for event in (
-                EVENT_TURN_STARTED,
-                EVENT_TURN_PAUSED,
-                EVENT_TURN_RESUMED,
-                EVENT_TURN_ENDED,
-                EVENT_MESSAGE_AFTER_RESPONSE,
-                EVENT_MESSAGE_CANCELLED,
-            )
+            *(
+                record(event)
+                for event in (
+                    EVENT_TURN_STARTED,
+                    EVENT_TURN_PAUSED,
+                    EVENT_TURN_RESUMED,
+                    EVENT_TURN_ENDED,
+                    EVENT_MESSAGE_AFTER_RESPONSE,
+                    EVENT_MESSAGE_CANCELLED,
+                )
+            ),
+            *extra_hooks,
         ],
     )
     return seen
@@ -261,7 +267,17 @@ async def test_pause_and_resume_do_not_expose_telemetry_until_the_original_turn_
     if team:
         turn.bot.config.agents["writer"].tools = [_ECHO_TOOL]
     install_model_providers(monkeypatch, {name: pipeline_provider(model) for name, model in turn.models.items()})
-    seen = _observe(turn.bot)
+    metadata: list[dict[str, object] | None] = []
+
+    @hook(EVENT_TURN_RESOLVE_PLAN)
+    async def propose(_ctx: TurnPlanContext) -> TurnPlan:
+        return TurnPlan(routing_metadata={"chosen_by": "test"})
+
+    @hook(EVENT_TURN_ENDED)
+    async def ended_plan(ctx: TurnLifecycleContext) -> None:
+        metadata.append(ctx.routing_metadata)
+
+    seen = _observe(turn.bot, (propose, ended_plan))
     stop = turn.bot._journal_store.approval_signals.follow_ended_approvals(turn.bot.end_paused_turn)
     _require_echo_approval(turn)
     try:
@@ -272,6 +288,7 @@ async def test_pause_and_resume_do_not_expose_telemetry_until_the_original_turn_
         stop()
         await shutdown_approval_runtime()
 
+    assert metadata == [None if team else {"turn-events": {"chosen_by": "test"}}]
     assert seen[:3] == [(EVENT_TURN_STARTED, None), (EVENT_TURN_PAUSED, None), (EVENT_TURN_RESUMED, None)]
     [(after, run), (ended, terminal)] = seen[3:]
     assert (after, ended) == (EVENT_MESSAGE_AFTER_RESPONSE, EVENT_TURN_ENDED)

@@ -1297,7 +1297,8 @@ class ResponseRunner:
         )
         return replace(
             shared,
-            agent_mode=runtime.planned_agent_mode or resolve_agent_mode(
+            agent_mode=runtime.planned_agent_mode
+            or resolve_agent_mode(
                 self.deps.runtime_paths,
                 state_root,
                 self.deps.agent_name,
@@ -2664,7 +2665,10 @@ class ResponseRunner:
         return selected
 
     async def _resolve_turn_plan(
-        self, request: ResponseRequest, runtime_model: TurnModel, execution_identity: ToolExecutionIdentity,
+        self,
+        request: ResponseRequest,
+        runtime_model: TurnModel,
+        execution_identity: ToolExecutionIdentity,
     ) -> tuple[str | None, AgentMode | None, dict[str, Any] | None]:
         """Ask agent hooks for a per-turn plan without writing any conversation settings."""
         hooks = self.deps.tool_runtime.hook_context
@@ -2721,7 +2725,8 @@ class ResponseRunner:
         planned_model = None if context.model_locked else plan.model_name
         if planned_model is not None and (not isinstance(planned_model, str) or planned_model not in config.models):
             self.deps.logger.warning(
-                "Ignoring invalid planned model", plugin_name=plugin,
+                "Ignoring invalid planned model",
+                plugin_name=plugin,
                 reason=unsupported_level_message(config.models, planned_model) or "Unknown model reference",
             )
             planned_model = None
@@ -2762,11 +2767,14 @@ class ResponseRunner:
         )
         session_id = request.response_envelope.target.session_id
         planned_model, planned_mode, routing_metadata = await self._resolve_turn_plan(
-            request, runtime_model, execution_identity,
+            request,
+            runtime_model,
+            execution_identity,
         )
         active_model_name = (
             await self._cold_cache_model(request, runtime_model=runtime_model, thread_id=request.thread_id)
-            if planned_model is None else None
+            if planned_model is None
+            else None
         )
         if request.pipeline_timing is not None:
             request.pipeline_timing.mark("response_runtime_start")

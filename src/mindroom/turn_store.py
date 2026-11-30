@@ -291,11 +291,16 @@ class TurnStore:
         return await self.deps.turn_records.read(turn_rows.visible_echo, source_event_id)
 
     async def turn_record_for_response_event_id(
-        self, response_event_id: str, *, principal_id: str | None = None,
+        self,
+        response_event_id: str,
+        *,
+        principal_id: str | None = None,
     ) -> TurnRecord | None:
         """Return the durable turn that owns one visible response event."""
         return await self.deps.turn_records.read(
-            turn_rows.turn_for_response_event, response_event_id, principal_id=principal_id,
+            turn_rows.turn_for_response_event,
+            response_event_id,
+            principal_id=principal_id,
         )
 
     async def redacted_event_ids(self, room_id: str, event_ids: tuple[str, ...]) -> frozenset[str]:

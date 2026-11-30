@@ -132,8 +132,15 @@ EnrichmentCachePolicy = Literal["stable", "volatile"]
 type ModelSelectionSource = Literal["explicit", "thread", "room", "planned", "room_config", "agent"]
 type TurnAgentMode = Literal["standard", "minimal"]
 type TurnRerunStatus = Literal[
-    "scheduled", "unavailable", "not_found", "unauthorized", "not_latest", "not_regenerable", "invalid_model",
-    "unsupported_target", "duplicate",
+    "scheduled",
+    "unavailable",
+    "not_found",
+    "unauthorized",
+    "not_latest",
+    "not_regenerable",
+    "invalid_model",
+    "unsupported_target",
+    "duplicate",
 ]
 
 

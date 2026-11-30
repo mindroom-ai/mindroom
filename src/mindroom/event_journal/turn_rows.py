@@ -581,7 +581,11 @@ def handled_among(
 
 
 def turn_for_response_event(
-    transaction: Transaction, agent_name: str, event_id: str, *, principal_id: str | None = None,
+    transaction: Transaction,
+    agent_name: str,
+    event_id: str,
+    *,
+    principal_id: str | None = None,
 ) -> TurnRecord | None:
     """Return the sole turn whose visible response, or one of whose source echoes, is this event."""
     keys = {

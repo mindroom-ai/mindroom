@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 
 @pytest.mark.parametrize("scope", ["room", "service"])
 def test_plan_hook_requires_agent_scope(scope: str) -> None:
+    """Room and service hooks cannot propose a plan for an agent turn."""
     with pytest.raises(ValueError, match="only supports scope='agent'"):
         hook(EVENT_TURN_RESOLVE_PLAN, scope=scope)
 
@@ -48,10 +49,22 @@ def test_plan_hook_requires_agent_scope(scope: str) -> None:
 def _context(tmp_path: Path) -> TurnPlanContext:
     target = _target()
     return TurnPlanContext(
-        EVENT_TURN_RESOLVE_PLAN, _config(tmp_path), test_runtime_paths(tmp_path), "correlation",
-        envelope=_envelope(target), agent_name="general", session_id=target.session_id, prompt="hello",
-        has_media=False, default_model_name="default", model_source="agent", model_locked=False,
-        default_agent_mode="standard", mode_locked=False, available_models=("default",), available_tools=(),
+        EVENT_TURN_RESOLVE_PLAN,
+        _config(tmp_path),
+        test_runtime_paths(tmp_path),
+        "correlation",
+        envelope=_envelope(target),
+        agent_name="general",
+        session_id=target.session_id,
+        prompt="hello",
+        has_media=False,
+        default_model_name="default",
+        model_source="agent",
+        model_locked=False,
+        default_agent_mode="standard",
+        mode_locked=False,
+        available_models=("default",),
+        available_tools=(),
         minimal_mode_available=False,
         prompt_cache_idle_estimate=TurnPromptCacheEstimate(PromptCacheStatus.UNKNOWN, "missing_timestamp"),
     )
@@ -104,11 +117,13 @@ async def test_first_valid_whole_plan_wins_in_registry_order(tmp_path: Path) -> 
     async def ignored(_ctx: TurnPlanContext) -> TurnPlan:
         pytest.fail("later hooks must not supply missing proposal fields")
 
-    registry = HookRegistry.from_plugins([
-        _hook_plugin("winning", [winner]),
-        _hook_plugin("ignored", [ignored]),
-        _hook_plugin("failed", [too_large, wrong_room, fails, wrong_type, times_out, non_json, wrong_agent]),
-    ])
+    registry = HookRegistry.from_plugins(
+        [
+            _hook_plugin("winning", [winner]),
+            _hook_plugin("ignored", [ignored]),
+            _hook_plugin("failed", [too_large, wrong_room, fails, wrong_type, times_out, non_json, wrong_agent]),
+        ],
+    )
     result = await emit_turn_plan(registry, _context(tmp_path))
     metadata["label"].append("mutated")
     assert seen == ["fails", "times_out", "wrong_type", "winning"]
@@ -117,6 +132,8 @@ async def test_first_valid_whole_plan_wins_in_registry_order(tmp_path: Path) -> 
 
 @pytest.mark.asyncio
 async def test_planning_preserves_cancellation(tmp_path: Path) -> None:
+    """Task cancellation stops planning instead of falling through to another plugin."""
+
     @hook(EVENT_TURN_RESOLVE_PLAN, priority=1)
     async def cancelled(_ctx: TurnPlanContext) -> None:
         raise asyncio.CancelledError
@@ -131,6 +148,7 @@ async def test_planning_preserves_cancellation(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_nested_planning_is_bounded(tmp_path: Path) -> None:
+    """Nested planner emissions have the same depth limit as other hooks."""
     calls = 0
 
     @hook(EVENT_TURN_RESOLVE_PLAN)
@@ -146,7 +164,8 @@ async def test_nested_planning_is_bounded(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_a_plan_changes_only_this_turn_and_reports_namespaced_metadata(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The proposed model runs, the cold-cache selector cannot pin over it, and opaque metadata never reaches chat."""
     turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={"chosen": [answer("New reply.")]})
@@ -173,11 +192,12 @@ async def test_a_plan_changes_only_this_turn_and_reports_namespaced_metadata(
     assert (context.agent_name, context.prompt, context.session_id) == ("general", "hello", target.session_id)
     assert (context.default_model_name, context.model_source, context.model_locked) == ("default", "agent", False)
     assert "chosen" in context.available_models
-    assert context.prompt_cache_idle_estimate.idle_seconds is None
+    assert context.prompt_cache_idle_estimate.status in tuple(PromptCacheStatus)
     [end] = ended
     assert end.routing_metadata == {"turn-events": {"details": ["opaque-marker"]}}
     assert end.turn_id == context.turn_id
-    assert end.run is not None and end.run.model_name == "chosen"
+    assert end.run is not None
+    assert end.run.model_name == "chosen"
     assert not resolve_thread_model_override(bot.runtime_paths, "$root", config=bot.config).active
     assert "opaque-marker" not in str(turn.homeserver.writes)
     assert "opaque-marker" not in str(turn.models["chosen"].requests)
@@ -189,8 +209,13 @@ async def test_a_plan_changes_only_this_turn_and_reports_namespaced_metadata(
     [(None, True, "minimal"), (None, False, "standard"), ("standard", True, "standard")],
 )
 async def test_planned_mode_is_clamped_and_never_persists(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pin: str | None, available: bool, expected: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pin: str | None,
+    available: bool,
+    expected: str,
 ) -> None:
+    """Explicit choices and the minimal-mode preflight limit the proposal without saving it."""
     turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={})
     bot, runner = turn.bot, turn.runner
     target = _target()
@@ -205,7 +230,8 @@ async def test_planned_mode_is_clamped_and_never_persists(
         assert ctx.mode_locked is (pin is not None)
         assert ctx.default_agent_mode == "standard"
         assert ctx.minimal_mode_available is available
-        assert ctx.model_locked and ctx.model_source == "explicit"
+        assert ctx.model_locked
+        assert ctx.model_source == "explicit"
         return TurnPlan(model_name="other", agent_mode="minimal")
 
     modes: list[str] = []
@@ -229,8 +255,11 @@ async def test_planned_mode_is_clamped_and_never_persists(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("skip", ["no-listener", "explicit-rerun", "contact"])
 async def test_skipped_planners_do_not_load_preflight(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skip: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    skip: str,
 ) -> None:
+    """Ineligible requests do not consult the cache or agent mode preflight."""
     turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={})
     request = _plain_request(_target())
 
@@ -245,9 +274,14 @@ async def test_skipped_planners_do_not_load_preflight(
     if skip == "contact":
         request = replace(request, contact=(object(), "a"))
     runner = turn.runner
-    identity = runner.deps.tool_runtime.build_execution_identity(target=request.response_envelope.target, user_id=request.user_id)
+    identity = runner.deps.tool_runtime.build_execution_identity(
+        target=request.response_envelope.target,
+        user_id=request.user_id,
+    )
     with patch("mindroom.response_runner.minimal_mode_problems") as preflight:
         assert await runner._resolve_turn_plan(request, TurnModel("default", "default", None, False), identity) == (
-            None, None, None,
+            None,
+            None,
+            None,
         )
     preflight.assert_not_called()

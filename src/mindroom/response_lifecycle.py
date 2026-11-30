@@ -1038,7 +1038,8 @@ class ResponseLifecycle:
             elif hooks.hook_context.registry.has_hooks(EVENT_TURN_ENDED):
                 telemetry = self._telemetry
                 settled = TurnEnd(
-                    end, telemetry.run if telemetry is not None else None,
+                    end,
+                    telemetry.run if telemetry is not None else None,
                     telemetry.routing_metadata if telemetry is not None else None,
                 )
                 if not await approval_owns_end(settled):
@@ -1047,7 +1048,11 @@ class ResponseLifecycle:
     async def end_turn(self, end: TurnEnd) -> None:
         """Emit the turn's ``turn:ended``."""
         await self.deps.response_hooks._emit_turn_event(
-            EVENT_TURN_ENDED, self.identity, end.outcome, run=end.run, routing_metadata=end.routing_metadata,
+            EVENT_TURN_ENDED,
+            self.identity,
+            end.outcome,
+            run=end.run,
+            routing_metadata=end.routing_metadata,
         )
 
     def _raise_if_process_shutdown(self) -> None:

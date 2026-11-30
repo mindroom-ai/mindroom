@@ -84,7 +84,11 @@ def _thread_model(config: Config, runtime_paths: RuntimePaths, scope: ModelScope
     return resolve_thread_model_override(runtime_paths, scope.thread_id, config=config).active.get(scope.entity)
 
 
-def _requested_choice(config: Config, runtime_paths: RuntimePaths, scope: ModelScope) -> tuple[str, ModelSelectionSource]:
+def _requested_choice(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    scope: ModelScope,
+) -> tuple[str, ModelSelectionSource]:
     if scope.explicit is not None:
         return scope.explicit, "explicit"
     if scope.entity is None:
@@ -95,7 +99,11 @@ def _requested_choice(config: Config, runtime_paths: RuntimePaths, scope: ModelS
     if thread_model is not None:
         return thread_model, "thread"
     if scope.room_id is not None:
-        room_override = resolve_room_model_override(runtime_paths, scope.room_id, configured_models=config.models).active
+        room_override = resolve_room_model_override(
+            runtime_paths,
+            scope.room_id,
+            configured_models=config.models,
+        ).active
         if room_override is not None:
             return room_override, "room"
     if scope.planned is not None:

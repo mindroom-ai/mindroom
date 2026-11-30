@@ -147,7 +147,9 @@ async def test_reaction_hook_resolves_run_id_without_matrix_reads(
         return_value=_THREAD,
     ):
         await dispatcher._emit_reaction_hooks(
-            nio.MatrixRoom(_ROOM, _OWNER), reaction, IngressFacts(reaction.sender, "message", reaction.sender),
+            nio.MatrixRoom(_ROOM, _OWNER),
+            reaction,
+            IngressFacts(reaction.sender, "message", reaction.sender),
         )
     assert seen == [(_THREAD, "initial-run")]
     assert not client.mock_calls

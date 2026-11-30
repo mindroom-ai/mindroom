@@ -113,17 +113,21 @@ class _Layers:
         pytest.param(_Layers(room_id=_ROOM, planned="m5"), ("m5", 5_000, False, "planned"), id="plan-beats-config"),
         pytest.param(_Layers(planned="m5"), ("m5", 5_000, False, "planned"), id="plan-without-room"),
         pytest.param(
-            _Layers(room_id=_ROOM, room="m3", planned="m5"), ("m3", 3_000, True, "room"), id="room-beats-plan",
+            _Layers(room_id=_ROOM, room="m3", planned="m5"),
+            ("m3", 3_000, True, "room"),
+            id="room-beats-plan",
         ),
         pytest.param(_Layers(room_id=_ROOM, room="m1"), ("m1", 1_000, True, "room"), id="room-names-agent-default"),
         pytest.param(
             _Layers(room_id=_ROOM, room="m3", thread="m4", planned="m5"),
-            ("m4", 4_000, True, "thread"), id="thread-beats-room-and-plan",
+            ("m4", 4_000, True, "thread"),
+            id="thread-beats-room-and-plan",
         ),
         pytest.param(_Layers(thread="m4"), ("m4", 4_000, True, "thread"), id="thread-without-room"),
         pytest.param(
             _Layers(room_id=_ROOM, room="m3", thread="m4", explicit="m5", planned="m1"),
-            ("m5", 5_000, True, "explicit"), id="explicit-beats-all",
+            ("m5", 5_000, True, "explicit"),
+            id="explicit-beats-all",
         ),
         pytest.param(_Layers(explicit="gone"), ("gone", None, True, "explicit"), id="explicit-unknown-model-unchecked"),
         pytest.param(_Layers(explicit="m5", window=77), ("m5", 77, True, "explicit"), id="explicit-window-echoed"),
@@ -163,7 +167,9 @@ def test_a_planned_model_is_budgeted_and_the_fallback_owns_its_window(tmp_path: 
     config = _config(tmp_path)
     config.models["fb"].context_window = 500
     resolved = resolve_turn_model(
-        config, runtime_paths_for(config), ModelScope("a", _ROOM, planned="m1", explicit_context_window=77),
+        config,
+        runtime_paths_for(config),
+        ModelScope("a", _ROOM, planned="m1", explicit_context_window=77),
         TurnBudget(monitor=None, requester_id=_ALICE),
     )
     assert resolved.source == "planned"
