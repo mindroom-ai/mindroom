@@ -1479,12 +1479,11 @@ def _browser_status_payload(
     extension_summary: dict[str, object],
 ) -> dict[str, object]:
     browser_mode = config.browser.mode if config else "extension"
-    if browser_mode == "extension":
-        extension_state = (
-            "connected" if extension_summary.get("state") == "connected" or browser_connected else "waiting"
-        )
-    else:
-        extension_state = "connected" if browser_connected else ("disconnected" if browser_configured else "disabled")
+    extension_state = (
+        "connected"
+        if browser_configured and browser_connected
+        else ("disconnected" if browser_configured else "disabled")
+    )
     return {
         "configured": browser_configured,
         "mode": browser_mode,

@@ -6,6 +6,7 @@ import asyncio
 import io
 import re
 import stat
+import tempfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -15,11 +16,13 @@ import pytest
 from PIL import Image
 
 from mindroom.desktop.browser_contract import PlaywrightBrowserError
+from mindroom.desktop.browser_extension_hub import BrowserExtensionHub
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
 from tests.desktop_extension_sim import (
     SimulatedChromeExtension,
     extension_e2e_harness,
+    launch_headless_chromium,
     start_fixture_http_server,
     wait_for_condition,
 )
@@ -28,6 +31,7 @@ from tests.test_desktop_local_browser import (
     _patch_fake_dns,
     _probe_page_fetch,
     _probe_page_websocket,
+    _stop_cdp_chromium,
 )
 
 _FIXTURE_HTML = """<!doctype html>
@@ -319,3 +323,121 @@ async def test_extension_relay_security_user_attach_id_reuse_and_peer_disconnect
             assert any("/page" in t["url"] for t in recovered.payload["tabs"])
     finally:
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_extension_e2e_active_peer_switching_and_failover_across_two_browsers(tmp_path: Path) -> None:
+    """Switching active browser peer via extension.activatePeer or failover tears down the old relay and routes actions to the new browser."""
+    runner, http_port = await start_fixture_http_server(
+        {
+            "/browser-a": "<html><title>Browser A</title><body>From Browser A</body></html>",
+            "/browser-b": "<html><title>Browser B</title><body>From Browser B</body></html>",
+        },
+    )
+    proc_a, port_a = await launch_headless_chromium(
+        tmp_path / "chrome-a",
+        initial_url=f"http://127.0.0.1:{http_port}/browser-a",
+    )
+    proc_b, port_b = await launch_headless_chromium(
+        tmp_path / "chrome-b",
+        initial_url=f"http://127.0.0.1:{http_port}/browser-b",
+    )
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="mr-2br-") as sock_dir:
+        sock_path = Path(sock_dir) / "relay.sock"
+        hub = BrowserExtensionHub(socket_path=sock_path)
+        sim_a = SimulatedChromeExtension(port_a, sock_path, browser_name="Chrome", instance_id="sim-a")
+        sim_b = SimulatedChromeExtension(port_b, sock_path, browser_name="Brave", instance_id="sim-b")
+        provider = LocalPlaywrightDesktopBrowser(
+            mode="extension",
+            output_dir=tmp_path / "out",
+            allow_private_networks=True,
+            extension_hub=hub,
+        )
+        try:
+            await hub.start()
+            await sim_a.start()
+            await wait_for_condition(lambda: hub.active_peer is not None)
+            await sim_b.start()
+            await wait_for_condition(lambda: len(hub.peers) == 2)
+            assert hub.active_peer is not None
+            assert hub.active_peer.browser_name == "Chrome"
+
+            # 1. Provider targets Browser A initially and attaches a tab on Browser A.
+            tabs_a = (await provider.execute("tabs", {})).payload["tabs"]
+            tab_a = next(t for t in tabs_a if "/browser-a" in t["url"])
+            eval_a = await provider.execute(
+                "act",
+                {"targetId": tab_a["targetId"], "request": {"kind": "evaluate", "fn": "() => document.title"}},
+            )
+            assert eval_a.payload["result"] == "Browser A"
+            assert sim_a.attached_tab_ids
+            assert not sim_b.attached_tab_ids
+
+            # 2. Click "Use This Browser" on Browser B -> tears down Browser A relay & detaches its tabs.
+            await sim_b.activate_peer()
+            await wait_for_condition(lambda: hub.active_peer is not None and hub.active_peer.browser_name == "Brave")
+            await wait_for_condition(lambda: not provider.running and not sim_a.attached_tab_ids)
+
+            # 3. Subsequent tabs/actions seamlessly target Browser B without touching Browser A.
+            tabs_b = (await provider.execute("tabs", {})).payload["tabs"]
+            assert any("/browser-b" in t["url"] for t in tabs_b)
+            assert not any("/browser-a" in t["url"] for t in tabs_b)
+            tab_b = next(t for t in tabs_b if "/browser-b" in t["url"])
+            eval_b = await provider.execute(
+                "act",
+                {"targetId": tab_b["targetId"], "request": {"kind": "evaluate", "fn": "() => document.title"}},
+            )
+            assert eval_b.payload["result"] == "Browser B"
+            assert not sim_a.attached_tab_ids
+
+            # 4. Disconnecting Browser B fails over back to Browser A on the next action.
+            await sim_b.disconnect_uds()
+            await wait_for_condition(lambda: hub.active_peer is not None and hub.active_peer.browser_name == "Chrome")
+            await wait_for_condition(lambda: not provider.running)
+            tabs_failover = (await provider.execute("tabs", {})).payload["tabs"]
+            assert any("/browser-a" in t["url"] for t in tabs_failover)
+        finally:
+            await provider.close()
+            await sim_b.stop()
+            await sim_a.stop()
+            await hub.stop()
+            await _stop_cdp_chromium(proc_b)
+            await _stop_cdp_chromium(proc_a)
+            await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_extension_controller_drops_closed_pending_attach_and_wraps_hub_start_error(tmp_path: Path) -> None:
+    """Closing a tab before page init removes it from pending attaches; hub.start failures raise PlaywrightBrowserError."""
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from mindroom.browser import page_controller as pc  # noqa: PLC0415
+    from mindroom.desktop.local_browser_extension import ExtensionBrowserController  # noqa: PLC0415
+
+    registry = pc.BrowserTabRegistry(fallback_active_on_close=False, fallback_to_any_tab=False)
+    controller = ExtensionBrowserController(registry)
+    controller.unattached_tab_ids["tid-1"] = 101
+    controller._chrome_tab_to_target_id[101] = "tid-1"
+    controller._target_id_to_chrome_tab["tid-1"] = 101
+    controller.unattached_tab_ids["tid-2"] = 202
+    controller._chrome_tab_to_target_id[202] = "tid-2"
+    controller._target_id_to_chrome_tab["tid-2"] = 202
+
+    controller._on_before_attach_event(101)
+    controller._on_before_attach_event(202)
+    # Tab 101 closes before its Playwright page arrives; tab 202 must still bind to "tid-2".
+    controller._on_tab_removed(101)
+    assert list(controller._pending_attached_chrome_tab_ids) == [202]
+
+    fake_page = SimpleNamespace(on=lambda *_args, **_kwargs: None, is_closed=lambda: False)
+    bound_id = controller.bind_new_page(fake_page, attach_dialog_handler=False)  # type: ignore[arg-type]
+    assert bound_id == "tid-2"
+    assert bound_id in registry.tabs
+
+    # Hub start failure (e.g. non-socket file occupying socket path) maps cleanly to PlaywrightBrowserError.
+    occupied = tmp_path / "occupied" / "relay.sock"
+    occupied.parent.mkdir(mode=0o700)
+    occupied.write_text("not-a-socket", encoding="utf-8")
+    broken_controller = ExtensionBrowserController(registry, extension_hub=BrowserExtensionHub(socket_path=occupied))
+    with pytest.raises(PlaywrightBrowserError, match="Failed to start browser extension relay hub"):
+        await broken_controller.start_relay(on_relay_invalidated=lambda _relay: None)

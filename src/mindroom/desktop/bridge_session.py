@@ -225,7 +225,14 @@ async def _build_bridge(
             resolved_hub = BrowserExtensionHub(
                 socket_path=Path(raw_socket).expanduser() if raw_socket else None,
             )
-            await resolved_hub.start()
+            try:
+                await resolved_hub.start()
+            except (OSError, RuntimeError) as exc:
+                logger.warning(
+                    "desktop_browser_extension_hub_start_failed",
+                    socket_path=str(resolved_hub.socket_path),
+                    error=str(exc),
+                )
             resources.push_async_callback(resolved_hub.stop)
         browser = build_desktop_browser_provider(
             config.browser,

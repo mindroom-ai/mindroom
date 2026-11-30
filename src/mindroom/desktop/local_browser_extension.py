@@ -56,17 +56,29 @@ class ExtensionBrowserController:
         """Return whether an extension peer is currently connected to the hub."""
         return self._hub is not None and self._hub.active_peer is not None
 
+    def is_relay_for_active_peer(self) -> bool:
+        """Return whether the running relay is still bound to the hub's active extension peer."""
+        return (
+            self.relay is not None
+            and self.relay.peer.connected
+            and (self._hub is None or self._hub.active_peer is self.relay.peer)
+        )
+
     def should_auto_connect(self) -> bool:
         """Return whether ``tabs`` / ``status`` should auto-connect the zero-attach relay."""
         return not self.user_disconnected and self.has_connected_peer()
 
-    async def start_relay(self, *, on_peer_disconnect: Callable[[], None]) -> str:
+    async def start_relay(self, *, on_relay_invalidated: Callable[[ExtensionCDPRelay], None]) -> str:
         """Start an authenticated loopback ``ExtensionCDPRelay`` bound to the active extension peer."""
         if self._hub is None:
             self._hub = BrowserExtensionHub()
             self._owns_hub = True
         if not self._hub.running:
-            await self._hub.start()
+            try:
+                await self._hub.start()
+            except (OSError, RuntimeError) as exc:
+                msg = f"Failed to start browser extension relay hub: {exc}"
+                raise PlaywrightBrowserError(msg) from exc
         peer = self._hub.active_peer
         if peer is None:
             msg = (
@@ -89,9 +101,13 @@ class ExtensionBrowserController:
             on_before_attach_event=self._on_before_attach_event,
             on_tab_detached=self._on_tab_detached,
             on_tab_removed=self._on_tab_removed,
-            on_peer_disconnect=on_peer_disconnect,
+            on_peer_disconnect=lambda: on_relay_invalidated(relay),
         )
-        ws_url = await relay.start()
+        try:
+            ws_url = await relay.start()
+        except (OSError, RuntimeError) as exc:
+            msg = f"Failed to start browser extension CDP relay: {exc}"
+            raise PlaywrightBrowserError(msg) from exc
         self.relay = relay
         return ws_url
 
@@ -250,13 +266,29 @@ class ExtensionBrowserController:
         if chrome_tab_id is not None and self._chrome_tab_to_target_id.get(chrome_tab_id) == target_id:
             self._chrome_tab_to_target_id.pop(chrome_tab_id, None)
 
+    def _drop_pending_attach(self, chrome_tab_id: int) -> None:
+        if chrome_tab_id in self._pending_attached_chrome_tab_ids:
+            self._pending_attached_chrome_tab_ids = deque(
+                tid for tid in self._pending_attached_chrome_tab_ids if tid != chrome_tab_id
+            )
+        if (
+            self._pending_bind_chrome_tab_id == chrome_tab_id
+            and self._pending_page_future is not None
+            and not self._pending_page_future.done()
+        ):
+            self._pending_page_future.set_exception(
+                PlaywrightBrowserError("Browser extension tab closed or detached before page initialization."),
+            )
+
     def _on_tab_detached(self, chrome_tab_id: int, _reason: str) -> None:
+        self._drop_pending_attach(chrome_tab_id)
         tid = self._chrome_tab_to_target_id.pop(chrome_tab_id, None)
         if tid is not None:
             self._target_id_to_chrome_tab.pop(tid, None)
             self.unattached_tab_ids.pop(tid, None)
 
     def _on_tab_removed(self, chrome_tab_id: int) -> None:
+        self._drop_pending_attach(chrome_tab_id)
         tid = self._chrome_tab_to_target_id.pop(chrome_tab_id, None)
         if tid is not None:
             self._target_id_to_chrome_tab.pop(tid, None)

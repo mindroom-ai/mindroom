@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import struct
+import tempfile
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -18,7 +19,7 @@ from mindroom.browser.page_snapshot import give_chromium_a_short_tmpdir
 from mindroom.desktop.browser_extension_hub import BrowserExtensionHub
 from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
 from mindroom.desktop.local_browser_runtime import resolve_local_chromium_executable
-from mindroom.desktop.native_messaging_shim import (
+from mindroom.desktop.native_messaging_framing import (
     CHUNK_THRESHOLD_BYTES,
     ChunkReassembler,
     encode_chunked_frames,
@@ -26,7 +27,7 @@ from mindroom.desktop.native_messaging_shim import (
 from tests.test_desktop_local_browser import _stop_cdp_chromium, _wait_for_cdp_port
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Coroutine
+    from collections.abc import AsyncIterator, Callable
 
     from mindroom.desktop.filesystem import DesktopFilesystem
 
@@ -91,35 +92,37 @@ async def launch_headless_chromium(
 class SimulatedChromeExtension:
     """Chrome MV3 extension adapter: real Chromium CDP on one side, real Native Messaging UDS on the other."""
 
-    def __init__(self, cdp_port: int, socket_path: Path) -> None:
-        self._cdp_port = cdp_port
-        self._socket_path = socket_path
+    def __init__(
+        self,
+        cdp_port: int,
+        socket_path: Path,
+        *,
+        browser_name: str = "Chrome",
+        instance_id: str = "sim-ext-1",
+    ) -> None:
+        self._cdp_port, self._socket_path = cdp_port, socket_path
+        self._browser_name, self._instance_id = browser_name, instance_id
         self._http: aiohttp.ClientSession | None = None
         self._cdp_ws: aiohttp.ClientWebSocketResponse | None = None
         self._uds_reader: asyncio.StreamReader | None = None
         self._uds_writer: asyncio.StreamWriter | None = None
-        self._uds_write_lock = asyncio.Lock()
-        self._cdp_id = 0
+        self._uds_write_lock, self._cdp_id = asyncio.Lock(), 0
         self._cdp_pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._cdp_req_hooks: dict[int, Callable[[dict[str, Any] | None, dict[str, Any] | None], None]] = {}
         self._uds_outbox: list[dict[str, Any]] = []
         self._uds_drain_task: asyncio.Task[None] | None = None
         self._tasks: list[asyncio.Task[None]] = []
 
-        self._next_tab_id = 1
+        self._next_tab_id, self._user_agent = 1, "Mozilla/5.0 Chrome/135.0.0.0"
         self._target_to_tab: dict[str, int] = {}
         self._tab_to_target: dict[int, str] = {}
         self._target_infos: dict[str, dict[str, Any]] = {}
         self._tab_to_cdp_sid: dict[int, str] = {}
         self._cdp_sid_to_tab: dict[str, int] = {}
         self._child_sid_to_tab: dict[str, int] = {}
-        self._user_agent = "Mozilla/5.0 Chrome/135.0.0.0"
 
-        self.attach_calls = 0
-        self.detach_all_calls = 0
-        self.chunked_frames_sent = 0
+        self.attach_calls = self.detach_all_calls = self.chunked_frames_sent = self.child_commands_routed = 0
         self.child_sessions_seen: set[str] = set()
-        self.child_commands_routed = 0
 
     @property
     def attached_tab_ids(self) -> set[int]:
@@ -153,13 +156,17 @@ class SimulatedChromeExtension:
         await self._uds_send(
             {
                 "t": "hello",
-                "browserName": "Chrome",
+                "browserName": self._browser_name,
                 "userAgent": self._user_agent,
                 "extensionVersion": "1.0.0",
-                "instanceId": "sim-ext-1",
+                "instanceId": self._instance_id,
                 "paused": False,
             },
         )
+
+    async def activate_peer(self) -> None:
+        """Emit ``extension.activatePeer`` (simulating clicking 'Use This Browser' in the popup)."""
+        await self._uds_send({"t": "event", "method": "extension.activatePeer", "params": []})
 
     async def disconnect_uds(self) -> None:
         """Disconnect only the Unix socket side (simulating extension/shim disconnect)."""
@@ -416,54 +423,39 @@ class SimulatedChromeExtension:
         return {}
 
     async def _dispatch_rpc(self, method: str, params: dict[str, Any]) -> Any:  # noqa: ANN401
-        handlers: dict[str, Callable[[dict[str, Any]], Coroutine[Any, Any, Any]]] = {
-            "tabs.list": self._rpc_tabs_list,
-            "tabs.create": self._rpc_tabs_create,
-            "tabs.attach": self._rpc_tabs_attach,
-            "tabs.detach": self._rpc_tabs_detach,
-            "tabs.detachAll": self._rpc_detach_all,
-            "tabs.remove": self._rpc_tabs_remove,
-            "tabs.activate": self._rpc_tabs_activate,
-            "tabs.getWindow": self._rpc_tabs_get_window,
-        }
-        if (handler := handlers.get(method)) is None:
-            msg = f"Unsupported RPC {method}"
-            raise RuntimeError(msg)
-        return await handler(params)
+        if method == "tabs.list":
+            return await self._rpc_tabs_list(params)
+        if method == "tabs.create":
+            return await self._rpc_tabs_create(params)
+        if method == "tabs.detachAll":
+            return await self._rpc_detach_all(params)
+        return await self._dispatch_tab_rpc(method, int(params["tabId"]))
 
-    async def _rpc_tabs_attach(self, params: dict[str, Any]) -> dict[str, Any]:
-        tab_id = int(params["tabId"])
-        return {"tabId": tab_id, "targetInfo": await self._attach_tab_cdp(tab_id)}
-
-    async def _rpc_tabs_detach(self, params: dict[str, Any]) -> dict[str, Any]:
-        await self._rpc_detach_tab(int(params["tabId"]))
-        return {}
-
-    async def _rpc_tabs_remove(self, params: dict[str, Any]) -> dict[str, Any]:
-        if (target_id := self._tab_to_target.get(int(params["tabId"]))) is not None:
-            await self._cdp_send("Target.closeTarget", {"targetId": target_id})
-        return {}
-
-    async def _rpc_tabs_activate(self, params: dict[str, Any]) -> dict[str, Any]:
-        if (target_id := self._tab_to_target.get(int(params["tabId"]))) is not None:
-            await self._cdp_send("Target.activateTarget", {"targetId": target_id})
-        return {}
-
-    async def _rpc_tabs_get_window(self, params: dict[str, Any]) -> dict[str, Any]:
-        target_id = self._tab_to_target[int(params["tabId"])]
-        return await self._cdp_send("Browser.getWindowForTarget", {"targetId": target_id})
+    async def _dispatch_tab_rpc(self, method: str, tab_id: int) -> dict[str, Any]:
+        if method == "tabs.attach":
+            return {"tabId": tab_id, "targetInfo": await self._attach_tab_cdp(tab_id)}
+        if method == "tabs.detach":
+            await self._rpc_detach_tab(tab_id)
+            return {}
+        target_id = self._tab_to_target.get(tab_id)
+        if method in {"tabs.remove", "tabs.activate"}:
+            if target_id is not None:
+                cdp_method = "Target.closeTarget" if method == "tabs.remove" else "Target.activateTarget"
+                await self._cdp_send(cdp_method, {"targetId": target_id})
+            return {}
+        if method == "tabs.getWindow" and target_id is not None:
+            return await self._cdp_send("Browser.getWindowForTarget", {"targetId": target_id})
+        msg = f"Unsupported RPC {method}"
+        raise RuntimeError(msg)
 
 
 async def start_fixture_http_server(pages: dict[str, str]) -> tuple[aiohttp.web.AppRunner, int]:
     """Start a lightweight loopback aiohttp fixture server."""
     app = aiohttp.web.Application()
 
-    async def _serve(request: aiohttp.web.Request) -> aiohttp.web.Response:
-        return aiohttp.web.Response(
-            text=pages.get(request.path, "<h1>Not Found</h1>"),
-            status=200 if request.path in pages else 404,
-            content_type="text/html",
-        )
+    async def _serve(req: aiohttp.web.Request) -> aiohttp.web.Response:
+        body = pages.get(req.path, "<h1>Not Found</h1>")
+        return aiohttp.web.Response(text=body, status=200 if req.path in pages else 404, content_type="text/html")
 
     app.router.add_get("/{tail:.*}", _serve)
     runner = aiohttp.web.AppRunner(app, access_log=None)
@@ -482,23 +474,24 @@ async def extension_e2e_harness(
 ) -> AsyncIterator[tuple[BrowserExtensionHub, SimulatedChromeExtension, LocalPlaywrightDesktopBrowser]]:
     """Run real headless Chromium + SimulatedChromeExtension + BrowserExtensionHub + LocalPlaywrightDesktopBrowser."""
     proc, cdp_port = await launch_headless_chromium(tmp_path, initial_url=initial_url)
-    sock_path = tmp_path / "ext" / "relay.sock"
-    hub = BrowserExtensionHub(socket_path=sock_path)
-    sim = SimulatedChromeExtension(cdp_port, sock_path)
-    provider = LocalPlaywrightDesktopBrowser(
-        mode="extension",
-        output_dir=tmp_path / "out",
-        allow_private_networks=allow_private_networks,
-        filesystem=filesystem,
-        extension_hub=hub,
-    )
-    try:
-        await hub.start()
-        await sim.start()
-        await wait_for_condition(lambda: hub.active_peer is not None)
-        yield hub, sim, provider
-    finally:
-        await provider.close()
-        await sim.stop()
-        await hub.stop()
-        await _stop_cdp_chromium(proc)
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="mr-ext-") as sock_dir:
+        sock_path = Path(sock_dir) / "relay.sock"
+        hub = BrowserExtensionHub(socket_path=sock_path)
+        sim = SimulatedChromeExtension(cdp_port, sock_path)
+        provider = LocalPlaywrightDesktopBrowser(
+            mode="extension",
+            output_dir=tmp_path / "out",
+            allow_private_networks=allow_private_networks,
+            filesystem=filesystem,
+            extension_hub=hub,
+        )
+        try:
+            await hub.start()
+            await sim.start()
+            await wait_for_condition(lambda: hub.active_peer is not None)
+            yield hub, sim, provider
+        finally:
+            await provider.close()
+            await sim.stop()
+            await hub.stop()
+            await _stop_cdp_chromium(proc)

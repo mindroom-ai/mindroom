@@ -57,9 +57,25 @@ from tests.desktop_helpers import login_environment as login_environment  # noqa
 _CONTROLLER = PinnedMatrixDevice("@controller:example.org", "CLOUD", "fingerprint")
 
 
+@pytest.fixture(scope="module")
+def _browser_relay_socket_root() -> object:
+    import tempfile  # noqa: PLC0415
+
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="mr-bs-") as sock_dir:
+        yield Path(sock_dir)
+
+
 @pytest.fixture(autouse=True)
-def _isolate_browser_relay_socket(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("MINDROOM_BROWSER_RELAY_SOCKET", str(tmp_path / "browser-relay.sock"))
+def _isolate_browser_relay_socket(
+    _browser_relay_socket_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from uuid import uuid4  # noqa: PLC0415
+
+    monkeypatch.setenv(
+        "MINDROOM_BROWSER_RELAY_SOCKET",
+        str(_browser_relay_socket_root / f"{uuid4().hex[:8]}" / "r.sock"),
+    )
 
 
 def _config(
@@ -718,3 +734,41 @@ asyncio.run(main())
         timeout=30,
     )
     assert result.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
+
+
+@pytest.mark.asyncio
+async def test_bridge_session_degrades_browser_extension_when_relay_socket_is_occupied(
+    tmp_path: Path,
+    empty_selected_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Another active extension relay socket degrades only extension mode instead of crashing the whole bridge."""
+    import tempfile  # noqa: PLC0415
+
+    from mindroom.desktop.browser_contract import PlaywrightBrowserError  # noqa: PLC0415
+    from mindroom.desktop.browser_extension_hub import BrowserExtensionHub  # noqa: PLC0415
+    from mindroom.desktop.session import DesktopMatrixSession  # noqa: PLC0415
+
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="mr-occ-") as sock_dir:
+        occupied_socket = Path(sock_dir) / "relay.sock"
+        existing_hub = BrowserExtensionHub(socket_path=occupied_socket)
+        await existing_hub.start()
+        try:
+            monkeypatch.setenv("MINDROOM_BROWSER_RELAY_SOCKET", str(occupied_socket))
+            paths = runtime_paths(tmp_path)
+            session = await start_desktop_bridge_session(
+                _config(empty_selected_root, browser=True, shell=False),
+                DesktopMatrixSession("https://matrix.example.org", "@me:example.org", "LOCAL", "secret"),
+                runtime_paths=paths,
+                http_headers=None,
+                deps=offline_session_deps(FakeMatrixOwner()),
+            )
+            try:
+                assert session.live is True
+                assert session.browser is not None
+                with pytest.raises(PlaywrightBrowserError, match="Failed to start browser extension relay hub"):
+                    await session.browser.execute("start", {})
+            finally:
+                await session.close()
+        finally:
+            await existing_hub.stop()

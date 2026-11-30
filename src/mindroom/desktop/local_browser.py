@@ -160,9 +160,7 @@ class LocalPlaywrightDesktopBrowser:
             return browser is None or browser_is_connected(browser)
         if self._browser is None or not browser_is_connected(self._browser):
             return False
-        return self._mode != "extension" or (
-            self._extension is not None and self._extension.relay is not None and self._extension.relay.peer.connected
-        )
+        return self._mode != "extension" or (self._extension is not None and self._extension.is_relay_for_active_peer())
 
     def capabilities(self) -> dict[str, object]:
         """Report full stable-targeted capabilities for desktop status responses."""
@@ -280,7 +278,9 @@ class LocalPlaywrightDesktopBrowser:
             )
         elif self._mode == "extension":
             assert self._extension is not None
-            resolved_cdp_ws = await self._extension.start_relay(on_peer_disconnect=self._on_external_disconnect)
+            resolved_cdp_ws = await self._extension.start_relay(
+                on_relay_invalidated=self._on_extension_relay_invalidated,
+            )
 
         manager = pw_factory()
         try:
@@ -366,6 +366,10 @@ class LocalPlaywrightDesktopBrowser:
                 self._close_resources(playwright=dead_playwright, relay=dead_relay, proxy=dead_proxy),
             )
 
+    def _on_extension_relay_invalidated(self, relay: ExtensionCDPRelay) -> None:
+        if self._extension is not None:
+            self._on_external_disconnect(expected=relay, current=self._extension.relay)
+
     def _on_external_disconnect(self, *, expected: object = None, current: object = None) -> None:
         if not self._stopping and (expected is None or current is expected):
             self._reset_after_external_exit()
@@ -377,7 +381,7 @@ class LocalPlaywrightDesktopBrowser:
         relay: ExtensionCDPRelay | None,
         proxy: BrowserDestinationProxy | None,
     ) -> None:
-        for resource, method in ((playwright, "stop"), (relay, "stop"), (proxy, "close")):
+        for resource, method in ((relay, "stop"), (playwright, "stop"), (proxy, "close")):
             if resource is not None:
                 with suppress(Exception):
                     await getattr(resource, method)()
