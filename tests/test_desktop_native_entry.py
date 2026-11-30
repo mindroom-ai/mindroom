@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import certifi
 import pytest
 
-from mindroom.desktop import native_entry
+from mindroom.desktop import native_entry, native_host
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -36,7 +36,7 @@ def test_entry_configures_bundled_trust_only_for_frozen_default(
     async def serve(*_args: object, **_kwargs: object) -> None:
         observed.update({name: os.environ.get(name) for name in ("SSL_CERT_FILE", "SSL_CERT_DIR")})
 
-    monkeypatch.setattr(native_entry, "run_native_stdio", serve)
+    monkeypatch.setattr(native_host, "run_native_stdio", serve)
     native_entry._main()
 
     expected_file = "custom-trust" if override == "SSL_CERT_FILE" else None

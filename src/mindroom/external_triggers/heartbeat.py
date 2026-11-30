@@ -75,13 +75,13 @@ class ExternalTriggerHeartbeatMonitor:
             await asyncio.sleep(self._check_interval_seconds)
 
     async def _check_once(self, *, now: int | None = None) -> int:
-        """Post notices for triggers past their heartbeat deadline and return the number posted."""
+        """Prune expired callbacks, post overdue heartbeat notices, and return the number posted."""
         store = self._store
         if store is None or not self._config_provider().triggers.enabled:
             return 0
         current_time = int(time.time()) if now is None else now
         posted = 0
-        for record in await asyncio.to_thread(store.list_records):
+        for record in await asyncio.to_thread(store.prune_expired_single_use_and_list, now=current_time):
             interval = record.heartbeat_interval_seconds
             if not record.enabled or record.delivery_mode != "reusable" or interval is None:
                 continue

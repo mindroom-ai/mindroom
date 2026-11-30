@@ -107,6 +107,7 @@ from mindroom.hooks import (
     TurnRerunResult,
     TurnRerunStatus,
     TurnTrust,
+    WorkflowPlan,
     hook,
 )
 from mindroom.llm.media import Audio, File, Image, Video
@@ -310,6 +311,7 @@ __all__ = [
     "WorkerService",
     "WorkerServiceError",
     "WorkerServiceState",
+    "WorkflowPlan",
     "atlassian_connection_oauth_provider",
     "automation",
     "automation_threads",

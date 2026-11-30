@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import sqlite3
@@ -449,7 +450,8 @@ async def dispatch_reactive_trigger(
     assert target_bot is not None
     assert target_bot.client is not None
 
-    resolved_thread = _resolve_target_thread(
+    resolved_thread = await asyncio.to_thread(
+        _resolve_target_thread,
         rule=rule,
         firing=firing,
         store=store,
@@ -507,7 +509,8 @@ async def dispatch_reactive_trigger(
         return DispatchResult(status="retry", reason="matrix_send_failed")
 
     if thread_key is not None:
-        _persist_thread_key_binding(
+        await asyncio.to_thread(
+            _persist_thread_key_binding,
             store=store,
             trigger_id=rule.trigger_id,
             rule_uid=rule.rule_uid,

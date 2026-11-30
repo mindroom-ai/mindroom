@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>MindRoom Browser Control</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="container">
+      <header class="header">
+        <div class="title-row">
+          <img class="logo" src="icons/icon-32.png" alt="MindRoom" width="20" height="20" />
+          <h1>MindRoom Browser</h1>
+        </div>
+        <span id="status-pill" class="pill pill-offline">Disconnected</span>
+      </header>
+
+      <section class="meta">
+        <span id="browser-label">Chromium</span>
+        <span id="version-label">v1.0.0</span>
+      </section>
+
+      <p id="error-banner" class="error hidden" role="alert"></p>
+
+      <section class="actions">
+        <button id="attach-btn" class="btn btn-primary" type="button">Attach Active Tab</button>
+        <div class="action-row">
+          <button id="pause-btn" class="btn" type="button">Pause</button>
+          <button id="activate-btn" class="btn" type="button">Use This Browser</button>
+        </div>
+      </section>
+
+      <section class="tabs-section">
+        <div class="section-head">
+          <h2>Attached Tabs (<span id="attached-count">0</span>)</h2>
+          <button id="detach-all-btn" class="link-btn hidden" type="button">Detach all</button>
+        </div>
+        <ul id="attached-list" class="tab-list"></ul>
+        <p id="empty-tabs" class="muted">No tabs currently attached.</p>
+      </section>
+    </main>
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

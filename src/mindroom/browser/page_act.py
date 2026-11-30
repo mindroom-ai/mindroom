@@ -5,6 +5,15 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.browser.browser_settle import browser_settle_scope
+from mindroom.browser.cdp_targeting import (
+    cdp_evaluate,
+    dispatch_click,
+    dispatch_drag,
+    dispatch_fill,
+    dispatch_hover,
+    dispatch_select,
+    dispatch_type,
+)
 from mindroom.browser.page_act_schema import (
     BrowserRefError,
     best_effort_snapshot,
@@ -21,18 +30,28 @@ from mindroom.browser.page_snapshot import (
     BrowserTabState,
     clean_str,
     is_playwright_error,
-    resolve_selector,
+    resolve_ref,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
+    from mindroom.browser.cdp_targeting import ResolvedRef
+
 _SETTLING_ACT_KINDS = frozenset({"click", "fill", "type", "press", "select", "drag", "hover"})
 
 
-async def evaluate_script(tab: BrowserTabState, fn: str, selector: str | None) -> Any:  # noqa: ANN401 - JS value
+async def evaluate_script(
+    tab: BrowserTabState,
+    fn: str,
+    selector: str | None,
+    *,
+    target: ResolvedRef | None = None,
+) -> Any:  # noqa: ANN401 - JS value
     """Evaluate a JS expression or arrow function on the page or one selected element."""
     try:
+        if target is not None and target.needs_cdp_targeting:
+            return await cdp_evaluate(tab.page, target, fn)
         return await tab.page.evaluate(fn) if selector is None else await tab.page.eval_on_selector(selector, fn)
     except Exception as exc:
         if is_playwright_error(exc) and "Illegal return statement" in str(exc):
@@ -63,7 +82,62 @@ async def _execute_single_act(
         raise
 
 
-async def _dispatch_single_act(  # noqa: C901, PLR0911, PLR0912, PLR0915
+async def _dispatch_click_act(tab: BrowserTabState, request: Mapping[str, Any]) -> dict[str, Any]:
+    target = resolve_ref(tab, clean_str(request.get("ref")))
+    assert target is not None
+    if target.needs_cdp_targeting:
+        await dispatch_click(tab.page, target, request)
+        return {}
+    assert target.selector is not None
+    click_kwargs: dict[str, Any] = {}
+    if request.get("doubleClick") is True:
+        click_kwargs["click_count"] = 2
+    if (button := clean_str(request.get("button"))) is not None:
+        click_kwargs["button"] = button
+    if isinstance(modifiers := request.get("modifiers"), list):
+        click_kwargs["modifiers"] = [str(m) for m in modifiers]
+    await resilient_click(tab.page, target.selector, click_kwargs=click_kwargs)
+    return {}
+
+
+async def _dispatch_type_act(tab: BrowserTabState, request: Mapping[str, Any]) -> dict[str, Any]:
+    target = resolve_ref(tab, clean_str(request.get("ref")))
+    assert target is not None
+    text = str(request.get("text", ""))
+    slowly = request.get("slowly") is True
+    submit = request.get("submit") is True
+    if target.needs_cdp_targeting:
+        await dispatch_type(tab.page, target, text=text, slowly=slowly, submit=submit)
+        return {"text": text}
+    assert target.selector is not None
+    await resilient_fill(tab.page, target.selector, text, slowly=slowly)
+    if submit:
+        await tab.page.locator(target.selector).first.press("Enter")
+    return {"text": text}
+
+
+async def _dispatch_fill_act(tab: BrowserTabState, request: Mapping[str, Any]) -> dict[str, Any]:
+    fields = request.get("fields")
+    assert isinstance(fields, list)
+    updated: list[dict[str, str]] = []
+    for item in fields:
+        if not isinstance(item, dict):
+            continue
+        raw_ref = clean_str(item.get("ref")) or clean_str(item.get("selector"))
+        target = resolve_ref(tab, raw_ref)
+        if target is None:
+            continue
+        value = str(item.get("value", ""))
+        if target.needs_cdp_targeting:
+            await dispatch_fill(tab.page, target, value)
+        else:
+            assert target.selector is not None
+            await resilient_fill(tab.page, target.selector, value)
+        updated.append({"selector": target.display_target, "value": value})
+    return {"fields": updated}
+
+
+async def _dispatch_single_act(  # noqa: C901, PLR0911, PLR0912
     tab: BrowserTabState,
     kind: str,
     request: Mapping[str, Any],
@@ -71,68 +145,40 @@ async def _dispatch_single_act(  # noqa: C901, PLR0911, PLR0912, PLR0915
     on_close: Callable[[], None],
 ) -> dict[str, Any]:
     if kind == "click":
-        raw_ref = clean_str(request.get("ref"))
-        selector = resolve_selector(tab, raw_ref)
-        assert selector is not None
-        click_kwargs: dict[str, Any] = {}
-        if request.get("doubleClick") is True:
-            click_kwargs["click_count"] = 2
-        if (button := clean_str(request.get("button"))) is not None:
-            click_kwargs["button"] = button
-        if isinstance(modifiers := request.get("modifiers"), list):
-            click_kwargs["modifiers"] = [str(m) for m in modifiers]
-        await resilient_click(tab.page, selector, click_kwargs=click_kwargs)
-        return {}
+        return await _dispatch_click_act(tab, request)
     if kind == "type":
-        raw_ref = clean_str(request.get("ref"))
-        selector = resolve_selector(tab, raw_ref)
-        assert selector is not None
-        text = str(request.get("text", ""))
-        await resilient_fill(tab.page, selector, text, slowly=request.get("slowly") is True)
-        if request.get("submit") is True:
-            await tab.page.locator(selector).first.press("Enter")
-        return {"text": text}
+        return await _dispatch_type_act(tab, request)
     if kind == "press":
         key = clean_str(request.get("key"))
         assert key is not None
         await tab.page.keyboard.press(key)
         return {"key": key}
     if kind == "hover":
-        raw_ref = clean_str(request.get("ref"))
-        selector = resolve_selector(tab, raw_ref)
-        assert selector is not None
-        await tab.page.locator(selector).first.hover()
+        target = resolve_ref(tab, clean_str(request.get("ref")))
+        assert target is not None
+        await dispatch_hover(tab.page, target)
         return {}
     if kind == "drag":
-        start_ref, end_ref = clean_str(request.get("startRef")), clean_str(request.get("endRef"))
-        start_sel, end_sel = resolve_selector(tab, start_ref), resolve_selector(tab, end_ref)
-        assert start_sel is not None
-        assert end_sel is not None
-        await tab.page.drag_and_drop(start_sel, end_sel)
+        start = resolve_ref(tab, clean_str(request.get("startRef")))
+        end = resolve_ref(tab, clean_str(request.get("endRef")))
+        assert start is not None
+        assert end is not None
+        await dispatch_drag(tab.page, start, end)
         return {}
     if kind == "select":
-        raw_ref = clean_str(request.get("ref"))
-        selector = resolve_selector(tab, raw_ref)
+        target = resolve_ref(tab, clean_str(request.get("ref")))
         values = request.get("values")
-        assert selector is not None
+        assert target is not None
         assert isinstance(values, list)
-        await resilient_select(tab.page, selector, [str(v) for v in values])
+        str_values = [str(v) for v in values]
+        if target.needs_cdp_targeting:
+            await dispatch_select(tab.page, target, str_values)
+        else:
+            assert target.selector is not None
+            await resilient_select(tab.page, target.selector, str_values)
         return {"values": values}
     if kind == "fill":
-        fields = request.get("fields")
-        assert isinstance(fields, list)
-        updated: list[dict[str, str]] = []
-        for item in fields:
-            if not isinstance(item, dict):
-                continue
-            raw_ref = clean_str(item.get("ref")) or clean_str(item.get("selector"))
-            selector = resolve_selector(tab, raw_ref)
-            if selector is None:
-                continue
-            value = str(item.get("value", ""))
-            await resilient_fill(tab.page, selector, value)
-            updated.append({"selector": selector, "value": value})
-        return {"fields": updated}
+        return await _dispatch_fill_act(tab, request)
     if kind == "resize":
         width, height = request["width"], request["height"]
         await tab.page.set_viewport_size({"height": height, "width": width})
@@ -153,7 +199,10 @@ async def _dispatch_single_act(  # noqa: C901, PLR0911, PLR0912, PLR0915
     if kind == "evaluate":
         fn = clean_str(request.get("fn"))
         assert fn is not None
-        return {"result": await evaluate_script(tab, fn, resolve_selector(tab, clean_str(request.get("ref"))))}
+        target = resolve_ref(tab, clean_str(request.get("ref")))
+        return {
+            "result": await evaluate_script(tab, fn, target.selector if target is not None else None, target=target),
+        }
     assert kind == "close"
     await tab.page.close()
     on_close()

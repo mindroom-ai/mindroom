@@ -59,8 +59,10 @@ from mindroom.reactive_triggers.external_sources import (
     validate_subscription_against_source,
 )
 from mindroom.reactive_triggers.management import (
+    EXPIRED_TRIGGER_REENABLE_ERROR,
     can_view_reactive_trigger,
     delete_trigger_sync,
+    effective_trigger_state,
     get_trigger_record,
     is_trigger_owner,
     read_thread_tag_present,
@@ -97,6 +99,7 @@ from mindroom.reactive_triggers.script_check import (
 )
 from mindroom.reactive_triggers.store import (
     ReactiveTriggerDuplicateError,
+    ReactiveTriggerLimitError,
     ReactiveTriggerStore,
     ReactiveTriggerStoreError,
     trigger_id_creation_lock,
@@ -740,19 +743,23 @@ class TriggersTools(Toolkit):
             "created_at": record.created_at,
             "updated_at": record.updated_at,
             "last_fired_at": record.last_fired_at,
+            "expires_at": record.expires_at,
             "heartbeat_interval_seconds": record.heartbeat_interval_seconds,
             "last_heartbeat_at": record.last_heartbeat_at,
             "heartbeat_alerted_at": record.heartbeat_alerted_at,
         }
 
     @staticmethod
-    def _reactive_record_payload(record: ReactiveTriggerRecord) -> dict[str, object]:
+    def _reactive_record_payload(record: ReactiveTriggerRecord, *, now: float) -> dict[str, object]:
+        enabled, disabled_reason = effective_trigger_state(record, now=now)
         return {
             "trigger_kind": "reactive",
             **record.model_dump(
                 mode="json",
                 exclude={"rule_uid": True, "source": {"binding", "source_origin", "private_room_only"}},
             ),
+            "enabled": enabled,
+            "disabled_reason": disabled_reason,
         }
 
     @staticmethod
@@ -802,9 +809,9 @@ class TriggersTools(Toolkit):
     ) -> ReactiveTriggerRecord:
         validated_trigger_id, triage, expires_at, max_fires_per_hour, cooldown_seconds = common
         external_store = ExternalTriggerStore(context.runtime_paths)
-        reactive_store = ReactiveTriggerStore(context.runtime_paths)
 
         def _create() -> ReactiveTriggerRecord:
+            reactive_store = ReactiveTriggerStore(context.runtime_paths)
             with trigger_id_creation_lock(context.runtime_paths):
                 resolved_trigger_id = _resolve_unique_reactive_trigger_id(
                     validated_trigger_id,
@@ -1028,7 +1035,7 @@ class TriggersTools(Toolkit):
             now=now,
             initial_cursor=initial_cursor,
         )
-        return self._payload("ok", action="watch_room", trigger=self._reactive_record_payload(created))
+        return self._payload("ok", action="watch_room", trigger=self._reactive_record_payload(created, now=now))
 
     async def _watch_thread(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
         resolved_prompt = _require_non_empty_arg(args["prompt"], "prompt", "watch_thread")
@@ -1083,7 +1090,7 @@ class TriggersTools(Toolkit):
         return self._payload(
             "ok",
             action="watch_thread",
-            trigger=self._reactive_record_payload(created),
+            trigger=self._reactive_record_payload(created, now=now),
             **extra,
         )
 
@@ -1149,7 +1156,7 @@ class TriggersTools(Toolkit):
         return self._payload(
             "ok",
             action="watch_pr",
-            trigger=self._reactive_record_payload(created),
+            trigger=self._reactive_record_payload(created, now=now),
             delivery_mode="webhook" if wh_id is not None else "poll",
             webhook_source_id=wh_id,
             auth_mode=seeded.auth_mode,
@@ -1210,7 +1217,7 @@ class TriggersTools(Toolkit):
             initial_script_check_checkpoint=checkpoint,
             max_script_check_per_owner=policy.max_script_checks_per_owner,
         )
-        return self._payload("ok", action="watch_script", trigger=self._reactive_record_payload(created))
+        return self._payload("ok", action="watch_script", trigger=self._reactive_record_payload(created, now=now))
 
     async def _subscribe_event(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
         resolved_source_id = _require_non_empty_arg(args["source_id"], "source_id", "subscribe_event")
@@ -1302,7 +1309,7 @@ class TriggersTools(Toolkit):
             default_once=True if descriptor is None else descriptor.default_once,
             now=now,
         )
-        return self._payload("ok", action="subscribe_event", trigger=self._reactive_record_payload(created))
+        return self._payload("ok", action="subscribe_event", trigger=self._reactive_record_payload(created, now=now))
 
     async def _create_trigger(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
         resolved_trigger_id = _require_non_empty_arg(args["trigger_id"], "trigger_id", "create")
@@ -1310,10 +1317,10 @@ class TriggersTools(Toolkit):
         resolved_key_id = "default" if args["key_id"] is None else args["key_id"]
         interval = _validate_heartbeat_interval(args["heartbeat_interval_seconds"])
         external_store = ExternalTriggerStore(context.runtime_paths)
-        reactive_store = ReactiveTriggerStore(context.runtime_paths)
         target = await self._direct_target(context, args)
 
         def _create_direct() -> ExternalTriggerRecord:
+            reactive_store = ReactiveTriggerStore(context.runtime_paths)
             with trigger_id_creation_lock(context.runtime_paths):
                 if reactive_store.get_trigger_row_identity(resolved_trigger_id) is not None:
                     msg = f"external trigger already exists: {resolved_trigger_id}"
@@ -1345,6 +1352,7 @@ class TriggersTools(Toolkit):
         )
 
     async def _list_triggers(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
+        now = time.time()
         include_disabled = True if args["include_disabled"] is None else args["include_disabled"]
         owner_ids = equivalent_requester_ids(context.requester_id, context.config, context.runtime_paths)
         is_admin = self._is_admin(context)
@@ -1358,13 +1366,14 @@ class TriggersTools(Toolkit):
             reactive_store = ReactiveTriggerStore(context.runtime_paths)
             ext = [
                 r
-                for r in ExternalTriggerStore(context.runtime_paths).list_records()
+                for r in ExternalTriggerStore(context.runtime_paths).list_records(now=int(now))
                 if (is_admin or r.owner_user_id in owner_ids) and (include_disabled or r.enabled)
             ]
             reactive = [
                 r
                 for r in reactive_store.list_triggers(include_disabled=include_disabled)
-                if is_admin or r.owner_user_id in owner_ids
+                if (is_admin or r.owner_user_id in owner_ids)
+                and (include_disabled or effective_trigger_state(r, now=now)[0])
             ]
             checkpoints: dict[str, ScriptCheckCheckpoint] = {}
             for r in reactive:
@@ -1385,7 +1394,7 @@ class TriggersTools(Toolkit):
         for record in reactive_records:
             if not can_view_reactive_trigger(record, owner_ids, event_sources=event_sources):
                 continue
-            payload = self._reactive_record_payload(record)
+            payload = self._reactive_record_payload(record, now=now)
             if record.owner_user_id in owner_ids and isinstance(record.source, ScriptCheckSourceSpec):
                 health = script_check_health_summary(checkpoints.get(record.trigger_id))
                 if health is not None:
@@ -1442,16 +1451,18 @@ class TriggersTools(Toolkit):
             msg = "heartbeat_interval_seconds is only supported for direct triggers."
             raise ValueError(msg)
         self._require_reactive_owner_or_admin(context, existing, allow_admin=False)
-        reactive_store = ReactiveTriggerStore(context.runtime_paths)
 
         now = time.time()
-        reenabling = args["enabled"] is True and not existing.enabled
+        validated = await _build_updated_reactive_record(context, existing=existing, args=args, now=now)
+        reenabling = (
+            not effective_trigger_state(existing, now=now)[0] and effective_trigger_state(validated, now=now)[0]
+        )
         if reenabling and isinstance(existing.source, ScriptCheckSourceSpec):
             _require_script_check_reenable(context, existing.source)
-        validated = await _build_updated_reactive_record(context, existing=existing, args=args, now=now)
         refreshed_tag_present = await _read_reenable_tag_state(context, existing, enabling=reenabling)
 
         def _persist() -> ReactiveTriggerRecord:
+            reactive_store = ReactiveTriggerStore(context.runtime_paths)
             if not isinstance(existing.source, ScriptCheckSourceSpec) and reenabling:
                 refresh_reactive_state_on_reenable(
                     reactive_store,
@@ -1475,7 +1486,7 @@ class TriggersTools(Toolkit):
 
         updated = await run_blocking_until_complete(_persist)
         self._notify_reactive_service(context)
-        return self._payload("ok", action="update", trigger=self._reactive_record_payload(updated))
+        return self._payload("ok", action="update", trigger=self._reactive_record_payload(updated, now=now))
 
     async def _set_enabled(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
         resolved_trigger_id = _require_non_empty_arg(args["trigger_id"], "trigger_id", "set_enabled")
@@ -1485,11 +1496,14 @@ class TriggersTools(Toolkit):
             record = await run_blocking_until_complete(
                 partial(get_trigger_record, context.runtime_paths, resolved_trigger_id),
             )
-            if isinstance(record, ReactiveTriggerRecord) and not record.enabled:
+            if isinstance(record, ReactiveTriggerRecord):
                 self._require_reactive_owner_or_admin(context, record)
-                if isinstance(record.source, ScriptCheckSourceSpec):
-                    _require_script_check_reenable(context, record.source)
-                refreshed_tag_present = await _read_reenable_tag_state(context, record, enabling=True)
+                if record.expires_at is not None and time.time() >= record.expires_at:
+                    raise ReactiveTriggerLimitError(EXPIRED_TRIGGER_REENABLE_ERROR)
+                if not record.enabled:
+                    if isinstance(record.source, ScriptCheckSourceSpec):
+                        _require_script_check_reenable(context, record.source)
+                    refreshed_tag_present = await _read_reenable_tag_state(context, record, enabling=True)
         updated = await run_blocking_until_complete(
             partial(
                 set_trigger_enabled_sync,
@@ -1506,7 +1520,11 @@ class TriggersTools(Toolkit):
             return self._payload("ok", action="set_enabled", trigger=self._record_payload(updated))
         if target_enabled:
             self._notify_reactive_service(context)
-        return self._payload("ok", action="set_enabled", trigger=self._reactive_record_payload(updated))
+        return self._payload(
+            "ok",
+            action="set_enabled",
+            trigger=self._reactive_record_payload(updated, now=time.time()),
+        )
 
     async def _delete_trigger(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
         resolved_trigger_id = _require_non_empty_arg(args["trigger_id"], "trigger_id", "delete")
@@ -1575,7 +1593,7 @@ class TriggersTools(Toolkit):
         else:
             clamped_limit = max(1, min(raw_limit, _MAX_HISTORY_LIMIT))
 
-        reactive_store = ReactiveTriggerStore(context.runtime_paths)
+        reactive_store = await run_blocking_until_complete(ReactiveTriggerStore, context.runtime_paths)
         owner_ids = equivalent_requester_ids(context.requester_id, context.config, context.runtime_paths)
         is_admin = self._is_admin(context)
         room_access_cache: dict[str, bool] = {}
@@ -1773,13 +1791,11 @@ class TriggersTools(Toolkit):
             triage_decision = outcome.act
             triage_reason = outcome.reason if outcome.act else (outcome.failure or outcome.reason)
 
-        expired = rule.expires_at is not None and now >= rule.expires_at
-        if not rule.enabled:
+        enabled, disabled_reason = effective_trigger_state(rule, now=now)
+        if not enabled:
             would_fire = False
-            note = "Dry run only (no state changed or message sent); trigger is currently disabled."
-        elif expired:
-            would_fire = False
-            note = "Dry run only (no state changed or message sent); trigger is currently expired."
+            state = "expired" if disabled_reason == "expired" else "disabled"
+            note = f"Dry run only (no state changed or message sent); trigger is currently {state}."
         elif skip_note is not None:
             would_fire = False
             note = skip_note
@@ -2146,6 +2162,13 @@ async def _build_updated_reactive_record(
     args: _TriggerParams,
     now: float,
 ) -> ReactiveTriggerRecord:
+    new_expires_at = (
+        existing.expires_at
+        if args["expires_in_hours"] is None
+        else _validate_expires_in_hours(args["expires_in_hours"], now=now)
+    )
+    if args["enabled"] is True and new_expires_at is not None and now >= new_expires_at:
+        raise ValueError(EXPIRED_TRIGGER_REENABLE_ERROR)
     policy = context.config.triggers
     new_source = await _resolve_updated_source(context, existing=existing, args=args)
     new_triage = _resolve_updated_triage(context, existing=existing, args=args)
@@ -2153,11 +2176,6 @@ async def _build_updated_reactive_record(
         _validate_max_fires_per_hour(args["max_fires_per_hour"], policy=policy)
     if args["cooldown_seconds"] is not None:
         _validate_cooldown_seconds(args["cooldown_seconds"])
-    new_expires_at = (
-        existing.expires_at
-        if args["expires_in_hours"] is None
-        else _validate_expires_in_hours(args["expires_in_hours"], now=now)
-    )
     target_updates = {k: args[k] for k in ("prompt", "reopen_on_fire") if args[k] is not None}
     new_target = (
         TriggerTargetSpec.model_validate(existing.target.model_dump() | target_updates)
@@ -2560,7 +2578,7 @@ async def _read_reenable_tag_state(
     *,
     enabling: bool,
 ) -> bool | None:
-    if not enabling or record.enabled or not isinstance(record.source, ThreadTagSourceSpec):
+    if not enabling or not isinstance(record.source, ThreadTagSourceSpec):
         return None
     return await _read_thread_tag_present(context, record.source, preferred_agent=record.target.agent)
 

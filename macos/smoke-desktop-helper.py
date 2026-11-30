@@ -1,16 +1,26 @@
-"""Check a frozen helper's startup, status response, Playwright runtime, and EOF shutdown."""
+"""Check a frozen helper's startup, status response, browser extension bundle, Native Messaging shim, and EOF shutdown."""
 
 # ruff: noqa: INP001
 
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+
+EXPECTED_EXTENSION_ID = "jihdpbhkelcipolllkdcioljjlipmjfo"
+
+
+def _compute_extension_id(public_key_b64: str) -> str:
+    spki_der = base64.b64decode(public_key_b64.strip(), validate=True)
+    digest = hashlib.sha256(spki_der).digest()[:16]
+    return "".join(chr(ord("a") + (byte >> 4)) + chr(ord("a") + (byte & 0x0F)) for byte in digest)
 
 
 def _run_status(executable: Path, state: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -42,21 +52,64 @@ def _run_status(executable: Path, state: Path) -> tuple[list[dict[str, Any]], di
     return messages, response
 
 
+def _check_bundled_extension(helper_app: Path) -> None:
+    """Verify the bundled MV3 extension exists in the app bundle and matches EXPECTED_EXTENSION_ID."""
+    candidates = [
+        helper_app / "Contents/Resources/browser-extension/manifest.json",
+        helper_app / "Contents/Frameworks/browser-extension/manifest.json",
+    ]
+    manifest_path = next((candidate for candidate in candidates if candidate.is_file()), None)
+    assert manifest_path is not None, f"Missing bundled browser-extension/manifest.json in {helper_app}"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    key = manifest.get("key")
+    assert isinstance(key, str), manifest
+    assert key, manifest
+    assert _compute_extension_id(key) == EXPECTED_EXTENSION_ID, manifest
+
+
+def _check_native_messaging_cli(executable: Path) -> None:
+    """Verify Native Messaging origin enforcement and immediate EOF clean exit."""
+    ok = subprocess.run(
+        [str(executable), f"chrome-extension://{EXPECTED_EXTENSION_ID}/"],
+        input=b"",
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert ok.returncode == 0, f"Expected clean EOF exit 0, got {ok.returncode}: {ok.stderr!r}"
+
+    bad = subprocess.run(
+        [str(executable), "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"],
+        input=b"",
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert bad.returncode != 0, "Expected non-zero exit for unrecognized extension origin"
+
+
 def main() -> None:
-    """Run the packaged executable with unpaired and CDP-configured local states."""
+    """Run the packaged executable with unpaired, extension, and CDP-configured local states."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("helper_app", type=Path)
     args = parser.parse_args()
     executable = args.helper_app / "Contents/MacOS/MindRoom Desktop Helper"
 
+    _check_bundled_extension(args.helper_app)
+    _check_native_messaging_cli(executable)
+
     with tempfile.TemporaryDirectory(prefix="mindroom-helper-smoke-") as directory:
         state = Path(directory)
         _, response = _run_status(executable, state)
         assert response["ok"] is True, response
-        assert response["result"]["status"]["config"]["state"] == "missing", response
-        assert response["result"]["status"]["bridge"]["state"] == "stopped", response
+        status = response["result"]["status"]
+        assert status["config"]["state"] == "missing", response
+        assert status["bridge"]["state"] == "stopped", response
+        assert status["browser"]["mode"] == "extension", response
+        assert status["browser"]["runtime"] == "available", response
+        assert status["browser"]["stable_targeting"] is True, response
         for permission in ("accessibility", "screen_recording"):
-            assert response["result"]["status"]["permissions"][permission]["state"] in {"granted", "missing"}, response
+            assert status["permissions"][permission]["state"] in {"granted", "missing"}, response
 
     with tempfile.TemporaryDirectory(prefix="mindroom-helper-smoke-cdp-") as directory:
         cdp_state = Path(directory)
@@ -94,7 +147,7 @@ def main() -> None:
         assert cdp_status["browser"]["stable_targeting"] is True, cdp_response
         assert cdp_status["browser"]["runtime"] == "available", cdp_response
 
-    print("Verified helper startup, status, CDP Playwright runtime, and clean EOF shutdown.")
+    print("Verified helper startup, extension bundle, Native Messaging shim, status, and clean EOF shutdown.")
 
 
 if __name__ == "__main__":

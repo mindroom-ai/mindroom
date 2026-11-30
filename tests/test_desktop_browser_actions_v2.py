@@ -29,8 +29,8 @@ from mindroom.browser.browser_settle import (
 from mindroom.browser.page_act_schema import is_stale_ref_error
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.custom_tools.browser import BrowserTools
+from mindroom.desktop.browser_contract import PlaywrightBrowserError
 from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
-from mindroom.desktop.playwright_mcp import PlaywrightBrowserError
 from mindroom.tool_system.tool_function import ToolValue
 
 if TYPE_CHECKING:
@@ -822,3 +822,125 @@ async def test_browser_settle_tracks_requests_cleans_up_listeners_and_caps_settl
     # Standalone wait_for_browser_settle also runs and cleans up listeners.
     await wait_for_browser_settle(page, quiet_ms=20, max_wait_ms=100)
     assert all(not handlers for handlers in fake.listeners.values())
+
+
+@pytest.mark.asyncio
+async def test_batch_and_settle_integrate_with_cdp_shadow_dom_refs_and_untargetable_validation(tmp_path: Path) -> None:
+    """Batch, settle, observation='snapshot', and stale-ref recovery integrate cleanly with CDP Shadow DOM refs."""
+    html = """<!doctype html><html><head><title>Shadow Batch</title></head><body>
+      <input id="main-note" type="text" aria-label="Main Note" />
+      <div id="sh-host"></div>
+      <div id="out"></div>
+      <script>
+        const root = document.getElementById("sh-host").attachShadow({ mode: "open" });
+        root.innerHTML = `
+          <input id="sh-name" type="text" aria-label="Shadow Name" />
+          <select id="sh-tier" aria-label="Shadow Tier">
+            <option value="basic">Basic</option>
+            <option value="pro">Pro</option>
+          </select>
+          <button id="sh-go" type="button">Shadow Submit</button>
+          <button id="sh-vanish" type="button">Shadow Vanish</button>
+        `;
+        root.getElementById("sh-go").addEventListener("click", () => {
+          const note = document.getElementById("main-note").value;
+          const name = root.getElementById("sh-name").value;
+          const tier = root.getElementById("sh-tier").value;
+          setTimeout(() => {
+            const btn = document.createElement("button");
+            btn.id = "done-btn";
+            btn.textContent = `Done ${note}/${name}/${tier}`;
+            document.getElementById("out").appendChild(btn);
+          }, 40);
+        });
+      </script>
+    </body></html>"""
+
+    async with _loopback_app({"/": html}) as base_url, _local_browser(tmp_path) as provider:
+        opened = await provider.execute("open", {"targetUrl": f"{base_url}/"})
+        target_id = str(opened.payload["targetId"])
+        _set_tab_timeout(provider, target_id, 1_500)
+
+        snap = await provider.execute("snapshot", {"targetId": target_id})
+        snap_text = str(snap.payload["snapshot"])
+        tab = provider.registry.tabs[target_id]
+
+        main_note_ref = _ref_for_name(snap_text, "Main Note")
+        sh_name_ref = _ref_for_name(snap_text, "Shadow Name")
+        sh_tier_ref = _ref_for_name(snap_text, "Shadow Tier")
+        sh_go_ref = _ref_for_name(snap_text, "Shadow Submit")
+        sh_vanish_ref = _ref_for_name(snap_text, "Shadow Vanish")
+
+        assert tab.ref_targets[main_note_ref].needs_cdp_targeting is False
+        assert tab.ref_targets[sh_name_ref].needs_cdp_targeting is True
+        assert tab.ref_targets[sh_tier_ref].needs_cdp_targeting is True
+        assert tab.ref_targets[sh_go_ref].needs_cdp_targeting is True
+
+        # Untargetable ref inside a batch step is rejected cleanly before dispatching any step.
+        tab.ref_targets["e99"] = pc.ResolvedRef(ref="e99", selector=None, backend_dom_node_id=None)
+        with pytest.raises(PlaywrightBrowserError, match="not targetable"):
+            await provider.execute(
+                "act",
+                {
+                    "targetId": target_id,
+                    "request": {
+                        "kind": "batch",
+                        "steps": [
+                            {"kind": "fill", "fields": [{"ref": main_note_ref, "value": "should-not-run"}]},
+                            {"kind": "click", "ref": "e99"},
+                        ],
+                    },
+                },
+            )
+        del tab.ref_targets["e99"]
+        untouched = await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "request": {"kind": "evaluate", "fn": "document.getElementById('main-note').value"},
+            },
+        )
+        assert untouched.payload["result"] == ""
+
+        # Mixed main-DOM + Shadow DOM batch with observation='snapshot' settles and returns fresh refs.
+        batch_res = await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "observation": "snapshot",
+                "request": {
+                    "kind": "batch",
+                    "steps": [
+                        {
+                            "kind": "fill",
+                            "fields": [
+                                {"ref": main_note_ref, "value": "hello"},
+                                {"ref": sh_name_ref, "value": "ada"},
+                            ],
+                        },
+                        {"kind": "select", "ref": sh_tier_ref, "values": ["pro"]},
+                        {"kind": "click", "ref": sh_go_ref},
+                    ],
+                },
+            },
+        )
+        assert batch_res.payload["status"] == "ok"
+        assert batch_res.payload["completedSteps"] == 3
+        assert "Done hello/ada/pro" in str(batch_res.payload["snapshot"])
+
+        # Removing a Shadow DOM node and clicking its stale CDP ref attaches a fresh snapshot.
+        sh_vanish_ref = _ref_for_name(str(batch_res.payload["snapshot"]), "Shadow Vanish")
+        await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "request": {
+                    "kind": "evaluate",
+                    "fn": "() => document.getElementById('sh-host').shadowRoot.getElementById('sh-vanish').remove()",
+                },
+            },
+        )
+        with pytest.raises(PlaywrightBrowserError) as stale_shadow_exc:
+            await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": sh_vanish_ref}})
+        assert "Fresh page snapshot" in str(stale_shadow_exc.value)
+        assert "Shadow Vanish" not in str(stale_shadow_exc.value)

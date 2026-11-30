@@ -25,15 +25,13 @@ from mindroom.tool_jobs.runtime import (
     get_background_runtime,
     workflow_job_standing,
 )
-from mindroom.tool_jobs.settings import background_tool_jobs_enabled, toolkit_is_background_excluded
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.invocation import current_tool_call
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, get_tool_runtime_context, tool_runtime_context
-from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
 from mindroom.tools.native_helpers import validate_action_params
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 from mindroom.workflow_runs.answers import handle_workflow_answer
-from mindroom.workflow_runs.limits import WorkflowLimits, ceiling, limit_reached, run_usage
+from mindroom.workflow_runs.limits import WorkflowLimits, ceiling, limit_reached, run_usage, validate_max_cost_usd
 from mindroom.workflow_runs.models import (
     LIVE_NODE_STATES,
     TERMINAL_RUN_STATES,
@@ -46,7 +44,13 @@ from mindroom.workflow_runs.nodes import resolve_source
 from mindroom.workflow_runs.peers import all_messages, all_state
 from mindroom.workflow_runs.replay import calling_node, nested_key, result_digest
 from mindroom.workflow_runs.saved import list_saved, save_source
-from mindroom.workflow_runs.start import preflight_source, reserve_workflow, validate_max_cost_usd, workflow_limits
+from mindroom.workflow_runs.start import (
+    preflight_source,
+    reserve_workflow,
+    start_workflow_hooks,
+    workflow_jobs_enabled,
+    workflow_limits,
+)
 from mindroom.workflow_runs.store import WorkflowRunNotFoundError, WorkflowRunStoreError, owned_run
 
 if TYPE_CHECKING:
@@ -481,19 +485,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
                 {k: v for k, v in arguments.items() if k != "action"},
             )
             engine, context = _runtime()
-            # The plugins' hooks of a call, which the job's own task does not run for it: a decline reserves nothing.
-            hooks = partial(
-                dispatch_external_tool_hooks,
-                execution_identity=context.execution_identity,
-                config=context.config,
-                runtime_paths=context.runtime_paths,
-                tool_name=function_name,
-                arguments=arguments,
-            )
-            if (declined := await hooks(before=True, registered_toolkit="workflow")) is not None:
-                await hooks(before=False, result=declined, blocked=True)
-                return declined
-            after = partial(hooks, before=False)
+            after = await start_workflow_hooks(context, arguments)
             if action == "resume":
                 return await _resume_job(engine, context, arguments, self.limits, job_id, runtime, after=after)
             run = await reserve_workflow(self.limits, engine, context, job_id, arguments, job_id=job_id)
@@ -819,7 +811,7 @@ def _runtime() -> tuple[WorkflowEngine, ToolRuntimeContext]:
 def _waiting_runtime() -> tuple[WorkflowEngine, ToolRuntimeContext]:
     """Return the runtime of a call that waits for its run itself, which only a call inside another agent's turn may."""
     engine, context = _runtime()
-    if running_child_id() is None and not _jobs_enabled(context):
+    if running_child_id() is None and not workflow_jobs_enabled(context.config, context.runtime_paths):
         # A top-level call is a job or nothing.
         raise WorkflowRunStoreError(_NEEDS_JOBS)
     return engine, context
@@ -827,11 +819,6 @@ def _waiting_runtime() -> tuple[WorkflowEngine, ToolRuntimeContext]:
 
 def _owned(engine: WorkflowEngine, context: ToolRuntimeContext, run_id: str) -> WorkflowRun:
     return owned_run(engine.store, run_id, agent_name=context.agent_name, requester_id=context.requester_id)
-
-
-def _jobs_enabled(context: ToolRuntimeContext) -> bool:
-    config, paths = context.config, context.runtime_paths
-    return background_tool_jobs_enabled(config, paths) and not toolkit_is_background_excluded("workflow", config, paths)
 
 
 def _outer_call() -> tuple[str, str, int] | None:

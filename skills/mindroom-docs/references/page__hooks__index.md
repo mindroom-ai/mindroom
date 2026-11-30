@@ -268,6 +268,14 @@ Custom events default to 1000 ms.
   The context describes the unplanned choices, configured toolkits and models, whether minimal mode is available, and an idle-time estimate for the default model (not proof of a cache hit).
   Optional JSON routing metadata (up to 4 KiB) is available on `turn:ended` under the proposing plugin's name, not in prompts or chat messages.
   Contact turns and reaction reruns with an explicit model do not run planners.
+- **Workflow replies**: With Plugin API `1.45`, a planner can return `TurnPlan(workflow=WorkflowPlan(name="report", args={"period": "week"}))` instead of proposing a model or mode.
+  `ctx.available_workflows` lists saved workflow names from this requester's agent workspace when the turn can use them; it does not grant permission to start a run.
+  The workflow receives the JSON arguments and its result becomes the reply without a lead model call, while the workflow card shows its progress separately.
+  A workflow reply requires the `workflow_write` start capability and background jobs; a start that needs human approval is refused, not approved on the requester's behalf.
+  `max_cost_usd` stops the workflow from starting new calls once recorded spend reaches the limit. Calls already running can finish, and unpriced calls do not count toward the limit.
+  A failed workflow reports a failure rather than falling back to a model.
+  Workflows are not offered for edits, reruns, attachments, silent or contact turns, or turns pinned to a model or mode.
+  Plugins using `WorkflowPlan` or `ctx.available_workflows` declare `"mindroom_plugin_api": "1.45"` in their manifest.
 - **Turns**: `turn:started`, `turn:paused`, `turn:resumed`, and `turn:ended` carry the turn's `ctx.turn_id`, so a plugin can keep per-turn state, such as a status message or a timer, from start to end.
   They fire for agent and team replies; a delegated subagent's turn, a listening turn, and a voice call's transcripts fire none.
   A plugin that uses them states `"mindroom_plugin_api": "1.10"` in its manifest, so an older MindRoom skips it with a clear reason.
@@ -576,7 +584,7 @@ All contexts include these fields:
 | `BeforeResponseContext`, `FinalResponseTransformContext` | `draft` |
 | `AfterResponseContext` | `result`, `run` |
 | `CancelledResponseContext` | `info` with `envelope`, `visible_response_event_id`, `response_kind`, `failure_reason`; `run` |
-| `TurnPlanContext` | `envelope`, `agent_name`, `session_id`, `prompt`, `has_media`, `default_model_name`, `model_source`, `model_locked`, `default_agent_mode`, `mode_locked`, `available_models`, `available_tools`, `minimal_mode_available`, `prompt_cache_idle_estimate` (estimated from idle time, not an observed hit), `is_regeneration`, `is_rerun`, `rerun_of_event_id` |
+| `TurnPlanContext` | `envelope`, `agent_name`, `session_id`, `prompt`, `has_media`, `default_model_name`, `model_source`, `model_locked`, `default_agent_mode`, `mode_locked`, `available_models`, `available_tools`, `available_workflows`, `minimal_mode_available`, `prompt_cache_idle_estimate` (estimated from idle time, not an observed hit), `is_regeneration`, `is_rerun`, `rerun_of_event_id` |
 | `TurnLifecycleContext` | `envelope`, `outcome` (a `TurnOutcome` on `turn:ended`, otherwise `None`), `run`, `routing_metadata` (the winning plan's metadata keyed by plugin name, on `turn:ended` when available) |
 | `AgentLifecycleContext` | `entity_name`, `entity_type` (`"agent"`, `"team"`, or `"router"`), `rooms` (configured), `matrix_user_id`, `joined_room_ids`, `stop_reason` (`"restart"`, `"entity_removed"`, or `"shutdown"` on `agent:stopped`) |
 | `SessionHookContext` | `agent_name`, `scope`, `session_id`, `room_id`, `thread_id` |
@@ -598,6 +606,7 @@ Tool hooks receive copies of `arguments`, and `tool:after_call` receives copies 
 `shown` is true when the call runs in a reply that shows its tool calls, as [`show_tool_calls`](https://docs.mindroom.chat/streaming/#tool-calls-during-streaming) sets.
 Calls report false in [voice calls](https://docs.mindroom.chat/voice-calls/), [listening](https://docs.mindroom.chat/configuration/agents/#listening) turns, [background scripts](https://docs.mindroom.chat/tools/background-scripts/), [contact](https://docs.mindroom.chat/agent-contacts/) turns, [silent](https://docs.mindroom.chat/scheduling/#silent-delivery) scheduled tasks, a delegated agent's turn, and outside a Matrix conversation, such as through the OpenAI-compatible API or the MCP gateway.
 The call a [pre-approved scheduled call](https://docs.mindroom.chat/scheduling/#pre-approved-tool-calls) stores also reports false, since its reply shows only `run_scheduled_call`.
+Direct workflow replies also report `shown=False` for their workflow start, since they show no tool trace.
 `chat_preview()` returns the call's arguments as that reply's tool trace previews them, with secrets redacted, each value and the whole preview capped by [`defaults.tool_trace_preview`](https://docs.mindroom.chat/configuration/agents/#defaults) (2,000 and 2,500 characters by default), or `None` when `shown` is false, so a plugin that mirrors tool activity elsewhere shows no more than the chat does.
 
 ### Message objects

@@ -4351,6 +4351,7 @@ zoom = [
 
 [package.dev-dependencies]
 desktop-helper = [
+    { name = "aiohttp" },
     { name = "certifi" },
     { name = "httpx" },
     { name = "mcp", extra = ["cli"] },
@@ -4592,6 +4593,7 @@ provides-extras = ["agent-manager", "agentql", "airflow", "apify", "approved-egr
 
 [package.metadata.requires-dev]
 desktop-helper = [
+    { name = "aiohttp", specifier = ">=3.13.3" },
     { name = "certifi" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "mcp", extras = ["cli"], specifier = ">=2.3,<3" },

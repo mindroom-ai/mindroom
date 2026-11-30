@@ -32,6 +32,7 @@ from mindroom.browser.page_snapshot import (
     VIEWPORT_WIDTH,
     BrowserTabState,
     PendingDialog,
+    ResolvedRef,
     attach_staged_upload,
     capture_pdf,
     capture_screenshot,
@@ -45,6 +46,7 @@ from mindroom.browser.page_snapshot import (
     is_playwright_error,
     record_console,
     record_page_error,
+    resolve_ref,
     resolve_selector,
     resolve_snapshot_max_chars,
     stage_upload_files,
@@ -91,6 +93,7 @@ class BrowserTabRegistry:
         *,
         on_download: Callable[[Download], Awaitable[None]] | None = None,
         attach_dialog_handler: bool = True,
+        target_id: str | None = None,
     ) -> str:
         """Register one page with an immutable target ID, returning the existing ID if already tracked."""
         return register_tab(
@@ -100,6 +103,7 @@ class BrowserTabRegistry:
             fallback_active_on_close=self.fallback_active_on_close,
             attach_dialog_handler=attach_dialog_handler,
             retired_target_ids=self.retired_target_ids,
+            target_id=target_id,
         )
 
     def remove(self, target_id: str) -> None:
@@ -208,6 +212,7 @@ def register_tab(
     fallback_active_on_close: bool = True,
     attach_dialog_handler: bool = True,
     retired_target_ids: set[str] | None = None,
+    target_id: str | None = None,
 ) -> str:
     """Register one page with an immutable collision-safe target ID, returning the existing ID if already tracked."""
     for tab in state.tabs.values():
@@ -215,7 +220,14 @@ def register_tab(
             if attach_dialog_handler and not tab.dialog_listener_attached:
                 attach_dialog_listener(tab)
             return tab.target_id
-    target_id = _next_target_id(state.tabs, retired_target_ids)
+    if target_id is None:
+        resolved_target_id = _next_target_id(state.tabs, retired_target_ids)
+    else:
+        if target_id in state.tabs or (retired_target_ids is not None and target_id in retired_target_ids):
+            msg = f"Target ID {target_id!r} is already in use or retired."
+            raise ValueError(msg)
+        resolved_target_id = target_id
+    target_id = resolved_target_id
     tab = BrowserTabState(target_id=target_id, page=page)
     state.tabs[target_id] = tab
     page.on("console", lambda message: record_console(tab, message))
@@ -370,6 +382,7 @@ __all__ = [
     "BrowserTabRegistry",
     "BrowserTabState",
     "PendingDialog",
+    "ResolvedRef",
     "TabRegistryState",
     "arm_dialog",
     "attach_dialog_listener",
@@ -396,6 +409,7 @@ __all__ = [
     "normalize_settle_ms",
     "register_tab",
     "remove_tab",
+    "resolve_ref",
     "resolve_selector",
     "resolve_snapshot_max_chars",
     "stage_upload_files",

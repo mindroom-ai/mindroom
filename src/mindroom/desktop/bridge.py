@@ -25,6 +25,14 @@ from mindroom.desktop.accessibility import (
     app_targetable,
     matches_wait_condition,
 )
+from mindroom.desktop.browser_contract import (
+    BrowserImage,
+    BrowserProvider,
+    PlaywrightActionOutcomeUnknownError,
+    PlaywrightBrowserError,
+    browser_action_requires_control,
+    browser_provider_capabilities,
+)
 from mindroom.desktop.command_journal import DesktopCommandJournal, controller_journal_key
 from mindroom.desktop.command_parameters import (
     optional_bool_parameter,
@@ -38,14 +46,6 @@ from mindroom.desktop.filesystem import DesktopFilesystem, DesktopFilesystemErro
 from mindroom.desktop.gui_actions import execute_batch_step, execute_fallback_control, execute_semantic_control
 from mindroom.desktop.media import MEDIA_UPLOAD_TIMEOUT_SECONDS, DesktopMediaError, upload_encrypted_media
 from mindroom.desktop.observations import DesktopObservations, ObservedRootRef, ResolvedBatchStep
-from mindroom.desktop.playwright_mcp import (
-    BrowserImage,
-    BrowserProvider,
-    PlaywrightActionOutcomeUnknownError,
-    PlaywrightBrowserError,
-    browser_action_requires_control,
-    browser_provider_capabilities,
-)
 from mindroom.desktop.protocol import (
     DESKTOP_APP_ACTIONS,
     DESKTOP_APP_STATE_FILTER_PARAMETERS,
@@ -744,10 +744,22 @@ class DesktopBridge:
                 self._stopped.set()
 
     def close(self) -> None:
-        """Close durable command storage and pinned folders after workers have stopped."""
-        self._journal.close()
-        if self.filesystem is not None:
-            self.filesystem.close()
+        """Close durable command storage, pinned folders, and provider AX enablements after workers stop."""
+        try:
+            if self.provider is not None:
+                close_provider = getattr(self.provider, "close", None)
+                if callable(close_provider):
+                    close_provider()
+                else:
+                    reset_ax = getattr(self.provider, "reset_ax_enablements", None)
+                    if callable(reset_ax):
+                        reset_ax()
+        finally:
+            try:
+                self._journal.close()
+            finally:
+                if self.filesystem is not None:
+                    self.filesystem.close()
 
     async def _process(
         self,
@@ -830,7 +842,7 @@ class DesktopBridge:
                 raise DesktopProtocolError(msg)
             batch_steps = self._observations.resolve_batch(command, validated_steps, controller_key=controller_key)
             pinned_window_id = self._observations.pinned_window_id(command.parameters.get("state_id"))
-            non_wait_steps = [step for step in batch_steps if step.action != "wait"]
+            non_wait_steps = [step for step in batch_steps if step.action not in {"wait", "wait_for"}]
             previous_fingerprint = (
                 self._observations.state_fingerprint(non_wait_steps[0].state_id) if len(non_wait_steps) == 1 else None
             )
@@ -1554,13 +1566,14 @@ class DesktopBridge:
                 controller_key,
                 app_id=app_id,
                 batch_steps=prepared.batch_steps,
+                mode=prepared.mode,
                 initial_pinned_window_id=prepared.pinned_window_id,
                 previous_fingerprint=prepared.previous_fingerprint,
             )
         state_id = required_str_parameter(parameters, "state_id")
         with self._agent_input():
             try:
-                if command.action in {"click_element", "set_value", "scroll_element", "perform_action"}:
+                if command.action in {"click_element", "set_value", "scroll_element", "perform_action", "select_text"}:
                     await execute_semantic_control(provider, command, app_id=app_id, state_id=state_id)
                 else:
                     await execute_fallback_control(
@@ -1631,6 +1644,7 @@ class DesktopBridge:
         *,
         app_id: str,
         batch_steps: tuple[ResolvedBatchStep, ...],
+        mode: DesktopObservationMode = "both",
         initial_pinned_window_id: int | None = None,
         previous_fingerprint: str | None = None,
     ) -> _Execution | DesktopResponse:
@@ -1670,6 +1684,9 @@ class DesktopBridge:
                         allow_window_fallback=step.allow_window_fallback,
                         prior_mutated=step.window_id in mutated_window_ids,
                         sleep=self.sleep,
+                        monotonic_clock=self.monotonic_clock,
+                        deadline_monotonic=self._poll_deadline_monotonic(command, mode=mode),
+                        pinned_window_id=follow_up_pinned_window_id,
                     )
                 except AccessibilityActionOutcomeUnknownError as exc:
                     self._observations.invalidate_diff_bases(app_id)
@@ -1710,10 +1727,10 @@ class DesktopBridge:
                         failed_step={"index": index, "action": step.action},
                     )
                 finally:
-                    if step.action != "wait":
+                    if step.action not in {"wait", "wait_for"}:
                         self._observations.invalidate_fingerprints(app_id)
                 completed_steps = index + 1
-                if step.action != "wait":
+                if step.action not in {"wait", "wait_for"}:
                     had_side_effect = True
                     mutated_window_ids.add(step.window_id)
                     follow_up_pinned_window_id = step.pinned_window_id

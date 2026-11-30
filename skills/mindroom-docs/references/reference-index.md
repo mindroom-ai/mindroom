@@ -56,6 +56,7 @@ Generated from `docs/` via `.github/scripts/generate_skill_references.py`.
 | Tools | Enable & Configure Tools | `tools/index.md` | `tools/index.md` | `page__tools__index.md` |
 | Tools | MCP Servers | `mcp.md` | `mcp/index.md` | `page__mcp__index.md` |
 | Tools | Dynamic Tools | `tools/dynamic-tools.md` | `tools/dynamic-tools/index.md` | `page__tools__dynamic-tools__index.md` |
+| Tools | Code Mode | `tools/code-mode.md` | `tools/code-mode/index.md` | `page__tools__code-mode__index.md` |
 | Tools | Minimal Agent Mode | `tools/agent-cli.md` | `tools/agent-cli/index.md` | `page__tools__agent-cli__index.md` |
 | Tools | Background Python Scripts | `tools/background-scripts.md` | `tools/background-scripts/index.md` | `page__tools__background-scripts__index.md` |
 | Tools | Workflows | `tools/workflows.md` | `tools/workflows/index.md` | `page__tools__workflows__index.md` |

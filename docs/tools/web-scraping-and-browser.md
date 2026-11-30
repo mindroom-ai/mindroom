@@ -342,17 +342,16 @@ Use it when you need remote navigation, screenshots, and page reads without the 
 Both can drive two targets:
 
 - `target="host"` (default) controls MindRoom's own Chromium on the MindRoom host, or in the agent's worker when `browser` is listed in `worker_tools`.
-- `target="desktop"` controls the user's own signed-in Chrome or Brave profile through the [Matrix Desktop Bridge](desktop.md), which owns extension installation, the local control lease, and the trust model.
+- `target="desktop"` controls the user's own signed-in Chromium-based browser (Chrome, Brave, Edge, Arc, Vivaldi, or Chromium) through the [Matrix Desktop Bridge](desktop.md), which owns extension installation, the local control lease, and the trust model.
 
 Call `browser_read(action="help")` or `browser_read(action="actions")` to list the actions and `act` request kinds.
 
 | Function | Action | Host | Desktop |
 | --- | --- | --- | --- |
 | `browser_read` | `status`, `profiles`, `tabs`, `snapshot`, `screenshot`, `console`, `help`, `actions` | Yes | Yes |
-| `browser_control` | `start`, `stop`, `open` | Yes | Yes |
-| `browser_control` | `focus`, `close`, `navigate`, `pdf`, `upload`, `dialog`, `act` | Yes | Profile / CDP |
+| `browser_control` | `start`, `stop`, `open`, `focus`, `close`, `navigate`, `pdf`, `upload`, `dialog`, `act` | Yes | Yes |
 
-`snapshot()` returns `ai` or `aria` format with element refs that later `act()` and `screenshot()` calls can use.
+On both targets, `snapshot()` returns `ai` or `aria` format with element refs that later `act()` and `screenshot()` calls can use, and `tabs()` returns stable `targetId` handles for tab-bound actions (`snapshot`, `screenshot`, `console`, `focus`, `close`, `navigate`, `pdf`, `upload`, `dialog`, `act`).
 `act()` takes `request.kind` set to `click`, `type`, `press`, `hover`, `drag`, `select`, `fill`, `resize`, `wait`, `evaluate`, `batch`, or `close`.
 `batch` runs up to 10 pre-validated steps (`click`, `fill`, `type`, `press`, `select`, `wait`, `hover`) in one tool call and stops on the first error with partial progress and a fresh snapshot.
 Pass `observation="snapshot"` on `act` or `navigate` (or inside `request` for `act`) to settle the page and receive `snapshot`, `refCount`, `url`, and `title` in the same tool response.
@@ -360,7 +359,7 @@ When a ref-based `act` fails because a ref is stale, missing, or detached, MindR
 Form interactions automatically handle controlled inputs, `contenteditable` editors, visually hidden checkboxes and radios, and open `<select>` menus.
 A host-target call that has not finished after 120 seconds fails with an error and the reply continues, but work it already sent to the page, such as a running script or a pending upload, may keep going.
 After such a failure, check the tab with `tabs()`: close it with `close()` if it is marked unresponsive, and otherwise take a new `snapshot()` before acting on it again.
-In desktop extension mode without stable targeting, only `browser_read` actions and `start`, `stop`, and `open` are supported, and `targetId` and host-only options such as `profile`, snapshot format hints, `inputRef`, and `timeoutMs` are rejected.
+The desktop target supports stable `targetId` targeting and all `browser_read` and `browser_control` actions across extension, managed-profile, and CDP modes (while rejecting host-only options such as `profile`, `inputRef`, and `timeoutMs`).
 Desktop-target calls always run in the primary process, so routing `browser` to a worker isolates only host-target calls.
 To show the worker browser to the user, see [Agent Chat UI Actions](chat-ui.md#show-the-worker-browser).
 

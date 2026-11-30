@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import nio
 import pytest
@@ -57,7 +58,14 @@ from mindroom.reactive_triggers.service import (
     ReactiveTriggerService,
 )
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
-from tests.conftest import bind_runtime_paths, orchestrator_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.conftest import (
+    SETTLE_TIMEOUT_SECONDS,
+    bind_runtime_paths,
+    loop_runs_while_blocked,
+    orchestrator_runtime_paths,
+    runtime_paths_for,
+    test_runtime_paths,
+)
 from tests.matrix_state_helpers import save_matrix_state
 
 if TYPE_CHECKING:
@@ -489,12 +497,12 @@ async def test_thread_tag_live_observer_transitions_edits_and_rearming(tmp_path:
     )
 
     # Non-tag events and unrelated tags/threads are ignored
-    service.observe_state_event(_ROOM_A, {"type": "m.room.topic", "state_key": "", "content": {}})
-    service.observe_state_event(_ROOM_A, _tag_state_source(tag="other", event_id="$other_1"))
+    await service.observe_state_event(_ROOM_A, {"type": "m.room.topic", "state_key": "", "content": {}})
+    await service.observe_state_event(_ROOM_A, _tag_state_source(tag="other", event_id="$other_1"))
     assert store.list_due_firings() == []
 
     # 1. absent -> present fires tr_added_repeat, does NOT fire tr_removed_repeat (already present)
-    service.observe_state_event(_ROOM_A, _tag_state_source(present=True, event_id="$tag_add_1"))
+    await service.observe_state_event(_ROOM_A, _tag_state_source(present=True, event_id="$tag_add_1"))
     due = store.list_due_firings()
     assert len(due) == 1
     assert due[0].trigger_id == "tr_added_repeat"
@@ -504,7 +512,7 @@ async def test_thread_tag_live_observer_transitions_edits_and_rearming(tmp_path:
     assert store.get_thread_checkpoint("tr_added_repeat").tag_present is True  # type: ignore[union-attr]
 
     # 2. Editing an already-present tag (present -> present) does NOT refire
-    service.observe_state_event(_ROOM_A, _tag_state_source(present=True, event_id="$tag_edit_2", note="updated"))
+    await service.observe_state_event(_ROOM_A, _tag_state_source(present=True, event_id="$tag_edit_2", note="updated"))
     due = store.list_due_firings()
     assert len(due) == 1
     cp = store.get_thread_checkpoint("tr_added_repeat")
@@ -513,7 +521,7 @@ async def test_thread_tag_live_observer_transitions_edits_and_rearming(tmp_path:
     assert cp.state_event_id == "$tag_edit_2"
 
     # 3. Removal (present -> absent) re-arms tr_added_repeat and fires tr_removed_repeat
-    service.observe_state_event(_ROOM_A, _tag_state_source(present=False, event_id="$tag_rem_3"))
+    await service.observe_state_event(_ROOM_A, _tag_state_source(present=False, event_id="$tag_rem_3"))
     due = store.list_due_firings()
     assert len(due) == 2
     assert due[1].trigger_id == "tr_removed_repeat"
@@ -523,16 +531,58 @@ async def test_thread_tag_live_observer_transitions_edits_and_rearming(tmp_path:
     assert store.get_thread_checkpoint("tr_removed_repeat").tag_present is False  # type: ignore[union-attr]
 
     # 4. Repeated absent (absent -> absent) does NOT refire
-    service.observe_state_event(_ROOM_A, _tag_state_source(present=False, event_id="$tag_rem_4"))
+    await service.observe_state_event(_ROOM_A, _tag_state_source(present=False, event_id="$tag_rem_4"))
     assert len(store.list_due_firings()) == 2
 
     # 5. Re-addition fires tr_added_repeat a second time and re-arms tr_removed_repeat
-    service.observe_state_event(_ROOM_A, _tag_state_source(present=True, event_id="$tag_add_5"))
+    await service.observe_state_event(_ROOM_A, _tag_state_source(present=True, event_id="$tag_add_5"))
     due = store.list_due_firings()
     assert len(due) == 3
     assert due[2].trigger_id == "tr_added_repeat"
     assert due[2].dedupe_key == "$tag_add_5"
     assert store.get_thread_checkpoint("tr_removed_repeat").tag_present is True  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+async def test_thread_tag_dedupes_successful_deliveries_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Duplicate bot deliveries share one successful lookup; no-ID and failed observations aren't cached."""
+    config, runtime_paths = _make_config(tmp_path)
+    store = ReactiveTriggerStore(runtime_paths)
+    service = ReactiveTriggerService(
+        runtime_paths=runtime_paths,
+        config_provider=lambda: config,
+        bots=dict,
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    store.create_trigger(_thread_tag_rule())
+    loop = asyncio.get_running_loop()
+    list_triggers = store.list_triggers
+
+    def _lookup(**filters: object) -> list[ReactiveTriggerRecord]:
+        assert loop_runs_while_blocked(loop)
+        return list_triggers(**filters)
+
+    lookup = Mock(side_effect=_lookup)
+    monkeypatch.setattr(store, "list_triggers", lookup)
+    absent = _tag_state_source(present=False)
+    await asyncio.gather(service.observe_state_event(_ROOM_A, absent), service.observe_state_event(_ROOM_A, absent))
+    await service.observe_state_event(_ROOM_A, absent)
+    assert lookup.call_count == 1
+
+    del absent["event_id"]
+    await asyncio.gather(service.observe_state_event(_ROOM_A, absent), service.observe_state_event(_ROOM_A, absent))
+    assert lookup.call_count == 3
+
+    present = _tag_state_source(event_id="$retry_add")
+    lookup.side_effect = sqlite3.OperationalError("database is locked")
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        await service.observe_state_event(_ROOM_A, present)
+    lookup.side_effect = _lookup
+    await service.observe_state_event(_ROOM_A, present)
+    await service.observe_state_event(_ROOM_A, present)
+    assert lookup.call_count == 5
+    assert [f.dedupe_key for f in store.list_due_firings()] == ["$retry_add"]
 
 
 @pytest.mark.asyncio
@@ -551,7 +601,7 @@ async def test_thread_tag_missing_checkpoint_initializes_without_firing(tmp_path
     store.create_trigger(_thread_tag_rule("tr_no_cp", transition="added"))
     assert store.get_thread_checkpoint("tr_no_cp") is None
 
-    service.observe_state_event(_ROOM_A, _tag_state_source(present=True, event_id="$ev_1"))
+    await service.observe_state_event(_ROOM_A, _tag_state_source(present=True, event_id="$ev_1"))
     assert store.list_due_firings() == []
     cp = store.get_thread_checkpoint("tr_no_cp")
     assert cp is not None
@@ -578,7 +628,10 @@ async def test_restore_room_skips_state_read_when_no_enabled_thread_tag_rules(tm
 
 
 @pytest.mark.asyncio
-async def test_restore_room_reconciles_offline_transition_once_and_skips_already_present(tmp_path: Path) -> None:
+async def test_restore_room_reconciles_offline_transition_once_and_skips_already_present(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """restore_room catches offline transitions once and never fires for already-present tags."""
     config, runtime_paths = _make_config(tmp_path)
     store = ReactiveTriggerStore(runtime_paths)
@@ -617,6 +670,14 @@ async def test_restore_room_reconciles_offline_transition_once_and_skips_already
         initial_checkpoint=ThreadCheckpoint(tag_present=True, state_event_id="$already_1", updated_at=time.time()),
     )
 
+    loop = asyncio.get_running_loop()
+    read_checkpoint = store.get_thread_checkpoint
+
+    def _read_checkpoint(trigger_id: str) -> ThreadCheckpoint | None:
+        assert loop_runs_while_blocked(loop)
+        return read_checkpoint(trigger_id)
+
+    monkeypatch.setattr(store, "get_thread_checkpoint", _read_checkpoint)
     await service.restore_room(bot, _ROOM_A)
     due = store.list_due_firings()
     assert len(due) == 1
@@ -629,8 +690,11 @@ async def test_restore_room_reconciles_offline_transition_once_and_skips_already
 
 
 @pytest.mark.asyncio
-async def test_restore_room_live_event_during_restore_wins_over_stale_snapshot(tmp_path: Path) -> None:
-    """A live tag event arriving while room_get_state is in flight is not overwritten by the stale snapshot."""
+async def test_restore_room_live_event_during_restore_wins_over_stale_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Overlapping live add/remove observations win in order over an in-flight stale snapshot."""
     config, runtime_paths = _make_config(tmp_path)
     store = ReactiveTriggerStore(runtime_paths)
     bot = _make_fake_bot()
@@ -664,12 +728,29 @@ async def test_restore_room_live_event_during_restore_wins_over_stale_snapshot(t
     restore_task = asyncio.create_task(service.restore_room(bot, _ROOM_A))
     await in_state_read.wait()
 
-    # Live events arrive while restore is in flight: added then removed
-    service.observe_state_event(_ROOM_A, _tag_state_source(present=True, event_id="$live_1"))
-    service.observe_state_event(_ROOM_A, _tag_state_source(present=False, event_id="$live_2"))
+    loop = asyncio.get_running_loop()
+    add_in_progress = asyncio.Event()
+    finish_add = threading.Event()
+    update_checkpoint = store.update_thread_checkpoint_and_enqueue
 
+    def _update_checkpoint(trigger_id: str, **kwargs: object) -> bool:
+        if kwargs["state_event_id"] == "$live_1":
+            assert loop_runs_while_blocked(loop)
+            loop.call_soon_threadsafe(add_in_progress.set)
+            assert finish_add.wait(SETTLE_TIMEOUT_SECONDS)
+        return update_checkpoint(trigger_id, **kwargs)
+
+    monkeypatch.setattr(store, "update_thread_checkpoint_and_enqueue", _update_checkpoint)
+    add = asyncio.create_task(service.observe_state_event(_ROOM_A, _tag_state_source(event_id="$live_1")))
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await add_in_progress.wait()
+    remove = asyncio.create_task(
+        service.observe_state_event(_ROOM_A, _tag_state_source(present=False, event_id="$live_2")),
+    )
     release_state_read.set()
-    await restore_task
+    await asyncio.sleep(0)  # Give the removal and the stale snapshot a turn while the addition is blocked.
+    finish_add.set()
+    await asyncio.gather(add, remove, restore_task)
 
     # Checkpoint reflects the live removal (False), NOT the stale snapshot (True), and only $live_1 fired
     cp = store.get_thread_checkpoint("tr_race")
@@ -1233,8 +1314,9 @@ async def test_orchestrator_bot_and_external_trigger_runtime_wiring(tmp_path: Pa
     event = nio.Event.parse_event(source)
     event.decrypted = False
     room = nio.MatrixRoom(_ROOM_A, "@mindroom_router:localhost")
+    fake_bot.orchestrator.reactive_triggers.observe_state_event = AsyncMock()
     await AgentBot._on_room_state_event(fake_bot, room, event)
-    fake_bot.orchestrator.reactive_triggers.observe_state_event.assert_called_once_with(_ROOM_A, source)
+    fake_bot.orchestrator.reactive_triggers.observe_state_event.assert_awaited_once_with(_ROOM_A, source)
 
     fake_bot.orchestrator.reactive_triggers.observe_state_event.side_effect = RuntimeError("boom")
     await AgentBot._on_room_state_event(fake_bot, room, event)
@@ -1735,7 +1817,7 @@ async def test_cross_room_thread_tag_skipped_when_owner_leaves_watched_room(tmp_
         memberships=AgentReplyMembershipIndex(),
         store=store,
     )
-    service.observe_state_event(_ROOM_A, _tag_state_source(present=True, event_id="$res-1"))
+    await service.observe_state_event(_ROOM_A, _tag_state_source(present=True, event_id="$res-1"))
     assert len(store.list_due_firings()) == 1
 
     async def _room_get_state(room_id: str) -> nio.RoomGetStateResponse:
@@ -1850,7 +1932,7 @@ async def test_disabled_thread_tag_rule_ignored_during_live_observation(tmp_path
     )
 
     # 1. Thread resolved -> enqueued & claimed (once=True auto-disables rule with tag_present=True)
-    service.observe_state_event(_ROOM_A, _tag_state_source(present=True, event_id="$res-first"))
+    await service.observe_state_event(_ROOM_A, _tag_state_source(present=True, event_id="$res-first"))
     assert store.claim_firing(1, now=time.time()) == "claimed"
     assert store.mark_delivered(1, "$sent-first") is True
     disabled = store.get_trigger("tr_once_rearm")
@@ -1859,7 +1941,7 @@ async def test_disabled_thread_tag_rule_ignored_during_live_observation(tmp_path
     assert disabled.disabled_reason == "once_consumed"
 
     # 2. Tag changes while rule is disabled -> neither enqueues nor mutates checkpoint
-    service.observe_state_event(_ROOM_A, _tag_state_source(present=False, event_id="$reopen-while-disabled"))
+    await service.observe_state_event(_ROOM_A, _tag_state_source(present=False, event_id="$reopen-while-disabled"))
     cp = store.get_thread_checkpoint("tr_once_rearm")
     assert cp is not None
     assert cp.tag_present is True
@@ -1890,7 +1972,7 @@ async def test_thread_tag_live_observation_delivers_when_owner_absent_from_lazy_
         store=store,
     )
 
-    service.observe_state_event(_ROOM_A, _tag_state_source(present=True, event_id="$lazy-resolve-1"))
+    await service.observe_state_event(_ROOM_A, _tag_state_source(present=True, event_id="$lazy-resolve-1"))
     assert len(store.list_due_firings()) == 1
 
     send_mock = AsyncMock(return_value=SimpleNamespace(event_id="$delivered-lazy-1"))
@@ -2381,7 +2463,7 @@ async def test_cross_room_source_responder_auth_revocation_skips_room_message_an
         memberships=AgentReplyMembershipIndex(),
         store=store,
     )
-    service.observe_state_event(_ROOM_A, _tag_state_source(present=True, event_id="$tag-revoked"))
+    await service.observe_state_event(_ROOM_A, _tag_state_source(present=True, event_id="$tag-revoked"))
     assert len(store.list_due_firings()) == 2
 
     triage_mock = AsyncMock(return_value=TriageOutcome(act=True, reason="urgent"))
@@ -2445,7 +2527,7 @@ async def test_cross_room_source_responder_pending_membership_retries_before_tri
         memberships=AgentReplyMembershipIndex(),
         store=store,
     )
-    service.observe_state_event(_ROOM_A, _tag_state_source(present=True, event_id="$tag-pending"))
+    await service.observe_state_event(_ROOM_A, _tag_state_source(present=True, event_id="$tag-pending"))
 
     send_mock = AsyncMock()
     with patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send_mock):

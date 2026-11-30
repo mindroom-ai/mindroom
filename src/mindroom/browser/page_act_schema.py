@@ -12,12 +12,14 @@ from mindroom.browser.page_snapshot import (
     capture_snapshot,
     clean_str,
     is_playwright_error,
-    resolve_selector,
+    resolve_ref,
     within_seconds,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+
+    from mindroom.browser.cdp_targeting import ResolvedRef
 
 ACT_REQUEST_KINDS = (
     "click",
@@ -45,6 +47,13 @@ _DETACHED_REF_ERROR_MARKERS = (
     "no node found for selector",
     "failed to find element matching selector",
     "element is not attached",
+    "no node with given id",
+    "could not find node with given id",
+)
+_CDP_DETACHED_RUNTIME_MARKERS = (
+    "element is not attached to the dom",
+    "is no longer attached",
+    "could not resolve dom node",
 )
 _WAITING_FOR_TARGET_MARKERS = ("waiting for locator", "waiting for selector")
 _RESOLVED_ELEMENT_MARKERS = (
@@ -127,10 +136,12 @@ def resolve_act_options(
 
 
 def is_stale_ref_error(exc: BaseException) -> bool:
-    """Return whether ``exc`` is a Playwright detached or unresolved missing-element error."""
+    """Return whether ``exc`` is a Playwright/CDP detached or unresolved missing-element error."""
+    lower = str(exc).lower()
+    if isinstance(exc, RuntimeError):
+        return any(marker in lower for marker in _CDP_DETACHED_RUNTIME_MARKERS)
     if not is_playwright_error(exc):
         return False
-    lower = str(exc).lower()
     if any(marker in lower for marker in _DETACHED_REF_ERROR_MARKERS):
         return True
     return any(marker in lower for marker in _WAITING_FOR_TARGET_MARKERS) and not any(
@@ -183,16 +194,31 @@ def step_raw_refs(request: Mapping[str, Any]) -> list[str]:
 
 
 def first_missing_snapshot_ref(tab: BrowserTabState, request: Mapping[str, Any]) -> str | None:
-    """Return the first ``e<N>`` snapshot ref in ``request`` (or any batch step) absent from ``tab.refs``."""
+    """Return the first ``e<N>`` snapshot ref in ``request`` (or any batch step) absent from ``tab``."""
     if clean_str(request.get("kind")) == "batch" and isinstance(steps := request.get("steps"), list):
         for step in steps:
             if isinstance(step, dict) and (missing := first_missing_snapshot_ref(tab, step)) is not None:
                 return missing
         return None
     for ref in step_raw_refs(request):
-        if _SNAPSHOT_REF_RE.fullmatch(ref) and ref not in tab.refs:
+        if _SNAPSHOT_REF_RE.fullmatch(ref) and ref not in tab.refs and ref not in tab.ref_targets:
             return ref
     return None
+
+
+def _require_targetable_ref(
+    tab: BrowserTabState,
+    raw_ref: str | None,
+    *,
+    missing_message: str,
+) -> ResolvedRef:
+    target = resolve_ref(tab, raw_ref)
+    if target is None:
+        raise ValueError(missing_message)
+    if not target.is_targetable:
+        msg = f"ref {target.ref or raw_ref!r} is not targetable (missing DOM node and CSS selector)"
+        raise ValueError(msg)
+    return target
 
 
 def _validate_batch_steps(tab: BrowserTabState, request: Mapping[str, Any]) -> None:
@@ -225,11 +251,18 @@ def _validate_fill_fields(tab: BrowserTabState, fields: object) -> None:
     if not isinstance(fields, list) or not fields:
         msg = "fill requires request.fields"
         raise ValueError(msg)
-    has_valid = any(
-        isinstance(item, dict)
-        and resolve_selector(tab, clean_str(item.get("ref")) or clean_str(item.get("selector"))) is not None
-        for item in fields
-    )
+    has_valid = False
+    for item in fields:
+        if not isinstance(item, dict):
+            continue
+        raw_target = clean_str(item.get("ref")) or clean_str(item.get("selector"))
+        target = resolve_ref(tab, raw_target)
+        if target is None:
+            continue
+        if not target.is_targetable:
+            msg = f"ref {target.ref or raw_target!r} is not targetable (missing DOM node and CSS selector)"
+            raise ValueError(msg)
+        has_valid = True
     if not has_valid:
         msg = "fill requires at least one field with a valid ref or selector"
         raise ValueError(msg)
@@ -268,25 +301,32 @@ def validate_act_request(  # noqa: C901, PLR0912
             raise ValueError(msg)
         _validate_batch_steps(tab, request)
     elif kind in {"click", "type", "hover"}:
-        if resolve_selector(tab, clean_str(request.get("ref"))) is None:
-            msg = f"{kind} requires request.ref"
-            raise ValueError(msg)
+        _require_targetable_ref(tab, clean_str(request.get("ref")), missing_message=f"{kind} requires request.ref")
     elif kind == "press":
         if clean_str(request.get("key")) is None:
             msg = "press requires request.key"
             raise ValueError(msg)
     elif kind == "drag":
-        if (
-            resolve_selector(tab, clean_str(request.get("startRef"))) is None
-            or resolve_selector(tab, clean_str(request.get("endRef"))) is None
-        ):
-            msg = "drag requires request.startRef and request.endRef"
-            raise ValueError(msg)
+        _require_targetable_ref(
+            tab,
+            clean_str(request.get("startRef")),
+            missing_message="drag requires request.startRef and request.endRef",
+        )
+        _require_targetable_ref(
+            tab,
+            clean_str(request.get("endRef")),
+            missing_message="drag requires request.startRef and request.endRef",
+        )
     elif kind == "select":
         values = request.get("values")
-        if resolve_selector(tab, clean_str(request.get("ref"))) is None or not isinstance(values, list) or not values:
+        if not isinstance(values, list) or not values:
             msg = "select requires request.ref and request.values"
             raise ValueError(msg)
+        _require_targetable_ref(
+            tab,
+            clean_str(request.get("ref")),
+            missing_message="select requires request.ref and request.values",
+        )
     elif kind == "fill":
         _validate_fill_fields(tab, request.get("fields"))
     elif kind == "resize":
@@ -295,6 +335,8 @@ def validate_act_request(  # noqa: C901, PLR0912
         if clean_str(request.get("fn")) is None:
             msg = "evaluate requires request.fn"
             raise ValueError(msg)
+        if (raw_ref := clean_str(request.get("ref"))) is not None:
+            _require_targetable_ref(tab, raw_ref, missing_message="evaluate requires a valid request.ref")
     elif kind not in {"wait", "close"}:
         msg = f"Unsupported act kind: {kind}"
         raise ValueError(msg)

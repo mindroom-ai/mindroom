@@ -9,14 +9,20 @@ import re
 import shutil
 import stat
 import subprocess
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 
+from mindroom.callbacks import script as callback_script
+from mindroom.callbacks.script import prune_orphaned_callback_scripts
 from mindroom.config.main import Config
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
+from mindroom.custom_tools import callback_manager
 from mindroom.custom_tools.callback_manager import CallbackManagerTools
 from mindroom.external_triggers.store import ExternalTriggerStore
 from mindroom.message_target import MessageTarget
@@ -46,7 +52,7 @@ def _runtime_paths(tmp_path: Path, process_env: dict[str, str] | None = None) ->
     )
 
 
-def _config(*, enabled: bool = True) -> Config:
+def _config(*, enabled: bool = True, callback_ttl_seconds: int = 86400) -> Config:
     return Config.model_validate(
         {
             "models": {"default": {"provider": "openai", "id": "gpt-6-astra"}},
@@ -59,7 +65,7 @@ def _config(*, enabled: bool = True) -> Config:
                 },
             },
             "rooms": {"lobby": {"display_name": "Lobby"}},
-            "triggers": {"enabled": enabled},
+            "triggers": {"enabled": enabled, "callback_ttl_seconds": callback_ttl_seconds},
             "administrators": ["@owner:example.org"],
         },
     )
@@ -88,8 +94,9 @@ def _payload(raw: str) -> dict[str, Any]:
 
 
 def test_mint_callback_writes_one_bound_script(tmp_path: Path) -> None:
-    """Minting returns one script bound to the live conversation."""
-    with tool_runtime_context(_context(tmp_path)):
+    """Minting returns one script bound to the live conversation and current callback policy."""
+    context = replace(_context(tmp_path), config_provider=lambda: _config(callback_ttl_seconds=90))
+    with tool_runtime_context(context):
         payload = _payload(CallbackManagerTools().mint_callback("issue-042 implementer"))
 
     assert payload["status"] == "ok"
@@ -112,6 +119,8 @@ def test_mint_callback_writes_one_bound_script(tmp_path: Path) -> None:
     assert record.description == "issue-042 implementer"
     assert record.auth == "capability"
     assert record.delivery_mode == "single_use"
+    assert record.expires_at == record.created_at + 90
+    assert payload["expires_at"] == record.expires_at
     assert record.allowed_kinds == ("mindroom.callback.completed",)
 
     script_text = script_path.read_text(encoding="utf-8")
@@ -366,6 +375,95 @@ def test_a_worker_shell_with_an_unconfigured_backend_mints_nothing(tmp_path: Pat
     assert "MINDROOM_DOCKER_WORKER_IMAGE" in payload["message"]
     assert ExternalTriggerStore(_runtime_paths(tmp_path)).list_records() == []
     assert not (_workspace(tmp_path) / ".mindroom" / "callbacks").exists()
+
+
+def test_mint_prunes_only_matching_regular_orphan_scripts(tmp_path: Path) -> None:
+    """Keep live scripts, other names, symlinks, and directories when minting another callback."""
+    with tool_runtime_context(_context(tmp_path)):
+        manager = CallbackManagerTools()
+        live_script = Path(_payload(manager.mint_callback("first task"))["script_path"])
+        directory = live_script.parent
+        orphan = directory / "callback_0123456789abcdef.sh"
+        unrelated = directory / "callback_notes.sh"
+        symlink = directory / "callback_1111111111111111.sh"
+        subdir = directory / "callback_2222222222222222.sh"
+        orphan.touch()
+        unrelated.touch()
+        symlink.symlink_to(unrelated)
+        subdir.mkdir()
+        new_script = Path(_payload(manager.mint_callback("second task"))["script_path"])
+
+    assert not orphan.exists()
+    assert live_script.is_file()
+    assert new_script.is_file()
+    assert unrelated.is_file()
+    assert symlink.is_symlink()
+    assert subdir.is_dir()
+
+
+def test_pruning_lists_candidates_before_reading_live_ids(tmp_path: Path) -> None:
+    """A file created after the live-ID snapshot can't enter the deletion candidates."""
+    (tmp_path / "callback_1111111111111111.sh").touch()
+    concurrent_script = tmp_path / "callback_2222222222222222.sh"
+
+    def live_ids() -> set[str]:
+        concurrent_script.touch()
+        return set()
+
+    assert prune_orphaned_callback_scripts(tmp_path, Path(), live_callback_ids=live_ids) == 1
+    assert concurrent_script.is_file()
+
+
+def test_pruning_caps_examined_entries_before_filtering(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Even non-matching filenames count toward the scan limit."""
+    within_limit = tmp_path / "callback_1111111111111111.sh"
+    beyond_limit = tmp_path / "callback_2222222222222222.sh"
+    names = ("notes.txt", within_limit.name, "scratch.txt", beyond_limit.name)
+    for name in names:
+        (tmp_path / name).touch()
+    entries = (SimpleNamespace(name=name) for name in names)
+
+    monkeypatch.setattr(callback_script, "_MAX_SCANNED_CALLBACK_ENTRIES", 3)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", lambda _fd: nullcontext(entries))
+        assert prune_orphaned_callback_scripts(tmp_path, Path(), live_callback_ids=set) == 1
+
+    assert next(entries).name == beyond_limit.name
+    assert beyond_limit.is_file()
+
+
+def test_pruning_continues_after_an_orphan_cannot_be_removed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unlink error on one orphan does not prevent removing another."""
+    (tmp_path / "callback_1111111111111111.sh").touch()
+    (tmp_path / "callback_2222222222222222.sh").touch()
+    original_unlink = os.unlink
+    failed: list[str] = []
+
+    def deny_first_unlink(name: str, *, dir_fd: int) -> None:
+        if not failed:
+            failed.append(name)
+            msg = "cannot remove this entry"
+            raise PermissionError(msg)
+        original_unlink(name, dir_fd=dir_fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", deny_first_unlink)
+        assert prune_orphaned_callback_scripts(tmp_path, Path(), live_callback_ids=set) == 1
+    assert [path.name for path in tmp_path.iterdir()] == failed
+
+
+def test_cleanup_error_does_not_roll_back_mint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Once the script is published, cleanup is only best effort."""
+    prune = Mock(side_effect=PermissionError("cleanup unavailable"))
+    monkeypatch.setattr(callback_manager, "prune_orphaned_callback_scripts", prune)
+    with tool_runtime_context(_context(tmp_path)):
+        payload = _payload(CallbackManagerTools().mint_callback("background task"))
+
+    prune.assert_called_once()
+    assert payload["status"] == "ok"
+    script = Path(payload["script_path"])
+    assert script.is_file()
+    assert ExternalTriggerStore(_runtime_paths(tmp_path)).get_record(script.stem) is not None
 
 
 def test_script_failure_rolls_back_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

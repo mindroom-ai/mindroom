@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal
 
+from mindroom.ai_run_metadata import prior_usage_by_run
+from mindroom.constants import LEGACY_COST_ID
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.hooks import after_delegation
@@ -36,14 +39,19 @@ from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_jobs.runtime import TERMINAL_STATUSES, get_background_runtime
+from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.delegation.cost import DirectChildRun
     from mindroom.event_journal import ApprovalContinuation
-    from mindroom.llm.runs import AnyRunRecord
+    from mindroom.llm.runs import AnyRunRecord, ToolExecution
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+
+
+type ChildToolEvidence = dict[str, list[ToolExecution]]
 
 
 async def load_settled_subagent(
@@ -101,38 +109,66 @@ def _job_still_runs(child: DelegationChild, runtime_paths: RuntimePaths) -> bool
     )
 
 
-def _child_storage(child: DelegationChild, config: Config, paths: RuntimePaths) -> ConversationStore:
-    """Open the child's agent-scope storage, frozen at delegation; ``config`` already carries the child's bindings."""
+def _child_storage(config: Config, paths: RuntimePaths, identity: ToolExecutionIdentity) -> ConversationStore:
+    """Open the retained agent storage without resolving any execution grants."""
     return create_scope_session_storage(
-        scope=child_scope(child),
+        scope=HistoryScope(kind="agent", scope_id=identity.agent_name),
         config=config,
         runtime_paths=paths,
-        execution_identity=child_execution_identity(child),
+        execution_identity=identity,
     )
 
 
+def _with_child_evidence(
+    storage: ConversationStore,
+    run: RunRecord,
+    session_id: str,
+    tools: ChildToolEvidence,
+) -> RunRecord:
+    """Keep predecessor tools in their own run, even when providers repeat a call ID."""
+    tools[run.run_id] = run.tools or []
+    prior = tuple(key for key in prior_usage_by_run(run.metadata) if key != LEGACY_COST_ID)
+    for run_id in prior:
+        if (
+            run_id not in tools
+            and (earlier := storage.get_run(run_id)) is not None
+            and earlier.session_id == session_id
+        ):
+            tools[run_id] = earlier.tools or []
+    calls = storage.run_provider_calls(session_id, prior, include_members=False) if prior else ()
+    return replace(run, provider_calls=[*calls, *run.provider_calls]) if calls else run
+
+
 async def read_child_run(
-    child: DelegationChild,
+    child: DelegationChild | DirectChildRun,
     config: Config,
     paths: RuntimePaths,
+    *,
+    tool_evidence: ChildToolEvidence | None = None,
 ) -> RunRecord | None:
-    """Read one exact run from the frozen child storage and validate its requester."""
-    config = delegation_storage_config(config, child.storage_bindings)
+    """Read one exact child run, optionally collecting tool evidence by originating run id."""
+    if isinstance(child, DelegationChild):
+        identity, bindings, run_id = child_execution_identity(child), child.storage_bindings, child.run_id
+    else:
+        identity = parse_tool_execution_identity_payload(child["execution_identity"])
+        bindings, run_id = child["storage_bindings"], child["run_id"]
+    session_id = identity.session_id
+    if session_id is None:
+        msg = "Delegation execution identity has no session"
+        raise RuntimeError(msg)
+    storage = partial(_child_storage, delegation_storage_config(config, bindings), paths, identity)
 
     def read(storage: ConversationStore) -> RunRecord | None:
         # Each turn owns its exact run even after later follow-ups reuse the session.
-        response = storage.get_run(child.run_id)
-        return response if isinstance(response, RunRecord) else None
+        response = storage.get_run(run_id)
+        if not isinstance(response, RunRecord):
+            return None
+        if not response.run_id or response.session_id != session_id or response.user_id != identity.requester_id:
+            msg = "Delegation session contains an outcome outside its requester identity"
+            raise RuntimeError(msg)
+        return response if tool_evidence is None else _with_child_evidence(storage, response, session_id, tool_evidence)
 
-    response = await run_session_storage_operation(partial(_child_storage, child, config, paths), read)
-    if response is not None and (
-        not response.run_id
-        or response.session_id != child.session_id
-        or response.user_id != child_execution_identity(child).requester_id
-    ):
-        msg = "Delegation session contains an outcome outside its requester identity"
-        raise RuntimeError(msg)
-    return response
+    return await run_session_storage_operation(storage, read)
 
 
 async def paused_for_approval(child: DelegationChild, config: Config, paths: RuntimePaths) -> RunRecord | None:
@@ -240,7 +276,10 @@ async def interrupt_child(
 
         # The save runs in the parent's context; the child's run keeps its own stored cost, not the parent's.
         with receiving_subagent_cost(SubagentCost()):
-            await run_session_storage_operation(partial(_child_storage, child, config, runtime_paths), persist)
+            await run_session_storage_operation(
+                partial(_child_storage, config, runtime_paths, child_execution_identity(child)),
+                persist,
+            )
     if response is not None:
         # What the cut-short turn spent stands as its cost, which the turn that receives its job's result adds.
         price_child(child, response, child_own_usage(response, config)[1])

@@ -41,12 +41,11 @@ from mindroom.tool_system.runtime_context import DetachedToolRuntime, tool_execu
 from mindroom.tool_system.worker_routing import durable_conversation_scope, serialize_tool_execution_identity
 from mindroom.workflow_runs.agent_nodes import AgentRuntime
 from mindroom.workflow_runs.engine import WorkflowEngine
-from mindroom.workflow_runs.limits import run_usage
+from mindroom.workflow_runs.limits import run_usage, validate_max_cost_usd
 from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowRunState
 from mindroom.workflow_runs.start import (
     reserve_workflow,
     validate_max_concurrent,
-    validate_max_cost_usd,
     workflow_limits,
 )
 from mindroom.workflow_runs.store import (

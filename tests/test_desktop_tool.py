@@ -868,7 +868,7 @@ def test_desktop_exposes_folder_actions_and_separate_run_desktop_shell_tool() ->
     assert (control_fn.offer_background_after, control_fn.offer_output_path) == (False, False)
     assert read_fn.parameters["required"] == ["action"]
     assert control_fn.parameters["required"] == ["action", "app"]
-    assert (len(properties), len(control_properties)) == (18, 22)
+    assert (len(properties), len(control_properties)) == (18, 27)
     assert "wait_for" in properties["action"]["enum"]
     assert (
         properties["text"]["type"],

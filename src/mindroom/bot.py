@@ -1364,7 +1364,7 @@ class AgentBot:
         except Exception:
             self.logger.exception("thread_snooze_observe_failed", room_id=room.room_id)
         try:
-            self.orchestrator.reactive_triggers.observe_state_event(room.room_id, event.source)
+            await self.orchestrator.reactive_triggers.observe_state_event(room.room_id, event.source)
         except Exception:
             self.logger.exception("reactive_triggers_observe_failed", room_id=room.room_id)
 
