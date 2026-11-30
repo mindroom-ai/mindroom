@@ -2046,6 +2046,9 @@ class FailingRecursiveRelations(FakeClient):
 
     answered: int = 1
     recursive_requests: int = 0
+    relation_error: nio.responses.RoomEventRelationsError = field(
+        default_factory=lambda: nio.responses.RoomEventRelationsError("the homeserver could not answer", "M_UNKNOWN"),
+    )
 
     async def room_get_event_relations(
         self,
@@ -2061,8 +2064,7 @@ class FailingRecursiveRelations(FakeClient):
         if recurse:
             self.recursive_requests += 1
             if self.recursive_requests > self.answered:
-                msg = "M_UNKNOWN: the homeserver could not answer"
-                raise nio.RemoteProtocolError(msg)
+                raise nio.RemoteProtocolError(str(self.relation_error))
         async for event in super().room_get_event_relations(
             room_id=room_id,
             event_id=event_id,
@@ -3382,6 +3384,86 @@ class TestEncryptedRelations:
 
         assert await bodies(alice, "$root") == ["a reply"]
         assert not await alice.conversation_is_complete(room_id=ROOM, thread_id="$root")
+
+    @pytest.mark.parametrize("errcode", ["M_NOT_FOUND", "M_FORBIDDEN"])
+    async def test_hidden_thread_relations_keep_live_replies(self, alice: PrincipalStore, errcode: str) -> None:
+        """A refusal of both the root and its relations still lets a live reply through."""
+        await admit_all(alice, [raw("$reply", "a live reply", ts=2_000, thread_id="$root")])
+        client = FailingRecursiveRelations(
+            hidden_events={"$root": errcode},
+            answered=0,
+            relation_error=nio.responses.RoomEventRelationsError("Thread root is not visible", errcode),
+        )
+        hydration = hydrator(alice, client)
+        reader = ConversationReader(store=alice, hydrator=hydration)
+
+        await hydration.ensure_hydrated(room_id=ROOM, thread_id="$root")
+        page = await reader.read_strict(room_id=ROOM, thread_id="$root", limit=10)
+
+        assert [message.content["body"] for message in page.messages] == ["a live reply"]
+        assert await alice.conversation_is_hydrated(room_id=ROOM, thread_id="$root")
+        assert not await alice.conversation_is_complete(room_id=ROOM, thread_id="$root")
+        assert client.recursive_requests == 1
+
+    async def test_hidden_thread_relations_probe_falls_back_to_reply_edits(self, alice: PrincipalStore) -> None:
+        """When the depth probe is refused, the visible reply can still be updated directly."""
+        reply = raw("$reply", "first wording", ts=2_000, thread_id="$root")
+        edit = raw("$edit", "second wording", ts=3_000, replaces="$reply")
+        client = FailingRecursiveRelations(
+            hidden_events={"$root": "M_NOT_FOUND"},
+            relations={"$root": [reply], "$reply": [edit]},
+            relation_error=nio.responses.RoomEventRelationsError("Thread root is not visible", "M_NOT_FOUND"),
+        )
+
+        await hydrator(alice, client).ensure_hydrated(room_id=ROOM, thread_id="$root")
+
+        assert await bodies(alice, "$root") == ["second wording"]
+        assert not await alice.conversation_is_complete(room_id=ROOM, thread_id="$root")
+        assert client.recursive_requests == 2
+
+    @pytest.mark.parametrize(
+        ("errcode", "message"),
+        [("M_LIMIT_EXCEEDED", "Slow down"), ("M_UNKNOWN", "M_NOT_FOUND: upstream lookup failed")],
+    )
+    async def test_hidden_thread_root_does_not_mask_other_relation_errors(
+        self,
+        alice: PrincipalStore,
+        errcode: str,
+        message: str,
+    ) -> None:
+        """The relations errcode, not its human-readable message, decides whether to retry."""
+        client = FailingRecursiveRelations(
+            hidden_events={"$root": "M_NOT_FOUND"},
+            answered=0,
+            relation_error=nio.responses.RoomEventRelationsError(message, errcode),
+        )
+
+        with pytest.raises(ConversationReadError, match=rf"RoomEventRelationsError: {errcode}"):
+            await hydrator(alice, client).ensure_hydrated(room_id=ROOM, thread_id="$root")
+
+        assert not await alice.conversation_is_hydrated(room_id=ROOM, thread_id="$root")
+
+    @pytest.mark.parametrize(
+        "root",
+        [pytest.param(raw("$root", "root"), id="readable"), pytest.param(encrypted("$root"), id="undecryptable")],
+    )
+    async def test_fetched_thread_root_does_not_mask_hidden_relation_errors(
+        self,
+        alice: PrincipalStore,
+        root: dict[str, Any],
+    ) -> None:
+        """An undecryptable root is not a refusal to serve its event."""
+        client = FailingRecursiveRelations(
+            events={"$root": root},
+            olm=object(),
+            answered=0,
+            relation_error=nio.responses.RoomEventRelationsError("Relations not found", "M_NOT_FOUND"),
+        )
+
+        with pytest.raises(ConversationReadError, match="RoomEventRelationsError: M_NOT_FOUND"):
+            await hydrator(alice, client).ensure_hydrated(room_id=ROOM, thread_id="$root")
+
+        assert not await alice.conversation_is_hydrated(room_id=ROOM, thread_id="$root")
 
     async def test_a_root_the_server_failed_to_return_still_fails_the_walk(
         self,

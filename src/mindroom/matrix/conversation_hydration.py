@@ -189,6 +189,16 @@ class ConversationReadError(RuntimeError):
     """A conversation's complete content could not be read from the server, so no page was returned."""
 
 
+def _is_hidden_relations_error(error: nio.RemoteProtocolError) -> bool:
+    """Match the errcode in nio's stringified RoomEventRelationsError, not its message body."""
+    message = str(error)
+    for code in _HIDDEN_EVENT_ERRCODES:
+        prefix = f"RoomEventRelationsError: {code}"
+        if message == prefix or message.startswith(f"{prefix} "):
+            return True
+    return False
+
+
 def _is_redacted(source: Mapping[str, object]) -> bool:
     unsigned = source.get("unsigned")
     return isinstance(unsigned, dict) and "redacted_because" in unsigned
@@ -1033,6 +1043,7 @@ class ConversationHydrator:
         root = await self._client().room_get_event(room_id, thread_id)
         events: list[ProjectedEvent] = []
         unreadable = _UnreadableHistory()
+        root_hidden = False
         if isinstance(root, nio.RoomGetEventResponse):
             readable_root = readable_event(self._client(), root.event, unreadable)
         elif isinstance(root, nio.RoomGetEventError) and root.status_code in _HIDDEN_EVENT_ERRCODES:
@@ -1042,6 +1053,7 @@ class ConversationHydrator:
             # one is.
             logger.info("conversation_thread_root_hidden", room_id=room_id, thread_id=thread_id)
             readable_root = None
+            root_hidden = True
         else:
             msg = f"Could not fetch thread root {thread_id!r}: {root}"
             raise ConversationReadError(msg)
@@ -1057,6 +1069,7 @@ class ConversationHydrator:
             thread_id,
             window_messages=self.prompt_window_messages,
             unreadable=unreadable,
+            root_hidden=root_hidden,
         )
         events.extend(relations.events)
         edits_fetched: frozenset[str] = frozenset()
@@ -1096,6 +1109,7 @@ class ConversationHydrator:
             edits_fetched=edits_fetched,
             edits_of=edits_of,
             unreadable=unreadable,
+            root_hidden=root_hidden,
         )
         events.extend(missed_edits.events)
         # A thread whose root could not be read is missing the message the whole
@@ -1118,6 +1132,7 @@ class ConversationHydrator:
         edits_fetched: frozenset[str],
         edits_of: Collection[str],
         unreadable: _UnreadableHistory,
+        root_hidden: bool,
     ) -> _Walk:
         """Fetch the direct edits of the messages a thread walk may hold at an old revision.
 
@@ -1174,7 +1189,12 @@ class ConversationHydrator:
         replies = [
             message for message in messages if message.event_id not in unfinished_ids and message.event_id != thread_id
         ]
-        reached_reply_edits = not replies or await self._walk_reached_reply_edits(room_id, thread_id, events)
+        reached_reply_edits = not replies or await self._walk_reached_reply_edits(
+            room_id,
+            thread_id,
+            events,
+            root_hidden=root_hidden,
+        )
         requested = [message for message in replies if message.event_id in edits_of]
         others = [] if reached_reply_edits else [message for message in replies if message.event_id not in edits_of]
         lookups = [*unfinished, *requested, *others]
@@ -1217,6 +1237,8 @@ class ConversationHydrator:
         room_id: str,
         thread_id: str,
         events: Sequence[ProjectedEvent],
+        *,
+        root_hidden: bool,
     ) -> bool:
         """Return whether a thread walk reached the depth its replies' edits sit at.
 
@@ -1248,7 +1270,8 @@ class ConversationHydrator:
         except nio.InsufficientRecursionDepthError:
             return False
         except nio.RemoteProtocolError as error:
-            # nio raises an error response to a relations request from its iterator.
+            if root_hidden and _is_hidden_relations_error(error):
+                return False
             msg = f"Could not fetch the relations of {thread_id!r} in {room_id!r}: {error}"
             raise ConversationReadError(msg) from error
         return True
@@ -1261,6 +1284,7 @@ class ConversationHydrator:
         window_messages: int | None,
         unreadable: _UnreadableHistory,
         edits_only: bool = False,
+        root_hidden: bool = False,
     ) -> _Walk:
         """Walk the relation tree newest first, filtering by type only for ``edits_only``.
 
@@ -1291,6 +1315,9 @@ class ConversationHydrator:
         ``edits_only`` walks just the event's direct ``m.replace`` relations.
         That is every relation a reduction of one message reads, and a lookup
         a recursive walk can neither reorder nor drop edits from.
+
+        ``root_hidden`` marks a thread root the server already refused to serve.
+        A matching relations refusal then leaves the walk empty and incomplete.
         """
         events: list[ProjectedEvent] = []
         admitted = 0
@@ -1377,6 +1404,9 @@ class ConversationHydrator:
             raise ConversationReadError(msg) from error
         except nio.RemoteProtocolError as error:
             # nio raises an error response to a relations request from its iterator.
+            if root_hidden and _is_hidden_relations_error(error):
+                logger.info("conversation_thread_relations_hidden", room_id=room_id, thread_id=event_id)
+                return _Walk(events=(), complete=False, unreadable=unreadable)
             msg = f"Could not fetch the relations of {event_id!r} in {room_id!r}: {error}"
             raise ConversationReadError(msg) from error
         return _Walk(
