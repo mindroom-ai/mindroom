@@ -3398,12 +3398,14 @@ class TestEncryptedRelations:
         reader = ConversationReader(store=alice, hydrator=hydration)
 
         await hydration.ensure_hydrated(room_id=ROOM, thread_id="$root")
+        assert client.recursive_requests == 1
+        assert not await hydration.rewalk(room_id=ROOM, thread_id="$root", unreadable_is_missing=False)
         page = await reader.read_strict(room_id=ROOM, thread_id="$root", limit=10)
 
         assert [message.content["body"] for message in page.messages] == ["a live reply"]
         assert await alice.conversation_is_hydrated(room_id=ROOM, thread_id="$root")
         assert not await alice.conversation_is_complete(room_id=ROOM, thread_id="$root")
-        assert client.recursive_requests == 1
+        assert client.recursive_requests == 2
 
     async def test_hidden_thread_relations_probe_falls_back_to_reply_edits(self, alice: PrincipalStore) -> None:
         """When the depth probe is refused, the visible reply can still be updated directly."""

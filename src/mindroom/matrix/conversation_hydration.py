@@ -445,10 +445,10 @@ class _Walk:
     an unreadable event forces ``complete`` down as well. Only the relation
     walk sets it.
 
-    ``stopped_early`` says a bound -- the prompt window, the event ceiling, or
-    the request ceiling -- ended the walk before the conversation did. An
-    unreadable event never stops a walk, so a walk that met one and kept going
-    is incomplete without having stopped early. Only thread walks set it.
+    ``stopped_early`` says a bound or a refusal of the thread root's relations
+    ended the walk before the conversation did. An unreadable event never stops
+    a walk, so a walk that met one and kept going is incomplete without having
+    stopped early. Only thread walks set it.
     """
 
     events: tuple[ProjectedEvent, ...]
@@ -799,7 +799,7 @@ class ConversationHydrator:
         decrypt means for "whole". A caller proving that a thread holds no such
         event counts it as missing; a caller that reads only what it can see,
         as the projection's own readers do, counts it as absent and asks only
-        that no bound ended the walk early.
+        that the walk did not stop early.
         """
         for _ in range(_HYDRATION_EPOCH_ATTEMPTS):
             walk = await self._walk_and_install(room_id=room_id, thread_id=thread_id, edits_of=edits_of)
@@ -1317,7 +1317,7 @@ class ConversationHydrator:
         a recursive walk can neither reorder nor drop edits from.
 
         ``root_hidden`` marks a thread root the server already refused to serve.
-        A matching relations refusal then leaves the walk empty and incomplete.
+        A matching relations refusal stops the walk early but preserves any events already read.
         """
         events: list[ProjectedEvent] = []
         admitted = 0
@@ -1406,7 +1406,7 @@ class ConversationHydrator:
             # nio raises an error response to a relations request from its iterator.
             if root_hidden and _is_hidden_relations_error(error):
                 logger.info("conversation_thread_relations_hidden", room_id=room_id, thread_id=event_id)
-                return _Walk(events=(), complete=False, unreadable=unreadable)
+                return _Walk(events=tuple(events), complete=False, unreadable=unreadable, stopped_early=True)
             msg = f"Could not fetch the relations of {event_id!r} in {room_id!r}: {error}"
             raise ConversationReadError(msg) from error
         return _Walk(
