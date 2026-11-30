@@ -367,7 +367,7 @@ class _IdleCompactionWorker:
         await self._persist(state)
         return spent
 
-    async def _attempt(  # noqa: C901, PLR0911, PLR0912
+    async def _attempt(  # noqa: C901, PLR0911
         self,
         config: Config,
         scope: _CompactionScope,
