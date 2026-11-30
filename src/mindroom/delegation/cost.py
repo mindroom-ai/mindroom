@@ -55,6 +55,7 @@ class SubagentCost:
 
     receipts: dict[str, float] = field(default_factory=dict)
     unknown: bool = False
+    received: set[str] = field(default_factory=set)
 
     @property
     def usd(self) -> float | None:
@@ -64,6 +65,9 @@ class SubagentCost:
     def add(self, receipts: Mapping[str, float]) -> None:
         """Merge another view of what the turn received into this one."""
         self.receipts.update({key: max(usd, self.receipts.get(key, usd)) for key, usd in receipts.items()})
+
+
+RECEIVED_DELEGATIONS_KEY = "mindroom_received_delegations"
 
 
 _RECEIVING: ContextVar[SubagentCost | None] = ContextVar("received_subagent_cost", default=None)
@@ -82,10 +86,12 @@ def receiving_subagent_cost(cost: SubagentCost) -> Iterator[None]:
 def receive_subagent_cost(delegation_id: str, usd: float | None) -> None:
     """Add settled child turn ``delegation_id``'s cost to the turn receiving its result; an unknown cost adds nothing."""
     cost = _RECEIVING.get()
-    if cost is not None and usd is not None:
-        cost.add({delegation_id: usd})
-    elif cost is not None:
-        cost.unknown = True
+    if cost is not None:
+        if usd is not None:
+            cost.add({delegation_id: usd})
+        else:
+            cost.unknown = True
+            cost.received.add(delegation_id)
 
 
 def received_subagent_cost_usd() -> float | None:
@@ -143,4 +149,7 @@ def subagent_cost_metadata(*stored: Mapping[str, Any] | None) -> dict[str, Any]:
     the run after a pause goes on from it (``stored_receipts``).
     """
     cost = _RECEIVING.get()
-    return receipts_metadata(*map(stored_receipts, stored), cost.receipts if cost is not None else {})
+    metadata = receipts_metadata(*map(stored_receipts, stored), cost.receipts if cost is not None else {})
+    received = {key for record in stored for key in (record or {}).get(RECEIVED_DELEGATIONS_KEY, ())}
+    received.update(cost.received if cost is not None else ())
+    return {**metadata, RECEIVED_DELEGATIONS_KEY: sorted(received)} if received else metadata

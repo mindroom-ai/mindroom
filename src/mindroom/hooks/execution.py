@@ -10,7 +10,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
 from itertools import count
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 from mindroom.background_tasks import create_background_task
@@ -19,8 +19,10 @@ from mindroom.entity_resolution import owner_matrix_id
 from mindroom.judgment.observation import bind_judgment_observer
 from mindroom.logging_config import get_logger
 from mindroom.matrix.guarded_rooms import detached_room_guard_context
+from mindroom.script_runs.launch_contract import MAX_SCRIPT_TOOL_REQUEST_BYTES
 from mindroom.timing import elapsed_ms_since
 from mindroom.tool_system.tool_environment import ToolEnvironment
+from mindroom.workflow_runs.saved import validate_workflow_name
 
 from .context import (
     AgentLifecycleContext,
@@ -60,6 +62,7 @@ from .types import (
     EnrichmentItem,
     RegisteredHook,
     TurnPlan,
+    WorkflowPlan,
     default_timeout_ms_for_event,
 )
 
@@ -355,6 +358,32 @@ async def emit(
         _EMIT_DEPTH.reset(token)
 
 
+def _json_snapshot(value: dict[str, Any], max_bytes: int) -> dict[str, Any]:
+    encoded = json.dumps(value, allow_nan=False, separators=(",", ":"))
+    if len(encoded) <= max_bytes and (snapshot := json.loads(encoded)) == value:
+        return snapshot
+    msg = "Turn plan data must round-trip within its JSON size limit"
+    raise ValueError(msg)
+
+
+def _snapshot_workflow(plan: TurnPlan, context: TurnPlanContext) -> WorkflowPlan | None:
+    if (workflow := plan.workflow) is None:
+        return None
+    if (
+        plan.model_name is not None
+        or plan.agent_mode is not None
+        or not isinstance(workflow, WorkflowPlan)
+        or not isinstance(workflow.args, dict)
+        or validate_workflow_name(workflow.name) not in context.available_workflows
+    ):
+        msg = "Invalid workflow proposal"
+        raise ValueError(msg)
+    from mindroom.workflow_runs.limits import validate_max_cost_usd  # noqa: PLC0415
+
+    args = _json_snapshot(workflow.args, MAX_SCRIPT_TOOL_REQUEST_BYTES)
+    return replace(workflow, args=args, max_cost_usd=validate_max_cost_usd(workflow.max_cost_usd))
+
+
 async def emit_turn_plan(registry: HookRegistry, context: TurnPlanContext) -> tuple[TurnPlan, str] | None:
     """Run the ordered planners until one returns a valid, whole proposal."""
     depth = _EMIT_DEPTH.get()
@@ -378,11 +407,9 @@ async def emit_turn_plan(registry: HookRegistry, context: TurnPlanContext) -> tu
                 and proposal.agent_mode in (None, "standard", "minimal")
             ):
                 try:
-                    encoded = json.dumps(proposal.routing_metadata, allow_nan=False, separators=(",", ":"))
-                    if len(encoded) <= _MAX_ROUTING_METADATA_BYTES:
-                        snapshot = json.loads(encoded)
-                        if snapshot == proposal.routing_metadata:
-                            return replace(proposal, routing_metadata=snapshot), hook.plugin_name
+                    snapshot = _json_snapshot(proposal.routing_metadata, _MAX_ROUTING_METADATA_BYTES)
+                    workflow = _snapshot_workflow(proposal, context)
+                    return replace(proposal, routing_metadata=snapshot, workflow=workflow), hook.plugin_name
                 except (TypeError, ValueError, RecursionError):
                     pass
             hook_context.logger.warning("Ignoring invalid turn plan", correlation_id=context.correlation_id)

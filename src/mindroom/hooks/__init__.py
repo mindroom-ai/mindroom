@@ -115,6 +115,7 @@ from .types import (
     TurnPlan,
     TurnRerunResult,
     TurnRerunStatus,
+    WorkflowPlan,
     default_timeout_ms_for_event,
     validate_event_name,
 )
@@ -220,6 +221,7 @@ __all__ = [
     "TurnRerunResult",
     "TurnRerunStatus",
     "TurnTrust",
+    "WorkflowPlan",
     "build_hook_matrix_admin",
     "build_hook_message_sender",
     "build_hook_room_state_putter",

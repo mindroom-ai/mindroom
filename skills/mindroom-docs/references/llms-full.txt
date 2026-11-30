@@ -22447,6 +22447,13 @@ Custom events default to 1000 ms.
   The context describes the unplanned choices, configured toolkits and models, whether minimal mode is available, and an idle-time estimate for the default model (not proof of a cache hit).
   Optional JSON routing metadata (up to 4 KiB) is available on `turn:ended` under the proposing plugin's name, not in prompts or chat messages.
   Contact turns and reaction reruns with an explicit model do not run planners.
+- **Workflow replies**: With Plugin API `1.45`, a planner can return `TurnPlan(workflow=WorkflowPlan(name="report", args={"period": "week"}))` instead of proposing a model or mode.
+  `ctx.available_workflows` lists saved workflow names from this requester's agent workspace when the turn can use them; it does not grant permission to start a run.
+  The workflow receives the JSON arguments and its result becomes the reply without a lead model call, while the workflow card shows its progress separately.
+  A workflow reply requires the `workflow_write` start capability and background jobs; a start that needs human approval is refused, not approved on the requester's behalf.
+  A plugin can set `max_cost_usd` to cap workflow spend; a failed workflow reports a failure rather than falling back to a model.
+  Workflows are not offered for edits, reruns, attachments, silent or contact turns, or turns pinned to a model or mode.
+  Plugins using `WorkflowPlan` or `ctx.available_workflows` declare `"mindroom_plugin_api": "1.45"` in their manifest.
 - **Turns**: `turn:started`, `turn:paused`, `turn:resumed`, and `turn:ended` carry the turn's `ctx.turn_id`, so a plugin can keep per-turn state, such as a status message or a timer, from start to end.
   They fire for agent and team replies; a delegated subagent's turn, a listening turn, and a voice call's transcripts fire none.
   A plugin that uses them states `"mindroom_plugin_api": "1.10"` in its manifest, so an older MindRoom skips it with a clear reason.

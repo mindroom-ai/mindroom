@@ -105,6 +105,10 @@ class ReplyAiRunProgress:
                 self._base_payload = updated
                 self._version += 1
 
+    def set_workflow_progress(self, payload: dict[str, Any]) -> None:
+        """Keep a no-model workflow summary for a reply's terminal note, including on Stop."""
+        self._store_payload({key: value for key, value in payload.items() if key != "status"})
+
     def bind_subagent_cost(self, cost: SubagentCost | None) -> None:
         """Bind the live subagent cost collector whose settled receipts merge into ``cost.subagents_usd``."""
         self._subagent_cost = cost

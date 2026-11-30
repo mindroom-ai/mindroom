@@ -15,7 +15,7 @@ from mindroom.ai import run_delegated_child_response
 from mindroom.ai_run_metadata import prior_usage_by_run, turn_usage
 from mindroom.budgets.pricing import model_prices, run_cost_usd
 from mindroom.delegation.background import delegation_child
-from mindroom.delegation.cost import SubagentCost, stored_receipts
+from mindroom.delegation.cost import RECEIVED_DELEGATIONS_KEY, SubagentCost, stored_receipts
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.lifecycle import (
     DelegationPendingError,
@@ -29,6 +29,7 @@ from mindroom.delegation.state import (
     RESTART_INTERRUPTION_REASON,
     RUN_SUBAGENT,
     SPENT_RUNS_KEY,
+    DelegationState,
     SubagentPersona,
 )
 from mindroom.delegation.targets import DelegationTarget, lookup_follow_up_target, resolve_fresh_target
@@ -39,6 +40,7 @@ from mindroom.delegation.workers import (
 )
 from mindroom.llm.messages import is_own_model_message
 from mindroom.llm.runs import RunStatus
+from mindroom.llm.usage import TokenCounts
 from mindroom.logging_config import get_logger
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
@@ -604,7 +606,9 @@ async def _job_outcome(
     child = delegation_child(job)
     spent = [replace(child, run_id=run_id) for run_id in job.adapter.get(SPENT_RUNS_KEY, ())]
     continued, turn_num = bool(spent), int(node.links.get("turn", 1))
-    *cut_short, record = [await read_child_run(turn, runtime.config, runtime.paths) for turn in (*spent, child)]
+    *cut_short, record = [
+        await read_child_run(turn, runtime.config, runtime.paths, evidence=True) for turn in (*spent, child)
+    ]
     text = (
         job.result
         if job.status != "completed" and record is not None and record.status == RunStatus.completed and job.result
@@ -623,7 +627,7 @@ async def _job_outcome(
         own = run_cost_usd(used, model_provider=rec.model_provider, model_id=rec.model, prices=prices)
         if (is_final and job.status == "completed") or own is not None or _did_model_work(rec, used):
             key: int | str = turn_num if is_final else f"{_EARLIER_TURN}{rec.run_id}"
-            usage.append((key, attempt, _spent(rec, used, own)))
+            usage.append((key, attempt, await _spent(rec, used, own, runtime, reading.run_id)))
         theirs = child.subagents_cost_usd if is_final else SubagentCost(stored_receipts(rec.metadata)).usd
         if theirs is not None:
             # An entry of its own: a turn without a price keeps what its subagents are known to have cost.
@@ -658,19 +662,58 @@ async def _job_outcome(
 
 def _did_model_work(run: RunRecord, used: RunMetrics | None) -> bool:
     """Return whether *run* shows any model work: usage, tool activity, content, or an answered/cut-off model message."""
-    if (used is not None and (used.reported or used.details)) or run.tools or run.content:
+    if (used is not None and (used.reported or used.details)) or run.tools or run.content or run.provider_calls:
         return True
     return any(is_own_model_message(message) or message.meta.cut_off_text is not None for message in run.messages)
 
 
-def _spent(run: RunRecord, used: RunMetrics | None, cost: float | None) -> dict[str, object]:
-    """Return the ledger entry of one run of an agent's turn: its tokens, its calls, and *cost*."""
+async def _received_runs(run: RunRecord, runtime: AgentRuntime, seen: set[str]) -> list[RunRecord]:
+    """Read descendants whose results a turn received, not jobs it merely started."""
+    received = set((run.metadata or {}).get(RECEIVED_DELEGATIONS_KEY, ())) | stored_receipts(run.metadata).keys()
+    children = [
+        child for child in DelegationState.from_metadata(run.metadata).children if child.delegation_id in received
+    ]
+    for job in await runtime.jobs.delegation_jobs(tuple(received)):
+        child = delegation_child(job)
+        children.extend(replace(child, run_id=run_id) for run_id in job.adapter.get(SPENT_RUNS_KEY, ()))
+        children.append(child)
+    records = []
+    for child in children:
+        if child.run_id not in seen:
+            seen.add(child.run_id)
+            if (record := await read_child_run(child, runtime.config, runtime.paths, evidence=True)) is not None:
+                records.extend((record, *await _received_runs(record, runtime, seen)))
+    return records
+
+
+async def _spent(
+    run: RunRecord,
+    used: RunMetrics | None,
+    cost: float | None,
+    runtime: AgentRuntime,
+    workflow: str,
+) -> dict[str, object]:
+    """Keep content-free evidence separately from the charges already attributed to the child turns."""
+    own_tokens = tokens = used.tokens if used is not None else TokenCounts()
+    records = [run, *await _received_runs(run, runtime, {run.run_id})]
+    for child in records[1:]:
+        if metrics := turn_usage(tuple(prior_usage_by_run(child.metadata).values()), child.metrics):
+            tokens += metrics.tokens
+    tools = [tool for record in records for tool in record.tools or ()]
     return {
-        "input_tokens": used.tokens.input_tokens if used is not None else 0,
-        "output_tokens": used.tokens.output_tokens if used is not None else 0,
+        "input_tokens": own_tokens.input_tokens,
+        "output_tokens": own_tokens.output_tokens,
         "tool_calls": len(run.tools or ()),
         "mutating_tool_calls": sum(not tool.read_only for tool in run.tools or ()),
         "cost_usd": cost,
+        "tokens": tokens.to_dict(),
+        "tools": len(tools),
+        "tool_errors": sum(tool.is_error is True for tool in tools),
+        "provider_calls": [
+            replace(call, workflow_run_id=call.workflow_run_id or workflow).to_dict()
+            for record in records
+            for call in record.provider_calls
+        ],
     }
 
 

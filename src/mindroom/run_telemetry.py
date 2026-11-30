@@ -3,23 +3,25 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from decimal import Decimal
 from math import isfinite
 from typing import TYPE_CHECKING, Any
 
 from mindroom.ai_run_metadata import prior_usage_by_run, turn_usage
-from mindroom.budgets.pricing import model_prices, run_cost_usd
+from mindroom.budgets.pricing import format_cost_usd, model_prices, run_cost_usd
 from mindroom.constants import LEGACY_COST_ID
 from mindroom.delegation.cost import received_subagent_cost_usd, stored_receipts
-from mindroom.llm.runs import TeamRunRecord, run_tool_executions
-from mindroom.llm.usage import team_run_usage
+from mindroom.llm.runs import TeamRunRecord, provider_calls_from_dicts, run_tool_executions
+from mindroom.llm.usage import TokenCounts, team_run_usage
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
-    from mindroom.llm.runs import AnyRunRecord
-    from mindroom.llm.usage import ProviderCall, TokenCounts
+    from mindroom.llm.runs import AnyRunRecord, RunStatus
+    from mindroom.llm.usage import ProviderCall
     from mindroom.session_storage.store import ConversationStore
+    from mindroom.workflow_runs.store import WorkflowRunStore
 
 logger = get_logger(__name__)
 
@@ -114,6 +116,44 @@ def project_run_telemetry(
         tool_error_count=sum(tool.is_error is True for tool in tools),
         provider_calls=tuple(calls.values()),
     )
+
+
+def workflow_reply_summary(
+    store: WorkflowRunStore,
+    origin: str | None,
+    run_id: str,
+    session_id: str,
+    status: RunStatus,
+) -> tuple[RunTelemetry, dict[str, Any]]:
+    """Project one no-model reply; the child usage ledger, not this reply, owns the spend."""
+    payload: dict[str, Any] = {"version": 1, "run_id": run_id, "session_id": session_id, "status": status.name}
+    if origin is None or (run := store.run_at_origin(origin)) is None or run.owner != origin:
+        return RunTelemetry(run_id=run_id), payload
+    entries = store.tree_usage_entries(run.run_id)
+    tokens = sum((TokenCounts(**entry.get("tokens", {})) for entry in entries), TokenCounts())
+    groups = (provider_calls_from_dicts(entry.get("provider_calls")) or () for entry in entries)
+    calls = {call.provider_attempt_id: call for group in groups for call in group}
+    costs = [entry["cost_usd"] for entry in entries if entry.get("cost_usd") is not None]
+    spend = sum(costs) if costs else None
+    end = datetime.fromisoformat(run.finished_at) if run.finished_at else datetime.now(UTC)
+    duration_ms = max(0.0, (end - datetime.fromisoformat(run.created_at)).total_seconds() * 1000)
+    tool_count = sum(entry.get("tools", 0) for entry in entries)
+    usage = {**tokens.to_dict(), "duration_ms": duration_ms}
+    payload.update(workflow_run_id=run.run_id, usage=usage, tools={"count": tool_count})
+    if spend is not None:
+        payload["cost"] = {"subagents_usd": format_cost_usd(spend)}
+    if len(costs) != len(entries):
+        payload["cost_unknown"] = True
+    return RunTelemetry(
+        run_id=run_id,
+        workflow_run_id=run.run_id,
+        tokens=tokens,
+        duration_ms=duration_ms,
+        subagents_cost_usd=_usd(spend),
+        tool_count=tool_count,
+        tool_error_count=sum(entry.get("tool_errors", 0) for entry in entries),
+        provider_calls=tuple(sorted(calls.values(), key=lambda call: (call.started_at, call.provider_attempt_id))),
+    ), payload
 
 
 def _milliseconds(seconds: float | None) -> float | None:

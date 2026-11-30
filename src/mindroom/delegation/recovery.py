@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal
 
+from mindroom.ai_run_metadata import prior_usage_by_run
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.hooks import after_delegation
@@ -115,6 +117,8 @@ async def read_child_run(
     child: DelegationChild,
     config: Config,
     paths: RuntimePaths,
+    *,
+    evidence: bool = False,
 ) -> RunRecord | None:
     """Read one exact run from the frozen child storage and validate its requester."""
     config = delegation_storage_config(config, child.storage_bindings)
@@ -122,7 +126,17 @@ async def read_child_run(
     def read(storage: ConversationStore) -> RunRecord | None:
         # Each turn owns its exact run even after later follow-ups reuse the session.
         response = storage.get_run(child.run_id)
-        return response if isinstance(response, RunRecord) else None
+        if not isinstance(response, RunRecord):
+            return None
+        if evidence and (prior := tuple(prior_usage_by_run(response.metadata))):
+            calls = storage.run_provider_calls(child.session_id, prior, include_members=False)
+            tools = {tool.tool_call_id: tool for tool in response.tools or ()}
+            for run_id in prior:
+                if (earlier := storage.get_run(run_id)) is not None and earlier.session_id == child.session_id:
+                    for tool in earlier.tools or ():
+                        tools.setdefault(tool.tool_call_id, tool)
+            return replace(response, provider_calls=[*calls, *response.provider_calls], tools=list(tools.values()))
+        return response
 
     response = await run_session_storage_operation(partial(_child_storage, child, config, paths), read)
     if response is not None and (

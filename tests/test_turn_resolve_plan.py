@@ -344,6 +344,7 @@ async def test_skipped_planners_do_not_load_preflight(
             None,
             None,
             None,
+            None,
         )
     preflight.assert_not_called()
 

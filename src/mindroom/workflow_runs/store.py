@@ -192,6 +192,12 @@ class WorkflowRunStore:
         with self.read_connection() as connection:
             return _select_run(connection, run_id)
 
+    def run_at_origin(self, origin: str) -> WorkflowRun | None:
+        """Read the reservation for a durable invocation without checking its source or arguments again."""
+        with self.read_connection() as connection:
+            row = connection.execute("SELECT * FROM workflow_runs WHERE origin_job_id = ?", (origin,)).fetchone()
+        return None if row is None else _run_from_row(row)
+
     def update_run(
         self,
         run_id: str,
@@ -473,6 +479,16 @@ class WorkflowRunStore:
                 (run_id, key, generation, turn, attempt, _dumps(usage)),
             )
         return inserted.rowcount == 1
+
+    def tree_usage_entries(self, run_id: str) -> list[dict[str, Any]]:
+        """Read the usage ledger of a run and all nested workflows from one snapshot."""
+        with self.read_connection() as connection:
+            rows = connection.execute(
+                "WITH RECURSIVE runs(id) AS (SELECT ? UNION ALL SELECT run_id FROM workflow_runs JOIN runs ON parent_run_id = id) "
+                "SELECT usage_json FROM workflow_usage JOIN runs ON run_id = id",
+                (run_id,),
+            )
+            return [json.loads(raw) for (raw,) in rows]
 
     def usage_summary(
         self,

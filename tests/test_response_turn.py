@@ -97,9 +97,9 @@ class _FakeTurnRecorder(TurnRecorder):
         *,
         run_id: str | None,
         run_metadata: Mapping[str, Any] | None,
-        assistant_text: str,
-        completed_tools: Sequence[ToolTraceEntry],
-        interrupted_tools: Sequence[ToolTraceEntry],
+        assistant_text: str = "",
+        completed_tools: Sequence[ToolTraceEntry] = (),
+        interrupted_tools: Sequence[ToolTraceEntry] = (),
         original_status: RunStatus,
         turn_input: TurnInput = NO_TURN_INPUT,
     ) -> None:

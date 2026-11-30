@@ -15,7 +15,7 @@ from mindroom.script_runs.reasons import (
     SUPERVISOR_UNAVAILABLE,
     WORKER_CONFIGURATION_CHANGED,
 )
-from mindroom.workflow_runs.models import WorkflowRunState
+from mindroom.workflow_runs.models import LIVE_RUN_STATES, WorkflowRunState
 from mindroom.workflow_runs.store import WorkflowRunNotFoundError
 
 if TYPE_CHECKING:
@@ -43,7 +43,7 @@ NO_ACCESS = "The requester no longer has access."
 _JOB_STOPPED = "The run's job was stopped before its next attempt started."
 
 
-async def recover_runs(
+async def recover_runs(  # noqa: C901
     engine: WorkflowEngine,
     job_standing: Callable[[str], str],
     admission: Callable[[str], asyncio.Lock],
@@ -69,6 +69,20 @@ async def recover_runs(
     for listed in await asyncio.to_thread(engine.store.list_runs, include_finished=False):
         try:
             run = engine.store.get_run(listed.run_id)
+            reply_owned = (run.owner or "").startswith("turn:")
+            if reply_owned and not engine.attended(run.owner):
+                settled = await engine.settle(run)
+                if settled.state in LIVE_RUN_STATES and not engine.attended(run.owner):
+                    ending.append(
+                        engine.cancel_as_task(
+                            run.run_id,
+                            owner=run.owner,
+                            epoch=settled.epoch,
+                            state=WorkflowRunState.INTERRUPTED,
+                            reason="The reply that owned this workflow was interrupted.",
+                        ),
+                    )
+                continue
             standing = "ended" if run.job_id is None else job_standing(run.job_id)
             if standing == "stopped":
                 # Only while the run is still that job's: a resume may have given it to another one. The end waits
@@ -82,7 +96,9 @@ async def recover_runs(
             elif (settled := await engine.settle(run, replay=True)).state is WorkflowRunState.STARTING:
                 # What was asked about is the owner the run had: a run that another one took since is left to it.
                 mine = standing in ("ended", "absent") and settled.owner == run.owner and not engine.attended(run.owner)
-                launched = mine and await engine.launch(run.run_id, owner=run.owner, epoch=settled.epoch)
+                launched = (
+                    mine and not reply_owned and await engine.launch(run.run_id, owner=run.owner, epoch=settled.epoch)
+                )
                 if launched and launched.attempt > settled.attempt:
                     resumed.append(run.run_id)
         except WorkflowRunNotFoundError:

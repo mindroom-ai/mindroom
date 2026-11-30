@@ -976,6 +976,7 @@ visibility = [
     "mindroom.reply_turn.locked_turn",
     "mindroom.listening.turn",
     "mindroom.headless",
+    "mindroom.reply_turn.workflow",
 ]
 
 [[modules]]
@@ -1829,6 +1830,7 @@ visibility = [
     "mindroom.scheduling.scheduled_tool_calls",
     "mindroom.script_runs.broker",
     "mindroom._headless_workflow",
+    "mindroom.workflow_runs.start",
 ]
 
 [[modules]]
@@ -3841,6 +3843,7 @@ expose = [
     "limit_reached",
     "run_usage",
     "usd",
+    "validate_max_cost_usd",
 ]
 
 [[modules]]
@@ -4041,7 +4044,6 @@ depends_on = [
     "mindroom.tool_jobs.control",
     "mindroom.tool_jobs.results",
     "mindroom.tool_jobs.runtime",
-    "mindroom.tool_jobs.settings",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.invocation",
     "mindroom.tool_system.runtime_context",
@@ -5080,6 +5082,9 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.judgment.observation",
     "mindroom.matrix.guarded_rooms",
+    "mindroom.workflow_runs.saved",
+    "mindroom.script_runs.launch_contract",
+    "mindroom.workflow_runs.limits",
 ]
 
 [[modules]]
@@ -5532,6 +5537,25 @@ expose = [
 ]
 
 [[modules]]
+path = "mindroom.reply_turn.workflow"
+depends_on = [
+    "mindroom.llm",
+    "mindroom.logging_config",
+    "mindroom.workflow_runs.start",
+    "mindroom.tool_system.events",
+    "mindroom.session_storage.types",
+    "mindroom.run_telemetry",
+    "mindroom.redaction",
+    "mindroom.tool_system.worker_routing",
+    "mindroom.response_turn",
+    "mindroom.workflow_runs.store",
+    "mindroom.session_storage.lanes",
+    "mindroom.workflow_runs.models",
+    "mindroom.constants",
+]
+visibility = ["mindroom.response_runner"]
+
+[[modules]]
 path = "mindroom.reply_turn.request"
 depends_on = [
     "mindroom.constants",
@@ -5683,6 +5707,8 @@ depends_on = [
     "mindroom.hooks.execution",
     "mindroom.run_telemetry",
     "mindroom.turn_plan",
+    "mindroom.reply_turn.workflow",
+    "mindroom.hooks",
 ]
 
 [[modules]]
@@ -9410,6 +9436,9 @@ depends_on = [
     "mindroom.runtime_resolution",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.plugins",
+    "mindroom.workflow_runs.saved",
+    "mindroom.workflow_runs.start",
+    "mindroom.script_runs.manager",
 ]
 visibility = ["mindroom.response_runner"]
 
@@ -11031,6 +11060,7 @@ expose = [
     "ModelSelectionSource",
     "TurnAgentMode",
     "TurnPlan",
+    "WorkflowPlan",
     "TurnPlanContext",
     "TurnPromptCacheEstimate",
     "TurnRerunStatus",
@@ -12799,6 +12829,7 @@ depends_on = [
     "mindroom.llm",
     "mindroom.history.storage",
     "mindroom.session_storage.lanes",
+    "mindroom.ai_run_metadata",
 ]
 visibility = [
     "mindroom.orchestration.tool_job_runtime",
@@ -14851,7 +14882,6 @@ visibility = ["mindroom.cli.config"]
 path = "mindroom.tool_jobs.settings"
 depends_on = ["mindroom.tool_jobs.instances"]
 visibility = [
-    "mindroom.custom_tools.workflow",
     "mindroom.agents",
     "mindroom.ai",
     "mindroom.api.config_lifecycle",
@@ -14861,6 +14891,7 @@ visibility = [
     "mindroom.orchestration.config_lifecycle",
     "mindroom.teams",
     "mindroom.tool_jobs.execution",
+    "mindroom.workflow_runs.start",
 ]
 
 # Knowledge graph: one store per runtime, fed by background ingestion and read by the knowledge_graph tool.
@@ -18920,5 +18951,16 @@ depends_on = [
     "mindroom.workflow_runs.models",
     "mindroom.workflow_runs.nodes",
     "mindroom.workflow_runs.store",
+    "mindroom.tool_jobs.settings",
+    "mindroom.approval.tool_approval",
+    "mindroom.tool_system.tool_hooks",
+    "mindroom.tool_system.agent_tools",
+    "mindroom.delegation.personas",
 ]
-visibility = ["mindroom._headless_workflow", "mindroom.custom_tools.workflow", "mindroom.orchestration.workflow_runtime"]
+visibility = [
+    "mindroom._headless_workflow",
+    "mindroom.custom_tools.workflow",
+    "mindroom.orchestration.workflow_runtime",
+    "mindroom.reply_turn.workflow",
+    "mindroom.turn_plan",
+]

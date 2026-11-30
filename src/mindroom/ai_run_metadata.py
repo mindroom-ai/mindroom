@@ -458,6 +458,10 @@ def build_terminal_note_ai_run_metadata_content(
     if resolved_model is not None:
         payload["model"] = dict(resolved_model)
     if provisional is not None:
+        if "workflow_run_id" in provisional:
+            for key in ("run_id", "session_id", "workflow_run_id", "cost_unknown"):
+                if key in provisional:
+                    payload[key] = provisional[key]
         for key in PROVISIONAL_METRIC_KEYS:
             value = provisional.get(key)
             if isinstance(value, Mapping):

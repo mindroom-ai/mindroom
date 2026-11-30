@@ -6,17 +6,21 @@ import ast
 import hashlib
 from dataclasses import fields
 from functools import partial
-from sys import float_info
 from typing import TYPE_CHECKING, Any
 
+from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.background_tasks import run_blocking_or_compensate
 from mindroom.config.resolution import authored_tool_entries
 from mindroom.delegation.lifecycle import running_child_run
+from mindroom.delegation.personas import persona_allows
 from mindroom.script_runs.manager import workflow_placement
+from mindroom.tool_jobs.settings import background_tool_jobs_enabled, toolkit_is_background_excluded
+from mindroom.tool_system.agent_tools import room_turn_offers
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.settings import resolve_tool_settings
+from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
 from mindroom.tool_system.worker_routing import durable_conversation_scope, serialize_tool_execution_identity
-from mindroom.workflow_runs.limits import WorkflowLimits, ceiling
+from mindroom.workflow_runs.limits import WorkflowLimits, ceiling, validate_max_cost_usd
 from mindroom.workflow_runs.models import WorkflowRun, new_workflow_run_id
 from mindroom.workflow_runs.nodes import resolve_source
 from mindroom.workflow_runs.store import WorkflowRunStoreError
@@ -24,8 +28,43 @@ from mindroom.workflow_runs.store import WorkflowRunStoreError
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from mindroom.tool_system.runtime_context import ToolExecutionContext
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
+    from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
     from mindroom.workflow_runs.engine import WorkflowEngine
+
+
+def workflow_jobs_enabled(config: Config, paths: RuntimePaths) -> bool:
+    """Whether a top-level workflow call may start background work."""
+    return background_tool_jobs_enabled(config, paths) and not toolkit_is_background_excluded("workflow", config, paths)
+
+
+async def authorize_direct_start(context: ToolRuntimeContext, arguments: dict[str, Any]) -> None:
+    """Apply the tool boundary to a reply that starts a workflow without a model's tool call."""
+    config, paths, agent = context.current_config, context.runtime_paths, context.agent_name
+    ceiling(context)  # A run cannot retain a turn's function filter.
+    kept = context.persona.tools if context.persona is not None else None
+    if (
+        not workflow_jobs_enabled(config, paths)
+        or not room_turn_offers(config, agent, "workflow")
+        or (kept is not None and not persona_allows(kept, "workflow", "workflow_write"))
+    ):
+        msg = "This turn cannot start workflows."
+        raise WorkflowRunStoreError(msg)
+    call = {"action": "start", **arguments}
+    if tool_may_require_approval(config, "workflow_write", agent_name=agent, fixed_arguments=call):
+        msg = "Starting this workflow requires tool approval."
+        raise WorkflowRunStoreError(msg)
+    if declined := await dispatch_external_tool_hooks(
+        execution_identity=context.execution_identity,
+        config=config,
+        runtime_paths=paths,
+        tool_name="workflow_write",
+        arguments=call,
+        before=True,
+        registered_toolkit="workflow",
+    ):
+        raise WorkflowRunStoreError(declined)
 
 
 async def reserve_workflow(
@@ -146,16 +185,6 @@ def validate_max_concurrent(value: object) -> int:
         msg = "max_concurrent must be a whole number of at least 1."
         raise WorkflowRunStoreError(msg)
     return value
-
-
-def validate_max_cost_usd(value: object) -> float | None:
-    """Return *value* as a positive finite USD amount, None when omitted, or raise."""
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= float_info.max:
-        msg = "max_cost_usd must be a positive amount in USD."
-        raise WorkflowRunStoreError(msg)
-    return float(value)
 
 
 def workflow_limits(context: ToolExecutionContext, agent_name: str) -> WorkflowLimits:
