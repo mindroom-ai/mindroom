@@ -784,7 +784,14 @@ async def upload_json_sidecar(
         return None, None
 
     # nio's upload has its own retry loop and uses no total timeout. Bound it too on recovery's single call.
-    timeout = nio.AsyncClientConfig.request_timeout if raise_on_transient_error and not durable else None
+    timeout = None
+    if raise_on_transient_error and not durable:
+        configured = getattr(getattr(client, "config", None), "request_timeout", None)
+        timeout = (
+            configured
+            if isinstance(configured, (int, float)) and not isinstance(configured, bool) and configured > 0
+            else nio.AsyncClientConfig.request_timeout
+        )
     try:
         async with asyncio.timeout(timeout):
             upload_result, _encryption_dict = await upload_media_bytes(
@@ -833,13 +840,16 @@ def _build_text_fallback_content(
     *,
     sidecar_required: bool,
     formatted_body: str | None = None,
+    truncate_to_preview_limit: bool = True,
 ) -> dict[str, Any]:
     """Build a text preview when the full-content sidecar is unavailable, unless the message must keep its sidecar."""
     if sidecar_required:
         msg = "Large message needs a sidecar, which could not be used"
         raise MatrixEventTooLargeError(msg)
-    preview_limit = max(0, size_limit - _LARGE_MESSAGE_PREVIEW_OVERHEAD_BYTES)
-    body = _create_preview(preview_text, preview_limit, continuation_indicator=_SIDECAR_UPLOAD_FALLBACK_INDICATOR)
+    body = preview_text
+    if truncate_to_preview_limit:
+        preview_limit = max(0, size_limit - _LARGE_MESSAGE_PREVIEW_OVERHEAD_BYTES)
+        body = _create_preview(preview_text, preview_limit, continuation_indicator=_SIDECAR_UPLOAD_FALLBACK_INDICATOR)
     preview_content: dict[str, Any] = {
         "msgtype": "m.notice" if source_content.get("msgtype") == "m.notice" else "m.text",
         "body": body,
@@ -938,13 +948,14 @@ def _fit_large_message_text_fallback(
 ) -> dict[str, Any]:
     """Prefer a complete answer to a truncated one; keep HTML when completeness is equal."""
 
-    def fit(formatted_body: str | None) -> dict[str, Any]:
+    def fit(formatted_body: str | None, *, truncate_to_preview_limit: bool) -> dict[str, Any]:
         preview = _build_text_fallback_content(
             source_content,
             fallback_text,
             size_limit,
             sidecar_required=sidecar_required,
             formatted_body=formatted_body,
+            truncate_to_preview_limit=truncate_to_preview_limit,
         )
         return _fit_large_message_preview(
             content,
@@ -963,14 +974,15 @@ def _fit_large_message_text_fallback(
 
     formatted_body = fallback_source.get("formatted_body")
     if not isinstance(formatted_body, str):
-        return fit(None)
+        plain = fit(None, truncate_to_preview_limit=False)
+        return plain if is_complete(plain) else fit(None, truncate_to_preview_limit=True)
     try:
-        rich = fit(formatted_body)
+        rich = fit(formatted_body, truncate_to_preview_limit=False)
     except MatrixEventTooLargeError:
-        return fit(None)
+        return fit(None, truncate_to_preview_limit=True)
     if is_complete(rich):
         return rich
-    plain = fit(None)
+    plain = fit(None, truncate_to_preview_limit=False)
     return plain if is_complete(plain) else rich
 
 

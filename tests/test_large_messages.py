@@ -691,8 +691,11 @@ async def test_sidecar_upload_refused_by_a_stopped_owner_logs_at_warning(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("configured_timeout", "expected_timeout"), [(0.001, 0.001), (0, 0), (True, 0)])
 async def test_nonwaiting_sidecar_preparation_bounds_an_upload_that_does_not_return(
     monkeypatch: pytest.MonkeyPatch,
+    configured_timeout: object,
+    expected_timeout: float,
 ) -> None:
     """Recovery must not inherit nio's unbounded upload request timeout."""
     client = _UploadClient(nio.UploadResponse("mxc://server/unused"))
@@ -705,8 +708,12 @@ async def test_nonwaiting_sidecar_preparation_bounds_an_upload_that_does_not_ret
         pytest.fail("The upload should have been cancelled")
 
     monkeypatch.setattr(nio.AsyncClientConfig, "request_timeout", 0)
+    monkeypatch.setattr(client, "config", MagicMock(request_timeout=configured_timeout), raising=False)
     monkeypatch.setattr(client, "upload", hang)
-    with pytest.raises(MatrixSidecarUploadError) as raised:
+    with (
+        patch("mindroom.matrix.large_messages.asyncio.timeout", wraps=asyncio.timeout) as timeout,
+        pytest.raises(MatrixSidecarUploadError) as raised,
+    ):
         await prepare_large_message(
             client,
             "!room:server",
@@ -717,6 +724,7 @@ async def test_nonwaiting_sidecar_preparation_bounds_an_upload_that_does_not_ret
         )
 
     assert attempted
+    timeout.assert_called_once_with(expected_timeout)
     assert isinstance(raised.value.__cause__, TimeoutError)
 
 
@@ -937,7 +945,7 @@ async def test_prepare_streaming_edit_encrypted_incomplete_file_metadata_omits_s
 
 @pytest.mark.asyncio
 async def test_prepare_edit_message_upload_failure_falls_back_to_text() -> None:
-    """Edit fallback should stay textual and fit inside the Matrix hard limit."""
+    """The whole replacement can survive even when only a short outer fallback fits."""
     client = _UploadClient(RuntimeError("upload failed"))
     text = "edit fallback " + ("y" * 50000)
     relates_to = {"rel_type": "m.replace", "event_id": "$abc"}
@@ -957,8 +965,8 @@ async def test_prepare_edit_message_upload_failure_falls_back_to_text() -> None:
     inner = result["m.new_content"]
     assert inner["msgtype"] == "m.text"
     assert inner["m.relates_to"] == relates_to
-    assert inner["body"].startswith("edit fallback ")
-    assert _SIDECAR_UPLOAD_FALLBACK_TEXT in inner["body"]
+    assert inner["body"] == text
+    assert _SIDECAR_UPLOAD_FALLBACK_TEXT in result["body"]
     assert "m.file" not in inner.values()
     assert "filename" not in inner
     assert "info" not in inner
@@ -1004,7 +1012,8 @@ async def test_prepare_nonterminal_streaming_edit_double_fallback_preserves_noti
     inner = result["m.new_content"]
     assert inner["msgtype"] == "m.notice"
     assert inner[STREAM_STATUS_KEY] == STREAM_STATUS_STREAMING
-    assert _SIDECAR_UPLOAD_FALLBACK_TEXT in inner["body"]
+    assert inner["body"] == text
+    assert _SIDECAR_UPLOAD_FALLBACK_TEXT in result["body"]
     assert calculate_event_size(result) <= _MATRIX_EVENT_HARD_LIMIT
 
 
@@ -1451,15 +1460,25 @@ async def test_encrypted_rich_edit_fallback_keeps_all_text_that_fits_on_wire() -
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("is_edit", [True, False], ids=["table-edit", "report"])
-async def test_refused_sidecar_prefers_complete_plain_text_over_truncated_html(is_edit: bool) -> None:
-    """When rich text would cut off the answer, keep the whole answer as plain text."""
+@pytest.mark.parametrize(
+    ("table_rows", "has_html"),
+    [
+        pytest.param(220, True, id="table-edit"),
+        pytest.param(350, True, id="table-edit-above-preview-cap"),
+        pytest.param(350, False, id="unformatted-edit-above-preview-cap"),
+        pytest.param(None, True, id="report"),
+    ],
+)
+async def test_refused_sidecar_keeps_complete_plain_text_when_it_fits(table_rows: int | None, has_html: bool) -> None:
+    """Without a sidecar, the whole answer beats truncated HTML or the soft preview cap."""
     room_id = "!room:server"
-    if is_edit:
+    if table_rows is not None:
         header = "| A | B | C | D | E | F |\n|---|---|---|---|---|---|\n"
-        body = header + "| **one** | **two** | `test` | **check** | **next** | **end** |\n" * 220
+        final_row = "| **last** | **row** | `test` | **check** | **next** | **end** |\n"
+        body = header + "| **one** | **two** | `test` | **check** | **next** | **end** |\n" * table_rows + final_row
     else:
         body = "Sample **check**: `test` is **ready**.\n\n" * 650
+    is_edit = table_rows is not None
     plain = {"msgtype": "m.text", "body": body}
     rich = {**plain, "format": "org.matrix.custom.html", "formatted_body": markdown_to_html(body)}
     if is_edit:
@@ -1472,9 +1491,10 @@ async def test_refused_sidecar_prefers_complete_plain_text_over_truncated_html(i
         rich = {**wrapper, "m.new_content": rich}
     rich_minimum = {**rich, "body": ""} if is_edit else rich
     assert _actual_encrypted_event_size(rich_minimum, room_id=room_id) > _MATRIX_EVENT_HARD_LIMIT
-    assert _actual_encrypted_event_size(plain, room_id=room_id) <= _MATRIX_EVENT_HARD_LIMIT
+    assert _actual_encrypted_event_size(plain, room_id=room_id) < _MATRIX_EVENT_HARD_LIMIT
 
-    result = await prepare_large_message(_UploadClient(_bare_upload_error(507)), room_id, rich, room_encrypted=True)
+    content = rich if has_html else plain
+    result = await prepare_large_message(_UploadClient(_bare_upload_error(507)), room_id, content, room_encrypted=True)
 
     assert result["body"] == plain["body"]
     inner = result["m.new_content"] if is_edit else result

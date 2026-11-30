@@ -2517,8 +2517,7 @@ class DeliveryGateway:
             stage=pending.stage,
             continuation_thread_id=pending.thread_id,
             continuation_reply_to_event_id=pending.edits_event_id,
-            allow_defer=False,
-            wait_for_upload_outage=False,
+            for_recovery=True,
         )
         if isinstance(prepared, MatrixDeliveryFailure):
             if prepared.kind is MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE:
@@ -2543,8 +2542,7 @@ class DeliveryGateway:
         stage: DeliveryStage,
         continuation_thread_id: str | None = None,
         continuation_reply_to_event_id: str | None = None,
-        allow_defer: bool = True,
-        wait_for_upload_outage: bool = True,
+        for_recovery: bool = False,
     ) -> _PreparedWirePayload | MatrixDeliveryFailure:
         """Prepare a payload for the wire, unless a frozen one already exists.
 
@@ -2560,6 +2558,7 @@ class DeliveryGateway:
         currently plaintext. Direct sends keep standard plaintext sidecars and
         rebuild only if encryption changes during their upload. A local upload
         failure can preserve the oversized content unattempted for recovery.
+        Recovery does not wait out upload outages, so other rooms can proceed.
         """
         existing = await self.deps.outbox.load_matrix_delivery(delivery_id=turn_id, stage=stage)
         if existing is not None and existing.attempted:
@@ -2613,13 +2612,13 @@ class DeliveryGateway:
                 wire_content,
                 room_encrypted=encryption_outcome,
                 prepare_for_encrypted_delivery=True,
-                wait_for_upload_outage=wait_for_upload_outage,
+                wait_for_upload_outage=not for_recovery,
             )
             return _PreparedWirePayload(content=prepared, previews=prepared is not wire_content)
         except MatrixSidecarUploadError as error:
             return (
                 _PreparedWirePayload(content=wire_content, deferred=True)
-                if allow_defer
+                if not for_recovery
                 else MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, str(error))
             )
         except MatrixEventTooLargeError as error:
