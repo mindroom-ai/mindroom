@@ -25,6 +25,14 @@ from mindroom.desktop.accessibility import (
     app_targetable,
     matches_wait_condition,
 )
+from mindroom.desktop.browser_contract import (
+    BrowserImage,
+    BrowserProvider,
+    PlaywrightActionOutcomeUnknownError,
+    PlaywrightBrowserError,
+    browser_action_requires_control,
+    browser_provider_capabilities,
+)
 from mindroom.desktop.command_journal import DesktopCommandJournal, controller_journal_key
 from mindroom.desktop.command_parameters import (
     optional_bool_parameter,
@@ -38,14 +46,6 @@ from mindroom.desktop.filesystem import DesktopFilesystem, DesktopFilesystemErro
 from mindroom.desktop.gui_actions import execute_batch_step, execute_fallback_control, execute_semantic_control
 from mindroom.desktop.media import MEDIA_UPLOAD_TIMEOUT_SECONDS, DesktopMediaError, upload_encrypted_media
 from mindroom.desktop.observations import DesktopObservations, ObservedRootRef, ResolvedBatchStep
-from mindroom.desktop.playwright_mcp import (
-    BrowserImage,
-    BrowserProvider,
-    PlaywrightActionOutcomeUnknownError,
-    PlaywrightBrowserError,
-    browser_action_requires_control,
-    browser_provider_capabilities,
-)
 from mindroom.desktop.protocol import (
     DESKTOP_APP_ACTIONS,
     DESKTOP_APP_STATE_FILTER_PARAMETERS,

@@ -11553,7 +11553,7 @@ Set up and run the bridge from the [macOS app](https://docs.mindroom.chat/instal
   On Linux and Windows, coordinate input is not bound to an app window, so whatever window covers the point receives it.
 - **Read-only folders and shell commands**: These need no application selection or macOS permissions, and they require macOS or Linux.
   On Windows, `mindroom desktop access` refuses to save them and `mindroom desktop run` refuses to start while either is saved; run `mindroom desktop access --clear-folders --no-shell` to turn them off.
-- **Signed-in browser profile** (optional): Node.js 18 or newer, Chrome or Brave, and the official Playwright MCP Bridge extension in the browser profile MindRoom will use.
+- **Signed-in browser profile** (optional): A Chromium-based browser (Chrome, Brave, Edge, Arc, Vivaldi, or Chromium) with the first-party **MindRoom Browser Control** MV3 extension installed via `mindroom desktop install-browser-extension`.
 
 Application access needs an unlocked graphical session; folder and shell access also work on a headless computer or when macOS display mapping is unavailable (for example, with the lid closed).
 
@@ -11766,23 +11766,26 @@ See [Local Approval](#local-approval) for what each choice covers.
 
 ### Use the Signed-In Browser Profile
 
-The `browser` tool's desktop target drives the user's real browser profile through the official [Playwright MCP Bridge extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm).
-Install the extension in the local browser profile, then start the bridge with `--browser-extension`.
-The bridge also needs at least one allowed application, saved or passed with `--allow-app`; without one, starting browser control fails with `Desktop GUI is unavailable for browser control`.
-For Brave on macOS, also pass its executable and user-data root:
+The `browser` tool's desktop target drives your signed-in Chromium-based browser (Chrome, Brave, Edge, Arc, Vivaldi, or Chromium) through the first-party **MindRoom Browser Control** MV3 extension and a local per-user Native Messaging CDP relay.
+
+1. Install the extension files and register Native Messaging host manifests for detected browsers:
+
+```bash
+mindroom desktop install-browser-extension
+```
+
+2. Open your browser's extensions page (for example `chrome://extensions` or `brave://extensions`), turn on **Developer mode**, click **Load unpacked**, and select the extension directory printed by the installer.
+   If you want agents to access local `file://` pages or upload local files through the browser, also enable **Allow access to file URLs** on the extension's details page.
+3. Start the desktop bridge with `--browser-extension` (and `--allow-control` plus at least one saved or `--allow-app` application when using `browser_control`; without an allowed app, browser control fails with `Desktop GUI is unavailable for browser control`):
 
 ```bash
 mindroom desktop run \
   --allow-control \
-  --browser-extension \
-  --browser-executable "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser" \
-  --browser-user-data-dir "$HOME/Library/Application Support/BraveSoftware/Brave-Browser"
+  --browser-extension
 ```
 
-For Chrome, omit the two path options to use normal Chrome discovery, or provide the matching Chrome paths.
-`browser_control(action="start", target="desktop")` requires the local control lease, starts Playwright MCP locally through `npx`, and opens the extension's connection page, where the user chooses an initial tab.
-To reconnect after bridge restarts without another browser prompt, store the reconnect token that page shows as `PLAYWRIGHT_MCP_EXTENSION_TOKEN` in the local MindRoom `.env` file with owner-only permissions.
-Treat that token as a browser-control credential, never commit it, and regenerate it from the extension page if it is exposed.
+The extension connects automatically over local per-user Native Messaging and reconnects automatically across bridge restarts.
+Open the **MindRoom Browser Control** toolbar popup to check connection status, pause or resume automation, attach or detach tabs, or click **Use This Browser** to switch the active browser when more than one Chromium browser is connected.
 
 See [`browser`](https://docs.mindroom.chat/tools/web-scraping-and-browser/#browser) for the desktop target's configuration and supported actions.
 For app-level control of the browser window, or for Safari and other browsers, allowlist the browser as an application.
@@ -11810,7 +11813,9 @@ For app-level control of the browser window, or for Safari and other browsers, a
     Controlling a web browser or Matrix client signed in as you, such as MindRoom Chat in a browser or Element, or a browser with a local MindRoom dashboard session, lets an agent act as you: it can answer its own Matrix tool approvals, send `!` commands, and instruct other agents.
     Allowlist these only when you would also approve everything the agent could run or send as you.
 
-Enabling the browser extension grants access to every tab and the signed-in state of the connected profile, not one tab or origin.
+Enabling the browser extension grants access to every attachable tab and the signed-in state of the connected profile, not one tab or origin.
+In extension mode, read-only observation (`status`, `tabs`) lists open tabs without attaching the debugger, while tab-level reads (`snapshot`, `screenshot`) lazily attach `chrome.debugger` to the targeted tab with a stable `targetId`.
+Mutating browser actions (`browser_control`) require an active local control lease, and pausing in the extension toolbar popup or disconnecting the browser session detaches all debugger sessions immediately.
 It is not a network sandbox: MindRoom validates URLs passed to `open`, but redirects and page scripts keep the profile's normal network reach.
 
 ### What Leaves the Computer
@@ -13768,21 +13773,20 @@ Use it when you need remote navigation, screenshots, and page reads without the 
 Both can drive two targets:
 
 - `target="host"` (default) controls MindRoom's own Chromium on the MindRoom host, or in the agent's worker when `browser` is listed in `worker_tools`.
-- `target="desktop"` controls the user's own signed-in Chrome or Brave profile through the [Matrix Desktop Bridge](https://docs.mindroom.chat/tools/desktop/), which owns extension installation, the local control lease, and the trust model.
+- `target="desktop"` controls the user's own signed-in Chromium-based browser (Chrome, Brave, Edge, Arc, Vivaldi, or Chromium) through the [Matrix Desktop Bridge](https://docs.mindroom.chat/tools/desktop/), which owns extension installation, the local control lease, and the trust model.
 
 Call `browser_read(action="help")` or `browser_read(action="actions")` to list the actions and `act` request kinds.
 
 | Function | Action | Host | Desktop |
 | --- | --- | --- | --- |
 | `browser_read` | `status`, `profiles`, `tabs`, `snapshot`, `screenshot`, `console`, `help`, `actions` | Yes | Yes |
-| `browser_control` | `start`, `stop`, `open` | Yes | Yes |
-| `browser_control` | `focus`, `close`, `navigate`, `pdf`, `upload`, `dialog`, `act` | Yes | No |
+| `browser_control` | `start`, `stop`, `open`, `focus`, `close`, `navigate`, `pdf`, `upload`, `dialog`, `act` | Yes | Yes |
 
-On the host target, `snapshot()` returns `ai` or `aria` format with element refs that later `act()` and `screenshot()` calls can use.
+On both targets, `snapshot()` returns `ai` or `aria` format with element refs that later `act()` and `screenshot()` calls can use, and `tabs()` returns stable `targetId` handles for tab-bound actions (`snapshot`, `screenshot`, `console`, `focus`, `close`, `navigate`, `pdf`, `upload`, `dialog`, `act`).
 `act()` takes `request.kind` set to `click`, `type`, `press`, `hover`, `drag`, `select`, `fill`, `resize`, `wait`, `evaluate`, or `close`.
 A host-target call that has not finished after 120 seconds fails with an error and the reply continues, but work it already sent to the page, such as a running script or a pending upload, may keep going.
 After such a failure, check the tab with `tabs()`: close it with `close()` if it is marked unresponsive, and otherwise take a new `snapshot()` before acting on it again.
-The desktop target returns the browser's native accessibility snapshot and rejects `targetId` and host-only options such as `profile`, snapshot format hints, `inputRef`, and `timeoutMs`.
+The desktop target supports stable `targetId` targeting and all `browser_read` and `browser_control` actions across extension, managed-profile, and CDP modes (while rejecting host-only options such as `profile`, `inputRef`, and `timeoutMs`).
 Desktop-target calls always run in the primary process, so routing `browser` to a worker isolates only host-target calls.
 To show the worker browser to the user, see [Agent Chat UI Actions](https://docs.mindroom.chat/tools/chat-ui/#show-the-worker-browser).
 
@@ -29430,14 +29434,20 @@ See the [Matrix Desktop Bridge](https://docs.mindroom.chat/tools/desktop/) guide
 │ --help  -h        Show this message and exit.                                          │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Set up and run ───────────────────────────────────────────────────────────────────────╮
-│ setup    Pair and save the connection shared with the macOS app.                       │
-│ access   Save the read-only folders and shell access shared with the macOS app.        │
-│ run      Run the bridge with the saved app, folder, and shell setup.                   │
+│ setup                       Pair and save the connection shared with the macOS app.    │
+│ access                      Save the read-only folders and shell access shared with    │
+│                             the macOS app.                                             │
+│ run                         Run the bridge with the saved app, folder, and shell       │
+│                             setup.                                                     │
+│ install-browser-extension   Install the MindRoom browser extension and native host.    │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Advanced ─────────────────────────────────────────────────────────────────────────────╮
-│ app      Serve the macOS app's private helper over standard input and output.          │
-│ login    Log in once, create an Olm device, and save its access token privately.       │
-│ pair     Claim one requester-agent pairing through authenticated Matrix E2EE.          │
+│ app                         Serve the macOS app's private helper over standard input   │
+│                             and output.                                                │
+│ login                       Log in once, create an Olm device, and save its access     │
+│                             token privately.                                           │
+│ pair                        Claim one requester-agent pairing through authenticated    │
+│                             Matrix E2EE.                                               │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 
 
@@ -29678,19 +29688,18 @@ Applications stay observe-only unless `--allow-control` grants a short lease, an
 │                                                             setup (80 unless changed).       │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Browser ────────────────────────────────────────────────────────────────────────────────────╮
-│ --browser-extension    --no-browser-extension      Expose Playwright MCP control of an       │
-│                                                    existing browser profile when its         │
-│                                                    extension is installed.                   │
+│ --browser-extension    --no-browser-extension      Expose stable browser automation via the  │
+│                                                    first-party MindRoom Browser Control      │
+│                                                    extension.                                │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Browser extension ──────────────────────────────────────────────────────────────────────────╮
-│ --browser-executable             PATH                       Chrome-family executable to open │
-│                                                             the Playwright extension         │
-│                                                             connection page, including       │
-│                                                             Brave.                           │
+│ --browser-executable             PATH                       Optional Chrome-family           │
+│                                                             executable path (primarily for   │
+│                                                             profile mode).                   │
 │ --browser-user-data-dir          PATH                       Existing browser user-data root  │
 │                                                             containing the profile where the │
 │                                                             extension is installed.          │
-│ --browser-timeout-seconds        INTEGER RANGE [1<=x<=120]  Local Playwright MCP call        │
+│ --browser-timeout-seconds        INTEGER RANGE [1<=x<=120]  Local desktop browser call       │
 │                                                             timeout.                         │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Controller ─────────────────────────────────────────────────────────────────────────────────╮
@@ -29705,6 +29714,46 @@ Applications stay observe-only unless `--allow-control` grants a short lease, an
 │ --matrix-http-headers-file        PATH  Owner-only JSON file of HTTP headers added to every  │
 │                                         Matrix request.                                      │
 │                                         [env var: MINDROOM_DESKTOP_MATRIX_HTTP_HEADERS_FILE] │
+╰──────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+```
+
+<!-- OUTPUT:END -->
+
+### desktop install-browser-extension
+
+Sync the first-party MindRoom Browser Control MV3 extension to a local directory and register Chromium Native Messaging host manifests for detected browsers.
+
+<!-- CODE:START -->
+<!-- from mindroom.cli.main import app -->
+<!-- from typer import rich_utils -->
+<!-- from typer.testing import CliRunner -->
+<!-- runner = CliRunner() -->
+<!-- previous_max_width = rich_utils.MAX_WIDTH -->
+<!-- rich_utils.MAX_WIDTH = 96 -->
+<!-- result = runner.invoke(app, ["desktop", "install-browser-extension", "--help"]) -->
+<!-- rich_utils.MAX_WIDTH = previous_max_width -->
+<!-- print("```") -->
+<!-- print(result.output) -->
+<!-- print("```") -->
+<!-- CODE:END -->
+<!-- OUTPUT:START -->
+<!-- ⚠️ This content is auto-generated by `markdown-code-runner`. -->
+```
+
+ Usage: root desktop install-browser-extension [OPTIONS]
+
+ Install the MindRoom browser extension and native host.
+
+╭─ Options ────────────────────────────────────────────────────────────────────────────────────╮
+│ --extension-dir            PATH  Destination directory for the synced unpacked browser       │
+│                                  extension.                                                  │
+│ --host-executable          PATH  Explicit Native Messaging host executable path (defaults to │
+│                                  MindRoom helper/launcher).                                  │
+│ --all-browsers                   Write Native Messaging manifests for all supported Chromium │
+│                                  browsers even if not detected.                              │
+│ --help             -h            Show this message and exit.                                 │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
 
 

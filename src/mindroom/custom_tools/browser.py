@@ -43,10 +43,10 @@ from mindroom.custom_tools.desktop_attachment import (
     register_runtime_screenshot_attachment,
     screenshot_attachment_result_fields,
 )
+from mindroom.desktop.browser_contract import SUPPORTED_BROWSER_ACTIONS, browser_action_requires_control
 from mindroom.desktop.client import desktop_response_router
 from mindroom.desktop.configuration import DesktopConfigurationStatus
 from mindroom.desktop.media import download_encrypted_screenshot
-from mindroom.desktop.playwright_mcp import SUPPORTED_BROWSER_ACTIONS, browser_action_requires_control
 from mindroom.desktop.protocol import MAX_COMMAND_TTL_MS, DesktopCommand
 from mindroom.file_access import AuthorizedFile, resolve_agent_file
 from mindroom.logging_config import get_logger

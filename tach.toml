@@ -6874,6 +6874,7 @@ visibility = ["mindroom.cli.desktop"]
 path = "mindroom.desktop.bridge_session"
 depends_on = [
     "mindroom.desktop.bridge",
+    "mindroom.desktop.browser_extension_hub",
     "mindroom.desktop.command_journal",
     "mindroom.desktop.filesystem",
     "mindroom.desktop.login_environment",
@@ -7051,8 +7052,48 @@ depends_on = [
 ]
 
 [[modules]]
-path = "mindroom.desktop.playwright_mcp"
-depends_on = ["mindroom.browser.playwright_mcp_session"]
+path = "mindroom.desktop.browser_contract"
+depends_on = []
+
+[[modules]]
+path = "mindroom.desktop.native_messaging_framing"
+depends_on = []
+
+[[modules]]
+path = "mindroom.desktop.native_messaging_shim"
+depends_on = [
+    "mindroom.desktop.native_messaging_framing",
+]
+
+[[modules]]
+path = "mindroom.desktop.browser_extension_hub"
+depends_on = [
+    "mindroom.desktop.native_messaging_framing",
+    "mindroom.logging_config",
+]
+
+[[modules]]
+path = "mindroom.desktop.extension_cdp_relay"
+depends_on = [
+    "mindroom.desktop.browser_extension_hub",
+]
+
+[[modules]]
+path = "mindroom.desktop.local_browser_extension"
+depends_on = [
+    "mindroom.desktop.browser_contract",
+    "mindroom.desktop.browser_extension_hub",
+    "mindroom.desktop.extension_cdp_relay",
+]
+visibility = [
+    "mindroom.desktop.local_browser",
+]
+
+[[modules]]
+path = "mindroom.desktop.browser_extension_install"
+depends_on = [
+    "mindroom.desktop.native_messaging_framing",
+]
 
 [[modules]]
 path = "mindroom.desktop.local_browser_runtime"
@@ -7060,7 +7101,7 @@ depends_on = [
     "mindroom.atomic_file",
     "mindroom.browser.fetch_guard",
     "mindroom.desktop.native_config",
-    "mindroom.desktop.playwright_mcp",
+    "mindroom.desktop.browser_contract",
     "mindroom.path_confinement",
     "mindroom.server_fetch_url",
 ]
@@ -7077,7 +7118,7 @@ depends_on = [
     "mindroom.browser.page_controller",
     "mindroom.desktop.filesystem",
     "mindroom.desktop.local_browser_runtime",
-    "mindroom.desktop.playwright_mcp",
+    "mindroom.desktop.browser_contract",
 ]
 visibility = [
     "mindroom.desktop.local_browser",
@@ -7090,10 +7131,11 @@ depends_on = [
     "mindroom.browser.fetch_guard",
     "mindroom.browser.page_controller",
     "mindroom.browser.profile_locks",
+    "mindroom.desktop.browser_contract",
     "mindroom.desktop.local_browser_actions",
+    "mindroom.desktop.local_browser_extension",
     "mindroom.desktop.local_browser_runtime",
     "mindroom.desktop.native_config",
-    "mindroom.desktop.playwright_mcp",
 ]
 visibility = [
     "mindroom.desktop.bridge_session",
@@ -7184,7 +7226,7 @@ depends_on = [
     "mindroom.desktop.file_actions",
     "mindroom.desktop.gui_actions",
     "mindroom.desktop.media",
-    "mindroom.desktop.playwright_mcp",
+    "mindroom.desktop.browser_contract",
     "mindroom.desktop.protocol",
     "mindroom.desktop.filesystem",
     "mindroom.desktop.shell",
@@ -8052,6 +8094,7 @@ depends_on = [
 path = "mindroom.cli.desktop"
 depends_on = [
     "mindroom.cli.config",
+    "mindroom.desktop.browser_extension_install",
     "mindroom.cli.help_format",
     "mindroom.constants",
     "mindroom.desktop.bridge_session",
@@ -13296,12 +13339,18 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.desktop.native_entry"
-depends_on = ["mindroom.constants", "mindroom.desktop.native_host"]
+depends_on = [
+    "mindroom.constants",
+    "mindroom.desktop.native_host",
+    "mindroom.desktop.native_messaging_framing",
+    "mindroom.desktop.native_messaging_shim",
+]
 
 [[modules]]
 path = "mindroom.desktop.native_host"
 depends_on = [
     "mindroom.desktop.bridge_session",
+    "mindroom.desktop.browser_extension_hub",
     "mindroom.desktop.command_journal",
     "mindroom.desktop.local_browser_runtime",
     "mindroom.desktop.local_dashboard",
@@ -17119,7 +17168,7 @@ depends_on = [
     "mindroom.desktop.client",
     "mindroom.desktop.configuration",
     "mindroom.desktop.media",
-    "mindroom.desktop.playwright_mcp",
+    "mindroom.desktop.browser_contract",
     "mindroom.desktop.protocol",
     "mindroom.file_access",
     "mindroom.matrix.olm_to_device",
