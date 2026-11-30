@@ -62,6 +62,7 @@ from mindroom.hooks import (
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import File, Image
 from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE
 from mindroom.llm.provider import (
     Capabilities,
     ModelRequest,
@@ -93,7 +94,7 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_origin import TurnIntent
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY, run_usage_snapshot
 from tests.conftest import install_model_providers, prepare_history_for_run_for_test, seed_session
-from tests.fakes.scripted_model import ScriptedModel, answer, calls, estimate_only_model, tool_call
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, estimate_only_model, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import (
     TEST_AGENT_SCOPE,
@@ -519,6 +520,38 @@ async def test_a_request_compacts_only_once_its_size_exceeds_the_limit(
     await _run(_Agent(ToolLoopModel(tool_rounds=2), config, paths), "Do the task")
 
     assert bool(summary_calls.inputs) is compacts
+
+
+@pytest.mark.asyncio
+async def test_client_triggered_native_route_folds_warm_tool_loop_at_trigger(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After a tool result crosses the trigger but not the limit, fold using the live warm request."""
+    config, paths = _config(tmp_path, context_window=32_000)
+    assert config.defaults.compaction is not None
+    config.defaults.compaction.model = None
+    native = NativeCompactionReplay(route="direct-claude", threshold=1_500)
+    model = ScriptedModel(
+        turns=[
+            calls(
+                tool_call("probe", "call_probe"),
+                metrics=usage(input_tokens=1_000, output_tokens=10, cache_read_tokens=900),
+            ),
+            answer("A handoff summary of the result."),
+            answer("Done."),
+        ],
+        capabilities=Capabilities(native_compaction_client_triggered=True, prompt_cache=ELASTIC_PROMPT_CACHE),
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    await _run(_Agent(model, config, paths, native_compaction=native), "Do the task")
+
+    original, fork, resumed = model.requests
+    assert original.native_compaction == fork.native_compaction == native
+    assert "CONTEXT COMPACTION" in str(fork.messages[-1].content)
+    assert any(message.role == "tool" and message.content == TOOL_RESULT for message in fork.messages)
+    assert resumed.native_compaction is None
+    assert any(is_compaction_summary(message) for message in resumed.messages)
 
 
 @pytest.mark.asyncio

@@ -249,6 +249,19 @@ class _Policy:
     sizer: RequestSizer
 
 
+def _mid_turn_trigger(policy: _Policy, request: ModelRequest) -> int | None:
+    """Client-triggered native routes need a fold at the native soft threshold, not just at the limit."""
+    limit, native = policy.limit, request.native_compaction
+    if (
+        limit is not None
+        and policy.sizer.model.capabilities.native_compaction_client_triggered
+        and native is not None
+        and native.threshold is not None
+    ):
+        return min(limit, native.threshold)
+    return limit
+
+
 async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> None:
     messages = state.messages
     live_request = state.request()
@@ -263,7 +276,8 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
         return
     # Sizing can tokenize the whole request, so it stays off the event loop that serves every room.
     request_size = await asyncio.to_thread(policy.sizer.size, live_request)
-    if not requested and (policy.limit is None or request_size.tokens <= policy.limit):
+    trigger = _mid_turn_trigger(policy, live_request)
+    if not requested and (trigger is None or request_size.tokens <= trigger):
         return
     if (
         not requested
@@ -274,6 +288,7 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
             scope_fold,
             live_request,
             request_size,
+            trigger=trigger,
             allowed=compaction.allow_tool_output_pruning,
             pruned_tool_output_version=compaction.pruned_tool_output_version,
         )
@@ -323,12 +338,13 @@ async def _prune_before_fold(
     live_request: ModelRequest,
     before: RequestSize,
     *,
+    trigger: int | None,
     allowed: bool,
     pruned_tool_output_version: int,
 ) -> bool:
     store, session = scope_fold
     if (
-        policy.limit is None
+        trigger is None
         or has_in_turn_fallback(state.messages)
         or not can_prune_tool_outputs(policy.sizer.model, live_request, session.runs, allowed=allowed)
     ):
@@ -347,7 +363,7 @@ async def _prune_before_fold(
     if not tier1_pruning_avoids_compaction(
         before_tokens=before.tokens,
         effective_after_tokens=trial.tokens,
-        target_tokens=policy.limit,
+        target_tokens=trigger,
         limit_tokens=None,
         allows_prefix_mutation=before.cache.allows_prefix_mutation,
     ):

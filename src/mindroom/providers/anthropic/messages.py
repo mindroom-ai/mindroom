@@ -17,7 +17,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
 
 import anthropic
-from anthropic import NOT_GIVEN, AsyncAnthropic, AsyncAnthropicVertex
+from anthropic import NOT_GIVEN, AsyncAnthropic, AsyncAnthropicVertex, NotGiven
 from anthropic.lib.streaming import (
     ParsedBetaContentBlockStopEvent,
     ParsedBetaMessageStopEvent,
@@ -37,7 +37,7 @@ from anthropic.types.beta import (
 
 from mindroom.constants import PROVIDER_ENV_KEYS
 from mindroom.credentials.environment import get_secret_from_env
-from mindroom.llm.errors import ProviderError
+from mindroom.llm.errors import ProviderError, WarmCacheUnavailableError
 from mindroom.llm.provider import (
     STRUCTURED_OUTPUT_TOOL,
     Capabilities,
@@ -314,7 +314,8 @@ class ClaudeProvider:
                 # The SDK's streamed accumulator drops signature_delta on compaction blocks. An explicit
                 # timeout also bypasses the SDK's high-max_tokens check for non-streaming requests.
                 assert isinstance(client, AsyncAnthropic)
-                kwargs["timeout"] = self.settings.timeout or 600.0
+                timeout = client.timeout
+                kwargs.setdefault("timeout", 600.0 if timeout is None or isinstance(timeout, NotGiven) else timeout)
                 response = await client.beta.messages.create(**kwargs)
                 for ending in self._finished_turn(response, request, body, timer):
                     yield ending
@@ -593,7 +594,7 @@ class ClaudeProvider:
         if output_tool:
             body = {**body, "tool_choice": {"type": "tool", "name": STRUCTURED_OUTPUT_TOOL}}
         if request.compact_on_demand:
-            body = _with_on_demand_compaction(body)
+            body = _with_on_demand_compaction(body, warm_cache_only=overrides.warm_cache_only)
         return _RequestBody(
             kwargs=body,
             messages=projected,
@@ -946,19 +947,25 @@ def _structured_output(route: ClaudeRouteKind, model_id: str, settings: ClaudeSe
     return "forced_tool" if supports_forced_tool_use(model_id, manual_thinking=manual_thinking) else "json_mode"
 
 
-def _with_on_demand_compaction(body: dict[str, Any]) -> dict[str, Any]:
+def _with_on_demand_compaction(body: dict[str, Any], *, warm_cache_only: bool) -> dict[str, Any]:
     """Drop reply-shaping parameters, including raw overrides, without rebuilding the cache ladder."""
-    extra = dict(body["extra_body"]) if body.get("extra_body") else {}
+    extra = dict(body.pop("extra_body", None) or {})
+    effective = {**body, **extra}
+    output = effective.get("output_config") or {}
+    forced_tool = (effective.get("tool_choice") or {}).get("type") in {"any", "tool"}
+    if warm_cache_only and (output.get("format") is not None or forced_tool):
+        reason = "reply_shaping_changes_cache"
+        raise WarmCacheUnavailableError(reason)
     for params in (body, extra):
-        for key in ("context_management", "stop_sequences", "stream"):
-            params.pop(key, None)
-        output = params.pop("output_config", None) or {}
-        if shaping := {key: value for key, value in output.items() if key != "format"}:
-            params["output_config"] = shaping
-        if (params.get("tool_choice") or {}).get("type") in {"any", "tool"}:
-            params.pop("tool_choice")
-    if "extra_body" in body:
-        extra.pop("compaction", None)
+        params.pop("stop_sequences", None)
+        params.pop("stream", None)
+        params.pop("output_config", None)
+        if forced_tool:
+            params.pop("tool_choice", None)
+    if shaping := {key: value for key, value in output.items() if key != "format"}:
+        body["output_config"] = shaping
+    extra.pop("compaction", None)
+    if extra:
         body["extra_body"] = extra
     return {**body, "compaction": on_demand_compaction()}
 
@@ -978,16 +985,21 @@ def _claude_capabilities(
         settings=settings,
         endpoint=endpoint,
     )
-    return Capabilities(
-        structured_output=_structured_output(route, model_id, settings),
-        omitted_media=frozenset({"audio", "video"}),
-        native_tool_search=native_tool_search_supported(route, model_id),
-        native_compaction=native_compaction_supported(
+    managed = (
+        on_demand
+        if route == "anthropic" and endpoint == ANTHROPIC_BASE_URL_DEFAULT
+        else native_compaction_supported(
             route=route,
             model_id=sent_model,
             settings=settings,
             endpoint=endpoint,
-        ),
+        )
+    )
+    return Capabilities(
+        structured_output=_structured_output(route, model_id, settings),
+        omitted_media=frozenset({"audio", "video"}),
+        native_tool_search=native_tool_search_supported(route, model_id),
+        native_compaction=managed,
         native_compaction_on_demand=on_demand,
         native_compaction_client_triggered=on_demand,
         # Only a model that keeps API version 2023-06-01 sends sampling controls (``_SAMPLING_CONTROL_NAMES``).

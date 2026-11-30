@@ -122,36 +122,36 @@ def on_demand_checkpoint_item(items: Sequence[dict[str, Any]]) -> dict[str, Any]
     return item
 
 
-def _after_state(message: Message) -> object:
-    return (message.provider_data or {}).get(AFTER_CHECKPOINT_KEY)
-
-
-def _checkpoint_items(message: Message, route: str | None, checkpoint: object) -> list[dict[str, Any]]:
-    if (
-        route is None
-        or message.role != "assistant"
-        or not isinstance(checkpoint, dict)
-        or checkpoint.get("route") != route
-    ):
-        return []
-    items = checkpoint.get("items")
-    if not isinstance(items, list) or not items or not all(isinstance(item, dict) for item in items):
-        return []
-    return items if _is_checkpoint(items[0]) else []
+def _checkpoints(message: Message) -> Iterator[tuple[bool, str, object, list[dict[str, Any]]]]:
+    """Read valid checkpoints newest first as (after answer, route, basis, items)."""
+    if message.role != "assistant":
+        return
+    after_state = (message.provider_data or {}).get(AFTER_CHECKPOINT_KEY)
+    for after, state in ((True, after_state), (False, message.meta.native_compaction)):
+        if not isinstance(state, dict) or not isinstance(route := state.get("route"), str) or not route:
+            continue
+        items, basis = state.get("items"), state.get("basis")
+        if not isinstance(items, list) or not items or not all(isinstance(item, dict) for item in items):
+            continue
+        valid = (
+            isinstance(basis, str) and bool(basis) and on_demand_checkpoint_item(items) is not None
+            if after
+            else _is_checkpoint(items[0])
+        )
+        if valid:
+            yield after, route, basis, items
 
 
 def after_checkpoint_items(message: Message, route: str | None) -> list[dict[str, Any]]:
     """Read the post-answer checkpoint on its own replay route."""
-    state = _after_state(message)
-    if not isinstance(state, dict) or not isinstance(basis := state.get("basis"), str) or not basis:
-        return []
-    items = _checkpoint_items(message, route, state)
-    return items if on_demand_checkpoint_item(items) is not None else []
+    return next((items for after, item_route, _, items in _checkpoints(message) if after and item_route == route), [])
 
 
 def checkpoint_items(message: Message, route: str | None) -> list[dict[str, Any]]:
     """Prefer the checkpoint that consumed this answer over the one that produced it."""
-    return after_checkpoint_items(message, route) or _checkpoint_items(message, route, message.meta.native_compaction)
+    if route is None:
+        return []
+    return next((items for _, item_route, _, items in _checkpoints(message) if item_route == route), [])
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,43 +166,24 @@ class NativeCheckpoint:
 
 def extract_native_checkpoint(message: Message) -> NativeCheckpoint | None:
     """Return the native checkpoint produced on ``message``, or None when ``message`` produced none."""
-    state = message.meta.native_compaction
-    if not isinstance(state, dict) or not isinstance(route := state.get("route"), str) or not route:
-        return None
-    items = _checkpoint_items(message, route, state)
-    if not items:
-        return None
-    content = items[0].get("content")
-    if isinstance(content, str):
-        return NativeCheckpoint(message_id=message.id, route=route, summary=content, encrypted=False)
-    return NativeCheckpoint(message_id=message.id, route=route, summary=None, encrypted=True)
+    for after, route, _, items in _checkpoints(message):
+        if not after:
+            content = items[0].get("content")
+            summary = content if isinstance(content, str) else None
+            return NativeCheckpoint(message_id=message.id, route=route, summary=summary, encrypted=summary is None)
+    return None
 
 
 def native_checkpoint_id(message: Message) -> str | None:
-    """Return the message's id when the provider compacted on it, whatever its route, else None."""
-    state = _after_state(message)
-    if message.id and isinstance(state, dict) and after_checkpoint_items(message, state.get("route")):
-        return f"{message.id}:after"
-    checkpoint = extract_native_checkpoint(message)
-    return checkpoint.message_id if checkpoint is not None else None
+    """Return the id of the newest valid checkpoint on this message, if any."""
+    for after, _, _, _ in _checkpoints(message):
+        return f"{message.id}:after" if after and message.id else message.id
+    return None
 
 
 def replay_basis(summary: str | None, runs: Sequence[AnyRunRecord]) -> str:
     """Identify the history a request replays: the summary in force and the runs after it, in order."""
     return hashlib.sha256(json.dumps([summary, [run.run_id for run in runs]]).encode()).hexdigest()
-
-
-def _checkpoint_states(message: Message, route: str | None = None) -> Iterator[tuple[bool, dict[str, Any]]]:
-    for after, state in ((True, _after_state(message)), (False, message.meta.native_compaction)):
-        if isinstance(state, dict):
-            match_route = state.get("route") if route is None else route
-            valid = (
-                after_checkpoint_items(message, match_route)
-                if after
-                else _checkpoint_items(message, match_route, state)
-            )
-            if valid:
-                yield after, state
 
 
 def request_replay_basis(
@@ -219,8 +200,9 @@ def request_replay_basis(
     """
     for index in range(len(runs) - 1, -1, -1):
         for message in reversed(runs[index].messages):
-            for after, checkpoint in _checkpoint_states(message, route):
-                recorded = checkpoint.get("basis")
+            for after, checkpoint_route, recorded, _ in _checkpoints(message):
+                if checkpoint_route != route:
+                    continue
                 if recorded != replay_basis(summary, runs[: index + after]) and (
                     require_known_basis or recorded is not None
                 ):
@@ -235,12 +217,8 @@ def iter_readable_checkpoints(runs: Sequence[AnyRunRecord]) -> Iterator[tuple[in
     for index in range(len(runs) - 1, -1, -1):
         messages = runs[index].messages
         for position in range(len(messages) - 1, -1, -1):
-            for after, checkpoint in _checkpoint_states(messages[position]):
-                item = checkpoint["items"][0]
-                if isinstance(basis := checkpoint.get("basis"), str) and isinstance(
-                    content := item.get("content"),
-                    str,
-                ):
+            for after, _, basis, items in _checkpoints(messages[position]):
+                if isinstance(basis, str) and isinstance(content := items[0].get("content"), str):
                     yield index, position, after, basis, content
 
 

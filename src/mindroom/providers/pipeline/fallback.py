@@ -216,12 +216,12 @@ async def fallback_stream(
 
     With ``transient_retries="caller"`` (such as compaction summaries), retryable errors defer to the caller's retry
     loop while non-retryable availability errors (quota, credentials) fail over immediately; ``"fallback"`` advances
-    immediately on retryable errors too. A request with ``warm_cache_only`` uses only the primary, even
-    if the cooldown would put another model first. Fallback turns are marked so later requests never reuse foreign
-    continuation or encrypted replay state.
+    immediately on retryable errors too. Warm-cache-only and native compaction requests use only the primary,
+    even if the cooldown would put another model first. Fallback turns are marked so later requests never reuse
+    foreign continuation or encrypted replay state.
     """
     primary = ChainModel(model_name, None, lambda: inner, cooldown_key)
-    pinned = request.overrides.warm_cache_only
+    pinned = request.overrides.warm_cache_only or request.compact_on_demand
     members = [primary] if pinned else _in_turn(primary, chain, allow_fallback=allow_fallback)
     # A success clears only the cooldown this request saw, not one a concurrent request set since.
     seen = {member.cooldown_key: _COOLDOWN_UNTIL.get(member.cooldown_key) for member in members}

@@ -29,12 +29,14 @@ from mindroom.history.runtime import (
     prepare_scope_history,
 )
 from mindroom.history.session_context import ScopeSessionContext
-from mindroom.history.storage import with_force_compaction
-from mindroom.history.summarizer import summarize_chunk
+from mindroom.history.storage import read_scope_state, with_force_compaction
+from mindroom.history.summarizer import SummaryModel, summarize_chunk
 from mindroom.history.summary_call import CompactionSummaryIncompleteError, SummaryBudgetExceededError
 from mindroom.history.summary_fork import remember_fork_frame, warm_frame_key
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.types import HistoryScope, ScopeSummary
+from mindroom.hooks import EVENT_COMPACTION_AFTER, CompactionHookContext, HookRegistry, hook
+from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.messages import EMPTY_META, Message, MessageMeta
 from mindroom.llm.provider import ModelRequest, NativeCompactionReplay
 from mindroom.llm.runs import RunStatus
@@ -56,16 +58,22 @@ from mindroom.providers.openai.responses_wire import conversation_digest
 from mindroom.providers.registry import build_model_provider
 from mindroom.session_storage.agent_storage import create_agent_state_storage, create_state_storage
 from mindroom.session_storage.schema import quote_identifier
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.conftest import install_model_providers, request_frame, runtime_paths_for, seed_session
+from tests.fakes.scripted_model import tool_call
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import (
+    RecordingCompactionLifecycle,
     _completed_run,
     _completed_team_run,
+    _hook_runtime_context,
     _make_config,
+    _plugin,
     _session,
     _summarizer,
     _team_session,
     compact_runs,
+    completed_outcome,
     record_native_checkpoint,
     stamp_request_identity,
 )
@@ -86,8 +94,15 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.config.main import Config
+    from mindroom.history.request_size import RequestFrame
     from mindroom.history.runtime import PreparedScopeHistory
-    from mindroom.history.types import CompactionOutcome, HistoryPreparationInputs, NativeHistory, PreparedHistoryState
+    from mindroom.history.types import (
+        CompactionLifecycle,
+        CompactionOutcome,
+        HistoryPreparationInputs,
+        NativeHistory,
+        PreparedHistoryState,
+    )
     from mindroom.llm.provider import ModelProvider
     from mindroom.llm.runs import RunRecord
     from mindroom.providers.openai.responses import ResponsesAdapter
@@ -124,16 +139,18 @@ async def _prepare(
     *,
     resolved: HistoryPreparationInputs | None = None,
     allow_native_compaction: bool = True,
+    frame: RequestFrame = _FRAME,
+    lifecycle: CompactionLifecycle | None = None,
 ) -> PreparedScopeHistory:
     """Prepare the scope's history for a reply of ``_FRAME`` to ``model``, configured as ``default``."""
     return await prepare_scope_history(
         sizer=request_sizer(model, config, "default"),
-        frame=_FRAME,
+        frame=frame,
         resolved_inputs=resolved or _inputs(config),
         runtime_paths=runtime_paths_for(config),
         config=config,
         scope_context=scope_context,
-        compaction_lifecycle=None,
+        compaction_lifecycle=lifecycle,
         pipeline_timing=None,
         allow_native_compaction=allow_native_compaction,
     )
@@ -1053,21 +1070,27 @@ def _native_scope_fixture(
     *,
     checkpoint_basis: str | None = None,
     reported_tokens: int = 22_000,
+    large_tool_output: bool = False,
+    prefix_text: str = _LONG_PREFIX,
 ) -> tuple[Config, ScopeSessionContext, ModelRequest]:
     config, _paths = _make_config(
         tmp_path,
         defaults_compaction=CompactionConfig(threshold_tokens=native.threshold, reserve_tokens=1_000),
         models={"default": ModelConfig(provider="anthropic", id=model.identity.id, context_window=120_000)},
     )
-    earlier = _completed_run(
-        "earlier",
-        messages=[
-            Message(role="user", content=_LONG_PREFIX),
-            Message(role="assistant", content="Original earlier answer."),
-        ],
-    )
+    earlier_messages = [Message(role="user", content="Review the report." if large_tool_output else prefix_text)]
+    if large_tool_output:
+        call = tool_call("read_file", "tool_report", path="archive.txt")
+        earlier_messages.extend(
+            (
+                Message(role="assistant", tool_calls=[call]),
+                Message(role="tool", tool_call_id=call["id"], tool_name="read_file", content=prefix_text),
+            ),
+        )
+    earlier_messages.append(Message(role="assistant", content="Original earlier answer."))
+    earlier = _completed_run("earlier", messages=earlier_messages)
     current = Message(role="user", content="Please confirm completion.")
-    counts = TokenCounts(input_tokens=reported_tokens, output_tokens=10, cache_read_tokens=2_000)
+    counts = TokenCounts(input_tokens=reported_tokens, output_tokens=10, cache_read_tokens=min(2_000, reported_tokens))
     answer = Message(
         role="assistant",
         content="Completed as requested.",
@@ -1215,7 +1238,8 @@ async def test_direct_claude_idle_logs_a_skipped_checkpoint(tmp_path: Path, *, e
     age = policy.warm_ttl_seconds + 1 if expired else 10
 
     async def unexpected_commit(_append: Callable[[], Awaitable[bool]]) -> bool:
-        pytest.fail("A skipped compaction must not try to commit")
+        msg = "A skipped compaction must not try to commit"
+        raise AssertionError(msg)
 
     with capture_logs() as logs:
         outcome = await compact_idle_scope(
@@ -1235,6 +1259,89 @@ async def test_direct_claude_idle_logs_a_skipped_checkpoint(tmp_path: Path, *, e
     assert (event["idle_elapsed_s"], event["cache_age_s"]) == (_WARM_AT + age - _LAST_ACTIVITY_AT, age)
     assert event["request_tokens"] >= event["threshold_tokens"] == 8_000
     assert len(wire.requests) == _compaction_usage_count(context.storage) == int(not expired)
+
+
+@pytest.mark.asyncio
+async def test_foreground_native_compaction_precedes_persisting_tool_pruning(tmp_path: Path) -> None:
+    """The over-budget reply gets a native attempt before a prunable tool result can disable its native policy."""
+    wire = Wire(httpx.Response(200, json=claude_message([_SIGNED], stop_reason="compaction")))
+    model = route_provider("anthropic", tmp_path, wire)
+    native = native_settings(model, threshold=10_000)
+    assert native is not None
+    config, context, warm = _native_scope_fixture(tmp_path, model, native, large_tool_output=True)
+    assert config.defaults.compaction is not None
+    config.defaults.compaction.replay_window_tokens = 18_000
+    lifecycle = RecordingCompactionLifecycle()
+
+    observed: list[CompactionHookContext] = []
+
+    @hook(EVENT_COMPACTION_AFTER)
+    async def after(event: CompactionHookContext) -> None:
+        observed.append(event)
+
+    registry = HookRegistry.from_plugins([_plugin("native-observer", [after])])
+    paths = runtime_paths_for(config)
+    runtime = _hook_runtime_context(
+        config=config,
+        runtime_paths=paths,
+        registry=registry,
+        session_id=context.session_id,
+    )
+    session = context.session
+    assert session is not None
+    prefix = replace(warm, messages=tuple(message for run in session.runs for message in run.messages))
+    before = request_sizer(model, config, "default").size(prefix).tokens
+    with tool_runtime_context(runtime):
+        prepared = await _prepare(
+            model,
+            config,
+            context,
+            lifecycle=lifecycle,
+            frame=request_frame("New prompt. " * 300),
+        )
+
+    assert len(wire.requests) == 1
+    assert _LONG_PREFIX in str(wire.body()["messages"])
+    assert prepared.native_history is not None
+    assert prepared.native_history.native_compaction is not None
+    assert prepared.session is not None
+    assert not read_scope_state(prepared.session).pruned_tool_output_map()
+    assert prepared.session.summary is None
+    outcome = completed_outcome(lifecycle)
+    assert outcome.before_tokens == before
+    (event,) = observed
+    assert event.kind == "native"
+    assert event.compacted_run_count is None
+    assert (event.token_count_before, event.token_count_after) == (before, outcome.after_tokens)
+    assert before > outcome.after_tokens
+    assert outcome.lifecycle_notice_event_id == lifecycle.start_event_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("oversized", [False, True])
+async def test_foreground_claude_does_not_dispatch_a_tiny_or_oversized_prefix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    oversized: bool,
+) -> None:
+    """A huge incoming turn cannot by itself justify native compaction; an unfit prefix cannot be sent."""
+    wire = Wire()
+    model = route_provider("anthropic", tmp_path, wire)
+    native = native_settings(model, threshold=10_000)
+    assert native is not None
+    config, context, _warm = _native_scope_fixture(
+        tmp_path,
+        model,
+        native,
+        prefix_text=_LONG_PREFIX if oversized else "Brief prior work.",
+        reported_tokens=130_000 if oversized else 80,
+    )
+    portable = summary_model("Fallback summary.")
+    install_model_providers(monkeypatch, {"default": portable})
+    frame = _FRAME if oversized else request_frame("Incoming prompt. " * 5_000)
+    await _prepare(model, config, context, frame=frame)
+    assert not wire.requests
 
 
 @pytest.mark.asyncio
@@ -1274,8 +1381,12 @@ async def test_direct_claude_foreground_compacts_the_persisted_prefix_or_falls_b
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("later_turn", [False, True])
-async def test_portable_fold_starts_strictly_after_readable_after_checkpoint(*, later_turn: bool) -> None:
+@pytest.mark.parametrize(("later_turn", "refusal"), [(True, False), (False, False), (False, True)])
+async def test_portable_fold_starts_strictly_after_readable_after_checkpoint(
+    *,
+    later_turn: bool,
+    refusal: bool,
+) -> None:
     """Portable summaries can reuse signed Claude content but never duplicate the consumed answer."""
     user = Message(role="user", content=_LONG_PREFIX)
     answer = Message(role="assistant", content="Answer already consumed by the checkpoint.")
@@ -1293,11 +1404,19 @@ async def test_portable_fold_starts_strictly_after_readable_after_checkpoint(*, 
     later = _completed_run("after-checkpoint")
     runs = [anchor, later] if later_turn else [anchor]
     model = summary_model("Portable summary.")
-    summarizer = _summarizer(model, input_budget_tokens=60_000)
+    fallback_model = summary_model("Fallback summary.", model_id="fallback")
+    primary = summary_model(ModelSafeguardRefusal(provider="fake", usage=MessageMetrics())) if refusal else model
+    summarizer = _summarizer(
+        primary,
+        input_budget_tokens=60_000,
+        fallback=SummaryModel(fallback_model, "fallback", 16_000),
+    )
     chunk = await summarize_chunk(summarizer, None, runs)
     assert chunk is not None
     assert chunk.included_runs == runs
-    summary_input = str(model.requests[0].messages[-1].content)
+    served = fallback_model if refusal else model
+    assert chunk.model.model is served
+    summary_input = str(served.requests[0].messages[-1].content)
     assert _SIGNED["content"] in summary_input
     assert "Answer already consumed" not in summary_input
     assert _LONG_PREFIX not in summary_input
@@ -1373,3 +1492,35 @@ async def test_openrouter_claude_idle_text_fork_respects_its_native_context(tmp_
         assert _compaction_usage_count(context.storage) == 1
     else:
         assert not wire.requests
+
+
+@pytest.mark.asyncio
+async def test_native_idle_frame_is_skipped_after_summary_model_hot_reload(tmp_path: Path) -> None:
+    """A queued native frame cannot override a newly configured portable summary model."""
+    wire = Wire()
+    model = route_provider("anthropic", tmp_path, wire)
+    native = native_settings(model, threshold=32_000)
+    assert native is not None
+    config, context, _warm = _native_scope_fixture(tmp_path, model, native)
+    assert config.defaults.compaction is not None
+    config.defaults.compaction.model = "default"  # Explicit even when the same route would serve.
+
+    async def unexpected_commit(_append: Callable[[], Awaitable[bool]]) -> bool:
+        msg = "The stale warm frame must not commit"
+        raise AssertionError(msg)
+
+    with capture_logs() as logs:
+        assert (
+            await compact_idle_scope(
+                context,
+                _inputs(config),
+                model,
+                config,
+                idle_threshold=8_000,
+                guard_commit=unexpected_commit,
+                clock=lambda: _WARM_AT + 10,
+            )
+            is None
+        )
+    assert any(log.get("fork_skip_reason") == "native_compaction_active" for log in logs)
+    assert not wire.requests

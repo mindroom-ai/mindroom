@@ -453,7 +453,7 @@ async def _summarize_xml_chunk(  # noqa: PLR0915
                 rebuilt = (
                     (summary_input, included_runs, source) if fits else await build(fb.input_budget_tokens, fb_est)
                 )
-                if not rebuilt[1]:
+                if not rebuilt[0]:
                     raise
                 logger.info(
                     "Compaction summary refused; switching to fallback model",
@@ -482,7 +482,7 @@ async def _summarize_xml_chunk(  # noqa: PLR0915
                     await asyncio.sleep(retry.same_input_retry_delay_seconds)
                 else:
                     rebuilt = await build(decision.budget, estimator)
-                    if not rebuilt[1] or await asyncio.to_thread(estimator, rebuilt[0]) >= input_est:
+                    if not rebuilt[0] or await asyncio.to_thread(estimator, rebuilt[0]) >= input_est:
                         raise
                     summary_input, included_runs, source = rebuilt
                     budget = st.shrunk_budget_tokens = decision.budget

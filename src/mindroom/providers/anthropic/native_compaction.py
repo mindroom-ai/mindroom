@@ -92,16 +92,13 @@ def on_demand_native_compaction_supported(
     settings: ClaudeSettings,
     endpoint: str | None,
 ) -> bool:
-    """Only the direct Anthropic Messages API supports signed on-demand compaction."""
+    """Only the direct Messages API supports this beta; its signed replay conflicts with a remaining task budget."""
+    task_budget = (settings.effective_output_config() or {}).get("task_budget") or {}
     return (
         route == "anthropic"
         and endpoint == ANTHROPIC_BASE_URL_DEFAULT
-        and native_compaction_supported(
-            route=route,
-            model_id=model_id,
-            settings=settings,
-            endpoint=endpoint,
-        )
+        and task_budget.get("remaining") is None
+        and native_compaction_supported(route=route, model_id=model_id, settings=settings, endpoint=endpoint)
     )
 
 

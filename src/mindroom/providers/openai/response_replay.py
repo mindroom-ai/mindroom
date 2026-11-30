@@ -31,7 +31,7 @@ def recorded_output(message: Message) -> list[dict[str, Any]] | None:
 def replay_safe_compaction(item: dict[str, Any]) -> dict[str, Any]:
     """Keep only the compaction fields the input API accepts, including for previously stored output."""
     return (
-        {key: item[key] for key in ("type", "id", "encrypted_content") if key in item}
+        {key: value for key, value in item.items() if key in {"type", "id", "encrypted_content"}}
         if item.get("type") == "compaction"
         else item
     )

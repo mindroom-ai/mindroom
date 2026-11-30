@@ -18,6 +18,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.prompt_cache import prompt_activity_window
 from mindroom.llm.provider import ModelRequest, answering_identity
 from mindroom.llm.request_identity import cache_routing_digest, message_digest
+from mindroom.native_compaction import checkpoint_items
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -215,10 +216,18 @@ def _static_skip_reason(fork: SummaryFork, summary_model_identity: ModelIdentity
     managed_idle = (
         fork_only and not fork.mid_turn and fork.native_basis and replay is not None and replay.threshold is not None
     )
+    # A client-triggered route has no server auto-trigger. It can fork mid-turn when the live request
+    # still replays the whole basis rather than an opaque checkpoint that might cover only part of the fold.
+    client_fold = (
+        fork.mid_turn
+        and model.capabilities.native_compaction_client_triggered
+        and replay is not None
+        and not any(checkpoint_items(message, replay.route) for message in base.messages)
+    )
     checks = (
         (model.identity != summary_model_identity, "different_model"),
         (model.capabilities.prompt_cache is None, "prompt_cache_disabled"),
-        (replay is not None and not managed_idle, "native_compaction_active"),
+        (replay is not None and not (managed_idle or client_fold), "native_compaction_active"),
         (base.output_schema is not None, "output_schema_set"),
         (base.tool_choice is not None, "tool_choice_set"),
     )
@@ -253,7 +262,9 @@ def prepare_fork_request(
         return None, _cache_skip_reason(fork, size.cache.reason)
     if fork.context_window <= 0 or size.tokens > fork.input_limit_tokens:
         return None, "exceeds_context_window"
-    if (native := base.native_compaction) is not None:
+    if (
+        native := base.native_compaction
+    ) is not None and not fork.sizer.model.capabilities.native_compaction_client_triggered:
         # The directive and a conservative sizing cushion must both fit before the server-side trigger.
         assert native.threshold is not None
         if size.tokens + 4_096 >= native.threshold:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING
@@ -13,7 +14,6 @@ from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.failure_text import failure_text
 from mindroom.history.compaction import (
     ConversationChangedError,
-    compact_native_scope,
     compact_scope_history,
     scope_usage_recorder,
 )
@@ -24,6 +24,7 @@ from mindroom.history.native import (
     warm_native_basis,
     with_native_history,
 )
+from mindroom.history.native_checkpoint import compact_native_scope, native_prefix_overhead
 from mindroom.history.policy import (
     classify_compaction_decision,
     describe_compaction_unavailability,
@@ -60,6 +61,7 @@ from mindroom.history.tool_pruning import (
     log_tool_output_pruning,
     select_cold_turn_prune_ids,
     select_pre_reply_tier1_prune_ids,
+    tier1_min_headroom,
     tier1_pruning_avoids_compaction,
 )
 from mindroom.history.types import (
@@ -126,12 +128,10 @@ async def _build_scope_fork(
     runs: Sequence[AnyRunRecord],
     *,
     fork_only: bool = False,
+    native_basis: str | None = None,
 ) -> SummaryFork | None:
     if not runs or plan.compaction_context_window is None:
         return None
-    native_basis = None
-    if fork_only and (native := template.native_compaction) is not None:
-        native_basis = warm_native_basis(sizer.model, native, session, runs)
     if native_basis is None and (template.native_compaction is not None or latest_native_settings(runs) is not None):
         logger.info(
             "Compaction fork skipped",
@@ -258,7 +258,8 @@ async def _size_tier1_trial(
     *,
     sizing_basis: tuple[ModelRequest, RequestSize],
 ) -> tuple[RequestSize, CompactionDecision] | None:
-    trial = await asyncio.to_thread(sizer.size_after_pruning, *sizing_basis, trial_request)
+    base_request, base_size = sizing_basis
+    trial = await asyncio.to_thread(sizer.size_after_pruning, base_request, base_size, trial_request)
     decision = decide(request_tokens=trial.tokens, allow_native_compaction=False)
     target = original.target_tokens
     assert target is not None  # Automatic required compaction always has a trigger or limit target.
@@ -293,6 +294,7 @@ async def _size_scope_replay(
     static_tokens: int,
     allow_tool_output_pruning: bool,
     pruned_tool_output_version: int,
+    defer_client_compaction: bool = True,
 ) -> _SizedScopeReplay:
     """Size the provisional request, committing only the tool-output projections it will send."""
     session = scope_context.session
@@ -333,7 +335,8 @@ async def _size_scope_replay(
     ):
         pruned = await persist(ids)
         probe_request = request(history=project(), native=native_history)
-        sized = await asyncio.to_thread(sizer.size_after_pruning, *sizing_basis, probe_request)
+        base_request, base_size = sizing_basis
+        sized = await asyncio.to_thread(sizer.size_after_pruning, base_request, base_size, probe_request)
         log_tool_output_pruning(
             "Cold-turn tool output pruning",
             scope_context.scope.key,
@@ -349,10 +352,15 @@ async def _size_scope_replay(
         plan=execution_plan,
         force_compact_before_next_run=state.force_compact_before_next_run,
         summary_request_tokens=static_tokens + summary_tokens,
-        # Client-triggered routes must compact explicitly before the reply, never on the server during it.
-        allow_native_compaction=native_route is not None
-        and not sizer.model.capabilities.native_compaction_client_triggered,
+        allow_native_compaction=native_route is not None,
     )
+    if native_route is not None and sizer.model.capabilities.native_compaction_client_triggered:
+        decision = decide(request_tokens=request_size.tokens)
+        provisional = _SizedScopeReplay(probe_request, native_history, request_size, decision)
+        # Native gets first use of the original prefix, even if the reply would exceed the limit.
+        if defer_client_compaction or not _client_compaction_due(sizer, provisional):
+            return provisional
+        decide = partial(decide, allow_native_compaction=False)
     request_size, compaction_decision = await _sized_without_held_updates(
         sizer,
         probe_request,
@@ -391,37 +399,76 @@ async def _size_scope_replay(
     return _SizedScopeReplay(probe_request, native_history, request_size, compaction_decision)
 
 
+def _client_compaction_due(sizer: RequestSizer, sized: _SizedScopeReplay) -> bool:
+    trigger = sized.decision.trigger_tokens
+    return (
+        sizer.model.capabilities.native_compaction_client_triggered
+        and sized.request.native_compaction is not None
+        and trigger is not None
+        and sized.size.tokens > trigger
+    )
+
+
 async def _compact_native_before_reply(
     context: ScopeSessionContext,
     sizer: RequestSizer,
     frame: RequestFrame,
     plan: ResolvedHistoryExecutionPlan,
     runs: Sequence[AnyRunRecord],
-    sized: _SizedScopeReplay,
-) -> bool:
-    """Compact the durable prefix on a client-triggered route; report whether the reply must re-size it."""
-    trigger = plan.trigger_tokens
-    if (
-        not sizer.model.capabilities.native_compaction_client_triggered
-        or sized.request.native_compaction is None
-        or trigger is None
-        or sized.size.tokens <= trigger
-    ):
-        return False
-    prefix = replace(sized.request, messages=sized.request.messages[: -len(frame.turn.in_request_order())])
+    request: ModelRequest,
+    lifecycle: CompactionLifecycle | None,
+) -> None:
+    """Try the durable prefix, without the incoming turn, before pruning or portable compaction can change it."""
+    trigger, fit_limit = plan.trigger_tokens, plan.fit_limit_tokens
+    if not runs or trigger is None or fit_limit is None:
+        return
+    prefix = replace(request, messages=request.messages[: -len(frame.turn.in_request_order())])
+    prefix_size, (_, overhead) = await asyncio.to_thread(
+        lambda: (sizer.size(prefix).tokens, native_prefix_overhead(sizer.model, prefix)),
+    )
+    if prefix_size > fit_limit or prefix_size - overhead < tier1_min_headroom(trigger):
+        return
     fork = SummaryFork(sizer, prefix, plan.replay_window_tokens or 0, plan.reserve_tokens, mid_turn=False)
-    try:
-        outcome = await compact_native_scope(
-            context,
-            plan,
-            fork,
-            runs,
-            before_tokens=sized.size.tokens,
-            threshold_tokens=trigger,
-        )
-    except ConversationChangedError:
-        return True  # The durable log was reloaded; the previous size and basis no longer apply.
-    return outcome is not None
+
+    run_native = partial(
+        compact_native_scope,
+        context,
+        plan,
+        fork,
+        runs,
+        before_tokens=prefix_size,
+        threshold_tokens=trigger,
+    )
+    if lifecycle is None:
+        # The scope was reloaded on a conflict; the caller sizes its new prefix.
+        with suppress(ConversationChangedError):
+            await run_native()
+        return
+
+    async def compact(_progress: _Progress | None, complete: _Complete) -> CompactionOutcome | None:
+        outcome = await run_native()
+        return await complete(outcome) if outcome is not None else None
+
+    await run_scope_compaction_with_lifecycle(
+        mode="auto",
+        session_id=context.session_id,
+        scope=context.scope,
+        execution_plan=plan,
+        history_budget=trigger,
+        current_history_tokens=prefix_size,
+        runs_before=len(runs),
+        compaction_lifecycle=lifecycle,
+        compact=compact,
+    )
+
+
+def _frame_static_tokens(model: ModelProvider, frame: RequestFrame) -> tuple[int, int]:
+    """Size the reply's fixed input, and for client compaction size it without the incoming turn."""
+    reply = model.request_tokens(frame.request())
+    if not model.capabilities.native_compaction_client_triggered:
+        return reply, reply
+    prefix = replace(frame.template, messages=tuple(frame.system_messages))
+    return reply, model.request_tokens(prefix)
 
 
 @timed("system_prompt_assembly.history_prepare.scope_history")
@@ -447,14 +494,14 @@ async def prepare_scope_history(
     model = sizer.model
     execution_plan = resolved_inputs.execution_plan
     # Encoding a long prompt would stall the replies sharing the event loop.
-    static_tokens = await asyncio.to_thread(model.request_tokens, frame.request())
+    static_tokens, policy_static_tokens = await asyncio.to_thread(_frame_static_tokens, model, frame)
     configure_native = partial(
         configure_native_history,
         model,
         plan=execution_plan,
         history_settings=resolved_inputs.history_settings,
         allowed=allow_native_compaction,
-        static_tokens=static_tokens,
+        static_tokens=policy_static_tokens,
     )
     if scope_context is None or scope_context.session is None:
         native_history = configure_native(session=None, runs=())
@@ -496,10 +543,23 @@ async def prepare_scope_history(
         pruned_tool_output_version=pruned_tool_output_version,
     )
     sized = await size_replay(visible_runs=visible_runs, native_history=native_history)
-    if await _compact_native_before_reply(scope_context, sizer, frame, execution_plan, visible_runs, sized):
+    if _client_compaction_due(sizer, sized):
+        await _compact_native_before_reply(
+            scope_context,
+            sizer,
+            frame,
+            execution_plan,
+            visible_runs,
+            sized.request,
+            compaction_lifecycle,
+        )
         visible_runs = scope_visible_runs(session)
         native_history = configure_native(session=session, runs=visible_runs)
-        sized = await size_replay(visible_runs=visible_runs, native_history=native_history)
+        sized = await size_replay(
+            visible_runs=visible_runs,
+            native_history=native_history,
+            defer_client_compaction=False,
+        )
     native_history, request_size, compaction_decision = sized.native_history, sized.size, sized.decision
     compaction_reply_outcome: CompactionReplyOutcome = "none"
     _remember_scope_frame(scope_context, frame, native_history)
@@ -635,7 +695,7 @@ async def compact_scope_now(
         history_settings=inputs.history_settings,
         model=model,
     )
-    fork = await scope_fork_from_warm_frame(context, inputs.execution_plan, model=model, config=config, runs=runs)
+    fork = await scope_fork_from_warm_frame(context, inputs, model=model, config=config, runs=runs)
     await _compact_stored_scope(
         context,
         inputs,
@@ -655,7 +715,7 @@ async def compact_scope_now(
 
 async def scope_fork_from_warm_frame(
     context: ScopeSessionContext,
-    plan: ResolvedHistoryExecutionPlan,
+    inputs: HistoryPreparationInputs,
     *,
     model: ModelProvider,
     config: Config,
@@ -669,18 +729,32 @@ async def scope_fork_from_warm_frame(
     frame = lookup_fork_frame(warm_frame_key(context.storage.path, context.scope, session.session_id))
     if frame is None:
         return None
+    template, system_messages = frame
+    plan = inputs.execution_plan
+    native_basis = None
     if fork_only:
         # Idle compaction never uses the separately configured XML compaction model.
         window = config.get_model_context_window(plan.active_model_name) or plan.replay_window_tokens
         plan = replace(plan, compaction_context_window=window)
+        if template.native_compaction is not None:
+            native_basis = await asyncio.to_thread(
+                warm_native_basis,
+                model,
+                template,
+                system_messages,
+                session,
+                runs,
+                inputs,
+            )
     return await _build_scope_fork(
         request_sizer(model, config, plan.active_model_name),
-        frame[0],
-        frame[1],
+        template,
+        system_messages,
         plan,
         session,
         runs,
         fork_only=fork_only,
+        native_basis=native_basis,
     )
 
 

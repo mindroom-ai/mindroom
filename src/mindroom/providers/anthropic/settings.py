@@ -133,6 +133,10 @@ class ClaudeSettings:
         """Return the context-management setting after the raw request overrides."""
         return self._after_request_params("context_management", self.context_management)
 
+    def effective_output_config(self) -> Mapping[str, Any] | None:
+        """Return the output configuration after the raw request overrides."""
+        return self._after_request_params("output_config", self.output_config)
+
     def _after_request_params(self, name: str, authored: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
         """Return one body field as the SDK merges the body: ``extra_body`` over ``request_params`` over the field."""
         request_params = self.request_params or {}

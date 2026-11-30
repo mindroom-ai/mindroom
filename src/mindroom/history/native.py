@@ -14,7 +14,7 @@ from mindroom.native_compaction import recorded_native_settings, request_replay_
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from mindroom.history.types import ResolvedHistoryExecutionPlan, ResolvedHistorySettings
+    from mindroom.history.types import HistoryPreparationInputs, ResolvedHistoryExecutionPlan, ResolvedHistorySettings
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest, NativeCompactionReplay
     from mindroom.llm.runs import AnyRunRecord
@@ -161,26 +161,34 @@ def latest_native_settings(runs: Sequence[AnyRunRecord]) -> NativeCompactionRepl
 
 def warm_native_basis(
     model: ModelProvider,
-    native: NativeCompactionReplay,
+    frame: ModelRequest,
+    system_messages: Sequence[Message],
     session: ConversationSession,
     runs: Sequence[AnyRunRecord],
+    inputs: HistoryPreparationInputs,
 ) -> str | None:
-    """Prove a warm frame replays the whole scope with its answer's exact managed provider policy."""
-    history_route = model.native_history_route
+    """Prove the warm frame still matches the current plan and replayed answer's managed native policy."""
+    native = frame.native_compaction
     recorded = latest_native_settings(runs)
+    if native is None or native.threshold is None or recorded is None:
+        return None
+    current = configure_native_history(
+        model,
+        plan=inputs.execution_plan,
+        history_settings=inputs.history_settings,
+        session=session,
+        allowed=True,
+        runs=runs,
+        static_tokens=model.request_tokens(replace(frame, messages=tuple(system_messages))),
+    )
+    expected = replace(native, basis=None)
     if (
-        native.threshold is None
-        or history_route is None
-        or recorded is None
-        or _has_projected_tool_outputs(session, runs)
+        current is None
+        or current.native_compaction is None
+        or replace(current.native_compaction, basis=None) != expected
     ):
         return None
-    expected = history_route.native_compaction_settings(
-        threshold=native.threshold,
-        history_generation=_history_generation(session),
-        allow_authored=False,
-    )
-    if expected != replace(native, basis=None) or replace(recorded, basis=None) != expected:
+    if replace(recorded, basis=None) != expected:
         return None
     return request_replay_basis(current_summary_text(session), runs, native.route, require_known_basis=True) or None
 

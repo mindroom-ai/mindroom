@@ -32,6 +32,7 @@ from mindroom.llm.errors import (
     ProviderError,
     ProviderUnavailable,
     RateLimited,
+    WarmCacheUnavailableError,
 )
 from mindroom.llm.media import Audio, File, Image
 from mindroom.llm.messages import PRUNED_MEDIA_FOLLOW_UP_TEXT, Message, MessageMeta, ModelProvenance
@@ -1670,6 +1671,88 @@ async def test_direct_claude_compacts_without_streaming_or_reshaping_the_cached_
     assert answer.provider_data is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shaping", ["format", "any", "tool"])
+async def test_warm_claude_compaction_refuses_effective_reply_shaping(tmp_path: Path, shaping: str) -> None:
+    """Removing structured output or forced tool choice would invalidate the warm conversation cache."""
+    raw = (
+        {"output_config": {"format": {"type": "json_schema", "schema": {"type": "object"}}}}
+        if shaping == "format"
+        else {"tool_choice": {"type": shaping, "name": "lookup"}}
+    )
+    overrides = raw if shaping == "format" else {"extra_body": raw}
+    wire = Wire()
+    model = route_provider("anthropic", tmp_path, wire, extra_kwargs={"request_params": overrides})
+    req = ModelRequest(
+        messages=(*_user(), Message(role="assistant", content="Done.")),
+        native_compaction=native_settings(model),
+        compact_on_demand=True,
+        overrides=RequestOverrides(warm_cache_only=True),
+        on_send=AsyncMock(),
+    )
+    with pytest.raises(WarmCacheUnavailableError, match="reply_shaping_changes_cache"):
+        await claude_turn(model, req)
+    assert not wire.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["request_params", "extra_body", "output_config"])
+async def test_remaining_task_budget_stops_replaying_signed_checkpoints_after_reload(
+    tmp_path: Path,
+    owner: str,
+) -> None:
+    """Signed compaction and task_budget.remaining may not appear on the same direct Messages request."""
+    wire = Wire(sse_reply([{"type": "text", "text": "Continue."}]))
+    native = native_settings(route_provider("anthropic", tmp_path, wire), threshold=8_000)
+    assert native is not None
+    anchor = Message(
+        role="assistant",
+        content="The canonical answer.",
+        provider_data={
+            AFTER_CHECKPOINT_KEY: {
+                "route": native.route,
+                "basis": "known",
+                "items": [
+                    {"type": "compaction", "content": "Checkpoint.", "signature": "signed"},
+                ],
+            },
+        },
+    )
+    output = {"output_config": {"task_budget": {"type": "tokens", "total": 10_000, "remaining": 0}}}
+    params = (
+        {"request_params": {"extra_body": output}}
+        if owner == "extra_body"
+        else (output if owner == "output_config" else {"request_params": output})
+    )
+    reloaded = route_provider("anthropic", tmp_path, wire, extra_kwargs=params)
+    replay = native_settings(reloaded, threshold=8_000)
+    assert replay is None
+    assert not reloaded.capabilities.native_compaction_on_demand
+    await claude_turn(
+        reloaded,
+        ModelRequest(messages=(*_user(), anchor, *_user("Continue")[1:]), native_compaction=replay),
+    )
+    body = wire.body()
+    assert body["output_config"]["task_budget"]["remaining"] == 0
+    assert "The canonical answer." in str(body["messages"])
+    assert "Checkpoint." not in str(body["messages"])
+    assert "context_management" not in body
+    assert "compact-2026-09-04" not in wire.requests[0].headers.get("anthropic-beta", "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["client_params", "request_params"])
+async def test_direct_claude_native_compaction_keeps_operator_timeout(tmp_path: Path, owner: str) -> None:
+    """An operator's shorter timeout wins even at max_tokens the SDK normally requires streaming for."""
+    wire = Wire(httpx.Response(200, json=claude_message([], stop_reason="compaction")))
+    model = route_provider("anthropic", tmp_path, wire, extra_kwargs={"max_tokens": 128_000, owner: {"timeout": 7.0}})
+    await claude_turn(
+        model,
+        ModelRequest(messages=_user(), native_compaction=native_settings(model), compact_on_demand=True),
+    )
+    assert wire.requests[0].extensions["timeout"]["read"] == 7.0
+
+
 def test_native_compaction_checkpoints_are_bound_to_the_endpoint(tmp_path: Path) -> None:
     """Two Messages endpoints do not share a checkpoint, even for the same Claude ID."""
     wire = Wire(sse_reply([]))
@@ -1831,7 +1914,7 @@ async def test_replay_drops_unsigned_thinking_from_a_cut_off_response(tmp_path: 
     unsigned = {"type": "thinking", "thinking": "", "signature": ""}
     tool_use = {"type": "tool_use", "id": "toolu_save", "name": "save_file", "input": {"file_name": "notes.md"}}
     unfinished = {"type": "tool_use", "id": "toolu_shell", "name": "run_shell_command", "input": {}}
-    stored = [signed, tool_use, unsigned, unfinished]
+    stored: list[dict[str, Any]] = [signed, tool_use, unsigned, unfinished]
     wire = Wire(
         sse_reply([dict(block) for block in stored], stop_reason="max_tokens"),
         sse_reply([{"type": "text", "text": "Saved."}]),
