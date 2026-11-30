@@ -38,6 +38,7 @@ from mindroom.custom_tools.triggers import TriggersTools
 from mindroom.event_journal import ConversationCursor
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
+from mindroom.reactive_triggers import store as trigger_store_module
 from mindroom.reactive_triggers.models import RoomCursor, TriggerEvent
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.reactive_triggers.triage import TriageOutcome
@@ -51,6 +52,7 @@ from mindroom.tools import triggers_tools
 from mindroom.tools.triggers import triggers_tools as module_triggers_tools
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
+    loop_runs_while_blocked,
     make_conversation_reader_mock,
     make_relation_lookup,
     make_thread_reply_lookup,
@@ -504,6 +506,36 @@ async def test_watch_room_rejects_disabled_policy_and_cross_store_id_collision(t
             await tool.triggers_write(action="create", trigger_id="reactive-id", public_key=_PUBLIC_KEY),
         )
         assert direct_collision["status"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_trigger_tool_sqlite_work_does_not_block_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Watching, creating, editing and reading history open every reactive DB connection off-loop."""
+    _record_rooms(tmp_path)
+    tool = TriggersTools()
+    loop = asyncio.get_running_loop()
+    connect = trigger_store_module._connect
+
+    def _connect_off_loop(path: Path) -> sqlite3.Connection:
+        assert loop_runs_while_blocked(loop)
+        return connect(path)
+
+    monkeypatch.setattr(trigger_store_module, "_connect", _connect_off_loop)
+    monkeypatch.setattr("mindroom.reactive_triggers.management.get_thread_tags", AsyncMock(return_value=None))
+    with tool_runtime_context(_context(tmp_path)):
+        watched = _payload(
+            await tool.triggers_write(action="watch_thread", trigger_id="watch-sqlite", prompt="Wake me"),
+        )
+        direct = _payload(
+            await tool.triggers_write(action="create", trigger_id="direct-sqlite", public_key=_PUBLIC_KEY),
+        )
+        updated = _payload(await tool.triggers_write(action="update", trigger_id="watch-sqlite", description="Edited"))
+        history = _payload(await tool.triggers_read(action="history", trigger_id="watch-sqlite"))
+
+    for result in (watched, direct, updated, history):
+        assert result["status"] == "ok", result
+    assert updated["trigger"]["description"] == "Edited"
+    assert history["firings"] == []
 
 
 @pytest.mark.asyncio

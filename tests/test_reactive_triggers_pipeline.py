@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import time
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock
@@ -58,13 +59,15 @@ from mindroom.reactive_triggers import (
     matches_external_event,
     matches_room_message,
 )
+from mindroom.reactive_triggers import store as trigger_store_module
 from mindroom.thread_tags import ThreadTagsPermissionError
-from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.conftest import bind_runtime_paths, loop_runs_while_blocked, runtime_paths_for, test_runtime_paths
 from tests.matrix_state_helpers import save_matrix_state
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection
     from pathlib import Path
+    from sqlite3 import Connection
 
     from mindroom.constants import RuntimePaths
     from mindroom.judgment.state import JudgmentRequest
@@ -1029,6 +1032,14 @@ async def test_dispatch_reactive_trigger_new_thread_and_thread_key_binding(
     runtime_paths = runtime_paths_for(config)
     store = ReactiveTriggerStore(runtime_paths)
     memberships = AgentReplyMembershipIndex()
+    dispatch = partial(
+        dispatch_reactive_trigger,
+        triage_reason=None,
+        store=store,
+        config=config,
+        runtime_paths=runtime_paths,
+        memberships=memberships,
+    )
 
     monkeypatch.setattr(
         "mindroom.reactive_triggers.dispatch.read_room_state",
@@ -1044,16 +1055,7 @@ async def test_dispatch_reactive_trigger_new_thread_and_thread_key_binding(
     monkeypatch.setattr("mindroom.reactive_triggers.dispatch.send_matrix_message", send_mock)
 
     bot1 = _bot()
-    res1 = await dispatch_reactive_trigger(
-        rule=plain_rule,
-        firing=_firing(trigger_id="plain_new_thread"),
-        triage_reason=None,
-        store=store,
-        target_bot=bot1,
-        config=config,
-        runtime_paths=runtime_paths,
-        memberships=memberships,
-    )
+    res1 = await dispatch(rule=plain_rule, firing=_firing(trigger_id="plain_new_thread"), target_bot=bot1)
     assert res1 == DispatchResult(status="delivered", matrix_event_id="$fresh-root")
     bot1.conversation_reader.latest_thread_event_id.assert_not_awaited()
     content1 = send_mock.await_args.args[2]
@@ -1075,15 +1077,10 @@ async def test_dispatch_reactive_trigger_new_thread_and_thread_key_binding(
 
     # First delivery fails -> binding must NOT be saved.
     send_mock.return_value = None
-    res_fail = await dispatch_reactive_trigger(
+    res_fail = await dispatch(
         rule=keyed_rule,
         firing=_firing(trigger_id="keyed_new_thread", dedupe_key="dk-fail"),
-        triage_reason=None,
-        store=store,
         target_bot=_bot(),
-        config=config,
-        runtime_paths=runtime_paths,
-        memberships=memberships,
     )
     assert res_fail == DispatchResult(status="retry", reason="matrix_send_failed")
     assert store.get_thread_key_binding("keyed_new_thread", "deploy-42") is None
@@ -1092,16 +1089,23 @@ async def test_dispatch_reactive_trigger_new_thread_and_thread_key_binding(
     send_mock.reset_mock()
     send_mock.return_value = DeliveredMatrixEvent(event_id="$bound-root", content_sent={})
     bot2 = _bot()
-    res_first = await dispatch_reactive_trigger(
-        rule=keyed_rule,
-        firing=_firing(trigger_id="keyed_new_thread", dedupe_key="dk-first"),
-        triage_reason=None,
-        store=store,
-        target_bot=bot2,
-        config=config,
-        runtime_paths=runtime_paths,
-        memberships=memberships,
-    )
+    loop = asyncio.get_running_loop()
+    opened_after_sends: list[int] = []
+    connect = trigger_store_module._connect
+
+    def _connect_off_loop(path: Path) -> Connection:
+        assert loop_runs_while_blocked(loop)
+        opened_after_sends.append(send_mock.await_count)
+        return connect(path)
+
+    with monkeypatch.context() as db_patch:
+        db_patch.setattr(trigger_store_module, "_connect", _connect_off_loop)
+        res_first = await dispatch(
+            rule=keyed_rule,
+            firing=_firing(trigger_id="keyed_new_thread", dedupe_key="dk-first"),
+            target_bot=bot2,
+        )
+    assert opened_after_sends == [0, 1]  # Read binding before send, write it after send.
     assert res_first == DispatchResult(status="delivered", matrix_event_id="$bound-root")
     bot2.conversation_reader.latest_thread_event_id.assert_not_awaited()
     assert "m.relates_to" not in send_mock.await_args.args[2]
@@ -1112,15 +1116,10 @@ async def test_dispatch_reactive_trigger_new_thread_and_thread_key_binding(
     send_mock.reset_mock()
     send_mock.return_value = DeliveredMatrixEvent(event_id="$followup-evt", content_sent={})
     bot3 = _bot(latest_thread_event_id="$bound-root")
-    res_second = await dispatch_reactive_trigger(
+    res_second = await dispatch(
         rule=keyed_rule,
         firing=_firing(trigger_id="keyed_new_thread", dedupe_key="dk-second"),
-        triage_reason=None,
-        store=store,
         target_bot=bot3,
-        config=config,
-        runtime_paths=runtime_paths,
-        memberships=memberships,
     )
     assert res_second == DispatchResult(status="delivered", matrix_event_id="$followup-evt")
     bot3.conversation_reader.latest_thread_event_id.assert_awaited_once_with(room_id=_ROOM_B, thread_id="$bound-root")

@@ -15477,6 +15477,7 @@ depends_on = [
     "mindroom.reactive_triggers.models",
     "mindroom.file_locks",
     "mindroom.logging_config",
+    "mindroom.sqlite_utils",
 ]
 
 [[modules]]

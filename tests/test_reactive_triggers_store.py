@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import re
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
@@ -53,7 +54,9 @@ from mindroom.reactive_triggers import (
     TriggerTargetSpec,
     generate_trigger_id,
 )
+from mindroom.reactive_triggers import store as trigger_store_module
 from mindroom.reactive_triggers.models import TRIGGER_ID_PATTERN, TriggerSourceSpec
+from mindroom.sqlite_utils import ensure_delete_journal
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -385,8 +388,8 @@ def test_target_and_record_origin_validations() -> None:
 # --- SQLite Store tests ---
 
 
-def test_store_requires_control_state_and_initializes_wal_schema(tmp_path: Path) -> None:
-    """Store requires control_state_root and initializes WAL DB with schema_version=1."""
+def test_store_requires_control_state_and_initializes_delete_schema(tmp_path: Path) -> None:
+    """The store requires control state and initializes a DELETE-mode database at schema version 4."""
     paths = _runtime_paths(tmp_path)
     no_control = replace(paths, control_state_root=None)
     with pytest.raises(ReactiveTriggerStoreError):
@@ -397,14 +400,73 @@ def test_store_requires_control_state_and_initializes_wal_schema(tmp_path: Path)
     expected_db = paths.control_state_root / "reactive_triggers.db"
     assert store.db_path == expected_db
     assert expected_db.exists()
+    assert not list(expected_db.parent.glob("reactive_triggers.db-*"))
 
     with closing(sqlite3.connect(expected_db)) as conn:
         journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
-        assert str(journal_mode).lower() == "wal"
+        assert journal_mode == "delete"
         version = conn.execute("SELECT version FROM schema_version").fetchone()[0]
         assert version == 4
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert {"github_pr_checkpoints", "script_check_checkpoints", "applied_migrations"} <= tables
+
+
+def test_store_migrates_uncheckpointed_wal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Opening a legacy WAL DB fails while held open, then preserves committed data on migration."""
+    paths = _runtime_paths(tmp_path)
+    store = ReactiveTriggerStore(paths)
+    wal_path = store.db_path.with_suffix(".db-wal")
+    with closing(sqlite3.connect(store.db_path, timeout=0)) as legacy:
+        assert legacy.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+        legacy.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+        legacy.execute("BEGIN")
+        assert legacy.execute("SELECT version FROM schema_version").fetchone() == (4,)
+        database_before_write = store.db_path.read_bytes()
+        record = store.create_trigger(_make_record(trigger_id="uncheckpointed"))
+        assert store.db_path.read_bytes() == database_before_write
+        assert wal_path.stat().st_size > 32  # The changed pages are in the WAL, not just its header.
+
+        def _without_wait(connection: sqlite3.Connection, *, timeout_seconds: float) -> None:
+            assert timeout_seconds == 10.0
+            ensure_delete_journal(connection, timeout_seconds=0)
+
+        with monkeypatch.context() as fail_fast:
+            fail_fast.setattr(trigger_store_module, "ensure_delete_journal", _without_wait)
+            with pytest.raises(ReactiveTriggerStoreError, match=re.escape(str(store.db_path))):
+                ReactiveTriggerStore(paths)
+
+    assert wal_path.exists()
+    assert store.db_path.read_bytes() == database_before_write
+    migrated = ReactiveTriggerStore(paths)
+    assert migrated.list_triggers() == [record]
+    assert not list(store.db_path.parent.glob("reactive_triggers.db-*"))
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+
+
+def test_store_reopens_current_schema_without_writing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An initialized database can be opened while another connection holds the write reservation."""
+    paths = _runtime_paths(tmp_path)
+    store = ReactiveTriggerStore(paths)
+    statements: list[str] = []
+    connect = trigger_store_module._connect
+
+    def _trace_connect(path: Path) -> sqlite3.Connection:
+        conn = connect(path)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(trigger_store_module, "_connect", _trace_connect)
+    with closing(sqlite3.connect(store.db_path, isolation_level=None)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        ReactiveTriggerStore(paths)
+        assert not any(
+            s.strip().upper().startswith(("BEGIN", "CREATE", "ALTER", "PRAGMA JOURNAL_MODE =")) for s in statements
+        )
+        writer.execute("UPDATE schema_version SET version = 99")
+        writer.commit()
+    with pytest.raises(ReactiveTriggerStoreError, match="Unsupported reactive triggers schema version: 99"):
+        ReactiveTriggerStore(paths)
 
 
 def test_trigger_crud_filtering_quota_and_cascade_delete(tmp_path: Path) -> None:
@@ -1197,12 +1259,6 @@ def test_schema_v1_migrates_to_v2_preserving_rows_and_rejects_unknown_version(tm
     assert loaded.rule_uid == existing_rec.rule_uid
     firings = store.list_firings(trigger_id="legacy_msg")
     assert [f.dedupe_key for f in firings] == ["$legacy1"]
-
-    with closing(sqlite3.connect(db_path)) as conn:
-        conn.execute("UPDATE schema_version SET version = 99")
-        conn.commit()
-    with pytest.raises(ReactiveTriggerStoreError, match="Unsupported reactive triggers schema version: 99"):
-        ReactiveTriggerStore(paths)
 
 
 @pytest.mark.parametrize("malformed_pr_json", [False, True], ids=["legacy-triage", "malformed-pr-json"])

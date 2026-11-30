@@ -1,4 +1,4 @@
-"""Shared SQLite WAL-mode entry and explicit transaction helpers."""
+"""Shared SQLite journal-mode and explicit transaction helpers."""
 
 from __future__ import annotations
 
@@ -34,6 +34,38 @@ def enter_wal(
             time.sleep(retry_seconds)
         else:
             return
+
+
+def ensure_delete_journal(
+    connection: sqlite3.Connection,
+    *,
+    timeout_seconds: float = 10.0,
+    retry_seconds: float = _WAL_RETRY_SECONDS,
+) -> None:
+    """Switch to DELETE journal mode, without taking a write lock if already in DELETE mode."""
+    mode = connection.execute("PRAGMA journal_mode").fetchone()[0]
+    if str(mode).lower() == "delete":
+        return
+
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        try:
+            mode = connection.execute("PRAGMA journal_mode = DELETE").fetchone()[0]
+        except sqlite3.OperationalError as error:
+            if error.sqlite_errorcode != sqlite3.SQLITE_BUSY:
+                raise
+        else:
+            # SQLite can return the unchanged journal mode instead of raising.
+            if str(mode).lower() == "delete":
+                return
+        if (remaining := deadline - time.monotonic()) <= 0:
+            break
+        time.sleep(min(retry_seconds, remaining))
+        if time.monotonic() >= deadline:
+            break
+
+    msg = f"Failed to switch SQLite database from {mode!r} to 'delete' journal mode within {timeout_seconds:.1f}s"
+    raise sqlite3.OperationalError(msg)
 
 
 @contextmanager
