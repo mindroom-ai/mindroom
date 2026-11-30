@@ -5464,7 +5464,6 @@ depends_on = [
     "mindroom.egress_broker",
     "mindroom.listening.service",
     "mindroom.reactive_triggers.service",
-    "mindroom.reactive_triggers.store",
     "mindroom.matrix.health",
     "mindroom.orchestration.config_updates",
     "mindroom.orchestration.config_warnings",
