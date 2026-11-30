@@ -110,7 +110,7 @@ The agent keeps all its normal tools, so it can call them directly or batch the 
 Tools that may require approval, delegate, manage background jobs, or end the turn stay direct-only in standard mode.
 Standard-mode CLI access is unavailable when `run_shell_command` is configured to pause the reply for approval or after the reply has paused for any approval.
 A shell approval handled by a managed background job does not by itself disable CLI access.
-Team members, call agents, silent listening turns, OpenAI-compatible API requests, and local OS-sandboxed shells (`local_sandbox != "off"`) do not get this standard-mode CLI access.
+Standard-mode CLI access is not available to workflow children, agents running as team members, call agents, silent listening turns, OpenAI-compatible API requests, or local OS-sandboxed shells (`local_sandbox != "off"`).
 A [sandboxed named worker](execution-and-coding.md#named-workers) (`sandbox=True` or `mount_dir=...`) also receives no CLI grant, so code mode cannot call tools there.
 
 Minimal mode normally replaces the full prompt and tool schemas with a short prompt and one Bash tool.

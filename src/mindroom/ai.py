@@ -1266,6 +1266,8 @@ async def run_delegated_child_response(
         tool_function_filter=context.tool_function_filter if context is not None else None,
         delegation_depth=child.depth,
         workflow_run_id=child.workflow_run_id,
+        # Workflow children can inherit a team grant, which does not authorize direct CLI calls.
+        agent_cli_in_shell=child.workflow_run_id is None,
         supports_native_tool_approval=(
             supports_native_tool_approval and child.agent_mode == "standard" and identity.channel != "headless"
         ),

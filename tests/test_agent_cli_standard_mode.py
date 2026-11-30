@@ -17,11 +17,14 @@ from mindroom import agents, ai
 from mindroom.agent_cli.cli_shell_agent import _cli_callable
 from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE
 from mindroom.agent_cli.lifetime import current_cli_lifetime
-from mindroom.config.agent import AgentConfig, ToolConfigEntry
+from mindroom.authorization import is_sender_allowed_for_responder
+from mindroom.config.agent import AgentConfig, TeamConfig, ToolConfigEntry
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import BackgroundToolJobsConfig
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.thread_model import ThreadModelTools
+from mindroom.delegation.direct import run_direct_child_turn
+from mindroom.delegation.lifecycle import prepare_child_turn
 from mindroom.runtime_state import clear_api_server_address, set_api_server_address
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.authoring import Toolkit, current_call
@@ -431,6 +434,72 @@ def test_cli_shell_agent_needs_a_matrix_response_turn_and_the_running_api(
     eligible = channel == "matrix" and api_running and response_turn
     assert agent.surface.cli_shell is eligible
     assert (STANDARD_CLI_NOTE in agent.prompt.instructions) is eligible
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_team_only_workflow_child_runs_shell_without_code_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """The team's grant lets the workflow run the member's own copy, not advertise direct CLI authorization."""
+    runtime = replace(
+        _helper_runtime(tmp_path, running_api),
+        transport_agent_name="crew",
+        orchestrator=SimpleNamespace(agent_cli_registry=running_api, budgets=None, agent_bots={}),
+    )
+    config, paths, owner = runtime.config, runtime.runtime_paths, runtime.execution_identity
+    config.agents["helper"].tools.append(ToolConfigEntry(name="workflow"))
+    config.teams["crew"] = TeamConfig(display_name="Crew", role="Answers together.", agents=["helper"])
+    with_responder_access(config, "crew", users=[runtime.requester_id])
+    with_responder_access(config, "helper", users=["@someone-else:example.test"])
+    persist_entity_accounts(config, paths)
+    for responder, allowed in (("crew", True), ("helper", False)):
+        actual = is_sender_allowed_for_responder(
+            runtime.requester_id,
+            responder,
+            runtime.room_id,
+            config,
+            paths,
+            runtime.require_agent_reply_memberships(),
+        )
+        assert actual is allowed
+
+    child = prepare_child_turn(
+        "helper",
+        "helper",
+        "Check shell availability",
+        owner=owner,
+        config=config,
+        runtime_paths=paths,
+        depth=0,
+        budget_monitor=None,
+        model=None,
+        agent_mode="standard",
+        previous=None,
+        persona=None,
+    )
+    child.workflow_run_id, child.workflow_node_key, child.workflow_generation = "wf-" + "a" * 32, "@0", 1
+    provider = ScriptedProvider(
+        steps=[[("run_shell_command", {"args": 'echo "cli=${MINDROOM_AGENT_CLI_WINDOW:-disabled}"'})], "child done"],
+    )
+    provider.install(monkeypatch)
+    with tool_runtime_context(runtime):
+        result = await run_direct_child_turn(
+            child,
+            owner=owner,
+            parent_run_id=None,
+            config=config,
+            runtime_paths=paths,
+            refresh_scheduler=None,
+            run_child=ai.run_delegated_child_response,
+        )
+
+    assert "child done" in result.text, result.text
+    assert "run_shell_command" in offered_tools(provider.requests[0])
+    assert STANDARD_CLI_NOTE not in str(provider.requests[0].messages)
+    assert "cli=disabled" in _tool_output(provider)
 
 
 @pytest.mark.asyncio
