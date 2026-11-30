@@ -99,14 +99,14 @@ def idle_compaction_window(
     lead = min(300, ttl * 0.15)
     min_quiet = min(30, ttl * 0.2)
     headroom = min(15, ttl * 0.1)
-    fire = (
+    fire_at = (
         quiet_since + idle_seconds_override
         if idle_seconds_override is not None
         else max(quiet_since + min_quiet, expires - lead)
     )
-    if fire >= expires - headroom or now >= expires:
+    if fire_at >= expires - headroom or now >= expires:
         return None
-    return fire, expires
+    return fire_at, expires
 
 
 def _latest_usage_anchor(
