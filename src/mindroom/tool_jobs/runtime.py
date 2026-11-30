@@ -46,6 +46,7 @@ from mindroom.event_journal import (
     ToolJobSnapshotUpdate,
     is_workflow_node_payload,
     job_delegation_id_from_payload,
+    tool_job_updated_at_us,
 )
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
@@ -884,18 +885,14 @@ class ToolJobRuntime:
         depth: int,
         cold_rows: Sequence[SavedToolJob],
         *,
-        prefix: str | None = None,
-        exclude_workflow_nodes: bool = False,
+        prefix: str,
     ) -> list[_Entry]:
         """Return visible non-inline hot and cold entries for *(owner, depth)*."""
         group = self._by_conversation.get(_conversation_key(self._canonical_owner(owner)), {})
         entries = [
             item
             for cid, item in group.items()
-            if (prefix is None or cid.startswith(prefix))
-            and not _returned_inline(item)
-            and not (exclude_workflow_nodes and is_workflow_node_job(item.job))
-            and self._visible(item, owner, depth)
+            if cid.startswith(prefix) and not _returned_inline(item) and self._visible(item, owner, depth)
         ]
         cold = (_Entry(job) for job in await self._parse_cold_rows(cold_rows))
         return [*entries, *(item for item in cold if self._visible(item, owner, depth))]
@@ -1477,6 +1474,40 @@ class ToolJobRuntime:
             job.adapter.pop(PARENT_CHANNEL_KEY, None)
         return job
 
+    async def _list_cold_jobs(
+        self,
+        owner: ToolExecutionIdentity,
+        depth: int,
+        hot_ids: set[str],
+        needed: int,
+    ) -> list[tuple[int, BackgroundJob]]:
+        """Read only enough cold rows to fill the requested terminal window, without the runtime lock."""
+        assert owner.session_id
+        batch_size = min(max(needed, 20), 100)
+        after_updated_at_us: int | None = None
+        after_job_id: str | None = None
+        cold: dict[str, tuple[int, BackgroundJob]] = {}
+        while len(cold) < needed:
+            rows = await self._store.load_listable(
+                recipient=owner.recipient,
+                room_id=owner.room_id,
+                session_id=owner.session_id,
+                limit=batch_size,
+                after_updated_at_us=after_updated_at_us,
+                after_job_id=after_job_id,
+            )
+            candidates = {row.job_id: row for row in rows if row.job_id not in hot_ids}
+            for job in await self._parse_cold_rows(tuple(candidates.values())):
+                # A row promoted during parsing must not bypass its hot entry's visibility.
+                if job.job_id not in self._entries and self._visible(_Entry(job), owner, depth):
+                    cold[job.job_id] = candidates[job.job_id].updated_at_us, job
+                    if len(cold) == needed:
+                        break
+            if len(rows) < batch_size:
+                break
+            after_updated_at_us, after_job_id = rows[-1].updated_at_us, rows[-1].job_id
+        return list(cold.values())
+
     async def list_jobs(
         self,
         *,
@@ -1489,20 +1520,32 @@ class ToolJobRuntime:
         if not 1 <= limit <= 100 or offset < 0:
             msg = "Job listing requires a limit from 1 to 100 and a non-negative offset."
             raise ValueError(msg)
+        hot_active: list[BackgroundJob] = []
+        hot_terminal: list[BackgroundJob] = []
         async with self._lock:
             self._ensure_open()
             if not owner.session_id:
                 return []
-            entries = await self._conversation_candidates(
-                owner,
-                depth,
-                await self._store.load_listable(recipient=owner.recipient, room_id=owner.room_id),
-                exclude_workflow_nodes=True,
-            )
-            entries.sort(key=lambda entry: entry.job.job_id)
-            entries.sort(key=lambda entry: entry.job.updated_at, reverse=True)
-            entries.sort(key=lambda entry: entry.job.status in TERMINAL_STATUSES)
-            return [await self._snapshot(entry) for entry in entries[offset : offset + limit]]
+            group = self._by_conversation.get(_conversation_key(owner), {})
+            hot_ids = set(group)  # Even invisible hot jobs shadow their saved rows.
+            for entry in group.values():
+                if _returned_inline(entry) or is_workflow_node_job(entry.job) or not self._visible(entry, owner, depth):
+                    continue
+                job = entry.job
+                ended = job.status in TERMINAL_STATUSES
+                progress = entry.progress if not ended and entry.progress is not None else job.progress
+                # Running tools can patch their adapter in place. Freeze it at the same time as progress.
+                snapshot = replace(job, adapter=job.adapter.copy(), progress=progress)
+                (hot_terminal if ended else hot_active).append(snapshot)
+        end = offset + limit
+        hot_active.sort(key=lambda job: (-tool_job_updated_at_us(job.updated_at), job.job_id))
+        if len(hot_active) >= end:
+            return await asyncio.to_thread(deepcopy, hot_active[offset:end])
+        terminal = await self._list_cold_jobs(owner, depth, hot_ids, end - len(hot_active))
+        terminal.extend((tool_job_updated_at_us(job.updated_at), job) for job in hot_terminal)
+        terminal.sort(key=lambda item: (-item[0], item[1].job_id))
+        ordered = [*hot_active, *(job for _, job in terminal)]
+        return await asyncio.to_thread(deepcopy, ordered[offset:end])
 
     async def wait(
         self,
