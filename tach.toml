@@ -18039,6 +18039,17 @@ depends_on = []
 path = "mindroom.browser.fetch_guard"
 depends_on = ["mindroom.server_fetch_url"]
 
+[[interfaces]]
+from = ["mindroom.browser.fetch_guard"]
+expose = [
+    "continue_or_abort_browser_fetch",
+    "continue_or_abort_browser_websocket",
+    "run_browser_dns_lookup",
+    "run_browser_tool_url_check",
+    "validate_browser_fetch_url",
+    "validate_browser_websocket_url",
+]
+
 [[modules]]
 path = "mindroom.browser.destination_proxy"
 depends_on = ["mindroom.browser.fetch_guard", "mindroom.logging_config", "mindroom.server_fetch_url"]

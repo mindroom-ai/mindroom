@@ -546,6 +546,7 @@ desktop-helper = [
   "mcp[cli]>=2.3,<3",
   "mindroom-nio[e2e]",
   "pillow>=10.2",
+  "playwright",
   "pyautogui>=0.9.54",
   "pyinstaller==6.22.3",
   "pyobjc-framework-applicationservices>=12.2.1; sys_platform=='darwin'",

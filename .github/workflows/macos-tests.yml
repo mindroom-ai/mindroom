@@ -5,6 +5,7 @@ on:
     paths:
       - "macos/**"
       - "!macos/appcast.xml"
+      - "src/mindroom/browser/**"
       - "src/mindroom/desktop/**"
       - "src/mindroom/matrix/**"
       - "pyproject.toml"
@@ -15,6 +16,7 @@ on:
     paths:
       - "macos/**"
       - "!macos/appcast.xml"
+      - "src/mindroom/browser/**"
       - "src/mindroom/desktop/**"
       - "src/mindroom/matrix/**"
       - "pyproject.toml"

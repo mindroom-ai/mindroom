@@ -6,10 +6,14 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_all, collect_submodules, copy_metadata
 
 root = Path(SPECPATH).parent
-hiddenimports = collect_submodules("mindroom.desktop") + collect_submodules("mindroom.matrix")
+hiddenimports = (
+    collect_submodules("mindroom.browser")
+    + collect_submodules("mindroom.desktop")
+    + collect_submodules("mindroom.matrix")
+)
 datas = copy_metadata("mindroom")
 binaries = []
-for package in ("mcp", "httpx2", "httpcore2", "nio", "olm", "pyautogui", "PIL"):
+for package in ("mcp", "httpx2", "httpcore2", "nio", "olm", "playwright", "pyautogui", "PIL"):
     package_datas, package_binaries, package_hidden = collect_all(package)
     datas += package_datas
     binaries += package_binaries

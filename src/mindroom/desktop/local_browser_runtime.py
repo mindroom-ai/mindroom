@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -15,7 +16,11 @@ from uuid import uuid4
 import httpx
 
 from mindroom.atomic_file import atomic_write_bytes_at
-from mindroom.browser.fetch_guard import run_browser_tool_url_check
+from mindroom.browser.fetch_guard import (
+    continue_or_abort_browser_fetch,
+    continue_or_abort_browser_websocket,
+    run_browser_tool_url_check,
+)
 from mindroom.desktop.native_config import NativeBrowserConfig, NativeConfigError, validate_local_cdp_url
 from mindroom.desktop.playwright_mcp import (
     MAX_RESULT_CHARS,
@@ -29,10 +34,11 @@ from mindroom.server_fetch_url import ServerFetchUrlError, validate_server_fetch
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from playwright.async_api import Browser
+    from playwright.async_api import Browser, Page, Playwright
 
 type LocalBrowserMode = Literal["profile", "cdp"]
 
+_ALL_WEBSOCKETS_PATTERN = re.compile(r".*")
 _CDP_DISCOVERY_MAX_BYTES = 64 * 1024
 _CDP_DISCOVERY_TIMEOUT_SECONDS = 10.0
 _MACOS_CHROMIUM_BINARIES = (
@@ -98,6 +104,20 @@ def resolve_local_chromium_executable(executable_path: Path | None = None) -> Pa
             if app_binary.is_file():
                 return app_binary
     return None
+
+
+def resolve_profile_chromium_executable(
+    playwright: Playwright,
+    configured_executable_path: Path | None = None,
+) -> Path | None:
+    """Return an explicit Chromium executable for profile mode, or None to use Playwright's pinned binary."""
+    if configured_executable_path is not None:
+        return configured_executable_path
+    chromium = getattr(playwright, "chromium", None)
+    pinned_executable = getattr(chromium, "executable_path", None)
+    if isinstance(pinned_executable, str | Path) and str(pinned_executable) and Path(pinned_executable).is_file():
+        return None
+    return resolve_local_chromium_executable(None)
 
 
 def local_browser_runtime_available(browser_config: NativeBrowserConfig) -> bool:
@@ -249,6 +269,36 @@ def write_pdf_artifact(output_dir: Path, pdf_bytes: bytes) -> Path:
     return output_dir / "pdfs" / filename
 
 
+async def install_browser_page_guards(
+    page: Page,
+    *,
+    allow_private_networks: bool = False,
+    resolve_hostnames: bool = True,
+) -> None:
+    """Install private-network HTTP fetch and WebSocket guards on one bridge-owned CDP page."""
+    page_route = getattr(page, "route", None)
+    if callable(page_route):
+        await page_route(
+            "**/*",
+            lambda route: continue_or_abort_browser_fetch(
+                route,
+                allow_private_networks=allow_private_networks,
+                resolve_hostnames=resolve_hostnames,
+            ),
+        )
+    if not allow_private_networks:
+        page_route_ws = getattr(page, "route_web_socket", None)
+        if callable(page_route_ws):
+            await page_route_ws(
+                _ALL_WEBSOCKETS_PATTERN,
+                lambda ws_route: continue_or_abort_browser_websocket(
+                    ws_route,
+                    allow_private_networks=False,
+                    resolve_hostnames=resolve_hostnames,
+                ),
+            )
+
+
 async def validate_local_browser_url(raw_url: str, *, allow_private_networks: bool) -> str:
     """Validate one target URL against the desktop browser's private-network and scheme policy."""
     try:
@@ -267,11 +317,13 @@ __all__ = [
     "bound_list_entries",
     "browser_is_connected",
     "cached_playwright_chromium_executable",
+    "install_browser_page_guards",
     "is_playwright_installed",
     "load_async_playwright",
     "local_browser_runtime_available",
     "resolve_local_cdp_ws_url",
     "resolve_local_chromium_executable",
+    "resolve_profile_chromium_executable",
     "validate_local_browser_url",
     "write_pdf_artifact",
 ]

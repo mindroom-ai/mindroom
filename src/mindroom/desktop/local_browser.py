@@ -20,10 +20,10 @@ from mindroom.desktop.local_browser_actions import ACTION_HANDLERS, run_tab_stat
 from mindroom.desktop.local_browser_runtime import (
     LocalBrowserMode,
     browser_is_connected,
-    cached_playwright_chromium_executable,
+    install_browser_page_guards,
     load_async_playwright,
     resolve_local_cdp_ws_url,
-    resolve_local_chromium_executable,
+    resolve_profile_chromium_executable,
     validate_local_browser_url,
 )
 from mindroom.desktop.native_config import NativeBrowserConfig, NativeConfigError, validate_local_cdp_url
@@ -311,10 +311,7 @@ class LocalPlaywrightDesktopBrowser:
             "user_data_dir": str(profile_dir),
             "viewport": {"height": pc.VIEWPORT_HEIGHT, "width": pc.VIEWPORT_WIDTH},
         }
-        executable = self._executable_path
-        if executable is None and cached_playwright_chromium_executable() is None:
-            executable = resolve_local_chromium_executable(None)
-        if executable is not None:
+        if (executable := resolve_profile_chromium_executable(playwright, self._executable_path)) is not None:
             launch_kwargs["executable_path"] = str(executable)
         pc.give_chromium_a_short_tmpdir(launch_kwargs)
         context = await pc.within_seconds(
@@ -430,16 +427,12 @@ class LocalPlaywrightDesktopBrowser:
         return tuple(page for context in self._contexts() for page in context.pages)
 
     async def install_page_route(self, page: Page) -> None:
-        """Install the private-network fetch guard on one bridge-owned page."""
-        page_route = getattr(page, "route", None)
-        if callable(page_route):
-            await page_route(
-                "**/*",
-                lambda route: continue_or_abort_browser_fetch(
-                    route,
-                    allow_private_networks=self._allow_private_networks,
-                ),
-            )
+        """Install the private-network fetch and WebSocket guards on one bridge-owned page."""
+        await install_browser_page_guards(
+            page,
+            allow_private_networks=self._allow_private_networks,
+            resolve_hostnames=True,
+        )
 
     async def _attach_profile_context(self, context: BrowserContext) -> None:
         context_id = id(context)

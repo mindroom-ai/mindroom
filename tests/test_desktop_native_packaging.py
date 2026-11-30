@@ -10,6 +10,7 @@ import runpy
 import shlex
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -215,10 +216,108 @@ def test_release_workflow_publishes_signed_desktop_helper_tarball_and_sha256() -
 
 
 def test_macos_app_resources_declare_apple_events_entitlement_and_usage_description() -> None:
-    """App entitlements and Info.plist declare AppleEvents automation consistently with the helper spec."""
+    """App entitlements and Info.plist declare AppleEvents automation and JIT consistently with the helper spec."""
     resources = Path(__file__).resolve().parents[1] / "macos" / "MindRoom" / "Resources"
     entitlements = plistlib.loads((resources / "MindRoom.entitlements").read_bytes())
     info = plistlib.loads((resources / "Info.plist").read_bytes())
 
     assert entitlements["com.apple.security.automation.apple-events"] is True
+    assert entitlements["com.apple.security.cs.allow-jit"] is True
     assert info["NSAppleEventsUsageDescription"] == "MindRoom controls only the applications you explicitly allow."
+
+
+def test_desktop_helper_bundles_playwright_and_mindroom_browser(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Packaged macOS desktop helper includes playwright, mindroom.browser, and CI path triggers."""
+    repository = Path(__file__).resolve().parents[1]
+    pyproject = tomllib.loads((repository / "pyproject.toml").read_text(encoding="utf-8"))
+    desktop_helper_deps = pyproject["dependency-groups"]["desktop-helper"]
+    assert "playwright" in desktop_helper_deps
+
+    collected_all: list[str] = []
+    collected_submodules: list[str] = []
+
+    def fake_collect_all(name: str) -> tuple[list[str], list[str], list[str]]:
+        collected_all.append(name)
+        return ([f"{name}-data"], [f"{name}-bin"], [f"{name}-hidden"])
+
+    def fake_collect_submodules(name: str) -> list[str]:
+        collected_submodules.append(name)
+        return [f"{name}.sub"]
+
+    hooks = SimpleNamespace(
+        collect_all=fake_collect_all,
+        collect_submodules=fake_collect_submodules,
+        copy_metadata=lambda _name: [],
+    )
+    monkeypatch.setitem(sys.modules, "PyInstaller.utils.hooks", hooks)
+    analysis = Mock(return_value=SimpleNamespace(pure=[], scripts=[], binaries=[], datas=[]))
+    spec = repository / "macos" / "MindRoomDesktopHelper.spec"
+    runpy.run_path(
+        str(spec),
+        init_globals={
+            "SPECPATH": str(spec.parent),
+            "Analysis": analysis,
+            "PYZ": Mock(),
+            "EXE": Mock(),
+            "COLLECT": Mock(),
+            "BUNDLE": Mock(),
+        },
+    )
+
+    assert "mindroom.browser" in collected_submodules
+    assert "mindroom.desktop" in collected_submodules
+    assert "mindroom.matrix" in collected_submodules
+    assert "playwright" in collected_all
+    analysis_kwargs = analysis.call_args.kwargs
+    assert "mindroom.browser.sub" in analysis_kwargs["hiddenimports"]
+    assert "playwright-data" in analysis_kwargs["datas"]
+    assert "playwright-bin" in analysis_kwargs["binaries"]
+    assert "playwright-hidden" in analysis_kwargs["hiddenimports"]
+
+    workflow = yaml.safe_load((repository / ".github" / "workflows" / "macos-tests.yml").read_text(encoding="utf-8"))
+    on_triggers = workflow.get("on", workflow.get(True))
+    assert "src/mindroom/browser/**" in on_triggers["pull_request"]["paths"]
+    assert "src/mindroom/browser/**" in on_triggers["push"]["paths"]
+
+
+def test_smoke_desktop_helper_verifies_unpaired_and_cdp_playwright_runtime(tmp_path: Path) -> None:
+    """smoke-desktop-helper.py validates both fresh unpaired status and CDP Playwright runtime availability."""
+    repository = Path(__file__).resolve().parents[1]
+    helper_app = tmp_path / "MindRoom Desktop Helper.app"
+    helper_exe = helper_app / "Contents" / "MacOS" / "MindRoom Desktop Helper"
+    helper_exe.parent.mkdir(parents=True)
+    helper_exe.write_text(
+        f"""#!{sys.executable}
+import argparse, asyncio, sys
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, {str(repository / "src")!r})
+from mindroom.constants import resolve_runtime_paths
+from mindroom.desktop.native_host import run_native_stdio
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--config", type=Path, required=True)
+parser.add_argument("--storage-path", type=Path)
+args = parser.parse_args()
+runtime_paths = resolve_runtime_paths(config_path=args.config, storage_path=args.storage_path)
+fake_perms = {{
+    "accessibility": {{"state": "granted", "can_request": True, "recovery": None}},
+    "screen_recording": {{"state": "granted", "can_request": True, "recovery": None}},
+    "gui_permissions_ready": True,
+}}
+with patch("mindroom.desktop.native_host._permission_status", return_value=fake_perms):
+    asyncio.run(run_native_stdio(runtime_paths, helper_version="0.0.0"))
+""",
+        encoding="utf-8",
+    )
+    helper_exe.chmod(0o755)
+
+    result = subprocess.run(
+        [sys.executable, str(repository / "macos" / "smoke-desktop-helper.py"), str(helper_app)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "CDP Playwright runtime" in result.stdout

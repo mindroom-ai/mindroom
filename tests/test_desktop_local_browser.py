@@ -3,19 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
 import socket
 import stat
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 from playwright.async_api import Error as PlaywrightError
 
 from mindroom.browser.destination_proxy import PROXIED_WEBRTC_ONLY_ARG, RELAY_ONLY_PROXY_BYPASS
+from mindroom.browser.fetch_guard import (
+    continue_or_abort_browser_fetch,
+    continue_or_abort_browser_websocket,
+    validate_browser_websocket_url,
+)
 from mindroom.browser.page_snapshot import friendly_playwright_browser_error_message
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser, build_desktop_browser_provider
@@ -28,6 +34,7 @@ from mindroom.desktop.playwright_mcp import (
     PlaywrightMCPBrowserProvider,
     browser_provider_capabilities,
 )
+from mindroom.server_fetch_url import ServerFetchUrlError
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\nfake-png-bytes"
 PDF_BYTES = b"%PDF-1.4\nfake-pdf\n%%EOF"
@@ -86,6 +93,7 @@ class _FakePage:
         self._listeners: dict[str, list[Any]] = {}
         self._once_listeners: dict[str, list[Any]] = {}
         self.routes: list[tuple[str, Any]] = []
+        self.ws_routes: list[tuple[Any, Any]] = []
         self.actions: list[tuple[object, ...]] = []
         self.keyboard = _FakeKeyboard(self)
         self.snapshot_rows: list[dict[str, str]] = [
@@ -119,6 +127,9 @@ class _FakePage:
 
     async def route(self, pattern: str, handler: Any) -> None:  # noqa: ANN401
         self.routes.append((pattern, handler))
+
+    async def route_web_socket(self, pattern: Any, handler: Any) -> None:  # noqa: ANN401
+        self.ws_routes.append((pattern, handler))
 
     async def opener(self) -> _FakePage | None:
         return self._opener_page
@@ -267,9 +278,11 @@ class _FakePlaywrightManager:
         *,
         profile_context: _FakeContext | None = None,
         cdp_browser: _FakeBrowser | None = None,
+        chromium_executable_path: str | None = None,
     ) -> None:
         self.profile_context = profile_context or _FakeContext()
         self.cdp_browser = cdp_browser or _FakeBrowser([_FakeContext()])
+        self.chromium_executable_path = chromium_executable_path
         self.launch_calls: list[dict[str, Any]] = []
         self.cdp_calls: list[tuple[str, int, bool | None]] = []
         self.stopped = 0
@@ -278,6 +291,8 @@ class _FakePlaywrightManager:
         manager = self
 
         class _Chromium:
+            executable_path = manager.chromium_executable_path
+
             async def launch_persistent_context(self, **kwargs: object) -> _FakeContext:
                 manager.launch_calls.append(kwargs)
                 return manager.profile_context
@@ -487,10 +502,12 @@ async def test_cdp_mode_attaches_existing_tabs_preserves_ids_and_does_not_disrup
     # Passive context-level dialog listener prevents Playwright auto-dismiss/beforeunload auto-accept.
     assert len(context._listeners.get("dialog", ())) == 1
 
-    # Pre-existing user context MUST NOT have any catch-all route installed!
+    # Pre-existing user context MUST NOT have any catch-all HTTP or WebSocket route installed!
     assert context.routes == []
     assert page_a.routes == []
     assert page_b.routes == []
+    assert page_a.ws_routes == []
+    assert page_b.ws_routes == []
 
     # Pre-existing user tab MUST NOT auto-dismiss the user's own dialogs!
     user_dialog = SimpleNamespace(accept=AsyncMock(), dismiss=AsyncMock())
@@ -525,18 +542,28 @@ async def test_cdp_mode_attaches_existing_tabs_preserves_ids_and_does_not_disrup
     user_dialog.dismiss.assert_not_awaited()
     user_dialog.accept.assert_not_awaited()
 
-    # Opening a bridge-owned tab installs a page-scoped route and dialog handler on ONLY that new tab.
+    # Opening a bridge-owned tab installs page-scoped HTTP + WebSocket routes and dialog handler on ONLY that new tab.
     opened = await provider.execute("open", {"targetUrl": "https://example.com/agent"})
     owned_page = context.pages[-1]
     assert context.routes == []
     assert len(owned_page.routes) == 1
+    assert len(owned_page.ws_routes) == 1
+    owned_ws_route = SimpleNamespace(
+        url="ws://127.0.0.1:8080/internal",
+        close=AsyncMock(),
+        connect_to_server=Mock(),
+    )
+    await owned_page.ws_routes[0][1](owned_ws_route)
+    owned_ws_route.close.assert_awaited_once_with(code=1008, reason="Private network destination blocked")
+    owned_ws_route.connect_to_server.assert_not_called()
 
-    # Popups opened by a bridge-owned tab inherit ownership, dialog handling, and private-network route guard.
+    # Popups opened by a bridge-owned tab inherit ownership, dialog handling, and private-network HTTP + WS guards.
     popup_page = _FakePage(url="https://example.com/popup", title_text="Popup", opener_page=owned_page)
     context.add_external_page(popup_page)
     await asyncio.sleep(0)
     assert popup_page in provider.owned_pages
     assert len(popup_page.routes) == 1
+    assert len(popup_page.ws_routes) == 1
     popup_route = SimpleNamespace(
         request=SimpleNamespace(url="http://127.0.0.1:8080/internal"),
         abort=AsyncMock(),
@@ -544,6 +571,14 @@ async def test_cdp_mode_attaches_existing_tabs_preserves_ids_and_does_not_disrup
     )
     await popup_page.routes[0][1](popup_route)
     popup_route.abort.assert_awaited_once_with("blockedbyclient")
+    popup_ws_route = SimpleNamespace(
+        url="ws://127.0.0.1:8080/popup-secret",
+        close=AsyncMock(),
+        connect_to_server=Mock(),
+    )
+    await popup_page.ws_routes[0][1](popup_ws_route)
+    popup_ws_route.close.assert_awaited_once_with(code=1008, reason="Private network destination blocked")
+    popup_ws_route.connect_to_server.assert_not_called()
     owned_dialog = SimpleNamespace(accept=AsyncMock(), dismiss=AsyncMock())
     owned_page.emit("dialog", owned_dialog)
     await asyncio.sleep(0)
@@ -1051,3 +1086,310 @@ def test_friendly_sandbox_error_message_guides_user() -> None:
     assert msg is not None
     assert "renderer sandbox" in msg
     assert "cdp" in msg
+
+
+@pytest.mark.asyncio
+async def test_fetch_guard_dns_and_websocket_private_network_enforcement(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """DNS-resolved private HTTP fetches and private WebSocket routes are blocked while public ones proceed."""
+    original_getaddrinfo = socket.getaddrinfo
+    dns_queries: list[str] = []
+
+    def fake_getaddrinfo(host: str, port: object, *args: object, **kwargs: object) -> list[Any]:
+        dns_queries.append(host)
+        mapping = {
+            "public.example.test": "93.184.216.34",
+            "private-loopback.example.test": "127.0.0.1",
+            "private-lan.example.test": "10.0.0.5",
+        }
+        if host in mapping:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (mapping[host], int(port or 80)))]
+        return original_getaddrinfo(host, port, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    # HTTP route guard with resolve_hostnames=True blocks hostnames resolving to loopback or private IPs.
+    for blocked_url in (
+        "http://private-loopback.example.test/admin",
+        "https://private-lan.example.test/api",
+    ):
+        route = SimpleNamespace(request=SimpleNamespace(url=blocked_url), abort=AsyncMock(), continue_=AsyncMock())
+        await continue_or_abort_browser_fetch(route, allow_private_networks=False, resolve_hostnames=True)  # type: ignore[arg-type]
+        route.abort.assert_awaited_once_with("blockedbyclient")
+        route.continue_.assert_not_awaited()
+
+    public_route = SimpleNamespace(
+        request=SimpleNamespace(url="https://public.example.test/app.js"),
+        abort=AsyncMock(),
+        continue_=AsyncMock(),
+    )
+    await continue_or_abort_browser_fetch(public_route, allow_private_networks=False, resolve_hostnames=True)  # type: ignore[arg-type]
+    public_route.continue_.assert_awaited_once()
+    public_route.abort.assert_not_awaited()
+
+    internal_route = SimpleNamespace(
+        request=SimpleNamespace(url="about:blank"),
+        abort=AsyncMock(),
+        continue_=AsyncMock(),
+    )
+    await continue_or_abort_browser_fetch(internal_route, allow_private_networks=False, resolve_hostnames=True)  # type: ignore[arg-type]
+    internal_route.continue_.assert_awaited_once()
+
+    # Fast synchronous mode (resolve_hostnames=False) does not perform DNS lookups.
+    dns_queries.clear()
+    deferred_route = SimpleNamespace(
+        request=SimpleNamespace(url="http://private-loopback.example.test/relay-checked"),
+        abort=AsyncMock(),
+        continue_=AsyncMock(),
+    )
+    await continue_or_abort_browser_fetch(deferred_route, allow_private_networks=False, resolve_hostnames=False)  # type: ignore[arg-type]
+    deferred_route.continue_.assert_awaited_once()
+    assert dns_queries == []
+
+    # validate_browser_websocket_url validates schemes, syntax, metadata, and DNS.
+    assert validate_browser_websocket_url("WSS://public.example.test:8443/ws?a=1") == (
+        "WSS://public.example.test:8443/ws?a=1"
+    )
+    for bad_ws in (
+        "http://public.example.test/ws",
+        "https://public.example.test/ws",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "ws://[::1",
+        "ws:///no-host",
+        "ws://127.0.0.1:8080/ws",
+        "ws://private-loopback.example.test/ws",
+        "ws://169.254.169.254/latest",
+    ):
+        with pytest.raises(ServerFetchUrlError):
+            validate_browser_websocket_url(bad_ws)
+    with pytest.raises(ServerFetchUrlError):
+        validate_browser_websocket_url("ws://169.254.169.254/latest", allow_private_networks=True)
+
+    # continue_or_abort_browser_websocket closes blocked WS routes with 1008 and connects allowed ones synchronously.
+    for blocked_ws in (
+        "ws://127.0.0.1:9000/secret",
+        "ws://[::1]:9000/secret",
+        "ws://private-loopback.example.test/secret",
+        "wss://private-lan.example.test/secret",
+    ):
+        ws_route = SimpleNamespace(url=blocked_ws, close=AsyncMock(), connect_to_server=Mock())
+        await continue_or_abort_browser_websocket(ws_route, allow_private_networks=False, resolve_hostnames=True)  # type: ignore[arg-type]
+        ws_route.close.assert_awaited_once_with(code=1008, reason="Private network destination blocked")
+        ws_route.connect_to_server.assert_not_called()
+
+    allowed_public_ws = SimpleNamespace(
+        url="wss://public.example.test/stream",
+        close=AsyncMock(),
+        connect_to_server=Mock(),
+    )
+    await continue_or_abort_browser_websocket(allowed_public_ws, allow_private_networks=False, resolve_hostnames=True)  # type: ignore[arg-type]
+    allowed_public_ws.connect_to_server.assert_called_once_with()
+    allowed_public_ws.close.assert_not_awaited()
+
+    allowed_private_ws = SimpleNamespace(
+        url="ws://127.0.0.1:9000/dev",
+        close=AsyncMock(),
+        connect_to_server=Mock(),
+    )
+    await continue_or_abort_browser_websocket(allowed_private_ws, allow_private_networks=True, resolve_hostnames=True)  # type: ignore[arg-type]
+    allowed_private_ws.connect_to_server.assert_called_once_with()
+    allowed_private_ws.close.assert_not_awaited()
+
+    # CDP mode with allow_private_networks=True does not install a WebSocket route on bridge-owned pages.
+    _patch_cdp_version_response(
+        monkeypatch,
+        httpx.Response(200, json={"webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/browser/permissive"}),
+    )
+    cdp_context = _FakeContext()
+    monkeypatch.setattr(
+        "mindroom.desktop.local_browser._async_playwright",
+        lambda: _FakePlaywrightManager(cdp_browser=_FakeBrowser([cdp_context])),
+    )
+    permissive_cdp = LocalPlaywrightDesktopBrowser(
+        mode="cdp",
+        output_dir=tmp_path / "cdp-permissive",
+        cdp_url="http://127.0.0.1:9222",
+        allow_private_networks=True,
+    )
+    await permissive_cdp.execute("open", {"targetUrl": "http://127.0.0.1:3000/local"})
+    assert len(cdp_context.pages[-1].routes) == 1
+    assert cdp_context.pages[-1].ws_routes == []
+    await permissive_cdp.close()
+
+
+async def _wait_for_tcp_port(port: int, *, attempts: int = 80) -> None:
+    for _ in range(attempts):
+        try:
+            _reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        except OSError:
+            await asyncio.sleep(0.1)
+        else:
+            writer.close()
+            await writer.wait_closed()
+            return
+    pytest.fail(f"Chromium CDP endpoint on port {port} did not become ready")
+
+
+async def _probe_page_websocket(page: Any, ws_url: str) -> object:  # noqa: ANN401
+    return await page.evaluate(
+        """(url) => new Promise((resolve) => {
+            const ws = new WebSocket(url);
+            ws.onopen = () => resolve({event: "open"});
+            ws.onclose = (ev) => resolve({event: "close", code: ev.code, reason: ev.reason});
+            ws.onerror = () => {};
+            setTimeout(() => resolve({event: "timeout"}), 5000);
+        })""",
+        ws_url,
+    )
+
+
+@pytest.mark.asyncio
+async def test_cdp_bridge_owned_tab_blocks_loopback_websocket_and_private_dns_in_real_chromium(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Real CDP-attached Chromium bridge-owned tab blocks loopback WebSockets and DNS-private fetches."""
+    chromium = (
+        shutil.which("chromium")
+        or shutil.which("chromium-browser")
+        or shutil.which("google-chrome")
+        or shutil.which("google-chrome-stable")
+    )
+    if chromium is None:
+        pytest.skip("System Chromium binary required for real CDP WebSocket integration test")
+
+    # Local TCP listener that must never receive a connection from the guarded CDP tab.
+    server_hits: list[bytes] = []
+
+    async def _record_hit(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        server_hits.append(await reader.read(1024))
+        writer.close()
+        await writer.wait_closed()
+
+    tcp_server = await asyncio.start_server(_record_hit, "127.0.0.1", 0)
+    blocked_port = tcp_server.sockets[0].getsockname()[1]
+
+    original_getaddrinfo = socket.getaddrinfo
+
+    def fake_getaddrinfo(host: str, port: object, *args: object, **kwargs: object) -> list[Any]:
+        if host == "private-cdp.example.test":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", int(port or 80)))]
+        return original_getaddrinfo(host, port, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        cdp_port = probe.getsockname()[1]
+
+    cdp_profile = tmp_path / "real-cdp-profile"
+    cdp_profile.mkdir()
+    proc = await asyncio.create_subprocess_exec(
+        chromium,
+        "--headless=new",
+        "--no-sandbox",
+        "--disable-gpu",
+        f"--remote-debugging-port={cdp_port}",
+        f"--user-data-dir={cdp_profile}",
+        "about:blank",
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    provider = LocalPlaywrightDesktopBrowser(
+        mode="cdp",
+        output_dir=tmp_path / "cdp-real-out",
+        cdp_url=f"http://127.0.0.1:{cdp_port}",
+        allow_private_networks=False,
+    )
+    try:
+        await _wait_for_tcp_port(cdp_port)
+        await provider.execute("start", {})
+        context = await provider.primary_context()
+        page = await context.new_page()
+        provider.owned_pages.add(page)
+        await provider.install_page_route(page)
+        await page.set_content("<html><body>guarded-cdp-tab</body></html>")
+
+        expected_close = {
+            "event": "close",
+            "code": 1008,
+            "reason": "Private network destination blocked",
+        }
+        assert await _probe_page_websocket(page, f"ws://127.0.0.1:{blocked_port}/secret") == expected_close
+        assert await _probe_page_websocket(page, f"ws://private-cdp.example.test:{blocked_port}/secret") == (
+            expected_close
+        )
+        dns_fetch = await page.evaluate(
+            """async (url) => {
+                try {
+                    await fetch(url);
+                    return "succeeded";
+                } catch (err) {
+                    return "blocked:" + String(err);
+                }
+            }""",
+            f"http://private-cdp.example.test:{blocked_port}/secret",
+        )
+        assert isinstance(dns_fetch, str)
+        assert dns_fetch.startswith("blocked:")
+        assert server_hits == []
+    finally:
+        await provider.close()
+        proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5)
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
+        tcp_server.close()
+        await tcp_server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_profile_mode_stale_playwright_cache_falls_back_to_cached_or_system_chromium(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """When Playwright's pinned binary is absent, profile mode falls back to a cached/system binary even with stale cache."""
+    cache_root = tmp_path / "ms-playwright"
+    stale_binary = cache_root / "chromium-1243" / "chrome-linux64" / "chrome"
+    stale_binary.parent.mkdir(parents=True)
+    stale_binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    pinned_binary = cache_root / "chromium-1255" / "chrome-linux64" / "chrome"
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(cache_root))
+
+    # 1. Stale cache exists, pinned revision does not -> must explicitly pass fallback executable_path.
+    stale_manager = _FakePlaywrightManager(chromium_executable_path=str(pinned_binary))
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: stale_manager)
+    stale_provider = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path / "stale", headless=True)
+    await stale_provider.execute("start", {})
+    assert stale_manager.launch_calls[0]["executable_path"] == str(stale_binary)
+    await stale_provider.close()
+
+    # 2. Pinned Playwright binary exists -> omit executable_path so Playwright uses its own pinned binary.
+    pinned_binary.parent.mkdir(parents=True)
+    pinned_binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    pinned_manager = _FakePlaywrightManager(chromium_executable_path=str(pinned_binary))
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: pinned_manager)
+    pinned_provider = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path / "pinned", headless=True)
+    await pinned_provider.execute("start", {})
+    assert "executable_path" not in pinned_manager.launch_calls[0]
+    await pinned_provider.close()
+
+    # 3. Explicit executable_path always takes precedence even when pinned Playwright binary exists.
+    explicit_binary = tmp_path / "custom-chrome"
+    explicit_binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    explicit_manager = _FakePlaywrightManager(chromium_executable_path=str(pinned_binary))
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: explicit_manager)
+    explicit_provider = LocalPlaywrightDesktopBrowser(
+        mode="profile",
+        output_dir=tmp_path / "explicit",
+        executable_path=explicit_binary,
+        headless=True,
+    )
+    await explicit_provider.execute("start", {})
+    assert explicit_manager.launch_calls[0]["executable_path"] == str(explicit_binary.resolve())
+    await explicit_provider.close()
