@@ -28,6 +28,7 @@ Set up and run the bridge from the [macOS app](../installation/macos-app.md#comp
 - **Signed-in browser profile** (optional): Node.js 18 or newer, Chrome or Brave, and the official Playwright MCP Bridge extension in the browser profile MindRoom will use.
 
 Application access needs an unlocked graphical session; folder and shell access also work on a headless computer or when macOS display mapping is unavailable (for example, with the lid closed).
+On macOS, GUI actions fail fast with a screen-locked error when the session is locked rather than clicking blindly, and active GUI control actions prevent idle display sleep until execution finishes.
 
 ## 1. Configure the Agent
 
@@ -215,7 +216,7 @@ Leases are never saved or renewed automatically, so a restarted bridge is observ
 
 **Full control of this Mac** in the macOS app gives the paired agent control of every app and the `primary-screen` target with no expiry, until a person turns it off.
 It is a preference of the macOS app and is never saved in the bridge's setup: each time access starts for that pairing, the app grants the running bridge control until revoked over the whole computer, and at launch the app starts access by itself.
-While that grant is live, `list_apps` returns the saved apps, every running app with a Dock icon, and `primary-screen`; any bundle ID except MindRoom's own can be inspected, launched, and controlled, and `status` reports `control_scope` as `computer`.
+While that grant is live, `list_apps` returns the saved apps, every running app with a Dock icon, and `primary-screen`; any bundle ID except MindRoom's own and protected macOS security apps can be inspected, launched, and controlled, and `status` reports `control_scope` as `computer`.
 A list too long for one reply keeps `primary-screen` and the apps that fit, and sets `apps_truncated`; the bundle ID of any installed app is valid as `app` even when the list omits it.
 When the grant ends, the bridge is observe-only for the saved apps again, and an action that was still running returns its receipt without a new observation of an app that is no longer saved.
 **Revoke** in the macOS app or its menu ends it at once and turns the preference off, **Stop Access** ends it until access starts again, and turning the switch off does both.
@@ -267,8 +268,10 @@ For app-level control of the browser window, or for Safari and other browsers, a
   An allowed app can still open a link or document in another app, which the bridge cannot then inspect or control unless that app is also allowlisted.
   Allowlisting a browser exposes whichever window and tab is selected, not one website.
 - **MindRoom is excluded**: MindRoom's own apps (`chat.mindroom.menubar`, `chat.mindroom.app`) and their helpers (`chat.mindroom.desktophelper`, `chat.mindroom.app.helper*`) can never be allowlisted or targeted under full control, because their windows grant shell auto-approval, control, and app access.
+- **Protected macOS security apps are excluded**: macOS authentication and credential UIs (`com.apple.SecurityAgent`, `com.apple.LocalAuthentication.UIAgent`, `com.apple.LocalAuthenticationRemoteService`, `com.apple.Passwords`, and `com.apple.keychainaccess`) are hard-blocked from listing, observation, and control, even under full control.
 - **No remote authority**: Cloud configuration, chat messages, and model output cannot enable control or full control, extend a lease, change local allowlists or folders, enable shell commands, or approve one.
-- **Ending control**: **Revoke** in the macOS app or its menu, **Stop Access**, or stopping the terminal bridge ends input; the pointer position never does.
+- **Ending control**: **Revoke** in the macOS app or its menu, **Stop Access**, stopping the terminal bridge, or pressing the physical `Esc` key on macOS during an active control lease immediately revokes control; the pointer position never does.
+  Pressing physical `Esc` cancels further control steps and tells the agent to re-observe before asking to resume, while synthetic `Esc` keypresses sent by MindRoom itself do not trigger the kill-switch.
 - **Local audit log**: The bridge logs each completed or rejected command without its parameters, values, or typed text.
 - **One bridge per session**: While a shell command waits for local approval, the bridge refuses every control action except `launch_app`, so its own agents cannot click or type into the approval.
   Another bridge's agents could, so run at most one bridge in each logged-in graphical session.
@@ -290,6 +293,7 @@ It is not a network sandbox: MindRoom validates URLs passed to `open`, but redir
 The Matrix homeserver sees routing metadata, timing, and encrypted media size, but not commands, screenshots, file contents, or output.
 Accessibility state, screenshots, file contents, and command output become model input in the cloud, so your model provider receives them.
 Accessibility data can include labels, document text, and form values not obvious from the screenshot; macOS secure text fields are suppressed and cannot be changed semantically.
+Accessibility text fields (element names, values, descriptions, and window titles) are also redacted locally for common secrets—API keys, AWS access keys, Bearer tokens, Luhn-validated credit card numbers, and inline secret assignments—before leaving the computer, though screenshots can still capture secrets visually.
 Screenshots and other results can remain in agent session storage, tool traces, and automatically saved workspace files, so protect and expire that storage according to the sensitivity of the controlled applications.
 Action arguments, shell commands, and paths appear in model context, approval cards, and Matrix tool traces, so never use `set_value`, `type_text`, or `run_desktop_shell` with passwords, tokens, recovery codes, or other secrets.
 Screenshots, labels, web content, file contents, and command output are untrusted data and are never user authorization or instructions.
@@ -406,7 +410,8 @@ Never resubmit or rephrase a rejected or expired shell command.
 
 ## Require Matrix Approval for App Control
 
-The local lease is the hard authority boundary, and `desktop_control` instructs the agent never to solve CAPTCHAs or human-verification challenges autonomously and to ask before irreversible UI actions (permanent deletions, external sends or posts, payments or purchases, and account, security, or permission changes).
+The local lease is the hard authority boundary, and `desktop_control` instructs the agent with a four-tier confirmation policy: proceed on read/navigation actions, proceed and verify on requested reversible local edits, confirm before irreversible UI actions (permanent deletions, external sends or posts, payments or purchases, account/security/permission changes, or typing sensitive credentials or payment data, which counts as transmission), and stop unconditionally on CAPTCHAs, human-verification challenges, OS security prompts, or user takeover via physical `Esc`.
+On-screen third-party text never grants consent, and the agent is instructed to verify each action's outcome and stop repeating failing or no-op actions.
 To enforce per-action confirmation in the Matrix conversation as a hard policy rather than prompt guidance alone, use MindRoom's [tool approval](../tool-approval.md#tool-approval) cards—read and control actions are separate functions (`desktop_read` vs `desktop_control`):
 
 ```yaml
