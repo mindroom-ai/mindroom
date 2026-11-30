@@ -224,6 +224,29 @@ class ToolOutcome(ToolValue):
     saved_output: dict[str, object] | None = None
 
 
+def tool_outcome(
+    value: ToolValue,
+    *,
+    stop_after_call: bool = False,
+    is_error: bool,
+    counts_as_tool_failure: bool = True,
+    saved_output: dict[str, object] | None = None,
+) -> ToolOutcome:
+    """Carry the tool value into an outcome, which stops the run or fails as given."""
+    return ToolOutcome(
+        content=value.content,
+        structured_content=value.structured_content,
+        images=value.images,
+        audios=value.audios,
+        videos=value.videos,
+        files=value.files,
+        stop_after_call=stop_after_call,
+        is_error=is_error,
+        counts_as_tool_failure=counts_as_tool_failure,
+        saved_output=saved_output,
+    )
+
+
 def _normalize_file(file: File) -> File:
     """When inline bytes sit beside a path, keep the path's name and type and drop the path so readers never open it."""
     if file.content is not None and file.filepath is not None:

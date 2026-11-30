@@ -71,49 +71,29 @@ def _mcp_block_data_as_bytes(data: str) -> bytes:
         return data.encode("utf-8")
 
 
-def _image_artifacts_from_blocks(content_blocks: Iterable[object]) -> list[Image]:
-    images: list[Image] = []
-    for block in content_blocks:
-        if not isinstance(block, ImageContent):
-            continue
-        images.append(Image(content=_mcp_block_data_as_bytes(block.data), mime_type=block.mime_type))
-    return images
-
-
-def _audio_artifacts_from_blocks(content_blocks: Iterable[object]) -> list[Audio]:
-    audios: list[Audio] = []
-    for block in content_blocks:
-        if not isinstance(block, AudioContent):
-            continue
-        audios.append(Audio(content=_mcp_block_data_as_bytes(block.data), mime_type=block.mime_type))
-    return audios
-
-
-def _raise_for_mcp_call_error(server_id: str, result: CallToolResult) -> None:
-    """Raise a structured tool error when the server reports failure."""
-    if not result.is_error:
-        return
-    lines = _text_lines_from_blocks(result.content)
-    structured = _compact_structured_content(result)
-    if structured:
-        lines.append(f"structuredContent={structured}")
-    message = "\n".join(line for line in lines if line) or "MCP tool call failed"
-    raise MCPToolCallError(server_id, message)
-
-
 def tool_value_from_call_result(server_id: str, result: CallToolResult) -> ToolValue:
     """Convert one MCP call result into a tool value."""
-    _raise_for_mcp_call_error(server_id, result)
     lines = _text_lines_from_blocks(result.content)
     structured = _compact_structured_content(result)
-    if structured and (not lines or structured not in lines):
+    if result.is_error:
+        if structured is not None:
+            lines.append(f"structuredContent={structured}")
+        message = "\n".join(line for line in lines if line) or "MCP tool call failed"
+        raise MCPToolCallError(server_id, message)
+    if structured is not None and structured not in lines:
         lines.append(structured)
     content = "\n\n".join(line for line in lines if line).strip() or "MCP tool completed successfully."
-    images = _image_artifacts_from_blocks(result.content)
-    audios = _audio_artifacts_from_blocks(result.content)
     return ToolValue(
         content=content,
         structured_content=result.structured_content,
-        images=tuple(images),
-        audios=tuple(audios),
+        images=tuple(
+            Image(content=_mcp_block_data_as_bytes(block.data), mime_type=block.mime_type)
+            for block in result.content
+            if isinstance(block, ImageContent)
+        ),
+        audios=tuple(
+            Audio(content=_mcp_block_data_as_bytes(block.data), mime_type=block.mime_type)
+            for block in result.content
+            if isinstance(block, AudioContent)
+        ),
     )

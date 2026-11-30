@@ -36,7 +36,7 @@ from mindroom.tool_system.output_files import (
 )
 from mindroom.tool_system.progress import structured_result_requested
 from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_model_context
-from mindroom.tool_system.tool_function import ToolOutcome, ToolValue, media_reference, read_tool_value
+from mindroom.tool_system.tool_function import ToolOutcome, ToolValue, media_reference, read_tool_value, tool_outcome
 from mindroom.tool_system.tool_hooks import run_sync_tool_entrypoint
 from mindroom.tool_system.toolkits import StreamCollector, model_arguments
 
@@ -363,29 +363,6 @@ def model_tool_outcome(function: ToolFunction, result: CallResult) -> ToolOutcom
         stop_after_call=function.stop_after_call,
         is_error=False,
         saved_output=saved_output_envelope(result.value),
-    )
-
-
-def tool_outcome(
-    value: ToolValue,
-    *,
-    stop_after_call: bool = False,
-    is_error: bool,
-    counts_as_tool_failure: bool = True,
-    saved_output: dict[str, object] | None = None,
-) -> ToolOutcome:
-    """Carry the tool value into an outcome, which stops the run or fails as given."""
-    return ToolOutcome(
-        content=value.content,
-        structured_content=value.structured_content,
-        images=value.images,
-        audios=value.audios,
-        videos=value.videos,
-        files=value.files,
-        stop_after_call=stop_after_call,
-        is_error=is_error,
-        counts_as_tool_failure=counts_as_tool_failure,
-        saved_output=saved_output,
     )
 
 

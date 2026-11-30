@@ -1388,11 +1388,7 @@ async def _invoke_resolved_entrypoint(
                 track_tool_output_writes(enabled=prepared.track_output_writes) as output_writes,
             ):
                 result = await _run_toolkit_entrypoint(toolkit, entrypoint, prepared.args, prepared.kwargs)
-            if (
-                not prepared.structured_result
-                and isinstance(result, ToolValue)
-                and result.structured_content is not None
-            ):
+            if not prepared.structured_result and isinstance(result, ToolValue):
                 result = replace(result, structured_content=None)
             is_error = False
             counts_as_tool_failure = True

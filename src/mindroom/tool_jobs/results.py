@@ -98,11 +98,10 @@ def _encode(value: Any, allowance: _FileAllowance, ancestors: frozenset[int]) ->
         # A container inside itself would never finish encoding.
         raise _self_reference_error()
     if isinstance(value, ToolValue):
-        media = (value.images, value.audios, value.videos, value.files)
         fields: dict[str, Any] = {"content": value.content}
         if value.structured_content is not None:
             fields["structured_content"] = value.structured_content
-        fields.update({name: list(items) for name, items in zip(_TOOL_VALUE_MEDIA, media, strict=True)})
+        fields.update({name: list(getattr(value, name)) for name in _TOOL_VALUE_MEDIA})
         return {"type": "ToolValue", "value": _encode(fields, allowance, ancestors)}
     if isinstance(value, (Image, Audio, Video, File)):
         # asdict() copies the metadata deeply and would never finish copying one inside itself.

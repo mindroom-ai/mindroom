@@ -476,9 +476,7 @@ def _checked_results(
             return result
         if isinstance(result, ToolOutcome):
             return replace(result, content=transformed, saved_output=None)
-        if isinstance(result, ToolValue):
-            return replace(result, content=transformed)
-        return transformed
+        return replace(result, content=transformed) if isinstance(result, ToolValue) else transformed
 
     return checked
 

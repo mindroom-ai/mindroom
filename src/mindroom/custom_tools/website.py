@@ -6,7 +6,7 @@ import json
 import random
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 from urllib.parse import urljoin, urlparse, urlsplit, urlunsplit
 
@@ -167,10 +167,6 @@ class _PageChunk:
     name: str
     meta_data: dict[str, Any]
     content: str
-
-    def to_dict(self) -> dict[str, Any]:
-        """Return the JSON-serializable dictionary representation of this page chunk."""
-        return {"name": self.name, "meta_data": self.meta_data, "content": self.content}
 
 
 def _chunk_page_content(content: str, *, chunk_size: int = _PAGE_CHUNK_SIZE) -> list[str]:
@@ -379,4 +375,4 @@ class WebsiteTools(Toolkit):
 
         logger.debug(f"Reading website: {_safe_url_for_log(url)}")
         relevant_docs: list[_PageChunk] = website.read(url=url)
-        return json.dumps([doc.to_dict() for doc in relevant_docs])
+        return json.dumps([asdict(doc) for doc in relevant_docs])

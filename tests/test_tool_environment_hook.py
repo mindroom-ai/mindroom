@@ -8,7 +8,7 @@ import json
 import os
 import socket
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -70,7 +70,7 @@ from tests.test_sandbox_proxy import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from contextlib import AbstractContextManager
     from pathlib import Path
 
@@ -902,13 +902,8 @@ async def test_a_result_never_repeats_a_given_secret(shell: _Shell, given: Calla
     assert outcome.content.count(REDACTED) == 3
 
 
-@pytest.mark.asyncio
-async def test_the_reply_s_record_of_a_call_never_holds_a_given_secret(
-    shell: _Shell,
-    given: Callable[[str, str], None],
-) -> None:
-    """The durable record of a call, which a tool trace and a replay read, gets the result the model gets."""
-    given("PASSPHRASE", "open-sesame-123")
+@contextmanager
+def _recorded_results() -> Iterator[list[object]]:
     recorded: list[object] = []
 
     class _Recorder:
@@ -919,6 +914,18 @@ async def test_the_reply_s_record_of_a_call_never_holds_a_given_secret(
             recorded.append(result)
 
     with recording_tool_calls(_Recorder()):
+        yield recorded
+
+
+@pytest.mark.asyncio
+async def test_the_reply_s_record_of_a_call_never_holds_a_given_secret(
+    shell: _Shell,
+    given: Callable[[str, str], None],
+) -> None:
+    """The durable record of a call, which a tool trace and a replay read, gets the result the model gets."""
+    given("PASSPHRASE", "open-sesame-123")
+
+    with _recorded_results() as recorded:
         outcome = await shell.call(HookRegistry.empty(), {"args": ["bash", "-c", 'echo "$PASSPHRASE"']})
 
     assert not outcome.is_error, outcome.content
@@ -997,20 +1004,12 @@ async def test_a_structured_result_loses_a_given_secret_too(tmp_path: Path, give
     """A result that is a receipt, such as that of output saved to a file, is masked in its texts."""
     given("PASSPHRASE", "open-sesame-123")
     shell = _local_shell(tmp_path)
-    recorded: list[object] = []
-
-    class _Recorder:
-        async def started(self, _tool_name: str, _args: object) -> str:
-            return "call-1"
-
-        async def finished(self, _call_id: str, _tool_name: str, _args: object, result: object) -> None:
-            recorded.append(result)
 
     async def receipt(_call: ToolCall, _call_next: ToolNext) -> object:
         return {"status": "saved", "preview": "raw:open-sesame-123", "lines": ["open-sesame-123", 7]}
 
     function = replace(shell.function, middleware=(receipt,))
-    with recording_tool_calls(_Recorder()):
+    with _recorded_results() as recorded:
         outcome = await shell.call(HookRegistry.empty(), {"args": ["true"]}, function=function)
 
     assert not outcome.is_error, outcome.content
@@ -1043,14 +1042,6 @@ async def test_a_tool_value_loses_a_given_secret_in_text_and_structured_content(
     given("PIN", "184627")
     given("ROW_PIN", "fixture-pin-123")
     shell = _local_shell(tmp_path)
-    recorded: list[object] = []
-
-    class _Recorder:
-        async def started(self, _tool_name: str, _args: object) -> str:
-            return "call-1"
-
-        async def finished(self, _call_id: str, _tool_name: str, _args: object, result: object) -> None:
-            recorded.append(result)
 
     async def answer(_call: ToolCall, _call_next: ToolNext) -> object:
         return value
@@ -1062,7 +1053,7 @@ async def test_a_tool_value_loses_a_given_secret_in_text_and_structured_content(
         if value.structured_content is None
         else {REDACTED: [f"raw:{REDACTED}", REDACTED, {"ok": True, "count": 3}], "rows": [[REDACTED]]}
     )
-    with structured_tool_result(), recording_tool_calls(_Recorder()):
+    with structured_tool_result(), _recorded_results() as recorded:
         outcome = await shell.call(HookRegistry.empty(), {"args": ["true"]}, function=function)
         assert client_tool_result(outcome) == (masked if structured is None else structured)
 

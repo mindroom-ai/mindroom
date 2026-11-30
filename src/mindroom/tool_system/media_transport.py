@@ -99,19 +99,18 @@ def _encode_media(media: _Media) -> dict[str, Any]:
 def encode_media_result(result: object) -> dict[str, object]:
     """Encode JSON data or a bounded tool value without resolving resources."""
     if isinstance(result, ToolValue):
-        media = (result.images, result.audios, result.videos, result.files)
-        if sum(map(len, media)) > MAX_MEDIA_COUNT:
+        media = {field: getattr(result, field) for field in _MEDIA_MODELS}
+        if sum(map(len, media.values())) > MAX_MEDIA_COUNT:
             raise _invalid()
-        total = sum(len(item.content) for items in media for item in items if isinstance(item.content, bytes))
+        total = sum(len(item.content) for items in media.values() for item in items if isinstance(item.content, bytes))
         if total > MAX_TOTAL_MEDIA_BYTES:
             raise _invalid()
         value: dict[str, object] = {"version": 1, "kind": "tool_result", "content": result.content}
         if result.structured_content is not None:
             value["structured_content"] = result.structured_content
-        for field, items in zip(_MEDIA_MODELS, media, strict=True):
+        for field, items in media.items():
             value[field] = [_encode_media(item) for item in items]
     else:
-        _json_size(result, _MAX_CONTENT_CHARS)
         value = {"version": 1, "kind": "json", "value": result}
     payload: dict[str, object] = {_KEY: value}
     decode_media_result(payload)
