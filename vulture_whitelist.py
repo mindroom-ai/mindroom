@@ -322,6 +322,7 @@ public_report_asset  # unused function (src/mindroom/api/report_publishing.py)
 set_credentials  # unused function (src/mindroom/api/credentials.py)
 _.validate_reserved_aliases_do_not_collide_with_managed_rooms  # unused method (src/mindroom/config/main.py)
 _.validate_room_references_name_rooms  # Pydantic model validator (src/mindroom/config/main.py)
+_.validate_room_model_ceilings  # Pydantic model validator (src/mindroom/config/main.py)
 validate_credentials  # unused function (src/mindroom/api/credentials.py)
 serve_frontend  # unused function (src/mindroom/api/frontend.py)
 _.validate_internal_user_username_not_reserved  # unused method (src/mindroom/config/main.py)
@@ -532,3 +533,17 @@ __dir__  # PEP 562 module dir() listing for lazy __version__ (src/mindroom/__ini
 _.daemon_threads  # Read by socketserver.ThreadingMixIn (src/mindroom/shell/_bwrap.py)
 _._validate_result_mode  # Pydantic model validator (src/mindroom/agent_cli/protocol.py)
 _.error_kind  # Agent CLI protocol receipt field serialized on the wire (src/mindroom/agent_cli/protocol.py)
+
+# Task 1 room model lock interfaces, pinned by tests before enforcement, isolation, and command callers are wired.
+_.read_at_least_once  # SettingRead metadata (src/mindroom/room_settings.py)
+refresh_allowed_models
+redirect_model_for_policy
+resolve_origin_rooms_policy
+policy_is_subset_of
+room_model_policy_scope
+strict_outbound_ai_scope
+enforce_active_model_allowed
+policy_allows_embedder
+policy_allows_reranker
+policy_allows_stt
+policy_allows_judgment

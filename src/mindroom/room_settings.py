@@ -1,7 +1,8 @@
-"""Room settings the runtime keeps a copy of: `reply_mode`, `model` and `thread_mode`, set by commands, plugin routes, or a client.
+"""Room settings the runtime keeps a copy of: `reply_mode`, `model`, `thread_mode` and `allowed_models`, set by commands, plugin routes, or a client.
 
 Each setting is the room's `io.mindroom.room_settings` state under its own state key with content `{"value": value}`;
-`{}`, no event, or a value the setting does not take leaves it unset. The runtime keeps a copy per room and setting,
+`{}` or no event leaves it unset. Invalid preferences also count as unset, but a malformed allowlist is not an unlock.
+The runtime keeps a copy per room and setting,
 so checks that cannot wait for the homeserver use it, and the room is read before each of its events is dispatched
 unless a read confirmed the copy recently.
 
@@ -58,14 +59,24 @@ _order = itertools.count(1)
 type _PutState = Callable[..., Awaitable[nio.RoomPutStateResponse | nio.RoomPutStateError | None]]
 
 
+type _SettingValue = str | tuple[str, ...]
+
+
+class _Malformed:
+    """A state event that exists but does not carry a usable allowlist."""
+
+
+_MALFORMED = _Malformed()
+
+
 @dataclass(frozen=True)
-class RoomSetting[T: str]:
+class RoomSetting[T: _SettingValue]:
     """One setting: its state key, how a stored value reads, and the file and record field an older runtime kept it in."""
 
     key: str
     parse: Callable[[object], T | None]
-    legacy_filename: str
-    legacy_field: str
+    legacy_filename: str | None = None
+    legacy_field: str | None = None
 
 
 def _one_of[T: str](values: tuple[T, ...]) -> Callable[[object], T | None]:
@@ -74,6 +85,17 @@ def _one_of[T: str](values: tuple[T, ...]) -> Callable[[object], T | None]:
 
 def _model_reference(value: object) -> str | None:
     return (value.strip() or None) if isinstance(value, str) else None
+
+
+def _allowed_model_aliases(value: object) -> tuple[str, ...] | None:
+    if not isinstance(value, list) or not value:
+        return None
+    aliases: list[str] = []
+    for alias in value:
+        if not isinstance(alias, str) or not alias.strip() or "@" in alias:
+            return None
+        aliases.append(alias)
+    return tuple(aliases) if len(aliases) == len(set(aliases)) else None
 
 
 REPLY_MODE: RoomSetting[RoomReplyMode] = RoomSetting(
@@ -91,22 +113,36 @@ THREAD_MODE: RoomSetting[RoomThreadMode] = RoomSetting(
     "room_thread_modes.json",
     "mode",
 )
-_SETTINGS: tuple[RoomSetting[Any], ...] = (REPLY_MODE, MODEL, THREAD_MODE)
+ALLOWED_MODELS: RoomSetting[tuple[str, ...]] = RoomSetting("allowed_models", _allowed_model_aliases)
+_SETTINGS: tuple[RoomSetting[Any], ...] = (REPLY_MODE, MODEL, THREAD_MODE, ALLOWED_MODELS)
 
 
 class _Copy(NamedTuple):
-    value: str | None
+    value: _SettingValue | _Malformed | None
     # The number of the read, acknowledgement, or event it came from.
     order: int
     # When the read it came from returned, or _UNCONFIRMED.
     confirmed_at: float
+    # Successful reads, writes and live events all verify a value, even without confirming it for the read TTL.
+    observed_at: float | None
+    read_failed: bool = False
 
 
-class SettingRead[T: str](NamedTuple):
+class SettingRead[T: _SettingValue](NamedTuple):
     """What one refresh found: the room's setting, or with ``ok`` False what the runtime knew when the room was unread."""
 
     ok: bool
     value: T | None
+    read_at_least_once: bool = True
+    malformed: bool = False
+
+
+class AllowedModelsState(NamedTuple):
+    """The last observed allowlist, and whether it is malformed or cannot be relied on after a failed read."""
+
+    values: tuple[str, ...] | None
+    malformed: bool
+    read_failed_unverified: bool
 
 
 class _RoomModelOverride(NamedTuple):
@@ -118,7 +154,7 @@ class _RoomModelOverride(NamedTuple):
 
 type _Key = tuple[Path, str, str]
 _known: dict[_Key, _Copy] = {}
-_NEVER_READ = _Copy(None, 0, _UNCONFIRMED)
+_NEVER_READ = _Copy(None, 0, _UNCONFIRMED, None)
 # One setting's writes run one at a time, so an older runtime's override moves into it once and after no newer write.
 _writes: WeakValueDictionary[_Key, asyncio.Lock] = WeakValueDictionary()
 # Each model setting that names no configured model, which is logged once.
@@ -133,8 +169,9 @@ def _key(setting: RoomSetting[Any], runtime_paths: RuntimePaths, room_id: str) -
     return (runtime_paths.storage_root, room_id, setting.key)
 
 
-def _value_from_content[T: str](setting: RoomSetting[T], content: object) -> T | None:
-    return setting.parse(content.get("value")) if isinstance(content, dict) else None
+def _value_from_content[T: _SettingValue](setting: RoomSetting[T], content: object) -> T | _Malformed | None:
+    value = setting.parse(content.get("value")) if isinstance(content, dict) else None
+    return _MALFORMED if setting is ALLOWED_MODELS and value is None and content != {} else value
 
 
 def _setting_of(source: Mapping[str, object]) -> RoomSetting[Any] | None:
@@ -143,14 +180,43 @@ def _setting_of(source: Mapping[str, object]) -> RoomSetting[Any] | None:
     return next((setting for setting in _SETTINGS if setting.key == source.get("state_key")), None)
 
 
-def _take(key: _Key, value: str | None, order: int, *, confirmed: bool) -> None:
+def _take(key: _Key, value: _SettingValue | _Malformed | None, order: int, *, confirmed: bool) -> None:
     """Keep a result unless one numbered after it is kept already."""
     known = _known.get(key)
     if known is None or known.order < order:
-        _known[key] = _Copy(value, order, time.monotonic() if confirmed else _UNCONFIRMED)
+        now = time.monotonic()
+        _known[key] = _Copy(value, order, now if confirmed else _UNCONFIRMED, now)
 
 
-def _legacy_override[T: str](
+def _as_read[T: _SettingValue](
+    value: T | _Malformed | None,
+    *,
+    ok: bool = True,
+    observed: bool = True,
+) -> SettingRead[T]:
+    if isinstance(value, _Malformed):
+        return SettingRead(ok, None, observed, malformed=True)
+    return SettingRead(ok, value, observed)
+
+
+def _failed_read[T: _SettingValue](
+    setting: RoomSetting[T],
+    runtime_paths: RuntimePaths,
+    room_id: str,
+    started: int,
+) -> SettingRead[T]:
+    key = _key(setting, runtime_paths, room_id)
+    known = _known.get(key, _NEVER_READ)
+    if setting is ALLOWED_MODELS and known.order < started:
+        _known[key] = known._replace(read_failed=True)
+    observed = known.observed_at is not None
+    value = (
+        cast("T | _Malformed | None", known.value) if observed else _legacy_override(setting, runtime_paths, room_id)
+    )
+    return _as_read(value, ok=False, observed=observed)
+
+
+def _legacy_override[T: _SettingValue](
     setting: RoomSetting[T],
     runtime_paths: RuntimePaths,
     room_id: str,
@@ -158,6 +224,8 @@ def _legacy_override[T: str](
     must_read: bool = False,
 ) -> T | None:
     """Return the override an older runtime stored; with ``must_read``, OSError when its file cannot be read."""
+    if setting.legacy_filename is None or setting.legacy_field is None:
+        return None
     return setting.parse(
         legacy_room_override(
             runtime_paths,
@@ -171,6 +239,8 @@ def _legacy_override[T: str](
 
 def _drop_legacy_override(setting: RoomSetting[Any], runtime_paths: RuntimePaths, room_id: str) -> None:
     """Remove the override the room's state replaced; a file that cannot be rewritten keeps it for a later read."""
+    if setting.legacy_filename is None or setting.legacy_field is None:
+        return
     try:
         drop_legacy_room_override(runtime_paths, room_id, setting.legacy_filename, setting.legacy_field)
     except OSError:
@@ -329,7 +399,8 @@ def seed_room_settings(runtime_paths: RuntimePaths, room_id: str, events: Iterab
         setting = _setting_of(source)
         if setting is None:
             continue
-        if (key := _key(setting, runtime_paths, room_id)) not in _known:
+        key = _key(setting, runtime_paths, room_id)
+        if _known.get(key, _NEVER_READ).observed_at is None:
             _take(key, _value_from_content(setting, source.get("content")), next(_order), confirmed=True)
         _drop_legacy_override(setting, runtime_paths, room_id)
 
@@ -345,7 +416,7 @@ def _noting_no_writer(put_state: _PutState, no_writer: list[bool]) -> _PutState:
     return put
 
 
-async def refresh_room_setting[T: str](  # noqa: PLR0911 - one outcome per answer the room and the file give
+async def refresh_room_setting[T: _SettingValue](  # noqa: PLR0911 - one outcome per answer the room and the file give
     setting: RoomSetting[T],
     client: nio.AsyncClient,
     runtime_paths: RuntimePaths,
@@ -369,7 +440,7 @@ async def refresh_room_setting[T: str](  # noqa: PLR0911 - one outcome per answe
     key = _key(setting, runtime_paths, room_id)
     known = _known.get(key)
     if not force and known is not None and time.monotonic() - known.confirmed_at < _REREAD_AFTER_SECONDS:
-        return SettingRead(ok=True, value=cast("T | None", known.value))
+        return _as_read(cast("T | _Malformed | None", known.value))
     # Whether an older runtime's override is there for this read to move, should the room have no setting.
     moves = put_state is not None and _legacy_override(setting, runtime_paths, room_id) is not None
     no_writer: list[bool] = []
@@ -377,11 +448,11 @@ async def refresh_room_setting[T: str](  # noqa: PLR0911 - one outcome per answe
     try:
         async with asyncio.timeout(_REQUEST_TIMEOUT_SECONDS):
             response = await client.room_get_state_event(room_id, ROOM_SETTINGS_EVENT_TYPE, setting.key)
+            content = await _state_event_content(response)
     except Exception:
         logger.warning("room_setting_read_failed", room_id=room_id, setting=setting.key, exc_info=True)
-        return SettingRead(ok=False, value=resolve_room_setting(setting, runtime_paths, room_id))
+        return _failed_read(setting, runtime_paths, room_id, started)
     # Only a read the homeserver answered with the event counts: a failed one keeps the copy and the override.
-    content = await _state_event_content(response)
     if content is not None:
         value = _value_from_content(setting, content)
     elif isinstance(response, nio.RoomGetStateEventError) and state_failure(response) is StateFailure.MISSING:
@@ -392,7 +463,7 @@ async def refresh_room_setting[T: str](  # noqa: PLR0911 - one outcome per answe
         except OSError:
             # A file that cannot be read is not a room without an override: the copy stays, and the next read retries.
             logger.warning("room_setting_legacy_override_unread", room_id=room_id, setting=setting.key, exc_info=True)
-            return SettingRead(ok=False, value=resolve_room_setting(setting, runtime_paths, room_id))
+            return _failed_read(setting, runtime_paths, room_id, started)
         move = None if value is None or put_state is None else write_room_setting
         put = put_state and _noting_no_writer(put_state, no_writer)
         if move and await move(setting, client, runtime_paths, room_id, value, put_state=put, moves_read=started):
@@ -401,10 +472,10 @@ async def refresh_room_setting[T: str](  # noqa: PLR0911 - one outcome per answe
         # to move. With none to move, the caller decides by what its own read found, and the copy keeps the newer.
         newer = _known.get(key, _NEVER_READ)
         if (move or moves) and newer.order > started:
-            return SettingRead(ok=True, value=cast("T | None", newer.value))
+            return _as_read(cast("T | _Malformed | None", newer.value))
     else:
         logger.warning("room_setting_read_failed", room_id=room_id, setting=setting.key, error=str(response))
-        return SettingRead(ok=False, value=resolve_room_setting(setting, runtime_paths, room_id))
+        return _failed_read(setting, runtime_paths, room_id, started)
     held = _known.get(key)
     # An override this read could not try to move, for want of a writer, is not the room's setting: the next read
     # that has a writer moves it.
@@ -415,7 +486,32 @@ async def refresh_room_setting[T: str](  # noqa: PLR0911 - one outcome per answe
         _drop_legacy_override(setting, runtime_paths, room_id)
     if setting is THREAD_MODE and held is not None and held.order < started and held.value != value:
         request_thread_mode_republish(runtime_paths, room_id)
-    return SettingRead(ok=True, value=value)
+    return _as_read(value)
+
+
+def cached_allowed_models_state(runtime_paths: RuntimePaths, room_id: str) -> AllowedModelsState:
+    """Return the cached lock state without mistaking stale, unreadable or malformed state for an unlock."""
+    known = _known.get(_key(ALLOWED_MODELS, runtime_paths, room_id), _NEVER_READ)
+    unverified = known.read_failed and (
+        known.observed_at is None or time.monotonic() - known.observed_at >= _REREAD_AFTER_SECONDS
+    )
+    return AllowedModelsState(
+        known.value if isinstance(known.value, tuple) else None,
+        isinstance(known.value, _Malformed),
+        unverified,
+    )
+
+
+async def refresh_allowed_models(
+    client: nio.AsyncClient,
+    runtime_paths: RuntimePaths,
+    room_id: str,
+    *,
+    force: bool = False,
+) -> AllowedModelsState:
+    """Refresh the allowlist and return the current copy, including newer live events that won the race."""
+    await refresh_room_setting(ALLOWED_MODELS, client, runtime_paths, room_id, force=force, put_state=None)
+    return cached_allowed_models_state(runtime_paths, room_id)
 
 
 async def refresh_room_settings(
@@ -440,10 +536,13 @@ async def refresh_room_settings(
             _event_reads_failed[runtime_paths.storage_root, room_id] = next(_order)
         return read
 
-    found, _model, _thread_mode = await asyncio.gather(
+    found, *_ = await asyncio.gather(
         reply_mode(),
-        refresh_room_setting(MODEL, client, runtime_paths, room_id, put_state=put_state),
-        refresh_room_setting(THREAD_MODE, client, runtime_paths, room_id, put_state=put_state),
+        *(
+            refresh_room_setting(setting, client, runtime_paths, room_id, put_state=put_state)
+            for setting in _SETTINGS
+            if setting is not REPLY_MODE
+        ),
     )
     return found
 
@@ -458,7 +557,7 @@ def event_read_failed(runtime_paths: RuntimePaths, room_id: str) -> bool:
     return _known.get(_key(REPLY_MODE, runtime_paths, room_id), _NEVER_READ).order < failed
 
 
-async def write_room_setting[T: str](
+async def write_room_setting[T: _SettingValue](
     setting: RoomSetting[T],
     client: nio.AsyncClient,
     runtime_paths: RuntimePaths,
@@ -487,7 +586,7 @@ async def write_room_setting[T: str](
         ):
             return False
         started = next(_order)
-        content = {} if value is None else {"value": value}
+        content = {} if value is None else {"value": list(value) if isinstance(value, tuple) else value}
         try:
             async with asyncio.timeout(_REQUEST_TIMEOUT_SECONDS):
                 write = put_state or client.room_put_state
@@ -505,7 +604,7 @@ async def write_room_setting[T: str](
             return None if refused else False
         known = _known.get(key)
         if known is None or known.order < started:
-            _take(key, value, next(_order), confirmed=False)
+            _take(key, _value_from_content(setting, content), next(_order), confirmed=False)
         else:
             _known[key] = known._replace(order=next(_order), confirmed_at=_UNCONFIRMED)
             await refresh_room_setting(setting, client, runtime_paths, room_id, force=True, put_state=None)

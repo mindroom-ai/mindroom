@@ -117,7 +117,10 @@ async def test_an_override_a_read_without_a_writer_applies_moves_on_the_next_rea
     homeserver = RoomStateHomeserver()
     client = homeserver.client()
 
-    assert await refresh_room_setting(setting, client, runtime_paths, ROOM_ID, put_state=no_writer) == (True, value)
+    assert await refresh_room_setting(setting, client, runtime_paths, ROOM_ID, put_state=no_writer) == SettingRead(
+        ok=True,
+        value=value,
+    )
     assert (ROOM_SETTINGS_EVENT_TYPE, setting.key) not in homeserver.events
 
     read = await refresh_room_setting(setting, client, runtime_paths, ROOM_ID, put_state=client.room_put_state)
@@ -305,7 +308,7 @@ async def test_an_unreadable_room_keeps_an_older_runtimes_override(tmp_path: Pat
 
     read = await refresh_room_setting(setting, client, runtime_paths, ROOM_ID, put_state=client.room_put_state)
 
-    assert read == SettingRead(ok=False, value=_VALUES[setting.key])
+    assert read == SettingRead(ok=False, value=_VALUES[setting.key], read_at_least_once=False)
     assert set(json.loads(legacy.read_text())) == {ROOM_ID}
     client.room_put_state.assert_not_awaited()
 
@@ -365,7 +368,8 @@ async def test_a_failed_read_nio_decodes_as_an_event_keeps_the_copy_and_the_over
     finally:
         await client.close()
 
-    assert unread == known == SettingRead(ok=False, value=value)
+    assert unread == SettingRead(ok=False, value=value, read_at_least_once=False)
+    assert known == SettingRead(ok=False, value=value)
     assert set(json.loads(legacy.read_text())) == {ROOM_ID}
     put_state.assert_not_awaited()
 
@@ -445,7 +449,7 @@ async def test_a_turn_refreshes_every_setting_at_once(tmp_path: Path) -> None:
     for _ in range(2):
         read = await refresh_room_settings(client, runtime_paths, ROOM_ID, put_state=client.room_put_state)
         assert read == SettingRead(ok=True, value="mentions")
-        assert client.room_get_state_event.await_count == 3
+        assert client.room_get_state_event.await_count == 4
     for setting in (REPLY_MODE, MODEL, THREAD_MODE):
         assert resolve_room_setting(setting, runtime_paths, ROOM_ID) == _VALUES[setting.key]
 

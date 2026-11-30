@@ -36,6 +36,10 @@ class KnowledgeRerankerConfig(BaseModel):
             "Rerank model, such as 'rerank-v5.0-pro', 'BAAI/bge-reranker-v2-m3' or 'semantic-ranker-default@latest'"
         ),
     )
+    allow_in_locked_rooms: bool = Field(
+        default=False,
+        description="Permit this service to process content from model-locked rooms",
+    )
     url: str | None = Field(
         default=None,
         description="Rerank endpoint for the 'cohere' provider; defaults to https://api.cohere.com/v2/rerank",

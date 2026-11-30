@@ -1107,7 +1107,7 @@ async def test_a_room_that_does_not_answer_costs_a_message_one_wait(tmp_path: Pa
 
     assert generate.await_count == 1
     reads = [call.args[2] for call in bot.client.room_get_state_event.await_args_list]
-    assert sorted(reads) == ["model", "reply_mode", "thread_mode"]
+    assert sorted(reads) == ["allowed_models", "model", "reply_mode", "thread_mode"]
 
 
 @pytest.mark.asyncio

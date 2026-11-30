@@ -37,6 +37,10 @@ class SpeechServiceConfig(BaseModel):
         description="Speech provider adapter (OpenAI or an OpenAI-compatible endpoint)",
     )
     model: str = Field(description="Provider speech model name")
+    allow_in_locked_rooms: bool = Field(
+        default=False,
+        description="Permit this service to process content from model-locked rooms",
+    )
     api_key: OptionalNonBlankStr = Field(
         default=None,
         description="Optional service-specific API key",

@@ -3412,6 +3412,12 @@
           "title": "Model",
           "type": "string"
         },
+        "allow_in_locked_rooms": {
+          "default": false,
+          "description": "Permit this service to process content from model-locked rooms",
+          "title": "Allow In Locked Rooms",
+          "type": "boolean"
+        },
         "url": {
           "anyOf": [
             {
@@ -4253,6 +4259,7 @@
           "$ref": "#/$defs/_MemoryEmbedderConfig",
           "default": {
             "provider": "openai",
+            "allow_in_locked_rooms": false,
             "config": {
               "api_key": null,
               "credentials_service": null,
@@ -4696,6 +4703,12 @@
       "additionalProperties": false,
       "description": "Use OpenAI Decisions API probabilities.",
       "properties": {
+        "allow_in_locked_rooms": {
+          "default": false,
+          "description": "Permit this service to process content from model-locked rooms",
+          "title": "Allow In Locked Rooms",
+          "type": "boolean"
+        },
         "timeout_seconds": {
           "default": 1.5,
           "description": "Seconds to wait for the judgment before falling back",
@@ -5772,6 +5785,12 @@
           "title": "Model",
           "type": "string"
         },
+        "allow_in_locked_rooms": {
+          "default": false,
+          "description": "Permit this service to process content from model-locked rooms",
+          "title": "Allow In Locked Rooms",
+          "type": "boolean"
+        },
         "api_key": {
           "anyOf": [
             {
@@ -6379,6 +6398,12 @@
       "additionalProperties": false,
       "description": "Use System One probabilities.",
       "properties": {
+        "allow_in_locked_rooms": {
+          "default": false,
+          "description": "Permit this service to process content from model-locked rooms",
+          "title": "Allow In Locked Rooms",
+          "type": "boolean"
+        },
         "timeout_seconds": {
           "default": 1.5,
           "description": "Seconds to wait for the judgment before falling back",
@@ -6434,6 +6459,7 @@
           "default": {
             "provider": "openai",
             "model": "gpt-transcribe",
+            "allow_in_locked_rooms": false,
             "api_key": null,
             "credentials_service": "openai",
             "host": null,
@@ -6471,6 +6497,12 @@
           "description": "STT model name",
           "title": "Model",
           "type": "string"
+        },
+        "allow_in_locked_rooms": {
+          "default": false,
+          "description": "Permit this service to process content from model-locked rooms",
+          "title": "Allow In Locked Rooms",
+          "type": "boolean"
         },
         "api_key": {
           "anyOf": [
@@ -6640,6 +6672,12 @@
           "title": "Provider",
           "type": "string"
         },
+        "allow_in_locked_rooms": {
+          "default": false,
+          "description": "Permit this service to process content from model-locked rooms",
+          "title": "Allow In Locked Rooms",
+          "type": "boolean"
+        },
         "config": {
           "$ref": "#/$defs/EmbedderConfig",
           "default": {
@@ -6685,6 +6723,12 @@
       "additionalProperties": false,
       "description": "OpenAI Decisions as the reranker: one probability per candidate, and recall keeps those at its threshold.",
       "properties": {
+        "allow_in_locked_rooms": {
+          "default": false,
+          "description": "Permit this service to process content from model-locked rooms",
+          "title": "Allow In Locked Rooms",
+          "type": "boolean"
+        },
         "timeout_seconds": {
           "default": 1.5,
           "description": "Seconds to wait for the judgment before falling back",
@@ -6731,6 +6775,12 @@
       "additionalProperties": false,
       "description": "System One as the reranker: one probability per candidate, and recall keeps those at its threshold.",
       "properties": {
+        "allow_in_locked_rooms": {
+          "default": false,
+          "description": "Permit this service to process content from model-locked rooms",
+          "title": "Allow In Locked Rooms",
+          "type": "boolean"
+        },
         "timeout_seconds": {
           "default": 1.5,
           "description": "Seconds to wait for the judgment before falling back",
@@ -6863,6 +6913,22 @@
         "reference": "model"
       }
     },
+    "room_allowed_models": {
+      "additionalProperties": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "default": {},
+      "description": "Per-room model allowlists; Matrix room settings may narrow them but never widen them",
+      "title": "Room Allowed Models",
+      "type": "object",
+      "x-mindroom": {
+        "key_reference": "room",
+        "reference": "model"
+      }
+    },
     "plugins": {
       "default": [],
       "description": "Plugin entries",
@@ -6968,6 +7034,7 @@
       "default": {
         "backend": "mem0",
         "embedder": {
+          "allow_in_locked_rooms": false,
           "config": {
             "api_key": null,
             "credentials_service": null,
@@ -7183,6 +7250,7 @@
         "dictation": null,
         "visible_router_echo": true,
         "stt": {
+          "allow_in_locked_rooms": false,
           "api_key": null,
           "credentials_service": "openai",
           "extra_kwargs": {},

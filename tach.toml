@@ -7407,6 +7407,39 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.room_model_policy"
+depends_on = [
+    "mindroom.config.judgment",
+    "mindroom.config.models",
+    "mindroom.entity_resolution",
+    "mindroom.logging_config",
+    "mindroom.room_settings",
+]
+
+[[interfaces]]
+from = ["mindroom.room_model_policy"]
+expose = [
+    "PolicyScopeState",
+    "RoomModelPolicy",
+    "RoomModelPolicyViolation",
+    "active_lock_policy",
+    "current_room_model_policy",
+    "enforce_active_model_allowed",
+    "intersect_policies",
+    "policy_allows_embedder",
+    "policy_allows_judgment",
+    "policy_allows_reranker",
+    "policy_allows_speech_service",
+    "policy_allows_stt",
+    "policy_is_subset_of",
+    "redirect_model_for_policy",
+    "resolve_origin_rooms_policy",
+    "resolve_room_model_policy",
+    "room_model_policy_scope",
+    "strict_outbound_ai_scope",
+]
+
+[[modules]]
 path = "mindroom.room_settings"
 depends_on = [
     "mindroom.config.agent",
@@ -7415,6 +7448,37 @@ depends_on = [
     "mindroom.matrix.event_types",
     "mindroom.matrix.state_failures",
     "mindroom.logging_config",
+]
+
+[[interfaces]]
+from = ["mindroom.room_settings"]
+expose = [
+    "ALLOWED_MODELS",
+    "MODEL",
+    "REPLY_MODE",
+    "ROOM_REPLY_MODES",
+    "ROOM_TEXT_SETTING_MAX_LENGTH",
+    "ROOM_THREAD_MODES",
+    "THREAD_MODE",
+    "AllowedModelsState",
+    "RoomSetting",
+    "RoomThreadMode",
+    "SettingRead",
+    "cached_allowed_models_state",
+    "classify_room_model",
+    "event_read_failed",
+    "observe_room_settings_event",
+    "on_thread_mode_change",
+    "read_room_text_setting",
+    "refresh_allowed_models",
+    "refresh_room_setting",
+    "refresh_room_settings",
+    "request_thread_mode_republish",
+    "resolve_room_model_override",
+    "resolve_room_setting",
+    "room_instructions_item",
+    "seed_room_settings",
+    "write_room_setting",
 ]
 
 [[modules]]

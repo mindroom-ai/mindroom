@@ -110,6 +110,10 @@ class _MemoryEmbedderConfig(BaseModel):
         default="openai",
         description="Embedder provider (openai, ollama, huggingface, sentence_transformers, vertex_ai, etc)",
     )
+    allow_in_locked_rooms: bool = Field(
+        default=False,
+        description="Permit this service to process content from model-locked rooms",
+    )
     config: EmbedderConfig = Field(default_factory=EmbedderConfig, description="Provider-specific config")
 
     @field_validator("provider")

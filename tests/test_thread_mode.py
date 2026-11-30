@@ -825,7 +825,7 @@ class TestRoomModeThreadDecision:
         assert seen == [
             ("m.room.redaction", 0, None),
             ("io.mindroom.background_job_cancel", 0, None),
-            ("follow-up", 3, "default"),
+            ("follow-up", 4, "default"),
         ]
 
     @pytest.mark.asyncio
@@ -912,7 +912,9 @@ class TestRoomModeThreadDecision:
         assert resolve_room_setting(MODEL, paths, room_id) == "new"
         bot.client.room_get_state_event.assert_not_awaited()
         in_room = RoomStateHomeserver().client()
-        assert await refresh_room_setting(MODEL, in_room, paths, room_id, put_state=None) == (True, "new")
+        read = await refresh_room_setting(MODEL, in_room, paths, room_id, put_state=None)
+        assert read.ok
+        assert read.value == "new"
         in_room.room_get_state_event.assert_not_awaited()
 
     @pytest.mark.asyncio

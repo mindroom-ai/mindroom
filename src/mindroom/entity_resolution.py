@@ -37,12 +37,13 @@ class DuplicateManagedEntityIdentityError(RuntimeError):
     """Raised when persisted managed Matrix accounts are ambiguous."""
 
 
-def _canonical_room_reference(room_ref: str, runtime_paths: RuntimePaths) -> str:
+def canonical_room_reference(room_ref: str, runtime_paths: RuntimePaths) -> str:
     """Return a configured room reference's room ID in MindRoom's record, else the room key its alias names, else itself."""
     resolved = matrix_state.resolve_room_id(room_ref, runtime_paths)
     if resolved != room_ref:
         return resolved
-    return managed_room_key_for_alias(room_ref, runtime_matrix_domain(runtime_paths), runtime_paths) or room_ref
+    key = managed_room_key_for_alias(room_ref, runtime_matrix_domain(runtime_paths), runtime_paths)
+    return matrix_state.resolve_room_id(key, runtime_paths) if key is not None else room_ref
 
 
 def names_room(config: Config, room_ref: str, runtime_paths: RuntimePaths) -> bool:
@@ -50,7 +51,7 @@ def names_room(config: Config, room_ref: str, runtime_paths: RuntimePaths) -> bo
 
     A configured room key and the alias MindRoom gives it name a room before the room is created and recorded.
     """
-    room = _canonical_room_reference(room_ref, runtime_paths)
+    room = canonical_room_reference(room_ref, runtime_paths)
     return room.startswith("!") or room in config.managed_room_keys()
 
 

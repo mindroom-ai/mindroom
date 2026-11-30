@@ -69,6 +69,7 @@ from mindroom.config.models import (
     ModelTable,
     RouterConfig,
     reject_unmergeable_spellings,
+    split_model_reference,
     unsupported_level_message,
 )
 from mindroom.config.personal_agents import PersonalAgentTemplateConfig  # noqa: TC001
@@ -110,6 +111,7 @@ from mindroom.constants import (
 )
 from mindroom.credentials.manager import SERVICE_NAME_CHARACTERS, SERVICE_NAME_PATTERN
 from mindroom.entity_resolution import (
+    canonical_room_reference,
     names_room,
     resolve_agent_thread_mode,
     resolve_room_scoped_value,
@@ -174,6 +176,7 @@ _OPTIONAL_SECTION_NAMES = (
     "rooms",
     "room_models",
     "room_thread_summary_models",
+    "room_allowed_models",
     "knowledge_bases",
     "judgments",
     "mcp_servers",
@@ -376,6 +379,11 @@ class Config(BaseModel):
     room_thread_summary_models: dict[str, str] = Field(
         default_factory=dict,
         description="Room-specific model overrides for automatic thread summaries",
+        json_schema_extra=dashboard_hint(key_reference="room", reference="model"),
+    )
+    room_allowed_models: dict[str, list[str]] = Field(
+        default_factory=dict,
+        description="Per-room model allowlists; Matrix room settings may narrow them but never widen them",
         json_schema_extra=dashboard_hint(key_reference="room", reference="model"),
     )
     plugins: list[PluginEntryConfig] = Field(default_factory=list, description="Plugin entries")
@@ -1124,6 +1132,7 @@ class Config(BaseModel):
             for automation in self.defaults.automations
         ]
         references += [("room_models", room) for room in self.room_models]
+        references += [("room_allowed_models", room) for room in self.room_allowed_models]
         # A summary model may also be keyed by the responding agent or team, for rooms without a configured key.
         references += [
             ("room_thread_summary_models", room)
@@ -1142,6 +1151,58 @@ class Config(BaseModel):
             )
             raise ValueError(msg)
         return self
+
+    @model_validator(mode="after")
+    def validate_room_model_ceilings(self, info: ValidationInfo) -> Config:
+        """Require one ceiling per room, consisting only of configured base aliases, and check authored defaults."""
+        if not self.room_allowed_models:
+            return self
+        runtime_paths = _context_runtime_paths(info)
+
+        def canonical(room: str) -> str:
+            return canonical_room_reference(room, runtime_paths) if runtime_paths is not None else room
+
+        ceilings: dict[str, str] = {}
+        for room, models in self.room_allowed_models.items():
+            label = f"room_allowed_models[{room!r}]"
+            if not room or room != room.strip():
+                msg = f"{label} must use an exact room identifier without surrounding whitespace"
+                raise ValueError(msg)
+            self._validate_room_allowed_model_aliases(label, models)
+            room_id = canonical(room)
+            if room_id in ceilings:
+                msg = f"{label} and room_allowed_models[{ceilings[room_id]!r}] resolve to the same room"
+                raise ValueError(msg)
+            ceilings[room_id] = room
+
+        for field, preferences in (
+            ("room_models", self.room_models),
+            ("room_thread_summary_models", self.room_thread_summary_models),
+        ):
+            for room, model in preferences.items():
+                ceiling_key = ceilings.get(canonical(room))
+                if (
+                    ceiling_key is not None
+                    and split_model_reference(model)[0] not in self.room_allowed_models[ceiling_key]
+                ):
+                    msg = f"{field}[{room!r}] selects {model!r} outside room_allowed_models[{ceiling_key!r}]"
+                    raise ValueError(msg)
+        return self
+
+    def _validate_room_allowed_model_aliases(self, label: str, models: list[str]) -> None:
+        if not models:
+            msg = f"{label} must be a non-empty list of model aliases"
+            raise ValueError(msg)
+        if len(models) != len(set(models)):
+            msg = f"{label} must not contain duplicate model aliases"
+            raise ValueError(msg)
+        for model in models:
+            if split_model_reference(model)[1] is not None:
+                msg = f"{label} requires base model aliases, not {model!r} with a reasoning level"
+                raise ValueError(msg)
+            if model not in self.models:
+                msg = f"{label} names an unknown model alias: {model!r}"
+                raise ValueError(msg)
 
     def get_domain(self, runtime_paths: RuntimePaths) -> str:
         """Extract the Matrix domain for one explicit runtime context."""

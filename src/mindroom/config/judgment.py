@@ -46,6 +46,10 @@ class _ProbabilityBackendConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    allow_in_locked_rooms: bool = Field(
+        default=False,
+        description="Permit this service to process content from model-locked rooms",
+    )
     timeout_seconds: float = Field(
         default=1.5,
         gt=0.0,
