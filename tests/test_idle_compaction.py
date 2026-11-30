@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -27,12 +28,13 @@ from mindroom.history.idle_compaction import assess_conversation_quietness, reso
 from mindroom.history.replay import scope_visible_runs
 from mindroom.history.session_context import create_scope_session_storage, scope_session_database_path
 from mindroom.history.storage import read_scope_state, set_force_compaction
+from mindroom.history.summary_fork import remember_fork_frame, warm_frame_key
 from mindroom.history.types import HistoryScope
 from mindroom.hooks import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE, CompactionHookContext, HookRegistry, hook
 from mindroom.llm.errors import ModelSafeguardRefusal, ProviderUnavailable
 from mindroom.llm.messages import Message
 from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE
-from mindroom.llm.provider import Capabilities
+from mindroom.llm.provider import Capabilities, ModelRequest
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics
 from mindroom.message_target import MessageTarget
@@ -57,7 +59,7 @@ from tests.conftest import (
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, tool_call, usage
 from tests.fakes.summary_model import summary_model, summary_steps, summary_turn
-from tests.history_helpers import _plugin, record_native_checkpoint
+from tests.history_helpers import _plugin, record_native_checkpoint, stamp_request_identity
 from tests.journal_helpers import record_room_history_recovery
 from tests.providers.openai_family_support import responses_adapter
 
@@ -479,6 +481,47 @@ async def test_idle_summary_budget_rejections_wait_for_new_history(
     case.now += 60
     await case.sweep()
     assert len(case.summary.requests) == expected_requests
+
+
+@pytest.mark.asyncio
+async def test_oversized_idle_warm_fork_does_not_pay_for_xml_fallback(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An oversized warm-fork response is terminal for the unchanged snapshot."""
+    case = idle_compaction_env
+    assert case.config.defaults.compaction is not None
+    case.config.defaults.compaction.model = None
+    config = ModelConfig(provider="openai", id="scripted-model", context_window=12_000)
+    case.config.models["default"] = config
+    model = ScriptedModel(
+        [summary_steps(_LARGE * 5), summary_steps("This XML fallback must not be requested")],
+        identity=model_identity(config),
+        capabilities=Capabilities(prompt_cache=ELASTIC_PROMPT_CACHE),
+    )
+    install_model_providers(monkeypatch, {"default": model})
+
+    updated_at = int(time.time())
+    case.now = updated_at + 30  # Past the idle override but still in the original prompt's warm window.
+    run = _run("warm", at=updated_at)
+    run.model, run.model_provider = model.identity.id, model.identity.provider
+    run.messages[-1].metrics = usage(input_tokens=2500, output_tokens=10)
+    frame = ModelRequest(messages=run.messages[:1])
+    stamp_request_identity(run.messages[-1], model, frame)
+    store = case.seed(run, updated=updated_at)
+    remember_fork_frame(warm_frame_key(store.path, HistoryScope("agent", "agent"), _SESSION), frame)
+
+    await case.sweep()
+    (request,) = model.requests
+    assert [message.role for message in request.messages] == ["user", "assistant", "user"]
+    assert _stored(store).summary is None
+    assert (entry := case.cursor()) is not None
+    assert entry["updated_at"] == updated_at
+    assert entry["failures"] == 0
+
+    case.now += 60
+    await case.sweep()
+    assert model.requests == [request]
 
 
 @pytest.mark.asyncio
