@@ -3038,6 +3038,10 @@
               "type": "boolean",
               "description": "Validate a patch and return its receipt without writing."
             },
+            "expected_config_sha256": {
+              "type": "string",
+              "description": "For ``operation=\"patch\"`` only. Use the whole-config SHA-256\nfrom inspection (or the base SHA-256 from a dry run) to refuse a dry run or write\nif the configuration changed, including while waiting for approval."
+            },
             "mindroom_output_path": {
               "anyOf": [
                 {
