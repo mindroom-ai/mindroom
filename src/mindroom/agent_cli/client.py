@@ -107,7 +107,8 @@ class AgentCliClient:
         self._idle: list[HTTPConnection] = []
         # A stream and the command's stdin can run concurrently with one another and with normal requests.
         self._stdin = self._connection_type(self._netloc, timeout=_HTTP_TIMEOUT_SECONDS)
-        finalize(self, _close_connections, self._stdin, self._idle)
+        # At process exit the daemon forwarding stdin can still be using its socket.
+        finalize(self, _close_connections, self._stdin, self._idle).atexit = False
 
     def operation(self, payload: dict[str, object]) -> dict[str, object]:
         """Submit an operation; any stale-socket retry sends the identical payload and call ID."""
