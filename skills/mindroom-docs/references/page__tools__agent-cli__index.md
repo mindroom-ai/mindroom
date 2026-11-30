@@ -6,8 +6,8 @@ Its identity, model, workspace, memory, history, and tool permissions stay the s
 Standard mode is the default.
 
 You can use minimal mode for one agent in one conversation with `!mode`, or for one subagent run with `run_subagent(minimal=True)`.
-Standard-mode agents with the `shell` tool can also call `mindroom-agent` inside their shell commands.
-All three need the [deployment requirements](#deployment-requirements).
+[Code Mode](https://docs.mindroom.chat/tools/code-mode/) uses `mindroom-agent python` for programmatic tool calling in either minimal mode or an eligible standard-mode shell.
+See the [deployment requirements](#deployment-requirements) for CLI access in either mode.
 
 ## Conversation mode
 
@@ -69,15 +69,10 @@ Its `mindroom-agent context` documents hold its own prompt, runtime guidance, an
 
 ## Standard mode
 
-A standard-mode agent with the `shell` tool can use `mindroom-agent` inside its shell commands, so one script can combine many tool calls, loop over results, or filter them before anything returns to the model.
-It is available automatically when the agent answers a Matrix conversation itself and its shell meets the [deployment requirements](#deployment-requirements); the agent's instructions then mention it.
-Team members, call agents, `room_agent` workflow participants, and OpenAI-compatible requests do not get it.
-The agent keeps all of its tools as ordinary tools as well.
-Tools that may require approval, ask the requester a question, delegate to another agent, or end the turn are not offered through the CLI in standard mode; the agent calls them directly instead.
-The CLI is not offered when the agent's shell commands themselves pause the response for approval, and after a response pauses for any approval, the rest of that response continues without it.
-With [background jobs](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) enabled, a shell command that continues in the background keeps the CLI until its job ends, including after the response finished.
+Eligible standard-mode agents can use `mindroom-agent` inside `shell` without replacing their ordinary tools.
+See [Code Mode](https://docs.mindroom.chat/tools/code-mode/#standard-mode-and-minimal-mode) for when CLI access is available and which tools stay direct-only.
+With [background jobs](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) enabled, a shell command that continues as a managed job keeps the CLI until its job ends, including after the response finishes.
 A [background script](https://docs.mindroom.chat/tools/background-scripts/#calling-agent-tools-from-a-script) can run `mindroom-agent tools call` with the script's own tool access, which outlives any response.
-Media returned by CLI calls reaches the model with the shell command's result, and streamed responses show CLI calls as their own tool-trace entries.
 
 ## Discover and call tools
 
@@ -141,31 +136,8 @@ After exit code `4`, check the original call ID before retrying, because submitt
 
 ## Run inline Python
 
-Run `mindroom-agent python` inside a minimal-mode Bash command or a standard-mode shell command with CLI access:
-
-```bash
-mindroom-agent python -c 'tool("calculator", "calculate", action="multiply", a=6, b=7)'
-mindroom-agent python - <<'PYTHON'
-[row.get("function", row["toolkit"]) for row in list_tools()]
-PYTHON
-mindroom-agent python report.py --format compact
-```
-
-Use `-c CODE` for a snippet, `-` or no argument to read stdin, or a filename to run a script.
-Arguments after the snippet, `-`, or the filename go to `sys.argv` unchanged.
-Snippets and stdin print a final expression if it is not `None` (as JSON when possible); files print only what the script writes.
-Run `mindroom-agent python --help` for usage.
-[Background scripts](https://docs.mindroom.chat/tools/background-scripts/#calling-agent-tools-from-a-script) and [durable workflows](https://docs.mindroom.chat/tools/workflows/) import their tool helpers from `mindroom.workflow` directly.
-
-The runner provides pre-imported `mindroom.workflow` helpers: `tool`, `shell`, `foreach`, `parallel`, `list_tools`, `search_tools`, and `describe_tool`, plus their result and error types.
-`describe_tool(toolkit, function=None)` returns the tool’s description and input schema; omit `function` for single-function toolkits, including deferred ones.
-For a specific function, you can also pass `"toolkit.function"` as the only argument.
-`tool` returns structured data for Python to filter without sending the full result to the model.
-`shell` also returns the command’s exit code, including non-zero exits.
-Raw results are limited to 8 MiB per call and 32 MiB retained per turn.
-They are readable only by the shell window that requested them and are discarded when that window closes.
-If a tool runs but its result cannot be delivered, the SDK reports an indeterminate result with the call ID.
-Do not retry blindly.
+Run `mindroom-agent python` inside minimal-mode Bash or a standard-mode shell with CLI access to batch tool calls and summarize their results in Python.
+See [Code Mode](https://docs.mindroom.chat/tools/code-mode/) for invocation forms, examples, the Python SDK, and comparisons with the other Python modes.
 
 ## Run commands in named workers
 
@@ -235,9 +207,7 @@ A command can submit new `mindroom-agent` calls only while its Bash call is runn
 A command's `timeout` stops the command, not the calls it started: its Bash call returns once they finish, including a call that waits for an approval.
 `calls wait` on earlier receipts works until the response and its background jobs end.
 
-CLI calls are limited by the agent's `max_tool_calls_per_turn`, counted separately from its direct tool calls; calls past the limit return a failed receipt.
-One response keeps at most 1024 call receipts and runs at most 64 CLI operations at once; further submissions are rejected with an error.
-Call receipts do not survive a restart.
+See [CLI call budgets and receipt limits](https://docs.mindroom.chat/tools/code-mode/#limits-approvals-and-security).
 A pending approval still resumes after a restart once it is decided, but MindRoom does not rerun the Bash script that requested it; when the approval was for the Bash command itself, the agent is told the command did not run and can issue it again.
 
 ## Deployment requirements

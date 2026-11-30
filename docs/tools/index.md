@@ -131,11 +131,12 @@ The built-in usage instructions that `daytona`, `gmail`, `google_calendar`, and 
 ## Browse By Topic
 
 - [Execution & Coding](execution-and-coding.md) - Local files, shell, Python, coding helpers, and worker-routed execution tools.
-- [Background Python Scripts](background-scripts.md) - Long-running Python scripts that call the agent's tools and wake it when something changes.
-- [Workflows](workflows.md) - Python scripts that run in the background, run agents, call the agent's tools, and return one report.
+- [Background Python Scripts](background-scripts.md) - Keep a Python process alive after the reply to monitor streams or sockets and wake the agent.
+- [Workflows](workflows.md) - Run multi-step Python jobs that call tools and agents and reuse completed steps after interruptions.
 - [Worker Computer](worker-computer.md) - A visible browser in the agent's worker that the user can watch and control.
 - [Desktop Bridge](desktop.md) - Operate allowlisted apps, read selected folders, and run approved commands on a local computer.
-- [Minimal Agent Mode](agent-cli.md) - One Bash tool instead of full tool schemas, to cut tokens per request.
+- [Code Mode](code-mode.md) - Batch and filter tool calls in inline Python in standard or minimal mode.
+- [Minimal Agent Mode](agent-cli.md) - Replace full tool schemas with one Bash tool that uses the agent CLI.
 - [Data & Databases](data-and-databases.md) - SQL, databases, Google Docs and Drive files, spreadsheets, tabular analysis, and financial/business datasets.
 - [Web Search](web-search.md) - Search engines and search APIs.
 - [Web Scraping & Browser](web-scraping-and-browser.md) - Crawlers, extractors, browser automation, and page-reading tools.

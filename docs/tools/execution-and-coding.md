@@ -144,6 +144,7 @@ delete_file("scratch/todo.txt")
 ## [`shell`]
 
 `shell` provides `run_shell_command()`, which accepts a shell command string or a list of argv strings.
+Eligible agents can run `mindroom-agent python` inside `shell` to batch tool calls in [Code Mode](code-mode.md).
 It runs commands only in a worker unless [`defaults.allow_shell_without_worker: true`](../configuration/agents.md#defaults) lets them run in the MindRoom process; otherwise each call there is refused.
 Command strings run through non-login `bash -c`; pass `["bash", "-lc", "command"]` when login-shell startup files are needed, and use a multi-item argv list when exact argument boundaries matter.
 The tool returns stdout, then any stderr under `Stderr:`.
@@ -573,6 +574,7 @@ calculate("is_prime", 97)
 
 Add `python_sandbox` to an agent's `tools` to run `python_sandbox(code, timeout=None)` for in-memory tasks such as parsing JSON, summing data, or computing dates.
 Each call runs a fresh Monty sandbox supporting a subset of Python 3.14 and its standard library.
+Unlike [tool-calling Python modes](code-mode.md#choose-the-right-python-mode), `python_sandbox` cannot call MindRoom tools.
 It cannot access the filesystem, network, or environment variables, start subprocesses, or import third-party packages such as NumPy or pandas.
 The tool returns printed text and the last expression's value, if any.
 The optional `timeout` is in seconds and can shorten, but not raise, the configured timeout.
