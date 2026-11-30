@@ -758,7 +758,8 @@ async def build_call_tools(
     middleware = agent_tool_middleware(build)
     tools: list[RawFunctionTool] = []
     for toolkit in build.spec.toolkits:
-        for function in toolkit.functions:
+        # Realtime provider tools dispatch directly, outside the native run Code Mode needs.
+        for function in (fn for fn in toolkit.functions if fn.registered_toolkit != "code_mode"):
             # The build applied the call's function filter to the functions it built, not to ones added beside them.
             if _function_requires_text_chat(function, config, agent_name=agent_name):
                 logger.info("call_tool_hidden_needs_text_chat", tool=function.name, agent=agent_name)

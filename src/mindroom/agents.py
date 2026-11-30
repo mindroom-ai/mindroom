@@ -1058,7 +1058,7 @@ def _is_schedulable_gated_function(function: ToolFunction) -> bool:
     """Return whether ``function`` is a non-scheduler approval-gated function that can be scheduled."""
     return (
         function.toolkit not in {None, "scheduler"}
-        and function.registered_toolkit != "scheduler"
+        and function.registered_toolkit not in {"scheduler", "code_mode"}
         and not is_delegate_toolkit_function(function)
         and not function.controls_run
         and not function.require_explicit_approval
@@ -1081,7 +1081,7 @@ def _deferred_entry_has_schedulable_gated_function(
     agent_name = agent_tools.agent_name
     if (
         not supports_native_tool_approval
-        or entry.name in {"scheduler", "delegate"}
+        or entry.name in {"scheduler", "delegate", "code_mode"}
         or config.is_tool_preset(entry.name)
         or agent_tools.tools.get(entry.name) is None
     ):
@@ -2468,25 +2468,14 @@ def create_agent(
         output_file_policy=output_file_policy,
     )
     if agent_mode == "minimal":
-        # The roster names each toolkit by the registered tool the agent CLI reaches it under.
-        # Headless and narrowed builds list only the assembled toolkits, not configured room-only tools.
-        roster = list(
-            dict.fromkeys(
-                [
-                    *(
-                        agent_tools.toolkit_names(agent_tools.candidates())
-                        if persona is None
-                        and tool_names is None
-                        and (execution_identity is None or execution_identity.channel != "headless")
-                        else ()
-                    ),
-                    *tool_assembly.local_tool_names,
-                    *tool_assembly.worker_routed_tool_names,
-                ],
-            ),
+        # Name only the filtered toolkits the agent CLI can reach.
+        roster = (
+            *tool_assembly.local_tool_names,
+            *tool_assembly.worker_routed_tool_names,
+            *(entry.name for entry in tool_assembly.cli_deferred),
         )
-        if any(entry.is_tool_output_lookup for entry in tool_assembly.entries) and READ_TOOL_OUTPUT_NAME not in roster:
-            roster.append(READ_TOOL_OUTPUT_NAME)
+        if any(entry.is_tool_output_lookup for entry in tool_assembly.entries):
+            roster += (READ_TOOL_OUTPUT_NAME,)
         surface = replace(
             surface,
             identity=persona_prompt,
@@ -2497,7 +2486,7 @@ def create_agent(
                 tool_assembly.local_tool_names,
                 minimal=True,
             ),
-            toolkit_names=(*roster, *(deferred.name for deferred in tool_assembly.cli_deferred)),
+            toolkit_names=tuple(dict.fromkeys(roster)),
             memory_root=(
                 workspace.file_memory_path.relative_to(workspace.root)
                 if workspace.file_memory_path is not None

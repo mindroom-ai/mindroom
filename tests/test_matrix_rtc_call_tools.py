@@ -2377,6 +2377,29 @@ async def test_build_call_tools_hides_offered_functions_needing_text_chat(
 
 
 @pytest.mark.asyncio
+async def test_code_mode_stays_on_native_call_turns_but_not_direct_realtime_tools(tmp_path: Path) -> None:
+    """Only native call turns have the prepared run needed for Code Mode."""
+    runtime_paths = test_runtime_paths(tmp_path)
+    config = _ollama_config(runtime_paths, tools=["calculator", "code_mode"], include_default_tools=False)
+    context = _runtime_context(config=config, runtime_paths=runtime_paths, target=_room_target())
+    assert _functions(_cached_call_build(config, runtime_paths, context))["code_mode"].registered_toolkit == "code_mode"
+
+    tooling = await build_call_tools(
+        agent_name=AGENT,
+        config=config,
+        runtime_paths=runtime_paths,
+        tool_support=_tool_support(config, runtime_paths),  # type: ignore[arg-type]
+        room_id="!room:example.org",
+        requester_id=REQUESTER,
+        authorize_operation=_authorized_call_operation,
+    )
+
+    names = _tool_names(tooling.tools)
+    assert "calculate" in names
+    assert "code_mode" not in names
+
+
+@pytest.mark.asyncio
 async def test_build_call_tools_requires_runtime_context(tmp_path: Path) -> None:
     """Voice cannot silently downgrade when same-agent tool context is unavailable."""
     tool_support = SimpleNamespace(build_context=lambda *_a, **_k: None)
