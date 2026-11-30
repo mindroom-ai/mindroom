@@ -339,13 +339,15 @@ def search_tool_metadata[T: Mapping[str, object]](
     query: str,
     limit: int,
 ) -> list[T]:
-    """Rank exact identities first, then BM25 token matches, then literal substring matches."""
+    """Prefer exact identities, then token matches, ordered by word coverage within each tier."""
     raw_query = query.strip().lower()
     if not raw_query:
         return list(items[:limit])
     query_groups = bm25_query_groups(query, unicode_words=True)
-    literal_terms = frozenset(_UNICODE_WORD_RE.findall(raw_query))
-    substring_terms = literal_terms - _STOP_WORDS or literal_terms
+    tokens_by_word: dict[str, set[str]] = {}
+    for word in _UNICODE_WORD_RE.findall(query):
+        tokens_by_word.setdefault(word.lower(), set()).update(tokenize_search_text(word, unicode_words=True))
+    content_words = tokens_by_word.keys() - _STOP_WORDS or tokens_by_word.keys()
     documents = [_metadata_search_document(item) for item in items]
     idfs, average_length = bm25_corpus_stats(((counts.keys(), length) for _, counts, length in documents), query_groups)
 
@@ -356,12 +358,12 @@ def search_tool_metadata[T: Mapping[str, object]](
             max(bm25_term_score(counts[term], length, average_length, idfs[term]) for term in group)
             for group in query_groups
         )
-        if exact or score:
-            matches.append((exact, score, 0, item))
-            continue
-        # Partial words and unspaced text match without contributing artificial BM25 terms.
+        # Count each word once, even if it matches both a token and a substring.
         searchable = " ".join(fields).lower()
-        if coverage := sum(term in searchable for term in substring_terms):
-            matches.append((0, 0.0, coverage, item))
-    matches.sort(key=lambda match: (match[0], match[1], match[2]), reverse=True)
+        covered = sum(
+            word in searchable or any(term in counts for term in tokens_by_word[word]) for word in content_words
+        )
+        if exact or score or covered:
+            matches.append((exact, score, covered, item))
+    matches.sort(key=lambda match: (match[0], bool(match[1]), match[2], match[1]), reverse=True)
     return [item for _, _, _, item in matches[:limit]]

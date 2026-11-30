@@ -10,6 +10,7 @@ import pytest
 
 from mindroom.llm.provider import ToolSpec
 from mindroom.tool_system.authoring import passthrough_tool
+from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.tool_access import (
     search_tool_metadata,
     tool_definition,
@@ -75,6 +76,31 @@ def test_search_tool_metadata_does_not_index_follow_up_hints() -> None:
 
     assert search_tool_metadata([calculator], "search calendar", 5) == []
     assert search_tool_metadata([calculator, agenda], "search calendar", 5) == [agenda]
+
+
+def test_search_tool_metadata_ranks_gmail_first_for_search_mail() -> None:
+    """A whole-word hit plus a partial hit beats built-ins matching only the first word."""
+    metadata = builtin_tool_registry().entries
+    toolkits = ("duckduckgo", "baidusearch", "giphy", "wikipedia", "filesystem", "gmail")
+    items = [{"toolkit": name, "description": metadata[name].description} for name in toolkits]
+
+    matches = search_tool_metadata(items, "search mail", 5)
+
+    assert len(matches) == 5
+    assert matches[0]["toolkit"] == "gmail"
+
+
+def test_search_tool_metadata_ranks_two_token_matches_above_single_word_and_substrings() -> None:
+    """Covering both words with tokens beats a single token or two substring-only hits."""
+    single_word = {"toolkit": "outbox", "description": "Send"}
+    substrings = {"toolkit": "drafts", "description": "Resend from emailboxes"}
+    both_words = {"toolkit": "inbox", "description": "Send an email"}
+
+    assert search_tool_metadata([single_word, substrings, both_words], "send email", 5) == [
+        both_words,
+        single_word,
+        substrings,
+    ]
 
 
 def test_search_tool_metadata_recalls_partial_toolkit_names() -> None:
