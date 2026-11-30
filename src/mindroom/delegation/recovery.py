@@ -45,9 +45,12 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.cost import DirectChildRun
     from mindroom.event_journal import ApprovalContinuation
-    from mindroom.llm.runs import AnyRunRecord
+    from mindroom.llm.runs import AnyRunRecord, ToolExecution
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+
+
+type ChildToolEvidence = dict[str, list[ToolExecution]]
 
 
 async def load_settled_subagent(
@@ -115,14 +118,31 @@ def _child_storage(config: Config, paths: RuntimePaths, identity: ToolExecutionI
     )
 
 
+def _with_child_evidence(storage: ConversationStore, run: RunRecord, tools: ChildToolEvidence) -> RunRecord:
+    """Keep predecessor tools in their own run, even when providers repeat a call ID."""
+    session_id = run.session_id
+    assert session_id is not None
+    tools[run.run_id] = run.tools or []
+    prior = tuple(prior_usage_by_run(run.metadata))
+    for run_id in prior:
+        if (
+            run_id not in tools
+            and (earlier := storage.get_run(run_id)) is not None
+            and earlier.session_id == session_id
+        ):
+            tools[run_id] = earlier.tools or []
+    calls = storage.run_provider_calls(session_id, prior, include_members=False) if prior else ()
+    return replace(run, provider_calls=[*calls, *run.provider_calls]) if calls else run
+
+
 async def read_child_run(
     child: DelegationChild | DirectChildRun,
     config: Config,
     paths: RuntimePaths,
     *,
-    evidence: bool = False,
+    tool_evidence: ChildToolEvidence | None = None,
 ) -> RunRecord | None:
-    """Read one exact run from the frozen child storage and validate its requester."""
+    """Read one exact child run, optionally collecting tool evidence by originating run id."""
     if isinstance(child, DelegationChild):
         identity, bindings, run_id = child_execution_identity(child), child.storage_bindings, child.run_id
     else:
@@ -139,23 +159,12 @@ async def read_child_run(
         response = storage.get_run(run_id)
         if not isinstance(response, RunRecord):
             return None
-        if evidence and (prior := tuple(prior_usage_by_run(response.metadata))):
-            calls = storage.run_provider_calls(session_id, prior, include_members=False)
-            tools = {tool.tool_call_id: tool for tool in response.tools or ()}
-            for earlier_id in prior:
-                if (earlier := storage.get_run(earlier_id)) is not None and earlier.session_id == session_id:
-                    for tool in earlier.tools or ():
-                        tools.setdefault(tool.tool_call_id, tool)
-            return replace(response, provider_calls=[*calls, *response.provider_calls], tools=list(tools.values()))
-        return response
+        if not response.run_id or response.session_id != session_id or response.user_id != identity.requester_id:
+            msg = "Delegation session contains an outcome outside its requester identity"
+            raise RuntimeError(msg)
+        return response if tool_evidence is None else _with_child_evidence(storage, response, tool_evidence)
 
-    response = await run_session_storage_operation(storage, read)
-    if response is not None and (
-        not response.run_id or response.session_id != session_id or response.user_id != identity.requester_id
-    ):
-        msg = "Delegation session contains an outcome outside its requester identity"
-        raise RuntimeError(msg)
-    return response
+    return await run_session_storage_operation(storage, read)
 
 
 async def paused_for_approval(child: DelegationChild, config: Config, paths: RuntimePaths) -> RunRecord | None:

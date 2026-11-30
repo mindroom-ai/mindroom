@@ -72,6 +72,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.cost import DirectChildRun
+    from mindroom.delegation.recovery import ChildToolEvidence
     from mindroom.hooks import TurnLifecycleContext, TurnPlanContext
     from mindroom.response_sources import SourceFate
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -248,12 +249,12 @@ async def test_unpriced_received_grandchild_attempt_is_reported_without_granting
         config: Config,
         paths: RuntimePaths,
         *,
-        evidence: bool = False,
+        tool_evidence: ChildToolEvidence | None = None,
     ) -> RunRecord | None:
         if unreadable and isinstance(child, DelegationChild) and child.child_agent_name == "writer":
             msg = "Child evidence could not be read"
             raise OSError(msg)
-        return await read_child_run(child, config, paths, evidence=evidence)
+        return await read_child_run(child, config, paths, tool_evidence=tool_evidence)
 
     monkeypatch.setattr(agent_nodes, "read_child_run", read)
     task = await _start(turn, stack)
@@ -281,8 +282,10 @@ async def test_unpriced_received_grandchild_attempt_is_reported_without_granting
     assert {call.provider_attempt_id for call in report.provider_calls} == expected
 
 
+@pytest.mark.parametrize("overlap", [True, False], ids=["also-spent", "prior-only"])
 async def test_received_job_does_not_count_an_attempt_twice_when_final_run_carries_it(
     direct: tuple[_Turn, WorkflowStack],
+    overlap: bool,
 ) -> None:
     """The same attempt can appear in a retained job's spent list and the final run's prior usage."""
     _, stack = direct
@@ -301,7 +304,7 @@ async def test_received_job_does_not_count_an_attempt_twice_when_final_run_carri
         agent_id=owner.agent_name,
         status=RunStatus.cancelled,
         metrics=spent_metrics,
-        tools=[ToolExecution(tool_call_id="spent-call", tool_name="lookup", is_error=True)],
+        tools=[ToolExecution(tool_call_id="call_1", tool_name="lookup", is_error=True)],
     )
     final = replace(
         spent,
@@ -309,7 +312,7 @@ async def test_received_job_does_not_count_an_attempt_twice_when_final_run_carri
         status=RunStatus.completed,
         metrics=RunMetrics(tokens=usage(7, 2).tokens),
         metadata=with_prior_usage(None, {spent.run_id: spent_metrics}),
-        tools=[ToolExecution(tool_call_id="final-call", tool_name="lookup")],
+        tools=[ToolExecution(tool_call_id="call_1", tool_name="lookup")],
     )
     for record in (spent, final):
         storage.save_run(session, record, record_usage=False)
@@ -321,7 +324,7 @@ async def test_received_job_does_not_count_an_attempt_twice_when_final_run_carri
         tool_name=owner.agent_name,
         kind="delegation",
         operation=completed,
-        adapter={"child": child_snapshot(child), SPENT_RUNS_KEY: [spent.run_id]},
+        adapter={"child": child_snapshot(child), SPENT_RUNS_KEY: [spent.run_id] if overlap else []},
     )
     await stack.jobs.start_spec(child.delegation_id, spec, owner=owner, depth=1)
     await asyncio.wait_for(wait_for_status(stack.jobs, child.delegation_id, "completed"), SETTLE_TIMEOUT_SECONDS)
@@ -334,6 +337,41 @@ async def test_received_job_does_not_count_an_attempt_twice_when_final_run_carri
     entry = await agent_nodes._spent(parent, None, None, runtime, "workflow")
     assert entry["tokens"] == usage(18, 5).tokens.to_dict()
     assert entry["tools"] == 4
+    assert entry["tool_errors"] == 1
+
+
+async def test_independent_children_can_reuse_a_tool_call_id(direct: tuple[_Turn, WorkflowStack]) -> None:
+    """Reused provider IDs must not collapse calls or hide the failure of a different run."""
+    _, stack = direct
+    owner = stack.context.execution_identity
+    config, paths = stack.context.config, stack.context.runtime_paths
+    refs: dict[str, DirectChildRun] = {}
+    for run_id, is_error in [("first", True), ("second", False)]:
+        identity = replace(owner, session_id=run_id)
+        storage = create_session_storage(owner.agent_name, config, paths, identity)
+        session = ConversationSession(session_id=run_id, kind="agent", owner_id=owner.agent_name)
+        record = RunRecord(
+            run_id=run_id,
+            session_id=run_id,
+            user_id=owner.requester_id,
+            agent_id=owner.agent_name,
+            status=RunStatus.completed,
+            tools=[ToolExecution(tool_call_id="call_1", tool_name="lookup", is_error=is_error)],
+        )
+        storage.save_run(session, record, record_usage=False)
+        refs[run_id] = {
+            "run_id": run_id,
+            "execution_identity": serialize_tool_execution_identity(identity),
+            "storage_bindings": {},
+        }
+    parent = RunRecord(
+        run_id="parent",
+        metadata={DIRECT_CHILD_RUNS_KEY: refs},
+        tools=[ToolExecution(tool_call_id="delegate", tool_name="run_subagent")],
+    )
+    runtime = agent_nodes.AgentRuntime(stack.jobs, config, paths)
+    entry = await agent_nodes._spent(parent, None, None, runtime, "workflow")
+    assert entry["tools"] == 3
     assert entry["tool_errors"] == 1
 
 

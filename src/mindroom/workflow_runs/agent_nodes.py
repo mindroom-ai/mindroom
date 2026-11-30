@@ -87,6 +87,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.cost import DirectChildRun
+    from mindroom.delegation.recovery import ChildToolEvidence
     from mindroom.llm.runs import RunRecord, ToolExecution
     from mindroom.llm.usage import RunMetrics
     from mindroom.tool_jobs.runtime import BackgroundJob, JobClaim, JobSpec, ToolJobRuntime
@@ -608,8 +609,10 @@ async def _job_outcome(
     child = delegation_child(job)
     spent = [replace(child, run_id=run_id) for run_id in job.adapter.get(SPENT_RUNS_KEY, ())]
     continued, turn_num = bool(spent), int(node.links.get("turn", 1))
+    tool_evidence: ChildToolEvidence = {}
     *cut_short, record = [
-        await read_child_run(turn, runtime.config, runtime.paths, evidence=True) for turn in (*spent, child)
+        await read_child_run(turn, runtime.config, runtime.paths, tool_evidence=tool_evidence)
+        for turn in (*spent, child)
     ]
     text = (
         job.result
@@ -617,7 +620,6 @@ async def _job_outcome(
         else (record.handover_content if record is not None else None) or job.result or _NO_ANSWER
     )
     usage: _TurnUsage = []
-    records = [rec for rec in (*cut_short, record) if rec is not None]
     prices = model_prices(runtime.config)
     for is_final, rec in (*((False, r) for r in cut_short), (True, record)):
         if rec is None:
@@ -625,11 +627,18 @@ async def _job_outcome(
         # A turn that no restart continued worked in the attempt that started it, whichever attempt reads it. What
         # a restart cut short is of the attempt before the one that reads the turn's end, even if it left no row.
         attempt = (reading.attempt if is_final else reading.attempt - 1) if continued else node.attempt
-        used = turn_usage(tuple(prior_usage_by_run(rec.metadata).values()), rec.metrics)
+        prior = prior_usage_by_run(rec.metadata)
+        used = turn_usage(tuple(prior.values()), rec.metrics)
         own = run_cost_usd(used, model_provider=rec.model_provider, model_id=rec.model, prices=prices)
-        if (is_final and job.status == "completed") or own is not None or _did_model_work(rec, used):
+        tools = {run_id: tool_evidence.get(run_id, []) for run_id in (rec.run_id, *prior)}
+        if (
+            (is_final and job.status == "completed")
+            or own is not None
+            or any(tools.values())
+            or _did_model_work(rec, used)
+        ):
             key: int | str = turn_num if is_final else f"{_EARLIER_TURN}{rec.run_id}"
-            usage.append((key, attempt, await _spent(rec, used, own, runtime, reading.run_id)))
+            usage.append((key, attempt, await _spent(rec, used, own, runtime, reading.run_id, evidence=tools)))
         theirs = child.subagents_cost_usd if is_final else SubagentCost(stored_receipts(rec.metadata)).usd
         if theirs is not None:
             # An entry of its own: a turn without a price keeps what its subagents are known to have cost.
@@ -650,8 +659,8 @@ async def _job_outcome(
     # never saved never reached a call.
     made = any(
         not tool.read_only and (tool.confirmed or not _never_started(tool))
-        for rec in records
-        for tool in rec.tools or ()
+        for tools in tool_evidence.values()
+        for tool in tools
     )
     unread = None in cut_short or (record is None and job.status == "interrupted")
     if may_have_written(None if unread else made):
@@ -669,7 +678,12 @@ def _did_model_work(run: RunRecord, used: RunMetrics | None) -> bool:
     return any(is_own_model_message(message) or message.meta.cut_off_text is not None for message in run.messages)
 
 
-async def _received_runs(run: RunRecord, runtime: AgentRuntime, seen: set[str]) -> list[RunRecord]:
+async def _received_runs(
+    run: RunRecord,
+    runtime: AgentRuntime,
+    seen: set[str],
+    tool_evidence: ChildToolEvidence,
+) -> list[RunRecord]:
     """Read descendants whose results a turn received, not jobs it merely started."""
     received = set((run.metadata or {}).get(RECEIVED_DELEGATIONS_KEY, ())) | stored_receipts(run.metadata).keys()
     children: list[DelegationChild | DirectChildRun] = [
@@ -686,12 +700,21 @@ async def _received_runs(run: RunRecord, runtime: AgentRuntime, seen: set[str]) 
             run_id = child.run_id if isinstance(child, DelegationChild) else child["run_id"]
             if run_id not in seen:
                 seen.add(run_id)
-                if (record := await read_child_run(child, runtime.config, runtime.paths, evidence=True)) is not None:
+                record = await read_child_run(child, runtime.config, runtime.paths, tool_evidence=tool_evidence)
+                if record is not None:
                     records.append(record)
-                    records.extend(await _received_runs(record, runtime, seen))
+                    records.extend(await _received_runs(record, runtime, seen, tool_evidence))
         except Exception:
             logger.exception("workflow_child_evidence_unavailable", parent_run_id=run.run_id)
     return records
+
+
+def _unique_tools(evidence: ChildToolEvidence) -> list[ToolExecution]:
+    """Tool call IDs only identify a call within its original run."""
+    keyed = {
+        (run_id, tool.tool_call_id): tool for run_id, tools in evidence.items() for tool in tools if tool.tool_call_id
+    }
+    return [*keyed.values(), *(tool for tools in evidence.values() for tool in tools if not tool.tool_call_id)]
 
 
 async def _spent(
@@ -700,12 +723,16 @@ async def _spent(
     cost: float | None,
     runtime: AgentRuntime,
     workflow: str,
+    *,
+    evidence: ChildToolEvidence | None = None,
 ) -> dict[str, object]:
     """Keep content-free evidence separately from the charges already attributed to the child turns."""
     own_tokens = tokens = used.tokens if used is not None else TokenCounts()
+    tool_evidence = {run.run_id: run.tools or [], **(evidence or {})}
+    own_tools = _unique_tools(tool_evidence)
     records = [run]
     try:
-        records.extend(await _received_runs(run, runtime, {run.run_id}))
+        records.extend(await _received_runs(run, runtime, {run.run_id}, tool_evidence))
     except Exception:
         logger.exception("workflow_child_evidence_unavailable", parent_run_id=run.run_id)
     prior_views = []
@@ -719,14 +746,12 @@ async def _spent(
     own_views = {child.run_id: child.metrics for child in children if child.metrics is not None}
     for metrics in merge_usage(*prior_views, own_views).values():
         tokens += metrics.tokens
-    calls = [tool for record in records for tool in record.tools or ()]
-    keyed = {tool.tool_call_id: tool for tool in calls if tool.tool_call_id}
-    tools = [*keyed.values(), *(tool for tool in calls if not tool.tool_call_id)]
+    tools = _unique_tools(tool_evidence)
     return {
         "input_tokens": own_tokens.input_tokens,
         "output_tokens": own_tokens.output_tokens,
-        "tool_calls": len(run.tools or ()),
-        "mutating_tool_calls": sum(not tool.read_only for tool in run.tools or ()),
+        "tool_calls": len(own_tools),
+        "mutating_tool_calls": sum(not tool.read_only for tool in own_tools),
         "cost_usd": cost,
         "tokens": tokens.to_dict(),
         "tools": len(tools),
