@@ -1186,13 +1186,15 @@ async def test_exhausted_input_limit_does_not_retry_the_same_history(
     install_model_providers(monkeypatch, {"summary": model})
     store = case.seed(_run("input-limit"))
     await case.sweep()
-    case.now += 60
-    await case.sweep()
-    assert len(model.requests) == 1
-    assert _stored(store).summary is None
-    assert (entry := case.cursor()) is not None
+    entry = case.cursor()
+    assert entry is not None
     assert entry["updated_at"] == _T0 + 1
     assert entry["failures"] == 0
+    case.now += 60
+    await case.sweep()
+    assert case.cursor() is None
+    assert len(model.requests) == 1
+    assert _stored(store).summary is None
 
 
 @pytest.mark.asyncio
