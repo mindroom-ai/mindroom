@@ -2895,6 +2895,12 @@
           "minimum": 1024,
           "title": "Max Body Bytes",
           "type": "integer"
+        },
+        "ignore_unmatched": {
+          "default": false,
+          "description": "Acknowledge signed deliveries without an allowed repository or event type with 202 instead of an error",
+          "title": "Ignore Unmatched",
+          "type": "boolean"
         }
       },
       "required": [

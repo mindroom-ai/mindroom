@@ -1598,6 +1598,168 @@ def test_github_webhook_ping_returns_202_after_signature_and_repo_checks(tmp_pat
         assert bad_repo_resp.status_code == 403
 
 
+def _setup_github_ignore_unmatched_api(
+    tmp_path: Path,
+    *,
+    ignore_unmatched: bool,
+    woke: list[bool],
+) -> ReactiveTriggerStore:
+    runtime_paths, _ = _setup_event_source_api(
+        tmp_path,
+        event_sources={
+            "github": {
+                "kind": "github",
+                "secret_env": _GH_SECRET_ENV,
+                "allowed_repos": ["mindroom-ai/mindroom"],
+                "subscribers": [_ALICE],
+                "max_body_bytes": 4096,
+                "ignore_unmatched": ignore_unmatched,
+            },
+        },
+        env={_GH_SECRET_ENV: _GH_SECRET},
+        on_reactive_event=lambda: woke.append(True),
+    )
+    store = ReactiveTriggerStore(runtime_paths)
+    store.create_trigger(_make_external_rule(trigger_id="gh_any_push", kind="push"))
+    return store
+
+
+@pytest.mark.parametrize("ignore_unmatched", [True, False])
+@pytest.mark.parametrize(
+    ("gh_event", "payload", "reason", "rejected_status"),
+    [
+        pytest.param(
+            "ping",
+            {"zen": "Keep it logically awesome.", "organization": {"login": "mindroom-ai"}},
+            "repository_missing",
+            400,
+            id="org-ping-without-repository",
+        ),
+        pytest.param(
+            "push",
+            {"ref": "refs/heads/main", "repository": {"full_name": "mindroom-ai/other"}},
+            "repository_not_allowed",
+            403,
+            id="repository-not-allowed",
+        ),
+        pytest.param(
+            "star",
+            {"action": "created", "repository": {"full_name": "mindroom-ai/mindroom"}},
+            "event_not_allowed",
+            400,
+            id="event-not-allowed",
+        ),
+    ],
+)
+def test_event_sources_endpoint_github_ignore_unmatched_acknowledges_out_of_scope_deliveries(
+    tmp_path: Path,
+    gh_event: str,
+    payload: dict[str, object],
+    reason: str,
+    rejected_status: int,
+    ignore_unmatched: bool,
+) -> None:
+    """ignore_unmatched answers signed out-of-scope deliveries with 202 and fires nothing; otherwise they fail."""
+    woke: list[bool] = []
+    store = _setup_github_ignore_unmatched_api(tmp_path, ignore_unmatched=ignore_unmatched, woke=woke)
+    body = json.dumps(payload).encode("utf-8")
+    headers = {
+        "X-GitHub-Delivery": "delivery-out-of-scope",
+        "X-GitHub-Event": gh_event,
+        "X-Hub-Signature-256": _github_signature(body),
+    }
+    try:
+        with TestClient(api_main.app) as client:
+            resp = client.post("/api/event-sources/github", content=body, headers=headers)
+    finally:
+        api_main.unbind_external_trigger_runtime(api_main.app)
+
+    if ignore_unmatched:
+        assert resp.status_code == 202
+        assert resp.json() == {
+            "accepted": True,
+            "source_id": "github",
+            "event_id": "delivery-out-of-scope",
+            "matched_rules": 0,
+            "ignored": reason,
+        }
+    else:
+        assert resp.status_code == rejected_status
+    assert store.list_due_firings() == []
+    assert woke == []
+
+
+def test_event_sources_endpoint_github_ignore_unmatched_keeps_request_errors(tmp_path: Path) -> None:
+    """ignore_unmatched never acknowledges unsigned, malformed, or oversized deliveries and still fans out in-scope ones."""
+    woke: list[bool] = []
+    store = _setup_github_ignore_unmatched_api(tmp_path, ignore_unmatched=True, woke=woke)
+    out_of_scope_body = json.dumps({"repository": {"full_name": "mindroom-ai/other"}}).encode("utf-8")
+    invalid_json_body = b"not json"
+    in_scope_body = json.dumps({"ref": "refs/heads/main", "repository": {"full_name": "mindroom-ai/mindroom"}}).encode(
+        "utf-8",
+    )
+
+    def _headers(body: bytes, **overrides: str) -> dict[str, str]:
+        return {
+            "X-GitHub-Delivery": "delivery-1",
+            "X-GitHub-Event": "push",
+            "X-Hub-Signature-256": _github_signature(body),
+            **overrides,
+        }
+
+    try:
+        with TestClient(api_main.app) as client:
+            bad_sig = client.post(
+                "/api/event-sources/github",
+                content=out_of_scope_body,
+                headers=_headers(out_of_scope_body, **{"X-Hub-Signature-256": "sha256=deadbeef"}),
+            )
+            assert bad_sig.status_code == 401
+
+            unsigned_headers = _headers(out_of_scope_body)
+            del unsigned_headers["X-Hub-Signature-256"]
+            unsigned = client.post("/api/event-sources/github", content=out_of_scope_body, headers=unsigned_headers)
+            assert unsigned.status_code == 401
+
+            no_event_headers = _headers(out_of_scope_body)
+            del no_event_headers["X-GitHub-Event"]
+            no_event = client.post("/api/event-sources/github", content=out_of_scope_body, headers=no_event_headers)
+            assert no_event.status_code == 400
+
+            invalid_json = client.post(
+                "/api/event-sources/github",
+                content=invalid_json_body,
+                headers=_headers(invalid_json_body),
+            )
+            assert invalid_json.status_code == 400
+
+            oversized_body = b"x" * 5000
+            oversized = client.post(
+                "/api/event-sources/github",
+                content=oversized_body,
+                headers=_headers(oversized_body),
+            )
+            assert oversized.status_code == 413
+            assert store.list_due_firings() == []
+
+            in_scope = client.post(
+                "/api/event-sources/github",
+                content=in_scope_body,
+                headers=_headers(in_scope_body, **{"X-GitHub-Delivery": "delivery-in-scope"}),
+            )
+            assert in_scope.status_code == 202
+            assert in_scope.json() == {
+                "accepted": True,
+                "source_id": "github",
+                "event_id": "delivery-in-scope",
+                "matched_rules": 1,
+            }
+    finally:
+        api_main.unbind_external_trigger_runtime(api_main.app)
+    assert [firing.trigger_id for firing in store.list_due_firings()] == ["gh_any_push"]
+    assert woke == [True]
+
+
 @pytest.mark.parametrize(
     ("gh_event", "missing_key", "bad_value"),
     [

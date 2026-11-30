@@ -7,7 +7,7 @@ import hmac
 import json
 import time
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import ValidationError
 
@@ -41,6 +41,8 @@ _MAX_GITHUB_DELIVERY_BYTES = 256
 _MAX_TITLE_CHARS = 500
 _MAX_SUMMARY_CHARS = 2000
 
+GitHubIgnoredReason = Literal["repository_missing", "repository_not_allowed", "event_not_allowed"]
+
 
 class ExternalSourceAuthError(RuntimeError):
     """Raised when an external event source request fails authentication (HTTP 401)."""
@@ -64,6 +66,15 @@ class ExternalSourceReplayError(RuntimeError):
 
 class ExternalSourceUnavailableError(RuntimeError):
     """Raised when an external event source dependency or secret is unavailable (HTTP 503)."""
+
+
+class ExternalSourceIgnoredError(RuntimeError):
+    """Raised when a verified GitHub delivery is out of scope for a source with ``ignore_unmatched`` (HTTP 202)."""
+
+    def __init__(self, reason: GitHubIgnoredReason, *, event_id: str) -> None:
+        super().__init__(reason)
+        self.reason: GitHubIgnoredReason = reason
+        self.event_id = event_id
 
 
 def event_source_replay_store(runtime_paths: RuntimePaths) -> DeliveryReplayStore:
@@ -179,7 +190,7 @@ def verify_and_normalize_github_webhook(
     _verify_github_signature(normalized_headers, body=body, secret=secret)
 
     payload = _parse_json_object(body)
-    repo = _extract_allowed_github_repo(payload, source)
+    repo = _extract_allowed_github_repo(payload, source, delivery_id=delivery_id)
     current_time = time.time() if now is None else now
     actor = _optional_str(_mapping(payload.get("sender")).get("login"))
 
@@ -196,7 +207,12 @@ def verify_and_normalize_github_webhook(
 
     if gh_event not in source.allowed_events:
         msg = "GitHub event type is not allowed for this event source"
-        raise ExternalSourceBadRequestError(msg)
+        raise _out_of_scope_github_error(
+            ExternalSourceBadRequestError(msg),
+            reason="event_not_allowed",
+            source=source,
+            delivery_id=delivery_id,
+        )
 
     kind, data, title, summary = _normalize_github_payload(gh_event, repo, payload)
 
@@ -450,12 +466,22 @@ def _parse_json_object(body: bytes, *, source_label: str = "GitHub webhook") -> 
     return parsed
 
 
-def _extract_allowed_github_repo(payload: Mapping[str, Any], source: GitHubEventSourceConfig) -> str:
+def _extract_allowed_github_repo(
+    payload: Mapping[str, Any],
+    source: GitHubEventSourceConfig,
+    *,
+    delivery_id: str,
+) -> str:
     repository = _mapping(payload.get("repository"))
     repo = _optional_str(repository.get("full_name"))
     if repo is None:
         msg = "Missing repository.full_name in GitHub webhook payload"
-        raise ExternalSourceBadRequestError(msg)
+        raise _out_of_scope_github_error(
+            ExternalSourceBadRequestError(msg),
+            reason="repository_missing",
+            source=source,
+            delivery_id=delivery_id,
+        )
     repo_lower = repo.lower()
     canonical_repo = next(
         (allowed for allowed in source.allowed_repos if allowed.lower() == repo_lower),
@@ -463,8 +489,25 @@ def _extract_allowed_github_repo(payload: Mapping[str, Any], source: GitHubEvent
     )
     if canonical_repo is None:
         msg = "Repository is not allowed for this event source"
-        raise ExternalSourceForbiddenError(msg)
+        raise _out_of_scope_github_error(
+            ExternalSourceForbiddenError(msg),
+            reason="repository_not_allowed",
+            source=source,
+            delivery_id=delivery_id,
+        )
     return canonical_repo
+
+
+def _out_of_scope_github_error(
+    error: ExternalSourceBadRequestError | ExternalSourceForbiddenError,
+    *,
+    reason: GitHubIgnoredReason,
+    source: GitHubEventSourceConfig,
+    delivery_id: str,
+) -> ExternalSourceBadRequestError | ExternalSourceForbiddenError | ExternalSourceIgnoredError:
+    if source.ignore_unmatched:
+        return ExternalSourceIgnoredError(reason, event_id=delivery_id)
+    return error
 
 
 _REQUIRED_GITHUB_OBJECT_KEYS: dict[str, str] = {

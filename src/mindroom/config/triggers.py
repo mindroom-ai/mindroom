@@ -213,6 +213,12 @@ class GitHubEventSourceConfig(BaseModel):
         le=1048576,
         description="Maximum accepted webhook body size in bytes",
     )
+    ignore_unmatched: bool = Field(
+        default=False,
+        description=(
+            "Acknowledge signed deliveries without an allowed repository or event type with 202 instead of an error"
+        ),
+    )
 
     @field_validator("secret_env")
     @classmethod

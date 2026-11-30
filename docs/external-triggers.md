@@ -368,8 +368,11 @@ triggers:
 | `allowed_events` | `["pull_request", "pull_request_review", "pull_request_review_comment", "issue_comment", "check_run", "check_suite", "release", "issues", "push"]` | Non-empty GitHub `X-GitHub-Event` names | Allowlisted GitHub webhook event types. |
 | `subscribers` | `[]` | Matrix user IDs | Non-admin users allowed to subscribe rules to this source. |
 | `max_body_bytes` | `262144` | 1024 to 1048576 | Maximum accepted webhook body size in bytes. |
+| `ignore_unmatched` | `false` | `true`, `false` | Answer signed deliveries that have no `repository.full_name`, a repository outside `allowed_repos`, or an event type outside `allowed_events` with `202` instead of an error. |
 
 MindRoom verifies `X-Hub-Signature-256` with `hmac.compare_digest`, requires non-empty `X-GitHub-Delivery` (used as `event_id`) and `X-GitHub-Event` headers, checks `repository.full_name` case-insensitively against `allowed_repos`, and normalizes `event.data["repo"]` to the canonical spelling from `allowed_repos`.
+Set `ignore_unmatched: true` for an organization webhook, which also delivers organization-level events and every repository in the organization, so GitHub's Recent Deliveries does not list out-of-scope deliveries as failed.
+Such a delivery fires no rule and its response adds `"ignored"` with `repository_missing`, `repository_not_allowed`, or `event_not_allowed`; deliveries with a missing or invalid signature, missing headers, or an invalid body still fail.
 
 Normalized GitHub events:
 
@@ -466,10 +469,10 @@ Senders use the same `MINDROOM-TRIGGER-V1` signature format and JSON payload sha
 
 | Status | Cause |
 | --- | --- |
-| `202` | Event verified, normalized, and fanned out (`matched_rules` may be `0` if no rule matched or all matching rules already saw `event_id`). |
-| `400` | Malformed JSON, missing required webhook headers/fields, disallowed `kind` on `hmac`, or oversized `event_id`. |
+| `202` | Event verified, normalized, and fanned out (`matched_rules` may be `0` if no rule matched or all matching rules already saw `event_id`), or an out-of-scope GitHub delivery acknowledged by `ignore_unmatched`. |
+| `400` | Malformed JSON, missing required webhook headers/fields, GitHub event type not in `allowed_events`, disallowed `kind` on `hmac`, or oversized `event_id`. |
 | `401` | Invalid GitHub/`hmac` HMAC-SHA256 signature or invalid/expired Ed25519 signature. |
-| `403` | GitHub event type or repository is not in `allowed_events` / `allowed_repos`. |
+| `403` | GitHub repository is not in `allowed_repos`. |
 | `404` | Unknown `source_id`, or `triggers.enabled` / `reactive_enabled` is `false`. |
 | `409` | Reused Ed25519 signature nonce. |
 | `413` | Request body exceeds the source's `max_body_bytes`. |

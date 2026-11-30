@@ -58,8 +58,10 @@ from mindroom.reactive_triggers.external_sources import (
     ExternalSourceAuthError,
     ExternalSourceBadRequestError,
     ExternalSourceForbiddenError,
+    ExternalSourceIgnoredError,
     ExternalSourceReplayError,
     ExternalSourceUnavailableError,
+    GitHubIgnoredReason,
     event_source_replay_store,
     fan_out_external_event,
     verify_and_normalize_ed25519_event,
@@ -679,12 +681,14 @@ class ExternalEventSourceAcceptedResponse(BaseModel):
     source_id: str
     event_id: str
     matched_rules: int
+    ignored: GitHubIgnoredReason | None = None
 
 
 @event_sources_router.post(
     "/{source_id}",
     status_code=202,
     response_model=ExternalEventSourceAcceptedResponse,
+    response_model_exclude_none=True,
 )
 async def post_external_event_source(
     source_id: str,
@@ -693,13 +697,27 @@ async def post_external_event_source(
     """Authenticate one shared external event source delivery and fan it out to matching rules."""
     config, runtime_paths, source = _request_config_and_event_source(source_id, request)
     body = await _read_bounded_body(request, max_body_bytes=source.max_body_bytes)
-    event = await _verify_and_normalize_event_source(
-        source_id=source_id,
-        source=source,
-        request=request,
-        body=body,
-        runtime_paths=runtime_paths,
-    )
+    try:
+        event = await _verify_and_normalize_event_source(
+            source_id=source_id,
+            source=source,
+            request=request,
+            body=body,
+            runtime_paths=runtime_paths,
+        )
+    except ExternalSourceIgnoredError as exc:
+        logger.debug(
+            "External event source delivery ignored",
+            source_id=source_id,
+            event_id=exc.event_id,
+            reason=exc.reason,
+        )
+        return ExternalEventSourceAcceptedResponse(
+            source_id=source_id,
+            event_id=exc.event_id,
+            matched_rules=0,
+            ignored=exc.reason,
+        )
     matched_rules, pr_nudged = await _fan_out_event_source_firings(
         source_id=source_id,
         source=source,
