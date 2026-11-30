@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import weakref
-    from collections.abc import Mapping
+    from collections.abc import Iterator, Mapping
 
     from playwright.async_api import Frame
 
@@ -252,42 +252,99 @@ def _ax_props(node: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _compute_ax_depths(ax_nodes: list[dict[str, Any]]) -> dict[str, int]:
-    by_id = {str(n["nodeId"]): n for n in ax_nodes if isinstance(n, dict) and "nodeId" in n}
-    depths: dict[str, int] = {}
-
-    def _depth(node_id: str) -> int:
-        if node_id in depths:
-            return depths[node_id]
-        node = by_id.get(node_id)
-        if node is None:
-            return 0
-        parent_id = node.get("parentId")
-        if not isinstance(parent_id, str) or parent_id not in by_id:
-            depths[node_id] = 0
-            return 0
-        depths[node_id] = 0
-        step = 0 if node.get("ignored") or _ax_str(node.get("role")).lower() in IGNORED_DEPTH_ROLES else 1
-        depths[node_id] = _depth(parent_id) + step
-        return depths[node_id]
-
-    for nid in by_id:
-        _depth(nid)
-    return depths
+def _dedupe_child_ids(nid: str, raw_children: object, by_id: Mapping[str, dict[str, Any]]) -> list[str]:
+    if not isinstance(raw_children, list):
+        return []
+    seen_local: set[str] = set()
+    child_list: list[str] = []
+    for raw_cid in raw_children:
+        cid = str(raw_cid)
+        if cid != nid and cid in by_id and cid not in seen_local:
+            seen_local.add(cid)
+            child_list.append(cid)
+    return child_list
 
 
-def _collect_direct_child_text(ax_nodes: list[dict[str, Any]]) -> dict[str, str]:
-    texts: dict[str, list[str]] = {}
+def _build_ax_tree_index(
+    ax_nodes: list[dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[str]], list[str]]:
+    by_id = {str(node["nodeId"]): node for node in ax_nodes if isinstance(node, dict) and "nodeId" in node}
+    children_by_id: dict[str, list[str]] = {}
+    referenced_children: set[str] = set()
+    for nid, node in by_id.items():
+        if child_list := _dedupe_child_ids(nid, node.get("childIds"), by_id):
+            children_by_id[nid] = child_list
+            referenced_children.update(child_list)
+
+    for nid, node in by_id.items():
+        if nid in referenced_children or (raw_pid := node.get("parentId")) is None:
+            continue
+        pid = str(raw_pid)
+        if pid != nid and pid in by_id:
+            children_by_id.setdefault(pid, []).append(nid)
+            referenced_children.add(nid)
+
+    root_ids = [nid for nid in by_id if nid not in referenced_children]
+    return by_id, children_by_id, root_ids
+
+
+def _ax_depth_step(node: Mapping[str, Any]) -> int:
+    return 0 if node.get("ignored") or _ax_str(node.get("role")).lower() in IGNORED_DEPTH_ROLES else 1
+
+
+def _walk_ax_preorder_from(
+    start_ids: list[str],
+    *,
+    by_id: Mapping[str, dict[str, Any]],
+    children_by_id: Mapping[str, list[str]],
+    visited: set[str],
+) -> Iterator[tuple[dict[str, Any], int]]:
+    stack: list[tuple[str, int]] = [(nid, 0) for nid in reversed(start_ids)]
+    while stack:
+        nid, depth = stack.pop()
+        if nid in visited:
+            continue
+        visited.add(nid)
+        yield by_id[nid], depth
+        if children := children_by_id.get(nid):
+            stack.extend((cid, depth + _ax_depth_step(by_id[cid])) for cid in reversed(children) if cid not in visited)
+
+
+def _iter_ax_nodes_preorder(
+    ax_nodes: list[dict[str, Any]],
+    by_id: Mapping[str, dict[str, Any]],
+    children_by_id: Mapping[str, list[str]],
+    root_ids: list[str],
+) -> Iterator[tuple[dict[str, Any], int]]:
+    visited: set[str] = set()
+    yield from _walk_ax_preorder_from(root_ids, by_id=by_id, children_by_id=children_by_id, visited=visited)
+
     for node in ax_nodes:
-        if not isinstance(node, dict) or node.get("ignored"):
+        if not isinstance(node, dict):
             continue
-        if _ax_str(node.get("role")).lower() != "statictext":
+        if "nodeId" not in node:
+            yield node, 0
             continue
-        parent_id = node.get("parentId")
-        label = _ax_str(node.get("name")).strip()
-        if isinstance(parent_id, str) and label:
-            texts.setdefault(parent_id, []).append(label)
-    return {pid: " ".join(parts) for pid, parts in texts.items()}
+        nid = str(node["nodeId"])
+        if nid not in visited:
+            yield from _walk_ax_preorder_from([nid], by_id=by_id, children_by_id=children_by_id, visited=visited)
+
+
+def _direct_child_text(
+    node_id: str,
+    by_id: Mapping[str, Mapping[str, Any]],
+    children_by_id: Mapping[str, list[str]],
+) -> str:
+    parts: list[str] = []
+    for cid in children_by_id.get(node_id, ()):
+        child = by_id.get(cid)
+        if child is None or child.get("ignored"):
+            continue
+        if _ax_str(child.get("role")).lower() == "statictext":
+            label = _ax_str(child.get("name")).strip()
+            if label:
+                parts.append(label)
+    return " ".join(parts)
 
 
 def _parse_checked(raw_checked: object) -> bool | str | None:
@@ -301,7 +358,8 @@ def _parse_checked(raw_checked: object) -> bool | str | None:
 def _build_snapshot_element(
     node: Mapping[str, Any],
     ctx: FrameAXContext,
-    child_text_by_id: Mapping[str, str],
+    by_id: Mapping[str, Mapping[str, Any]],
+    children_by_id: Mapping[str, list[str]],
     *,
     interactive_only: bool,
 ) -> SnapshotElement | None:
@@ -334,7 +392,7 @@ def _build_snapshot_element(
         return None
 
     raw_name = _ax_str(node.get("name")) or (
-        child_text_by_id.get(str(node.get("nodeId", "")), "") if is_clickable_generic else ""
+        _direct_child_text(str(node.get("nodeId", "")), by_id, children_by_id) if is_clickable_generic else ""
     )
     name = redact_secrets(" ".join(raw_name.split())[:MAX_SNAPSHOT_NAME_CHARS])
     ax_val = _ax_str(node.get("value"))
@@ -385,15 +443,16 @@ def extract_ax_elements(
     remaining_limit: int,
 ) -> list[SnapshotElement]:
     """Extract filtered, redacted ``SnapshotElement`` records from one frame's AX tree."""
-    depths = _compute_ax_depths(ax_nodes)
-    child_text = _collect_direct_child_text(ax_nodes)
+    if remaining_limit <= 0 or not ax_nodes:
+        return []
+    by_id, children_by_id, root_ids = _build_ax_tree_index(ax_nodes)
     results: list[SnapshotElement] = []
-    for node in ax_nodes:
+    for node, depth in _iter_ax_nodes_preorder(ax_nodes, by_id, children_by_id, root_ids):
         if len(results) >= remaining_limit:
             break
-        if not isinstance(node, dict) or node.get("ignored") or depths.get(str(node.get("nodeId", "")), 0) > max_depth:
+        if node.get("ignored") or depth > max_depth:
             continue
-        element = _build_snapshot_element(node, ctx, child_text, interactive_only=interactive_only)
+        element = _build_snapshot_element(node, ctx, by_id, children_by_id, interactive_only=interactive_only)
         if element is not None:
             results.append(element)
     return results

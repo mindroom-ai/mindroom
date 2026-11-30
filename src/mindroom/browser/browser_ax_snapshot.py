@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 DEFAULT_AX_MAIN_FRAME_TIMEOUT_SECONDS = 1.5
 DEFAULT_AX_FRAME_TIMEOUT_SECONDS = 0.5
 DEFAULT_AX_TOTAL_TIMEOUT_SECONDS = 2.5
+_CDP_DETACH_TIMEOUT_SECONDS = 2.0
 
 _DOM_SNAPSHOT_PARAMS: dict[str, Any] = {
     "computedStyles": ["opacity", "visibility", "display"],
@@ -89,7 +90,9 @@ async def _resolve_selector_bids(
         return set()
     desc = await asyncio.wait_for(cdp.send("DOM.describeNode", {"objectId": obj_id}), timeout=timeout_s)
     root_bid = (desc.get("node") or {}).get("backendNodeId")
-    return collect_descendant_bids(root_bid, parent_bids) if isinstance(root_bid, int) else set()
+    return (
+        await asyncio.to_thread(collect_descendant_bids, root_bid, parent_bids) if isinstance(root_bid, int) else set()
+    )
 
 
 def _main_dom_appears_non_empty(
@@ -119,7 +122,11 @@ async def _collect_session_snapshot(
             cdp.send("DOMSnapshot.captureSnapshot", _DOM_SNAPSHOT_PARAMS),
             timeout=cfg.budget(is_main=not is_oopif),
         )
-        dom_by_frame, parents_by_frame = index_dom_snapshot_documents(dom_snap, base_offset=base_offset)
+        dom_by_frame, parents_by_frame = await asyncio.to_thread(
+            index_dom_snapshot_documents,
+            dom_snap,
+            base_offset=base_offset,
+        )
 
     allowed_main_bids: set[int] | None = None
     if cfg.selector is not None and not is_oopif and frames:
@@ -168,7 +175,8 @@ async def _collect_session_snapshot(
             allowed_bids=allowed_main_bids if is_main else None,
         )
         collected.extend(
-            extract_ax_elements(
+            await asyncio.to_thread(
+                extract_ax_elements,
                 ax_nodes,
                 ctx,
                 interactive_only=cfg.interactive_only,
@@ -235,7 +243,7 @@ async def _collect_oopif_frames(
                         frame_refs[fid] = weakref.ref(frame)
         finally:
             with suppress(Exception):
-                await frame_cdp.detach()
+                await asyncio.wait_for(frame_cdp.detach(), timeout=_CDP_DETACH_TIMEOUT_SECONDS)
 
 
 async def capture_cdp_ax_snapshot(
@@ -282,7 +290,7 @@ async def capture_cdp_ax_snapshot(
         return None
     finally:
         with suppress(Exception):
-            await cdp.detach()
+            await asyncio.wait_for(cdp.detach(), timeout=_CDP_DETACH_TIMEOUT_SECONDS)
 
     if selector is None and len(elements) < limit:
         await _collect_oopif_frames(

@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import threading
+import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
@@ -15,6 +16,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from playwright.async_api import async_playwright
 
+from mindroom.browser import browser_ax_snapshot as bas
+from mindroom.browser import browser_dom_snapshot as bds
 from mindroom.browser import page_controller as pc
 from mindroom.browser.browser_ax_snapshot import (
     REDACTED_VALUE,
@@ -25,6 +28,7 @@ from mindroom.browser.browser_ax_snapshot import (
     redact_secrets,
 )
 from mindroom.browser.browser_dom_snapshot import index_dom_snapshot_documents
+from mindroom.browser.browser_snapshot_models import FrameAXContext, extract_ax_elements
 from mindroom.browser.browser_state_diff import compute_snapshot_diff
 from mindroom.browser.cdp_targeting import ResolvedRef, dispatch_fill, dispatch_select
 from mindroom.browser.page_snapshot import BrowserTabState, capture_snapshot, give_chromium_a_short_tmpdir
@@ -728,6 +732,220 @@ def test_dom_snapshot_handles_negative_string_index_and_ancestor_opacity_zero() 
     assert nodes[12].raw_value == ""
 
 
+def test_dom_snapshot_indexes_3000_list_items_in_linear_time_with_lazy_selectors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Indexing a flat <ul> with 3,000 <li> items runs in O(N) well under 0.5s and builds CSS selectors lazily."""
+    item_count = 3000
+    strings = ["frame-1", "#document", "HTML", "BODY", "UL", "LI", "1", "visible", "block"]
+    payload = {
+        "strings": strings,
+        "documents": [
+            {
+                "frameId": 0,
+                "nodes": {
+                    "parentIndex": [-1, 0, 1, 2] + [3] * item_count,
+                    "nodeType": [9, 1, 1, 1] + [1] * item_count,
+                    "nodeName": [1, 2, 3, 4] + [5] * item_count,
+                    "backendNodeId": list(range(1, item_count + 5)),
+                    "attributes": [[] for _ in range(item_count + 4)],
+                },
+                "layout": {
+                    "nodeIndex": list(range(1, item_count + 4)),
+                    "styles": [[6, 7, 8]] * (item_count + 3),
+                    "bounds": [[0, i * 20, 400, 20] for i in range(item_count + 3)],
+                },
+            },
+        ],
+    }
+
+    selector_calls = 0
+    orig_build = bds._build_dom_selector
+
+    def _counting_build(*args: Any, **kwargs: Any) -> str | None:  # noqa: ANN401
+        nonlocal selector_calls
+        selector_calls += 1
+        return orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(bds, "_build_dom_selector", _counting_build)
+
+    start = time.perf_counter()
+    by_frame, _ = index_dom_snapshot_documents(payload)
+    elapsed = time.perf_counter() - start
+
+    assert elapsed < 0.5, f"Indexing 3,000 <li> items took {elapsed:.3f}s (expected < 0.5s)"
+    assert selector_calls == 0
+
+    nodes = by_frame["frame-1"]
+    assert len(nodes) == item_count + 4
+    assert nodes[5].selector == "html > body > ul > li:nth-of-type(1)"
+    assert nodes[1504].selector == "html > body > ul > li:nth-of-type(1500)"
+    assert nodes[3004].selector == "html > body > ul > li:nth-of-type(3000)"
+    assert selector_calls == 3
+
+
+@pytest.mark.asyncio
+async def test_cdp_snapshot_offloads_cpu_work_to_thread_and_bounds_detach_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """capture_cdp_ax_snapshot runs DOMSnapshot indexing + AX extraction in worker threads and bounds detach()."""
+    loop_thread_id = threading.get_ident()
+    index_thread_ids: list[int] = []
+    extract_thread_ids: list[int] = []
+    orig_index = bas.index_dom_snapshot_documents
+    orig_extract = bas.extract_ax_elements
+
+    def _wrapped_index(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        index_thread_ids.append(threading.get_ident())
+        return orig_index(*args, **kwargs)
+
+    def _wrapped_extract(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        extract_thread_ids.append(threading.get_ident())
+        return orig_extract(*args, **kwargs)
+
+    monkeypatch.setattr(bas, "index_dom_snapshot_documents", _wrapped_index)
+    monkeypatch.setattr(bas, "extract_ax_elements", _wrapped_extract)
+    monkeypatch.setattr(bas, "_CDP_DETACH_TIMEOUT_SECONDS", 0.05)
+
+    class _HangingDetachCDP:
+        async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            _ = params
+            if method == "Page.getFrameTree":
+                return {"frameTree": {"frame": {"id": "main", "url": "https://site.example/"}, "childFrames": []}}
+            if method == "DOMSnapshot.captureSnapshot":
+                return {
+                    "strings": ["main", "BUTTON", "1", "visible", "block"],
+                    "documents": [
+                        {
+                            "frameId": 0,
+                            "nodes": {
+                                "parentIndex": [-1],
+                                "nodeType": [1],
+                                "nodeName": [1],
+                                "backendNodeId": [7],
+                                "attributes": [[]],
+                            },
+                            "layout": {
+                                "nodeIndex": [0],
+                                "styles": [[2, 3, 4]],
+                                "bounds": [[0, 0, 80, 30]],
+                            },
+                        },
+                    ],
+                }
+            if method == "Accessibility.getFullAXTree":
+                return {
+                    "nodes": [
+                        {"nodeId": "1", "role": {"value": "RootWebArea"}, "childIds": ["2"]},
+                        {
+                            "nodeId": "2",
+                            "parentId": "1",
+                            "role": {"value": "button"},
+                            "name": {"value": "Submit"},
+                            "backendDOMNodeId": 7,
+                        },
+                    ],
+                }
+            return {}
+
+        async def detach(self) -> None:
+            await asyncio.sleep(5.0)
+
+    ctx = SimpleNamespace(new_cdp_session=AsyncMock(return_value=_HangingDetachCDP()))
+    page: Any = SimpleNamespace(
+        context=ctx,
+        frames=[],
+        main_frame=None,
+        url="https://site.example/",
+        title=AsyncMock(return_value="Site"),
+    )
+
+    start = time.perf_counter()
+    captured = await capture_cdp_ax_snapshot(page, limit=50, depth=12, interactive_only=True)
+    elapsed = time.perf_counter() - start
+
+    assert captured is not None
+    assert [el.name for el in captured.elements] == ["Submit"]
+    assert elapsed < 1.0
+    assert index_thread_ids == [tid for tid in index_thread_ids if tid != loop_thread_id]
+    assert extract_thread_ids == [tid for tid in extract_thread_ids if tid != loop_thread_id]
+    assert len(index_thread_ids) == 1
+    assert len(extract_thread_ids) == 1
+
+
+def test_extract_ax_elements_traverses_preorder_document_order_with_cycle_guard_and_orphan_fallback() -> None:
+    """extract_ax_elements follows DFS pre-order via childIds, guards cycles, preserves max_depth, and keeps orphans."""
+    ctx = FrameAXContext(
+        frame_id="main",
+        frame_url="https://shop.example/",
+        is_main_frame=True,
+        is_oopif=False,
+        dom_nodes=None,
+        allowed_bids=None,
+    )
+    # Deliberately arranged in BFS order (shallow footer links appear before deep form controls).
+    bfs_nodes: list[dict[str, Any]] = [
+        {"nodeId": "root", "role": {"value": "RootWebArea"}, "childIds": ["nav", "deep-1", "footer"]},
+        {"nodeId": "nav", "parentId": "root", "role": {"value": "link"}, "name": {"value": "Home"}},
+        {"nodeId": "deep-1", "parentId": "root", "role": {"value": "generic"}, "childIds": ["deep-2"]},
+        {
+            "nodeId": "footer",
+            "parentId": "root",
+            "role": {"value": "contentinfo"},
+            "childIds": ["f1", "f2", "f3"],
+        },
+        {"nodeId": "deep-2", "parentId": "deep-1", "role": {"value": "form"}, "childIds": ["email", "order"]},
+        {"nodeId": "f1", "parentId": "footer", "role": {"value": "link"}, "name": {"value": "Footer 1"}},
+        {"nodeId": "f2", "parentId": "footer", "role": {"value": "link"}, "name": {"value": "Footer 2"}},
+        {"nodeId": "f3", "parentId": "footer", "role": {"value": "link"}, "name": {"value": "Footer 3"}},
+        {"nodeId": "email", "parentId": "deep-2", "role": {"value": "textbox"}, "name": {"value": "Email"}},
+        {"nodeId": "order", "parentId": "deep-2", "role": {"value": "button"}, "name": {"value": "Place order"}},
+    ]
+    ordered = extract_ax_elements(bfs_nodes, ctx, interactive_only=True, max_depth=12, remaining_limit=4)
+    assert [el.name for el in ordered] == ["Home", "Email", "Place order", "Footer 1"]
+
+    # Cycles + orphan fallback + deep subtree exceeding max_depth must not leak through orphan pass.
+    tricky_nodes: list[dict[str, Any]] = [
+        {"nodeId": "root", "role": {"value": "RootWebArea"}, "childIds": ["grp-1", "self-loop", "cyc-entry"]},
+        {"nodeId": "grp-1", "parentId": "root", "role": {"value": "group"}, "childIds": ["grp-2"]},
+        {"nodeId": "grp-2", "parentId": "grp-1", "role": {"value": "group"}, "childIds": ["too-deep"]},
+        {"nodeId": "too-deep", "parentId": "grp-2", "role": {"value": "button"}, "name": {"value": "Too Deep"}},
+        {
+            "nodeId": "self-loop",
+            "parentId": "root",
+            "role": {"value": "button"},
+            "name": {"value": "Self Loop"},
+            "childIds": ["self-loop"],
+        },
+        {
+            "nodeId": "cyc-entry",
+            "parentId": "root",
+            "role": {"value": "button"},
+            "name": {"value": "Cycle Entry"},
+            "childIds": ["cyc-back"],
+        },
+        {
+            "nodeId": "cyc-back",
+            "parentId": "cyc-entry",
+            "role": {"value": "button"},
+            "name": {"value": "Cycle Back"},
+            "childIds": ["cyc-entry"],
+        },
+        {"nodeId": "cyc-a", "role": {"value": "button"}, "name": {"value": "Cycle A"}, "childIds": ["cyc-b"]},
+        {"nodeId": "cyc-b", "role": {"value": "button"}, "name": {"value": "Cycle B"}, "childIds": ["cyc-a"]},
+        {"role": {"value": "button"}, "name": {"value": "Unkeyed Orphan"}},
+    ]
+    extracted = extract_ax_elements(tricky_nodes, ctx, interactive_only=True, max_depth=2, remaining_limit=20)
+    assert [el.name for el in extracted] == [
+        "Self Loop",
+        "Cycle Entry",
+        "Cycle Back",
+        "Cycle A",
+        "Cycle B",
+        "Unkeyed Orphan",
+    ]
+
+
 @pytest.mark.asyncio
 async def test_browser_read_forwards_opt_in_diff_and_upload_forwards_resolved_ref(
     monkeypatch: pytest.MonkeyPatch,
@@ -1183,5 +1401,60 @@ async def test_chromium_shadow_select_evaluate_screenshot_selector_and_non_inter
             assert img_type == "png"
             assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
             assert display == f"ref:{select_ref}"
+    finally:
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_chromium_deep_top_form_preserved_before_250_shallow_footer_links_at_default_limit(
+    tmp_path: Path,
+) -> None:
+    """Real Chromium emits a 6-level-deep top form ahead of 250 shallow footer links under the default limit=200."""
+    footer_links = "\n".join(f'<a href="#footer-{i}">Footer Link {i}</a>' for i in range(1, 251))
+    server = _LocalHtmlServer(
+        {
+            "/": f"""<!doctype html>
+            <html><head><title>Checkout Order</title></head><body>
+              <nav aria-label="Primary"><a href="#home">Home</a></nav>
+              <main>
+                <div><div><div><div><div>
+                  <form aria-label="Checkout">
+                    <input id="f1" type="text" aria-label="Full Name" />
+                    <input id="f2" type="email" aria-label="Email Address" />
+                    <input id="f3" type="text" aria-label="Street Address" />
+                    <input id="f4" type="text" aria-label="City" />
+                    <input id="f5" type="text" aria-label="Postal Code" />
+                    <button id="place-order" type="submit">Place order</button>
+                  </form>
+                </div></div></div></div></div>
+              </main>
+              <footer>{footer_links}</footer>
+            </body></html>""",
+        },
+    )
+    try:
+        async for _, _, page in _launch_headless_chromium(tmp_path):
+            await page.goto(f"http://127.0.0.1:{server.port}/", wait_until="networkidle")
+            tab = BrowserTabState(target_id="tab-order", page=page)
+
+            snap = await capture_snapshot(tab, snapshot_format="ai")
+            text = str(snap["snapshot"])
+
+            assert snap["refCount"] == 200
+            expected_labels = [
+                "Home",
+                "Full Name",
+                "Email Address",
+                "Street Address",
+                "City",
+                "Postal Code",
+                "Place order",
+                "Footer Link 1",
+            ]
+            for label in expected_labels:
+                assert label in text, f"Expected {label!r} in default limit=200 snapshot"
+
+            positions = [text.index(label) for label in expected_labels]
+            assert positions == sorted(positions)
     finally:
         server.close()
