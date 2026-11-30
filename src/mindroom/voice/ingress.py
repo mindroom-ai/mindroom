@@ -6,14 +6,18 @@ import asyncio
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
+from mindroom.ai_policy import AIPolicyError, log_ai_policy_blocked
 from mindroom.coalescing.batch import PendingEvent, requester_coalescing_key
 from mindroom.coalescing.gate import ReadyPendingEvent
 from mindroom.coalescing.ingress_lanes import IngressRetryError
 from mindroom.coalescing.policy import submission_marker_from_source
 from mindroom.constants import VOICE_RAW_AUDIO_FALLBACK_KEY
+from mindroom.delivery_gateway import SendTextRequest
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active
+from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.mid_turn import mid_turn_mode
 from mindroom.thread_utils import mentions_another_participant
 from mindroom.turns.queued_notice import mark_waiting_for_approval
@@ -130,7 +134,7 @@ class VoiceIngress:
         coalescing_thread_id: str | None,
         dispatch_timing: DispatchPipelineTiming | None,
         already_prepared: bool = False,
-    ) -> ReadyPendingEvent:
+    ) -> ReadyPendingEvent | None:
         """Normalize a raw voice event after its conversation key is fixed; its lane holds the turn claim."""
         queued_notice_reservation = None
         lease_cm = (
@@ -192,6 +196,9 @@ class VoiceIngress:
                 )
                 if lease is not None and may_be_for_me:
                     lease.release_delay_seconds = _VOICE_HANDOFF_GRACE_SECONDS
+        except AIPolicyError as error:
+            await self._notice_policy_block(voice_target, event.event_id, error)
+            return None
         except IngressRetryError:
             raise
         except Exception as exc:
@@ -210,3 +217,30 @@ class VoiceIngress:
         finally:
             if queued_notice_reservation is not None:
                 queued_notice_reservation.release()
+
+    async def _notice_policy_block(self, target: MessageTarget, event_id: str, error: AIPolicyError) -> None:
+        log_ai_policy_blocked(
+            site="voice_ingress",
+            purpose=error.purpose,
+            destination=error.destination,
+            error=error,
+            consequence="dropped",
+        )
+        if send_refused(target.room_id):
+            return
+        try:
+            journal = self.deps.runtime.orchestrator.event_journal_store()
+            # A send attempt owns this claim, so replay by the same bot cannot post it again.
+            claimant = str(uuid4())
+            if await journal.claim_room_event(target.room_id, event_id, "voice_policy_blocked", claimant) == claimant:
+                await self.deps.delivery_gateway.send_text(
+                    SendTextRequest(
+                        target=target,
+                        response_text="Audio wasn't processed because voice.stt is blocked by AI policy (speech).",
+                        skip_mentions=True,
+                        extra_content={"msgtype": "m.notice"},
+                        transaction_id=claimant,
+                    ),
+                )
+        except Exception:
+            self.deps.logger.exception("Could not post voice policy notice", event_id=event_id, room_id=target.room_id)

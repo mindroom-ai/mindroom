@@ -1245,6 +1245,7 @@ class CallManager:
         backend = resolve_voice_backend(
             call_config,
             self._runtime_paths,
+            ai_policy=self._config.ai_policy,
             agent_name=self._agent_name,
             room_id=room_id,
         )
@@ -1861,6 +1862,7 @@ class CallManager:
             resolve_voice_backend(
                 self._call_config,
                 self._runtime_paths,
+                ai_policy=self._config.ai_policy,
                 agent_name=self._agent_name,
                 room_id=None,
                 warn_if_unavailable=False,

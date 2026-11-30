@@ -401,6 +401,7 @@ def avatars_generate(
     ),
 ) -> None:
     """Generate missing managed avatar files in the workspace."""
+    from mindroom.ai_policy import AIPolicyError  # noqa: PLC0415
     from mindroom.error_handling import AvatarGenerationError  # noqa: PLC0415
 
     runtime_paths = activate_cli_runtime()
@@ -410,7 +411,7 @@ def avatars_generate(
         from mindroom.avatar_generation import run_avatar_generation  # noqa: PLC0415
 
         asyncio.run(run_avatar_generation(runtime_paths, force=force))
-    except AvatarGenerationError as exc:
+    except (AIPolicyError, AvatarGenerationError) as exc:
         print_literal("[red]Error:[/red] ", exc)
         raise typer.Exit(1) from None
 

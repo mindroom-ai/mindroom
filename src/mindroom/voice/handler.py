@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, cast
 import httpx
 
 from mindroom.agent_loop.helper import complete_prompt
-from mindroom.ai_policy import AIPolicyError
+from mindroom.ai_policy import AIPolicyError, require_tags_allowed
 from mindroom.attachments.storage import register_audio_attachment
 from mindroom.authorization import responder_candidate_entities_from_cached_room
 from mindroom.config.voice import normalize_speech_base_url
@@ -151,7 +151,7 @@ def _finalize_inflight_voice_normalization_task(
     """Persist successful results and remove an in-flight normalization task."""
     try:
         normalized = task.result()
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, AIPolicyError):
         normalized = None
     except Exception:
         logger.exception("Voice normalization task failed")
@@ -264,6 +264,7 @@ async def prepare_voice_message(
     membership_index: AgentReplyMembershipIndex,
 ) -> _PreparedVoiceMessage | None:
     """Download/register audio and normalize it into a synthetic text event."""
+    require_stt_allowed(config)
     normalized = await _normalize_voice_message(
         client,
         storage_path,
@@ -304,6 +305,7 @@ async def prepare_raw_voice_fallback_message(
     thread_id: str | None,
 ) -> _PreparedVoiceMessage:
     """Download/register audio and build a fallback text event without STT."""
+    require_stt_allowed(config)
     attachment_id = None
     try:
         async with asyncio.timeout(_VOICE_NORMALIZATION_TOTAL_TIMEOUT_SECONDS):
@@ -456,6 +458,8 @@ async def _handle_voice_message(
             # Add a note that this was transcribed from voice
             return f"{VOICE_PREFIX}{formatted_message}"
 
+    except AIPolicyError:
+        raise
     except Exception:
         logger.exception("Error handling voice message")
         return None
@@ -583,8 +587,17 @@ async def _transcribe_audio(
     return transcript.text
 
 
+def require_stt_allowed(config: Config) -> None:
+    """Refuse speech-to-text when the configured destination is blocked."""
+    require_tags_allowed(config.ai_policy, purpose="speech", destination="voice.stt", tags=config.voice.stt.tags)
+
+
 def resolve_stt_connection(config: Config, runtime_paths: RuntimePaths) -> tuple[str, str] | None:
-    """Return the configured STT endpoint URL and bearer key, or None when no key can be resolved."""
+    """Return the configured STT endpoint and bearer key, or None if blocked or missing credentials."""
+    try:
+        require_stt_allowed(config)
+    except AIPolicyError:
+        return None
     stt_base_url = normalize_speech_base_url(config.voice.stt.host)
     url = f"{stt_base_url or OPENAI_BASE_URL_DEFAULT}/audio/transcriptions"
 
@@ -657,6 +670,7 @@ async def transcribe_speech(
         The transcript, or None if transcription failed
 
     """
+    require_stt_allowed(config)
     effective_timeout = _STT_TOTAL_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
     try:
         connection = resolve_stt_connection(config, runtime_paths)

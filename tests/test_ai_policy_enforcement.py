@@ -4,27 +4,39 @@ from __future__ import annotations
 
 import socket
 from dataclasses import replace
-from typing import TYPE_CHECKING, Never
-from unittest.mock import Mock
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Never, cast
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import httpx2
+import nio
 import pytest
+from fastapi import FastAPI
 from structlog.testing import capture_logs
 
 import mindroom.embeddings.signatures as embedder_signatures
 import mindroom.knowledge.rerank as rerank_module
 import mindroom.memory.config as memory_module
 import mindroom.providers.claude_code.builder as claude_builder
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.ai_policy import AIPolicyError
+from mindroom.api import dictation
+from mindroom.avatar_generation import _generate_missing_avatars
 from mindroom.budgets.monitor import budget_model
+from mindroom.call_transcripts.transcriber import SpeechTranscriber
+from mindroom.cli.doctor import _check_memory_config, _check_providers
 from mindroom.config.ai_policy import AIPolicyConfig
+from mindroom.config.calls import CascadedCallProfile, LiveCallProfile, RealtimeCallProfile
 from mindroom.config.main import Config
 from mindroom.embeddings.embedder_health import probe_embedder
 from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.embeddings.factory import create_configured_embedder, embedder_client_signature
 from mindroom.error_handling import describe_reply_error
+from mindroom.event_journal import EventJournalStore
 from mindroom.history.summarizer import _load_compaction_model
+from mindroom.hooks import HookBindings
+from mindroom.inbound_turn_normalizer import InboundTurnNormalizer, InboundTurnNormalizerDeps
 from mindroom.judgment.evaluator import create_judgment_evaluator
 from mindroom.judgment.state import JudgmentMessage, JudgmentQuestion, build_judgment_request
 from mindroom.knowledge.retrieval import Candidate, Selection, retrieve
@@ -33,9 +45,22 @@ from mindroom.llm.errors import AuthenticationFailed, ProviderError
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, TurnCompleted
+from mindroom.logging_config import get_logger
+from mindroom.matrix.guarded_rooms import guarded_room
+from mindroom.matrix.identity import MatrixID
+from mindroom.matrix_rtc import call_backends
+from mindroom.message_target import MessageTarget
 from mindroom.providers import registry
 from mindroom.skill_learning.reviewer import _fork_policy_allows
-from mindroom.tool_system import dependencies
+from mindroom.tool_system import dependencies, metadata, tool_hooks
+from mindroom.tool_system.agent_tools import resolve_agent_tools
+from mindroom.tool_system.registry import builtin_tool_registry
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.turn_store import TurnStore
+from mindroom.voice import handler as voice_handler
+from mindroom.voice.ingress import VoiceIngress, VoiceIngressDeps
+from mindroom.voice.readiness import VoiceReadiness
+from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import test_runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 
@@ -347,3 +372,219 @@ async def test_retained_probability_reranker_checks_its_own_purpose(
     with pytest.raises(AIPolicyError, match="rerank"):
         await reranker.ascore("query", ["first hit"])
     assert forbid_outbound_network == []
+
+
+@pytest.mark.asyncio
+async def test_stt_and_dictation_refuse_before_credentials_or_audio(
+    runtime_paths: RuntimePaths,
+    forbid_outbound_network: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct STT, call transcripts and both HTTP routes refuse the same destination."""
+    config = Config.model_validate({"voice": {"dictation": True}, "ai_policy": {"default": ["local"]}})
+    lookup = Mock(wraps=voice_handler.get_api_key_for_service)
+    monkeypatch.setattr(voice_handler, "get_api_key_for_service", lookup)
+    assert voice_handler.resolve_stt_connection(config, runtime_paths) is None
+    with pytest.raises(AIPolicyError, match=r"voice\.stt.*speech"):
+        await voice_handler.transcribe_speech(b"audio", config, runtime_paths)
+    transcriber = SpeechTranscriber(lambda: config, runtime_paths)
+    assert await transcriber.transcribe(b"audio", call_id="call", user_id="user", seconds=1) is None
+    monkeypatch.setattr(
+        dictation,
+        "require_client_user",
+        AsyncMock(return_value=SimpleNamespace(user_id="@user:local")),
+    )
+    snapshot = SimpleNamespace(runtime_config=config, runtime_paths=runtime_paths)
+    monkeypatch.setattr(dictation.config_lifecycle, "bind_current_request_snapshot", lambda _: snapshot)
+    app = FastAPI()
+    app.include_router(dictation.router)
+    async with httpx.ASGITransport(app=app) as transport:
+        for method, path in (("GET", "status"), ("POST", "transcribe")):
+            request = httpx.Request(method, f"http://localhost/api/dictation/v1/{path}", content=b"not multipart")
+            response = await transport.handle_async_request(request)
+            assert response.status_code == 403
+            await response.aread()
+            assert "voice.stt is blocked by AI policy (speech)" in response.json()["error"]
+    lookup.assert_not_called()
+    assert forbid_outbound_network == []
+    config.voice.stt.tags = ["local"]
+    connection = voice_handler.resolve_stt_connection(config, runtime_paths)
+    assert connection is not None
+    assert connection[1] == "test-openai-key"
+    assert await voice_handler.transcribe_speech(b"audio", config, runtime_paths) is None
+    assert forbid_outbound_network == ["httpx.AsyncClient.send"]
+
+
+@pytest.mark.asyncio
+async def test_voice_policy_drops_ingress_once_and_allows_fresh_preparation(
+    runtime_paths: RuntimePaths,
+    forbid_outbound_network: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Denied audio never becomes a fallback turn or checkpoint, even on replay."""
+    config = Config.model_validate(
+        {"models": {"default": {"provider": "openai", "id": "test"}}, "ai_policy": {"default": ["local"]}},
+    )
+    room = nio.MatrixRoom("!voice:localhost", "@bot:localhost")
+    event = cast(
+        "nio.RoomMessageAudio",
+        nio.RoomMessageAudio.from_dict(
+            {
+                "type": "m.room.message",
+                "event_id": "$voice",
+                "sender": "@user:localhost",
+                "origin_server_ts": 1,
+                "content": {"msgtype": "m.audio", "body": "voice.ogg", "url": "mxc://localhost/voice"},
+            },
+        ),
+    )
+    target = MessageTarget.resolve(room.room_id, "$thread", event.event_id)
+    journal = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite")
+    runtime = Mock(
+        config=config,
+        client=Mock(spec=nio.AsyncClient),
+        agent_reply_memberships=AgentReplyMembershipIndex(),
+    )
+    runtime.orchestrator.event_journal_store.return_value = journal
+    logger = get_logger(__name__)
+    normalizer = InboundTurnNormalizer(InboundTurnNormalizerDeps(runtime, logger, tmp_path, runtime_paths))
+    store = Mock(spec=TurnStore, prepared_voice_for_source=AsyncMock(return_value=None))
+    store.record_prepared_voice.side_effect = lambda _room, _event, source: source
+    readiness = VoiceReadiness(normalizer, store, logger)
+    download = AsyncMock(return_value=None)
+    monkeypatch.setattr(voice_handler, "_download_audio", download)
+    delivery = Mock(send_text=AsyncMock(return_value="$notice"))
+    bot_id = MatrixID.parse("@bot:localhost")
+    deps = VoiceIngressDeps(runtime, logger, runtime_paths, bot_id, Mock(), Mock(), delivery, readiness, Mock())
+    ingress = VoiceIngress(deps)
+    kwargs = {"room": room, "event": event, "coalescing_thread_id": "$thread", "dispatch_timing": None}
+    try:
+        with guarded_room(room.room_id):
+            assert await ingress._ready_voice_event(**kwargs, voice_target=target, facts=Mock()) is None
+        delivery.send_text.assert_not_called()
+        for _ in range(2):
+            assert await ingress._ready_voice_event(**kwargs, voice_target=target, facts=Mock()) is None
+        delivery.send_text.assert_awaited_once()
+        assert delivery.send_text.call_args.args[0].response_text == (
+            "Audio wasn't processed because voice.stt is blocked by AI policy (speech)."
+        )
+        download.assert_not_called()
+        store.record_prepared_voice.assert_not_called()
+        config.voice.stt.tags = ["local"]
+        await readiness.prepare(**kwargs, target=target)
+        assert download.await_count == 2  # Ordinary failures still reach the raw-audio fallback.
+        assert await voice_handler._process_transcription("raw transcript", config, runtime_paths) == "raw transcript"
+        store.prepared_voice_for_source.return_value = store.record_prepared_voice.call_args.args[2]
+        config.voice.stt.tags = []
+        with pytest.raises(AIPolicyError):
+            await readiness.prepare(**kwargs, target=target)
+    finally:
+        await journal.close()
+    assert forbid_outbound_network == []
+
+
+@pytest.mark.parametrize("blocked", ["realtime", "live", "stt", "tts"])
+def test_call_backend_gates_every_component_before_any_credential_lookup(
+    blocked: str,
+    runtime_paths: RuntimePaths,
+    forbid_outbound_network: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cascaded call never reads one component's key before checking the other component."""
+    fields = {"model": "test", "credentials_service": "openai"}
+    if blocked == "realtime":
+        profile = RealtimeCallProfile(backend="realtime", voice="test", **fields)
+    elif blocked == "live":
+        profile = LiveCallProfile(backend="live", voice="test", **fields)
+    else:
+        services = {name: {**fields, "tags": [] if name == blocked else ["local"]} for name in ("stt", "tts")}
+        profile = CascadedCallProfile.model_validate({"backend": "cascaded", **services})
+    lookup = Mock(wraps=call_backends.get_api_key_for_service)
+    monkeypatch.setattr(call_backends, "get_api_key_for_service", lookup)
+    kwargs = {"agent_name": "agent", "room_id": None}
+    policy = AIPolicyConfig(default=["local"])
+    assert call_backends.resolve_voice_backend(profile, runtime_paths, ai_policy=policy, **kwargs) is None
+    lookup.assert_not_called()
+    assert call_backends.resolve_voice_backend(profile, runtime_paths, **kwargs) is not None
+    lookup.assert_called()
+    assert forbid_outbound_network == []
+
+
+@pytest.mark.asyncio
+async def test_ai_tools_hide_before_construction_and_recheck_retained_calls(
+    runtime_paths: RuntimePaths,
+    forbid_outbound_network: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Authored facts stay intact and a live policy replacement reaches an already bound tool."""
+    names = ["scheduler", "duckduckgo", "matrix_voice_message", "openai"]
+    config = Config.model_validate(
+        {
+            "agents": {"agent": {"display_name": "Agent", "tools": names}},
+            "ai_policy": {"default": ["local"], "tool_tags": {"matrix_voice_message": ["local"]}},
+        },
+    )
+    tools = builtin_tool_registry()
+    agent_tools = resolve_agent_tools(config, "agent", tools)
+    assert set(agent_tools.facts.tool_names) == set(names)
+    assert set(agent_tools.tool_names) == {entry.name for entry in agent_tools.candidates()} == set(names[:-1])
+    install = Mock(side_effect=AssertionError("dependency check reached"))
+    monkeypatch.setattr(metadata, "ensure_tool_deps", install)
+    with pytest.raises(AIPolicyError, match=r"tools\.openai.*ai_tool"):
+        metadata.get_tool_by_name("openai", runtime_paths, tools=tools, runtime_config=config, worker_target=None)
+    install.assert_not_called()
+    active = [config]
+    context = make_test_tool_runtime_context(
+        agent_name="agent",
+        target=MessageTarget.resolve("!room:localhost", None, "$event"),
+        requester_id="@user:localhost",
+        client=Mock(),
+        config=config,
+        config_provider=lambda: active[0],
+        runtime_paths=runtime_paths,
+        conversation_reader=Mock(),
+        relations=Mock(),
+    )
+    retained = AsyncMock(return_value="sent")
+    kwargs = {
+        "registered_toolkit": "matrix_voice_message",
+        "detached_hooks": HookBindings(),
+        "config": config,
+        "runtime_paths": runtime_paths,
+        "origin": None,
+        "approval_gate": None,
+    }
+    with tool_runtime_context(context):
+        assert await tool_hooks._execute_bridge("matrix_voice_message", retained, {}, **kwargs) == "sent"
+        active[0] = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+        with pytest.raises(AIPolicyError, match="matrix_voice_message"):
+            await tool_hooks._execute_bridge("matrix_voice_message", retained, {}, **kwargs)
+    retained.assert_awaited_once()
+    assert forbid_outbound_network == []
+
+
+@pytest.mark.asyncio
+async def test_avatar_and_doctor_skip_blocked_destinations(
+    runtime_paths: RuntimePaths,
+    forbid_outbound_network: list[str],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CLI checks cannot probe forbidden inference destinations, including the implicit memory LLM."""
+    config = Config.model_validate(
+        {
+            "models": {"default": {"provider": "openai", "id": "test"}},
+            "memory": {"backend": "mem0"},
+            "ai_policy": {"default": []},
+        },
+    )
+    with pytest.raises(AIPolicyError, match=r"tools\.avatar_generation.*ai_tool"):
+        await _generate_missing_avatars(config, runtime_paths, {("spaces", "root_space")})
+    assert _check_providers(config, runtime_paths) == _check_memory_config(config, runtime_paths) == (0, 0, 0)
+    printed = capsys.readouterr().out
+    assert printed.count("Skipped due to AI policy:") == 3
+    assert forbid_outbound_network == []
+    config.ai_policy = None
+    with pytest.raises(AssertionError, match=r"httpx\.Client\.send"):
+        _check_providers(config, runtime_paths)
+    assert forbid_outbound_network == ["httpx.Client.send"]

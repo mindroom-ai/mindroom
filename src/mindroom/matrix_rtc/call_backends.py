@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import httpx
 import nio
 
+from mindroom.ai_policy import AIPolicyError, require_tags_allowed
 from mindroom.config.voice import normalize_speech_base_url
 from mindroom.credentials.sync import get_api_key_for_service
 from mindroom.logging_config import get_logger
@@ -18,7 +19,8 @@ from mindroom.matrix_rtc.voice_agent import SpeechServiceOptions
 from mindroom.model_defaults import LOCAL_OPENAI_API_KEY_DEFAULT, OPENAI_BASE_URL_DEFAULT
 
 if TYPE_CHECKING:
-    from mindroom.config.calls import CallProfile, CascadedCallProfile, LiveCallProfile, RealtimeCallProfile
+    from mindroom.config.ai_policy import AIPolicyConfig
+    from mindroom.config.calls import CallProfile
     from mindroom.config.voice import SpeechServiceConfig
     from mindroom.constants import RuntimePaths
     from mindroom.matrix_rtc.events import CallMember
@@ -43,25 +45,41 @@ def resolve_voice_backend(
     agent_name: str,
     room_id: str | None,
     warn_if_unavailable: bool = True,
+    ai_policy: AIPolicyConfig | None = None,
 ) -> ResolvedVoiceBackend | None:
-    """Resolve backend-specific credentials without affecting call lifecycle."""
-    if call_config.backend in {"realtime", "live"}:
-        realtime_config = cast("RealtimeCallProfile | LiveCallProfile", call_config)
-        api_key = get_api_key_for_service(realtime_config.credentials_service, runtime_paths)
+    """Resolve backend-specific credentials for an allowed speech destination."""
+    destinations = (
+        (("calls.cascaded.stt", call_config.stt.tags), ("calls.cascaded.tts", call_config.tts.tags))
+        if call_config.backend == "cascaded"
+        else ((f"calls.{call_config.backend}", call_config.tags),)
+    )
+    try:
+        for destination, tags in destinations:
+            require_tags_allowed(
+                ai_policy,
+                purpose="speech",
+                destination=destination,
+                tags=tags,
+                consequence="config_skip",
+            )
+    except AIPolicyError:
+        return None
+
+    if call_config.backend != "cascaded":
+        api_key = get_api_key_for_service(call_config.credentials_service, runtime_paths)
         if not api_key:
             if warn_if_unavailable:
                 logger.warning(
                     "call_join_skipped_no_openai_key",
                     room_id=room_id,
                     agent=agent_name,
-                    credentials_service=realtime_config.credentials_service,
+                    credentials_service=call_config.credentials_service,
                 )
             return None
         return ResolvedVoiceBackend(realtime_api_key=api_key)
 
-    cascaded_config = cast("CascadedCallProfile", call_config)
     stt = _resolve_speech_service(
-        cascaded_config.stt,
+        call_config.stt,
         runtime_paths,
         agent_name=agent_name,
         component="stt",
@@ -69,7 +87,7 @@ def resolve_voice_backend(
         warn_if_unavailable=warn_if_unavailable,
     )
     tts = _resolve_speech_service(
-        cascaded_config.tts,
+        call_config.tts,
         runtime_paths,
         agent_name=agent_name,
         component="tts",

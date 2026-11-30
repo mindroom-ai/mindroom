@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.routing import APIRoute
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.ai_policy import AIPolicyError
 from mindroom.api import config_lifecycle
 from mindroom.api.app_state import app_state, ensure_app_state
 from mindroom.api.auth import is_administrator
@@ -26,7 +27,7 @@ from mindroom.helper_usage import record_system_usage
 from mindroom.logging_config import get_logger
 from mindroom.plugin_http import require_client_user
 from mindroom.requester_identity import is_access_checked_requester_id, resolve_human_requester_alias
-from mindroom.voice.handler import resolve_stt_connection, transcribe_speech
+from mindroom.voice.handler import require_stt_allowed, resolve_stt_connection, transcribe_speech
 from mindroom.voice.wav import WavError, wav_seconds
 
 if TYPE_CHECKING:
@@ -236,11 +237,13 @@ async def close_dictation_http_client(api_app: FastAPI) -> None:
 def _require_enabled_snapshot(request: Request) -> tuple[ApiSnapshot, Config]:
     snapshot = config_lifecycle.bind_current_request_snapshot(request)
     config = snapshot.runtime_config
-    if (
-        config is None
-        or not config.voice.dictation_enabled
-        or resolve_stt_connection(config, snapshot.runtime_paths) is None
-    ):
+    if config is None or not config.voice.dictation_enabled:
+        raise _DictationRefusedError(code="not-found", message=_DICTATION_OFF)
+    try:
+        require_stt_allowed(config)
+    except AIPolicyError:
+        raise _DictationRefusedError(code="forbidden", message="voice.stt is blocked by AI policy (speech).") from None
+    if resolve_stt_connection(config, snapshot.runtime_paths) is None:
         raise _DictationRefusedError(code="not-found", message=_DICTATION_OFF)
     return snapshot, config
 

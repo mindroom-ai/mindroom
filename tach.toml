@@ -6588,6 +6588,7 @@ visibility = [
     "mindroom.ingress_validation",
     "mindroom.matrix.client_delivery",
     "mindroom.response_runner",
+    "mindroom.voice.ingress",
     "mindroom.voice.visible_voice_echo",
 ]
 
@@ -7583,6 +7584,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.matrix_rtc.call_backends"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.credentials.sync",
     "mindroom.config.voice",
     "mindroom.matrix.identity",
@@ -8013,6 +8015,7 @@ visibility = ["mindroom.cli.config"]
 [[modules]]
 path = "mindroom.cli.doctor"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.cli.config",
     "mindroom.config.main",
     "mindroom.constants",
@@ -8122,6 +8125,7 @@ visibility = ["mindroom.cli.main"]
 [[modules]]
 path = "mindroom.cli.main"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.origins",
     "mindroom.api.auth",
     "mindroom.api.startup_probes",
@@ -8527,6 +8531,7 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_system.metadata"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.constants",
     "mindroom.file_access",
     "mindroom.shared_directories.tool_roots",
@@ -8597,7 +8602,7 @@ expose = [
 
 [[modules]]
 path = "mindroom.tool_system.declarations"
-depends_on = []
+depends_on = ["mindroom.config.tool_aliases"]
 
 [[modules]]
 path = "mindroom.tool_system.registration"
@@ -8954,6 +8959,8 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_system.tool_hooks"
 depends_on = [
+    "mindroom.ai_policy",
+    "mindroom.tool_system.declarations",
     "mindroom.egress_broker",
     "mindroom.egress_broker.env",
     "mindroom.hooks",
@@ -9187,6 +9194,8 @@ depends_on = []
 [[modules]]
 path = "mindroom.tool_system.agent_tools"
 depends_on = [
+    "mindroom.ai_policy",
+    "mindroom.tool_system.declarations",
     "mindroom.runtime_env_policy",
     "mindroom.tool_system.placement",
     "mindroom.config.models",
@@ -9634,6 +9643,8 @@ visibility = ["mindroom.bot"]
 [[modules]]
 path = "mindroom.voice.readiness"
 depends_on = [
+    "mindroom.ai_policy",
+    "mindroom.voice.handler",
     "mindroom.constants",
     "mindroom.inbound_turn_normalizer",
     "mindroom.matrix.media",
@@ -9680,6 +9691,9 @@ visibility = [
 [[modules]]
 path = "mindroom.voice.ingress"
 depends_on = [
+    "mindroom.ai_policy",
+    "mindroom.delivery_gateway",
+    "mindroom.matrix.guarded_rooms",
     "mindroom.constants",
     "mindroom.dispatch_callback_outcome",
     "mindroom.dispatch_recovery_context",
@@ -10710,6 +10724,7 @@ exclusive = true
 [[interfaces]]
 expose = [
     "ApprovalAlias",
+    "BUILTIN_AI_SERVICE_TOOLS",
     "ConfigField",
     "MATRIX_ROOM_RUNTIME_TOOL_NAMES",
     "SetupType",
@@ -10723,6 +10738,7 @@ expose = [
     "ToolStatus",
     "ToolValidationInfo",
     "bool_config_field",
+    "is_ai_service_tool",
     "is_matrix_room_runtime_function",
     "unconfined_by_file_access",
 ]
@@ -15411,6 +15427,7 @@ depends_on = ["mindroom.bounded_bytes"]
 [[modules]]
 path = "mindroom.api.dictation"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.api.app_state",
     "mindroom.api.auth",
     "mindroom.api.bounded_form",
@@ -15430,6 +15447,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.call_transcripts"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.agent_loop.helper",
     "mindroom.api.app_state",
     "mindroom.api.bounded_form",
@@ -18208,6 +18226,7 @@ depends_on = ["mindroom.automations.registry", "mindroom.automations.steps", "mi
 [[modules]]
 path = "mindroom.avatar_generation"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.cli.config",
     "mindroom.config.runtime",
     "mindroom.constants",

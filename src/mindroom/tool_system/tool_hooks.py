@@ -18,6 +18,7 @@ from functools import reduce
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
+from mindroom.ai_policy import require_tool_allowed
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.egress_broker.env import egress_broker_enabled
 from mindroom.hooks import (
@@ -49,9 +50,10 @@ from mindroom.timing import elapsed_ms_since, emit_timing_event
 from mindroom.tool_jobs.control import job_checkpoint
 from mindroom.tool_jobs.execution_authority import check_current_execution_authority
 from mindroom.tool_system.call_record import tool_call_recorder
+from mindroom.tool_system.declarations import is_ai_service_tool
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.progress import tool_progress_through
-from mindroom.tool_system.runtime_context import current_execution_identity, get_tool_runtime_context
+from mindroom.tool_system.runtime_context import current_execution_identity, current_plugins, get_tool_runtime_context
 from mindroom.tool_system.tool_calls import ToolCallTiming, record_tool_failure, record_tool_success
 from mindroom.tool_system.tool_environment import (
     ToolEnvironment,
@@ -649,6 +651,16 @@ async def _execute_bridge(  # noqa: C901, PLR0915
         runtime_paths=runtime_paths,
         origin=origin,
     )
+    # Tool factories stay pinned to the turn, but policy can be tightened mid-turn.
+    runtime_context = get_tool_runtime_context()
+    policy = (runtime_context.current_config if runtime_context is not None else resolved_context.config).ai_policy
+    if registered_toolkit is not None and policy is not None:
+        tools = current_plugins(resolved_context.config, resolved_context.runtime_paths).tools
+        require_tool_allowed(
+            policy,
+            registered_toolkit,
+            is_ai_service=is_ai_service_tool(registered_toolkit, tools.get(registered_toolkit)),
+        )
     hook_registry = resolved_context.hooks.registry
     has_before_hooks = hook_registry.has_hooks(EVENT_TOOL_BEFORE_CALL)
     has_after_hooks = hook_registry.has_hooks(EVENT_TOOL_AFTER_CALL)
