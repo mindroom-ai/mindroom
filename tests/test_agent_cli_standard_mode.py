@@ -433,30 +433,66 @@ def test_cli_shell_agent_needs_a_matrix_response_turn_and_the_running_api(
     assert (STANDARD_CLI_NOTE in agent.prompt.instructions) is eligible
 
 
-def test_a_subagent_gets_no_cli_of_its_own_or_its_callers(tmp_path: Path) -> None:
-    """A standard subagent's shell runs as a plain shell, never inside its caller's CLI window or grant."""
-    runtime = _helper_runtime(tmp_path, registry=SimpleNamespace())
-    set_api_server_address("127.0.0.1", 8765)
-    try:
-        agent = agents.create_agent(
-            "helper",
-            runtime.config,
-            runtime.runtime_paths,
-            runtime.execution_identity,
-            agent_cli_in_shell=True,
-            delegation_depth=1,
-            knowledge=None,
-            model=turn_model(runtime.config, runtime.runtime_paths, "helper"),
-            plugins=config_plugins(runtime.config, runtime.runtime_paths),
-        )
-    finally:
-        clear_api_server_address()
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True], ids=["finished", "parent-cancelled"])
+async def test_subagent_shell_gets_its_own_cli_and_closes_with_its_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+    *,
+    cancel: bool,
+) -> None:
+    """The child calls a tool under its own grant, which cannot outlive the parent."""
+    runtime = _helper_runtime(tmp_path, running_api)
+    runtime = replace(runtime, orchestrator=SimpleNamespace(agent_cli_registry=running_api, budgets=None))
+    runtime.config.agents["helper"].delegate_to = ["code"]
+    runtime.config.agents["code"] = AgentConfig(display_name="Code", tools=["shell", "calculator"])
+    with_responder_access(runtime.config, "code", users=[runtime.requester_id])
+    persist_entity_accounts(runtime.config, runtime.runtime_paths)
+    running, stopped = asyncio.Event(), asyncio.Event()
 
-    assert not agent.surface.cli_shell
-    assert STANDARD_CLI_NOTE not in agent.prompt.instructions
-    shell = next(toolkit for toolkit in agent.spec.toolkits if toolkit.name == "shell_tools")
-    run = next(function for function in shell.functions if function.name == "run_shell_command").entrypoint
-    assert run.__code__.co_name != "windowed"
+    async def lookup() -> str:
+        lifetime = current_cli_lifetime()
+        assert lifetime is not None
+        assert lifetime.owner is not None
+        assert lifetime.owner.owner.execution_identity.agent_name == "code"
+        assert {owner.owner.execution_identity.agent_name for owner in running_api._owners} == {"helper", "code"}
+        running.set()
+        try:
+            if cancel:
+                await asyncio.Event().wait()
+            return "from the child"
+        finally:
+            stopped.set()
+
+    original = toolkit_builder.get_tool_by_name
+
+    def build(name: str, *args: object, **kwargs: object) -> object:
+        if name != "calculator":
+            return original(name, *args, **kwargs)
+        return Toolkit(name="calculator", tools=[lookup])
+
+    monkeypatch.setattr(toolkit_builder, "get_tool_by_name", build)
+    command = _call_and_wait("00000000-0000-4000-8000-000000000020", "calculator", "lookup", {})
+    child = ScriptedProvider(steps=[[("run_shell_command", {"args": command})], "child done"])
+    parent = ScriptedProvider(steps=[[("run_subagent", {"agent_name": "code", "task": "work"})], "parent done"])
+    ScriptedAgents({"helper": parent, "code": child}).install(monkeypatch)
+
+    async with asyncio.timeout(20):
+        if cancel:
+            task = asyncio.create_task(_respond(runtime))
+            try:
+                await running.wait()
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        else:
+            assert "parent done" in await _respond(runtime)
+            assert "from the child" in _tool_output(child)
+    assert STANDARD_CLI_NOTE in str(child.requests[0].messages)
+    assert stopped.is_set()
+    assert not running_api._owners
 
 
 @pytest.mark.asyncio

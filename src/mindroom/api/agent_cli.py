@@ -84,7 +84,10 @@ async def submit_operation(request: Request) -> Response:
     body = await _bounded_body(request)
     try:
         operation = parse_operation(read_json(body))
-        return _response(await owner.operation(operation, window=request.headers.get(AGENT_CLI_WINDOW_HEADER)))
+        result = await owner.operation(operation, window=request.headers.get(AGENT_CLI_WINDOW_HEADER))
+        if operation.operation == "tools.call" and operation.wait:
+            return _waited_response(request, result)
+        return _response(result)
     except CliAuthenticationError:
         raise HTTPException(status_code=401, detail="Agent CLI authority is unavailable") from None
     except (CliCallConflictError, CliBashWindowRequiredError) as exc:

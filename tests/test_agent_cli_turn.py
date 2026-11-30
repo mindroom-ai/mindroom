@@ -11,13 +11,16 @@ import subprocess
 import time
 from contextvars import ContextVar
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Never
 from uuid import uuid4
 
+import httpx
 import pytest
+from fastapi import FastAPI
 
 from mindroom.agent_cli import turn
-from mindroom.agent_cli.json_io import canonical_json
+from mindroom.agent_cli.json_io import MAX_RAW_RESULT_BYTES, canonical_json
 from mindroom.agent_cli.lifetime import current_cli_lifetime, response_cli_lifetime
 from mindroom.agent_cli.main import main as cli_main
 from mindroom.agent_cli.protocol import (
@@ -32,15 +35,20 @@ from mindroom.agent_cli.protocol import (
 from mindroom.agent_cli.session import (
     CliAuthenticationError,
     CliBashWindowRequiredError,
+    CliCallConflictError,
     CliOperationError,
     CliTurnOwner,
     TurnToolRegistry,
 )
-from mindroom.agent_cli.shell_contract import AgentCliShellEnv, current_agent_cli_shell_env
+from mindroom.agent_cli.shell_contract import (
+    AGENT_CLI_WINDOW_HEADER,
+    AgentCliShellEnv,
+    current_agent_cli_shell_env,
+)
 from mindroom.api.agent_cli import bind_agent_cli_registry, router
 from mindroom.cancellation import request_task_cancel
 from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, ToolBeforeCallContext, hook
-from mindroom.llm.media import Image
+from mindroom.llm.media import File, Image
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.store import ConversationStore
 from mindroom.tool_jobs.control import JobControl, job_control_context, job_owns_execution
@@ -59,7 +67,6 @@ from tests.test_tool_hooks import _plugin
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
-    from pathlib import Path
 
     from mindroom.agent_cli.turn import LiveTurnTools
 
@@ -2478,3 +2485,182 @@ async def test_shorthand_describe_and_nonblocking_call_do_not_wait_on_running_to
 
     assert (slow_done["status"], slow_done["outcome"]) == ("completed", "unblocked")
     assert (fast_done["status"], fast_done["outcome"]) == ("completed", "pong")
+
+
+@pytest.mark.asyncio
+async def test_tool_submission_waits_for_terminal_receipt_without_resubmitting(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(turn, "_MAX_LONG_POLL_WAITERS", 1)
+    release = asyncio.Event()
+    executions = []
+
+    async def query(block: bool) -> str:
+        executions.append(block)
+        if block:
+            await release.wait()
+        return "done"
+
+    owner = await _native_owner(tmp_path, [query], _allow)
+    registry = TurnToolRegistry()
+    registry.register(owner)
+    grant = owner.issue(now_ns=time.time_ns(), expires_at_ns=time.time_ns() + 10**12)
+    app = FastAPI()
+    app.include_router(router)
+    bind_agent_cli_registry(app, registry)
+    headers = {"Authorization": f"Bearer {grant.raw_token}", AGENT_CLI_WINDOW_HEADER: "batch"}
+    request = {"operation": "tools.call", "toolkit": "calls", "function": "query", "wait": 1}
+    try:
+        async with (
+            owner._window("batch"),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://test",
+                headers=headers,
+            ) as client,
+        ):
+            fast = {**request, "call_id": str(uuid4()), "arguments": {"block": False}}
+            response = await client.post("/api/agent-cli/operations", json=fast)
+            response.raise_for_status()
+            assert (response.json()["status"], response.json()["outcome"]) == ("completed", "done")
+
+            slow = {**request, "call_id": str(uuid4()), "arguments": {"block": True}, "wait": 0.01}
+            response = await client.post("/api/agent-cli/operations", json=slow)
+            response.raise_for_status()
+            assert response.json()["status"] == "running"
+            with pytest.raises(CliCallConflictError):
+                await owner.operation(parse_operation({**slow, "arguments": {"block": False}}), window="batch")
+            async with asyncio.TaskGroup() as group:
+                retry = group.create_task(owner.operation(parse_operation({**slow, "wait": 1}), window="batch"))
+                await asyncio.sleep(0)  # Let the second submit enter its wait before the tool settles.
+                assert not retry.done()
+                # The in-flight POST uses the one waiter, so GET returns immediately without waiting.
+                async with asyncio.timeout(0.1):
+                    assert (await owner.get_call(slow["call_id"], wait=1, window="batch"))["status"] == "running"
+                release.set()
+            assert retry.result()["status"] == "completed"
+    finally:
+        release.set()
+        await owner.close()
+    assert executions == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_raw_result_ack_releases_cap_without_forgetting_call_id(tmp_path: Path) -> None:
+    executions = 0
+
+    async def export() -> str:
+        nonlocal executions
+        executions += 1
+        return "x" * (MAX_RAW_RESULT_BYTES - 2)  # Including the surrounding quotes, exactly 8 MiB.
+
+    owner = await _native_owner(tmp_path, [export], _allow)
+
+    def operation() -> ToolCallOperation:
+        return ToolCallOperation(
+            operation="tools.call",
+            call_id=uuid4(),
+            toolkit="calls",
+            function="export",
+            raw_result=True,
+        )
+
+    async def submit(call: ToolCallOperation, window: str) -> dict[str, object]:
+        await owner.operation(call, window=window)
+        return await owner.get_call(str(call.call_id), wait=SETTLE_TIMEOUT_SECONDS, window=window)
+
+    try:
+        async with owner._window("first"), owner._window("second"):
+            first = operation()
+            receipt = await submit(first, "first")
+            for _ in range(3):
+                assert (await submit(operation(), "first"))["result_ref"] is True
+            assert "live turn limit" in str((await submit(operation(), "second"))["outcome"])
+
+            call_id = str(first.call_id)
+            payload = owner.get_call_result(call_id, window="first")
+            assert len(payload) == MAX_RAW_RESULT_BYTES
+            assert owner.get_call_result(call_id, window="first") == payload
+            ack = parse_operation({"operation": "calls.result.ack", "call_id": call_id})
+            with pytest.raises(CliAuthenticationError):
+                await owner.operation(ack, window="second")
+            assert await owner.operation(ack, window="first") == await owner.operation(ack, window="first")
+            with pytest.raises(CliAuthenticationError):
+                owner.get_call_result(call_id, window="first")
+            assert await owner.operation(first, window="first") == receipt
+            assert (await submit(operation(), "second"))["result_ref"] is True
+            assert "live turn limit" in str((await submit(operation(), "second"))["outcome"])
+            assert executions == 7
+    finally:
+        await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_search_keeps_the_largest_ranked_prefix_within_16_kib(tmp_path: Path, monkeypatch) -> None:
+    owner = await _native_owner(tmp_path, [], _allow)
+    items = [{"toolkit": "data", "function": str(index), "description": "match ✓\t" * 140} for index in range(100)]
+    monkeypatch.setattr(owner.catalog, "metadata", lambda: items)
+    operation = ToolSearchOperation(operation="tools.search", query="match", limit=100)
+    try:
+        result = await owner.operation(operation, window=None)
+        assert result["truncated"] is True
+        selected = result["items"]
+        assert 0 < len(selected) < len(items)
+        assert selected == items[: len(selected)]
+        assert len(canonical_json(result).encode()) <= 16 * 1024
+        assert len(canonical_json({**result, "items": items[: len(selected) + 1]}).encode()) > 16 * 1024
+        assert await owner.operation(operation.model_copy(update={"limit": 1}), window=None) == {"items": items[:1]}
+    finally:
+        await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_deferred_media_only_emits_selected_attachments_in_the_owning_window(tmp_path: Path) -> None:
+    image = Image(content=b"inspect but do not emit", mime_type="image/png")
+    source = tmp_path / "report.txt"
+    source.write_text("report")
+    file = File(filepath=str(source), filename="report.txt")
+
+    async def produce() -> ToolValue:
+        return ToolValue(content="report found", images=(image,), files=(file,))
+
+    owner = await _native_owner(tmp_path, [produce], _allow)
+
+    async def command() -> str:
+        window = cli_window()
+        payload = {
+            "operation": "tools.call",
+            "call_id": str(uuid4()),
+            "toolkit": "calls",
+            "function": "produce",
+            "raw_result": True,
+            "defer_media": True,
+            "wait": 1,
+        }
+        receipt = await owner.operation(parse_operation(payload), window=window)
+        assert receipt["status"] == "completed"
+        assert receipt["outcome"] == {"content": "report found", "attachments": receipt["attachments"]}
+        skipped, selected = [reference["attachment_id"] for reference in receipt["attachments"]]
+        with pytest.raises(CliCallConflictError):
+            await owner.operation(parse_operation({**payload, "defer_media": False}), window=window)
+        assert selected in owner.catalog.runtime_context.runtime_attachment_ids
+        source.unlink()  # Promotion reads the registered copy, not the shell's original file.
+        emit = parse_operation({"operation": "media.emit", "attachment_ids": [selected]})
+        async with owner._window("sibling"):
+            with pytest.raises(CliOperationError):
+                await owner.operation(emit, window="sibling")
+        invalid = parse_operation({"operation": "media.emit", "attachment_ids": [skipped, "att_unknown"]})
+        with pytest.raises(CliOperationError):
+            await owner.operation(invalid, window=window)
+        assert await owner.operation(emit, window=window) == await owner.operation(emit, window=window)
+        return "shell done"
+
+    try:
+        result = await owner.run_native_shell(command)
+    finally:
+        await owner.close()
+    assert isinstance(result, ToolValue)
+    assert result.content == "shell done"
+    (promoted,) = result.files
+    assert promoted.filename == file.filename
+    assert promoted.filepath is not None
+    assert Path(promoted.filepath).read_text() == "report"
+    assert not result.images

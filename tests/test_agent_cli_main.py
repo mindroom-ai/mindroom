@@ -7,14 +7,14 @@ import json
 import linecache
 import subprocess
 import sys
-import urllib.request
 from email.message import Message
+from http import HTTPStatus
 from io import BytesIO, StringIO, TextIOWrapper
 from urllib.error import HTTPError
 
 import pytest
 
-from mindroom.agent_cli.client import AgentCliUnavailableError
+from mindroom.agent_cli.client import AgentCliClient, AgentCliUnavailableError
 from mindroom.agent_cli.main import main, parse_arguments, read_call_arguments
 from mindroom.script_runs.launch_contract import RUN_ID_ENV, digest_arguments
 from mindroom.script_runs.transport import ScriptGatewayTransport
@@ -726,34 +726,39 @@ def _unreachable_worker_client(
     url = "http://primary:8765"
     lines = [json.dumps(frame).encode() + b"\n" for frame in command_frames(b"shard ok\n")]
 
-    class Broken(BytesIO):
+    class Response(BytesIO):
+        status = HTTPStatus.OK
+        length = None
+
+        def isclosed(self) -> bool:
+            return self.closed
+
+    class Broken(Response):
         def readline(self, size: int | None = -1) -> bytes:
             line = super().readline(size)
             if not line:
                 raise TimeoutError
             return line
 
-    def open_request(_opener, request: urllib.request.Request, *, timeout: float) -> BytesIO:
-        if request.full_url.endswith("/stdin"):
-            return BytesIO(b'{"open":false}')
-        if request.get_method() == "POST":
-            assert request.data is not None
-            submissions.append(json.loads(request.data))
+    def exchange(_client, _connection, route: str, data: bytes | None, *, timeout: float, reused: bool) -> Response:
+        assert not reused
+        if data is not None:
+            submissions.append(json.loads(data))
             if fail_submission:
                 raise TimeoutError
-            return BytesIO(b'{"status":"running"}')
-        assert request.full_url == f"{url}/api/agent-cli/calls/{submissions[0]['call_id']}/stream"
+            return Response(b'{"status":"running"}')
+        assert route == f"/api/agent-cli/calls/{submissions[0]['call_id']}/stream"
         reads.append(clock.now)
         if failed_reads is None or len(reads) <= failed_reads:
             clock.sleep(min(failed_read_seconds, timeout))
             if frames_before_failure:
                 return Broken(b"".join(lines[:frames_before_failure]))
             raise TimeoutError
-        return BytesIO(b"".join(lines))
+        return Response(b"".join(lines))
 
     monkeypatch.setenv("MINDROOM_AGENT_CLI_URL", url)
     monkeypatch.setenv("MINDROOM_AGENT_CLI_TOKEN", "private-capability")
-    monkeypatch.setattr(urllib.request.OpenerDirector, "open", open_request)
+    monkeypatch.setattr(AgentCliClient, "_exchange", exchange)
     monkeypatch.setattr("mindroom.agent_cli.main.time", clock)
     return clock, reads, submissions
 

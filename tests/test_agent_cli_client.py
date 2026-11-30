@@ -278,3 +278,91 @@ def test_unreachable_api_names_the_address_but_not_the_grant(monkeypatch: pytest
         AgentCliClient().operation(payload)
     assert url in str(error.value)
     assert "private-capability" not in str(error.value)
+
+
+def test_operations_reuse_http_and_reconnect_with_the_same_call_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen.append((self.client_address, payload))
+            body = b'{"status":"completed","outcome":5}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            # The server may time out a keep-alive socket after responding, without a Connection: close header.
+            self.close_connection = len(seen) == 2
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002 - stdlib override
+            del format, args
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        monkeypatch.setenv("MINDROOM_AGENT_CLI_URL", f"http://127.0.0.1:{server.server_port}")
+        monkeypatch.setenv("MINDROOM_AGENT_CLI_TOKEN", "private-capability")
+        client = AgentCliClient()
+        template = {"operation": "tools.call", "toolkit": "a", "function": "b", "wait": 1}
+        payloads = [template | {"call_id": str(uuid4())} for _ in range(3)]
+        try:
+            assert [client.operation(payload)["outcome"] for payload in payloads] == [5, 5, 5]
+        finally:
+            server.shutdown()
+            thread.join()
+    assert [payload for _, payload in seen] == payloads
+    assert seen[0][0] == seen[1][0] != seen[2][0]
+
+
+@pytest.mark.parametrize(
+    ("body", "length", "error"),
+    [(b'{"content":', None, ValueError), (b"1", 2, AgentCliUnavailableError), (b'{"content":"read"}', None, None)],
+    ids=["invalid-json", "truncated-number", "valid-result"],
+)
+def test_client_acks_only_after_decoding_even_if_ack_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    body: bytes,
+    length: int | None,
+    error: type[Exception] | None,
+) -> None:
+    call_id = str(uuid4())
+    acks = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            assert self.path == f"/api/agent-cli/calls/{call_id}/result"
+            self.send_response(200)
+            if length is not None:
+                self.send_header("Content-Length", str(length))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            acks.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            self.send_response(503)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002 - stdlib override
+            del format, args
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        monkeypatch.setenv("MINDROOM_AGENT_CLI_URL", f"http://127.0.0.1:{server.server_port}")
+        monkeypatch.setenv("MINDROOM_AGENT_CLI_TOKEN", "private-capability")
+        client = AgentCliClient()
+        try:
+            if error is None:
+                assert client.call_result(call_id) == {"content": "read"}
+            else:
+                with pytest.raises(error, match=r"strict JSON|outcome is unknown"):
+                    client.call_result(call_id)
+        finally:
+            server.shutdown()
+            thread.join()
+    assert acks == (
+        [("/api/agent-cli/operations", {"operation": "calls.result.ack", "call_id": call_id})] if error is None else []
+    )
