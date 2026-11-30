@@ -72,7 +72,7 @@ logger = get_logger(__name__)
 _DEFAULT_SWEEP = IdleCompactionConfig()
 
 
-class _IdleCompactionDisabled(RuntimeError):
+class _IdleCompactionDisabledError(RuntimeError):
     """The latest config no longer permits idle compaction for this scope."""
 
 
@@ -159,7 +159,7 @@ class _IdleCompactionWorker:
             name = scope.entity_name
             if name in entities and config.resolve_scope(name).history_settings.idle_compaction_enabled:
                 return config
-        raise _IdleCompactionDisabled
+        raise _IdleCompactionDisabledError
 
     def _enumerate_scopes(self, config: Config) -> list[_CompactionScope]:
         enabled = _enabled_entities(config)
@@ -224,7 +224,7 @@ class _IdleCompactionWorker:
                     limit -= spent
                     if limit <= 0:
                         break
-            except _IdleCompactionDisabled:
+            except _IdleCompactionDisabledError:
                 continue
             except Exception:
                 logger.exception("Idle compaction scope sweep failed", entity=scope.entity_name, scope=scope.state_key)
@@ -329,15 +329,17 @@ class _IdleCompactionWorker:
                 failed = True
             else:
                 log.info("Idle compaction completed", runs_before=result.runs_before)
-        except _IdleCompactionDisabled:
+        except _IdleCompactionDisabledError:
             raise
         except ConversationChangedError:
             log.info("Idle compaction aborted because conversation became active or history changed")
             failed = True
-        except SummaryBudgetExceededError as exc:
-            log.warning("Idle compaction stopped because the summary exceeded its budget", reason=str(exc))
-        except ModelSafeguardRefusal:
-            log.warning("Idle compaction refused by model safeguards")
+        except (SummaryBudgetExceededError, ModelSafeguardRefusal) as exc:
+            log.warning(
+                "Idle compaction cannot summarize this snapshot",
+                error_type=type(exc).__name__,
+                reason=str(exc),
+            )
         except Exception:
             log.warning("Idle compaction failed", exc_info=True)
             failed = True
@@ -408,7 +410,7 @@ class _IdleCompactionWorker:
         history = config.resolve_scope(scope.entity_name).history_settings
         idle = history.compaction_config.idle
         if idle is None or not history.idle_compaction_enabled:
-            raise _IdleCompactionDisabled
+            raise _IdleCompactionDisabledError
         policy = resolve_idle_prompt_cache_policy(config, turn_model.model_name)
         quiet, cache_state = assess_conversation_quietness(
             updated_at,
@@ -465,6 +467,13 @@ class _IdleCompactionWorker:
         )
         if not decision.qualifies:
             return None
+        if await self._async_busy(bot, room_id, thread_id) or self._sync_busy(
+            bot,
+            scope.entity_name,
+            room_id,
+            thread_id,
+        ):
+            raise ConversationChangedError
         target = MessageTarget.resolve(room_id, thread_id, None, room_mode=thread_id is None)
         tool_context = bot.tool_runtime_support.build_turn_context(
             target,
@@ -499,13 +508,6 @@ class _IdleCompactionWorker:
         compact: Callable[[CompactionCommitGuard], Coroutine[Any, Any, CompactionOutcome | None]],
     ) -> CompactionOutcome | None:
         room_id, thread_id = target.room_id, target.resolved_thread_id
-        if await self._async_busy(bot, room_id, thread_id) or self._sync_busy(
-            bot,
-            scope.entity_name,
-            room_id,
-            thread_id,
-        ):
-            raise ConversationChangedError
         active = asyncio.Event()
         committing = False
 
