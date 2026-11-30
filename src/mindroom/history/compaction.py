@@ -369,6 +369,7 @@ async def compact_scope_history(
             report=report,
             fork=fork,
             kind=kind,
+            max_replay_tokens=before_tokens - 1 if kind == "idle" else None,
             require_unmodified_tail=require_unmodified_tail,
             guard_commit=guard_commit,
         )
@@ -392,6 +393,7 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901
     report: Callable[[SummaryChunk, int], Coroutine[object, object, None]],
     fork: SummaryFork | None = None,
     kind: CompactionKind = "pre_reply",
+    max_replay_tokens: int | None = None,
     require_unmodified_tail: bool = False,
     guard_commit: CompactionCommitGuard | None = None,
 ) -> None:
@@ -450,6 +452,26 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901
                 max_summary_tokens=max_summary_tokens,
                 model=model,
             )
+            remaining_after = remaining[len(chunk.included_runs) :] if chunk is not None else remaining
+            if chunk is not None and remaining_after and max_replay_tokens is not None:
+                # A partial write replaces the old summary and can invalidate native checkpoints in the tail.
+                snapshot = replace(
+                    persisted_session,
+                    summary=ScopeSummary(text=chunk.summary, updated_at=datetime.now(UTC)),
+                    runs=remaining_after,
+                )
+                replay_tokens = await asyncio.to_thread(
+                    estimate_prompt_visible_history_tokens,
+                    session=snapshot,
+                    history_settings=summarizer.history_settings,
+                    model=model,
+                )
+                if replay_tokens > max_replay_tokens:
+                    msg = (
+                        f"Idle compaction would replay {replay_tokens} tokens with the remaining runs; "
+                        f"{max_replay_tokens} available."
+                    )
+                    raise SummaryBudgetExceededError(msg)
         except SummaryBudgetExceededError as error:
             if state.terminal_budget_errors:
                 if last_chunk is not None:
@@ -469,7 +491,6 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901
             )
             break
         await before_persist(chunk.included_runs)
-        remaining_after = remaining[len(chunk.included_runs) :]
         commit = _write(chunk, basis, remaining_after)
         if not remaining_after and guard_commit is None:
             commit = run_coroutine_until_complete(commit)

@@ -57,7 +57,7 @@ class _IdleCandidateDecision:
 
     idle_threshold_tokens: int
     history_tokens: int
-    max_summary_tokens: int | None
+    max_summary_tokens: int
     cache_is_warm: bool
 
 
@@ -244,7 +244,6 @@ def evaluate_idle_candidate(
     if effective is None:
         # A saved pre-flight estimate may predate the entire tool loop; reuse only its non-history share.
         effective = static_tokens + history
-    cap = summary_cap_for_runs(runs, limit, identity) if limit is not None else None
     min_gain = tier1_min_headroom(threshold)
     has_cache = model.capabilities.prompt_cache is not None
     if effective < threshold or uncompacted < min_gain:
@@ -257,6 +256,9 @@ def evaluate_idle_candidate(
             savings = max(0, history + empty_tokens - model.request_tokens(projected))
             if max(0, effective - savings) < threshold or max(0, uncompacted - savings) < min_gain:
                 return None
+    cap = history - 1
+    if limit is not None:
+        cap = min(cap, summary_cap_for_runs(runs, limit, identity))
     return _IdleCandidateDecision(threshold, history, cap, has_cache and cache_state.is_warm)
 
 
