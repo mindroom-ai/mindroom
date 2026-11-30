@@ -21,8 +21,9 @@ class ColdCacheConfig(BaseModel):
     judgment: JudgmentAlias | None = Field(
         default=None,
         description=(
-            "Judgment alias; unset inherits judgments.default. If there is no default, or judgment is disabled, "
-            "ask the cheap model itself"
+            "Judgment alias. Omit on an agent to inherit defaults.cold_cache.judgment if defined, "
+            "or judgments.default otherwise. Explicit null clears the inherited alias and uses judgments.default. "
+            "Use the agent's cheap model if no backend resolves or the alias is 'disabled'."
         ),
         json_schema_extra=dashboard_hint(reference="judgment_or_disabled", explicit_null=True),
     )

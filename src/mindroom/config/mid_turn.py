@@ -14,7 +14,11 @@ class MidTurnConfig(BaseModel):
     enabled: bool = Field(default=True, description="Whether to judge queued messages during an active response")
     judgment: JudgmentAlias | None = Field(
         default=None,
-        description="Judgment alias; unset inherits judgments.default",
+        description=(
+            "Judgment alias. Omit on an agent to inherit defaults.mid_turn.judgment if defined, "
+            "or judgments.default otherwise. Explicit null clears the inherited alias and uses judgments.default. "
+            "A configured backend is required when enabled; 'disabled' is not accepted."
+        ),
         json_schema_extra=dashboard_hint(reference="judgment", explicit_null=True),
     )
     threshold: JudgmentThreshold = Field(

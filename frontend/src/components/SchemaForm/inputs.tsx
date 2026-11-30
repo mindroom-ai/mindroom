@@ -113,17 +113,32 @@ function defaultPlaceholder(node: SchemaNode): string | undefined {
   return summary == null ? undefined : `Default: ${summary}`;
 }
 
-export function helperText(node: SchemaNode): string | undefined {
-  const summary = defaultSummary(node);
+export function inheritanceLabel(
+  source: string,
+  value: unknown,
+  nullLabel = "None",
+): string | undefined {
+  if (value === undefined || (value !== null && typeof value === "object")) {
+    return undefined;
+  }
+  const summary =
+    value === null ? nullLabel : value === "" ? '""' : displayScalar(value);
+  return `Inherit ${source} (${summary})`;
+}
+
+export function helperText(
+  node: SchemaNode,
+  unsetLabel = defaultPlaceholder(node),
+): string | undefined {
   const description = node.description?.trim();
-  if (summary == null) {
+  if (unsetLabel == null) {
     return description || undefined;
   }
   if (!description) {
-    return `Default: ${summary}`;
+    return unsetLabel;
   }
   const separator = /[.!?]$/.test(description) ? " " : ". ";
-  return `${description}${separator}Default: ${summary}`;
+  return `${description}${separator}${unsetLabel}`;
 }
 
 export function ResetButton({
@@ -301,6 +316,8 @@ export function ScalarInput({
   required,
   presence,
   references,
+  unsetLabel,
+  noneLabel = "None",
   onChange,
 }: {
   id: string;
@@ -310,6 +327,8 @@ export function ScalarInput({
   required: boolean;
   presence: Presence;
   references: ReferenceOptions;
+  unsetLabel?: string;
+  noneLabel?: string;
   onChange: (next: unknown) => void;
 }) {
   const reference = node.hint.reference;
@@ -343,9 +362,9 @@ export function ScalarInput({
       ...unsetOptions(
         required,
         value,
-        summary ? `Default (${summary})` : "Not set",
+        unsetLabel ?? (summary ? `Default (${summary})` : "Not set"),
       ),
-      ...(presence === "tri" ? [{ value: NONE_OPTION, label: "None" }] : []),
+      ...(presence === "tri" ? [{ value: NONE_OPTION, label: noneLabel }] : []),
       ...values.map((option) => ({ value: option, label: option })),
     ];
     return (
@@ -375,7 +394,11 @@ export function ScalarInput({
     !required &&
     (!node.hasDefault || node.defaultValue == null || node.defaultValue === "");
   const isNull = value === null;
-  const placeholder = isNull ? "None" : defaultPlaceholder(node);
+  const placeholder = isNull
+    ? "None"
+    : unsetLabel !== undefined && value === ""
+      ? undefined
+      : (unsetLabel ?? defaultPlaceholder(node));
   const control =
     node.kind === "number" ? (
       <NumberInput

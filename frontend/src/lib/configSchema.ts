@@ -436,6 +436,36 @@ export function getPathValue(value: unknown, path: ConfigPath): unknown {
   );
 }
 
+/** Read an agent feature field's configured default, not its effective value. */
+export function configuredFeatureParent(
+  config: unknown,
+  path: readonly (string | number)[],
+): { source: string; value: unknown } | undefined {
+  const [root, id, layer] = path;
+  if (
+    typeof id !== "string" ||
+    (!(root === "agents" && path.length === 4) &&
+      !(root === "personal_agents" && layer === "agent" && path.length === 5))
+  ) {
+    return undefined;
+  }
+  const [feature, field] = path.slice(-2);
+  // An authored feature block opts in unless it sets enabled: false.
+  if (
+    typeof field !== "string" ||
+    field === "enabled" ||
+    (feature !== "participation" &&
+      feature !== "mid_turn" &&
+      feature !== "cold_cache")
+  ) {
+    return undefined;
+  }
+  return {
+    source: `defaults.${feature}`,
+    value: getPathValue(config, ["defaults", feature, field]),
+  };
+}
+
 /** Copy an object with the value at a key path set, or removed when next is undefined. */
 export function setPathValue<T extends object>(
   value: T | null | undefined,

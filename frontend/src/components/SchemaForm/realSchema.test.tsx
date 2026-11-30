@@ -1,17 +1,21 @@
 import { useState } from "react";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Settings } from "@/components/Settings/Settings";
 import { resolveSettingsSections } from "@/components/Settings/settingsSections";
 import { useConfigSchema } from "@/hooks/useConfigSchema";
 import { useTools } from "@/hooks/useTools";
-import { setObjectKey, type JsonSchema } from "@/lib/configSchema";
+import {
+  setObjectKey,
+  setPathValue,
+  type JsonSchema,
+} from "@/lib/configSchema";
 import { useConfigStore } from "@/store/configStore";
 // Regenerated from the backend models by .github/scripts/generate_config_schema.py.
 import configSchema from "@/test/fixtures/config-schema.json";
 
-import { SchemaField } from "./SchemaField";
+import { SchemaField, SchemaFields } from "./SchemaField";
 import { SchemaSection } from "./SchemaSection";
 
 vi.mock("@/hooks/useConfigSchema", () => ({ useConfigSchema: vi.fn() }));
@@ -176,6 +180,123 @@ describe("forms rendered from the real configuration schema", () => {
     expect(
       screen.getAllByRole("spinbutton", { name: "Threshold" }),
     ).toHaveLength(3);
+  });
+
+  it.each([
+    ["participation", "ParticipationConfig"],
+    ["mid_turn", "MidTurnConfig"],
+    ["cold_cache", "ColdCacheConfig"],
+  ] as const)(
+    "shows configured defaults for an agent's %s",
+    (feature, definition) => {
+      const config = useConfigStore.getState().config!;
+      useConfigStore.setState({
+        config: {
+          ...setPathValue(config, ["defaults", feature], {
+            enabled: false,
+            judgment: "careful",
+            threshold: 0.9,
+          }),
+          judgments: {
+            careful: { provider: "typesafe" },
+            default: { provider: "llm", model: "default" },
+          },
+        },
+      });
+      const onFieldChange = vi.fn();
+      const fields = (value: unknown) => (
+        <SchemaFields
+          schema={ROOT.$defs![definition]}
+          root={ROOT}
+          value={value}
+          path={["agents", "helper", feature]}
+          onFieldChange={onFieldChange}
+        />
+      );
+      const override =
+        feature === "cold_cache" ? {} : { instructions: "Only when needed" };
+      const { rerender } = render(fields(override));
+      const judgment = screen.getByRole("combobox", { name: "Judgment" });
+      const threshold = screen.getByRole("spinbutton", { name: "Threshold" });
+      const inheritThreshold = `Inherit defaults.${feature} (0.9)`;
+      expect(judgment).toHaveDisplayValue(
+        `Inherit defaults.${feature} (careful)`,
+      );
+      expect(threshold).toHaveValue(null);
+      expect(threshold).toHaveAttribute("placeholder", inheritThreshold);
+      expect(
+        screen.getByText((text) => text.endsWith(inheritThreshold)),
+      ).toBeInTheDocument();
+      const enabled = screen.getByRole("checkbox", { name: "Enabled" });
+      expect(enabled).toBeChecked();
+      expect(onFieldChange).not.toHaveBeenCalled();
+
+      const none = within(judgment).getByRole<HTMLOptionElement>("option", {
+        name: "None (use judgments.default)",
+      });
+      fireEvent.change(judgment, { target: { value: none.value } });
+      expect(onFieldChange).toHaveBeenLastCalledWith("judgment", null);
+      rerender(fields({ ...override, judgment: null }));
+      expect(judgment).toHaveDisplayValue("None (use judgments.default)");
+      fireEvent.click(screen.getByRole("button", { name: "Reset Judgment" }));
+      expect(onFieldChange).toHaveBeenLastCalledWith("judgment", undefined);
+
+      rerender(fields({ ...override, enabled: false }));
+      expect(enabled).not.toBeChecked();
+    },
+  );
+
+  it("shows configured defaults for a personal agent template", () => {
+    const defaults = {
+      markdown: true,
+      participation: {
+        enabled: true,
+        judgment: "fast",
+        instructions: "Guidance",
+        threshold: 0.9,
+      },
+    };
+    const config = useConfigStore.getState().config!;
+    useConfigStore.setState({
+      config: {
+        ...config,
+        defaults,
+        judgments: { ...config.judgments, default: { provider: "typesafe" } },
+      },
+    });
+    render(
+      <SchemaFields
+        schema={ROOT.$defs!.ParticipationConfig}
+        root={ROOT}
+        value={{}}
+        path={["personal_agents", "helper", "agent", "participation"]}
+        onFieldChange={vi.fn()}
+      />,
+    );
+    const judgment = screen.getByRole("combobox", { name: "Judgment" });
+    expect(judgment).toHaveDisplayValue(
+      "Inherit defaults.participation (fast)",
+    );
+    expect(
+      screen.getByRole("textbox", { name: "Instructions" }),
+    ).toHaveAttribute(
+      "placeholder",
+      "Inherit defaults.participation (Guidance)",
+    );
+    expect(
+      screen.getByRole("spinbutton", { name: "Threshold" }),
+    ).toHaveAttribute("placeholder", "Inherit defaults.participation (0.9)");
+
+    act(() =>
+      useConfigStore.setState((state) => ({
+        config: setPathValue(
+          state.config,
+          ["defaults", "participation", "judgment"],
+          undefined,
+        ),
+      })),
+    );
+    expect(judgment).toHaveDisplayValue("Default (judgments.default)");
   });
 
   it("leaves Agent Keys settings out, so nothing of the broker shows while it is off", () => {
