@@ -64,6 +64,7 @@ logger = get_logger(__name__)
 
 _MAX_DISPATCH_TEXT_CHARS = 8_000
 _MAX_DISPATCH_DATA_CHARS = 8_000
+_UNVERIFIED_LOCK_REASON = "Could not verify reactive trigger room model lock state"
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,7 +92,7 @@ async def refresh_reactive_content_policy(
     )
     for room_id, ok in zip(rooms, verified, strict=True):
         if not ok:
-            return RoomModelPolicy(room_id, (), "Could not verify reactive trigger room model lock state")
+            return RoomModelPolicy(room_id, (), _UNVERIFIED_LOCK_REASON)
     return resolve_origin_rooms_policy(config, runtime_paths, rooms)
 
 
@@ -644,7 +645,11 @@ async def _check_dispatch_preconditions(
 
     policy = await refresh_reactive_content_policy(config, runtime_paths, foreign_rooms, client_for_room)
     if policy is not None:
+        if policy.fail_closed_reason == _UNVERIFIED_LOCK_REASON:
+            return DispatchResult(status="retry", reason="room_model_lock_unverified")
         target_policy = await refresh_reactive_content_policy(config, runtime_paths, (target_room_id,), client_for_room)
+        if target_policy is not None and target_policy.fail_closed_reason == _UNVERIFIED_LOCK_REASON:
+            return DispatchResult(status="retry", reason="room_model_lock_unverified")
         if not policy_is_subset_of(target_policy, policy):
             logger.warning(
                 "reactive_trigger_room_model_lock_blocked_dispatch",

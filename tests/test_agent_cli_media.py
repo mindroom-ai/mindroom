@@ -14,7 +14,7 @@ import pytest
 from mindroom.agent_cli import turn
 from mindroom.agent_cli.bash import minimal_bash_toolkit
 from mindroom.agent_cli.events import stream_cli_events
-from mindroom.agent_cli.json_io import MAX_ENVELOPE_BYTES, canonical_json
+from mindroom.agent_cli.json_io import MAX_ENVELOPE_BYTES, canonical_json, read_json
 from mindroom.agent_cli.lifetime import response_cli_lifetime
 from mindroom.agent_cli.protocol import ContextReadOperation, ToolCallOperation, ToolDescribeOperation
 from mindroom.agent_cli.session import CliTurnOwner
@@ -24,15 +24,22 @@ from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import AgentSpec
 from mindroom.ai import _process_stream_events, _StreamingAttemptState
 from mindroom.attachments.media import resolve_scoped_attachments
+from mindroom.attachments.storage import register_bytes_attachment
+from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.history.types import HistoryScope
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.media import Audio, File, Image
 from mindroom.llm.messages import Message
 from mindroom.response_turn import collect_streamed_response_content
+from mindroom.room_model_policy import RoomModelPolicy, room_model_policy_scope
 from mindroom.session_storage.agent_storage import create_state_storage
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool
 from mindroom.tool_system.events import CollectedStreamPresentation, deserialize_tool_trace, serialize_tool_trace
-from mindroom.tool_system.output_files import ToolOutputFilePolicy
+from mindroom.tool_system.output_files import (
+    LOCKED_ROOM_OUTPUT_PATH_ERROR,
+    ToolOutputFilePolicy,
+    write_bytes_to_output_path,
+)
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit
@@ -42,12 +49,12 @@ from tests.minimal_agent_fixtures import cli_window
 from tests.test_agent_tool_calls import _catalog, _toolkit
 
 
-async def _run(tmp_path, result, *, policy=None):  # noqa: C901
+async def _run(tmp_path, result, *, policy=None, attachment_ids=()):  # noqa: C901
 
     hooks = []
 
     async def produce() -> ToolValue:
-        return result
+        return await result() if callable(result) else result
 
     async def hook(call, call_next):
         hooks.append((call.function.name, "before"))
@@ -78,7 +85,11 @@ async def _run(tmp_path, result, *, policy=None):  # noqa: C901
         [_toolkit("shell", run_shell_command), _toolkit("media", produce)],
         middleware=(hook,),
     )
-    catalog.authority = replace(catalog.runtime_context, storage_path=tmp_path / "storage")
+    catalog.authority = replace(
+        catalog.runtime_context,
+        storage_path=tmp_path / "storage",
+        attachment_ids=attachment_ids,
+    )
     catalog.store = create_state_storage("helper", tmp_path, HistoryScope(kind="agent", scope_id="helper"))
     receipts = []
 
@@ -200,6 +211,67 @@ async def test_real_bash_carries_media_and_scoped_attachment_references(tmp_path
         ]
         assert [message.tool_call_id for message in messages if message.role == "tool"] == ["outer"]
         assert all(tool["function"]["name"] == "bash" for message in messages for tool in message.tool_calls or [])
+    finally:
+        await owner.close()
+
+
+def test_locked_byte_output_cannot_write_to_the_workspace(tmp_path) -> None:
+    with room_model_policy_scope(RoomModelPolicy("!room:test", ("local",))):
+        written = write_bytes_to_output_path(ToolOutputFilePolicy(tmp_path), "output.bin", b"private")
+    assert written == LOCKED_ROOM_OUTPUT_PATH_ERROR
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.asyncio
+async def test_locked_cli_can_view_an_attachment_without_workspace_files(tmp_path) -> None:
+    attachment_id = "att_0123456789abcdef"
+    payload = b"audio"
+    record = register_bytes_attachment(
+        tmp_path / "storage",
+        payload,
+        kind="audio",
+        attachment_id=attachment_id,
+        filename="voice.wav",
+        mime_type="audio/wav",
+        room_id="!room:test",
+        thread_id="$thread",
+        sender="@alice:test",
+    )
+    assert record is not None
+
+    async def view():
+        return await AttachmentTools().attachment(action="get", attachment_id=attachment_id, view=True)
+
+    with room_model_policy_scope(RoomModelPolicy("!room:test", ("local",))):
+        owner, messages, receipt = await _run(tmp_path, view, attachment_ids=(attachment_id,))
+    try:
+        assert receipt["status"] == "completed"
+        assert any(message.audio and message.audio[0].content == payload for message in messages)
+        [reference] = receipt["attachments"]
+        [retained] = resolve_scoped_attachments(
+            tmp_path / "storage",
+            [reference["attachment_id"]],
+            room_id="!room:test",
+            thread_id="$thread",
+        )
+        assert retained.local_path.read_bytes() == payload
+        assert not list((tmp_path / "workspace").iterdir())
+    finally:
+        await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_locked_cli_large_text_fits_the_wire_envelope(tmp_path) -> None:
+    with room_model_policy_scope(RoomModelPolicy("!room:test", ("local",))):
+        owner, _messages, receipt = await _run(tmp_path, ToolValue(content="a" * 70_000))
+    try:
+        assert receipt["status"] == "completed"
+        assert read_json(canonical_json(receipt)) == receipt
+        outcome = receipt["outcome"]
+        assert isinstance(outcome, str)
+        assert outcome.startswith("aaaa")
+        assert outcome.endswith("... (truncated)")
+        assert not list((tmp_path / "workspace").iterdir())
     finally:
         await owner.close()
 

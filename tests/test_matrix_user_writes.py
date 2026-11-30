@@ -723,6 +723,13 @@ async def test_locked_turn_checks_owner_dm_on_cold_cache(
     if locked_destination:
         assert result == ok_result("send", room_id=dm, event_id="$dm")
         assert [content["body"] for content in _sent(homeserver, dm)] == ["Private text"]
+
+        homeserver.answers[lock_path] = {}
+        with room_model_policy_scope(RoomModelPolicy(ROOM, ("local",))):
+            second = await _write(config, paths, homeserver, action="send", user_id=BOB, message="Do not send")
+        assert second == error_result("send", "Room model lock denies writing to the target room.")
+        assert len(homeserver.requests_to(lock_path)) == 2
+        assert [content["body"] for content in _sent(homeserver, dm)] == ["Private text"]
     else:
         assert result == error_result("send", "Room model lock denies writing to the target room.")
         assert not _changes(homeserver)

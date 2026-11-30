@@ -783,8 +783,17 @@ async def test_trigger_triage_checks_watched_rooms_live_policy(
 
 
 @pytest.mark.asyncio
-async def test_trigger_delivery_skips_unlocked_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A matched firing may not post private source text into a less restricted room."""
+@pytest.mark.parametrize(
+    "unverified_side",
+    [None, "source", "target"],
+    ids=["incompatible-lock", "source-timeout", "target-timeout"],
+)
+async def test_one_shot_trigger_requires_a_verified_compatible_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unverified_side: str | None,
+) -> None:
+    """A transient Matrix failure leaves this one-shot firing retryable, not terminally skipped."""
     config = _trigger_config(tmp_path)
     for access in ("source", "target"):
         monkeypatch.setattr(
@@ -795,17 +804,22 @@ async def test_trigger_delivery_skips_unlocked_target(tmp_path: Path, monkeypatc
     monkeypatch.setattr("mindroom.reactive_triggers.dispatch.send_matrix_message", send)
     state = RoomStateHomeserver()
     state.events[STATE] = {"value": ["cheap"]}
+    destination = RoomStateHomeserver()
+    destination.events[STATE] = {"value": ["default"]}
+    source, target = state.client(), destination.client()
+    if unverified_side is not None:
+        (source if unverified_side == "source" else target).room_get_state_event.side_effect = TimeoutError
     result = await dispatch_reactive_trigger(
-        rule=_rule(),
+        rule=_rule().model_copy(update={"once": True}),
         firing=_firing(),
         triage_reason=None,
         store=Mock(),
-        source_bot=_bot(client=state.client()),
-        target_bot=_bot(client=RoomStateHomeserver().client()),
+        source_bot=_bot(client=source),
+        target_bot=_bot(client=target),
         config=config,
         runtime_paths=runtime_paths_for(config),
         memberships=Mock(),
     )
-    assert result.status == "skipped"
-    assert result.reason == "room_model_lock"
+    expected = ("retry", "room_model_lock_unverified") if unverified_side else ("skipped", "room_model_lock")
+    assert (result.status, result.reason) == expected
     send.assert_not_awaited()

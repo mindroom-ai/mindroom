@@ -336,13 +336,14 @@ class _ListedRoom:
     name: str | None
     # Its unread counts or its invitation; None for a room with neither.
     status: str | None
+    unnamed_label: str = "(no name)"
 
     def order(self) -> tuple[int, bool, str, str]:
         """Order by group, then by name, rooms without one last."""
         return self.group, self.name is None, (self.name or "").casefold(), self.room_id
 
     def line(self) -> str:
-        return _line(self.room_id, self.name or "(no name)", self.status)
+        return _line(self.room_id, self.name or self.unnamed_label, self.status)
 
 
 def _rooms_filter() -> dict[str, object]:
@@ -386,17 +387,21 @@ def _joined_room(room_id: str, room: dict[str, Any], partners: dict[str, str]) -
     )
 
 
-def _invited_room(room_id: str, room: dict[str, Any], person: str) -> _ListedRoom:
+def _invited_room(room_id: str, room: dict[str, Any], person: str, *, show_name: bool) -> _ListedRoom:
     """Read an invitation from the room's stripped state, which holds the person's invitation itself."""
     events = _events(room.get("invite_state"))
     invitation = _state_event(events, "m.room.member", person)
     inviter = invitation.get("sender") if isinstance(invitation.get("sender"), str) else None
-    direct = _content(invitation).get("is_direct") is True
+    name = None
+    if show_name:
+        direct = _content(invitation).get("is_direct") is True
+        name = _name(_content(_state_event(events, "m.room.name")).get("name")) or (inviter if direct else None)
     return _ListedRoom(
         group=_INVITED,
         room_id=room_id,
-        name=_name(_content(_state_event(events, "m.room.name")).get("name")) or (inviter if direct else None),
-        status=f"invited by {inviter}" if inviter else "invited",
+        name=name,
+        status=f"invited by {inviter}" if inviter else "invited" if show_name else None,
+        unnamed_label="(no name)" if show_name else "pending invitation",
     )
 
 
@@ -446,20 +451,18 @@ async def read_rooms(
         raise MatrixRequestError(_TOO_MANY_ROOMS) from None
     partners = _direct_partners(_account_data(sync.get("account_data"), "m.direct"))
     rooms = _mapping(sync.get("rooms"))
+    joined, invited = _mapping(rooms.get("join")), _mapping(rooms.get("invite"))
+    readable = await _readable_rooms((*joined, *invited), can_read)
     listed = [
-        *(_joined_room(room_id, _mapping(room), partners) for room_id, room in _mapping(rooms.get("join")).items()),
+        *(_joined_room(room_id, _mapping(room), partners) for room_id, room in joined.items() if room_id in readable),
         *(
-            _invited_room(room_id, _mapping(room), client.user_id)
-            for room_id, room in _mapping(rooms.get("invite")).items()
+            _invited_room(room_id, _mapping(room), client.user_id, show_name=room_id in readable)
+            for room_id, room in invited.items()
+            if room_id.startswith("!")
         ),
     ]
     if query and (needle := query.strip().casefold()):
         listed = [room for room in listed if room.name is not None and needle in room.name.casefold()]
-    # Pending invitations expose only stripped invite state, not joined-room metadata or history.
-    readable = await _readable_rooms((room.room_id for room in listed if room.group != _INVITED), can_read)
-    listed = [
-        room for room in listed if room.room_id.startswith("!") and (room.group == _INVITED or room.room_id in readable)
-    ]
     listed.sort(key=_ListedRoom.order)
     shown = listed[: _clamped(limit, _ROOMS_LIMIT, _MAX_ROOMS_LIMIT)]
     return {"rooms": [room.line() for room in shown], "left_out": len(listed) - len(shown)}

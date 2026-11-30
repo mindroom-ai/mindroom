@@ -21,6 +21,7 @@ from mindroom.bot import AgentBot
 from mindroom.constants import tracking_dir
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.room_settings import (
+    ALLOWED_MODELS,
     MODEL,
     REPLY_MODE,
     THREAD_MODE,
@@ -468,6 +469,26 @@ async def test_a_failed_lock_read_makes_a_recent_unlock_unusable_for_shared_read
     client.room_get_state_event.side_effect = TimeoutError
     assert await read_model_lock(client, runtime_paths, ROOM_ID, force=True) == unlocked
     assert not allowed_models_state_recent(runtime_paths, ROOM_ID)
+
+
+@pytest.mark.asyncio
+async def test_a_normal_lock_read_recovers_immediately_after_a_forced_timeout(tmp_path: Path) -> None:
+    """A stale confirmed absence does not block the first read after the homeserver recovers."""
+    paths = test_runtime_paths(tmp_path)
+    homeserver = RoomStateHomeserver()
+    client = homeserver.client()
+    assert await refresh_room_setting(ALLOWED_MODELS, client, paths, ROOM_ID, put_state=None) == SettingRead(True, None)
+
+    read = client.room_get_state_event.side_effect
+    client.room_get_state_event.side_effect = TimeoutError
+    failed = await refresh_room_setting(ALLOWED_MODELS, client, paths, ROOM_ID, force=True, put_state=None)
+    assert not failed.ok
+    client.room_get_state_event.side_effect = read
+    homeserver.events[ROOM_SETTINGS_EVENT_TYPE, "allowed_models"] = {"value": ["local"]}
+
+    recovered = await refresh_room_setting(ALLOWED_MODELS, client, paths, ROOM_ID, put_state=None)
+    assert recovered == SettingRead(True, ("local",))
+    assert client.room_get_state_event.await_count == 3
 
 
 @pytest.mark.asyncio

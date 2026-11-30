@@ -134,6 +134,14 @@ def _optional_names(value: object) -> bool:
     return value is None or (isinstance(value, (list, tuple)) and all(isinstance(name, str) for name in value))
 
 
+def _snapshot_fields(fields: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Match the JSON-decoded provenance that job reattachment compares against."""
+    snapshot = dict(fields)
+    if "origin_room_ids" in snapshot:
+        snapshot["origin_room_ids"] = list(snapshot["origin_room_ids"])
+    return snapshot
+
+
 @dataclass(kw_only=True)
 class DelegationChild:
     """One parent delegation call and its stable child execution identity.
@@ -243,9 +251,13 @@ class DelegationChild:
     origin_room_ids: tuple[str, ...] = ()
     model_is_explicit: bool = False
 
+    def to_dict(self) -> dict[str, Any]:
+        """Return the child snapshot used by the session and job records."""
+        return asdict(self, dict_factory=_snapshot_fields)
+
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DelegationChild:
-        """Read a snapshot written by ``dataclasses.asdict``; ``legacy_snapshots`` rewrites older ones at startup.
+        """Read a child snapshot; ``legacy_snapshots`` rewrites older ones at startup.
 
         The worker fields are defaulted on the model instead (see their ``LEGACY_COMPAT`` marker).
         """
@@ -342,11 +354,7 @@ class DelegationState:
 
     def to_dict(self) -> dict[str, Any]:
         """Return an independent JSON-compatible snapshot."""
-        snapshot = asdict(self)
-        children = [*snapshot["children"], *(source["child"] for source in snapshot["pending_tool_sources"].values())]
-        for child in children:
-            child["origin_room_ids"] = list(child["origin_room_ids"])
-        return snapshot
+        return asdict(self, dict_factory=_snapshot_fields)
 
     @classmethod
     def from_metadata(cls, metadata: dict[str, Any] | None) -> DelegationState:

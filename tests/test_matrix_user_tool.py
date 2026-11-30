@@ -124,9 +124,24 @@ async def test_the_owner_reads_their_rooms(config: Config, paths: RuntimePaths, 
 
 
 @pytest.mark.asyncio
-async def test_rooms_lists_pending_invites_without_joined_lock_proof(config: Config, paths: RuntimePaths) -> None:
-    """An owner's stripped invitation preview is visible even when no observer has joined that room."""
+@pytest.mark.parametrize("verification", ["unlocked", "yaml-locked", "steward-locked", "unverified"])
+async def test_rooms_lists_invites_but_only_previews_readable_names(
+    config: Config,
+    paths: RuntimePaths,
+    verification: str,
+) -> None:
+    """An owner can discover every invitation, but can only see or filter on an authorized preview."""
     invite = "!invited:example.com"
+    orchestrator = None
+    if verification != "unverified":
+        state = RoomStateHomeserver()
+        if verification == "steward-locked":
+            state.events[ROOM_SETTINGS_EVENT_TYPE, "allowed_models"] = {"value": ["default"]}
+        observer = state.client()
+        observer.rooms = {invite: nio.MatrixRoom(invite, "@bot:example.com")}
+        orchestrator = SimpleNamespace(room_steward=lambda _room: SimpleNamespace(client=observer))
+    if verification == "yaml-locked":
+        config.room_allowed_models[invite] = ["default"]
     homeserver = FakeHomeserver(
         {
             SYNC_PATH: sync_answer(
@@ -136,14 +151,15 @@ async def test_rooms_lists_pending_invites_without_joined_lock_proof(config: Con
             JOINED_ROOMS_PATH: {"joined_rooms": [ROOM]},
         },
     )
-    with owner_turn(config, paths), homeserver.serving_the_toolkit():
-        result = await owner_toolkit(config, paths).matrix_user_read(action="rooms")
+    with owner_turn(config, paths, orchestrator=orchestrator), homeserver.serving_the_toolkit():
+        toolkit = owner_toolkit(config, paths)
+        result = await toolkit.matrix_user_read(action="rooms")
+        filtered = await toolkit.matrix_user_read(action="rooms", query="board games")
 
-    assert json.loads(result) == ok_result(
-        "rooms",
-        rooms=[f"{ROOM} | Planning | unread 2", f"{invite} | Board games | invited by {STRANGER}"],
-        left_out=0,
-    )
+    preview = "Board games" if verification == "unlocked" else "pending invitation"
+    row = f"{invite} | {preview} | invited by {STRANGER}"
+    assert json.loads(result) == ok_result("rooms", rooms=[f"{ROOM} | Planning | unread 2", row], left_out=0)
+    assert json.loads(filtered) == ok_result("rooms", rooms=[row] if verification == "unlocked" else [], left_out=0)
     assert not any(invite in request.path for request in homeserver.requests)
 
 

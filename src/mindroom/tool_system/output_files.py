@@ -505,6 +505,11 @@ class _OutputTooLargeError(ValueError):
     """Abort an atomic write before it can publish an oversized output."""
 
 
+def workspace_tool_output_allowed() -> bool:
+    """Return whether the current room policy allows saving tool output to the workspace."""
+    return active_lock_policy() is None
+
+
 def write_bytes_to_output_path(
     policy: ToolOutputFilePolicy,
     raw_path: object,
@@ -513,6 +518,8 @@ def write_bytes_to_output_path(
     file_mode: int | None = None,
 ) -> _ToolOutputWriteResult | str:
     """Validate and atomically write caller-owned bytes to a MindRoom output path."""
+    if not workspace_tool_output_allowed():
+        return LOCKED_ROOM_OUTPUT_PATH_ERROR
     validated_path = _validate_output_path(policy, raw_path)
     if isinstance(validated_path, str):
         return validated_path
@@ -534,7 +541,7 @@ def publish_output_stream(
     metadata: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Atomically publish bytes or stream chunks to an explicit or generated path and return the receipt."""
-    if active_lock_policy() is not None:
+    if not workspace_tool_output_allowed():
         return output_error_receipt(LOCKED_ROOM_OUTPUT_PATH_ERROR, metadata)
     auto_save = output_path is None
     destination: _ValidatedOutputPath | str

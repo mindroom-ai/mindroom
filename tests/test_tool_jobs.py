@@ -596,7 +596,7 @@ async def test_a_subagent_job_keeps_the_run_that_first_acknowledged_its_outcome(
     A tool's job keeps the adapter it was admitted with, which a call that reattaches to it must match.
     """
     runtime = await tool_job_runtime(tmp_path)
-    child = {"child": asdict(job_child())}
+    child = {"child": job_child().to_dict()}
 
     async def operation() -> BackgroundOutcome:
         return BackgroundOutcome("completed", "saved")
@@ -649,7 +649,7 @@ async def test_an_instance_that_runs_no_jobs_reads_the_saved_ones_that_parse_and
             tool_name="worker",
             depth=0,
             kind="delegation",
-            adapter={"child": asdict(job_child())},
+            adapter={"child": job_child().to_dict()},
             owner=job_owner(),
             operation=operation,
         )
@@ -1686,7 +1686,7 @@ async def test_failed_receipt_save_preserves_the_previous_saved_job(
 ) -> None:
     """A receipt save that fails changes nothing saved or current, and the claim can still acknowledge."""
     runtime = await tool_job_runtime(tmp_path)
-    adapter = {"child": asdict(job_child())} if kind == "delegation" else {}
+    adapter = {"child": job_child().to_dict()} if kind == "delegation" else {}
     acknowledged = {ACKNOWLEDGED_BY: "a-run"} if kind == "delegation" else None
 
     async def operation() -> BackgroundOutcome:
@@ -2860,7 +2860,7 @@ async def test_recover_skips_cold_jobs_with_lookup_and_reattach_parity(tmp_path:
     cold_list_id, hot_unconsumed_id = "abcdef01" + "0" * 56, "abcdef01" + "1" * 56
     cold_unique_id, workflow_id = "cafebabe" + "4" * 56, "11111111" + "6" * 56
     workflow_node_id, active_id = "22222222" + "7" * 56, "33333333" + "8" * 56
-    wf_node_child = asdict(replace(job_child(job_id="wf-deleg-1"), workflow_run_id="wf-run-1"))
+    wf_node_child = replace(job_child(job_id="wf-deleg-1"), workflow_run_id="wf-run-1").to_dict()
 
     async with _open_runtime(tmp_path) as runtime:
         await _finish_and_ack(runtime, cold_list_id, owner=owner, adapter={"k": 1})
@@ -2915,8 +2915,10 @@ async def test_cold_jobs_list_team_visibility_and_carried_receipts_parity(
     team_caller = replace(owner, agent_name="team", transport_agent_name=None, room_id="!team:test")
     cold_tool_id, hot_unconsumed_id = "abcdef01" + "0" * 56, "abcdef01" + "1" * 56
     cold_team_id, cold_deleg_id, workflow_node_id = "cafebabe" + "4" * 56, "deadbeef" + "5" * 56, "22222222" + "7" * 56
-    deleg_adapter = {"child": asdict(job_child(job_id="cold-deleg-1"))}
-    wf_node_child = asdict(replace(job_child(job_id="wf-deleg-1"), workflow_run_id="wf-run-1"))
+    deleg_child = replace(job_child(job_id="cold-deleg-1"), origin_room_ids=("!origin:test",))
+    deleg_adapter = {"child": deleg_child.to_dict()}
+    assert deleg_adapter["child"]["origin_room_ids"] == ["!origin:test"]
+    wf_node_child = replace(job_child(job_id="wf-deleg-1"), workflow_run_id="wf-run-1").to_dict()
 
     async with _open_runtime(tmp_path) as runtime:
         await _finish_and_ack(runtime, cold_tool_id, owner=owner)

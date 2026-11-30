@@ -222,12 +222,13 @@ async def refresh_room_model_policy(
     *,
     joined_rooms: Collection[str] | None = None,
 ) -> RoomModelPolicy | None:
-    """Resolve the lock, using live joins when supplied or allowing recent observations from sync."""
+    """Resolve the lock, rereading it with live joins or allowing recent observations from sync."""
     if client is not None and not await refresh_joined_room_model_lock(
         runtime_paths,
         room_id,
         client,
         joined_rooms=joined_rooms,
+        force=joined_rooms is not None,
         allow_cached=joined_rooms is None,
     ):
         return RoomModelPolicy(room_id, (), "Could not verify room model lock state from homeserver")

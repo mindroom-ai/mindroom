@@ -207,7 +207,7 @@ def _failed_read[T: _SettingValue](
     key = _key(setting, runtime_paths, room_id)
     known = _known.get(key, _NEVER_READ)
     if setting is ALLOWED_MODELS and known.order < started:
-        _known[key] = known._replace(read_failed=True)
+        _known[key] = known._replace(confirmed=False, read_failed=True)
     value = (
         _legacy_override(setting, runtime_paths, room_id)
         if known.observed_at is None
