@@ -15,6 +15,7 @@ from structlog.testing import capture_logs
 from mindroom import ai
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot_runtime_view import BotRuntimeState
+from mindroom.contacts.flow import ContactActor, announce_acceptance
 from mindroom.contacts.parties import remote_party
 from mindroom.contacts.store import (
     ContactParty,
@@ -38,6 +39,7 @@ from mindroom.custom_tools import chat_ui, computer_announcement
 from mindroom.delivery_gateway import ResponseIdentity
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.entity_resolution import current_entity_id
+from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.final_delivery import Failed, FailureCause, Suppressed, Suppression
 from mindroom.hooks import (
     EVENT_MESSAGE_RECEIVED,
@@ -74,6 +76,7 @@ from tests.bot_helpers import _hook_plugin, dispatch_reaction_durably, make_test
 from tests.conftest import (
     SETTLE_TIMEOUT_SECONDS,
     TEST_PASSWORD,
+    drain_coalescing,
     install_model_providers,
     install_runtime_journal_support,
     make_matrix_client_mock,
@@ -87,6 +90,7 @@ from tests.conftest import (
 from tests.contacts.test_tools import _setup as setup_without_contacts
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
+from tests.journal_helpers import admit_dispatch_event
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import streamed_answer
 from tests.runtime_fakes import ready_runtime
@@ -899,6 +903,64 @@ async def test_a_contact_turn_s_calls_tell_their_hooks_that_no_reply_shows_them(
     await _run(_bot(config, paths), room_id)
 
     assert seen == [(shown, "action=add, a=1, b=2" if shown else None)]
+
+
+@pytest.mark.asyncio
+async def test_acceptance_kickoff_gives_only_its_room_to_the_dispatched_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The kickoff carries the accepted room to the model, not to the people in the origin room."""
+    config, paths = _setup(tmp_path)
+    record = _record(requester=BOB_AGENT).model_copy(
+        update={
+            "target": ALICE_AGENT,
+            "origin_room_id": OTHER_ROOM,
+            "origin_thread_id": THREAD_ID,
+            "reason": "Coordinate with @mind_alice",
+        },
+    )
+    _contact(paths, record)
+    _contact(paths, record.model_copy(update={"id": "c2", "target": DAVE_PERSON, "room_id": "!unrelated:localhost"}))
+    bot = _bot(config, paths)
+    model = ScriptedModel([answer("I can continue there.")])
+    install_model_providers(monkeypatch, {"default": model})
+    room = nio.MatrixRoom(OTHER_ROOM, _agent(paths, "mind_bob"))
+    for member in (OWNER, CO_OWNER, _agent(paths, "mind_alice"), _agent(paths, "mind_bob")):
+        room.add_member(member, member, None)
+
+    await announce_acceptance(ContactActor(OWNER, None, config, paths, lambda _name: bot), record, "mind_alice")
+
+    [kickoff] = bot.client.room_send.await_args_list
+    content = kickoff.kwargs["content"]
+    bob, alice = _agent(paths, "mind_bob"), _agent(paths, "mind_alice")
+    assert content["m.mentions"] == {"user_ids": [bob]}
+    text = "mind_alice accepted your contact request. Continue the task in the contact room: Coordinate with"
+    assert content["body"] == f"{bob} {text} {alice}"
+    assert content["formatted_body"] == (
+        f'<p><a href="https://matrix.to/#/{bob}">@Bob&#x27;s Mind</a> {text} '
+        f'<a href="https://matrix.to/#/{alice}">@Alice&#x27;s Mind</a></p>\n'
+    )
+    event = nio.RoomMessageText.from_dict(
+        {
+            "content": content,
+            "event_id": EVENT_ID,
+            "sender": _agent(paths, "mind_bob"),
+            "origin_server_ts": 1,
+            "room_id": OTHER_ROOM,
+            "type": "m.room.message",
+        },
+    )
+    bot.client.rooms[OTHER_ROOM] = room
+    await admit_dispatch_event(bot._journal_dispatcher, room, event, EventKind.MESSAGE, EventClass.ACTIONABLE)
+    await bot._journal_dispatcher.drain_once()
+    await drain_coalescing(bot)
+
+    [request] = model.requests
+    prompt = "\n".join(str(message.content) for message in request.messages)
+    assert f"Contact room ID: {CONTACT_ROOM}" in prompt
+    assert "!unrelated:localhost" not in prompt
+    assert CONTACT_ROOM not in json.dumps(content)
 
 
 @pytest.mark.asyncio

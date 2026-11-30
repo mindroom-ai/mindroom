@@ -48,7 +48,7 @@ from mindroom.contacts.store import (
     read_contacts,
     update_contacts,
 )
-from mindroom.contacts.turns import contact_tool_choices, contact_turn_tools
+from mindroom.contacts.turns import CONTACT_ACCEPTANCE_HOOK_PREFIX, contact_tool_choices, contact_turn_tools
 from mindroom.entity_resolution import current_entity_id
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix.client_delivery import send_message_result
@@ -73,7 +73,6 @@ logger = get_logger(__name__)
 
 type _Decision = Literal["accept", "decline"]
 
-_SOURCE_HOOK = "native:contacts"
 _PERSON_HAS_NO_SIDE = "A person has no rules or tools; only an agent's side can have them"
 _REMOTE_NEEDS_AN_AGENT = "Only your agent can contact an agent of another MindRoom deployment, so ask with party=agent"
 _NOT_PENDING: dict[_Decision, str] = {
@@ -741,13 +740,14 @@ async def announce_acceptance(actor: ContactActor, record: ContactRecord, agent_
             with bound_log_context(room_id=origin_room_id, thread_id=record.origin_thread_id):
                 kickoff = await bot.hook_context.send_message(
                     origin_room_id,
-                    # Only a mentioned agent answers a message in a room with other responders.
+                    # Wake only the requester, even if the reason mentions other agents.
                     f"@{requester.id} {target} accepted your contact request. "
-                    f"Continue the task in the contact room {record.room_id}: {record.reason}",
+                    f"Continue the task in the contact room: {record.reason}",
                     record.origin_thread_id,
-                    _SOURCE_HOOK,
+                    f"{CONTACT_ACCEPTANCE_HOOK_PREFIX}{record.id}",
                     {ORIGINAL_SENDER_KEY: requester.local_owner},
                     trigger_dispatch=True,
+                    mentions=[current_entity_id(requester.id, actor.runtime_paths).full_id],
                 )
         if kickoff is None:
             logger.warning("contact_origin_post_failed", contact_id=record.id, agent_name=requester.id)
@@ -763,7 +763,7 @@ async def announce_acceptance(actor: ContactActor, record: ContactRecord, agent_
         agent_name,
         origin_room_id,
         record.origin_thread_id,
-        f"{target} accepted your contact request. The contact room is {record.room_id}.",
+        f"{target} accepted your contact request. The contact room is ready.",
     )
 
 
@@ -824,7 +824,7 @@ async def accept_contact(
         actor,
         accepted,
         personal,
-        f"Accepted on the Connections page. The contact room is {accepted.room_id}.",
+        "Accepted on the Connections page. The contact room is ready.",
     )
     return accepted
 

@@ -688,7 +688,7 @@ async def test_accepting_on_the_page_answers_the_request_thread(tmp_path: Path) 
     with _matrix(), _delivered() as send:
         await flow.accept_contact(_portal(config, paths, runtime), "in", rules=None, tools=None)
     [post] = [call for call in send.await_args_list if call.args[1] == BOB_ROOM]
-    assert post.args[2]["body"] == f"Accepted on the Connections page. The contact room is {REMOTE_ROOM}."
+    assert post.args[2]["body"] == "Accepted on the Connections page. The contact room is ready."
 
 
 async def _member(

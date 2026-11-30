@@ -39,7 +39,7 @@ from mindroom.constants import (
     STREAM_STATUS_PENDING,
     TURN_INTENT_RUN_METADATA_KEY,
 )
-from mindroom.contacts.turns import contact_room, contact_turn_instructions, contact_turn_tools
+from mindroom.contacts.turns import contact_kickoff_item, contact_room, contact_turn_instructions, contact_turn_tools
 from mindroom.conversation_resolver import DegradedThreadHistoryError, read_fresh_thread_history
 from mindroom.conversation_state_writer import ReplySession
 from mindroom.delegation.background import carried_job_receipts
@@ -2668,13 +2668,17 @@ class ResponseRunner:
         participation: ParticipationGate | None,
     ) -> _LockedTurn:
         """Prepare an admitted agent turn: its model, runtime, effects, and the stream that runs it."""
+        config = self.deps.runtime.config
+        kickoff = await contact_kickoff_item(config, self.deps.runtime_paths, request.response_envelope)
+        if kickoff is not None:
+            request = replace(request, transient_enrichment_items=(*request.transient_enrichment_items, kickoff))
         memory_prompt, memory_thread_history, model_prompt_text, model_thread_history = (
             prepare_memory_and_model_context(
                 request.prompt,
                 request.thread_history,
-                config=self.deps.runtime.config,
+                config=config,
                 runtime_paths=self.deps.runtime_paths,
-                timezone=entity_timezone(self.deps.runtime.config, self.deps.agent_name),
+                timezone=entity_timezone(config, self.deps.agent_name),
                 model_prompt=request.model_prompt,
             )
         )
