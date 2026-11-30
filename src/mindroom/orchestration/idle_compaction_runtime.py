@@ -499,7 +499,12 @@ class _IdleCompactionWorker:
         compact: Callable[[CompactionCommitGuard], Coroutine[Any, Any, CompactionOutcome | None]],
     ) -> CompactionOutcome | None:
         room_id, thread_id = target.room_id, target.resolved_thread_id
-        if await self._async_busy(bot, room_id, thread_id) or self._sync_busy(bot, scope.entity_name, room_id, thread_id):
+        if await self._async_busy(bot, room_id, thread_id) or self._sync_busy(
+            bot,
+            scope.entity_name,
+            room_id,
+            thread_id,
+        ):
             raise ConversationChangedError
         active = asyncio.Event()
         committing = False

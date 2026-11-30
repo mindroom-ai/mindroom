@@ -19,9 +19,10 @@ from mindroom.coalescing.gate import CoalescingGate
 from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.main import Config
-from mindroom.config.models import IdleCompactionConfig, ModelConfig
+from mindroom.config.models import CompactionOverrideConfig, IdleCompactionConfig, ModelConfig
 from mindroom.constants import AI_RUN_METADATA_KEY, MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.event_journal import EventClass, EventKind, InboundEvent
+from mindroom.history import compaction
 from mindroom.history.idle_compaction import assess_conversation_quietness, resolve_idle_prompt_cache_policy
 from mindroom.history.replay import scope_visible_runs
 from mindroom.history.session_context import create_scope_session_storage, scope_session_database_path
@@ -454,6 +455,55 @@ async def test_a_long_latest_answer_counts_above_its_small_input(idle_compaction
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("wrapper_fits", "expected_requests"), [(False, 0), (True, 1)])
+async def test_idle_summary_budget_rejections_wait_for_new_history(
+    idle_compaction_env: _Environment,
+    wrapper_fits: bool,
+    expected_requests: int,
+) -> None:
+    """Avoid a request if the wrapper cannot fit; never pay again for rejected oversized output."""
+    case = idle_compaction_env
+    assert case.config.defaults.compaction is not None
+    if not wrapper_fits:
+        case.config.defaults.compaction.replay_window_tokens = 20
+    case.summary.turns.append(summary_steps(_LARGE * 5))
+    store = case.seed(_run("unfit"))
+
+    await case.sweep()
+    assert len(case.summary.requests) == expected_requests
+    assert _stored(store).summary is None
+    assert (entry := case.cursor()) is not None
+    assert entry["updated_at"] == _T0 + 1
+    assert entry["failures"] == 0
+
+    case.now += 60
+    await case.sweep()
+    assert len(case.summary.requests) == expected_requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replay_mode", ["disabled", "limited"])
+async def test_scheduled_run_without_full_history_does_not_hide_a_large_thread(
+    idle_compaction_env: _Environment,
+    replay_mode: str,
+) -> None:
+    """A small scheduled request did not size the history the returning user will replay."""
+    case = idle_compaction_env
+    scheduled = _run("scheduled", "Check the schedule")
+    identity = model_identity(case.config.models["default"])
+    scheduled.model, scheduled.model_provider = identity.id, identity.provider
+    scheduled.messages[-1].metrics = usage(input_tokens=200, output_tokens=10)
+    assert scheduled.metadata is not None
+    scheduled.metadata[AI_RUN_METADATA_KEY] = {
+        "compaction": {"replay_plan": {"mode": replay_mode, "estimated_tokens": 0}},
+    }
+    store = case.seed(_run("long-thread"), scheduled)
+    await case.sweep()
+    assert len(case.summary.requests) == 1
+    assert _stored(store).summary is not None
+
+
+@pytest.mark.asyncio
 async def test_bounded_replay_ignores_usage_including_history_it_no_longer_sends(
     idle_compaction_env: _Environment,
 ) -> None:
@@ -707,6 +757,61 @@ async def test_scope_budgets_rotate_shared_private_and_team_stores_without_creat
 
 
 @pytest.mark.asyncio
+async def test_a_symlinked_agent_root_does_not_stop_other_scopes(idle_compaction_env: _Environment) -> None:
+    """An agent directory resolving outside the state root cannot take down the rest of the sweep."""
+    case = idle_compaction_env
+    store = case.seed(_run("eligible"))
+    case.config.agents["linked"] = AgentConfig(display_name="Linked", role="Test")
+    outside = case.paths.storage_root.parent / "linked-state"
+    outside.mkdir()
+    (case.paths.storage_root / "agents" / "linked").symlink_to(outside, target_is_directory=True)
+
+    await case.sweep()
+    assert _stored(store).summary is not None
+    assert not list(outside.iterdir())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disabled_agent", ["agent", "other"])
+async def test_scope_opt_out_during_sweep_stops_new_spend_and_commit(
+    idle_compaction_env: _Environment,
+    disabled_agent: str,
+) -> None:
+    """Reloading an opt-out either blocks the in-flight commit or skips the disabled agent's upcoming request."""
+    case = idle_compaction_env
+    first = case.seed(_run("first"))
+    other_id = f"{_ROOM}:$other"
+    case.config.agents["other"] = AgentConfig(display_name="Other", role="Test")
+    other_run = _run("other", session=other_id)
+    other_run.agent_id = "other"
+    other = case.seed(other_run, entity="other")
+    case.worker._passes = 0
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_summary() -> None:
+        started.set()
+        await release.wait()
+
+    case.summary.turns.append([Await(hold_summary), *summary_steps("First summary")])
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        group.create_task(case.sweep())
+        await started.wait()
+        agents = dict(case.config.agents)
+        agents[disabled_agent] = agents[disabled_agent].model_copy(
+            update={
+                "compaction": CompactionOverrideConfig.model_validate({"idle": {"enabled": False}}),
+            },
+        )
+        case.config = case.config.model_copy(update={"agents": agents})
+        release.set()
+
+    assert len(case.summary.requests) == (2 if disabled_agent == "agent" else 1)
+    assert (_stored(first).summary is None) == (disabled_agent == "agent")
+    assert (_stored(other, other_id).summary is None) == (disabled_agent == "other")
+    assert case.cursor(_SESSION if disabled_agent == "agent" else other_id) is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("activity", ["turn", "ingress"])
 async def test_activity_immediately_cancels_an_inflight_summary_without_persisting(
     idle_compaction_env: _Environment,
@@ -760,7 +865,40 @@ async def test_activity_immediately_cancels_an_inflight_summary_without_persisti
                 await cancelled.wait()
                 await slot.settled.wait()
     assert _stored(store).summary is None
-    assert case.cursor() is None
+    assert (entry := case.cursor()) is not None
+    assert entry["updated_at"] == 0
+    assert entry["retry_at"] == case.now + 10
+    await case.sweep()
+    assert len(case.summary.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_activity_during_commit_keeps_written_chunk_without_starting_another(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An admitted write finishes, but the next compaction chunk must not compete with the live turn."""
+    case = idle_compaction_env
+    case.config.models["summary"].context_window = 9000
+    store = case.seed(_run("first-chunk", _LARGE * 2), _run("remaining", _LARGE * 2))
+    conversation = case.bot.lifecycle._conversation_for(MessageTarget.resolve(_ROOM, _THREAD, None))
+    write = compaction.run_session_storage_operation
+
+    async def write_then_activity[Result](
+        open_store: Callable[[], ConversationStore],
+        operation: Callable[[ConversationStore], Result],
+    ) -> Result:
+        result = await write(open_store, operation)
+        if result:
+            conversation.begin_response_turn()
+        return result
+
+    monkeypatch.setattr(compaction, "run_session_storage_operation", write_then_activity)
+    await case.sweep()
+    assert len(case.summary.requests) == 1
+    stored = _stored(store)
+    assert stored.summary is not None
+    assert [run.run_id for run in scope_visible_runs(stored)] == ["remaining"]
 
 
 @pytest.mark.asyncio
@@ -782,7 +920,9 @@ async def test_commit_time_busy_and_out_of_band_tail_changes_abort(
     case.summary.turns.append([Await(become_active), *summary_steps("Should never commit")])
     await case.sweep()
     assert _stored(store).summary is None
-    assert case.cursor() is None
+    assert (entry := case.cursor()) is not None
+    assert entry["updated_at"] == 0
+    assert entry["retry_at"] == case.now + 10
 
 
 @pytest.mark.asyncio
