@@ -299,6 +299,7 @@ async def test_extension_relay_security_user_attach_id_reuse_and_peer_disconnect
             async with httpx.AsyncClient(trust_env=False) as client:
                 assert (await client.get(f"{http_base}/json/version")).status_code == 404
                 assert (await client.get(f"{http_base}/devtools/browser/wrong-token")).status_code == 404
+                assert (await client.get(f"{http_base}/devtools/browser/%C3%A9")).status_code == 404
                 assert (
                     await client.get(f"{http_base}{parsed.path}", headers={"Origin": "https://evil.example"})
                 ).status_code == 403

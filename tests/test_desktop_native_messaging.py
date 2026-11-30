@@ -497,3 +497,50 @@ def test_installer_atomic_sync_manifests_and_cli_command(tmp_path: Path, monkeyp
     manifest = json.loads(chrome_manifest.read_text(encoding="utf-8"))
     assert manifest["path"] == str(wrapper)
     assert manifest["allowed_origins"] == [f"chrome-extension://{MINDROOM_BROWSER_EXTENSION_ID}/"]
+
+
+def test_installer_launcher_preserves_venv_symlink_and_executes_cleanly(
+    tmp_path: Path,
+    short_sock_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Generated mindroom-browser-host keeps venv sys.executable symlinks intact and exits 0 on valid origin + EOF."""
+    venv_py = tmp_path / "fake-venv" / "bin" / "python"
+    venv_py.parent.mkdir(parents=True)
+    venv_py.symlink_to(Path(sys.executable).resolve())
+    symlink_home = tmp_path / "symlink-home"
+    (symlink_home / ".config" / "chromium").mkdir(parents=True)
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "executable", str(venv_py))
+        symlink_res = install_browser_extension(home=symlink_home, platform="linux")
+    launcher_text = symlink_res.host_executable.read_text(encoding="utf-8")
+    assert str(venv_py) in launcher_text
+    assert str(venv_py.resolve()) not in launcher_text
+
+    run_home = tmp_path / "exec-home"
+    (run_home / ".config" / "chromium").mkdir(parents=True)
+    installed = install_browser_extension(home=run_home, platform="linux")
+    assert str(Path(sys.executable).absolute()) in installed.host_executable.read_text(encoding="utf-8")
+    run_env = {
+        **os.environ,
+        "PYTHONPATH": str(Path("src").resolve()),
+        "MINDROOM_BROWSER_RELAY_SOCKET": str(short_sock_dir / "absent.sock"),
+    }
+    valid = subprocess.run(
+        [str(installed.host_executable), f"chrome-extension://{MINDROOM_BROWSER_EXTENSION_ID}/"],
+        input=b"",
+        capture_output=True,
+        env=run_env,
+        timeout=15,
+        check=False,
+    )
+    assert valid.returncode == 0, valid.stderr
+    invalid = subprocess.run(
+        [str(installed.host_executable), "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"],
+        input=b"",
+        capture_output=True,
+        env=run_env,
+        timeout=15,
+        check=False,
+    )
+    assert invalid.returncode != 0

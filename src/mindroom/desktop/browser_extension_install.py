@@ -143,11 +143,12 @@ def resolve_native_messaging_host_executable(
 ) -> Path:
     """Return the Native Messaging host binary path, writing a launcher shim when running unfrozen."""
     if host_executable is not None:
-        return host_executable.expanduser().resolve()
+        return Path(os.path.abspath(host_executable.expanduser()))  # noqa: PTH100 - preserve symlinks
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve()
     wrapper_path = user_data_dir / "mindroom-browser-host"
-    python_bin = shlex.quote(str(Path(sys.executable).resolve()))
+    # Keep sys.executable unresolved so venv/uv symlinks retain pyvenv.cfg site-packages discovery.
+    python_bin = shlex.quote(os.path.abspath(sys.executable))  # noqa: PTH100 - preserve venv symlinks
     script = f'#!/bin/sh\nexec {python_bin} -m mindroom.desktop.native_entry "$@"\n'
     _atomic_write_text(wrapper_path, script, mode=0o755)
     return wrapper_path

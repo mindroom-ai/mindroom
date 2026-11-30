@@ -199,7 +199,7 @@ class ExtensionCDPRelay:
     async def _handle_ws(self, request: web.Request) -> web.StreamResponse:
         if request.headers.get("Origin"):
             return web.Response(status=403, text="Cross-origin WebSocket connections are forbidden.")
-        if not hmac.compare_digest(request.match_info.get("token", ""), self._token):
+        if not hmac.compare_digest(request.match_info.get("token", "").encode("utf-8"), self._token.encode("utf-8")):
             return web.Response(status=404, text="Not Found")
         if self._ws is not None and not self._ws.closed:
             return web.Response(status=409, text="Another CDP client is already connected.")
