@@ -1088,6 +1088,7 @@ depends_on = [
     "mindroom.custom_tools.computer_announcement",
     "mindroom.custom_tools.job",
     "mindroom.custom_tools.workflow_peers",
+    "mindroom.egress_broker.env",
     "mindroom.entity_resolution",
     "mindroom.hooks",
     "mindroom.mcp.toolkit",
@@ -8685,6 +8686,7 @@ depends_on = [
     "mindroom.runtime_env_policy",
 ]
 visibility = [
+    "mindroom.agents",
     "mindroom.api.connections",
     "mindroom.api.egress_broker",
     "mindroom.api.egress_status",

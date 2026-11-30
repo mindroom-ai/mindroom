@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from mindroom.agent_cli.minimal_agent import minimal_context_documents
+from mindroom.agent_cli.minimal_agent import minimal_context_documents, minimal_turn
 from mindroom.agent_loop.prompt import render_system_messages
 from mindroom.agents import _NO_OUTPUT_REDIRECT_TOOLKITS, create_agent
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
@@ -24,7 +24,7 @@ from mindroom.prompts import (
     SKILLS_TOOL_USAGE_PROMPT,
     WORKSPACE_SKILL_AUTHORING_PROMPT,
 )
-from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT
+from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT, tool_workdir
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.toolkits import adapt_toolkit
@@ -43,6 +43,13 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
 
 _LISTEN = {"tools": ["memory"], "listen": {"rooms": ["!lobby:localhost"], "tools": ["memory"]}}
+
+_SECRET_TOOLKITS = ("egress_credentials", "temporary_secrets")
+_SECRET_PROMPT_CASES = [
+    (("egress_credentials",), "EGRESS_CREDENTIALS_PROMPT"),
+    (("temporary_secrets",), "TEMPORARY_SECRETS_PROMPT"),
+    (_SECRET_TOOLKITS, "SECRET_TOOLS_PROMPT"),
+]
 
 
 def _runtime_paths(tmp_path: Path, process_env: dict[str, str] | None = None) -> RuntimePaths:
@@ -74,6 +81,7 @@ def _build(
     tool_function_filter: Callable[[ToolFunction], bool] | None = None,
     agent_mode: AgentMode = "standard",
     persona: SubagentPersona | None = None,
+    disable_runtime_capabilities: bool = False,
 ) -> tuple[AgentBuild, RuntimePaths]:
     rp = _runtime_paths(tmp_path, process_env=process_env)
     payload: dict[str, Any] = {
@@ -103,6 +111,7 @@ def _build(
         tool_function_filter=tool_function_filter,
         agent_mode=agent_mode,
         persona=persona,
+        disable_runtime_capabilities=disable_runtime_capabilities,
     )
     return build, rp
 
@@ -333,6 +342,161 @@ def test_output_redirect_gating(
         tool_function_filter=(lambda fn: fn.name not in {"tool_search", "call_tool"}) if hide_search else None,
     )
     assert (override in custom_build.prompt.instructions) is expected
+
+
+def _secret_tool_hints(build: AgentBuild) -> list[str]:
+    return [line for line in build.prompt.instructions if line.startswith("Never ask the user to paste")]
+
+
+@pytest.mark.parametrize(
+    ("toolkits", "discovery", "constraint", "prompt_name"),
+    [
+        (("shell", *secret_tools), discovery, None, name)
+        for discovery in ("eager", "portable", "native")
+        for secret_tools, name in [((), None), *_SECRET_PROMPT_CASES]
+    ]
+    + [
+        (_SECRET_TOOLKITS, "eager", None, None),
+        (("shell", *_SECRET_TOOLKITS), "portable", "tool_search", None),
+        (("shell", *_SECRET_TOOLKITS), "portable", "call_tool", None),
+        (("shell", *_SECRET_TOOLKITS), "eager", "run_shell_command", None),
+        (("shell", "egress_credentials"), "eager", "broker-off", None),
+        (("shell", *_SECRET_TOOLKITS), "eager", "broker-off", "TEMPORARY_SECRETS_PROMPT"),
+        (("shell", *_SECRET_TOOLKITS), "eager", "runtime-off", None),
+        (("shell", *_SECRET_TOOLKITS), "eager", "workdir", "SECRET_TOOLS_PROMPT"),
+    ],
+)
+def test_secret_tool_prompt_gating(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    toolkits: tuple[str, ...],
+    discovery: str,
+    *,
+    constraint: str | None,
+    prompt_name: str | None,
+) -> None:
+    """Offer exactly one matching hint only when shell and a secret tool are discoverable."""
+    with tool_workdir(tmp_path if constraint == "workdir" else None):
+        build, _ = _build(
+            tmp_path,
+            monkeypatch,
+            agent_cfg={"tools": list(toolkits) if discovery == "eager" else [{n: {"defer": True}} for n in toolkits]},
+            native_tool_search=discovery == "native",
+            process_env={"MINDROOM_EGRESS_BROKER_PORT": "off"} if constraint == "broker-off" else None,
+            disable_runtime_capabilities=constraint == "runtime-off",
+            tool_function_filter=lambda fn: fn.name != constraint,
+        )
+    assert _secret_tool_hints(build) == ([PROMPT_DEFAULTS[prompt_name]] if prompt_name else [])
+
+
+@pytest.mark.parametrize(
+    ("outside_matrix", "room_id", "expected"),
+    [(True, "!lobby:localhost", False), (False, None, False), (False, "!lobby:localhost", True)],
+)
+def test_secret_tool_prompt_requires_matrix_room(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    outside_matrix: bool,
+    room_id: str | None,
+    expected: bool,
+) -> None:
+    """Do not advertise masked cards when the turn cannot post one to its Matrix room."""
+    identity = ToolExecutionIdentity("matrix", "assistant", "@alice:localhost", room_id, None, None, "sess-1")
+    build, _ = _build(
+        tmp_path,
+        monkeypatch,
+        agent_cfg={"tools": ["shell", *_SECRET_TOOLKITS]},
+        outside_matrix=outside_matrix,
+        execution_identity=identity,
+    )
+    assert _secret_tool_hints(build) == ([PROMPT_DEFAULTS["SECRET_TOOLS_PROMPT"]] if expected else [])
+
+
+@pytest.mark.parametrize("restriction", ["include-tools", "function-filter", "non-resumable"])
+@pytest.mark.parametrize("temporary_secrets", [False, True])
+def test_secret_tool_prompt_requires_request_function(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    restriction: str,
+    temporary_secrets: bool,
+) -> None:
+    """Listing Agent Keys is not enough to advertise a masked card to request a key."""
+    tools: list[Any] = ["shell", "egress_credentials"]
+    if restriction == "include-tools":
+        tools[-1] = {"egress_credentials": {"include_tools": ["list_egress_credentials"]}}
+    if temporary_secrets:
+        tools.append("temporary_secrets")
+    build, _ = _build(
+        tmp_path,
+        monkeypatch,
+        agent_cfg={"tools": tools},
+        tool_function_filter=(lambda fn: fn.name != "request_secret") if restriction == "function-filter" else None,
+        approval_matches=("request_secret",) if restriction == "non-resumable" else (),
+        supports_native_tool_approval=restriction != "non-resumable",
+    )
+    assert _secret_tool_hints(build) == ([PROMPT_DEFAULTS["TEMPORARY_SECRETS_PROMPT"]] if temporary_secrets else [])
+
+
+@pytest.mark.parametrize(
+    ("toolkits", "broker_port", "prompt_name"),
+    [
+        (("egress_credentials",), None, None),
+        (_SECRET_TOOLKITS, None, "TEMPORARY_SECRETS_PROMPT"),
+        (("egress_credentials",), "8765", "EGRESS_CREDENTIALS_PROMPT"),
+        (_SECRET_TOOLKITS, "8765", "SECRET_TOOLS_PROMPT"),
+    ],
+)
+def test_secret_tool_prompt_follows_broker_reachability_from_worker_shell(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    toolkits: tuple[str, ...],
+    broker_port: str | None,
+    prompt_name: str | None,
+) -> None:
+    """The default broker is primary-only, but worker commands still receive temporary secrets."""
+    process_env = {"MINDROOM_WORKER_BACKEND": "kubernetes", "MINDROOM_SANDBOX_PROXY_TOKEN": "test-token"}
+    if broker_port is not None:
+        process_env.update(
+            MINDROOM_EGRESS_BROKER_PORT=broker_port,
+            MINDROOM_EGRESS_BROKER_URL=f"http://broker.example.test:{broker_port}",
+        )
+    build, _ = _build(
+        tmp_path,
+        monkeypatch,
+        agent_cfg={"tools": ["shell", *toolkits], "worker_tools": ["shell"], "worker_scope": "user_agent"},
+        process_env=process_env,
+    )
+    assert "- Worker-routed tools: `shell`." in (build.prompt.role or "")
+    assert _secret_tool_hints(build) == ([PROMPT_DEFAULTS[prompt_name]] if prompt_name else [])
+
+
+@pytest.mark.parametrize(("toolkits", "prompt_name"), _SECRET_PROMPT_CASES)
+@pytest.mark.parametrize("override", ["Custom secret tool guidance.", "", " \n "])
+def test_secret_tool_prompt_overrides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    toolkits: tuple[str, ...],
+    prompt_name: str,
+    override: str,
+) -> None:
+    """Replace or blank the selected hint without falling back to any others."""
+    build, _ = _build(tmp_path, monkeypatch, agent_cfg={"tools": ["shell", *toolkits]}, prompts={prompt_name: override})
+    assert not _secret_tool_hints(build)
+    assert all(line.strip() for line in build.prompt.instructions)
+    assert (override in build.prompt.instructions) is bool(override.strip())
+
+
+@pytest.mark.parametrize("toolkits", [toolkits for toolkits, _ in _SECRET_PROMPT_CASES])
+def test_secret_tool_prompt_absent_in_minimal_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    toolkits: tuple[str, ...],
+) -> None:
+    """Keep secret hints out of both the prompt build and the rendered minimal system messages."""
+    build, _ = _build(tmp_path, monkeypatch, agent_cfg={"tools": ["shell", *toolkits]}, agent_mode="minimal")
+    assert not _secret_tool_hints(build)
+    turn = minimal_turn(build, session_preamble="", transient_memory="", system_enrichment=(), transient_enrichment=())
+    assert all("Never ask the user to paste" not in str(message.content) for message in turn.system_messages)
 
 
 def test_tool_execution_environment_modes_and_generated_tools(

@@ -23,6 +23,8 @@ from mindroom.desktop.accessibility import (
     KeyboardTarget,
 )
 from mindroom.desktop.displays import DisplayGeometry, DisplayMappingError
+from mindroom.desktop.gui_actions import execute_batch_step
+from mindroom.desktop.protocol import DesktopCommand
 from mindroom.desktop.provider import (
     DesktopProviderError,
     PyAutoGuiDesktopProvider,
@@ -143,11 +145,15 @@ class FakeAccessibilityBackend:
     window: DesktopRect = field(default_factory=lambda: DesktopRect(100, 50, 800, 600))
     process_id: int | None = 42
     window_id: int | None = 3
+    attached_sheet_rects: tuple[DesktopRect, ...] = ()
+    allow_xpc_panel: bool = False
     element_bounds: DesktopRect | None = None
     calls: list[tuple[str, object]] = field(default_factory=list)
     keyboard_focus_checks_left: int | None = None
     fallback_window_flags: list[tuple[str, bool]] = field(default_factory=list)
     include_elements_calls: list[bool] = field(default_factory=list)
+    get_app_state_kwargs: list[dict[str, object]] = field(default_factory=list)
+    window_id_calls: list[int | None] = field(default_factory=list)
 
     def launch_app(self, app_id: str) -> None:
         """Record one allowlisted application launch."""
@@ -158,22 +164,53 @@ class FakeAccessibilityBackend:
         app_id: str,
         *,
         include_elements: bool = True,
+        window_id: int | None = None,
         interactive_only: bool = False,
         query: str | None = None,
         root_state_id: str | None = None,
         root_element_index: int | None = None,
+        previous_fingerprint: str | None = None,
+        wait_budget_ms: int = 0,
+        deadline_monotonic: float | None = None,
+        replace_state_id: str | None = None,
     ) -> AccessibilityState:
-        """Record state capture and include_elements flag."""
+        """Record state capture, window_id, and adaptive wait keyword arguments."""
         del interactive_only, query, root_state_id, root_element_index
         self.calls.append(("get_app_state", app_id))
         self.include_elements_calls.append(include_elements)
-        return AccessibilityState("state-1", app_id, "Editor", self.window, (), False)
+        self.window_id_calls.append(window_id)
+        self.get_app_state_kwargs.append(
+            {
+                "include_elements": include_elements,
+                "window_id": window_id,
+                "previous_fingerprint": previous_fingerprint,
+                "wait_budget_ms": wait_budget_ms,
+                "deadline_monotonic": deadline_monotonic,
+                "replace_state_id": replace_state_id,
+            },
+        )
+        return AccessibilityState("state-1", app_id, "Editor", self.window, (), False, window_id=window_id)
 
     def prepare_capture(self, app_id: str, state_id: str) -> AccessibilityCapture:
         """Record capture validation and return the current app window."""
         self.calls.append(("prepare_capture", (app_id, state_id)))
-        state = AccessibilityState(state_id, app_id, "Editor", self.window, (), False)
-        return AccessibilityCapture(state, self.process_id, window_id=self.window_id)
+        state = AccessibilityState(
+            state_id,
+            app_id,
+            "Editor",
+            self.window,
+            (),
+            False,
+            window_id=self.window_id,
+            has_attached_sheet=bool(self.attached_sheet_rects),
+        )
+        return AccessibilityCapture(
+            state,
+            self.process_id,
+            window_id=self.window_id,
+            attached_sheet_rects=self.attached_sheet_rects,
+            allow_xpc_panel=self.allow_xpc_panel,
+        )
 
     def prepare_fallback(
         self,
@@ -242,6 +279,20 @@ class FakeAccessibilityBackend:
             window=self.window,
         )
 
+    def prepare_element_keypress(self, app_id: str, state_id: str, element_index: int) -> KeyboardTarget:
+        """Record element-targeted keypress preparation and return a focus-checked KeyboardTarget."""
+        self.calls.append(("prepare_element_keypress", (app_id, state_id, element_index)))
+
+        def guard() -> None:
+            self.calls.append(("element_keypress_focus", (app_id, element_index)))
+
+        return KeyboardTarget(
+            guard=guard,
+            process_id=self.process_id,
+            window_id=self.window_id,
+            window=self.window,
+        )
+
     def set_value(self, app_id: str, state_id: str, element_index: int, value: str) -> None:
         """Record semantic values, including the empty string used to clear a field."""
         self.calls.append(("set_value", (app_id, state_id, element_index, value)))
@@ -253,7 +304,9 @@ def _provider() -> tuple[PyAutoGuiDesktopProvider, FakePyAutoGui, FakeAccessibil
     provider = object.__new__(PyAutoGuiDesktopProvider)
     provider._pyautogui = pyautogui
     provider._capture_screen = pyautogui.screenshot
-    provider._capture_app_window = lambda _pid, region, _wid=None: FakeImage((region.width * 2, region.height * 2))
+    provider._capture_app_window = lambda _pid, region, _wid=None, **_kw: FakeImage(
+        (region.width * 2, region.height * 2),
+    )
     provider._max_screenshot_width = 1600
     provider._jpeg_quality = 80
     provider._accessibility = accessibility
@@ -266,7 +319,12 @@ def test_app_capture_uses_window_bound_pixels() -> None:
     provider, _, _ = _provider()
     calls: list[tuple[int, DesktopRect, int | None]] = []
 
-    def capture_window(process_id: int, region: DesktopRect, window_id: int | None = None) -> FakeImage:
+    def capture_window(
+        process_id: int,
+        region: DesktopRect,
+        window_id: int | None = None,
+        **_kwargs: object,
+    ) -> FakeImage:
         calls.append((process_id, region, window_id))
         return FakeImage((1600, 1200))
 
@@ -497,7 +555,7 @@ def test_macos_window_capture_binds_process_and_exact_bounds(monkeypatch: pytest
     expected = FakeImage((800, 600))
     monkeypatch.setattr(
         "mindroom.desktop.provider.macos_capture.capture_window",
-        lambda window_id, _pid, _region: captured_window_ids.append(window_id) or "cg-image",
+        lambda window_id, _pid, _region, **_kwargs: captured_window_ids.append(window_id) or "cg-image",
     )
     monkeypatch.setitem(sys.modules, "Quartz", quartz)
     monkeypatch.setattr("mindroom.desktop.provider._pillow_image_from_macos_capture", lambda _image: expected)
@@ -939,7 +997,7 @@ def test_capture_rejects_display_replacement_during_capture() -> None:
     display = DisplayGeometry("before", DesktopRect(0, 0, 1512, 982), 1512, 982)
     provider._display_geometry = lambda: (display,)
 
-    def capture(_process_id: int, region: DesktopRect, _window_id: int | None = None) -> FakeImage:
+    def capture(_process_id: int, region: DesktopRect, _window_id: int | None = None, **_kw: object) -> FakeImage:
         nonlocal display
         display = DisplayGeometry("after", DesktopRect(0, 0, 1512, 982), 1512, 982)
         return FakeImage((region.width, region.height))
@@ -985,7 +1043,10 @@ def test_window_replacement_during_screenshot_discards_pixels(monkeypatch: pytes
     monkeypatch.setitem(sys.modules, "Quartz", SimpleNamespace(CGPreflightScreenCaptureAccess=lambda: True))
     ids = iter((3, 4))
     monkeypatch.setattr("mindroom.desktop.provider._macos_window_id", lambda _pid, _region, **_kw: next(ids))
-    monkeypatch.setattr("mindroom.desktop.provider.macos_capture.capture_window", lambda *_args: "image")
+    monkeypatch.setattr(
+        "mindroom.desktop.provider.macos_capture.capture_window",
+        lambda *_args, **_kwargs: "image",
+    )
     monkeypatch.setattr(
         "mindroom.desktop.provider._pillow_image_from_macos_capture",
         lambda _image: FakeImage((800, 600)),
@@ -1133,6 +1194,125 @@ def test_provider_forwards_include_elements_and_allow_window_fallback() -> None:
     ]
 
 
+def test_provider_forwards_change_aware_wait_kwargs_to_accessibility_backend() -> None:
+    """PyAutoGuiDesktopProvider passes window_id, previous_fingerprint, wait_budget_ms, and deadline_monotonic through."""
+    provider, _, accessibility = _provider()
+    provider.get_app_state(
+        "com.example.Editor",
+        include_elements=True,
+        window_id=202,
+        previous_fingerprint="abc123",
+        wait_budget_ms=450,
+        deadline_monotonic=123.5,
+        replace_state_id="prev-1",
+    )
+    assert accessibility.get_app_state_kwargs == [
+        {
+            "include_elements": True,
+            "window_id": 202,
+            "previous_fingerprint": "abc123",
+            "wait_budget_ms": 450,
+            "deadline_monotonic": 123.5,
+            "replace_state_id": "prev-1",
+        },
+    ]
+
+
+def test_provider_forwards_window_id_and_attached_sheet_capture_flags() -> None:
+    """Provider forwards optional window_id to accessibility and sheet/XPC flags to window capture."""
+    provider, _, accessibility = _provider()
+    state = provider.get_app_state("com.example.Editor", include_elements=False, window_id=202)
+    assert state.window_id == 202
+    assert accessibility.window_id_calls == [202]
+
+    sheet_rect = DesktopRect(150, 80, 500, 400)
+    accessibility.attached_sheet_rects = (sheet_rect,)
+    accessibility.allow_xpc_panel = True
+    capture_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def capture_window(*args: object, **kwargs: object) -> FakeImage:
+        capture_calls.append((args, kwargs))
+        return FakeImage((1600, 1200))
+
+    provider._capture_app_window = capture_window
+    provider.screenshot(app_id="com.example.Editor", state_id="state-1")
+    assert capture_calls == [
+        ((42, DesktopRect(100, 50, 800, 600), 3), {"attached_sheet_rects": (sheet_rect,), "allow_xpc_panel": True}),
+    ]
+
+
+def test_macos_window_capture_handles_xpc_save_panel_safely(monkeypatch: pytest.MonkeyPatch) -> None:
+    """XPC openAndSavePanelService windows require exact window_id + bundleIdentifier match; spoofed owner names fail."""
+    panel_rect = DesktopRect(200, 120, 500, 350)
+
+    def bounds(rect: DesktopRect) -> SimpleNamespace:
+        return SimpleNamespace(
+            origin=SimpleNamespace(x=rect.x, y=rect.y),
+            size=SimpleNamespace(width=rect.width, height=rect.height),
+        )
+
+    infos = [
+        {"pid": 778, "layer": 3, "bounds": panel_rect, "number": 78},
+        {
+            "pid": 999,
+            "layer": 3,
+            "bounds": panel_rect,
+            "number": 99,
+            "owner_name": "com.apple.appkit.xpc.openAndSavePanelService",
+        },
+    ]
+    quartz = SimpleNamespace(
+        CGPreflightScreenCaptureAccess=lambda: True,
+        CGWindowListCopyWindowInfo=lambda _options, _window_id: infos,
+        CGRectMakeWithDictionaryRepresentation=lambda value, _result: (True, bounds(value)),
+        kCGWindowListOptionAll=0,
+        kCGWindowListExcludeDesktopElements=2,
+        kCGNullWindowID=0,
+        kCGWindowOwnerPID="pid",
+        kCGWindowOwnerName="owner_name",
+        kCGWindowLayer="layer",
+        kCGWindowBounds="bounds",
+        kCGWindowNumber="number",
+    )
+    appkit = SimpleNamespace(
+        NSRunningApplication=SimpleNamespace(
+            runningApplicationWithProcessIdentifier_=lambda pid: (
+                SimpleNamespace(bundleIdentifier=lambda: "com.apple.appkit.xpc.openAndSavePanelService")
+                if pid == 778
+                else SimpleNamespace(bundleIdentifier=lambda: "com.evil.ForeignApp")
+            ),
+        ),
+    )
+    captured_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    expected = FakeImage((500, 350))
+    monkeypatch.setitem(sys.modules, "Quartz", quartz)
+    monkeypatch.setitem(sys.modules, "AppKit", appkit)
+    monkeypatch.setattr(
+        "mindroom.desktop.provider.macos_capture.capture_window",
+        lambda *args, **kwargs: captured_calls.append((args, kwargs)) or "cg-image",
+    )
+    monkeypatch.setattr("mindroom.desktop.provider._pillow_image_from_macos_capture", lambda _image: expected)
+
+    # Without expected window_id or without allow_xpc_panel, XPC panels fail closed.
+    with pytest.raises(DesktopProviderError, match="one exact"):
+        _capture_macos_window(42, panel_rect, allow_xpc_panel=True)
+    with pytest.raises(DesktopProviderError, match="one exact"):
+        _capture_macos_window(42, panel_rect, window_id=78)
+
+    # Exact AX-derived window_id + allow_xpc_panel + verified NSRunningApplication bundleIdentifier succeeds.
+    assert (
+        _capture_macos_window(42, panel_rect, window_id=78, attached_sheet_rects=(panel_rect,), allow_xpc_panel=True)
+        is expected
+    )
+    assert captured_calls == [
+        ((78, 42, panel_rect), {"attached_sheet_rects": (panel_rect,), "allow_xpc_panel": True}),
+    ]
+
+    # Foreign PID with spoofed owner_name but non-XPC bundleIdentifier is rejected even with allow_xpc_panel=True.
+    with pytest.raises(DesktopProviderError, match="one exact"):
+        _capture_macos_window(42, panel_rect, window_id=99, allow_xpc_panel=True)
+
+
 def test_click_element_center_click_fallback_uses_background_pid_pipeline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1201,3 +1381,137 @@ def test_click_element_center_click_fallback_uses_background_pid_pipeline(
         provider.click_element(app_id="com.example.Editor", state_id="state-1", element_index=1)
     assert bg_calls == []
     assert state.hid_posted == []
+
+
+def test_provider_element_targeted_keypress_uses_element_preparation_and_validates_before_focus(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Element-targeted keypress validates chord/index before focusing and routes through prepare_element_keypress."""
+    provider, pyautogui, accessibility = _provider()
+    monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "linux")
+
+    provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["Return"], element_index=2)
+    assert accessibility.calls == [
+        ("prepare_element_keypress", ("com.example.Editor", "state-1", 2)),
+        ("element_keypress_focus", ("com.example.Editor", 2)),
+    ]
+    assert pyautogui.calls == [("press", "return")]
+
+    accessibility.calls.clear()
+    with pytest.raises(DesktopProviderError, match="not allowed"):
+        provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["command", "q"], element_index=2)
+    with pytest.raises(DesktopProviderError, match="nonnegative integer"):
+        provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["return"], element_index=-1)
+    with pytest.raises(DesktopProviderError, match="nonnegative integer"):
+        provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["return"], element_index=True)
+    assert accessibility.calls == []
+
+
+@pytest.mark.asyncio
+async def test_execute_batch_step_relaxes_only_untargeted_keyboard_after_prior_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only untargeted keypress/type_text relax _fresh_state when prior_mutated=True; coordinate steps never relax."""
+    provider, _, accessibility = _provider()
+    monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "linux")
+    command = DesktopCommand(
+        request_id="req-1",
+        session_id="sess-1",
+        sequence=1,
+        issued_at_ms=1_000,
+        expires_at_ms=31_000,
+        action="batch",
+        requester_id="@alice:example.org",
+        agent_name="computer",
+        parameters={},
+    )
+    slept: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    # wait sleeps and does not touch provider.
+    await execute_batch_step(
+        provider,
+        command,
+        app_id="com.example.Editor",
+        step_action="wait",
+        step_parameters={"ms": 250},
+        sleep=fake_sleep,
+    )
+    assert slept == [0.25]
+
+    # Without prior mutation, untargeted keypress keeps allow_window_fallback=False.
+    await execute_batch_step(
+        provider,
+        command,
+        app_id="com.example.Editor",
+        step_action="keypress",
+        step_parameters={"keys": ["return"]},
+        state_id="state-1",
+        allow_window_fallback=False,
+        prior_mutated=False,
+    )
+    # With prior mutation, untargeted keypress and untargeted type_text use allow_window_fallback=True.
+    await execute_batch_step(
+        provider,
+        command,
+        app_id="com.example.Editor",
+        step_action="keypress",
+        step_parameters={"keys": ["return"]},
+        state_id="state-1",
+        allow_window_fallback=False,
+        prior_mutated=True,
+    )
+    await execute_batch_step(
+        provider,
+        command,
+        app_id="com.example.Editor",
+        step_action="type_text",
+        step_parameters={"text": "hello"},
+        state_id="state-1",
+        allow_window_fallback=False,
+        prior_mutated=True,
+    )
+    # Element-targeted keypress uses prepare_element_keypress (no window fallback).
+    await execute_batch_step(
+        provider,
+        command,
+        app_id="com.example.Editor",
+        step_action="keypress",
+        step_parameters={"keys": ["return"], "element_index": 1},
+        state_id="state-1",
+        allow_window_fallback=False,
+        prior_mutated=True,
+    )
+    # Coordinate steps NEVER relax allow_window_fallback even when prior_mutated=True.
+    for action, params in (
+        ("click", {"x": 100, "y": 100, "button": "left"}),
+        ("double_click", {"x": 100, "y": 100, "button": "left"}),
+        ("hover", {"x": 100, "y": 100}),
+        ("scroll", {"direction": "down", "pages": 1}),
+        ("drag", {"start_x": 10, "start_y": 20, "end_x": 30, "end_y": 40, "duration_ms": 500}),
+    ):
+        await execute_batch_step(
+            provider,
+            command,
+            app_id="com.example.Editor",
+            step_action=action,
+            step_parameters=params,
+            state_id="state-1",
+            allow_window_fallback=False,
+            prior_mutated=True,
+        )
+
+    assert accessibility.fallback_window_flags == [
+        ("keyboard", False),
+        ("keyboard", True),
+        ("keyboard", True),
+        ("fallback", False),
+        ("fallback", False),
+        ("fallback", False),
+        ("fallback", False),
+        ("fallback", False),
+        ("fallback", False),
+    ]
+    assert ("prepare_element_keypress", ("com.example.Editor", "state-1", 1)) in accessibility.calls

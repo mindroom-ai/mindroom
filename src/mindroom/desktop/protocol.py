@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import unicodedata
 from dataclasses import asdict, dataclass, field
 from typing import Literal, cast
 from urllib.parse import urlsplit
 
-from mindroom.desktop.input import DESKTOP_SAFE_KEYS
+from mindroom.desktop.input import DESKTOP_SAFE_KEYS, DESKTOP_SCROLL_DIRECTIONS, normalize_key_chord
 from mindroom.matrix.encrypted_file import (
     ENCRYPTED_FILE_KEY_ALGORITHM,
     ENCRYPTED_FILE_KEY_TYPE,
@@ -32,6 +33,42 @@ _PAIRING_V1_VERSION = 1
 _MIN_PAIRING_NONCE_CHARS = 16
 MAX_COMMAND_TTL_MS = 120_000
 MAX_SETTLE_MS = 2_000
+DEFAULT_WAIT_FOR_TIMEOUT_MS = 3_000
+MAX_WAIT_FOR_TIMEOUT_MS = 10_000
+MAX_WINDOW_ID = 0xFFFFFFFF
+MAX_BATCH_STEPS = 10
+MAX_BATCH_STEP_WAIT_MS = 2_000
+MAX_BATCH_TOTAL_WAIT_MS = 3_000
+BATCH_STEP_ACTIONS = (
+    "click_element",
+    "set_value",
+    "scroll_element",
+    "perform_action",
+    "click",
+    "double_click",
+    "hover",
+    "drag",
+    "type_text",
+    "scroll",
+    "keypress",
+    "wait",
+)
+_BATCH_STEP_ACTION_SET = frozenset(BATCH_STEP_ACTIONS)
+_BATCH_STEP_ALLOWED_KEYS: dict[str, frozenset[str]] = {
+    "click_element": frozenset({"action", "state_id", "element_ref", "element_index"}),
+    "set_value": frozenset({"action", "state_id", "element_ref", "element_index", "value"}),
+    "scroll_element": frozenset({"action", "state_id", "element_ref", "element_index", "direction", "pages"}),
+    "perform_action": frozenset({"action", "state_id", "element_ref", "element_index", "action_name"}),
+    "click": frozenset({"action", "state_id", "x", "y", "button"}),
+    "double_click": frozenset({"action", "state_id", "x", "y", "button"}),
+    "hover": frozenset({"action", "state_id", "x", "y"}),
+    "drag": frozenset({"action", "state_id", "start_x", "start_y", "end_x", "end_y", "duration_ms"}),
+    "type_text": frozenset({"action", "state_id", "text", "element_ref", "element_index"}),
+    "scroll": frozenset({"action", "state_id", "direction", "pages", "x", "y"}),
+    "keypress": frozenset({"action", "state_id", "keys", "element_ref", "element_index"}),
+    "wait": frozenset({"action", "ms"}),
+}
+_BATCH_BUTTONS = frozenset({"left", "middle", "right"})
 MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024
 MAX_SHELL_OUTPUT_BYTES = 10 * 1024 * 1024
 SHELL_OUTPUT_MIME_TYPE = "text/plain"
@@ -48,6 +85,7 @@ type DesktopAction = Literal[
     "list_apps",
     "launch_app",
     "get_app_state",
+    "wait_for",
     "screenshot",
     "click_element",
     "set_value",
@@ -60,6 +98,7 @@ type DesktopAction = Literal[
     "type_text",
     "scroll",
     "keypress",
+    "batch",
     "browser_observe",
     "browser_control",
     "list_folders",
@@ -84,6 +123,7 @@ DESKTOP_CONTROL_ACTIONS = frozenset(
         "type_text",
         "scroll",
         "keypress",
+        "batch",
         "browser_control",
     },
 )
@@ -91,7 +131,7 @@ DESKTOP_BROWSER_ACTIONS = frozenset({"browser_observe", "browser_control"})
 DESKTOP_APP_CONTROL_ACTIONS = DESKTOP_CONTROL_ACTIONS - DESKTOP_BROWSER_ACTIONS
 DESKTOP_FILE_ACTIONS = frozenset({"list_folders", "list_directory", "read_file"})
 DESKTOP_SHELL_ACTIONS = frozenset({"run_shell", "check_shell", "kill_shell"})
-DESKTOP_APP_ACTIONS = frozenset({"get_app_state", "screenshot", *DESKTOP_APP_CONTROL_ACTIONS})
+DESKTOP_APP_ACTIONS = frozenset({"get_app_state", "wait_for", "screenshot", *DESKTOP_APP_CONTROL_ACTIONS})
 _DESKTOP_ACTIONS = frozenset(
     {
         "status",
@@ -106,6 +146,7 @@ _DESKTOP_ACTIONS = frozenset(
 
 
 type DesktopObservationMode = Literal["none", "tree", "screenshot", "both"]
+type DesktopWaitState = Literal["present", "absent"]
 type DesktopMediaKind = Literal["screenshot", "output_attachment"]
 
 _MEDIA_MIME_TYPES: dict[DesktopMediaKind, frozenset[str]] = {
@@ -130,7 +171,7 @@ def desktop_observation_mode(action: str, value: object = "both") -> DesktopObse
         msg = "The screenshot action requires a screenshot observation."
         raise DesktopProtocolError(msg)
     if value == "none" and action not in DESKTOP_APP_CONTROL_ACTIONS:
-        msg = "The get_app_state action requires an observation."
+        msg = f"The {action} action requires an observation."
         raise DesktopProtocolError(msg)
     return value
 
@@ -158,6 +199,50 @@ def desktop_settle_ms(
         if value > 0 and mode == "none":
             msg = "Desktop settle_ms cannot be positive when observation is none."
             raise DesktopProtocolError(msg)
+    return value
+
+
+def desktop_wait_state(value: object = "present") -> DesktopWaitState:
+    """Validate the condition polarity for wait_for."""
+    if value == "present":
+        return "present"
+    if value == "absent":
+        return "absent"
+    msg = "Desktop wait_for state must be present or absent."
+    raise DesktopProtocolError(msg)
+
+
+def desktop_wait_for_timeout_ms(value: object = None, *, supplied: bool = False) -> int:
+    """Validate the bounded wait_for timeout in milliseconds."""
+    if value is None:
+        if supplied:
+            msg = f"Desktop timeout_ms must be an integer from 1 to {MAX_WAIT_FOR_TIMEOUT_MS}."
+            raise DesktopProtocolError(msg)
+        return DEFAULT_WAIT_FOR_TIMEOUT_MS
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_WAIT_FOR_TIMEOUT_MS:
+        msg = f"Desktop timeout_ms must be an integer from 1 to {MAX_WAIT_FOR_TIMEOUT_MS}."
+        raise DesktopProtocolError(msg)
+    return value
+
+
+def desktop_window_id(
+    action: str,
+    value: object = None,
+    *,
+    supplied: bool = False,
+) -> int | None:
+    """Validate optional macOS window_id targeting for get_app_state, wait_for, and screenshot."""
+    if value is None:
+        if supplied:
+            msg = "Desktop window_id must be a positive integer."
+            raise DesktopProtocolError(msg)
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_WINDOW_ID:
+        msg = "Desktop window_id must be a positive integer."
+        raise DesktopProtocolError(msg)
+    if action not in {"get_app_state", "wait_for", "screenshot"}:
+        msg = "Desktop window_id is only supported for get_app_state, wait_for, and screenshot."
+        raise DesktopProtocolError(msg)
     return value
 
 
@@ -235,6 +320,197 @@ def desktop_full_state(action: str, value: object = False, *, supplied: bool = F
         raise DesktopProtocolError(msg)
     if (supplied or value) and action != "get_app_state":
         msg = "Desktop full_state requires the get_app_state action."
+        raise DesktopProtocolError(msg)
+    return value
+
+
+def batch_duration_ms(steps: list[dict[str, object]], *, settle_ms: int = 0) -> int:
+    """Return total explicit wait and drag duration in milliseconds plus settle_ms."""
+    step_ms = sum(
+        cast("int", step["ms"])
+        if step["action"] == "wait"
+        else (cast("int", step.get("duration_ms", 500)) if step["action"] == "drag" else 0)
+        for step in steps
+    )
+    return step_ms + settle_ms
+
+
+def validate_batch_steps(steps: object, *, settle_ms: int = 0) -> list[dict[str, object]]:
+    """Validate declarative batch steps, their per-action parameters, and total timing budget."""
+    if isinstance(settle_ms, bool) or not isinstance(settle_ms, int) or not 0 <= settle_ms <= MAX_SETTLE_MS:
+        msg = f"Desktop settle_ms must be an integer from 0 to {MAX_SETTLE_MS}."
+        raise DesktopProtocolError(msg)
+    if not isinstance(steps, list) or not 1 <= len(steps) <= MAX_BATCH_STEPS:
+        msg = f"Desktop batch steps must be a list of 1 to {MAX_BATCH_STEPS} step objects."
+        raise DesktopProtocolError(msg)
+    normalized_steps: list[dict[str, object]] = []
+    for index, raw_step in enumerate(steps):
+        step = _object_mapping(raw_step, f"batch step {index}")
+        action = step.get("action")
+        if not isinstance(action, str) or action not in _BATCH_STEP_ACTION_SET:
+            msg = f"Unsupported batch step {index} action: {action}."
+            raise DesktopProtocolError(msg)
+        unexpected = sorted(set(step) - _BATCH_STEP_ALLOWED_KEYS[action])
+        if unexpected:
+            msg = f"Unexpected parameters in batch step {index} ({action}): {', '.join(unexpected)}."
+            raise DesktopProtocolError(msg)
+        if action == "wait":
+            ms = _batch_int(step, "ms", index, minimum=1, maximum=MAX_BATCH_STEP_WAIT_MS)
+            normalized_steps.append({"action": "wait", "ms": ms})
+            continue
+        normalized_steps.append(_validate_batch_action_step(action, step, index))
+    total_duration_ms = batch_duration_ms(normalized_steps, settle_ms=settle_ms)
+    if total_duration_ms > MAX_BATCH_TOTAL_WAIT_MS:
+        msg = (
+            f"Desktop batch total wait/drag duration plus settle_ms ({total_duration_ms}ms) "
+            f"must not exceed {MAX_BATCH_TOTAL_WAIT_MS}ms."
+        )
+        raise DesktopProtocolError(msg)
+    return normalized_steps
+
+
+def _validate_batch_action_step(action: str, step: dict[str, object], index: int) -> dict[str, object]:
+    base: dict[str, object] = {"action": action}
+    if "state_id" in step:
+        base["state_id"] = _batch_str(step, "state_id", index, max_length=256)
+    if action in {"click_element", "set_value", "scroll_element", "perform_action"}:
+        return {**base, **_validate_batch_semantic_step(action, step, index)}
+    if action in {"click", "double_click", "hover", "drag"}:
+        return {**base, **_validate_batch_pointer_step(action, step, index)}
+    return {**base, **_validate_batch_input_step(action, step, index)}
+
+
+def _validate_batch_semantic_step(action: str, step: dict[str, object], index: int) -> dict[str, object]:
+    normalized = _batch_element_target(step, index, required=True)
+    if action == "set_value":
+        normalized["value"] = _batch_str(step, "value", index, max_length=2_000, allow_empty=True)
+    elif action == "scroll_element":
+        normalized["direction"] = _batch_direction(step, index)
+        normalized["pages"] = _batch_int(step, "pages", index, minimum=1, maximum=10, default=1)
+    elif action == "perform_action":
+        normalized["action_name"] = _batch_str(step, "action_name", index, max_length=256)
+    return normalized
+
+
+def _validate_batch_pointer_step(action: str, step: dict[str, object], index: int) -> dict[str, object]:
+    if action == "drag":
+        normalized: dict[str, object] = {
+            key: _batch_int(step, key, index, minimum=0, maximum=1_000)
+            for key in ("start_x", "start_y", "end_x", "end_y")
+        }
+        normalized["duration_ms"] = _batch_int(step, "duration_ms", index, minimum=100, maximum=2_000, default=500)
+        return normalized
+    normalized = {
+        "x": _batch_int(step, "x", index, minimum=0, maximum=1_000),
+        "y": _batch_int(step, "y", index, minimum=0, maximum=1_000),
+    }
+    if action != "hover":
+        button = step.get("button", "left")
+        if not isinstance(button, str) or button not in _BATCH_BUTTONS:
+            msg = f"Batch step {index} button must be left, middle, or right."
+            raise DesktopProtocolError(msg)
+        normalized["button"] = button
+    return normalized
+
+
+def _validate_batch_input_step(action: str, step: dict[str, object], index: int) -> dict[str, object]:
+    if action == "type_text":
+        target = _batch_element_target(step, index, required=False)
+        text = _batch_str(step, "text", index, max_length=2_000)
+        if not target and any(unicodedata.category(character) == "Cc" for character in text):
+            msg = (
+                f"Batch step {index} text without element_ref or element_index must not contain line breaks, "
+                "tabs, or other control characters; send Enter or Tab with keypress."
+            )
+            raise DesktopProtocolError(msg)
+        return {**target, "text": text}
+    if action == "scroll":
+        normalized: dict[str, object] = {
+            "direction": _batch_direction(step, index),
+            "pages": _batch_int(step, "pages", index, minimum=1, maximum=10, default=1),
+        }
+        if ("x" in step) != ("y" in step):
+            msg = f"Batch step {index} scroll x and y must be supplied together."
+            raise DesktopProtocolError(msg)
+        if "x" in step:
+            normalized["x"] = _batch_int(step, "x", index, minimum=0, maximum=1_000)
+            normalized["y"] = _batch_int(step, "y", index, minimum=0, maximum=1_000)
+        return normalized
+    target = _batch_element_target(step, index, required=False)
+    raw_keys = step.get("keys")
+    if not isinstance(raw_keys, list) or any(not isinstance(item, str) for item in raw_keys):
+        msg = f"Batch step {index} keys must contain a safe app-local key chord."
+        raise DesktopProtocolError(msg)
+    try:
+        normalized_keys = list(normalize_key_chord(cast("list[str]", raw_keys)))
+    except ValueError as exc:
+        msg = f"Batch step {index}: {exc}"
+        raise DesktopProtocolError(msg) from exc
+    return {**target, "keys": normalized_keys}
+
+
+def _batch_element_target(step: dict[str, object], index: int, *, required: bool) -> dict[str, object]:
+    target: dict[str, object] = {}
+    if "element_ref" in step:
+        target["element_ref"] = _batch_str(step, "element_ref", index, max_length=256)
+    if "element_index" in step:
+        target["element_index"] = _batch_int(step, "element_index", index, minimum=0)
+    if required and not target:
+        msg = f"Batch step {index} requires element_ref or element_index."
+        raise DesktopProtocolError(msg)
+    return target
+
+
+def _batch_int(
+    step: dict[str, object],
+    key: str,
+    index: int,
+    *,
+    minimum: int,
+    maximum: int | None = None,
+    default: int | None = None,
+) -> int:
+    if key not in step:
+        if default is not None:
+            return default
+        value: object = None
+    else:
+        value = step[key]
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < minimum
+        or (maximum is not None and value > maximum)
+    ):
+        bounds = f"between {minimum} and {maximum}" if maximum is not None else f">= {minimum}"
+        msg = f"Batch step {index} {key} must be an integer {bounds}."
+        raise DesktopProtocolError(msg)
+    return value
+
+
+def _batch_str(
+    step: dict[str, object],
+    key: str,
+    index: int,
+    *,
+    max_length: int,
+    allow_empty: bool = False,
+) -> str:
+    value = step.get(key)
+    if not isinstance(value, str) or (not value and not allow_empty):
+        qualifier = "a string" if allow_empty else "a non-empty string"
+        msg = f"Batch step {index} {key} must be {qualifier}."
+        raise DesktopProtocolError(msg)
+    if len(value) > max_length:
+        msg = f"Batch step {index} {key} must not exceed {max_length} characters."
+        raise DesktopProtocolError(msg)
+    return value
+
+
+def _batch_direction(step: dict[str, object], index: int) -> str:
+    value = step.get("direction")
+    if not isinstance(value, str) or value not in DESKTOP_SCROLL_DIRECTIONS:
+        msg = f"Batch step {index} direction must be up, down, left, or right."
         raise DesktopProtocolError(msg)
     return value
 
@@ -861,6 +1137,8 @@ def _pairing_status_fields(raw: object, label: str) -> tuple[str, str, bool, str
 
 
 __all__ = [
+    "BATCH_STEP_ACTIONS",
+    "DEFAULT_WAIT_FOR_TIMEOUT_MS",
     "DESKTOP_APP_ACTIONS",
     "DESKTOP_APP_CONTROL_ACTIONS",
     "DESKTOP_APP_STATE_FILTER_PARAMETERS",
@@ -881,11 +1159,16 @@ __all__ = [
     "DESKTOP_SETUP_REQUEST_EVENT_TYPE",
     "DESKTOP_SHELL_ACTIONS",
     "DESKTOP_SHELL_PROTOCOL_VERSION",
+    "MAX_BATCH_STEPS",
+    "MAX_BATCH_STEP_WAIT_MS",
+    "MAX_BATCH_TOTAL_WAIT_MS",
     "MAX_COMMAND_TTL_MS",
     "MAX_INLINE_RESPONSE_BYTES",
     "MAX_SCREENSHOT_BYTES",
     "MAX_SETTLE_MS",
     "MAX_SHELL_OUTPUT_BYTES",
+    "MAX_WAIT_FOR_TIMEOUT_MS",
+    "MAX_WINDOW_ID",
     "MEDIA_MAX_BYTES",
     "SHELL_OUTPUT_MIME_TYPE",
     "DesktopAction",
@@ -904,11 +1187,17 @@ __all__ = [
     "DesktopSetupDescriptor",
     "DesktopSetupOffer",
     "DesktopSetupRequest",
+    "DesktopWaitState",
     "EncryptedDesktopMedia",
+    "batch_duration_ms",
     "desktop_app_state_options",
     "desktop_full_state",
     "desktop_observation_mode",
     "desktop_pairing_verification",
     "desktop_settle_ms",
+    "desktop_wait_for_timeout_ms",
+    "desktop_wait_state",
+    "desktop_window_id",
     "event_content",
+    "validate_batch_steps",
 ]

@@ -48,6 +48,7 @@ _READ_ONLY_ACTIONS = frozenset(
         "request_status",
         "list_apps",
         "get_app_state",
+        "wait_for",
         "screenshot",
         "browser_observe",
         "list_folders",

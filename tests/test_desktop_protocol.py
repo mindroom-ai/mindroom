@@ -8,16 +8,24 @@ from dataclasses import replace
 import pytest
 
 from mindroom.desktop.protocol import (
+    BATCH_STEP_ACTIONS,
+    DEFAULT_WAIT_FOR_TIMEOUT_MS,
+    DESKTOP_APP_ACTIONS,
     DESKTOP_APP_CONTROL_ACTIONS,
+    DESKTOP_CONTROL_ACTIONS,
     DESKTOP_DISCONNECT_CONFIRMED_EVENT_TYPE,
     DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE,
     DESKTOP_PAIRING_CONFIRM_EVENT_TYPE,
     DESKTOP_PAIRING_CONFIRMED_EVENT_TYPE,
     DESKTOP_SETUP_OFFER_EVENT_TYPE,
     DESKTOP_SETUP_REQUEST_EVENT_TYPE,
+    MAX_BATCH_STEP_WAIT_MS,
+    MAX_BATCH_STEPS,
+    MAX_BATCH_TOTAL_WAIT_MS,
     MAX_COMMAND_TTL_MS,
     MAX_SETTLE_MS,
     MAX_SHELL_OUTPUT_BYTES,
+    MAX_WAIT_FOR_TIMEOUT_MS,
     SHELL_OUTPUT_MIME_TYPE,
     DesktopAppStateOptions,
     DesktopCommand,
@@ -38,6 +46,10 @@ from mindroom.desktop.protocol import (
     desktop_observation_mode,
     desktop_pairing_verification,
     desktop_settle_ms,
+    desktop_wait_for_timeout_ms,
+    desktop_wait_state,
+    desktop_window_id,
+    validate_batch_steps,
 )
 
 
@@ -463,6 +475,70 @@ def test_observation_mode_and_settle_ms_validation() -> None:
             desktop_settle_ms(action, value, supplied=supplied, mode=mode)
 
 
+def test_wait_for_protocol_classification_and_parameter_validators() -> None:
+    """wait_for is a read-only app action with bounded timeout_ms and present/absent state validation."""
+    assert "wait_for" in DESKTOP_APP_ACTIONS
+    assert "wait_for" not in DESKTOP_CONTROL_ACTIONS
+    assert "wait_for" not in DESKTOP_APP_CONTROL_ACTIONS
+
+    command = DesktopCommand(
+        request_id="req-wait-1",
+        session_id="sess-1",
+        sequence=1,
+        issued_at_ms=1_000,
+        expires_at_ms=11_000,
+        action="wait_for",
+        requester_id="@alice:example.org",
+        agent_name="computer",
+        parameters={"app": "com.example.Editor", "text": "Confirm", "state": "present", "timeout_ms": 2_000},
+    )
+    assert DesktopCommand.from_content(command.to_content()) == command
+
+    for mode in ("tree", "screenshot", "both"):
+        assert desktop_observation_mode("wait_for", mode) == mode
+    with pytest.raises(DesktopProtocolError, match="wait_for action requires an observation"):
+        desktop_observation_mode("wait_for", "none")
+    with pytest.raises(DesktopProtocolError, match="requires an application control action"):
+        desktop_settle_ms("wait_for", 100, supplied=True, mode="both")
+
+    assert desktop_wait_state() == "present"
+    assert desktop_wait_state("present") == "present"
+    assert desktop_wait_state("absent") == "absent"
+    for bad_state in ("", "visible", None, 1):
+        with pytest.raises(DesktopProtocolError, match="present or absent"):
+            desktop_wait_state(bad_state)
+
+    assert desktop_wait_for_timeout_ms() == DEFAULT_WAIT_FOR_TIMEOUT_MS
+    assert desktop_wait_for_timeout_ms(1, supplied=True) == 1
+    assert desktop_wait_for_timeout_ms(MAX_WAIT_FOR_TIMEOUT_MS, supplied=True) == MAX_WAIT_FOR_TIMEOUT_MS
+    for bad_timeout in (None, True, False, 0, -5, MAX_WAIT_FOR_TIMEOUT_MS + 1, "1000"):
+        with pytest.raises(DesktopProtocolError, match=f"integer from 1 to {MAX_WAIT_FOR_TIMEOUT_MS}"):
+            desktop_wait_for_timeout_ms(bad_timeout, supplied=True)
+
+
+def test_window_id_protocol_validation() -> None:
+    """window_id is accepted only as a positive 32-bit integer on get_app_state, wait_for, and screenshot."""
+    assert desktop_window_id("get_app_state", None, supplied=False) is None
+    assert desktop_window_id("get_app_state", 1, supplied=True) == 1
+    assert desktop_window_id("wait_for", 42, supplied=True) == 42
+    assert desktop_window_id("screenshot", 0xFFFFFFFF, supplied=True) == 0xFFFFFFFF
+
+    for action, value, supplied, pattern in (
+        ("get_app_state", None, True, "positive integer"),
+        ("get_app_state", 0, True, "positive integer"),
+        ("get_app_state", -5, True, "positive integer"),
+        ("get_app_state", True, True, "positive integer"),
+        ("get_app_state", 0x100000000, True, "positive integer"),
+        ("get_app_state", "42", True, "positive integer"),
+        ("wait_for", 0, True, "positive integer"),
+        ("click", 42, True, "only supported for get_app_state, wait_for, and screenshot"),
+        ("status", 42, True, "only supported for get_app_state, wait_for, and screenshot"),
+        ("list_folders", 42, True, "only supported for get_app_state, wait_for, and screenshot"),
+    ):
+        with pytest.raises(DesktopProtocolError, match=pattern):
+            desktop_window_id(action, value, supplied=supplied)
+
+
 def test_app_state_filter_options_validation() -> None:
     """get_app_state filter options validate types, bounds, action scope, and tree observation mode."""
     assert desktop_app_state_options("get_app_state", {}) == DesktopAppStateOptions()
@@ -517,3 +593,84 @@ def test_full_state_validation() -> None:
     ):
         with pytest.raises(DesktopProtocolError, match=pattern):
             desktop_full_state(action, value, supplied=supplied)
+
+
+def test_validate_batch_steps_normalizes_valid_steps_and_enforces_limits() -> None:
+    """Every allowed batch step validates and defaults cleanly; disallowed actions, keys, and waits fail closed."""
+    assert "batch" not in BATCH_STEP_ACTIONS
+    assert "launch_app" not in BATCH_STEP_ACTIONS
+    normalized = validate_batch_steps(
+        [
+            {"action": "click_element", "element_ref": "ref-0"},
+            {"action": "set_value", "element_index": 1, "value": ""},
+            {"action": "scroll_element", "element_ref": "ref-1", "direction": "down"},
+            {"action": "perform_action", "element_index": 0, "action_name": "AXPress"},
+            {"action": "click", "x": 10, "y": 20},
+            {"action": "double_click", "x": 10, "y": 20, "button": "right"},
+            {"action": "hover", "x": 50, "y": 60},
+            {"action": "drag", "start_x": 1, "start_y": 2, "end_x": 3, "end_y": 4},
+            {"action": "type_text", "text": "hello"},
+            {"action": "keypress", "element_ref": "ref-1", "keys": ["Return"]},
+        ],
+        settle_ms=1_000,
+    )
+    assert len(normalized) == MAX_BATCH_STEPS
+    assert normalized[2]["pages"] == 1
+    assert normalized[4]["button"] == "left"
+    assert normalized[7]["duration_ms"] == 500
+    assert normalized[9] == {"action": "keypress", "element_ref": "ref-1", "keys": ["return"]}
+
+    with_waits = validate_batch_steps(
+        [
+            {"action": "wait", "ms": MAX_BATCH_STEP_WAIT_MS},
+            {"action": "scroll", "direction": "up", "x": 5, "y": 6},
+            {"action": "wait", "ms": 500},
+        ],
+        settle_ms=500,
+    )
+    assert with_waits[1] == {"action": "scroll", "direction": "up", "pages": 1, "x": 5, "y": 6}
+
+    for bad_steps, settle_ms, pattern in (
+        ([], 0, "1 to 10"),
+        ("not-a-list", 0, "1 to 10"),
+        ([{"action": "wait", "ms": 1}] * (MAX_BATCH_STEPS + 1), 0, "1 to 10"),
+        ([{"action": "batch", "steps": []}], 0, "Unsupported batch step 0"),
+        ([{"action": "launch_app"}], 0, "Unsupported batch step 0"),
+        ([{"action": "run_shell"}], 0, "Unsupported batch step 0"),
+        ([{"action": "browser_control"}], 0, "Unsupported batch step 0"),
+        ([{"action": "get_app_state"}], 0, "Unsupported batch step 0"),
+        ([{"action": "wait", "ms": 0}], 0, "between 1 and 2000"),
+        ([{"action": "wait", "ms": True}], 0, "between 1 and 2000"),
+        ([{"action": "wait", "ms": MAX_BATCH_STEP_WAIT_MS + 1}], 0, "between 1 and 2000"),
+        ([{"action": "wait", "ms": 100, "state_id": "s1"}], 0, "Unexpected parameters"),
+        ([{"action": "click_element", "element_index": 0, "app": "com.other"}], 0, "Unexpected parameters"),
+        ([{"action": "click_element"}], 0, "element_ref or element_index"),
+        ([{"action": "keypress", "keys": ["command", "q"]}], 0, "not allowed"),
+        ([{"action": "type_text", "text": "line1\nline2"}], 0, "control characters"),
+        ([{"action": "scroll", "direction": "down", "x": 10}], 0, "supplied together"),
+        (
+            [{"action": "wait", "ms": 2_000}, {"action": "wait", "ms": 1_001}],
+            0,
+            f"exceed {MAX_BATCH_TOTAL_WAIT_MS}ms",
+        ),
+        (
+            [{"action": "wait", "ms": 2_000}],
+            1_001,
+            f"exceed {MAX_BATCH_TOTAL_WAIT_MS}ms",
+        ),
+        (
+            [
+                {"action": "drag", "start_x": 0, "start_y": 0, "end_x": 10, "end_y": 10, "duration_ms": 2_000},
+                {"action": "drag", "start_x": 0, "start_y": 0, "end_x": 10, "end_y": 10, "duration_ms": 1_001},
+            ],
+            0,
+            f"exceed {MAX_BATCH_TOTAL_WAIT_MS}ms",
+        ),
+        (
+            [{"action": "drag", "start_x": 0, "start_y": 0, "end_x": 10, "end_y": 10}, {"action": "wait", "ms": 2_000}],
+            501,
+            f"exceed {MAX_BATCH_TOTAL_WAIT_MS}ms",
+        ),
+    ):
+        with pytest.raises(DesktopProtocolError, match=pattern):
+            validate_batch_steps(bad_steps, settle_ms=settle_ms)
