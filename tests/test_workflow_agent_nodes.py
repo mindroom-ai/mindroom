@@ -354,7 +354,7 @@ async def test_agent_whose_record_cannot_be_read_after_it_wrote_is_not_run_again
     async def unreadable(*_args: object, **_options: object) -> None:
         if read == "fails":
             msg = "The session store is locked."
-            raise OSError(msg)
+            raise sqlite3.OperationalError(msg)
 
     monkeypatch.setattr(agent_nodes, "read_child_run", unreadable)
     stack.context.config.models["default"].pricing = ModelPricing(input=1, output=1)
@@ -373,7 +373,7 @@ async def test_agent_whose_record_cannot_be_read_after_it_wrote_is_not_run_again
     waited = await stack.jobs.wait(stack.node_job("@0").job_id, owner=stack.context.execution_identity, depth=0)
     assert (waited.claim is not None, waited.job.consumed) == (True, read == "finds nothing")
     await stack.jobs.release_wait(waited.job.job_id, waited.claim)
-    unknown_spend = [{"cost_usd": 0.000014 if read == "finds nothing" else None, "cost_unknown": True}]
+    unknown_spend = [{"cost_usd": 0.000014, "cost_unknown": True}]
     assert stack.store.tree_usage_entries(stack.run_id) == unknown_spend
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)

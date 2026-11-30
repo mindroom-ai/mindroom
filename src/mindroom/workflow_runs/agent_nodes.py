@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import sqlite3
 import time
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace
@@ -584,21 +585,43 @@ async def await_child(  # noqa: C901
         else:
             # The job cannot be read while its requester's access resolves.
             await asyncio.sleep(RECHECK_SECONDS)
-    try:
-        outcome, usage = await _job_outcome(job, runtime, run, node)
-    except BaseException:
-        # Nothing was read, so nothing is this wait's to save: the outcome is the next reader's.
-        await jobs.release_wait(job_id, claim)
-        raise
+    outcome, usage, claim = await _read_claimed_job(job, claim, runtime, run, node)
     if timed_out and outcome[0] == "cancelled":
         # Only a turn that had started no tool call: one that had is not run again because its time ran out.
         outcome = ("timeout", "The agent did not finish in time and was stopped.")
     return outcome, usage, claim
 
 
-def unreadable_turn_usage(node: WorkflowNode) -> _TurnUsage:
+async def _read_claimed_job(
+    job: BackgroundJob,
+    claim: JobClaim,
+    runtime: AgentRuntime,
+    run: WorkflowRun,
+    node: WorkflowNode,
+) -> tuple[_ChildOutcome, _TurnUsage, JobClaim | None]:
+    """Read the claimed outcome, keeping its subtotal but not its claim when storage is unreadable."""
+    try:
+        outcome, usage = await _job_outcome(job, runtime, run, node)
+    except BaseException as exc:
+        # A failed read does not acknowledge the outcome. The authorized job snapshot can still price a lower bound.
+        await runtime.jobs.release_wait(job.job_id, claim)
+        if isinstance(exc, OSError | sqlite3.OperationalError):
+            logger.exception("workflow_agent_outcome_unreadable", run_id=node.run_id, key=node.key)
+            return ("indeterminate", str(exc)), unreadable_turn_usage(node, cost=delegation_child(job).cost_usd), None
+        raise
+    return outcome, usage, claim
+
+
+def unreadable_turn_usage(node: WorkflowNode, *, cost: float | None = None) -> _TurnUsage:
     """Keep an idempotent ledger entry for dispatched work whose outcome cannot be read."""
-    return [(int(node.links.get("turn", 1)), node.attempt, {"cost_usd": None, "cost_unknown": True})]
+    return [(int(node.links.get("turn", 1)), node.attempt, {"cost_usd": cost, "cost_unknown": True})]
+
+
+async def write_turn_usage(store: WorkflowRunStore, node: WorkflowNode, epoch: int, usage: _TurnUsage) -> None:
+    """Append this node generation's usage, refusing a superseded attempt's writes."""
+    add = partial(store.add_usage, node.run_id, node.key, node.generation, epoch=epoch)
+    for turn, attempt, entry in usage:
+        await asyncio.to_thread(add, turn, attempt, entry)
 
 
 def _job_turns(job: BackgroundJob) -> list[DelegationChild]:
@@ -973,9 +996,7 @@ async def _settle_turn(
     settled = False
     try:
         with suppress(SupersededAttemptError):
-            add = partial(engine.store.add_usage, node.run_id, node.key, node.generation, epoch=epoch)
-            for entry, attempt, used in usage:
-                await asyncio.to_thread(add, entry, attempt, used)
+            await write_turn_usage(engine.store, node, epoch, usage)
             outcome: Outcome | str | WorkflowNode = _turn_outcome(
                 node,
                 kind,

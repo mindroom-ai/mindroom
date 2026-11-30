@@ -51,6 +51,7 @@ from mindroom.llm.provider import (
     DeferredTools,
     ModelRequest,
     NativeCompactionReplay,
+    ProviderCallSink,
     ReasoningDelta,
     RequestOverrides,
     TextDelta,
@@ -92,6 +93,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.llm.provider import ModelProvider
+    from mindroom.llm.usage import ProviderCall
 
 _USAGE = {"prompt_tokens": 42, "completion_tokens": 12, "total_tokens": 54}
 _RESPONSE_USAGE = {"input_tokens": 42, "output_tokens": 12, "total_tokens": 54}
@@ -2040,11 +2042,18 @@ async def test_responses_failure_is_final_once_a_hosted_tool_started(
     monkeypatch.setattr(retry_stage, "_retry_delay_seconds", lambda _attempt: 0.0)
     reply = {**_responses_reply(*events), "drop_connection": drop_connection}
     built = _Built(tmp_path, _OPENAI_RESPONSES, reply)
+    attempts: list[ProviderCall] = []
+    request = ModelRequest(messages=[_user()], provider_call_sink=ProviderCallSink(record=attempts.append))
 
     with pytest.raises(ProviderUnavailable):
-        await _turn(built, ModelRequest(messages=[_user()]))
+        await _turn(built, request)
 
-    assert len(built.requests) == requests
+    assert len(built.requests) == len(attempts) == requests
+    if drop_connection:
+        # Buffered argument deltas showed provider progress but no complete tool call or usage.
+        assert {(call.outcome, call.time_to_first_token_ms, call.tokens) for call in attempts} == {
+            ("interrupted", None, None),
+        }
 
 
 _IDLE_LIMIT_SECONDS = 0.5

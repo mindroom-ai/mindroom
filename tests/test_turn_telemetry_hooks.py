@@ -29,8 +29,8 @@ from mindroom.hooks import (
     TurnPlan,
     hook,
 )
-from mindroom.llm.errors import AuthenticationFailed
-from mindroom.llm.provider import ModelIdentity, UsageReported
+from mindroom.llm.errors import AuthenticationFailed, ProviderUnavailable
+from mindroom.llm.provider import ModelIdentity, StreamProgress, UsageReported
 from mindroom.providers.identity import model_identity
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
@@ -213,7 +213,7 @@ async def test_cancelled_hook_observes_the_interrupted_provider_attempt(
     interrupted_steps = _streams_then_blocks("Partial.", running)
     provisional_usage = usage(8, 0)
     if provisional:
-        interrupted_steps.insert(0, UsageReported(provisional_usage))
+        interrupted_steps.insert(0, UsageReported(provisional_usage, final=False))
     turn = await _turn(
         tmp_path,
         monkeypatch,
@@ -249,6 +249,45 @@ async def test_cancelled_hook_observes_the_interrupted_provider_attempt(
     assert interrupted.cost_usd == (0.000008 if provisional else None)
     assert interrupted.time_to_first_token_ms is not None
     assert run.cost_usd == Decimal("0.000022" if provisional else "0.000014")
+    assert run.cost_unknown
+
+
+@pytest.mark.parametrize("provisional", [False, True], ids=["buffered-arguments", "provisional-usage"])
+async def test_transport_failure_after_provider_progress_keeps_incomplete_spend(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provisional: bool,
+) -> None:
+    """A retry after a transport failure reports the first dispatch, even with no visible output or final usage."""
+
+    async def disconnect() -> None:
+        msg = "Connection dropped"
+        raise ProviderUnavailable(msg, provider="OpenAI")
+
+    partial = usage(8, 0)
+    progress = UsageReported(partial, final=False) if provisional else StreamProgress()
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        scripts={"default": [[progress, Await(disconnect)], answer("Recovered.", usage(3, 1))]},
+    )
+    model = turn.bot.config.models["default"]
+    model.pricing = ModelPricing(input=1, output=2)
+    turn.models["default"].identity = model_identity(model)
+    install_model_providers(monkeypatch, {"default": pipeline_provider(turn.models["default"])})
+    seen = _observe(turn.bot)
+    await turn.runner.generate_response(_plain_request(_target()))
+
+    event, run = seen[-1]
+    assert event == EVENT_TURN_ENDED
+    assert run is not None
+    interrupted, completed = run.provider_calls
+    assert (interrupted.outcome, interrupted.time_to_first_token_ms) == ("interrupted", None)
+    assert interrupted.tokens == (partial.tokens if provisional else None)
+    assert interrupted.cost_usd == (0.000008 if provisional else None)
+    assert completed.cost_usd == 0.000005
+    assert run.cost_usd == Decimal("0.000013" if provisional else "0.000005")
     assert run.cost_unknown
 
 

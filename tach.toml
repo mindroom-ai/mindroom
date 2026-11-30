@@ -3792,6 +3792,7 @@ expose = [
     "unreadable_turn_usage",
     "wait_for_agent",
     "works",
+    "write_turn_usage",
 ]
 
 [[modules]]

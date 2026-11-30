@@ -49,6 +49,7 @@ from mindroom.workflow_runs.agent_nodes import (
     unreadable_turn_usage,
     wait_for_agent,
     works,
+    write_turn_usage,
 )
 from mindroom.workflow_runs.faults import hold
 from mindroom.workflow_runs.graph import node_label
@@ -1181,18 +1182,8 @@ async def reconcile(  # noqa: C901
         # anything. A handle without the mark that its job was handed over proves nothing either, since the job
         # starts before that mark is saved.
         state, _, error = indeterminate(node)
-        [(key, attempt, usage)] = unreadable_turn_usage(node)
         with suppress(SupersededAttemptError):
-            await asyncio.to_thread(
-                engine.store.add_usage,
-                node.run_id,
-                node.key,
-                node.generation,
-                key,
-                attempt,
-                usage,
-                epoch=epoch,
-            )
+            await write_turn_usage(engine.store, node, epoch, unreadable_turn_usage(node))
             await engine.settle_node(node, epoch, state=state, error=error)
     return False
 

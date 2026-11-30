@@ -398,6 +398,43 @@ async def test_a_background_subagent_counts_on_the_reply_that_waited_for_its_res
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("conversation", ["job"], indirect=True)
+async def test_collecting_a_fresh_vetoed_delegation_does_not_make_the_parent_cost_incomplete(
+    conversation: _Conversation,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A managed job vetoed before starting its child returns an error, but accrues no child spend."""
+    await conversation.open(mid=[answer("Unexpected execution", _CHILD_REQUEST)])
+    release = asyncio.Event()
+
+    async def veto(*, before: bool, **_kwargs: object) -> str | None:
+        if not before:
+            return None
+        await release.wait()
+        return "Blocked by policy"
+
+    monkeypatch.setattr("mindroom.delegation.hooks.dispatch_external_tool_hooks", veto)
+    await conversation.reply(_delegate("delegate", "mid", background_after=0), answer("Started", _LEADER_REQUEST))
+    assert conversation.runtime is not None
+    [job_id] = list(conversation.runtime._entries)
+    release.set()
+    await asyncio.wait_for(wait_for_status(conversation.runtime, job_id, "failed"), JOB_TEST_TIMEOUT)
+    telemetry = TurnTelemetry(conversation.config, "default", None)
+    await conversation.reply(
+        calls(tool_call("job", "wait", action="wait", job_id=job_id), metrics=_LEADER_REQUEST),
+        answer("Done", _LEADER_REQUEST),
+        telemetry=telemetry,
+    )
+    job = conversation.runtime.retained_job(job_id)
+    assert job is not None
+    assert job.consumed
+    assert telemetry.run is not None
+    assert telemetry.run.cost_usd == Decimal(_LEADER_USD)
+    assert telemetry.run.subagents_cost_usd is None
+    assert not telemetry.run.cost_unknown
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conversation", ["job"], indirect=True)
 @pytest.mark.parametrize("nested", ["before", "after", "before a new run"])
 async def test_a_subagent_that_waited_for_an_approval_counts_the_subagents_it_ran_before_and_after(
     conversation: _Conversation,

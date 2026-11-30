@@ -295,10 +295,12 @@ class _RequestAttempt:
     served_provider: str | None = None
     stop_reason: StopReason | None = None
     raw_stop_reason: str | None = None
+    saw_response: bool = False
     outcome: ProviderCallOutcome = "interrupted"
 
     def observe(self, event: StreamEvent) -> None:
         """Snapshot mutable usage before yielding its event; its token counts are already immutable."""
+        self.saw_response = True
         if isinstance(event, UsageReported):
             self.reported.observe(replace(event, usage=replace(event.usage)))
         elif isinstance(event, TurnCompleted):
@@ -433,7 +435,9 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
                 attempt.observe(event)
                 yield event
     except Exception:
-        attempt.outcome = "failed"
+        # Progress (including buffered tool arguments) or partial usage means the provider began a response.
+        if not attempt.saw_response:
+            attempt.outcome = "failed"
         raise
     finally:
         await attempt.finish(inner=inner, log=log, sink=request.provider_call_sink, context=context)
