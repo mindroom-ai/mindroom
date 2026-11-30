@@ -24,7 +24,8 @@ router:
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `model` | string | `"default"` | Model alias used for routing decisions |
-| `judgment` | object or null | `null` | Optional System One or OpenAI Decisions responder selection before LLM routing; see [Responder Selection Judgments](#responder-selection-judgments) |
+| `judgment` | string or null | `null` | Alias in [`judgments`](threads.md#judgment-backends); `null` uses `judgments.default` if configured, and `"disabled"` skips the judge and uses `router.model` |
+| `threshold` | number | `0.65` | Minimum probability from `0` to `1` to accept the judgment; ignored by LLM backends |
 | `access` | object or null | `null` | Whose messages are routed; see [Access Control](../authorization.md) |
 
 Point `model` at a cheap, fast alias to keep routing inexpensive.
@@ -77,34 +78,23 @@ Mention a specific agent or team to get an answer, or several agents for an ad-h
 
 ## Responder Selection Judgments
 
-Set `router.judgment` to let System One (TypeSafe), the OpenAI Decisions API, or a tool-free LLM choose among eligible responders before ordinary LLM routing.
-The same setting chooses the responder in multi-agent threads and refines ad hoc team mode.
-When it is unset, multi-agent thread selection uses `router.model` with any applicable room or thread model override, and team-mode refinement uses `router.model` directly.
+A [judgment backend](threads.md#judgment-backends) can choose among eligible responders before ordinary LLM routing.
+The same backend chooses the responder in multi-agent threads and refines ad hoc team mode.
+Without a judge, multi-agent thread selection uses `router.model` with any applicable room or thread model override, and team-mode refinement uses `router.model` directly.
 Both have a five-second deadline.
 Explicit mentions still choose who can answer, and access control and the single-candidate shortcut are unchanged.
 
-Set `TYPESAFE_API_KEY` in the process environment or the `.env` next to `config.yaml`, then enable it:
-
 ```yaml
+judgments:
+  fast:
+    provider: typesafe
 router:
   model: default
-  judgment:
-    provider: typesafe
-    threshold: 0.8
-    timeout_seconds: 1.5
+  judgment: fast
+  threshold: 0.65
 ```
 
-For the OpenAI Decisions API, set `provider: openai_decisions`; it uses the OpenAI API key described in [Judgment Backends](threads.md#judgment-backends).
-For a tool-free model, set `provider: llm` and `model` to an alias defined in `models`.
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `provider` | string | Required | `typesafe`, `openai_decisions`, or `llm` |
-| `model` | string | Required for `llm` | Configured model alias; not available for the decision APIs |
-| `threshold` | float | `0.8` | From `0` to `1`; both the chosen option's probability and the backend's confidence must reach it; decision APIs only |
-| `timeout_seconds` | float | `1.5` (decision APIs) or `5` (`llm`) | Positive deadline of at most `30` seconds |
-
-Unknown fields are rejected.
+For TypeSafe and OpenAI Decisions responder selection, both the chosen option's probability and the backend's confidence must reach `router.threshold`.
 
 For ordinary room routing, the backend receives each candidate's role, tools, delegation targets, and brief instructions, the current message, and the last three visible messages with senders replaced by aliases.
 Tool calls in those messages appear as `<tool>` tags with the same short input and output previews the chat shows.

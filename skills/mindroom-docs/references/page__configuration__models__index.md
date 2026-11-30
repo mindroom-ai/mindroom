@@ -712,27 +712,34 @@ A shared key still needs identical prefixes and tools, and provider routing can 
 Claude providers read a cached prompt for a small fraction of the normal input price and charge more than the normal price to write a new cache; the exact rates vary by model and provider.
 Switching models mid-thread therefore usually costs money, because the new model starts without a cache.
 Once the agent model's cache for a thread has expired, the next turn pays for a full write either way, and a cheaper model can continue a simple conversation for a fraction of the cost.
-Set `agents.<name>.cheap_model` to the agent's cheaper alternative and `agents.<name>.cold_cache` to let a judge switch to it:
+Set `defaults.cold_cache` to let a judge switch eligible agents to their `cheap_model`, or set `agents.<name>.cold_cache` to configure it for one agent.
+An omitted or `null` per-agent block inherits `defaults.cold_cache`, and per-agent fields override the corresponding default fields.
+Use `cold_cache: {}` to enable the switch or `cold_cache: {enabled: false}` on an agent to opt out.
 
 ```yaml
+judgments:
+  default:
+    provider: openai_decisions
+defaults:
+  cheap_model: fast  # An existing alias under models
+  cold_cache: {}  # Uses judgments.default
 agents:
-  assistant:
-    model: opus
-    cheap_model: haiku
+  helper:
+    display_name: Helper
     cold_cache:
-      judgment:
-        provider: openai_decisions
-        threshold: 0.8
+      enabled: false
 ```
 
-Set `defaults.cheap_model` to give every agent the same cheap model; an agent's own `cheap_model` wins, and an agent whose `model` is the default cheap model has none.
-`cold_cache: {}` enables the switch with the default judge, which asks `cheap_model` itself whether it can answer.
-`cold_cache` requires a cheap model, and the cheap model needs `context_window` set on both models or neither; when set, it must be at least the agent model's.
+An agent's own `cheap_model` takes precedence over `defaults.cheap_model`.
+Inherited cold-cache switching skips agents without a compatible cheap model; enabling it on an agent explicitly requires one.
+The cheap model must differ from the agent's model, and `context_window` must be set on both models or neither; when set, the cheap model's window must be at least as large.
 
 | `cold_cache` field | Type | Default | Description |
 |-------|------|---------|-------------|
+| `enabled` | bool | `true` | Whether to consider switching cold threads when the block is configured |
 | `idle_seconds` | integer or null | `null` | Override the idle time in seconds (at least `1`) before a thread counts as cold |
-| `judgment` | object or null | `null` | LLM model alias, TypeSafe, or OpenAI Decisions backend; see [Judgment Backends](https://docs.mindroom.chat/configuration/threads/#judgment-backends). Unset asks `cheap_model` itself |
+| `judgment` | string or null | `null` | Alias in [`judgments`](https://docs.mindroom.chat/configuration/threads/#judgment-backends); `null` uses `judgments.default` if configured. With no default or with `"disabled"`, the cheap model itself decides |
+| `threshold` | number | `0.8` | Minimum probability from `0` to `1` to switch; ignored by LLM backends |
 
 The idle time starts at the agent's last reply in the thread, including its final edit.
 If `idle_seconds` is unset, MindRoom waits until the model route's cache is expected to have expired, or one hour on routes without a cache policy.
@@ -748,7 +755,7 @@ Warm turns make no judgment call.
 An accepted switch is saved as the agent's thread override, like `!model`, so the thread stays on the cheap model without further judgments, even after the cheap model's own cache expires.
 `!model` shows it, and `!model reset` or another `!model` choice ends it.
 `!model reset` returns the thread to automatic selection, so a later idle turn can switch it again; choose the agent's model with `!model` to keep it.
-Removing `cold_cache` stops new switches, and after a `cheap_model` change new switches use the new model; threads that already switched stay on their saved model until their override is reset.
+Disabling cold-cache switching stops new switches, and changing `cheap_model` changes only future switches; threads that already switched stay on their saved model until their override is reset.
 
 The switch never happens when a scheduled model, a `!model` or `!room_model` override (even one naming the agent's own model), or a `room_models` entry that selects a different model applies, or when the request carries images, audio, video, or files, or regenerates or resumes an earlier answer.
 Earlier attachments reach the judge only as placeholders, so pick a cheap model that supports the same media as the agent model.

@@ -58,6 +58,7 @@ Keep `models.default` configured, because room topic generation and automatic th
 | `models` | Model providers and IDs | [Models](https://docs.mindroom.chat/configuration/models/) |
 | `teams` | Multi-agent collaboration | [Teams](https://docs.mindroom.chat/configuration/teams/) |
 | `router` | Message routing | [Router](https://docs.mindroom.chat/configuration/router/) |
+| `judgments` | Named decision backends shared by routing, agent features, contact checks, and trigger triage | [Judgment Backends](https://docs.mindroom.chat/configuration/threads/#judgment-backends) |
 | `defaults` | Fallback values for agent settings and global-only behavior | [Agents — Defaults](https://docs.mindroom.chat/configuration/agents/#defaults) |
 | `memory` | Memory backends and embedder | [Memory](https://docs.mindroom.chat/memory/) |
 | `knowledge_bases` | File-backed knowledge bases | [Knowledge Bases](https://docs.mindroom.chat/knowledge/) |

@@ -10,24 +10,26 @@ Use the template's `access` (see [Letting Agents Talk to Each Other](https://doc
 ## Setup
 
 ```yaml
+judgments:
+  fast:
+    provider: llm
+    model: fast  # An existing alias under models
 rooms:
   lobby: {}
 personal_agents:
-  mind:
+  helper:
     agent:
-      display_name: "{user_display_name}'s Mind"
-      model: sonnet
+      display_name: "{user_display_name}'s Assistant"
+      model: default
       tools: [google_calendar]
       contacts:
         rules:
           - Never share passwords, keys, or other credentials.
           - From my calendar, share only when I am free or busy, never what the events are.
         tools: [google_calendar]
-        judgment:
-          provider: llm
-          model: fast
+        judgment: fast
 personal_rooms:
-  agent: mind
+  agent: helper
   onboarding_rooms: [lobby]
 ```
 
@@ -107,19 +109,21 @@ Rules, tools, the judge, the message policy, and `defaults.max_consecutive_agent
 
 ## Configuration
 
-`contacts` is an object on an agent; set it to `{}` to enable contacts with no default rules, tools, or judge.
+`contacts` is an object on an agent; set it to `{}` to enable contacts with no default rules or tools and the default judge, if configured.
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `rules` | list of strings | `[]` | Rules for every contact of this agent; owners can add rules for a contact but cannot remove these |
 | `tools` | list of tool names | `[]` | Tools a contact turn offers when the owner chose none for that contact; `matrix_message` is always offered |
-| `judgment` | object or null | `null` | A [judgment backend](https://docs.mindroom.chat/configuration/threads/#judgment-backends) that checks each message against the rules; `null` runs no judge |
+| `judgment` | string or null | `null` | Alias in [`judgments`](https://docs.mindroom.chat/configuration/threads/#judgment-backends) that checks each message against the rules; `null` uses `judgments.default` if configured, and `"disabled"` skips the check |
+| `threshold` | number | `0.8` | Minimum probability from `0` to `1` that the message follows the rules; ignored by LLM backends |
 | `remote_agents` | list of Matrix IDs | `[]` | Exact or wildcard Matrix IDs of agents of other MindRoom deployments that this agent may ask and be asked by; `[]` keeps contacts within this deployment (see [Contacts With Other Deployments](#contacts-with-other-deployments)) |
 
 `tools` names the agent's own toolkits, never function names.
 It cannot include `contacts`, `delegate`, `agent_manager`, `self_config`, `config_manager`, `workflow` (and its deprecated alias `dynamic_workflow`), `claude_agent`, `skill_manage`, `dynamic_tools`, or `matrix_user`, which fail validation with `contacts.tools may not include <tool>`.
 Tools that need the room they run in, such as `scheduler`, `todo`, `attachments`, `script`, and the other `matrix_*` and `thread_*` tools, are never offered in contact turns even when listed; `matrix_message` is the only one a contact turn gets.
 Changes to `contacts` apply from the agent's next turn without a restart.
+MindRoom warns at startup or config reload when an agent has `contacts.rules` but no judge; set `judgment: disabled` to opt out intentionally and silence the warning.
 
 Only personal agents built from a `personal_agents` template can be contacts; agents authored under `agents:` and agents created with `agent_manager_write(action="create", ...)` cannot.
 
@@ -193,7 +197,7 @@ The checks run in order:
 
 1. A new message is refused once the conversation already ends with [`defaults.max_consecutive_agent_replies`](https://docs.mindroom.chat/configuration/agents/#defaults) agent messages in a row, until a person writes.
 2. Plugin hooks on [`contact:before_send`](https://docs.mindroom.chat/hooks/#policy) run in priority order and can rewrite, return, or block the message.
-3. When `contacts.judgment` is set, the judge decides whether the text follows the agent's rules for the contact.
+3. When a contact judge is configured or inherited, it decides whether the text follows the agent's rules for the contact.
    It sees only the message, the rules, the sending agent and its owner, and the recipient, not the conversation, and it reads "I" and "my" in the rules as meaning the agent's owner.
 
 | Outcome | Result |

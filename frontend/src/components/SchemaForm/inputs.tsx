@@ -318,7 +318,9 @@ export function ScalarInput({
       : node.kind === "string" &&
           (reference === "model" ||
             reference === "agent" ||
-            reference === "personal_room_agent")
+            reference === "personal_room_agent" ||
+            reference === "judgment" ||
+            reference === "judgment_or_disabled")
         ? references[reference]
         : null;
 

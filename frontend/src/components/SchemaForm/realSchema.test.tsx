@@ -57,6 +57,16 @@ function expandEverything() {
   }
 }
 
+function judgmentChoices() {
+  return screen
+    .getAllByRole<HTMLSelectElement>("combobox", { name: "Judgment" })
+    .map((select) =>
+      Array.from(select.options, (option) => option.value).filter(
+        (value) => !value.startsWith("__"),
+      ),
+    );
+}
+
 function StatefulSection({ definition }: { definition: string }) {
   const [value, setValue] = useState<Record<string, unknown>>({});
   return (
@@ -99,6 +109,7 @@ describe("forms rendered from the real configuration schema", () => {
           },
         },
         agents: {},
+        judgments: { fast: { provider: "llm", model: "default" } },
         defaults: { markdown: true, tools: ["scheduler"] },
         router: { model: "default" },
       },
@@ -121,26 +132,53 @@ describe("forms rendered from the real configuration schema", () => {
       fireEvent.click(screen.getByRole("button", { name: section.title }));
       expandEverything();
       if (section.id === "router") {
-        // The optional judgment block starts on the LLM variant.
-        const judgmentType = screen.getByRole("combobox", {
-          name: "Judgment type",
-        });
-        expect(judgmentType).toHaveDisplayValue("LLM");
-        expect(
-          screen.getByRole("spinbutton", { name: "Timeout seconds" }),
-        ).toBeInTheDocument();
-
-        const typesafe = within(judgmentType).getByRole<HTMLOptionElement>(
-          "option",
-          { name: "TypeSafe" },
-        );
-        fireEvent.change(judgmentType, { target: { value: typesafe.value } });
+        expect(judgmentChoices()).toEqual([["fast", "disabled"]]);
         expect(
           screen.getByRole("spinbutton", { name: "Threshold" }),
-        ).toBeInTheDocument();
+        ).toHaveAttribute("placeholder", "Default: 0.65");
       }
     }
     expect(consoleError).not.toHaveBeenCalled();
+  });
+
+  it("edits the judgment registry and shows its new aliases in the defaults", () => {
+    render(<Settings />);
+    fireEvent.click(screen.getByRole("button", { name: "Judgments" }));
+    expandEverything();
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "New judgments key" }),
+      {
+        target: { value: "default" },
+      },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Add judgments key" }));
+
+    const type = screen.getByRole("combobox", { name: "default type" });
+    const savedDefault = () =>
+      useConfigStore.getState().config?.judgments?.default;
+    expect(type).toHaveDisplayValue("LLM");
+    expect(savedDefault()).toEqual({ provider: "llm", model: "default" });
+    for (const [label, provider] of [
+      ["TypeSafe", "typesafe"],
+      ["OpenAI decisions", "openai_decisions"],
+    ]) {
+      const option = within(type).getByRole<HTMLOptionElement>("option", {
+        name: label,
+      });
+      fireEvent.change(type, { target: { value: option.value } });
+      expect(savedDefault()).toEqual({ provider });
+    }
+    expect(judgmentChoices()).toEqual([
+      ["default", "fast", "disabled"], // participation
+      ["default", "fast"], // mid_turn
+      ["default", "fast", "disabled"], // cold_cache
+    ]);
+    expect(
+      screen.getByRole("combobox", { name: "Cheap model" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getAllByRole("spinbutton", { name: "Threshold" }),
+    ).toHaveLength(3);
   });
 
   it("leaves Agent Keys settings out, so nothing of the broker shows while it is off", () => {
@@ -240,13 +278,18 @@ describe("forms rendered from the real configuration schema", () => {
     render(<StatefulSection definition={definition} />);
     expandEverything();
     if (definition === "AgentConfig") {
-      // Reached through participation and its optional judgment union.
       expect(
         screen.getByRole("spinbutton", { name: "Debounce seconds" }),
       ).toBeInTheDocument();
+      expect(judgmentChoices()).toEqual([
+        ["fast", "disabled"], // participation
+        ["fast", "disabled"], // contacts
+        ["fast"], // mid_turn
+        ["fast", "disabled"], // cold_cache
+      ]);
       expect(
-        screen.getAllByRole("combobox", { name: "Judgment type" }).length,
-      ).toBeGreaterThan(0);
+        screen.getAllByRole("spinbutton", { name: "Threshold" }),
+      ).toHaveLength(4);
     }
     expect(consoleError).not.toHaveBeenCalled();
   });

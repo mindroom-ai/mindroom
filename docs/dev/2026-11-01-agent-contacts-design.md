@@ -163,7 +163,7 @@ Every `matrix_message` send, edit, or reaction by an agent party into its contac
    Edits and reactions add no message, so they do not count.
 2. Plugin hooks on the new `contact:before_send` event run in priority order.
    A text the hooks leave blank is denied before the judge, because without a judge nothing else would stop an empty message.
-3. When the agent's `contacts.judgment` is set, the judgment layer answers whether the final text follows the effective rules, given the rules and the text.
+3. When the agent configures or inherits a contact judge, the judgment layer answers whether the final text follows the effective rules, given the rules and the text.
    A no becomes a revise whose feedback quotes the rules.
    The judge sees only the draft, not the conversation, which is what decides whether the draft discloses too much and keeps the judgment request small.
    Its question names the agent, the owner it writes for, and the recipient, and says that "I" and "my" in the rules mean the owner, because owners write rules about themselves while their agent writes about them in the third person.

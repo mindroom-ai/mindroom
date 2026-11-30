@@ -14,13 +14,22 @@ const ROOT: JsonSchema = {
   properties: {
     agents: { type: "object", additionalProperties: { type: "object" } },
     defaults: { $ref: "#/$defs/DefaultsConfig" },
+    judgments: { type: "object", additionalProperties: { type: "object" } },
     router: { $ref: "#/$defs/RouterConfig" },
     room_defaults: { $ref: "#/$defs/RoomDefaultsConfig" },
     timezone: { type: "string", default: "UTC" },
     brand_new_root: { type: "boolean", default: false },
   },
   $defs: {
-    DefaultsConfig: objectOf("markdown", "tools", "brand_new_default"),
+    DefaultsConfig: objectOf(
+      "markdown",
+      "tools",
+      "cheap_model",
+      "cold_cache",
+      "mid_turn",
+      "participation",
+      "brand_new_default",
+    ),
     RouterConfig: objectOf("model"),
     RoomDefaultsConfig: objectOf("admins", "encrypted", "brand_new_room_key"),
   },
@@ -38,6 +47,18 @@ describe("resolveSettingsSections", () => {
     ]);
     expect(byId.tools.entries).toEqual([{ root: "defaults", keys: ["tools"] }]);
     expect(byId.router.entries).toEqual([{ root: "router" }]);
+  });
+
+  it("puts the registry and judgment defaults immediately before Router", () => {
+    const routerIndex = sections.findIndex(({ id }) => id === "router");
+    expect(sections[routerIndex - 1].id).toBe("judgments");
+    expect(byId.judgments.entries).toEqual([
+      { root: "judgments" },
+      {
+        root: "defaults",
+        keys: ["participation", "mid_turn", "cold_cache", "cheap_model"],
+      },
+    ]);
   });
 
   it("drops sections whose roots the schema lacks", () => {
