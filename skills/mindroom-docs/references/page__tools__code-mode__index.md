@@ -103,7 +103,7 @@ Check the original call's effects before retrying, because an unavailable result
 In standard mode, code mode is available automatically in `run_shell_command` for an agent's direct Matrix reply when its shell meets the [deployment requirements](https://docs.mindroom.chat/tools/agent-cli/#deployment-requirements).
 MindRoom mentions `mindroom-agent` in the agent's instructions when this access is available.
 The agent keeps all its normal tools, so it can call them directly or batch the eligible ones from Python.
-Tools that may require approval, ask the requester a question, delegate, manage background jobs, or end the turn stay direct-only in standard mode.
+Tools that may require approval, delegate, manage background jobs, or end the turn stay direct-only in standard mode.
 Standard-mode CLI access is unavailable when `run_shell_command` is configured to pause the reply for approval or after the reply has paused for any approval.
 A shell approval handled by a managed background job does not by itself disable CLI access.
 Standard subagents, team members, call agents, silent listening turns, OpenAI-compatible API requests, and local OS-sandboxed shells (`local_sandbox != "off"`) do not get this standard-mode CLI access.
@@ -112,7 +112,7 @@ A [sandboxed named worker](https://docs.mindroom.chat/tools/execution-and-coding
 Minimal mode normally replaces the full prompt and tool schemas with a short prompt and one Bash tool.
 Use `!mode <agent> minimal` in a Matrix conversation, `run_subagent(minimal=True)` for an eligible child, or `minimal=True` for a [headless run](https://docs.mindroom.chat/headless/#minimal-mode).
 With CLI access, the agent uses `mindroom-agent`, including `mindroom-agent python`, to discover and call its other tools.
-A sandboxed minimal child (`run_subagent(..., minimal=True, sandbox=True)`) gets Bash and, when offered, direct `read_tool_output` access for saved tool output.
+A sandboxed minimal child (`run_subagent(..., minimal=True, sandbox=True)`) gets Bash and, when offered, direct `read_tool_output` access for pruned inline output from its own conversation.
 It receives no CLI grant and cannot use code mode to call tools.
 See [Minimal Agent Mode](https://docs.mindroom.chat/tools/agent-cli/) for `!mode`, `minimal_instructions`, and the CLI subcommands.
 

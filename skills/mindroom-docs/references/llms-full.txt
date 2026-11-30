@@ -1906,7 +1906,7 @@ agents:
 | `skills` | list | `[]` | Skill names the agent can use; see [Skills](https://docs.mindroom.chat/skills/) |
 | `skill_learning` | object | disabled | [Automatic skill learning](https://docs.mindroom.chat/skills/#settings), separate from `learning` |
 | `instructions` | list | `[]` | Extra lines appended to the system prompt after the role |
-| `minimal_instructions` | list | `[]` | Guidance included on every minimal-mode request; see [Prompt and `minimal_instructions`](https://docs.mindroom.chat/tools/agent-cli/#prompt-and-minimal_instructions) |
+| `minimal_instructions` | list | `[]` | Guidance included on ordinary minimal-mode requests; see [Prompt and `minimal_instructions`](https://docs.mindroom.chat/tools/agent-cli/#prompt-and-minimal_instructions) |
 | `rooms` | list | `[]` | Room keys or Matrix room IDs to join; missing managed rooms are created (see [Rooms](https://docs.mindroom.chat/rooms/#configuration)) |
 | `accept_invites` | bool or list | `true` | `true` accepts every room invitation, `false` or `[]` accepts none, and a list accepts only inviters matching an exact or wildcard Matrix user ID. Rooms joined this way are kept across restarts. Joining a room never grants its members access; see [Authorization](https://docs.mindroom.chat/authorization/) |
 | `access` | object | `null` | Who may converse with the agent: `current_room_members`, `members_of_rooms`, and `users`. When omitted, members of the agent's own managed `rooms` have access. See [Responder access](https://docs.mindroom.chat/authorization/#responder-access) |
@@ -9890,7 +9890,7 @@ When two toolkits define a function with the same name, the one listed first in 
 
 ## Minimal Mode
 
-In [minimal mode](https://docs.mindroom.chat/tools/agent-cli/), every request still exposes only Bash.
+In CLI-enabled [minimal mode](https://docs.mindroom.chat/tools/agent-cli/), every request still exposes only Bash.
 The agent lists and calls its deferred tools through `mindroom-agent` like its other tools.
 
 # Code Mode
@@ -9998,7 +9998,7 @@ Check the original call's effects before retrying, because an unavailable result
 In standard mode, code mode is available automatically in `run_shell_command` for an agent's direct Matrix reply when its shell meets the [deployment requirements](https://docs.mindroom.chat/tools/agent-cli/#deployment-requirements).
 MindRoom mentions `mindroom-agent` in the agent's instructions when this access is available.
 The agent keeps all its normal tools, so it can call them directly or batch the eligible ones from Python.
-Tools that may require approval, ask the requester a question, delegate, manage background jobs, or end the turn stay direct-only in standard mode.
+Tools that may require approval, delegate, manage background jobs, or end the turn stay direct-only in standard mode.
 Standard-mode CLI access is unavailable when `run_shell_command` is configured to pause the reply for approval or after the reply has paused for any approval.
 A shell approval handled by a managed background job does not by itself disable CLI access.
 Standard subagents, team members, call agents, silent listening turns, OpenAI-compatible API requests, and local OS-sandboxed shells (`local_sandbox != "off"`) do not get this standard-mode CLI access.
@@ -10007,7 +10007,7 @@ A [sandboxed named worker](https://docs.mindroom.chat/tools/execution-and-coding
 Minimal mode normally replaces the full prompt and tool schemas with a short prompt and one Bash tool.
 Use `!mode <agent> minimal` in a Matrix conversation, `run_subagent(minimal=True)` for an eligible child, or `minimal=True` for a [headless run](https://docs.mindroom.chat/headless/#minimal-mode).
 With CLI access, the agent uses `mindroom-agent`, including `mindroom-agent python`, to discover and call its other tools.
-A sandboxed minimal child (`run_subagent(..., minimal=True, sandbox=True)`) gets Bash and, when offered, direct `read_tool_output` access for saved tool output.
+A sandboxed minimal child (`run_subagent(..., minimal=True, sandbox=True)`) gets Bash and, when offered, direct `read_tool_output` access for pruned inline output from its own conversation.
 It receives no CLI grant and cannot use code mode to call tools.
 See [Minimal Agent Mode](https://docs.mindroom.chat/tools/agent-cli/) for `!mode`, `minimal_instructions`, and the CLI subcommands.
 
@@ -10268,7 +10268,7 @@ A command's `timeout` stops the command, not the calls it started: its Bash call
 In standard mode, `max_tool_calls_per_turn` counts CLI tool calls separately from direct tool calls.
 In minimal mode, each Bash call counts against the same budget as the CLI tool calls it makes.
 A CLI tool call over its budget returns a failed receipt without running.
-One response keeps up to 1024 CLI call receipts and permits up to 64 active CLI operations at once, rejecting further tool-call submissions when either limit is reached.
+One response keeps at most 1024 CLI call receipts and runs at most 64 CLI operations at once, rejecting new submissions that exceed either limit.
 CLI call receipts do not survive a MindRoom restart.
 A pending approval still resumes after a restart once it is decided, but MindRoom does not rerun the Bash script that requested it; when the approval was for the Bash command itself, the agent is told the command did not run and can issue it again.
 

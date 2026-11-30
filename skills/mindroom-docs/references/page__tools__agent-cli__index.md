@@ -211,7 +211,7 @@ A command's `timeout` stops the command, not the calls it started: its Bash call
 In standard mode, `max_tool_calls_per_turn` counts CLI tool calls separately from direct tool calls.
 In minimal mode, each Bash call counts against the same budget as the CLI tool calls it makes.
 A CLI tool call over its budget returns a failed receipt without running.
-One response keeps up to 1024 CLI call receipts and permits up to 64 active CLI operations at once, rejecting further tool-call submissions when either limit is reached.
+One response keeps at most 1024 CLI call receipts and runs at most 64 CLI operations at once, rejecting new submissions that exceed either limit.
 CLI call receipts do not survive a MindRoom restart.
 A pending approval still resumes after a restart once it is decided, but MindRoom does not rerun the Bash script that requested it; when the approval was for the Bash command itself, the agent is told the command did not run and can issue it again.
 
