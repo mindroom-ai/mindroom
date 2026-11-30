@@ -16,6 +16,7 @@ Use these tools to inspect and edit files, run shell commands or Python, manage 
 - [`shared_directories`] - Directories an agent creates and invites other agents to read.
 - [`docker`] - Docker container, image, volume, and network management.
 - [`calculator`] - Exact arithmetic without code execution.
+- [`code_mode`] - Compose an agent's tools in sandboxed Python without shell access.
 - [`python_sandbox`] - Sandboxed Python for in-memory calculations, data parsing, dates, and text processing.
 - [`reasoning`] - `think` and `analyze` scratchpad steps.
 - [`file_generation`] - JSON, CSV, PDF, DOCX, HTML, text, and source-code file exports.
@@ -26,7 +27,7 @@ Use these tools to inspect and edit files, run shell commands or Python, manage 
 
 None of these tools needs credentials or dashboard setup; `docker` needs Docker daemon access in the runtime that runs it.
 `docker`, `file_generation`, and `visualization` depend on the `docker`, `reportlab` and `python-docx`, and `matplotlib` packages, which install on first use unless [automatic dependency installation](https://docs.mindroom.chat/tools/#automatic-dependency-installation) is disabled.
-`python_sandbox` needs `pydantic-monty`, available through the `mindroom[python_sandbox]` extra.
+`code_mode` and `python_sandbox` need `pydantic-monty`, available through the `mindroom[python_sandbox]` extra.
 
 ### Where these tools run
 
@@ -565,6 +566,26 @@ calculate("divide", 22, 7)
 calculate("factorial", 6)
 calculate("is_prime", 97)
 ```
+
+## [`code_mode`]
+
+Add `code_mode` to an agent's `tools` to call its other authorized tools from one Python snippet. No `shell` toolkit is needed.
+Each `code_mode(code, timeout=None)` call runs in a fresh Monty worker with no direct filesystem, network, environment, or subprocess access.
+Discover callable tools with `list_tools()`, `search_tools(query)`, or `describe_tool(toolkit, function)`.
+Approval-gated tools, jobs, run controls, delegation, and recursive Code Mode calls are not available inside the script.
+
+```python
+import json
+
+first = json.loads(tool("calculator", "calculate", action="multiply", a=6, b=7))
+second = json.loads(tool("calculator.calculate", action="add", a=first["result"], b=1))
+second["result"]  # 43
+```
+
+`batch([(toolkit, function, kwargs), ...], max_concurrent=8)` runs independent calls concurrently and returns one result or error per item, in input order.
+A failed `tool()` call raises `RuntimeError` in the script. The tool returns bounded printed output, the final expression's value if not `None`, and a call summary.
+The timeout defaults to 30 seconds and can be raised to 120. After the deadline, no more guest calls start; cleanup waits for any synchronous host tool already running to finish safely.
+Each script has a maximum of 64 tool calls, subject to the remaining turn budget.
 
 ## [`python_sandbox`]
 

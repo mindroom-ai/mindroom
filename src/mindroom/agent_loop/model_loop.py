@@ -250,6 +250,8 @@ async def run_model_loop(  # noqa: C901
     # counted stay out.
     progress = _Progress(calls_so_far=len(record.tools or ()) - record.uncounted_tool_calls)
     if resumed is not None:
+        if tools.code_mode is not None and max_tool_calls_per_turn is not None:
+            tools.code_mode.remaining = max_tool_calls_per_turn - progress.calls_so_far - record.code_mode_tool_calls
         async for event in _answer_resumed(resumed, state, progress, hooks):
             yield event
     while not (progress.stopped or progress.paused):
@@ -295,7 +297,14 @@ async def run_model_loop(  # noqa: C901
             if not any(hook(state, can_request) for hook in hooks.continue_after_text):
                 break
             continue
-        batch_events = _run_tool_batch(message, turn.stop_reason, state, progress, hooks, max_tool_calls_per_turn)
+        batch_events = _run_tool_batch(
+            message,
+            turn.stop_reason,
+            state,
+            progress,
+            hooks,
+            max_tool_calls_per_turn=max_tool_calls_per_turn,
+        )
         # A batch yields while some of its calls still run, so a consumer that closes the run closes the batch too,
         # which stops those calls before the run stores its record.
         async with closing_async_stream(batch_events):
@@ -422,12 +431,13 @@ def _accept_turn(
         _add_text(message.get_content_string(), state, progress)
 
 
-async def _run_tool_batch(
+async def _run_tool_batch(  # noqa: C901
     message: Message,
     stop_reason: StopReason | None,
     state: LoopState,
     progress: _Progress,
     hooks: LoopHooks,
+    *,
     max_tool_calls_per_turn: int | None,
 ) -> AsyncIterator[ToolStarted | ToolProgress | ToolCompleted | TextDelta]:
     """Answer one assistant message's tool calls with what ``answer_tool_calls`` gives, else plan and run them.
@@ -438,6 +448,7 @@ async def _run_tool_batch(
     finished.
     """
     assert message.tool_calls
+    calls_so_far = progress.calls_so_far + state.record.code_mode_tool_calls
     answers = None if hooks.answer_tool_calls is None else hooks.answer_tool_calls(state.messages, stop_reason)
     if answers is not None:
         batch = answered_tool_batch(answers)
@@ -447,7 +458,7 @@ async def _run_tool_batch(
         batch = plan_tool_batch(
             message.tool_calls,
             state.offered.functions,
-            calls_so_far=progress.calls_so_far,
+            calls_so_far=calls_so_far,
             max_tool_calls_per_turn=max_tool_calls_per_turn,
             entity=_entity(state.record),
             failing_tools=state.record.failing_tools,
@@ -462,7 +473,16 @@ async def _run_tool_batch(
         if isinstance(call, RefusedCall):
             yield ToolCompleted(call.execution.call)
     executed: list[Message] = []
-    finished = dispatch_tool_calls(batch.planned, run=state.run, middleware=hooks.tool_middleware)
+    charged_refusals = sum(isinstance(call, RefusedCall) and call.counts for call in batch.calls)
+    code_mode = state.offered.code_mode
+    if code_mode is not None:
+        # Reserve the entire native batch before any of its scripts can spend the shared budget.
+        code_mode.remaining = (
+            None
+            if max_tool_calls_per_turn is None
+            else max_tool_calls_per_turn - calls_so_far - charged_refusals - len(batch.planned)
+        )
+    finished = dispatch_tool_calls(batch.planned, run=state.run, middleware=hooks.tool_middleware, code_mode=code_mode)
     async with closing_async_stream(finished):
         async for item in finished:
             if isinstance(item, ToolProgress):
@@ -474,7 +494,7 @@ async def _run_tool_batch(
     # The calls that ran tell whether their tools work, in call order whatever order they finished in.
     count_tool_failures(state.record.failing_tools, (call.execution for call in batch.planned))
     count_tool_refusals(state.record.failing_tools, batch)
-    progress.calls_so_far += len(executed) + sum(isinstance(call, RefusedCall) and call.counts for call in batch.calls)
+    progress.calls_so_far += len(executed) + charged_refusals
     # A call of this batch paused, or a tool left a decision on the record (a delegation whose member paused).
     progress.paused = batch.paused or _waits_for_decision(state.record)
     async for event in _settle_batch(batch.answers(executed), state, progress, hooks.after_tool_batch):
@@ -529,7 +549,12 @@ async def _answer_resumed(
                 # results of those before it.
                 await hooks.before_dispatch(state, [planned])
             yield ToolStarted(execution.call)
-            finished = dispatch_tool_calls([planned], run=state.run, middleware=hooks.tool_middleware)
+            finished = dispatch_tool_calls(
+                [planned],
+                run=state.run,
+                middleware=hooks.tool_middleware,
+                code_mode=state.offered.code_mode,
+            )
             async with closing_async_stream(finished):
                 async for item in finished:
                     if isinstance(item, ToolProgress):

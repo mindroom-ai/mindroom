@@ -324,12 +324,35 @@ def check_prepared_catalog_authority(catalog: PreparedAgentToolCatalog, *, key: 
     return current
 
 
-def _prepared_requester_allowed(catalog: PreparedAgentToolCatalog, config: Config) -> bool:
+def _prepared_requester_allowed(
+    catalog: PreparedAgentToolCatalog,
+    config: Config,
+    *,
+    allow_team_member: bool,
+) -> bool:
     context = catalog.runtime_context
     if context is not None:
+        responder = context.agent_name
+        if (
+            allow_team_member
+            and context.parent_turn_id is None
+            and (original_team := context.config.teams.get(context.recipient)) is not None
+        ):
+            # A configured team authorizes its member turn, not a delegated child using its transport.
+            # A changed roster or lost room
+            # invalidates that prepared authority; do not fall back to the member's independent access.
+            team = config.teams.get(context.recipient)
+            if (
+                team is None
+                or responder not in original_team.agents
+                or responder not in team.agents
+                or not set(original_team.rooms) <= set(team.rooms)
+            ):
+                return False
+            responder = context.recipient
         return is_sender_allowed_for_entity_replies_in_room(
             context.requester_id,
-            (context.agent_name,),
+            (responder,),
             config,
             context.room_id,
             context.runtime_paths,
@@ -352,8 +375,12 @@ async def authorize_prepared_tool_call(
     binding: PreparedAgentToolBinding,
     *,
     expected_worker_target: ResolvedWorkerTarget,
+    allow_team_member: bool = False,
 ) -> None:
-    """Recheck live or recovered CLI dispatch against its original prepared authority.
+    """Recheck a prepared dispatch against its original authority.
+
+    Native calls may opt into the configured team's requester policy when its conversation runs a member;
+    CLI callers continue to check the member's own access.
 
     Its toolkits must still be what the current config would give the agent (`check_prepared_catalog_authority`), so
     only live membership, worker routing, and function filters change. Recovery restores configured toolkits through
@@ -380,7 +407,7 @@ async def authorize_prepared_tool_call(
     if (
         current_worker_target != expected_worker_target
         or sandbox_placement_changed
-        or not _prepared_requester_allowed(catalog, config)
+        or not _prepared_requester_allowed(catalog, config, allow_team_member=allow_team_member)
         or (
             context is not None
             and context.tool_function_filter is not None

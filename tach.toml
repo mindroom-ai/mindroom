@@ -540,6 +540,7 @@ expose = [
 path = "mindroom.agent_cli.shell_contract"
 depends_on = []
 visibility = [
+    "mindroom.custom_tools.code_mode",
     "mindroom.config.runtime",
     "mindroom.agent_cli.bash",
     "mindroom.agent_cli.cli_shell_window",
@@ -1667,6 +1668,7 @@ depends_on = [
     "mindroom.authorization",
 ]
 visibility = [
+    "mindroom.custom_tools.code_mode",
     "mindroom.agent_cli.cli_approval_recovery",
     "mindroom.delegation.execution",
     "mindroom.approval.execution",
@@ -8494,6 +8496,7 @@ visibility = [
 path = "mindroom.tool_system.context_bound_streams"
 depends_on = ["mindroom.background_tasks"]
 visibility = [
+    "mindroom.custom_tools.code_mode",
     "mindroom.approval.execution",
     "mindroom.history.summary_call",
     "mindroom.approval.resume",
@@ -8916,6 +8919,7 @@ depends_on = ["mindroom.agent_cli.shell_contract", "mindroom.constants", "mindro
 path = "mindroom.tool_system.progress"
 depends_on = ["mindroom.redaction"]
 visibility = [
+    "mindroom.custom_tools.code_mode",
     "mindroom.agent_cli.turn",
     "mindroom.tool_system.agent_tool_calls",
     "mindroom.agent_loop",
@@ -8935,8 +8939,9 @@ visibility = [
 
 [[modules]]
 path = "mindroom.tool_system.call_record"
-depends_on = []
+depends_on = ["mindroom.tool_system.tool_function"]
 visibility = [
+    "mindroom.custom_tools.code_mode",
     "mindroom.reply_scope",
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.runtime",
@@ -9881,6 +9886,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.agent_loop"
 depends_on = [
+    "mindroom.tool_system.runtime_context",
     "mindroom.llm",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.invocation",
@@ -10899,6 +10905,11 @@ expose = [
     "worker_progress_pump_scope",
 ]
 from = ["mindroom.tool_system.runtime_context"]
+
+[[interfaces]]
+from = ["mindroom.tool_system.runtime_context"]
+expose = ["CodeModeRun", "code_mode_dispatch_scope", "current_code_mode_run"]
+visibility = ["mindroom.agent_loop", "mindroom.custom_tools.code_mode"]
 
 [[interfaces]]
 from = ["mindroom.tool_system.runtime_context"]
@@ -14017,6 +14028,7 @@ depends_on = [
 ]
 
 visibility = [
+    "mindroom.custom_tools.code_mode",
     "mindroom.agent_cli.cli_shell_agent",
     "mindroom.agents",
     "mindroom.orchestration.tool_job_runtime",
@@ -16662,6 +16674,14 @@ path = "mindroom.tools.pubmed"
 depends_on = ["mindroom.custom_tools.pubmed", "mindroom.tool_system.declarations", "mindroom.tool_system.registration"]
 
 [[modules]]
+path = "mindroom.tools.code_mode"
+depends_on = [
+    "mindroom.custom_tools.code_mode",
+    "mindroom.tool_system.declarations",
+    "mindroom.tool_system.registration",
+]
+
+[[modules]]
 path = "mindroom.tools.python_sandbox"
 depends_on = [
     "mindroom.custom_tools.python_sandbox",
@@ -17572,13 +17592,35 @@ path = "mindroom.custom_tools.pubmed"
 depends_on = ["mindroom.tool_system.authoring", "mindroom.logging_config"]
 
 [[modules]]
+path = "mindroom.custom_tools.code_mode"
+depends_on = [
+    "mindroom.agent_cli.shell_contract",
+    "mindroom.agent_loop",
+    "mindroom.approval.tool_owners",
+    "mindroom.custom_tools.job",
+    "mindroom.custom_tools.python_sandbox",
+    "mindroom.delegation.state",
+    "mindroom.monty_runtime",
+    "mindroom.redaction",
+    "mindroom.tool_system.agent_tool_calls",
+    "mindroom.tool_system.authoring",
+    "mindroom.tool_system.call_record",
+    "mindroom.tool_system.context_bound_streams",
+    "mindroom.tool_system.invocation",
+    "mindroom.tool_system.progress",
+    "mindroom.tool_system.runtime_context",
+    "mindroom.tool_system.tool_access",
+    "mindroom.tool_system.tool_function",
+]
+
+[[modules]]
 path = "mindroom.custom_tools.python_sandbox"
 depends_on = ["mindroom.monty_runtime", "mindroom.tool_system.authoring", "mindroom.tool_system.tool_function"]
 
 [[modules]]
 path = "mindroom.monty_runtime"
 depends_on = []
-visibility = ["mindroom.custom_tools.python_sandbox", "mindroom.reactive_triggers.monty_check"]
+visibility = ["mindroom.custom_tools.code_mode", "mindroom.custom_tools.python_sandbox", "mindroom.reactive_triggers.monty_check"]
 
 [[modules]]
 path = "mindroom.custom_tools.react"

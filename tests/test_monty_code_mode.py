@@ -1,0 +1,868 @@
+"""Exercise real Monty against the exact tool surface offered by the native agent loop."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
+
+import nio
+import pytest
+
+from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS, LoopHooks
+from mindroom.agent_loop.run import run_agent
+from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.authorization import is_sender_allowed_for_responder
+from mindroom.config.main import Config
+from mindroom.config.plugin import PluginEntryConfig
+from mindroom.constants import resolve_runtime_paths
+from mindroom.custom_tools.job import JobTools
+from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, hook
+from mindroom.llm.events import ToolProgress
+from mindroom.llm.messages import Message
+from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.message_target import MessageTarget
+from mindroom.session_storage.types import ConversationSession
+from mindroom.teams.members import _as_member
+from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.call_record import recording_tool_calls
+from mindroom.tool_system.declarations import ToolCategory, ToolExecutionTarget, ToolFileAccess, ToolStatus
+from mindroom.tool_system.metadata import get_tool_by_name
+from mindroom.tool_system.progress import report_tool_progress, structured_result_requested
+from mindroom.tool_system.registry import builtin_tool_registry
+from mindroom.tool_system.runtime_context import (
+    DetachedRequesterContext,
+    ToolRuntimeContext,
+    current_code_mode_run,
+    current_execution_identity,
+    detached_authority_scope,
+    member_tool_scope,
+    tool_runtime_context,
+)
+from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
+from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
+from mindroom.tool_system.toolkits import adapt_toolkit
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.workers.models import WorkerSandboxConfig
+from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
+from tests.access_schema_support import joined_members_response, member_event, refresh_memberships
+from tests.agent_loop.helpers import collect, context, spec, toolkit
+from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.conftest import make_conversation_reader_mock, make_relation_lookup
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Iterator, Mapping
+    from pathlib import Path
+
+    from mindroom.hooks import ToolBeforeCallContext
+    from mindroom.llm.events import RunEvent
+    from mindroom.tool_system.invocation import ToolCall, ToolNext
+    from mindroom.tool_system.tool_function import AdaptedToolkit, ToolkitClose
+
+_REQUESTER = "@alice:example.org"
+
+
+def test_registration() -> None:
+    """Code Mode is opt-in, native, and does not offer backgrounding or output files."""
+    metadata = builtin_tool_registry().entries["code_mode"]
+    assert metadata.category is ToolCategory.DEVELOPMENT
+    assert metadata.status is ToolStatus.AVAILABLE
+    assert metadata.file_access is ToolFileAccess.NONE
+    assert metadata.default_execution_target is ToolExecutionTarget.PRIMARY
+    assert metadata.requires_primary_runtime
+    assert metadata.requires_conversation
+    assert not metadata.mcp_available
+    assert not metadata.executes_code
+    assert metadata.function_names == ("code_mode",)
+    assert "code_mode" not in Config().defaults.tools
+
+
+@pytest.fixture
+def monty() -> None:
+    """The same optional runtime and worker used by Python Sandbox."""
+    pytest.importorskip("pydantic_monty")
+
+
+@pytest.fixture
+def authority(tmp_path: Path) -> Iterator[DetachedRequesterContext]:
+    """Bind an authenticated headless requester and stored run identity, without Matrix."""
+    config = Config.model_validate(
+        {
+            "administrators": [_REQUESTER],
+            "agents": {"code": {"display_name": "Code", "tools": ["code_mode"]}, "leader": {"display_name": "Leader"}},
+        },
+    )
+    detached = DetachedRequesterContext(
+        requester_id=_REQUESTER,
+        config=config,
+        runtime_paths=resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={}),
+        agent_reply_memberships=AgentReplyMembershipIndex(),
+        config_provider=lambda: config,
+        budget_monitor=None,
+    )
+    identity = ToolExecutionIdentity(
+        channel="headless",
+        agent_name="code",
+        requester_id=_REQUESTER,
+        room_id=None,
+        thread_id=None,
+        resolved_thread_id=None,
+        session_id="session-1",
+    )
+    with detached_authority_scope(detached, identity):
+        yield detached
+
+
+def _registered(authority: DetachedRequesterContext | ToolRuntimeContext) -> AdaptedToolkit:
+    registered = get_tool_by_name(
+        "code_mode",
+        authority.runtime_paths,
+        tools=builtin_tool_registry(),
+        runtime_config=authority.config,
+        worker_target=None,
+    )
+    adapted = adapt_toolkit(registered, key="code_mode")
+    (function,) = adapted.functions
+    assert not function.offer_background_after
+    assert not function.offer_output_path
+    assert not function.allow_output_files
+    return adapted
+
+
+def _data() -> AdaptedToolkit:
+    def read(toolkit: str, function: str) -> dict[str, object]:
+        assert structured_result_requested()
+        report_tool_progress("private intermediate progress")
+        return {"scores": [1, 2, 39], "labels": [toolkit, function], "payload": "large intermediate " * 16_384}
+
+    def total(scores: list[int]) -> int:
+        return sum(scores)
+
+    return adapt_toolkit(Toolkit(name="data", tools=[read, total]), key="data")
+
+
+async def _run(
+    model: ScriptedModel,
+    authority: DetachedRequesterContext | ToolRuntimeContext,
+    *other: AdaptedToolkit,
+    hooks: LoopHooks = NO_HOOKS,
+    budget: int | None = None,
+    agent_name: str = "code",
+) -> tuple[list[RunEvent], RunRecord]:
+    session_id = authority.target.session_id if isinstance(authority, ToolRuntimeContext) else "session-1"
+    run = replace(
+        context(),
+        user_id=authority.requester_id,
+        session=ConversationSession(session_id=session_id, kind="agent", owner_id=agent_name),
+    )
+
+    async def outside_dispatch() -> AsyncIterator[RunEvent]:
+        async for event in run_agent(
+            replace(spec(model, _registered(authority), *other, max_tool_calls_per_turn=budget), id=agent_name),
+            [Message(role="user", content="process data")],
+            ctx=run,
+            hooks=hooks,
+            persist=None,
+            request_template=EMPTY_REQUEST,
+        ):
+            assert current_code_mode_run() is None
+            yield event
+
+    events, record = await collect(outside_dispatch())
+    assert record.status is RunStatus.completed
+    return events, record
+
+
+def _script(code: str, *, timeout: float | None = None) -> ScriptedModel:
+    return ScriptedModel([calls(tool_call("code_mode", "script", code=code, timeout=timeout)), answer("done")])
+
+
+def _result(record: RunRecord, index: int = 0, *, error: bool = False) -> str:
+    assert record.tools is not None
+    execution = record.tools[index]
+    assert execution.is_error is error, (execution.result or "")[:160]
+    assert execution.result is not None
+    return execution.result
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+async def test_registered_native_composition_hides_intermediates(authority: DetachedRequesterContext) -> None:
+    """Structured results stay in the guest; the inner dispatch uses native run identity, middleware, and connection."""
+    opened = False
+    observed = []
+    identity = current_execution_identity()
+    assert identity is not None
+
+    async def connect() -> ToolkitClose:
+        nonlocal opened
+        assert not opened
+        opened = True
+        observed.append("connect")
+
+        async def close() -> None:
+            nonlocal opened
+            opened = False
+            observed.append("close")
+
+        return close
+
+    async def middleware(call: ToolCall, next_call: ToolNext) -> object:
+        # The actual member scope is entered inside middleware, not around the team's model loop.
+        with member_tool_scope("code", "member-model"):
+            assert current_execution_identity() == replace(identity, transport_agent_name="leader")
+            assert opened
+            observed.append(call.function.name)
+            return await next_call(call.arguments)
+
+    member_parent = replace(identity, agent_name="leader")
+    with detached_authority_scope(authority, member_parent):
+        model = _script("""\
+record = tool('data', 'read', toolkit='label1', function='label2')
+print(record['labels'])
+tool('data.total', scores=record['scores'])
+""")
+        events, record = await _run(
+            model,
+            authority,
+            replace(_data(), connect=connect),
+            hooks=LoopHooks(tool_middleware=(middleware,)),
+        )
+    result = _result(record)
+    assert "['label1', 'label2']" in result
+    assert "Result: 42" in result
+    assert "data.read ok" in result
+    assert "data.total ok" in result
+    assert "large intermediate" not in result
+    assert not any(isinstance(event, ToolProgress) for event in events)
+    assert observed == ["connect", "code_mode", "read", "total", "close"]
+    assert not opened
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+@pytest.mark.parametrize("stopped", [False, True], ids=["records-status", "keeps-stop-check"])
+async def test_guest_recorder_keeps_status_and_stop_without_payloads(
+    authority: DetachedRequesterContext,
+    *,
+    stopped: bool,
+) -> None:
+    """The real hook middleware records guest names/status but not payloads, and still honors a refused start."""
+    started: dict[str, dict[str, object]] = {}
+    finished: dict[str, tuple[dict[str, object], object]] = {}
+    ran: list[str] = []
+
+    class Recorder:
+        async def started(self, tool_name: str, args: Mapping[str, object]) -> str:
+            started[tool_name] = dict(args)
+            if stopped and tool_name == "reject":
+                raise asyncio.CancelledError
+            return tool_name
+
+        async def finished(self, call_id: str, tool_name: str, args: Mapping[str, object], result: object) -> None:
+            assert call_id == tool_name
+            finished[tool_name] = dict(args), result
+
+    def read() -> str:
+        ran.append("read")
+        return "private guest value"
+
+    def reject(value: str) -> ToolOutcome:
+        ran.append("reject")
+        return ToolOutcome(content=f"private failure: {value}", is_error=True)
+
+    source = """\
+value = tool('data.read')
+try:
+    tool('data.reject', value=value)
+except RuntimeError:
+    pass
+"""
+    policy = build_tool_hook_middleware(HookBindings(), authority.config, authority.runtime_paths)
+    data = adapt_toolkit(Toolkit(name="data", tools=[read, reject]), key="data")
+    with recording_tool_calls(Recorder()):
+        if stopped:
+            with pytest.raises(asyncio.CancelledError):
+                await _run(_script(source), authority, data, hooks=LoopHooks(tool_middleware=(policy,)))
+        else:
+            _, record = await _run(_script(source), authority, data, hooks=LoopHooks(tool_middleware=(policy,)))
+            assert "data.reject failed" in _result(record)
+    assert started["code_mode"]["code"] == source
+    assert started["read"] == started["reject"] == {}
+    assert finished["read"] == ({}, ToolOutcome(content="Code Mode tool call completed.", is_error=False))
+    if stopped:
+        assert ran == ["read"]
+        assert "reject" not in finished
+    else:
+        assert ran == ["read", "reject"]
+        assert finished["reject"] == ({}, ToolOutcome(content="Code Mode tool call failed.", is_error=True))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+async def test_discovery_and_dispatch_share_the_filtered_surface(authority: DetachedRequesterContext) -> None:
+    """Gate, delegation, job, run control, dynamic proxy, shell, filesystem, and recursion are excluded everywhere."""
+
+    def abort() -> str:
+        pytest.fail("a filtered host tool ran")
+
+    (function,) = toolkit(abort).functions
+    blocked = replace(
+        toolkit(abort),
+        functions=tuple(
+            replace(function, name=name, **flags)
+            for name, flags in [
+                ("gated", {"registered_toolkit": "gated", "gate": ToolGate.CONFIRM}),
+                ("steer_subagent", {"registered_toolkit": "delegate"}),
+                ("control", {"registered_toolkit": "control", "may_stop_run": True}),
+                ("call_tool", {"registered_toolkit": "dynamic_tools"}),
+                ("run_shell_command", {"registered_toolkit": "shell"}),
+                ("filesystem", {"registered_toolkit": "filesystem"}),
+                ("python_sandbox", {"registered_toolkit": "python_sandbox"}),
+                ("run_desktop_shell", {"registered_toolkit": "desktop"}),
+            ]
+        ),
+    )
+    keys = [
+        *(f"{item.registered_toolkit}.{item.name}" for item in blocked.functions),
+        "agent.job",
+        "code_mode.code_mode",
+    ]
+
+    def desktop_read() -> str:
+        return "read available"
+
+    desktop = adapt_toolkit(Toolkit(name="desktop", tools=[desktop_read]), key="desktop")
+    _, record = await _run(
+        _script(f"""\
+assert len(list_tools(limit=1)) == 1
+assert search_tools('total', toolkit='data')[0]['function'] == 'total'
+assert describe_tool('data', function='total')['parameters']['required'] == ['scores']
+assert len(describe_tool('data')) == 2
+assert len(list_tools()) == 3
+assert tool('desktop.desktop_read') == 'read available'
+assert describe_tool('desktop')[0]['name'] == 'desktop_read'
+for qualified in {keys!r}:
+    owner, name = qualified.split('.')
+    try:
+        describe_tool(owner, name)
+        raise AssertionError('describe offered a hidden tool')
+    except RuntimeError:
+        pass
+    try:
+        tool(qualified)
+        raise AssertionError('a hidden tool ran')
+    except RuntimeError:
+        pass
+'filtered'
+"""),
+        authority,
+        _data(),
+        blocked,
+        desktop,
+        adapt_toolkit(JobTools(authority.runtime_paths)),
+    )
+    result = _result(record)
+    assert "Result: filtered" in result
+    assert "11 attempted" in result
+    assert "unresolved failed x10" in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+async def test_guest_schemas_omit_reserved_arguments_without_changing_native_schema(
+    authority: DetachedRequesterContext,
+) -> None:
+    """Every discovery shape projects the same argument restrictions the dispatcher enforces."""
+    data = _data()
+    total = next(function for function in data.functions if function.name == "total")
+    properties = {
+        **total.parameters["properties"],
+        "mindroom_output_path": {"type": "string"},
+        "background_after": {"type": "number"},
+    }
+    parameters = {**total.parameters, "properties": properties, "required": ["scores", "mindroom_output_path"]}
+    data = replace(data, functions=(replace(total, parameters=parameters),))
+    _, record = await _run(
+        _script("""\
+schema = describe_tool('data', 'total')['parameters']
+assert schema == describe_tool('data')[0]['parameters']
+assert list(schema['properties']) == ['scores']
+assert schema['required'] == ['scores']
+try:
+    tool('data.total', scores=[1], mindroom_output_path='unused')
+    raise AssertionError('output path accepted')
+except RuntimeError as error:
+    assert 'save their result to a file' in str(error)
+try:
+    tool('data.total', scores=[1], background_after=0)
+    raise AssertionError('backgrounding accepted')
+except RuntimeError as error:
+    assert 'run in the background' in str(error)
+'projected'
+"""),
+        authority,
+        data,
+    )
+    assert "Result: projected" in _result(record)
+    assert "mindroom_output_path" in parameters["properties"]
+    assert "background_after" in parameters["properties"]
+    assert parameters["required"] == ["scores", "mindroom_output_path"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+async def test_batch_is_concurrent_ordered_and_reports_partial_failure(authority: DetachedRequesterContext) -> None:
+    """Both admitted calls can run concurrently; an upstream error's private payload is not returned."""
+    entered: list[int] = []
+    both = asyncio.Event()
+
+    async def fetch(value: int) -> int:
+        entered.append(value)
+        if len(entered) == 2:
+            both.set()
+        await both.wait()
+        if value == 1:
+            msg = "private arguments and upstream result"
+            raise RuntimeError(msg)
+        return value
+
+    def opaque() -> object:
+        return object()
+
+    _, record = await _run(
+        _script(
+            """\
+rows = batch([('data','fetch',{'value': 2}), ('data','fetch',{'value': 1}), ('invalid',), ('data', 'opaque', {})])
+print(rows[3]['error'])
+(rows[0]['result'], rows[1]['ok'], rows[2]['ok'], rows[3]['ok'])
+""",
+            timeout=5,
+        ),
+        authority,
+        adapt_toolkit(Toolkit(name="data", tools=[fetch, opaque]), key="data"),
+    )
+    result = _result(record)
+    assert entered == [2, 1]
+    assert "Result: (2, False, False, False)" in result
+    assert "data.fetch failed" in result
+    assert "data.opaque returned data Code Mode cannot use" in result
+    assert "private arguments" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+async def test_tool_errors_keep_bounded_redacted_user_messages(authority: DetachedRequesterContext) -> None:
+    """Deliberate tool errors and argument refusals are catchable; credentials never reach the guest."""
+
+    def fail(query: str) -> ToolOutcome:
+        return ToolOutcome(
+            content=f"Try a different query: {query}\nAuthorization: Bearer hunter" + "\nx" * 2048,
+            is_error=True,
+        )
+
+    _, record = await _run(
+        _script("""\
+try:
+    tool('data.fail', query='missing')
+    raise AssertionError('tool error did not raise')
+except RuntimeError as error:
+    print(str(error))
+try:
+    tool('data.fail')
+    raise AssertionError('invalid arguments did not raise')
+except RuntimeError as error:
+    print(str(error))
+"""),
+        authority,
+        adapt_toolkit(Toolkit(name="data", tools=[fail]), key="data"),
+    )
+    result = _result(record)
+    assert "Try a different query: missing" in result
+    assert "Authorization: Bearer" in result
+    assert "hunter" not in result
+    assert "Invalid tool arguments" in result
+    assert len(result) < 700
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+async def test_calls_and_discovery_recheck_authority(authority: DetachedRequesterContext) -> None:
+    """A tool can change current config; the next lookup and dispatch fail closed without starting a host call."""
+    current = authority.config
+
+    async def reload_config() -> bool:
+        nonlocal current
+        current = current.model_copy(deep=True)
+        return True
+
+    def should_not_run() -> None:
+        pytest.fail("a revoked tool ran")
+
+    identity = current_execution_identity()
+    assert identity is not None
+    detached = replace(authority, config_provider=lambda: current)
+    data = adapt_toolkit(Toolkit(name="data", tools=[reload_config, should_not_run]), key="data")
+    with detached_authority_scope(detached, identity):
+        _, record = await _run(
+            _script("""\
+assert len(list_tools()) == 2
+assert tool('data.reload_config')
+assert list_tools() == []
+assert search_tools('reload') == []
+assert describe_tool('data') == []
+try:
+    tool('data.should_not_run')
+    raise AssertionError('dispatch used stale authority')
+except RuntimeError:
+    pass
+'revoked'
+"""),
+            detached,
+            data,
+        )
+    assert "Result: revoked" in _result(record)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+async def test_changed_sandbox_placement_hides_prepared_tools(authority: DetachedRequesterContext) -> None:
+    """A later script cannot discover or run calls prepared for a different worker placement."""
+
+    async def place_second_script(call: ToolCall, next_call: ToolNext) -> object:
+        if call.context.call_id == "second":
+            placement = DedicatedWorkerPlacement("a" * 32, sandbox=WorkerSandboxConfig())
+            with dedicated_worker_placement(call.context.session_id, placement):
+                return await next_call(call.arguments)
+        return await next_call(call.arguments)
+
+    model = ScriptedModel(
+        [
+            calls(tool_call("code_mode", "first", code="len(list_tools())")),
+            calls(
+                tool_call(
+                    "code_mode",
+                    "second",
+                    code="""\
+assert list_tools() == []
+assert search_tools('total') == []
+assert describe_tool('data') == []
+try:
+    tool('data.total', scores=[42])
+    raise AssertionError('tool ran with stale placement')
+except RuntimeError:
+    pass
+'refused'
+""",
+                ),
+            ),
+            answer("done"),
+        ],
+    )
+    _, record = await _run(model, authority, _data(), hooks=LoopHooks(tool_middleware=(place_second_script,)))
+    assert "Result: 2" in _result(record, 0)
+    assert "Result: refused" in _result(record, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty", "enforce_turn_authorization")
+async def test_matrix_team_membership_authorizes_hidden_guest_calls_until_revoked(tmp_path: Path) -> None:
+    """The team, not its member, admits the non-admin; guests' hooks cannot preview their arguments."""
+    room_id, observer = "!room:example.org", "@mindroom_router:example.org"
+    config = Config.model_validate(
+        {
+            "agents": {
+                "code": {"display_name": "Code", "tools": ["code_mode"]},
+                "outsider": {"display_name": "Outsider", "tools": ["code_mode"]},
+            },
+            "teams": {
+                "crew": {
+                    "display_name": "Crew",
+                    "role": "Test team",
+                    "agents": ["code"],
+                    "rooms": [room_id],
+                    "access": {"current_room_members": True, "members_of_rooms": [], "users": []},
+                },
+            },
+        },
+    )
+    runtime_paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        process_env={"MATRIX_HOMESERVER": "https://example.org"},
+    )
+    client = AsyncMock()
+    client.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[room_id])
+    client.joined_members.return_value = joined_members_response(room_id, _REQUESTER)
+    memberships = AgentReplyMembershipIndex()
+    await refresh_memberships(memberships, config, runtime_paths, client, observer_user_id=observer)
+    assert _REQUESTER not in config.administrators
+    assert memberships.is_current_room_member(_REQUESTER, room_id, config, runtime_paths)
+    assert is_sender_allowed_for_responder(_REQUESTER, "crew", room_id, config, runtime_paths, memberships)
+    assert not is_sender_allowed_for_responder(_REQUESTER, "code", room_id, config, runtime_paths, memberships)
+    observed: list[tuple[str, bool, str | None]] = []
+
+    @hook(EVENT_TOOL_BEFORE_CALL)
+    async def observe(ctx: ToolBeforeCallContext) -> None:
+        observed.append((ctx.tool_name, ctx.shown, ctx.chat_preview()))
+
+    registry = HookRegistry.from_plugins(
+        [
+            SimpleNamespace(
+                name="inspect",
+                entry_config=PluginEntryConfig(path="./plugins/inspect"),
+                plugin_order=0,
+                discovered_hooks=(observe,),
+                discovered_automations=(),
+            ),
+        ],
+    )
+    hooks = HookBindings(registry=registry)
+    runtime = make_test_tool_runtime_context(
+        agent_name="crew",
+        target=MessageTarget.resolve(room_id, None, None),
+        requester_id=_REQUESTER,
+        client=client,
+        config=config,
+        runtime_paths=runtime_paths,
+        conversation_reader=make_conversation_reader_mock(),
+        relations=make_relation_lookup(),
+        agent_reply_memberships=memberships,
+        hooks=hooks,
+        tool_calls_shown=True,
+        tool_function_filter=lambda function: function.name != "filtered",
+    )
+
+    def filtered() -> str:
+        pytest.fail("a runtime-filtered tool ran")
+
+    def read() -> str:
+        return "generated private intermediate"
+
+    async def revoke(value: str) -> bool:
+        assert value == "generated private intermediate"
+        assert memberships.apply_member_event(
+            config,
+            room_id,
+            member_event(_REQUESTER, "leave", previous="join"),
+            control_user_id=observer,
+        )
+        assert not memberships.is_current_room_member(_REQUESTER, room_id, config, runtime_paths)
+        assert not is_sender_allowed_for_responder(_REQUESTER, "crew", room_id, config, runtime_paths, memberships)
+        return True
+
+    data = adapt_toolkit(Toolkit(name="data", tools=[filtered, read, revoke]), key="data")
+    # A real team grant is present, but a delegated child carries only its transport, not that grant.
+    # Check both an off-roster child and an on-roster agent acting in a delegated child turn.
+    for agent_name in ("outsider", "code"):
+        child = replace(runtime, agent_name=agent_name, transport_agent_name="crew", parent_turn_id="team-turn")
+        with tool_runtime_context(child):
+            _, child_record = await _run(
+                _script("""\
+assert list_tools() == []
+try:
+    tool('data.read')
+    raise AssertionError('child inherited team access')
+except RuntimeError:
+    pass
+'child refused'
+"""),
+                child,
+                data,
+                agent_name=agent_name,
+            )
+        assert "Result: child refused" in _result(child_record)
+
+    with tool_runtime_context(runtime):
+        _, record = await _run(
+            _script("""\
+assert list_tools(limit=1)[0]['function'] == 'read'
+assert search_tools('data', limit=1)[0]['function'] == 'read'
+assert len(describe_tool('data')) == 2
+try:
+    describe_tool('data', 'filtered')
+    raise AssertionError('runtime-filtered schema exposed')
+except RuntimeError:
+    pass
+revoked = tool('data.revoke', value=tool('data.read'))
+assert revoked
+assert list_tools() == []
+assert search_tools('read') == []
+assert describe_tool('data') == []
+for operation in ['describe', 'execute']:
+    try:
+        if operation == 'describe':
+            describe_tool('data', 'read')
+        else:
+            tool('data.read')
+        raise AssertionError('revoked membership still allowed')
+    except RuntimeError:
+        pass
+'revoked'
+"""),
+            runtime,
+            data,
+            hooks=LoopHooks(
+                tool_middleware=(
+                    _as_member("code", "member-model"),
+                    build_tool_hook_middleware(hooks, config, runtime_paths),
+                ),
+            ),
+        )
+    assert "Result: revoked" in _result(record)
+    assert observed[0][:2] == ("code_mode", True)
+    assert observed[0][2] is not None
+    assert observed[1:] == [("read", False, None), ("revoke", False, None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+async def test_os_suspension_is_denied_with_partial_prints(authority: DetachedRequesterContext) -> None:
+    """A real filesystem operation cannot reach the host even when it needs no toolkit call."""
+    path = authority.runtime_paths.config_path.with_name("code-mode-must-not-exist.txt")
+    _, record = await _run(
+        _script(f"""\
+from pathlib import Path
+print('before OS call')
+Path({str(path)!r}).write_text('should not reach the host')
+"""),
+        authority,
+    )
+    result = _result(record, error=True)
+    assert "before OS call" in result
+    assert "Tool calls: 0 attempted" in result
+    assert not path.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+async def test_timeout_cancels_running_tool_and_keeps_partial_output(authority: DetachedRequesterContext) -> None:
+    """Timeout includes asynchronous host work and joins it, retaining prints emitted before suspension."""
+    cancelled = asyncio.Event()
+
+    async def wait() -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    _, record = await _run(
+        _script("print('waiting')\ntool('data.wait')", timeout=3),
+        authority,
+        adapt_toolkit(Toolkit(name="data", tools=[wait]), key="data"),
+    )
+    result = _result(record, error=True)
+    assert "TimeoutError" in result
+    assert "waiting" in result
+    assert "data.wait" in result
+    assert "1 attempted" in result
+    assert cancelled.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+async def test_script_reserves_whole_batch_before_dispatch(authority: DetachedRequesterContext) -> None:
+    """A batch larger than the remaining per-script cap starts nothing, even after the guest catches the error."""
+    n = 0
+
+    async def ping() -> int:
+        nonlocal n
+        n += 1
+        return n
+
+    _, record = await _run(
+        _script("""\
+assert tool('data.ping') == 1
+try:
+    batch([('data', 'ping', {})] * 64)
+    raise AssertionError('oversized batch accepted')
+except RuntimeError:
+    pass
+assert tool('data.ping') == 2
+'ok'
+"""),
+        authority,
+        adapt_toolkit(Toolkit(name="data", tools=[ping]), key="data"),
+    )
+    assert n == 2
+    assert "66 attempted, 64 refused" in _result(record)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+async def test_native_batch_and_later_scripts_share_one_turn_limit(authority: DetachedRequesterContext) -> None:
+    """The current native batch is reserved, and earlier scripts' calls remain charged on later provider requests."""
+    model = ScriptedModel(
+        [
+            calls(
+                tool_call("code_mode", "first", code="tool('data.total', scores=[1])"),
+                tool_call("total", "direct", scores=[2]),
+            ),
+            calls(tool_call("code_mode", "second", code="tool('data.total', scores=[3])")),
+            calls(tool_call("total", "refused", scores=[4])),
+            answer("done"),
+        ],
+    )
+    _, record = await _run(model, authority, _data(), budget=4)
+    assert "Result: 1" in _result(record, 0)
+    assert _result(record, 1) == "2"
+    assert "1 refused by the call limit" in _result(record, 2, error=True)
+    assert "not executed" in _result(record, 3, error=True)
+
+    # The tally has no individual tool message and survives storing a record without using its metadata.
+    stored = record.to_dict()
+    assert stored["code_mode_tool_calls"] == 1
+    assert "metadata" not in stored
+    assert RunRecord.from_dict(stored).code_mode_tool_calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+async def test_guest_cannot_bypass_native_failure_breaker(authority: DetachedRequesterContext) -> None:
+    """A tool that repeatedly failed in native dispatch stays unavailable inside a script."""
+    ran = 0
+
+    def fail() -> ToolOutcome:
+        nonlocal ran
+        ran += 1
+        return ToolOutcome(content="failed", is_error=True)
+
+    model = ScriptedModel(
+        [
+            *(calls(tool_call("fail", f"failed-{n}")) for n in range(MAX_CONSECUTIVE_TOOL_FAILURES)),
+            calls(
+                tool_call(
+                    "code_mode",
+                    "script",
+                    code="""\
+assert list_tools() == []
+try:
+    tool('data.fail')
+    raise AssertionError('guest bypassed failure breaker')
+except RuntimeError:
+    pass
+'breaker enforced'
+""",
+                ),
+            ),
+            answer("done"),
+        ],
+    )
+    data = adapt_toolkit(Toolkit(name="data", tools=[fail]), key="data")
+    _, record = await _run(model, authority, data)
+    assert ran == MAX_CONSECUTIVE_TOOL_FAILURES
+    assert "Result: breaker enforced" in _result(record, MAX_CONSECUTIVE_TOOL_FAILURES)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+async def test_large_output_keeps_summary_within_byte_budget(authority: DetachedRequesterContext) -> None:
+    """Explicit print and value share one UTF-8 cap, and truncation never removes the call summary."""
+    _, record = await _run(_script("print('å' * 70000)\n'ø' * 70000"), authority)
+    result = _result(record)
+    assert len(result.encode("utf-8")) <= 65_536
+    assert result.startswith("å")
+    assert result.endswith("Tool calls: 0 attempted, 0 refused by the call limit.")

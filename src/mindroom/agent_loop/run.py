@@ -30,6 +30,7 @@ from mindroom.llm.usage import RunMetrics
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.context_bound_streams import closing_async_stream
+from mindroom.tool_system.runtime_context import CodeModeRun
 from mindroom.tool_system.tool_function import close_toolkits, connect_toolkits
 
 if TYPE_CHECKING:
@@ -338,6 +339,12 @@ async def drive_run[R: AnyRunRecord](
     started = time.monotonic() - (carried or 0.0)
     paused = False
     closes: list[ToolkitClose] = []
+    function = spec.functions.get("code_mode")
+    code_mode = (
+        CodeModeRun(run=ctx, record=record, toolkits=spec.toolkits, middleware=hooks.tool_middleware)
+        if function is not None and function.registered_toolkit == "code_mode"
+        else None
+    )
     try:
         await connect_toolkits(spec.toolkits, closes)
         if entry is not None:
@@ -345,7 +352,7 @@ async def drive_run[R: AnyRunRecord](
         loop = run_model_loop(
             spec.model,
             messages,
-            PreparedTools(functions=spec.functions),
+            PreparedTools(functions=spec.functions, code_mode=code_mode),
             record=record,
             run=ctx,
             hooks=hooks,
@@ -379,7 +386,12 @@ async def drive_run[R: AnyRunRecord](
         # through it.
         yield RunFinished(record)
     finally:
-        await close_toolkits(closes)
+        try:
+            if code_mode is not None and code_mode.prepared is not None:
+                catalog, _ = code_mode.prepared
+                await run_coroutine_until_complete(catalog.close())
+        finally:
+            await close_toolkits(closes)
 
 
 async def _store_interrupted[R: AnyRunRecord](

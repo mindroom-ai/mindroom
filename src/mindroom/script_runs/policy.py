@@ -35,6 +35,7 @@ _SCRIPT_RESTRICTED_TOOLKITS = frozenset(
         "script",
         "agent_manager",
         "claude_agent",
+        "code_mode",
         "compact_context",
         "contacts",
         "delegate",
@@ -52,7 +53,7 @@ _SCRIPT_RESTRICTED_TOOLKITS = frozenset(
 
 # A workflow's calls may use the owner's other tools; these act on the calling turn (its context, its loaded tools, its
 # hook source, or its tool ceiling when launching a plain script), and a script has none.
-_WORKFLOW_RESTRICTED_TOOLKITS = frozenset({"compact_context", "dynamic_tools", "script", "slack"})
+_WORKFLOW_RESTRICTED_TOOLKITS = frozenset({"code_mode", "compact_context", "dynamic_tools", "script", "slack"})
 
 _SCRIPT_CHECK_RESTRICTED_TOOLKITS = _SCRIPT_RESTRICTED_TOOLKITS | frozenset(
     {

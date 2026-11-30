@@ -39,7 +39,8 @@ _MISSING_BINARY_ERROR = "Python Sandbox could not find the Monty executable; rei
 _WORKER_ERROR = "Python Sandbox could not run its Monty worker."
 
 
-def _sandbox_slots() -> asyncio.Semaphore:
+def sandbox_slots() -> asyncio.Semaphore:
+    """Return the per-event-loop semaphore for disposable Monty workers."""
     loop = asyncio.get_running_loop()
     cached = _LOOP_SLOTS.get(loop)
     if cached is not None and (slots := cached()) is not None:
@@ -50,7 +51,8 @@ def _sandbox_slots() -> asyncio.Semaphore:
     return slots
 
 
-def _bounded_text(parts: Iterable[str], limit: int) -> str:
+def bounded_sandbox_text(parts: Iterable[str], limit: int) -> str:
+    """Join text up to a UTF-8 byte budget, marking any truncation."""
     body = bytearray()
     for part in parts:
         remaining = limit - len(body)
@@ -114,11 +116,12 @@ def _leaf_repr_parts(value: object, depth: int) -> Iterator[str]:
             yield ", "
         yield name
         yield "="
-        yield from _repr_parts(item, depth + 1)
+        yield from sandbox_repr_parts(item, depth + 1)
     yield ")"
 
 
-def _repr_parts(value: object, depth: int = 0) -> Iterator[str]:
+def sandbox_repr_parts(value: object, depth: int = 0) -> Iterator[str]:
+    """Yield the safe display representation of a Monty guest value in bounded pieces."""
     # Do not invoke repr on containers or Monty proxies. A byte budget bounds traversal of wide containers
     # and repeated references; the depth limit handles cycles.
     if depth >= _MAX_REPR_DEPTH:
@@ -128,9 +131,9 @@ def _repr_parts(value: object, depth: int = 0) -> Iterator[str]:
         for index, (key, item) in enumerate(value.items()):
             if index:
                 yield ", "
-            yield from _repr_parts(key, depth + 1)
+            yield from sandbox_repr_parts(key, depth + 1)
             yield ": "
-            yield from _repr_parts(item, depth + 1)
+            yield from sandbox_repr_parts(item, depth + 1)
         yield "}"
     elif type(value) is list or type(value) is tuple or type(value) is set or type(value) is frozenset:
         if not value and (type(value) is set or type(value) is frozenset):
@@ -141,7 +144,7 @@ def _repr_parts(value: object, depth: int = 0) -> Iterator[str]:
         for index, item in enumerate(value):
             if index:
                 yield ", "
-            yield from _repr_parts(item, depth + 1)
+            yield from sandbox_repr_parts(item, depth + 1)
         if type(value) is tuple and len(value) == 1:
             yield ","
         yield closing
@@ -149,7 +152,8 @@ def _repr_parts(value: object, depth: int = 0) -> Iterator[str]:
         yield from _leaf_repr_parts(value, depth)
 
 
-def _input_error(code: str, timeout: float | None) -> str | None:
+def sandbox_input_error(code: str, timeout: float | None) -> str | None:
+    """Validate guest source and an optional timeout before starting a Monty worker."""
     try:
         if len(code) > _MAX_SOURCE_BYTES or len(code.encode("utf-8")) > _MAX_SOURCE_BYTES:
             return f"Python Sandbox code must be at most {_MAX_SOURCE_BYTES} UTF-8 bytes."
@@ -205,7 +209,7 @@ class PythonSandboxTools(Toolkit):
         re, datetime, time, collections, itertools, functools, bisect, base64, hashlib, unicodedata,
         random, dataclasses, and asyncio. The optional timeout is in seconds and cannot exceed the configured limit.
         """
-        if (error := _input_error(code, timeout)) is not None:
+        if (error := sandbox_input_error(code, timeout)) is not None:
             return self._error(error)
         effective_timeout = self.timeout_seconds if timeout is None else min(timeout, self.timeout_seconds)
         try:
@@ -225,7 +229,7 @@ class PythonSandboxTools(Toolkit):
                 return self._error(_MISSING_BINARY_ERROR, counts_as_tool_failure=True)
             async with (
                 asyncio.timeout(effective_timeout + 6.0),
-                _sandbox_slots(),
+                sandbox_slots(),
                 monty.AsyncMonty(
                     binary_path=binary_path,
                     min_processes=0,
@@ -277,20 +281,20 @@ class PythonSandboxTools(Toolkit):
 
     def _output(self, stdout: str, value: object) -> str:
         if value is None:
-            return _bounded_text((stdout or "(no output)",), self.max_output_bytes)
+            return bounded_sandbox_text((stdout or "(no output)",), self.max_output_bytes)
         prefix = stdout + ("" if stdout.endswith("\n") else "\n") + "Result: " if stdout else ""
         if type(value) is str:
-            return _bounded_text((prefix, value), self.max_output_bytes)
+            return bounded_sandbox_text((prefix, value), self.max_output_bytes)
         limit = min(self.max_output_bytes, len(prefix.encode("utf-8")) + _MAX_REPR_BYTES)
-        return _bounded_text(chain((prefix,), _repr_parts(value)), limit)
+        return bounded_sandbox_text(chain((prefix,), sandbox_repr_parts(value)), limit)
 
     def _error(self, message: str, stdout: str = "", *, counts_as_tool_failure: bool = False) -> ToolOutcome:
         parts = (message,)
         if stdout:
-            message = _bounded_text(parts, self.max_output_bytes // 2)
+            message = bounded_sandbox_text(parts, self.max_output_bytes // 2)
             parts = (message, "\n\nPartial output:\n", stdout)
         return ToolOutcome(
-            content=_bounded_text(parts, self.max_output_bytes),
+            content=bounded_sandbox_text(parts, self.max_output_bytes),
             is_error=True,
             counts_as_tool_failure=counts_as_tool_failure,
         )

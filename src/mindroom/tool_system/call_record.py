@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
+
+from mindroom.tool_system.tool_function import ToolOutcome
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping
@@ -45,6 +48,33 @@ def recording_tool_calls(recorder: _ToolCallRecorder | None) -> Iterator[None]:
         yield
     finally:
         _recorder.reset(token)
+
+
+@dataclass(frozen=True, slots=True)
+class _SummaryRecorder:
+    recorder: _ToolCallRecorder
+
+    async def started(self, tool_name: str, args: Mapping[str, object]) -> str | None:
+        del args
+        # Keep the real recorder's Stop check before the call enters its body.
+        return await self.recorder.started(tool_name, {})
+
+    async def finished(self, call_id: str, tool_name: str, args: Mapping[str, object], result: object) -> None:
+        del args
+        failed = isinstance(result, BaseException) or (isinstance(result, ToolOutcome) and result.is_error)
+        summary = ToolOutcome(
+            content="Code Mode tool call failed." if failed else "Code Mode tool call completed.",
+            is_error=failed,
+        )
+        await self.recorder.finished(call_id, tool_name, {}, summary)
+
+
+@contextmanager
+def recording_tool_call_summaries() -> Iterator[None]:
+    """Keep names, Stop checks, and outcome status, without retaining the guest's arguments or results."""
+    recorder = tool_call_recorder()
+    with recording_tool_calls(None if recorder is None else _SummaryRecorder(recorder)):
+        yield
 
 
 async def record_call(tool_name: str, args: Mapping[str, object]) -> Callable[[object], Awaitable[None]]:

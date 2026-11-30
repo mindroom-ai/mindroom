@@ -40,12 +40,13 @@ from mindroom.tool_system.worker_routing import (
 from mindroom.workers.placements import placement_for_session
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Sequence
     from contextlib import AbstractContextManager
     from pathlib import Path
 
     import nio
 
+    from mindroom.agent_loop.spec import RunContext
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.bot_runtime_view import BotRuntimeView
     from mindroom.budgets.monitor import BudgetMonitor
@@ -55,7 +56,7 @@ if TYPE_CHECKING:
     from mindroom.delegation.state import SubagentPersona
     from mindroom.event_journal import PrincipalStore
     from mindroom.history.types import HistoryScope
-    from mindroom.llm.runs import RunRequirement
+    from mindroom.llm.runs import AnyRunRecord, RunRequirement
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.matrix.identity import MatrixID
     from mindroom.matrix.relation_lookup import RelationLookup
@@ -63,13 +64,57 @@ if TYPE_CHECKING:
     from mindroom.message_target import MessageTarget
     from mindroom.response_turn import PausedAttempt
     from mindroom.runtime_protocols import OrchestratorRuntime
+    from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
+    from mindroom.tool_system.invocation import ToolMiddleware
     from mindroom.tool_system.plugins import ConfigPlugins
-    from mindroom.tool_system.tool_function import ToolFunction
+    from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
     from mindroom.workers.models import WorkerReadyProgress
 
 logger = get_logger(__name__)
 _StreamChunk = TypeVar("_StreamChunk")
+
+
+@dataclass(slots=True, kw_only=True)
+class CodeModeRun:
+    """The native run's tools, shared call budget, and lazily prepared catalog."""
+
+    run: RunContext
+    record: AnyRunRecord
+    toolkits: tuple[AdaptedToolkit, ...]
+    middleware: Sequence[ToolMiddleware]
+    remaining: int | None = None
+    prepared: tuple[PreparedAgentToolCatalog, ResolvedWorkerTarget] | None = None
+    prepare_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def reserve(self, count: int) -> bool:
+        """Charge a guest batch before it can start any host calls."""
+        if count == 0:
+            return True
+        if self.remaining is not None:
+            if count > self.remaining:
+                return False
+            self.remaining -= count
+        self.record.code_mode_tool_calls += count
+        return True
+
+
+_CODE_MODE_RUN: ContextVar[CodeModeRun | None] = ContextVar("code_mode_run", default=None)
+
+
+def current_code_mode_run() -> CodeModeRun | None:
+    """Return the native run dispatching this code_mode tool call, if any."""
+    return _CODE_MODE_RUN.get()
+
+
+@contextmanager
+def code_mode_dispatch_scope(run: CodeModeRun | None) -> Iterator[None]:
+    """Make the run's scope available only while awaiting its native tool dispatch."""
+    token = _CODE_MODE_RUN.set(run)
+    try:
+        yield
+    finally:
+        _CODE_MODE_RUN.reset(token)
 
 
 @dataclass(frozen=True)
