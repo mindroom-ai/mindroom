@@ -286,6 +286,33 @@ async def test_agent_start_rejects_a_session_poisoned_by_login(tmp_path: Path, m
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(not hasattr(DurableSync, "closing"), reason="requires mindroom-nio's durable close status API")
+async def test_closing_durable_session_fences_delivery_and_watchdog(tmp_path: Path) -> None:
+    """The closing session rejects operations even while the runner still holds its store lease."""
+    bot = _agent_bot(tmp_path)
+    entered = asyncio.Event()
+
+    async def run() -> None:
+        entered.set()
+        try:
+            await session.run()
+        finally:
+            assert session.closing
+            assert not session.closed
+            assert durable_session_closed(session.client)
+            assert bot.durable_ingestion_progress_generation() is None
+
+    async with _owned_session(bot) as session, asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await session._accept_response(b'{"next_batch":"unacknowledged"}')
+        runner = asyncio.create_task(run())
+        await entered.wait()
+        await session.close()
+        assert runner.cancelled()
+        assert session.closed
+        assert not session.poisoned
+
+
+@pytest.mark.asyncio
 @pytest.mark.skipif(not hasattr(DurableSync, "poisoned"), reason="requires mindroom-nio's durable session status API")
 async def test_real_poisoned_sync_recovers_on_the_same_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A failed SQLite commit causes a fleet replacement, whose new nio client resumes on the same store."""
@@ -318,7 +345,7 @@ async def test_real_poisoned_sync_recovers_on_the_same_store(tmp_path: Path, mon
         assert session.poisoned
         assert not durable_session_closed(session.client)
         assert bot.durable_ingestion_progress_generation() is None
-        runtime._notify_poisoned_entity(poisoned)
+        runtime._poisoned_recovery.notify(poisoned)
 
     async with AsyncExitStack() as sessions:
         session = await sessions.enter_async_context(_owned_session(bot))

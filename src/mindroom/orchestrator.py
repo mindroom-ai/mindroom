@@ -31,7 +31,6 @@ from mindroom.automations.runner import AutomationRunner
 from mindroom.background_tasks import (
     SupervisedLoop,
     create_background_task,
-    retry_delay_seconds,
     wait_for_background_tasks,
 )
 from mindroom.budgets.monitor import BudgetMonitor
@@ -137,10 +136,9 @@ from .orchestration.external_trigger_runtime import ExternalTriggerRuntimeCoordi
 from .orchestration.idle_compaction_runtime import IdleCompactionService
 from .orchestration.plugin_http_runtime import bind_room_members, unbind_room_members
 from .orchestration.plugin_watch import PluginWatchState, watch_plugins_task
+from .orchestration.poisoned_recovery import PoisonedEntityRecovery
 from .orchestration.rooms import RoomSetup
 from .orchestration.runtime import (
-    STARTUP_RETRY_INITIAL_DELAY_SECONDS,
-    STARTUP_RETRY_MAX_DELAY_SECONDS,
     is_permanent_startup_error,
     log_startup_phase_finished,
     log_startup_phase_started,
@@ -321,11 +319,7 @@ class _MultiAgentOrchestrator:
     response_admission_gate: ResponseAdmissionGate = field(default_factory=ResponseAdmissionGate, init=False)
     _mcp_catalog_change_task_owner: object = field(default_factory=object, init=False, repr=False)
     _pending_mcp_catalog_restarts: dict[str, asyncio.Task[None]] = field(default_factory=dict, init=False, repr=False)
-    _pending_poisoned_entities: dict[str, float] = field(default_factory=dict, init=False, repr=False)
-    _poison_recovery_attempts: dict[str, tuple[int, float]] = field(default_factory=dict, init=False, repr=False)
-    _poisoned_entity_recovery_wake: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
-    _poisoned_entity_recovery_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
-    _poisoned_entity_recovery_task_owner: object = field(default_factory=object, init=False, repr=False)
+    _poisoned_recovery: PoisonedEntityRecovery = field(init=False, repr=False)
     plugin_watch: PluginWatchState = field(init=False)
     _plugin_lifespans: PluginLifespans = field(init=False, repr=False)
     agent_cli_registry: TurnToolRegistry = field(default_factory=TurnToolRegistry, init=False)
@@ -371,7 +365,7 @@ class _MultiAgentOrchestrator:
                 setup_rooms_after_retry=self._setup_rooms_after_retry,
                 reconcile_removed=self._reconcile_removed_entities,
                 end_replies=self._end_entity_replies,
-                on_session_poisoned=self._notify_poisoned_entity,
+                on_session_poisoned=lambda bot: self._poisoned_recovery.notify(bot),
             ),
         )
         self.scheduled_tasks = ScheduledTaskRuntime(
@@ -549,6 +543,18 @@ class _MultiAgentOrchestrator:
             finish_reload=self._script_runtime.finish_reload,
             after_reload=self._rooms.publish_room_state,
             config_update_lock=self._config_update_lock,
+        )
+        self._poisoned_recovery = PoisonedEntityRecovery(
+            fleet=self.fleet,
+            config_reload=self.config_reload,
+            rooms=self._rooms,
+            is_running=lambda: self.running,
+            is_ready=self._runtime_ready_event.is_set,
+            is_configured=lambda name: name in configured_entity_names(self.config),
+            pause_maintenance=self._paused_startup_maintenance,
+            running_bots=self._running_bots_for_entities,
+            set_up_rooms_then_bind=lambda bots: self._set_up_rooms_then_bind(bots),
+            bind_trigger_runtimes=lambda: self._bind_trigger_runtimes(),
         )
         self._approval_transport = ApprovalMatrixTransport(
             bots=lambda: self.agent_bots,
@@ -918,6 +924,11 @@ class _MultiAgentOrchestrator:
 
     async def _setup_rooms_after_retry(self, entity_name: str) -> None:
         """Reconcile rooms after a background retry started one entity, and every bot's rooms after the owner started."""
+        if self._startup_maintenance.resume_if_deferred(
+            self._running_bots_for_entities(self.agent_bots),
+            self.config,
+        ):
+            return
         if entity_name == ROUTER_AGENT_NAME:
             await self._cleanup_orphaned_bots(self.config)
         bots_to_setup = self._running_bots_for_entities(
@@ -1409,124 +1420,6 @@ class _MultiAgentOrchestrator:
                         entities=start_results.permanently_failed_entities,
                     )
 
-    def _queue_poisoned_entity(self, entity_name: str, *, now: float) -> None:
-        previous_attempts, previous_at = self._poison_recovery_attempts.get(entity_name, (0, now))
-        if not previous_attempts or now - previous_at >= STARTUP_RETRY_MAX_DELAY_SECONDS:
-            attempts, delay = 1, 0.0
-        else:
-            attempts = previous_attempts + 1
-            delay = retry_delay_seconds(
-                attempts - 1,
-                initial_delay_seconds=STARTUP_RETRY_INITIAL_DELAY_SECONDS,
-                max_delay_seconds=STARTUP_RETRY_MAX_DELAY_SECONDS,
-            )
-        self._poison_recovery_attempts[entity_name] = (attempts, now)
-        ready_at = now + delay
-        self._pending_poisoned_entities[entity_name] = min(
-            self._pending_poisoned_entities.get(entity_name, ready_at),
-            ready_at,
-        )
-
-    def _notify_poisoned_entity(self, bot: AgentBot) -> None:
-        """Hand replacement off the sync task: stopping its bot cancels that task."""
-        if not self.running or self.agent_bots.get(bot.agent_name) is not bot:
-            return
-        self._queue_poisoned_entity(bot.agent_name, now=time.monotonic())
-        self._poisoned_entity_recovery_wake.set()
-        if self._poisoned_entity_recovery_task is None:
-            self._poisoned_entity_recovery_task = create_background_task(
-                self._run_poisoned_entity_recovery(),
-                name="poisoned_entity_recovery",
-                owner=self._poisoned_entity_recovery_task_owner,
-                context=Context(),
-            )
-
-    async def _run_poisoned_entity_recovery(self) -> None:
-        try:
-            while self.running and self._pending_poisoned_entities:
-                wait = min(self._pending_poisoned_entities.values()) - time.monotonic()
-                if wait > 0:
-                    # Wait outside both apply locks; a first poison can preempt another entity's backoff.
-                    wake = self._poisoned_entity_recovery_wake
-                    wake.clear()
-                    with suppress(TimeoutError):
-                        async with asyncio.timeout(wait):
-                            await wake.wait()
-                    continue
-
-                await asyncio.sleep(0)  # Collect notifications from peers affected by the same failure.
-                replaced_any = False
-
-                async def apply() -> None:
-                    nonlocal replaced_any
-                    replaced_any = await self._apply_poisoned_entity_recovery()
-
-                await self.config_reload.apply_with_response_admission(
-                    apply,
-                    operation_name="poisoned Matrix session recovery",
-                    request_is_current=lambda: self.running and bool(self._pending_poisoned_entities),
-                    wait_for_idle=False,
-                )
-                if replaced_any and self.running and self._runtime_ready_event.is_set():
-                    await self._rooms.publish_room_state()
-        finally:
-            if self._poisoned_entity_recovery_task is asyncio.current_task():
-                self._poisoned_entity_recovery_task = None
-
-    def _take_due_poisoned_entities(self) -> list[str]:
-        now = time.monotonic()
-        for name, bot in self.agent_bots.items():
-            # A peer may not have notified us yet. Do not bypass a queued entity's backoff.
-            if bot.matrix_session_poisoned is True and name not in self._pending_poisoned_entities:
-                self._queue_poisoned_entity(name, now=now)
-        due = [name for name, ready_at in self._pending_poisoned_entities.items() if ready_at <= now]
-        for name in due:
-            del self._pending_poisoned_entities[name]
-        for name in self._poison_recovery_attempts.keys() - self.fleet.names:
-            del self._poison_recovery_attempts[name]
-        bots = self.fleet.bots
-        return sorted(
-            (name for name in due if name in bots and bots[name].matrix_session_poisoned is True),
-            key=lambda name: (name != ROUTER_AGENT_NAME, name),
-        )
-
-    async def _apply_poisoned_entity_recovery(self) -> bool:
-        """Replace due poisoned generations under the same locks and admission fence as hot reload."""
-        async with self._config_update_lock:
-            if not self.running or not (due := self._take_due_poisoned_entities()):
-                return False
-            bots = self.fleet.bots
-            started_bots: list[AgentBot] = []
-            replaced_any = False
-            async with self._paused_startup_maintenance():
-                for name in due:
-                    bot = bots.get(name)
-                    if not self.running or bot is None or bot.matrix_session_poisoned is not True:
-                        continue
-                    # Time spent in backoff is not evidence that the next generation stayed healthy.
-                    attempts, _ = self._poison_recovery_attempts[name]
-                    self._poison_recovery_attempts[name] = (attempts, time.monotonic())
-                    try:
-                        results = await self.fleet.replace([name])
-                    except Exception:
-                        logger.exception("poisoned_entity_replacement_failed", agent=name)
-                        if self.running and bots.get(name) is bot and bot.matrix_session_poisoned:
-                            now = time.monotonic()
-                            self._poison_recovery_attempts[name] = (attempts, now)
-                            self._queue_poisoned_entity(name, now=now)
-                    else:
-                        replaced_any = True
-                        started_bots.extend(results.started_bots)
-                if self.running and self._runtime_ready_event.is_set():
-                    try:
-                        await self._set_up_rooms_then_bind(started_bots)
-                    except Exception:
-                        logger.warning("poisoned_entity_room_setup_failed", exc_info=True)
-                else:
-                    # Before publication startup maintenance will set up rooms using the current fleet.
-                    self._bind_trigger_runtimes()
-            return replaced_any
-
     def _paused_startup_maintenance(self) -> AbstractAsyncContextManager[bool]:
         """Pause startup maintenance across a runtime replacement, then replay it with the bots running after it."""
         return self._startup_maintenance.paused(
@@ -1726,9 +1619,7 @@ class _MultiAgentOrchestrator:
         """Stop all agent bots."""
         self.running = False
         self._runtime_ready_event.clear()
-        # Interrupt an in-progress fleet stop before it can create or start a successor.
-        if self._poisoned_entity_recovery_task is not None:
-            self._poisoned_entity_recovery_task.cancel()
+        self._poisoned_recovery.cancel()
         # First, so integration events that arrive from now on are refused instead of reaching stopping bots.
         integration_runtimes = self._unbind_integrations()
         self.fleet.begin_process_shutdown()
@@ -1761,17 +1652,14 @@ class _MultiAgentOrchestrator:
             "mcp_catalog_background",
             wait_for_background_tasks(5.0, owner=owner, shutdown_intent=ORDERLY_SHUTDOWN),
         )
-        self._pending_poisoned_entities.clear()
-        self._poisoned_entity_recovery_wake.set()
         await run_shutdown_step(
             "poisoned_entity_recovery_background",
             wait_for_background_tasks(
                 5.0,
-                owner=self._poisoned_entity_recovery_task_owner,
+                owner=self._poisoned_recovery,
                 shutdown_intent=ORDERLY_SHUTDOWN,
             ),
         )
-        self._poisoned_entity_recovery_task = None
         await run_shutdown_step(
             "dispatch_recovery_background",
             wait_for_background_tasks(

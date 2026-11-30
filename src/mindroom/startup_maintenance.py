@@ -42,6 +42,7 @@ class StartupMaintenanceController:
     cleanup_orphaned_bots: _CleanupOrphanedBots | None = None
     wait_for_first_syncs: _WaitForFirstSyncs | None = None
     task: asyncio.Task[None] | None = field(default=None, init=False)
+    _deferred_replay: bool = field(default=False, init=False)
 
     def start(
         self,
@@ -61,6 +62,7 @@ class StartupMaintenanceController:
         """Cancel detached startup maintenance and report whether unfinished work was interrupted."""
         task = self.task
         self.task = None
+        self._deferred_replay = False
         should_replay = task is not None and not task.done()
         await cancel_logged_task(task)
         return should_replay
@@ -79,15 +81,25 @@ class StartupMaintenanceController:
         replacement itself failed. Yields whether unfinished maintenance was
         interrupted and will replay on exit.
         """
-        interrupted = await self.cancel()
+        was_deferred = self._deferred_replay
+        interrupted = (await self.cancel()) or was_deferred
         try:
             yield interrupted
         finally:
             config = config_provider()
             if interrupted and config is not None and self.task is None:
-                bots = running_bots()
-                if bots:
+                if bots := running_bots():
                     self.start(bots, config)
+                else:
+                    self._deferred_replay = True
+
+    def resume_if_deferred(self, bots: list[AgentBot], config: Config) -> bool:
+        """Replay interrupted startup maintenance when an entity is running again."""
+        if not self._deferred_replay or self.task is not None or not bots:
+            return False
+        self._deferred_replay = False
+        self.start(bots, config)
+        return True
 
     async def _run(
         self,

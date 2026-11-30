@@ -1532,7 +1532,12 @@ class AgentBot:
     def durable_ingestion_progress_generation(self) -> int | None:
         """Return nio's commit-gated progress generation for the owned session."""
         session = self._ingestion_session
-        if session is None or getattr(session, "closed", False) is True or self.matrix_session_poisoned:
+        if (
+            session is None
+            or getattr(session, "closing", False) is True
+            or getattr(session, "closed", False) is True
+            or self.matrix_session_poisoned
+        ):
             return None
         return session.progress_generation
 

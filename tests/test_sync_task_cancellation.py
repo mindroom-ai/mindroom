@@ -3244,7 +3244,7 @@ async def test_orchestrator_stop_cancels_all_tasks(tmp_path: Path, fleet_sync: _
                 ),
                 call(
                     5.0,
-                    owner=orchestrator._poisoned_entity_recovery_task_owner,
+                    owner=orchestrator._poisoned_recovery,
                     shutdown_intent=ORDERLY_SHUTDOWN,
                 ),
                 call(
