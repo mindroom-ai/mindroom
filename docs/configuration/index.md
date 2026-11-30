@@ -62,7 +62,7 @@ Keep `models.default` configured, because room topic generation and automatic th
 | `models` | Model providers and IDs | [Models](models.md) |
 | `teams` | Multi-agent collaboration | [Teams](teams.md) |
 | `router` | Message routing | [Router](router.md) |
-| `judgments` | Named decision backends shared by routing, agent features, contact checks, and trigger triage | [Judgment Backends](threads.md#judgment-backends) |
+| `judgments` | Named decision backends shared by routing, agent features, contact checks, and trigger triage | [Judgments & Decisions](judgments.md) |
 | `defaults` | Fallback values for agent settings and global-only behavior | [Agents — Defaults](agents.md#defaults) |
 | `memory` | Memory backends and embedder | [Memory](../memory.md) |
 | `knowledge_bases` | File-backed knowledge bases | [Knowledge Bases](../knowledge.md) |

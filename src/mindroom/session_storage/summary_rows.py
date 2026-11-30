@@ -110,6 +110,32 @@ def covered_runs(storage: ConversationStore, *, session_id: str, run_ids: Sequen
         ]
 
 
+def _latest_top_level_run(
+    connection: sqlite3.Connection,
+    names: TableNames,
+    session_id: str,
+) -> tuple[int, str, str] | None:
+    return connection.execute(
+        f"SELECT seq, run_id, status FROM {quote_identifier(names.log_runs)} "  # noqa: S608
+        "WHERE session_id = ? AND parent_run_id IS NULL ORDER BY seq DESC LIMIT 1",
+        (session_id,),
+    ).fetchone()
+
+
+def latest_top_level_seq(
+    storage: ConversationStore,
+    *,
+    session_id: str,
+    expected_tail: tuple[str, str] | None = None,
+) -> int | None:
+    """Return the tail sequence, optionally only if its run ID and status match a loaded snapshot."""
+    with storage.transaction(write=False) as connection:
+        tail = _latest_top_level_run(connection, storage.names, session_id)
+    if tail is None or (expected_tail is not None and tail[1:] != expected_tail):
+        return None
+    return tail[0]
+
+
 def append_summary(
     storage: ConversationStore,
     *,
@@ -121,6 +147,7 @@ def append_summary(
     fold: Fold | None = None,
     session: ConversationSession | None = None,
     initial_session: ConversationSession | None = None,
+    expected_max_seq: int | None = None,
 ) -> int | None:
     """Append one summary row after the newest covered run, unless its input went stale; return its id.
 
@@ -130,10 +157,15 @@ def append_summary(
     the summary call counts, and for a fold also from the running run's live metadata, which the row keeps as its
     provenance. A fold then stores what it took out of its run (``store_fold``). ``initial_session``, when given, is
     the empty session row the append creates first when no write has yet, as a first turn's fold needs when its
-    summary call reported no usage. ``session``, when given, then holds the runs and summary a load returns.
+    summary call reported no usage. ``session``, when given, then holds the runs and summary a load returns. An
+    ``expected_max_seq`` also rejects a changed top-level tail, even when its run would not be covered by the chunk.
     """
     created, names = None, storage.names
     with storage.log_transaction(session_id, session=session) as connection:
+        if expected_max_seq is not None:
+            tail = _latest_top_level_run(connection, names, session_id)
+            if tail is None or tail[0] != expected_max_seq:
+                return None
         latest = _rows(connection, names, session_id=session_id, scope_key=scope_key, latest_only=True)
         through = latest[-1].through if latest else 0
         # A row never sorts behind the latest one: that would return what it folded to replay.

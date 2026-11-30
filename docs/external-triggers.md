@@ -123,7 +123,7 @@ By default (`include_bots=False`), bot and agent messages are skipped; pass `inc
 | `pattern` | none | Optional case-insensitive regex (max 256 chars), evaluated with a strict search timeout over the first 4,096 characters. |
 | `include_bots` | `false` | When `true`, allow messages from other configured MindRoom agents (once the owner's source-room membership and authorization pass) and authorized external bots; messages from the target agent or target team members and trigger-generated messages are always skipped. Avoid creating mutual `include_bots=true` rules between two agents that reply to each other (`max_fires_per_hour` and `cooldown_seconds` cap runaway loops if both fire). |
 | `triage_instructions` | none | Optional plain-English criteria for [cheap tool-less triage](#cheap-tool-less-triage) (max 1,000 chars). |
-| `triage_judgment` | `judgments.default` | Alias in [`judgments`](configuration/threads.md#judgment-backends); requires `triage_instructions`. |
+| `triage_judgment` | `judgments.default` | Alias in [`judgments`](configuration/judgments.md#judgment-backends); requires `triage_instructions`. |
 | `triage_threshold` | `0.8` | Minimum probability from `0` to `1` to fire; ignored by LLM backends. |
 | `target_agent` | current agent | Agent or team to wake; non-admins may target only agents they are authorized to address in `target_room_id`. |
 | `target_room_id` | current room | Room where the wake message is posted. |
@@ -176,7 +176,7 @@ The requester must be listed in that source's `subscribers` (or be a trigger/pla
 | `prompt` | required | Instruction delivered to the woken agent when the event matches. |
 | `match` | none | Optional dictionary of exact equality checks (`str`, `int`, or `bool`) against structured `event.data` fields (for example `{"repo": "mindroom-ai/mindroom", "number": 4198}`). Supports dotted keys for nested objects. |
 | `triage_instructions` | none | Optional plain-English criteria for [cheap tool-less triage](#cheap-tool-less-triage). |
-| `triage_judgment` | `judgments.default` | Alias in [`judgments`](configuration/threads.md#judgment-backends); requires `triage_instructions`. |
+| `triage_judgment` | `judgments.default` | Alias in [`judgments`](configuration/judgments.md#judgment-backends); requires `triage_instructions`. |
 | `triage_threshold` | `0.8` | Minimum probability from `0` to `1` to fire; ignored by LLM backends. |
 | `target_agent` | current agent | Agent or team to wake. |
 | `target_room_id` | current room | Room where the wake message is posted. |
@@ -226,7 +226,7 @@ def check():
 | `path` | none | Workspace file path to snapshot once at create time (mutually exclusive with `source`; max 64 KiB, never re-read from disk on ticks). |
 | `poll_interval_seconds` | `300` | Seconds between ticks, clamped to `[triggers.min_script_check_poll_interval_seconds, 86400]`. |
 | `triage_instructions` | none | Optional plain-English criteria for [cheap tool-less triage](#cheap-tool-less-triage) (max 1,000 chars). |
-| `triage_judgment` | `judgments.default` | Alias in [`judgments`](configuration/threads.md#judgment-backends); requires `triage_instructions`. |
+| `triage_judgment` | `judgments.default` | Alias in [`judgments`](configuration/judgments.md#judgment-backends); requires `triage_instructions`. |
 | `triage_threshold` | `0.8` | Minimum probability from `0` to `1` to fire; ignored by LLM backends. |
 | `target_agent` | current agent | Agent or team to wake (does not change which agent's credentials run `check()`). |
 | `target_room_id` | current room | Room where the wake message is posted. |
@@ -295,7 +295,7 @@ Users normally describe what they want in plain language in chat and let the age
 ### Cheap tool-less triage
 
 When `triage_instructions` is set on `watch_room`, `subscribe_event`, or `watch_script`, MindRoom checks whether the event meets those instructions before firing the rule.
-Set `triage_judgment` to a named [judgment backend](configuration/threads.md#judgment-backends), or omit it on creation to use `judgments.default`.
+Set `triage_judgment` to a named [judgment backend](configuration/judgments.md#judgment-backends), or omit it on creation to use `judgments.default`.
 A backend must exist to enable triage; `"disabled"` is not accepted.
 
 Event content is placed inside explicit untrusted-data boundaries.

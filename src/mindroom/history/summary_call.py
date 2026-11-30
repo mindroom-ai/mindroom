@@ -73,7 +73,11 @@ class _CompactionSummaryTimeoutError(TimeoutError):
     """The compaction-owned wall deadline expired; independent of provider wording."""
 
 
-class CompactionSummaryOutputLimitError(RuntimeError):
+class SummaryBudgetExceededError(RuntimeError):
+    """A compaction summary cannot fit its input, output, or replay budget."""
+
+
+class CompactionSummaryOutputLimitError(SummaryBudgetExceededError):
     """Raised when the summary response reaches the configured output-token cap."""
 
 
@@ -143,8 +147,9 @@ class SummaryRetryPolicy:
         input_tokens: int,
         minimum_progress_input_tokens: int,
         error: Exception,
+        terminal_budget_errors: bool = False,
     ) -> _SummaryRetryDecision | None:
-        """Return the next retry action, or None when retries end.
+        """Return the next retry action, or None when retries end or the caller treats budget errors as terminal.
 
         The decision kind is authoritative so callers cannot independently
         reclassify the error and apply shrink-only safeguards to a same-budget
@@ -153,7 +158,7 @@ class SummaryRetryPolicy:
         every run; shrink targets clamp there so a granted shrink is issued only
         when it rebuilds to a strictly smaller request with summarizable content.
         """
-        if attempt >= self.max_attempts:
+        if attempt >= self.max_attempts or (terminal_budget_errors and isinstance(error, SummaryBudgetExceededError)):
             return None
         if self.should_shrink(error):
             smaller_budget = min(
@@ -311,6 +316,9 @@ async def request_compaction_summary(
         _cancel_and_detach(response_task, reason="outer_cancellation")
         raise
 
+    if turn.stop_reason == "output_limit":
+        msg = "compaction summary hit configured output token limit; refusing to persist incomplete summary"
+        raise CompactionSummaryOutputLimitError(msg)
     if reject_tool_calls and (turn.tool_calls or turn.stop_reason == "tool_use"):
         msg = "compaction fork attempted a tool call; refusing to persist summary"
         raise CompactionForkToolCallError(msg)
@@ -323,9 +331,6 @@ async def request_compaction_summary(
             f"has_reasoning={bool(message.reasoning_content or message.redacted_reasoning_content)})"
         )
         raise _CompactionSummaryEmptyResultError(msg)
-    if turn.stop_reason == "output_limit":
-        msg = "compaction summary hit configured output token limit; refusing to persist incomplete summary"
-        raise CompactionSummaryOutputLimitError(msg)
     # A route that reports no stop reason counts as complete.
     if turn.stop_reason not in {None, "end"}:
         msg = "provider returned an incomplete compaction summary; refusing to persist partial text"

@@ -7,7 +7,7 @@ Always back up configuration and persistent storage before replacing the running
 ## Upgrading to the top-level `judgments` registry
 
 Inline `judgment:` backend blocks on `router`, `participation`, `mid_turn`, `cold_cache`, `contacts`, and reactive trigger triage are removed with no compatibility shim.
-Move backend plumbing into the top-level [`judgments`](https://docs.mindroom.chat/configuration/threads/#judgment-backends) map and leave only the alias name and task `threshold` at each use site:
+Move backend plumbing into the top-level [`judgments`](https://docs.mindroom.chat/configuration/judgments/#judgment-backends) map and leave only the alias name and task `threshold` at each use site:
 
 - Move `provider`, `model` (for `llm`), `timeout_seconds`, and `credentials_service` (for `openai_decisions`) under `judgments.<alias>:`. Registry entries do not accept `threshold`.
 - Replace each per-site `judgment:` object with a string alias and move `threshold` to a sibling key at that site (defaults: `router` `0.65`, `participation` `0.5`, `mid_turn` / `cold_cache` / `contacts` / trigger triage `0.8`; ignored by `llm` backends).

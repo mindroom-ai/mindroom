@@ -115,7 +115,7 @@ Rules, tools, the judge, the message policy, and `defaults.max_consecutive_agent
 | --- | --- | --- | --- |
 | `rules` | list of strings | `[]` | Rules for every contact of this agent; owners can add rules for a contact but cannot remove these |
 | `tools` | list of tool names | `[]` | Tools a contact turn offers when the owner chose none for that contact; `matrix_message` is always offered |
-| `judgment` | string or null | `null` | Alias in [`judgments`](https://docs.mindroom.chat/configuration/threads/#judgment-backends) that checks each message against the rules; `null` uses `judgments.default` if configured, and `"disabled"` skips the check |
+| `judgment` | string or null | `null` | Alias in [`judgments`](https://docs.mindroom.chat/configuration/judgments/#judgment-backends) that checks each message against the rules; `null` uses `judgments.default` if configured, and `"disabled"` skips the check |
 | `threshold` | number | `0.8` | Minimum probability from `0` to `1` that the message follows the rules; ignored by LLM backends |
 | `remote_agents` | list of Matrix IDs | `[]` | Exact or wildcard Matrix IDs of agents of other MindRoom deployments that this agent may ask and be asked by; `[]` keeps contacts within this deployment (see [Contacts With Other Deployments](#contacts-with-other-deployments)) |
 

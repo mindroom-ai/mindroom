@@ -307,6 +307,7 @@ class ChunkBasis:
 
     based_on: int | None
     covered: tuple[summary_rows.CoveredRun, ...]
+    tail_seq: int | None = None
 
 
 def read_chunk_basis(
@@ -315,17 +316,31 @@ def read_chunk_basis(
     run_ids: Sequence[str],
     *,
     previous_summary: str | None,
+    require_unmodified_tail: bool = False,
 ) -> ChunkBasis | None:
     """Read what a chunk folding some of ``run_ids`` after ``previous_summary`` builds on, before its summary call.
 
     The chunk summarizes the session as it was loaded, so this returns ``None`` when its owner scope's stored history
     has changed since: the latest row's text is not ``previous_summary``, or a candidate run is gone or hidden.
+    Idle compaction also ties the durable tail sequence to the session it sized, rather than adopting a newer tail.
     """
+    tail_seq = None
+    if require_unmodified_tail:
+        tail = next((run for run in reversed(session.runs) if run.parent_run_id is None), None)
+        if tail is None:
+            return None
+        tail_seq = summary_rows.latest_top_level_seq(
+            storage,
+            session_id=session.session_id,
+            expected_tail=(tail.run_id, tail.status.value),
+        )
+        if tail_seq is None:
+            return None
     based_on, latest_summary = _latest_summary_row(storage, session)
     covered = tuple(summary_rows.covered_runs(storage, session_id=session.session_id, run_ids=run_ids))
     if latest_summary != previous_summary or {run.run_id for run in covered if run.visible} != set(run_ids):
         return None
-    return ChunkBasis(based_on=based_on, covered=covered)
+    return ChunkBasis(based_on=based_on, covered=covered, tail_seq=tail_seq)
 
 
 def append_compaction_chunk(
@@ -335,6 +350,7 @@ def append_compaction_chunk(
     basis: ChunkBasis,
     included_run_ids: Collection[str],
     summary: str,
+    require_unmodified_tail: bool = False,
 ) -> bool:
     """Durably append one compaction chunk's summary row to the scope owning ``session``, before the next chunk.
 
@@ -342,6 +358,8 @@ def append_compaction_chunk(
     changed since ``basis`` was read. ``session`` then holds the stored result.
     Returns whether the row was appended.
     """
+    if require_unmodified_tail and basis.tail_seq is None:
+        return False
     row_id = summary_rows.append_summary(
         storage,
         session_id=session.session_id,
@@ -350,6 +368,7 @@ def append_compaction_chunk(
         covered=[run for run in basis.covered if run.run_id in included_run_ids],
         summary=summary,
         session=session,
+        expected_max_seq=basis.tail_seq if require_unmodified_tail else None,
     )
     return row_id is not None
 

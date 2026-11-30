@@ -739,7 +739,7 @@ The cheap model must differ from the agent's model, and `context_window` must be
 |-------|------|---------|-------------|
 | `enabled` | bool | `true` | Whether to consider switching cold threads when the block is configured |
 | `idle_seconds` | integer or null | `null` | Override the idle time in seconds (at least `1`) before a thread counts as cold |
-| `judgment` | string or null | `null` | Alias in [`judgments`](https://docs.mindroom.chat/configuration/threads/#judgment-backends); `null` uses `judgments.default` if configured. With no default or with `"disabled"`, the cheap model itself decides |
+| `judgment` | string or null | `null` | Alias in [`judgments`](https://docs.mindroom.chat/configuration/judgments/#judgment-backends); `null` uses `judgments.default` if configured. With no default or with `"disabled"`, the cheap model itself decides |
 | `threshold` | number | `0.8` | Minimum probability from `0` to `1` to switch; ignored by LLM backends |
 
 The idle time starts at the agent's last reply in the thread, including its final edit.

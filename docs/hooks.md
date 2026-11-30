@@ -281,7 +281,7 @@ Custom events default to 1000 ms.
   `fallback_from` is the model whose provider chain failed over; `budget_fallback_from` is the model requested before budget substitution. Unknown costs are `None`, not zero.
   `run.provider_calls` lists dispatched provider attempts, including retries, failures, and interruptions. Each `ProviderCall` has an ID, a provider, timing, and that attempt's own reported `TokenCounts` when available.
   These observations do not change the Matrix run metadata format or the existing logical usage counters.
-- **`judgment:completed`**: `ctx.summary` describes one evaluation, including the static question ID, typed decision or failure, latency, and provider attempts. It never includes the prompt, rubric, candidate passages, document or trigger IDs, or raw exceptions.
+- **`judgment:completed`**: `ctx.summary` describes one [judgment evaluation](configuration/judgments.md), including the static question ID, typed decision or failure, latency, and provider attempts. It never includes the prompt, rubric, candidate passages, document or trigger IDs, or raw exceptions.
   `agents` and `rooms` match the evaluation scope when known. Subscribers do not delay the evaluation, and observations may be dropped when the background queue is full.
   OpenAI-compatible `model="auto"` routing has no room, agent, or turn, so its judgments match only subscribers that omit `scope`, `agents`, and `rooms`.
 - **`reaction:received`**: `ctx.target_run_id` comes only from the current locally visible projection of the message being reacted to. It is `None` on a miss, redaction, or unavailable projection. The lookup reads projected `io.mindroom.ai_run` metadata without verifying the message sender, and makes no Matrix request.
@@ -295,7 +295,7 @@ Custom events default to 1000 ms.
   `text` is the message's text without the context `message:enrich` hooks attached, and is not redacted.
   Tool calls, tool results, automation turns, queued-message notices, compaction summaries, job and media follow-up prompts, the reply of a stopped turn, and the notes MindRoom adds to a thread's context (that earlier thread messages were omitted, or that the agent's previous reply is still being delivered, with that reply's unfinished text) are left out.
   Text folds during a reply (`mid_turn`, `run_local`) also cover what the reply wrote so far, but exclude the current message being answered, which stays uncompacted; provider-native checkpoints (`native`) cover the sent request including it.
-  `kind` describes where and how compaction ran (`"pre_reply"`, `"mid_turn"`, `"run_local"`, or `"native"`), while `mode` describes what triggered it (`"auto"` vs `"manual"`).
+  `kind` describes where and how compaction ran (`"pre_reply"`, `"mid_turn"`, `"run_local"`, `"native"`, or `"idle"`), while `mode` describes what triggered it (`"auto"` vs `"manual"`).
   `compacted_run_count` is `None` for `native` compactions and for `run_local` compactions that also fold flat replayed history.
 - **`schedule:fired`**: `ctx.thread_id` is the thread the message will be delivered to, which can differ from `ctx.workflow.thread_id` when the task starts a new thread or posts at room level.
   The event fires for visible and silent schedules.
@@ -570,7 +570,7 @@ All contexts include these fields:
 | `TurnLifecycleContext` | `envelope`, `outcome` (a `TurnOutcome` on `turn:ended`, otherwise `None`), `run` |
 | `AgentLifecycleContext` | `entity_name`, `entity_type` (`"agent"`, `"team"`, or `"router"`), `rooms` (configured), `matrix_user_id`, `joined_room_ids`, `stop_reason` (`"restart"`, `"entity_removed"`, or `"shutdown"` on `agent:stopped`) |
 | `SessionHookContext` | `agent_name`, `scope`, `session_id`, `room_id`, `thread_id` |
-| `CompactionHookContext` | `agent_name`, `scope`, `session_id`, `room_id`, `thread_id`, `transcript`, `token_count_before`, `token_count_after`, `compaction_summary`, `workspace_root` (agent workspace path or `None` for teams), `kind` (where/how compaction ran: `"pre_reply"`, `"mid_turn"`, `"run_local"`, or `"native"`), `mode` (what triggered it: `"auto"` vs `"manual"`), `summary_model`, `compacted_at`, `compacted_run_count` (`None` for `native` compactions and for `run_local` compactions that fold flat replayed history), `requester_id` |
+| `CompactionHookContext` | `agent_name`, `scope`, `session_id`, `room_id`, `thread_id`, `transcript`, `token_count_before`, `token_count_after`, `compaction_summary`, `workspace_root` (agent workspace path or `None` for teams), `kind` (where/how compaction ran: `"pre_reply"`, `"mid_turn"`, `"run_local"`, `"native"`, or `"idle"`), `mode` (what triggered it: `"auto"` vs `"manual"`), `summary_model`, `compacted_at`, `compacted_run_count` (`None` for `native` compactions and for `run_local` compactions that fold flat replayed history), `requester_id` |
 | `ScheduleFiredContext` | `task_id`, `workflow`, `room_id`, `thread_id`, `created_by`, `message_text`, `suppress` |
 | `ReactionReceivedContext` | `room_id`, `event_id`, `sender_id`, `reaction_key`, `target_event_id`, `thread_id`, `target_run_id` |
 | `JudgmentCompletedContext` | `summary`, `agent_name`, `room_id`, `thread_id` |

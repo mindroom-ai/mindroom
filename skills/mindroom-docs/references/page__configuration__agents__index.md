@@ -306,6 +306,7 @@ The same key cannot appear under both `agents:` and `teams:`.
 ## Defaults
 
 The `defaults` section sets values every agent inherits unless it sets its own, plus global-only settings that cannot be overridden per agent.
+See [Judgments & Decisions](https://docs.mindroom.chat/configuration/judgments/#agent-wide-defaults-per-agent-overrides) for how judgment settings merge with per-agent overrides.
 
 ```yaml
 defaults:

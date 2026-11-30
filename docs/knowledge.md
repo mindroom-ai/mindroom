@@ -295,7 +295,7 @@ The order of results never depends on that scale, so an endpoint in Cohere's for
 #### Judgment rerankers
 
 `typesafe` (System One, with `TYPESAFE_API_KEY`) and `openai_decisions` (the OpenAI Decisions API) are also available as rerankers.
-Configure them under `reranker`, separate from the [`judgments` registry](configuration/threads.md#judgment-backends): set `threshold`, `timeout_seconds` (default `1.5`), and, for `openai_decisions`, an optional `credentials_service`.
+Configure them under `reranker`, separate from the [`judgments` registry](configuration/judgments.md#judgment-backends): set `threshold`, `timeout_seconds` (default `1.5`), and, for `openai_decisions`, an optional `credentials_service`.
 
 ```yaml
 reranker:

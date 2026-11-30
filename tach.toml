@@ -1037,6 +1037,7 @@ expose = [
 path = "mindroom.model_usage"
 depends_on = []
 visibility = [
+    "mindroom.history.idle_compaction",
     "mindroom.ai_run_metadata",
     "mindroom.api.openai_compat",
     "mindroom.skill_learning.reviewer",
@@ -4625,6 +4626,7 @@ visibility = ["mindroom.agent_cli.cli_approval_recovery", "mindroom.ai", "mindro
 path = "mindroom.history.tool_pruning"
 depends_on = ["mindroom.llm", "mindroom.logging_config"]
 visibility = [
+    "mindroom.history.idle_compaction",
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.native",
     "mindroom.history.request_messages",
@@ -4684,6 +4686,7 @@ depends_on = [
     "mindroom.timing",
 ]
 visibility = [
+    "mindroom.history.idle_compaction",
     "mindroom.history.compaction",
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.runtime",
@@ -4697,6 +4700,7 @@ depends_on = [
     "mindroom.history.replay",
     "mindroom.history.storage",
     "mindroom.history.summarizer",
+    "mindroom.history.summary_call",
     "mindroom.history.types",
     "mindroom.hooks",
     "mindroom.llm",
@@ -4705,6 +4709,27 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.timing",
 ]
+
+[[modules]]
+path = "mindroom.history.idle_compaction"
+depends_on = [
+    "mindroom.constants",
+    "mindroom.history.compaction",
+    "mindroom.history.native",
+    "mindroom.history.replay",
+    "mindroom.history.request_messages",
+    "mindroom.history.runtime",
+    "mindroom.history.storage",
+    "mindroom.history.summarizer",
+    "mindroom.history.tool_pruning",
+    "mindroom.history.types",
+    "mindroom.llm",
+    "mindroom.model_usage",
+    "mindroom.native_compaction",
+    "mindroom.providers.identity",
+    "mindroom.providers.prompt_cache_policy",
+]
+visibility = ["mindroom.orchestration.idle_compaction_runtime"]
 
 [[modules]]
 path = "mindroom.history.request_size"
@@ -4765,6 +4790,7 @@ depends_on = [
     "mindroom.native_compaction",
 ]
 visibility = [
+    "mindroom.history.idle_compaction",
     "mindroom.ai",
     "mindroom.approval.resume",
     "mindroom.history.request_size",
@@ -4779,6 +4805,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.history.idle_compaction",
     "mindroom.providers.anthropic.messages",
     "mindroom.providers.anthropic.native_compaction",
     "mindroom.history.replay",
@@ -5219,6 +5246,34 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.orchestration.idle_compaction_runtime"
+depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.config.models",
+    "mindroom.constants",
+    "mindroom.contacts.turns",
+    "mindroom.durable_write",
+    "mindroom.history.compaction",
+    "mindroom.history.idle_compaction",
+    "mindroom.history.policy",
+    "mindroom.history.replay",
+    "mindroom.history.session_context",
+    "mindroom.history.session_runs",
+    "mindroom.history.storage",
+    "mindroom.history.types",
+    "mindroom.llm",
+    "mindroom.logging_config",
+    "mindroom.message_target",
+    "mindroom.providers.registry",
+    "mindroom.requester_identity",
+    "mindroom.runtime_resolution",
+    "mindroom.tool_system.runtime_context",
+    "mindroom.tool_system.worker_routing",
+    "mindroom.turn_model",
+]
+visibility = ["mindroom.orchestrator"]
+
+[[modules]]
 path = "mindroom.orchestration.todo_poke_runtime"
 depends_on = [
     "mindroom.constants",
@@ -5351,6 +5406,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.orchestrator"
 depends_on = [
+    "mindroom.orchestration.idle_compaction_runtime",
     "mindroom.api.app_state",
     "mindroom.agent_cli.session",
     "mindroom.api.startup_probes",
@@ -10172,6 +10228,7 @@ expose = [
     "CompactionSummaryIncompleteError",
     "CompactionSummaryOutputLimitError",
     "DEFAULT_SUMMARY_RETRY_POLICY",
+    "SummaryBudgetExceededError",
     "SummaryRetryPolicy",
     "build_summary_request_messages",
     "generate_compaction_summary",
@@ -12246,6 +12303,8 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.orchestration.idle_compaction_runtime",
+    "mindroom.history.idle_compaction",
     "mindroom.ai",
     "mindroom.approval.resume",
     "mindroom.history.compaction",
@@ -12268,6 +12327,7 @@ depends_on = [
     "mindroom.background_tasks",
 ]
 visibility = [
+    "mindroom.orchestration.idle_compaction_runtime",
     "mindroom.approval.continuation_runner",
     "mindroom.response_runner",
     "mindroom.ai",
@@ -14883,12 +14943,15 @@ depends_on = [
 [[modules]]
 path = "mindroom.history.session_runs"
 depends_on = [
+    "mindroom.history.storage",
     "mindroom.history.types",
     "mindroom.llm",
+    "mindroom.session_ids",
     "mindroom.session_storage.store",
     "mindroom.session_storage.summary_rows",
 ]
 visibility = [
+    "mindroom.orchestration.idle_compaction_runtime",
     "mindroom.automations.exploration",
     "mindroom.knowledge_graph.episodes",
     "mindroom.knowledge_graph.ingestion",
