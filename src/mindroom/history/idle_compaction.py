@@ -204,6 +204,7 @@ def _idle_replay_budget(
     threshold: int,
     *,
     now: float,
+    timing: tuple[float | None, float | None],
 ) -> tuple[int, int] | None:
     size = fork.sizer.size(fork.request, now=now)
     if size.tokens < threshold:
@@ -222,7 +223,7 @@ def _idle_replay_budget(
             cap = before - 1 if limit is None else min(before - 1, summary_cap_for_runs(runs, limit, model.identity))
             return before, cap
         reason = "insufficient_headroom"
-    idle_elapsed_s, cache_age_s = _idle_timing(session.updated_at, runs, now)
+    idle_elapsed_s, cache_age_s = timing
     logger.info(
         "Idle compaction skipped",
         kind="idle",
@@ -258,11 +259,21 @@ async def compact_idle_scope(
     if session is None or idle_session_blocked(session) or not (runs := scope_visible_runs(session)):
         return None
     started_wall, started_mono = clock(), time.monotonic()
-    idle_elapsed_s, cache_age_s = _idle_timing(session.updated_at, runs, started_wall)
+    timing = _idle_timing(session.updated_at, runs, started_wall)
+    idle_elapsed_s, cache_age_s = timing
     fork = await scope_fork_from_warm_frame(context, plan, model=model, config=config, runs=runs, fork_only=True)
     if fork is None:
         return None
-    budget = await asyncio.to_thread(_idle_replay_budget, fork, session, runs, inputs, idle_threshold, now=clock())
+    budget = await asyncio.to_thread(
+        _idle_replay_budget,
+        fork,
+        session,
+        runs,
+        inputs,
+        idle_threshold,
+        now=clock(),
+        timing=timing,
+    )
     if budget is None:
         return None
     before, cap = budget

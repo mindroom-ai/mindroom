@@ -539,7 +539,7 @@ async def test_ineligible_snapshot_never_sends(
         report_usage=reason != "small-wrong-prefix",
     )
     if reason == "no-policy":
-        case.config.models["default"].provider = "synthetic"
+        case.config.models["default"] = ModelConfig(provider="synthetic", id="scripted-model", context_window=12_000)
     cfg = case.config.defaults.compaction
     assert cfg is not None
     assert cfg.idle is not None
@@ -715,8 +715,8 @@ async def test_elastic_route_requires_explicit_idle_seconds(
 ) -> None:
     """An elastic route skips session I/O by default and compacts at the explicit deadline when opted in."""
     case = idle_compaction_env
-    model_config = case.config.models["default"]
-    model_config.provider = "openai"
+    model_config = ModelConfig(provider="openai", id="scripted-model", context_window=12_000)
+    case.config.models["default"] = model_config
     case.model.identity = model_identity(model_config)
     case.model.capabilities = Capabilities(prompt_cache=ELASTIC_PROMPT_CACHE)
     store = case.seed()
