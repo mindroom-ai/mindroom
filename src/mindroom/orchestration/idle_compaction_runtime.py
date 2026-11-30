@@ -16,6 +16,7 @@ from mindroom.history.idle_compaction import (
     compact_idle_scope,
     fast_below_idle_threshold,
     idle_compaction_window,
+    idle_policy_eligible,
     idle_session_blocked,
     resolve_idle_compaction_threshold,
     resolve_idle_prompt_cache_policy,
@@ -187,14 +188,29 @@ class IdleCompactionService:
         room, thread = target.room_id, target.resolved_thread_id
         config = self.config_provider()
         history = _enabled_history(config, entity)
-        if history is None or key.execution_identity_key != _execution_identity_key(config, entity, requester_id):
+        if (
+            history is None
+            or key.execution_identity_key != _execution_identity_key(config, entity, requester_id)
+            or (bot := self.bot_provider(entity)) is None
+            or (client := bot.client) is None
+            or room not in client.rooms
+        ):
             return
-        bot = self.bot_provider(entity)
-        if bot is None or (client := bot.client) is None or room not in client.rooms:
+        paths = self.runtime_paths
+        turn_model = resolve_turn_model(
+            config,
+            paths,
+            ModelScope(entity, room, thread),
+            TurnBudget(self.budget_monitor, requester_id, log_fallback=False),
+        )
+        model_name = turn_model.model_name
+        idle = history.compaction_config.idle
+        assert idle is not None
+        policy = resolve_idle_prompt_cache_policy(config, model_name)
+        if not idle_policy_eligible(policy, idle.idle_seconds):
             return
         scope = HistoryScope("team" if entity in config.teams else "agent", entity)
         identity = bot.tool_runtime_support.build_execution_identity(target=target, user_id=requester_id)
-        paths = self.runtime_paths
 
         def load_warm_session() -> ScopeSessionContext | None:
             path = scope_session_database_path(
@@ -212,20 +228,11 @@ class IdleCompactionService:
         if context is None or (session := context.session) is None or idle_session_blocked(session):
             return
         runs = scope_visible_runs(session)
-        turn_model = resolve_turn_model(
-            config,
-            paths,
-            ModelScope(entity, room, thread),
-            TurnBudget(self.budget_monitor, requester_id, log_fallback=False),
-        )
-        model_name = turn_model.model_name
-        idle = history.compaction_config.idle
-        assert idle is not None
         now = self.clock()
         window = idle_compaction_window(
             session.updated_at,
             runs,
-            policy=resolve_idle_prompt_cache_policy(config, model_name),
+            policy=policy,
             idle_seconds_override=idle.idle_seconds,
             now=now,
         )

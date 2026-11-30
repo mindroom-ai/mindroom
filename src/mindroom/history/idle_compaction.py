@@ -97,6 +97,11 @@ def _idle_timing(
     return round(max(0.0, now - max(float(updated_at), latest)), 1), round(max(0.0, now - earliest), 1)
 
 
+def idle_policy_eligible(policy: PromptCachePolicy | None, idle_seconds_override: int | None) -> bool:
+    """Allow automatic idle timing only for fixed TTLs, or an explicit opt-in for elastic caches."""
+    return policy is not None and (policy.fixed_ttl or idle_seconds_override is not None)
+
+
 def idle_compaction_window(
     updated_at: float,
     visible_runs: Sequence[AnyRunRecord],
@@ -106,7 +111,10 @@ def idle_compaction_window(
     now: float,
 ) -> tuple[float, float] | None:
     """Return the planned fire time and conservative cache expiry, if there is room for a warm attempt."""
-    if policy is None or (window := _latest_answer_window(visible_runs)) is None:
+    if not idle_policy_eligible(policy, idle_seconds_override):
+        return None
+    assert policy is not None
+    if (window := _latest_answer_window(visible_runs)) is None:
         return None
     earliest, latest = window
     ttl = policy.warm_ttl_seconds

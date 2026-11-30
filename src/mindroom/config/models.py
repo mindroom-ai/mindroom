@@ -463,7 +463,10 @@ class IdleCompactionOverrideConfig(BaseModel):
     idle_seconds: int | None = Field(
         default=None,
         ge=1,
-        description="Quiet time in seconds before warm-only idle compaction",
+        description=(
+            "Quiet time override in seconds; explicit null schedules before expiry only on routes "
+            "with a fixed prompt-cache TTL"
+        ),
     )
     threshold_tokens: int | None = Field(default=None, ge=1, description="Idle compaction threshold in tokens")
     threshold_percent: float | None = Field(default=None, gt=0, lt=1, description="Idle threshold as a replay fraction")
@@ -490,7 +493,7 @@ class IdleCompactionConfig(BaseModel):
     idle_seconds: int | None = Field(
         default=None,
         ge=1,
-        description="Quiet time in seconds; null schedules just before the warm cache expires",
+        description="Quiet time in seconds; null schedules before expiry only on routes with a fixed prompt-cache TTL",
     )
     threshold_tokens: int | None = Field(default=None, ge=1, description="Idle compaction threshold in tokens")
     threshold_percent: float | None = Field(default=None, gt=0, lt=1, description="Idle threshold as a replay fraction")

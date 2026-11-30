@@ -35,7 +35,7 @@ from mindroom.history.summary_fork import clear_fork_frames, remember_fork_frame
 from mindroom.history.types import HistoryScope
 from mindroom.llm.errors import QUOTA_EXHAUSTED, AuthenticationFailed, ProviderError
 from mindroom.llm.messages import Message
-from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE
+from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE, FIXED_5M_PROMPT_CACHE
 from mindroom.llm.provider import Capabilities, ModelRequest
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -223,7 +223,12 @@ def _config(**idle: object) -> Config:
             "compaction": {"model": "summary", "reserve_tokens": 500, "idle": {"threshold_tokens": 2000, **idle}},
         },
         models={
-            "default": ModelConfig(provider="openai", id="scripted-model", context_window=12_000),
+            "default": ModelConfig(
+                provider="anthropic",
+                id="scripted-model",
+                context_window=12_000,
+                extra_kwargs={"extended_cache_time": False},
+            ),
             "summary": ModelConfig(provider="synthetic", id="summary-model", context_window=32_000),
         },
     )
@@ -242,7 +247,7 @@ def idle_compaction_env(
     model = ScriptedModel(
         [summary_steps("Short summary of the fictional project.")],
         identity=model_identity(config.models["default"]),
-        capabilities=Capabilities(prompt_cache=ELASTIC_PROMPT_CACHE),
+        capabilities=Capabilities(prompt_cache=FIXED_5M_PROMPT_CACHE),
     )
     xml = summary_model(default="Idle must never use the XML model.")
     install_model_providers(monkeypatch, {"default": model, "summary": xml})
@@ -362,24 +367,23 @@ def test_reenabled_compaction_inherits_idle_unless_explicitly_disabled(
 
 
 @pytest.mark.parametrize(
-    ("provider", "model_id", "extra", "ttl", "offset"),
+    ("provider", "extra", "ttl", "offset"),
     [
-        ("anthropic", "test-model", {"extended_cache_time": False}, 240, 204),
-        ("openai", "test-model", {}, 240, 204),
-        ("anthropic", "test-model", {"extended_cache_time": True}, 3300, 3000),
-        ("openrouter", "google/gemini-4-neon", {}, 96.0, 81.6),
+        ("anthropic", {"extended_cache_time": False}, 240, 204),
+        ("anthropic", {"extended_cache_time": True}, 3300, 3000),
+        ("codex", {"prompt_cache_retention": "24h"}, 86_100, 85_800),
+        ("ollama", {}, 240, 204),
     ],
 )
 def test_default_window_tracks_warm_not_cold_ttl(
     provider: str,
-    model_id: str,
     extra: dict[str, object],
     ttl: float,
     offset: float,
 ) -> None:
     """Catch the economics regression: fire before the conservative warm cutoff, not at the cold TTL."""
     config = _config()
-    config.models["default"] = ModelConfig(provider=provider, id=model_id, extra_kwargs=extra)
+    config.models["default"] = ModelConfig(provider=provider, id="test-model", extra_kwargs=extra)
     policy = resolve_idle_prompt_cache_policy(config, "default")
     assert policy is not None
     run = _run("fresh", at=_T0)
@@ -390,12 +394,31 @@ def test_default_window_tracks_warm_not_cold_ttl(
     assert idle_compaction_window(_T0, [run], policy=policy, idle_seconds_override=None, now=_T0 + ttl) is None
 
 
+@pytest.mark.parametrize(
+    "model",
+    [
+        ModelConfig(provider="openai", id="test-model"),
+        ModelConfig(provider="openrouter", id="google/gemini-4-neon"),
+        ModelConfig(provider="google", id="gemini-4-neon"),
+        ModelConfig(provider="ollama", id="test-model", extra_kwargs={"keep_alive": -1}),
+    ],
+)
+def test_elastic_cache_has_a_window_only_with_an_idle_override(model: ModelConfig) -> None:
+    """An explicit opt-in still has to leave room for an attempt while warm."""
+    policy = resolve_idle_prompt_cache_policy(Config(models={"default": model}), "default")
+    run = _run("fresh", at=_T0)
+    window = partial(idle_compaction_window, _T0, [run], policy=policy, now=_T0)
+    assert window(idle_seconds_override=None) is None
+    assert window(idle_seconds_override=60) == (_T0 + 60, _T0 + 240)
+    assert window(idle_seconds_override=225) is None
+
+
 def test_quiet_time_uses_turn_end_and_storage_touch_without_moving_cache_expiry() -> None:
     """Long thinking and trailing writes only delay firing; neither can extend warmth."""
     run = _run("long", at=_T0 + 190)
     reply = run.messages[-1]
     reply.metrics.duration = 190
-    window = partial(idle_compaction_window, visible_runs=[run], policy=ELASTIC_PROMPT_CACHE, now=_T0 + 190)
+    window = partial(idle_compaction_window, visible_runs=[run], policy=FIXED_5M_PROMPT_CACHE, now=_T0 + 190)
     assert window(_T0 + 191, idle_seconds_override=None) == (_T0 + 221, _T0 + 240)
     assert window(_T0 + 200, idle_seconds_override=None) is None
     reply.metrics.duration = 250
@@ -549,7 +572,7 @@ async def test_ineligible_snapshot_never_sends(
             assert (event["idle_elapsed_s"], event["cache_age_s"]) == (225.0, 225.0)
     else:
         assert not skipped
-    if reason in {"no-frame", "opt-out"}:
+    if reason in {"no-frame", "no-policy", "opt-out"}:
         load.assert_not_called()
     assert not case.model.requests
     assert not case.xml.requests
@@ -684,23 +707,41 @@ async def test_inflight_summary_cannot_overwrite_active_or_changed_history(
 
 
 @pytest.mark.asyncio
-async def test_explicit_idle_seconds_fires_before_default_deadline(idle_compaction_env: _Environment) -> None:
-    """A quiet-time override admits a fork without waiting for the near-expiry deadline."""
+@pytest.mark.parametrize("idle_seconds", [None, 60])
+async def test_elastic_route_requires_explicit_idle_seconds(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+    idle_seconds: int | None,
+) -> None:
+    """An elastic route skips session I/O by default and compacts at the explicit deadline when opted in."""
     case = idle_compaction_env
+    model_config = case.config.models["default"]
+    model_config.provider = "openai"
+    case.model.identity = model_identity(model_config)
+    case.model.capabilities = Capabilities(prompt_cache=ELASTIC_PROMPT_CACHE)
     store = case.seed()
     settings = case.config.defaults.compaction
     assert settings is not None
     assert settings.idle is not None
-    settings.idle.idle_seconds = 120
+    settings.idle.idle_seconds = idle_seconds
+    load = Mock(wraps=idle_compaction_runtime.load_scope_session)
+    monkeypatch.setattr(idle_compaction_runtime, "load_scope_session", load)
     case.note()
-    case.now += 119
-    await case.due()
-    assert not case.model.requests
+    if idle_seconds is not None:
+        case.now += idle_seconds - 1
+        await case.due()
+        assert not case.model.requests
     case.now += 1
-    await case.due()
-    assert len(case.model.requests) == 1
+    with capture_logs() as logs:
+        await case.due()
+    if idle_seconds is None:
+        load.assert_not_called()
+    opted_in = idle_seconds is not None
+    assert len(case.model.requests) == int(opted_in)
+    assert any(log["event"] == "Idle compaction completed" for log in logs) is opted_in
     assert not case.xml.requests
-    assert _stored(store).summary is not None
+    assert (_stored(store).summary is not None) is opted_in
+    assert not case.service._pending
 
 
 @pytest.mark.asyncio

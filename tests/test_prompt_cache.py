@@ -15,6 +15,7 @@ from mindroom.llm.prompt_cache import (
     ELASTIC_PROMPT_CACHE,
     EXTENDED_PROMPT_CACHE,
     FIXED_5M_PROMPT_CACHE,
+    FIXED_24H_PROMPT_CACHE,
     PromptCachePolicy,
     PromptCacheStatus,
     assess_idle_prompt_cache,
@@ -34,6 +35,14 @@ def test_fixed_policy_rejects_unusable_retention(nominal: float) -> None:
     """A fixed policy must have finite, positive bounds."""
     with pytest.raises(ValueError, match="Prompt-cache TTLs"):
         PromptCachePolicy.fixed(nominal)
+
+
+def test_fixed_ttl_requires_an_explicit_policy_marker() -> None:
+    """Warm and cold bounds do not on their own mean the route declares a fixed TTL."""
+    for policy in (FIXED_5M_PROMPT_CACHE, EXTENDED_PROMPT_CACHE, FIXED_24H_PROMPT_CACHE, PromptCachePolicy.fixed(60)):
+        assert policy.fixed_ttl
+    assert not ELASTIC_PROMPT_CACHE.fixed_ttl
+    assert not PromptCachePolicy(warm_ttl_seconds=240, cold_ttl_seconds=360).fixed_ttl
 
 
 @pytest.mark.parametrize(
@@ -184,59 +193,18 @@ def test_configured_cache_policy(provider: str, extra: dict[str, object], expect
     )
 
 
-_GEMINI_POLICY = PromptCachePolicy(warm_ttl_seconds=96.0, cold_ttl_seconds=1200.0)
-
-
 @pytest.mark.parametrize(
     ("config", "expected"),
     [
-        (ModelConfig(provider="gemini", id="gemini-4-neon"), _GEMINI_POLICY),
-        (ModelConfig(provider="google", id="gemini-4-neon"), _GEMINI_POLICY),
-        (ModelConfig(provider="openrouter", id="google/gemini-4-neon"), _GEMINI_POLICY),
-        (ModelConfig(provider="openrouter", id="~google/gemini-4-neon"), _GEMINI_POLICY),
-        (ModelConfig(provider="openrouter", id="google/gemini-4-neon", api="responses"), _GEMINI_POLICY),
+        (ModelConfig(provider="gemini", id="gemini-4-neon"), ELASTIC_PROMPT_CACHE),
+        (ModelConfig(provider="google", id="gemini-4-neon"), ELASTIC_PROMPT_CACHE),
+        (ModelConfig(provider="openai", id="gpt-6.2-sol"), ELASTIC_PROMPT_CACHE),
+        (ModelConfig(provider="openrouter", id="google/gemini-4-neon"), ELASTIC_PROMPT_CACHE),
         (ModelConfig(provider="openrouter", id="openai/gpt-6.2-sol"), ELASTIC_PROMPT_CACHE),
         (ModelConfig(provider="openrouter", id="anthropic/claude-sonnet-5.5"), EXTENDED_PROMPT_CACHE),
+        (ModelConfig(provider="openrouter", id="anthropic/claude-sonnet-5.5", api="responses"), ELASTIC_PROMPT_CACHE),
     ],
 )
 def test_configured_model_family_cache_policy(config: ModelConfig, expected: PromptCachePolicy) -> None:
-    """Gemini gets its own implicit lifetime even through OpenRouter Responses."""
-    assert configured_prompt_cache_policy(config) == expected
-
-
-_OPENROUTER_GEMINI = "google/gemini-4-neon"
-
-
-@pytest.mark.parametrize(
-    ("model_id", "extra", "expected"),
-    [
-        (_OPENROUTER_GEMINI, {"extra_body": {"model": "z-ai/glm-5.3"}}, ELASTIC_PROMPT_CACHE),
-        (_OPENROUTER_GEMINI, {"extra_body": {"model": None}}, ELASTIC_PROMPT_CACHE),
-        ("openai/gpt-5", {"extra_body": {"model": _OPENROUTER_GEMINI}}, _GEMINI_POLICY),
-        ("openai/gpt-5", {"request_params": {"model": _OPENROUTER_GEMINI}}, _GEMINI_POLICY),
-        (
-            "openai/gpt-5",
-            {"request_params": {"model": "openai/gpt-5", "extra_body": {"model": _OPENROUTER_GEMINI}}},
-            _GEMINI_POLICY,
-        ),
-        (
-            _OPENROUTER_GEMINI,
-            {"extra_body": {"model": "z-ai/glm-5.3"}, "request_params": {"extra_body": {}}},
-            _GEMINI_POLICY,
-        ),
-        (
-            _OPENROUTER_GEMINI,
-            {"extra_body": {"model": "z-ai/glm-5.3"}, "request_params": {"extra_body": None}},
-            _GEMINI_POLICY,
-        ),
-    ],
-    ids=["body-away", "body-null", "body-to", "params-to", "params-body-wins", "nested-empty", "nested-null"],
-)
-def test_openrouter_gemini_cache_policy_uses_the_requested_model(
-    model_id: str,
-    extra: dict[str, object],
-    expected: PromptCachePolicy,
-) -> None:
-    """Cache bounds follow the model selected by the authored request, not just the configured ID."""
-    config = ModelConfig(provider="openrouter", id=model_id, extra_kwargs=extra)
-    assert configured_prompt_cache_policy(config) == expected
+    """Implicit provider-managed caches use elastic bounds, even for Claude on OpenRouter Responses."""
+    assert configured_prompt_cache_policy(config) is expected
