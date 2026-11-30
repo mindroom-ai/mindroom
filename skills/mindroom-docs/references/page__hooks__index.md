@@ -277,7 +277,7 @@ Custom events default to 1000 ms.
   `fallback_from` is the model whose provider chain failed over; `budget_fallback_from` is the model requested before budget substitution. Unknown costs are `None`, not zero.
   `run.provider_calls` lists dispatched provider attempts, including retries, failures, and interruptions. Each `ProviderCall` has an ID, a provider, timing, and that attempt's own reported `TokenCounts` when available.
   These observations do not change the Matrix run metadata format or the existing logical usage counters.
-- **`judgment:completed`**: `ctx.summary` describes one evaluation, including the static question ID, typed decision or failure, latency, and provider attempts. It never includes the prompt, rubric, candidate passages, document or trigger IDs, or raw exceptions.
+- **`judgment:completed`**: `ctx.summary` describes one [judgment evaluation](https://docs.mindroom.chat/configuration/judgments/), including the static question ID, typed decision or failure, latency, and provider attempts. It never includes the prompt, rubric, candidate passages, document or trigger IDs, or raw exceptions.
   `agents` and `rooms` match the evaluation scope when known. Subscribers do not delay the evaluation, and observations may be dropped when the background queue is full.
   OpenAI-compatible `model="auto"` routing has no room, agent, or turn, so its judgments match only subscribers that omit `scope`, `agents`, and `rooms`.
 - **`reaction:received`**: `ctx.target_run_id` comes only from the current locally visible projection of the message being reacted to. It is `None` on a miss, redaction, or unavailable projection. The lookup reads projected `io.mindroom.ai_run` metadata without verifying the message sender, and makes no Matrix request.

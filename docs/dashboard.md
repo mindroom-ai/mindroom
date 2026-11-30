@@ -135,7 +135,7 @@ See [Skills](skills.md#installing-and-managing-skills).
 
 The **Settings** tab edits every top-level configuration section without a dedicated tab, grouped into Responses, History and context, Tools and workers, Search, Judgments, Router, Personal rooms, Room defaults, Tool approval, Prompts, MCP servers, Plugins, Access and identity, Matrix and runtime, and Diagnostics.
 Any option no tab claims appears under **Other**.
-**Judgments** edits the [named judgment backends](configuration/threads.md#judgment-backends) and the default participation, mid-turn, cold-cache, and cheap-model settings for agents.
+**Judgments** edits [judgment backends and agent-wide defaults](configuration/judgments.md), including participation, mid-turn, cold-cache, and cheap-model settings.
 **Tools and workers** also edits per-tool overrides for the default tools every agent inherits; removing a tool from the default tools discards its overrides.
 
 ## Editing and Saving

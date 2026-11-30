@@ -15,6 +15,7 @@
 - [Config File & Environment](https://docs.mindroom.chat/configuration/)
 - [Agents](https://docs.mindroom.chat/configuration/agents/)
 - [Models](https://docs.mindroom.chat/configuration/models/)
+- [Judgments & Decisions](https://docs.mindroom.chat/configuration/judgments/)
 - [Teams](https://docs.mindroom.chat/configuration/teams/)
 - [Routing & Responder Selection](https://docs.mindroom.chat/configuration/router/)
 - [Threads, Replies & Participation](https://docs.mindroom.chat/configuration/threads/)
