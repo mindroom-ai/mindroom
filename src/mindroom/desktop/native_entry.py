@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 _EXPECTED_EXTENSION_ORIGIN = f"chrome-extension://{MINDROOM_BROWSER_EXTENSION_ID}/"
 
 
-def dispatch_native_messaging_argv(argv: Sequence[str]) -> int | None:
+def _dispatch_native_messaging_argv(argv: Sequence[str]) -> int | None:
     """Handle Chrome Native Messaging or ``--native-messaging-host`` launches before heavy imports.
 
     Returns an exit code if ``argv`` requested Native Messaging shim mode, or ``None`` to continue
@@ -49,7 +49,7 @@ def dispatch_native_messaging_argv(argv: Sequence[str]) -> int | None:
 def _main(argv: Sequence[str] | None = None) -> None:
     """Resolve explicit runtime paths and serve the parent app or browser extension shim."""
     args = list(sys.argv[1:] if argv is None else argv)
-    shim_exit_code = dispatch_native_messaging_argv(args)
+    shim_exit_code = _dispatch_native_messaging_argv(args)
     if shim_exit_code is not None:
         sys.exit(shim_exit_code)
 

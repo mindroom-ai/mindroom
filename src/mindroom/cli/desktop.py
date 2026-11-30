@@ -821,13 +821,13 @@ def desktop_run(
     browser_extension: bool | None = typer.Option(
         None,
         "--browser-extension/--no-browser-extension",
-        help="Expose Playwright MCP control of an existing browser profile when its extension is installed.",
+        help="Expose stable browser automation via the first-party MindRoom Browser Control extension.",
         rich_help_panel="Browser",
     ),
     browser_executable: Path | None = typer.Option(  # noqa: B008
         None,
         "--browser-executable",
-        help="Chrome-family executable to open the Playwright extension connection page, including Brave.",
+        help="Optional Chrome-family executable path (primarily for profile mode).",
         rich_help_panel="Browser extension",
     ),
     browser_user_data_dir: Path | None = typer.Option(  # noqa: B008
@@ -841,7 +841,7 @@ def desktop_run(
         "--browser-timeout-seconds",
         min=1,
         max=120,
-        help="Local Playwright MCP call timeout.",
+        help="Local desktop browser call timeout.",
         rich_help_panel="Browser extension",
     ),
     controller_user_id: str | None = typer.Option(
@@ -1197,12 +1197,57 @@ def _announce_bridge(
 
             _print_plain(auto_approval_notice(shell_auto_approve_minutes))
     if config.browser.enabled:
-        _console.print("Playwright browser extension: enabled for the active installed browser profile")
+        _console.print("MindRoom browser extension: enabled with stable on-demand tab automation")
+
+
+@desktop_app.command("install-browser-extension", rich_help_panel="Set up and run")
+def desktop_install_browser_extension(
+    extension_dir: Path | None = typer.Option(  # noqa: B008
+        None,
+        "--extension-dir",
+        help="Destination directory for the synced unpacked browser extension.",
+    ),
+    host_executable: Path | None = typer.Option(  # noqa: B008
+        None,
+        "--host-executable",
+        help="Explicit Native Messaging host executable path (defaults to MindRoom helper/launcher).",
+    ),
+    all_browsers: bool = typer.Option(
+        False,
+        "--all-browsers",
+        help="Write Native Messaging manifests for all supported Chromium browsers even if not detected.",
+    ),
+) -> None:
+    """Install the first-party MindRoom Browser Control extension and Native Messaging manifests."""
+    from mindroom.desktop.browser_extension_install import install_browser_extension  # noqa: PLC0415
+
+    result = install_browser_extension(
+        extension_dir=extension_dir,
+        host_executable=host_executable,
+        include_missing_browsers=all_browsers,
+    )
+    print_literal("Extension directory: ", result.extension_dir, console=_console)
+    _print_plain(f"Extension ID: {result.extension_id}")
+    print_literal("Native Messaging host: ", result.host_executable, console=_console)
+    if result.manifests:
+        _print_plain("Registered Native Messaging manifests:")
+        for item in result.manifests:
+            print_literal(f"  - {item.browser_name}: ", item.manifest_path, console=_console)
+    else:
+        _print_plain(
+            "No installed Chromium-family browser profile directories were detected. "
+            "Pass --all-browsers to pre-register manifests.",
+        )
+    _print_plain(
+        "Next step: open chrome://extensions (or brave://extensions), enable Developer mode, "
+        "click 'Load unpacked', and select the Extension directory shown above.",
+    )
 
 
 __all__ = [
     "desktop_access",
     "desktop_app",
+    "desktop_install_browser_extension",
     "desktop_login",
     "desktop_native_app",
     "desktop_pair",

@@ -21,13 +21,13 @@ from mindroom.browser.fetch_guard import (
     continue_or_abort_browser_websocket,
     run_browser_tool_url_check,
 )
-from mindroom.desktop.native_config import NativeBrowserConfig, NativeConfigError, validate_local_cdp_url
-from mindroom.desktop.playwright_mcp import (
+from mindroom.desktop.browser_contract import (
     MAX_RESULT_CHARS,
     MAX_RESULT_JSON_BYTES,
     PlaywrightBrowserError,
     truncate_result_text,
 )
+from mindroom.desktop.native_config import NativeBrowserConfig, NativeConfigError, validate_local_cdp_url
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.server_fetch_url import ServerFetchUrlError, validate_server_fetch_url
 
@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
     from playwright.async_api import Browser, Page, Playwright
 
-type LocalBrowserMode = Literal["profile", "cdp"]
+type LocalBrowserMode = Literal["extension", "profile", "cdp"]
 
 _ALL_WEBSOCKETS_PATTERN = re.compile(r".*")
 _CDP_DISCOVERY_MAX_BYTES = 64 * 1024
@@ -122,11 +122,9 @@ def resolve_profile_chromium_executable(
 
 def local_browser_runtime_available(browser_config: NativeBrowserConfig) -> bool:
     """Check whether the runtime required by ``browser_config.mode`` is actually available."""
-    if browser_config.mode == "extension":
-        return shutil.which("npx") is not None
     if not is_playwright_installed():
         return False
-    if browser_config.mode == "cdp":
+    if browser_config.mode in {"extension", "cdp"}:
         return True
     return resolve_local_chromium_executable(browser_config.executable_path) is not None
 
@@ -138,8 +136,7 @@ def load_async_playwright(*, override: Callable[[], Any] | None = None) -> Calla
     if "playwright" in sys.modules and sys.modules["playwright"] is None:
         msg = (
             "Playwright is not installed on this computer. "
-            "Install it (`uv pip install playwright && uv run playwright install chromium`) "
-            "or switch desktop browser mode to 'extension'."
+            "Install it (`uv pip install playwright && uv run playwright install chromium`)."
         )
         raise PlaywrightBrowserError(msg)
     try:
@@ -147,8 +144,7 @@ def load_async_playwright(*, override: Callable[[], Any] | None = None) -> Calla
     except ImportError as exc:
         msg = (
             "Playwright is not installed on this computer. "
-            "Install it (`uv pip install playwright && uv run playwright install chromium`) "
-            "or switch desktop browser mode to 'extension'."
+            "Install it (`uv pip install playwright && uv run playwright install chromium`)."
         )
         raise PlaywrightBrowserError(msg) from exc
     return pw_async_playwright

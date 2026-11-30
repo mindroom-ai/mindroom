@@ -1,4 +1,4 @@
-"""Stable-identity local Playwright browser backend for the Matrix desktop bridge."""
+"""Stable-identity local Playwright browser backend for extension, profile, and CDP modes."""
 
 from __future__ import annotations
 
@@ -16,7 +16,20 @@ from mindroom.browser.destination_proxy import (
 )
 from mindroom.browser.fetch_guard import continue_or_abort_browser_fetch
 from mindroom.browser.profile_locks import clear_stale_singleton_locks
+from mindroom.desktop.browser_contract import (
+    ALL_BROWSER_ACTIONS,
+    MAX_RESULT_CHARS,
+    STABLE_BROWSER_CONTROL_ACTIONS,
+    BrowserProvider,
+    BrowserProviderResult,
+    PlaywrightActionOutcomeUnknownError,
+    PlaywrightBrowserError,
+    browser_action_requires_control,
+    reject_unexpected_browser_params,
+    truncate_result_text,
+)
 from mindroom.desktop.local_browser_actions import ACTION_HANDLERS, run_tab_state
+from mindroom.desktop.local_browser_extension import ExtensionBrowserController
 from mindroom.desktop.local_browser_runtime import (
     LocalBrowserMode,
     browser_is_connected,
@@ -27,19 +40,6 @@ from mindroom.desktop.local_browser_runtime import (
     validate_local_browser_url,
 )
 from mindroom.desktop.native_config import NativeBrowserConfig, NativeConfigError, validate_local_cdp_url
-from mindroom.desktop.playwright_mcp import (
-    ALL_BROWSER_ACTIONS,
-    MAX_RESULT_CHARS,
-    STABLE_BROWSER_CONTROL_ACTIONS,
-    BrowserProvider,
-    BrowserProviderResult,
-    PlaywrightActionOutcomeUnknownError,
-    PlaywrightBrowserError,
-    PlaywrightMCPBrowserProvider,
-    browser_action_requires_control,
-    reject_unexpected_browser_params,
-    truncate_result_text,
-)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine
@@ -47,12 +47,14 @@ if TYPE_CHECKING:
 
     from playwright.async_api import Browser, BrowserContext, Dialog, Page, Playwright
 
+    from mindroom.desktop.browser_extension_hub import BrowserExtensionHub
+    from mindroom.desktop.extension_cdp_relay import ExtensionCDPRelay
     from mindroom.desktop.filesystem import DesktopFilesystem
 
 # Test seam: tests may monkeypatch this directly; normal runtime loads playwright lazily.
 _async_playwright: Callable[[], Any] | None = None
 
-_LOCAL_BROWSER_MODES = frozenset({"profile", "cdp"})
+_LOCAL_BROWSER_MODES = frozenset({"extension", "profile", "cdp"})
 
 
 def _preserve_unarmed_dialog(_dialog: Dialog) -> None:
@@ -60,7 +62,7 @@ def _preserve_unarmed_dialog(_dialog: Dialog) -> None:
 
 
 class LocalPlaywrightDesktopBrowser:
-    """Stable-identity desktop browser provider backed by local Playwright persistent profile or CDP.
+    """Stable-identity desktop browser provider backed by MindRoom's MV3 extension, profile, or CDP.
 
     Every page-bound operation resolves a bridge-owned immutable ``target_id -> Page`` handle
     and verifies liveness immediately before dispatch. Closed or unknown targets always fail
@@ -79,22 +81,21 @@ class LocalPlaywrightDesktopBrowser:
         allow_private_networks: bool = False,
         headless: bool = False,
         filesystem: DesktopFilesystem | None = None,
+        extension_hub: BrowserExtensionHub | None = None,
     ) -> None:
         if mode not in _LOCAL_BROWSER_MODES:
-            msg = "Local desktop browser mode must be 'profile' or 'cdp'."
+            msg = "Local desktop browser mode must be 'extension', 'profile', or 'cdp'."
             raise ValueError(msg)
         if isinstance(call_timeout_seconds, bool) or not 1 <= call_timeout_seconds <= 120:
             msg = "Local desktop browser timeout must be between 1 and 120 seconds."
             raise ValueError(msg)
-        validated_cdp_url: str | None = None
         if mode == "cdp" and cdp_url is None:
             msg = "Local desktop browser mode 'cdp' requires cdp_url."
             raise ValueError(msg)
-        if cdp_url is not None:
-            try:
-                validated_cdp_url = validate_local_cdp_url(cdp_url)
-            except NativeConfigError as exc:
-                raise ValueError(str(exc)) from exc
+        try:
+            validated_cdp_url = validate_local_cdp_url(cdp_url) if cdp_url is not None else None
+        except NativeConfigError as exc:
+            raise ValueError(str(exc)) from exc
 
         self._mode: LocalBrowserMode = mode
         self.output_dir = output_dir.expanduser().resolve()
@@ -114,6 +115,15 @@ class LocalPlaywrightDesktopBrowser:
         self.owned_pages: WeakSet[Page] = WeakSet()
         self._background_tasks: set[asyncio.Task[None]] = set()
         self.registry = pc.BrowserTabRegistry(fallback_active_on_close=False, fallback_to_any_tab=False)
+        self._extension = (
+            ExtensionBrowserController(
+                self.registry,
+                extension_hub=extension_hub,
+                call_timeout_seconds=self._call_timeout_seconds,
+            )
+            if mode == "extension"
+            else None
+        )
         self._lifecycle_lock = asyncio.Lock()
         self.upload_lock = asyncio.Lock()
         self._closed = False
@@ -121,7 +131,7 @@ class LocalPlaywrightDesktopBrowser:
 
     @property
     def mode(self) -> LocalBrowserMode:
-        """Return whether this provider runs a persistent profile or attaches over local CDP."""
+        """Return whether this provider runs in extension, profile, or CDP mode."""
         return self._mode
 
     @property
@@ -143,12 +153,16 @@ class LocalPlaywrightDesktopBrowser:
         """Return whether the local browser session is currently live."""
         if self._closed or self._stopping:
             return False
-        if self._mode == "cdp":
-            return self._browser is not None and browser_is_connected(self._browser)
-        if self._context is None:
+        if self._mode == "profile":
+            if self._context is None:
+                return False
+            browser = getattr(self._context, "browser", None)
+            return browser is None or browser_is_connected(browser)
+        if self._browser is None or not browser_is_connected(self._browser):
             return False
-        browser = getattr(self._context, "browser", None)
-        return not (browser is not None and not browser_is_connected(browser))
+        return self._mode != "extension" or (
+            self._extension is not None and self._extension.relay is not None and self._extension.relay.peer.connected
+        )
 
     def capabilities(self) -> dict[str, object]:
         """Report full stable-targeted capabilities for desktop status responses."""
@@ -160,7 +174,7 @@ class LocalPlaywrightDesktopBrowser:
             "stable_targeting": True,
             "supported_control_actions": list(STABLE_BROWSER_CONTROL_ACTIONS),
         }
-        if self._mode == "cdp":
+        if self._mode in {"cdp", "extension"}:
             fields["cdp_policy"] = "explicit_navigations_and_bridge_owned_tabs"
         return fields
 
@@ -183,26 +197,32 @@ class LocalPlaywrightDesktopBrowser:
             msg = "Playwright browser provider is closed."
             raise PlaywrightBrowserError(msg)
 
-        if action == "profiles":
+        if action in {"profiles", "status", "tabs", "start", "stop"}:
             reject_unexpected_browser_params(parameters, frozenset())
+            return await self._execute_lifecycle(action)
+        if action == "open" and self._extension is not None:
+            self._extension.user_disconnected = False
+        return await ACTION_HANDLERS[action](self, parameters)
+
+    async def _execute_lifecycle(self, action: str) -> BrowserProviderResult:
+        if action == "profiles":
             return BrowserProviderResult(
                 {**self.base_payload(action), "profiles": [self._mode], "selected_profile": self._mode},
             )
-        if action == "status":
-            reject_unexpected_browser_params(parameters, frozenset())
-            return await run_tab_state(self, "status", include_tab_count=True)
-        if action == "tabs":
-            reject_unexpected_browser_params(parameters, frozenset())
-            return await run_tab_state(self, "tabs", include_tab_count=False)
-        if action == "start":
-            reject_unexpected_browser_params(parameters, frozenset())
-            await self.ensure_started()
-            return await run_tab_state(self, "start", include_tab_count=True)
+        if action in {"status", "tabs"}:
+            if not self.running and self._extension is not None and self._extension.should_auto_connect():
+                with suppress(PlaywrightBrowserError):
+                    await self.ensure_started()
+            return await run_tab_state(self, action, include_tab_count=action == "status")
         if action == "stop":
-            reject_unexpected_browser_params(parameters, frozenset())
+            if self._extension is not None:
+                self._extension.user_disconnected = True
             await self._stop_session(permanent=False)
             return BrowserProviderResult(self.base_payload("stop", running=False))
-        return await ACTION_HANDLERS[action](self, parameters)
+        if self._extension is not None:
+            self._extension.user_disconnected = False
+        await self.ensure_started()
+        return await run_tab_state(self, "start", include_tab_count=True)
 
     async def close(self) -> None:
         """Permanently close the provider and release all owned resources."""
@@ -211,39 +231,34 @@ class LocalPlaywrightDesktopBrowser:
             await asyncio.gather(*tuple(self._background_tasks), return_exceptions=True)
 
     def _spawn_background_task(self, coro: Coroutine[Any, Any, None]) -> None:
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        task = loop.create_task(coro)
-        self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
+        with suppress(RuntimeError):
+            task = asyncio.get_running_loop().create_task(coro)
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
 
     async def run_dispatched[T](self, action: str, call: Awaitable[T]) -> T:
         """Await one post-dispatch Playwright call with timeout and outcome-unknown error mapping."""
         requires_control = browser_action_requires_control(action)
         try:
             return await pc.within_seconds(self._call_timeout_seconds, call)
+        except PlaywrightBrowserError:
+            raise
         except TimeoutError as exc:
             detail = (
                 f"Local desktop browser action {action} did not finish within {self._call_timeout_seconds:g} seconds."
             )
-            if requires_control:
-                raise PlaywrightActionOutcomeUnknownError(detail) from exc
-            raise PlaywrightBrowserError(detail) from exc
-        except PlaywrightBrowserError:
-            raise
+            err_cls = PlaywrightActionOutcomeUnknownError if requires_control else PlaywrightBrowserError
+            raise err_cls(detail) from exc
         except Exception as exc:
             detail = truncate_result_text(
                 f"Local desktop browser action {action} failed: {exc}",
                 max_chars=MAX_RESULT_CHARS,
             )
-            if requires_control:
-                raise PlaywrightActionOutcomeUnknownError(detail) from exc
-            raise PlaywrightBrowserError(detail) from exc
+            err_cls = PlaywrightActionOutcomeUnknownError if requires_control else PlaywrightBrowserError
+            raise err_cls(detail) from exc
 
     async def ensure_started(self) -> None:
-        """Ensure the local browser profile or CDP connection is live."""
+        """Ensure the local browser profile, CDP connection, or extension relay is live."""
         async with self._lifecycle_lock:
             if self._closed:
                 msg = "Playwright browser provider is closed."
@@ -263,6 +278,9 @@ class LocalPlaywrightDesktopBrowser:
                 self._cdp_url,
                 timeout_seconds=self._call_timeout_seconds,
             )
+        elif self._mode == "extension":
+            assert self._extension is not None
+            resolved_cdp_ws = await self._extension.start_relay(on_peer_disconnect=self._on_external_disconnect)
 
         manager = pw_factory()
         try:
@@ -275,18 +293,14 @@ class LocalPlaywrightDesktopBrowser:
                 await self._connect_cdp_locked(playwright, resolved_cdp_ws)
         except BaseException as exc:
             await self._teardown_handles()
-            if isinstance(exc, asyncio.CancelledError):
+            if isinstance(exc, asyncio.CancelledError | PlaywrightBrowserError):
                 raise
-            if isinstance(exc, PlaywrightBrowserError):
-                raise
-            if pc.is_playwright_error(exc):
-                friendly = pc.friendly_playwright_browser_error_message(
-                    cast("Exception", exc),
-                    include_desktop_sandbox_hint=True,
-                )
-                if friendly is not None:
-                    raise PlaywrightActionOutcomeUnknownError(friendly) from exc
-            detail = truncate_result_text(
+            friendly = (
+                pc.friendly_playwright_browser_error_message(cast("Exception", exc), include_desktop_sandbox_hint=True)
+                if pc.is_playwright_error(exc)
+                else None
+            )
+            detail = friendly or truncate_result_text(
                 f"Failed to start local desktop browser ({self._mode}): {exc}",
                 max_chars=MAX_RESULT_CHARS,
             )
@@ -319,7 +333,7 @@ class LocalPlaywrightDesktopBrowser:
             playwright.chromium.launch_persistent_context(**launch_kwargs),
         )
         self._context = context
-        context.on("close", lambda _ctx=None: self._on_context_closed(context))
+        context.on("close", lambda _ctx=None: self._on_external_disconnect(expected=context, current=self._context))
         await self._attach_profile_context(context)
         if not self.registry.tabs:
             page = await context.new_page()
@@ -328,58 +342,59 @@ class LocalPlaywrightDesktopBrowser:
             self.registry.active_target_id = next(iter(self.registry.tabs))
 
     async def _connect_cdp_locked(self, playwright: Playwright, ws_url: str) -> None:
-        browser = await pc.within_seconds(
-            self._call_timeout_seconds,
-            playwright.chromium.connect_over_cdp(
-                ws_url,
-                timeout=int(self._call_timeout_seconds * 1000),
-                no_defaults=True,
-            ),
+        connect = playwright.chromium.connect_over_cdp(
+            ws_url,
+            timeout=int(self._call_timeout_seconds * 1000),
+            no_defaults=True,
         )
+        browser = await pc.within_seconds(self._call_timeout_seconds, connect)
         self._browser = browser
-        on_disconnect = getattr(browser, "on", None)
-        if callable(on_disconnect):
-            on_disconnect("disconnected", lambda _b=None: self._on_cdp_disconnected(browser))
-        self._context = browser.contexts[0] if browser.contexts else await browser.new_context()
+        if callable(on_disconnect := getattr(browser, "on", None)):
+            on_disconnect(
+                "disconnected",
+                lambda _b=None: self._on_external_disconnect(expected=browser, current=self._browser),
+            )
+        self._context = (
+            browser.contexts[0] if browser.contexts else (await browser.new_context() if self._mode == "cdp" else None)
+        )
         await self.sync_contexts()
 
     def _reset_after_external_exit(self) -> None:
-        self._context = None
-        self._browser = None
+        _, _, dead_playwright, dead_proxy, dead_relay = self._clear_live_handles()
+        if dead_playwright is not None or dead_proxy is not None or dead_relay is not None:
+            self._spawn_background_task(
+                self._close_resources(playwright=dead_playwright, relay=dead_relay, proxy=dead_proxy),
+            )
+
+    def _on_external_disconnect(self, *, expected: object = None, current: object = None) -> None:
+        if not self._stopping and (expected is None or current is expected):
+            self._reset_after_external_exit()
+
+    @staticmethod
+    async def _close_resources(
+        *,
+        playwright: Playwright | None,
+        relay: ExtensionCDPRelay | None,
+        proxy: BrowserDestinationProxy | None,
+    ) -> None:
+        for resource, method in ((playwright, "stop"), (relay, "stop"), (proxy, "close")):
+            if resource is not None:
+                with suppress(Exception):
+                    await getattr(resource, method)()
+
+    def _clear_live_handles(self) -> tuple[Any, ...]:
+        handles = (
+            self._context,
+            self._browser,
+            self._playwright,
+            self._destination_proxy,
+            self._extension.reset_session_state() if self._extension is not None else None,
+        )
+        self._context = self._browser = self._playwright = self._destination_proxy = None
         self._watched_context_ids.clear()
         self.owned_pages.clear()
         self.registry.clear()
-        dead_playwright, self._playwright = self._playwright, None
-        dead_proxy, self._destination_proxy = self._destination_proxy, None
-        self._schedule_dead_resource_cleanup(dead_playwright, dead_proxy)
-
-    def _on_context_closed(self, closed_context: BrowserContext) -> None:
-        if self._context is closed_context and not self._stopping:
-            self._reset_after_external_exit()
-
-    def _on_cdp_disconnected(self, disconnected_browser: Browser) -> None:
-        if self._browser is disconnected_browser and not self._stopping:
-            self._reset_after_external_exit()
-
-    def _schedule_dead_resource_cleanup(
-        self,
-        dead_playwright: Playwright | None,
-        dead_proxy: BrowserDestinationProxy | None,
-    ) -> None:
-        if dead_playwright is None and dead_proxy is None:
-            return
-
-        async def _cleanup() -> None:
-            try:
-                if dead_playwright is not None:
-                    with suppress(Exception):
-                        await dead_playwright.stop()
-            finally:
-                if dead_proxy is not None:
-                    with suppress(Exception):
-                        await dead_proxy.close()
-
-        self._spawn_background_task(_cleanup())
+        return handles
 
     async def _stop_session(self, *, permanent: bool) -> None:
         async with self._lifecycle_lock:
@@ -388,39 +403,24 @@ class LocalPlaywrightDesktopBrowser:
                 self._closed = True
             try:
                 await self._teardown_handles()
+                if permanent and self._extension is not None:
+                    await self._extension.stop_owned_hub()
             finally:
                 self._stopping = False
 
     async def _teardown_handles(self) -> None:
-        context, self._context = self._context, None
-        browser, self._browser = self._browser, None
-        playwright, self._playwright = self._playwright, None
-        destination_proxy, self._destination_proxy = self._destination_proxy, None
-        self._watched_context_ids.clear()
-        self.owned_pages.clear()
-        self.registry.clear()
+        context, browser, playwright, proxy, relay = self._clear_live_handles()
+        target = context if self._mode == "profile" else browser
         try:
-            if self._mode == "profile" and context is not None:
+            if target is not None:
                 with suppress(Exception):
-                    await context.close()
-            elif self._mode == "cdp" and browser is not None:
-                with suppress(Exception):
-                    await browser.close()
+                    await target.close()
         finally:
-            try:
-                if playwright is not None:
-                    with suppress(Exception):
-                        await playwright.stop()
-            finally:
-                if destination_proxy is not None:
-                    with suppress(Exception):
-                        await destination_proxy.close()
+            await self._close_resources(playwright=playwright, relay=relay, proxy=proxy)
 
     def _contexts(self) -> tuple[BrowserContext, ...]:
-        if self._mode == "cdp" and self._browser is not None:
-            contexts = tuple(self._browser.contexts)
-            if contexts:
-                return contexts
+        if self._mode in {"cdp", "extension"} and self._browser is not None and self._browser.contexts:
+            return tuple(self._browser.contexts)
         return (self._context,) if self._context is not None else ()
 
     def _live_pages(self) -> tuple[Page, ...]:
@@ -435,11 +435,9 @@ class LocalPlaywrightDesktopBrowser:
         )
 
     async def _attach_profile_context(self, context: BrowserContext) -> None:
-        context_id = id(context)
-        if context_id not in self._watched_context_ids:
-            self._watched_context_ids.add(context_id)
-            route_installer = getattr(context, "route", None)
-            if callable(route_installer):
+        if id(context) not in self._watched_context_ids:
+            self._watched_context_ids.add(id(context))
+            if callable(route_installer := getattr(context, "route", None)):
                 await route_installer(
                     "**/*",
                     lambda route: continue_or_abort_browser_fetch(
@@ -447,18 +445,20 @@ class LocalPlaywrightDesktopBrowser:
                         allow_private_networks=self._allow_private_networks,
                     ),
                 )
-
-            def _on_profile_page(page: Page) -> None:
-                self.registry.register(page, attach_dialog_handler=True)
-
-            context.on("page", _on_profile_page)
+            context.on("page", self._on_profile_page)
         for page in context.pages:
             if not page.is_closed():
                 self.registry.register(page, attach_dialog_handler=True)
 
+    def _on_profile_page(self, page: Page) -> None:
+        self.registry.register(page, attach_dialog_handler=True)
+
     def _handle_cdp_new_page(self, page: Page) -> None:
         owned = page in self.owned_pages
-        self.registry.register(page, attach_dialog_handler=owned)
+        if self._extension is not None:
+            self._extension.bind_new_page(page, attach_dialog_handler=owned)
+        else:
+            self.registry.register(page, attach_dialog_handler=owned)
         if not owned and self.owned_pages and callable(getattr(page, "opener", None)):
             self._spawn_background_task(self._inherit_owned_popup(page))
 
@@ -475,15 +475,10 @@ class LocalPlaywrightDesktopBrowser:
                 await self.install_page_route(page)
 
     async def _attach_cdp_context(self, context: BrowserContext) -> None:
-        context_id = id(context)
-        if context_id not in self._watched_context_ids:
-            self._watched_context_ids.add(context_id)
+        if id(context) not in self._watched_context_ids:
+            self._watched_context_ids.add(id(context))
             context.on("dialog", _preserve_unarmed_dialog)
-
-            def _on_cdp_page(page: Page) -> None:
-                self._handle_cdp_new_page(page)
-
-            context.on("page", _on_cdp_page)
+            context.on("page", self._handle_cdp_new_page)
         for page in context.pages:
             if not page.is_closed():
                 self._handle_cdp_new_page(page)
@@ -495,6 +490,16 @@ class LocalPlaywrightDesktopBrowser:
                 await self._attach_profile_context(context)
             else:
                 await self._attach_cdp_context(context)
+
+    async def list_tabs(self) -> list[dict[str, Any]]:
+        """List live tabs, including unattached attachable tabs in extension mode."""
+        return await (self._extension.list_tabs() if self._extension is not None else self.registry.list_tabs())
+
+    async def close_unattached_tab(self, target_id: str | None) -> str | None:
+        """Close an unattached extension tab directly without attaching the Chrome debugger."""
+        if target_id is not None and self.running and self._extension is not None:
+            return target_id if await self._extension.close_unattached_tab(target_id) else None
+        return None
 
     async def primary_context(self) -> BrowserContext:
         """Return the primary context for opening a new bridge-owned tab."""
@@ -526,11 +531,13 @@ class LocalPlaywrightDesktopBrowser:
         if require_explicit and target_id is None:
             msg = f"targetId is required for action={action}."
             raise PlaywrightBrowserError(msg)
+        if self._extension is not None and target_id is not None:
+            await self._extension.ensure_target_attached(target_id)
         await self.sync_contexts()
         try:
             tab = self.registry.find(target_id, live_pages=self._live_pages())
         except ValueError:
-            if target_id is not None and target_id in self.registry.tabs:
+            if target_id is not None:
                 self.registry.remove(target_id)
             msg = (
                 f"Desktop browser tab {target_id!r} was not found or is already closed. "
@@ -538,9 +545,8 @@ class LocalPlaywrightDesktopBrowser:
             )
             raise PlaywrightBrowserError(msg) from None
         if tab is None:
-            active_id = self.registry.active_target_id
-            if active_id is not None and active_id in self.registry.tabs:
-                self.registry.remove(active_id)
+            if self.registry.active_target_id is not None:
+                self.registry.remove(self.registry.active_target_id)
             msg = (
                 "No live desktop browser tab is currently active. "
                 "Pass an explicit targetId from browser_read(action='tabs', target='desktop'), "
@@ -562,18 +568,10 @@ def build_desktop_browser_provider(
     config: NativeBrowserConfig,
     *,
     output_dir: Path,
-    extension_token: str | None = None,
+    extension_hub: BrowserExtensionHub | None = None,
     filesystem: DesktopFilesystem | None = None,
 ) -> BrowserProvider:
-    """Build the configured desktop browser provider for extension, profile, or CDP mode."""
-    if config.mode == "extension":
-        return PlaywrightMCPBrowserProvider(
-            output_dir=output_dir,
-            executable_path=config.executable_path,
-            user_data_dir=config.user_data_dir,
-            call_timeout_seconds=config.timeout_seconds,
-            extension_token=extension_token,
-        )
+    """Build the configured stable-targeted desktop browser provider for extension, profile, or CDP mode."""
     return LocalPlaywrightDesktopBrowser(
         mode=config.mode,
         output_dir=output_dir,
@@ -583,6 +581,7 @@ def build_desktop_browser_provider(
         call_timeout_seconds=config.timeout_seconds,
         allow_private_networks=config.allow_private_networks,
         filesystem=filesystem,
+        extension_hub=extension_hub,
     )
 
 

@@ -102,14 +102,6 @@ class ExtensionCDPRelay:
             raise RuntimeError(msg)
         return f"ws://127.0.0.1:{self._port}/devtools/browser/{self._token}"
 
-    @property
-    def base_http_url(self) -> str:
-        """Return the loopback HTTP base URL."""
-        if self._port is None:
-            msg = "Extension CDP relay has not been started."
-            raise RuntimeError(msg)
-        return f"http://127.0.0.1:{self._port}"
-
     async def start(self) -> str:
         """Start the loopback aiohttp WebSocket server and subscribe to extension events."""
         if self._runner is not None:

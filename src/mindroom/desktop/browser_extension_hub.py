@@ -481,9 +481,8 @@ class BrowserExtensionHub:
     def _apply_event_state_update(self, peer: ExtensionPeer, method: str, params: list[Any]) -> bool:
         first = params[0] if params else None
         if method == "extension.activatePeer":
-            changed = self._active_peer_id != peer.peer_id
-            self._active_peer_id = peer.peer_id
-            return changed
+            self.set_active_peer(peer.peer_id)
+            return False
         if method == "extension.stateChanged" and isinstance(first, dict):
             if isinstance(first.get("paused"), bool):
                 peer.paused = first["paused"]
