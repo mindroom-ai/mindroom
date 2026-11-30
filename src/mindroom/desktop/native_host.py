@@ -1207,7 +1207,8 @@ async def serve_native_stream(
         await emit({"v": NATIVE_PROTOCOL_VERSION, "type": "status", "sequence": sequence, "status": status})
 
     status_changed = asyncio.Event()
-    unsubscribe_status = host.add_status_change_listener(status_changed.set)
+    add_listener = getattr(host, "add_status_change_listener", None)
+    unsubscribe_status = add_listener(status_changed.set) if callable(add_listener) else (lambda: None)
 
     async def watch_status() -> None:
         while True:
@@ -1216,7 +1217,9 @@ async def serve_native_stream(
             status_changed.clear()
             await emit_status_if_changed()
 
-    await host.start_extension_hub()
+    start_hub = getattr(host, "start_extension_hub", None)
+    if callable(start_hub):
+        await start_hub()
     await emit(host.hello())
     await emit_status_if_changed()
     watcher = asyncio.create_task(watch_status(), name="native_desktop_status")

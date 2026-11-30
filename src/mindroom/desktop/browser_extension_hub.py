@@ -64,6 +64,10 @@ class ExtensionPeer:
     attached_tab_ids: set[int] = field(default_factory=set)
     _write_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     _pending: dict[str, asyncio.Future[Any]] = field(default_factory=dict, repr=False)
+    _pending_hooks: dict[str, Callable[[Any, ExtensionRPCError | None], None]] = field(
+        default_factory=dict,
+        repr=False,
+    )
     _disconnected: bool = field(default=False, repr=False)
     _on_state_change: Callable[[], None] | None = field(default=None, repr=False)
 
@@ -94,6 +98,7 @@ class ExtensionPeer:
         params: dict[str, Any] | None = None,
         *,
         timeout_seconds: float = _DEFAULT_RPC_TIMEOUT_SECONDS,
+        on_response: Callable[[Any, ExtensionRPCError | None], None] | None = None,
     ) -> Any:  # noqa: ANN401 - JSON RPC result varies by method
         """Send one correlated RPC request and await the extension response."""
         if not self.connected:
@@ -105,6 +110,8 @@ class ExtensionPeer:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[Any] = loop.create_future()
         self._pending[request_id] = future
+        if on_response is not None:
+            self._pending_hooks[request_id] = on_response
         try:
             await self.send_message({"t": "req", "id": request_id, "method": method, "params": params or {}})
             result = await asyncio.wait_for(future, timeout=timeout_seconds)
@@ -113,6 +120,7 @@ class ExtensionPeer:
             raise ExtensionRPCError(msg) from exc
         finally:
             self._pending.pop(request_id, None)
+            self._pending_hooks.pop(request_id, None)
         self._apply_rpc_side_effect(method, params or {}, result)
         return result
 
@@ -137,6 +145,7 @@ class ExtensionPeer:
     def resolve_response(self, request_id: str, message: dict[str, Any]) -> None:
         """Complete a pending RPC future from an incoming ``res`` frame."""
         future = self._pending.get(request_id)
+        hook = self._pending_hooks.pop(request_id, None)
         if future is None or future.done():
             return
         error = message.get("error")
@@ -148,13 +157,22 @@ class ExtensionPeer:
             else:
                 code = -32000
                 err_msg = str(error)
-            future.set_exception(ExtensionRPCError(err_msg, code=code))
+            exc = ExtensionRPCError(err_msg, code=code)
+            if hook is not None:
+                with suppress(Exception):
+                    hook(None, exc)
+            future.set_exception(exc)
             return
-        future.set_result(message.get("result", {}))
+        result = message.get("result", {})
+        if hook is not None:
+            with suppress(Exception):
+                hook(result, None)
+        future.set_result(result)
 
     def mark_disconnected(self) -> None:
         """Fail all in-flight RPC futures and mark the peer closed."""
         self._disconnected = True
+        self._pending_hooks.clear()
         for future in list(self._pending.values()):
             if not future.done():
                 future.set_exception(ExtensionPeerDisconnectedError())
@@ -356,7 +374,7 @@ class BrowserExtensionHub:
 
     async def _serve_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         sock = writer.get_extra_info("socket")
-        if not isinstance(sock, socket.socket) or not verify_peer_uid(sock):
+        if sock is None or not verify_peer_uid(sock):
             writer.close()
             with suppress(Exception):
                 await writer.wait_closed()

@@ -42,6 +42,11 @@ from mindroom.desktop.bridge import (
     _DesktopBridgeStoppedError,
     _run_macos_application_events,
 )
+from mindroom.desktop.browser_contract import (
+    BrowserImage,
+    BrowserProviderResult,
+    PlaywrightActionOutcomeUnknownError,
+)
 from mindroom.desktop.command_journal import (
     DesktopCommandJournalError,
     check_controller_binding,
@@ -50,11 +55,6 @@ from mindroom.desktop.command_journal import (
 )
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.media import DesktopMediaError, download_encrypted_media
-from mindroom.desktop.playwright_mcp import (
-    BrowserImage,
-    BrowserProviderResult,
-    PlaywrightActionOutcomeUnknownError,
-)
 from mindroom.desktop.protocol import (
     DESKTOP_COMMAND_EVENT_TYPE,
     DESKTOP_SHELL_PROTOCOL_VERSION,

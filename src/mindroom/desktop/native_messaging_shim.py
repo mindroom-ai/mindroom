@@ -17,7 +17,7 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO, Protocol
 from uuid import uuid4
 
 if TYPE_CHECKING:
@@ -103,7 +103,12 @@ def resolve_browser_relay_socket_path() -> Path:
     return candidate
 
 
-def verify_peer_uid(sock: socket.socket) -> bool:
+class _PeerCredSocket(Protocol):
+    def fileno(self) -> int: ...
+    def getsockopt(self, level: int, optname: int, buflen: int, /) -> bytes: ...
+
+
+def verify_peer_uid(sock: _PeerCredSocket) -> bool:
     """Verify the Unix-socket peer belongs to the current user via OS kernel credentials."""
     if not hasattr(os, "getuid"):
         return False

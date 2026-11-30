@@ -111,10 +111,8 @@ class ExtensionCDPRelay:
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
         try:
-            site = web.TCPSite(runner, "127.0.0.1", 0)
-            await site.start()
-            self._port = _bound_port(runner)
-            self._runner = runner
+            await web.TCPSite(runner, "127.0.0.1", 0).start()
+            self._port, self._runner = _bound_port(runner), runner
         except BaseException:
             await runner.cleanup()
             raise
@@ -170,11 +168,7 @@ class ExtensionCDPRelay:
                 if self._auto_attach and not existing.announced:
                     await self._emit_attached(existing)
                 return dict(existing.target_info)
-            response = await self._peer.request(
-                "tabs.attach",
-                {"tabId": chrome_tab_id},
-                timeout_seconds=self._rpc_timeout_seconds,
-            )
+            response = await self._peer_rpc("tabs.attach", {"tabId": chrome_tab_id})
             raw_info = response.get("targetInfo") if isinstance(response, dict) else {}
             session = self._register_tab_session(chrome_tab_id, raw_info if isinstance(raw_info, dict) else {})
             if self._auto_attach:
@@ -184,11 +178,7 @@ class ExtensionCDPRelay:
     async def remove_tab(self, chrome_tab_id: int) -> None:
         """Close ``chrome_tab_id`` directly via Chrome Tabs API without attaching the debugger."""
         with suppress(ExtensionRPCError):
-            await self._peer.request(
-                "tabs.remove",
-                {"tabId": chrome_tab_id},
-                timeout_seconds=self._rpc_timeout_seconds,
-            )
+            await self._peer_rpc("tabs.remove", {"tabId": chrome_tab_id})
         await self._cleanup_and_detach_tab(chrome_tab_id)
 
     def _spawn(self, coro: Coroutine[Any, Any, Any]) -> None:
@@ -252,27 +242,15 @@ class ExtensionCDPRelay:
         if self._on_before_attach_event is not None:
             with suppress(Exception):
                 self._on_before_attach_event(session.chrome_tab_id)
-        await self._ws_send(
-            {
-                "method": "Target.attachedToTarget",
-                "params": {
-                    "sessionId": session.session_id,
-                    "targetInfo": session.target_info,
-                    "waitingForDebugger": False,
-                },
-            },
-        )
+        params = {"sessionId": session.session_id, "targetInfo": session.target_info, "waitingForDebugger": False}
+        self._enqueue_ws_event({"method": "Target.attachedToTarget", "params": params})
 
     async def _emit_detached(self, session: _TabSession) -> None:
         if not session.announced or session.session_id in self._detached_session_ids:
             return
         self._detached_session_ids.add(session.session_id)
-        await self._ws_send(
-            {
-                "method": "Target.detachedFromTarget",
-                "params": {"sessionId": session.session_id, "targetId": session.target_id},
-            },
-        )
+        params = {"sessionId": session.session_id, "targetId": session.target_id}
+        self._enqueue_ws_event({"method": "Target.detachedFromTarget", "params": params})
 
     def _register_tab_session(
         self,
@@ -324,35 +302,59 @@ class ExtensionCDPRelay:
         await self._emit_detached(session)
         return session
 
+    @staticmethod
+    def _cdp_reply_frame(
+        msg_id: object,
+        session_id: str | None,
+        *,
+        result: object = None,
+        error: tuple[int, str] | None = None,
+    ) -> dict[str, Any]:
+        frame: dict[str, Any] = (
+            {"id": msg_id, "error": {"code": error[0], "message": error[1]}}
+            if error is not None
+            else {"id": msg_id, "result": result if isinstance(result, dict) else {}}
+        )
+        if session_id is not None:
+            frame["sessionId"] = session_id
+        return frame
+
     async def _dispatch_cdp_message(self, message: dict[str, Any]) -> None:
-        msg_id = message.get("id")
         method = message.get("method")
         if not isinstance(method, str):
             return
+        msg_id = message.get("id")
         cmd_params = message["params"] if isinstance(message.get("params"), dict) else {}
         raw_sid = message.get("sessionId")
         cmd_session_id = raw_sid if isinstance(raw_sid, str) and raw_sid else None
+        emitted = False
+
+        def _send_reply(result: object = None, error: tuple[int, str] | None = None) -> None:
+            nonlocal emitted
+            if msg_id is not None and not emitted:
+                emitted = True
+                self._enqueue_ws_event(self._cdp_reply_frame(msg_id, cmd_session_id, result=result, error=error))
+
+        def _sync_rpc_hook(result: object, exc: ExtensionRPCError | None) -> None:
+            _send_reply(result=result, error=(exc.code, exc.rpc_message) if exc is not None else None)
 
         try:
             result = (
                 await self._handle_root_command(method, cmd_params)
                 if cmd_session_id is None
-                else await self._handle_session_command(cmd_session_id, method, cmd_params)
+                else await self._handle_session_command(
+                    cmd_session_id,
+                    method,
+                    cmd_params,
+                    on_response=_sync_rpc_hook if msg_id is not None else None,
+                )
             )
         except ExtensionRPCError as exc:
-            if msg_id is not None:
-                await self._ws_send({"id": msg_id, "error": {"code": exc.code, "message": exc.rpc_message}})
-            return
+            _send_reply(error=(exc.code, exc.rpc_message))
         except Exception as exc:
-            if msg_id is not None:
-                await self._ws_send({"id": msg_id, "error": {"code": -32000, "message": str(exc)}})
-            return
-
-        if msg_id is not None:
-            response: dict[str, Any] = {"id": msg_id, "result": result if isinstance(result, dict) else {}}
-            if cmd_session_id is not None:
-                response["sessionId"] = cmd_session_id
-            await self._ws_send(response)
+            _send_reply(error=(-32000, str(exc)))
+        else:
+            _send_reply(result=result)
 
     def _browser_version_payload(self) -> dict[str, str]:
         raw_ua = self._peer.user_agent or ""
@@ -422,13 +424,9 @@ class ExtensionCDPRelay:
 
     async def _cdp_create_target(self, params: dict[str, Any]) -> dict[str, Any]:
         async with self._attach_gate:
-            created = await self._peer.request(
+            created = await self._peer_rpc(
                 "tabs.create",
-                {
-                    "url": params.get("url") or "about:blank",
-                    "active": not bool(params.get("background", False)),
-                },
-                timeout_seconds=self._rpc_timeout_seconds,
+                {"url": params.get("url") or "about:blank", "active": not bool(params.get("background", False))},
             )
             tab_id = int(created["tabId"])
             raw_info = created.get("targetInfo") if isinstance(created, dict) else {}
@@ -480,7 +478,14 @@ class ExtensionCDPRelay:
         result = await self._peer_rpc("tabs.getWindow", {"tabId": chrome_tab_id})
         return result if isinstance(result, dict) else {}
 
-    async def _handle_session_command(self, session_id: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    async def _handle_session_command(
+        self,
+        session_id: str,
+        method: str,
+        params: dict[str, Any],
+        *,
+        on_response: Callable[[Any, ExtensionRPCError | None], None] | None = None,
+    ) -> dict[str, Any]:
         is_child = False
         chrome_tab_id = self._session_to_tab.get(session_id)
         if chrome_tab_id is None:
@@ -501,37 +506,41 @@ class ExtensionCDPRelay:
         rpc_params: dict[str, Any] = {"tabId": chrome_tab_id, "method": method, "params": params}
         if is_child:
             rpc_params["sessionId"] = session_id
-        result = await self._peer.request("debugger.sendCommand", rpc_params, timeout_seconds=self._rpc_timeout_seconds)
+        result = await self._peer.request(
+            "debugger.sendCommand",
+            rpc_params,
+            timeout_seconds=self._rpc_timeout_seconds,
+            on_response=on_response,
+        )
         return result if isinstance(result, dict) else {}
 
     def _on_peer_event(self, peer: ExtensionPeer, method: str, params: list[Any]) -> None:
         if peer.peer_id != self._peer.peer_id or self._stopped:
             return
+        first = params[0] if params else None
         if method == "chrome.debugger.onEvent" and len(params) >= 2:
-            source = params[0] if isinstance(params[0], dict) else {}
-            cdp_method = params[1] if isinstance(params[1], str) else ""
-            cdp_params = params[2] if len(params) >= 3 and isinstance(params[2], dict) else {}
-            self._handle_debugger_event(source, cdp_method, cdp_params)
-        elif method == "chrome.debugger.onDetach" and params and isinstance(params[0], dict):
-            tab_id = params[0].get("tabId")
-            reason = str(params[1]) if len(params) >= 2 else "detached"
-            if isinstance(tab_id, int):
-                self._spawn(self._handle_external_close(tab_id, reason=reason))
-        elif method == "chrome.tabs.onRemoved" and params and isinstance(params[0], int):
-            self._spawn(self._handle_external_close(params[0], reason=None))
+            self._handle_debugger_event(
+                first if isinstance(first, dict) else {},
+                params[1] if isinstance(params[1], str) else "",
+                params[2] if len(params) >= 3 and isinstance(params[2], dict) else {},
+            )
         elif (
-            method in {"chrome.tabs.onPopupAttached", "extension.userAttachTab"}
-            and params
-            and isinstance(params[0], dict)
+            method == "chrome.debugger.onDetach"
+            and isinstance(first, dict)
+            and isinstance(tab_id := first.get("tabId"), int)
         ):
-            self._spawn(self._attach_from_event(params[0]))
+            self._spawn(self._handle_external_close(tab_id, reason=str(params[1]) if len(params) >= 2 else "detached"))
+        elif method == "chrome.tabs.onRemoved" and isinstance(first, int):
+            self._spawn(self._handle_external_close(first, reason=None))
+        elif method in {"chrome.tabs.onPopupAttached", "extension.userAttachTab"} and isinstance(first, dict):
+            self._spawn(self._attach_from_event(first))
 
     def _handle_debugger_event(self, source: dict[str, Any], cdp_method: str, cdp_params: dict[str, Any]) -> None:
         tab_id = source.get("tabId")
         if not isinstance(tab_id, int) or not cdp_method:
             return
         session = self._tab_sessions.get(tab_id)
-        if session is None:
+        if session is None or not session.announced:
             return
         source_sid = source.get("sessionId")
         outbound_sid = source_sid if isinstance(source_sid, str) and source_sid else session.session_id

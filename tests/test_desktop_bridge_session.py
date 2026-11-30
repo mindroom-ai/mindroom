@@ -57,6 +57,11 @@ from tests.desktop_helpers import login_environment as login_environment  # noqa
 _CONTROLLER = PinnedMatrixDevice("@controller:example.org", "CLOUD", "fingerprint")
 
 
+@pytest.fixture(autouse=True)
+def _isolate_browser_relay_socket(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MINDROOM_BROWSER_RELAY_SOCKET", str(tmp_path / "browser-relay.sock"))
+
+
 def _config(
     *roots: Path,
     apps: tuple[str, ...] = (),
@@ -102,7 +107,10 @@ class _RecordingBrowser:
 
 
 def _patch_browser(monkeypatch: pytest.MonkeyPatch, browser: object) -> None:
-    monkeypatch.setattr("mindroom.desktop.local_browser.PlaywrightMCPBrowserProvider", lambda **_kwargs: browser)
+    monkeypatch.setattr(
+        "mindroom.desktop.local_browser.build_desktop_browser_provider",
+        lambda *_args, **_kwargs: browser,
+    )
 
 
 @pytest.mark.asyncio

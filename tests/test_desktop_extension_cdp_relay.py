@@ -1,0 +1,321 @@
+"""End-to-end tests of ExtensionCDPRelay + LocalPlaywrightDesktopBrowser(mode='extension') on real Chromium."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import re
+import stat
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
+import pytest
+from PIL import Image
+
+from mindroom.desktop.browser_contract import PlaywrightBrowserError
+from mindroom.desktop.filesystem import DesktopFilesystem
+from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
+from tests.desktop_extension_sim import (
+    SimulatedChromeExtension,
+    extension_e2e_harness,
+    start_fixture_http_server,
+    wait_for_condition,
+)
+from tests.test_desktop_local_browser import (
+    _make_loopback_http_ws_handler,
+    _patch_fake_dns,
+    _probe_page_fetch,
+    _probe_page_websocket,
+)
+
+_FIXTURE_HTML = """<!doctype html>
+<html>
+<head><title>MindRoom Extension Fixture</title></head>
+<body>
+  <h1 id="heading">Hello Extension</h1>
+  <input id="name-input" type="text" placeholder="Your name" />
+  <button id="log-btn" onclick="console.log('clicked-log:' + document.getElementById('name-input').value)">Log</button>
+  <input id="file-input" type="file" />
+  <canvas id="noise" width="900" height="700"></canvas>
+  <script>
+    const c = document.getElementById('noise');
+    const ctx = c.getContext('2d');
+    const img = ctx.createImageData(c.width, c.height);
+    let seed = 1337;
+    for (let i = 0; i < img.data.length; i += 4) {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      img.data[i] = seed & 255;
+      img.data[i + 1] = (seed >>> 8) & 255;
+      img.data[i + 2] = (seed >>> 16) & 255;
+      img.data[i + 3] = 255;
+    }
+    ctx.putImageData(img, 0, 0);
+  </script>
+</body>
+</html>"""
+
+
+async def _verify_artifacts_and_lifecycle(
+    provider: LocalPlaywrightDesktopBrowser,
+    sim: SimulatedChromeExtension,
+    *,
+    pre_id: str,
+    http_port: int,
+    sample_upload: Path,
+) -> None:
+    shot = await provider.execute("screenshot", {"targetId": pre_id, "fullPage": True})
+    assert shot.image is not None
+    assert len(shot.image.content) > 400 * 1024
+    assert sim.chunked_frames_sent >= 2
+    with Image.open(io.BytesIO(shot.image.content)) as img:
+        assert img.format == "PNG"
+
+    console = await provider.execute("console", {"targetId": pre_id})
+    assert any("clicked-log:Ada" in str(entry.get("text")) for entry in console.payload["entries"])
+
+    pdf_path = Path(str((await provider.execute("pdf", {"targetId": pre_id})).payload["path"]))
+    assert pdf_path.read_bytes().startswith(b"%PDF-")
+    assert stat.S_IMODE(pdf_path.stat().st_mode) == 0o600
+
+    await provider.execute("upload", {"targetId": pre_id, "paths": [str(sample_upload)], "ref": "#file-input"})
+    uploaded = await provider.execute(
+        "act",
+        {
+            "targetId": pre_id,
+            "request": {"kind": "evaluate", "fn": "() => document.getElementById('file-input').files[0].name"},
+        },
+    )
+    assert uploaded.payload["result"] == "report.txt"
+
+    nav = await provider.execute("navigate", {"targetId": pre_id, "targetUrl": f"http://127.0.0.1:{http_port}/second"})
+    assert nav.payload["targetId"] == pre_id
+    assert nav.payload["title"] == "Second Tab"
+
+    opened = await provider.execute("open", {"targetUrl": f"http://127.0.0.1:{http_port}/fixture"})
+    opened_id = str(opened.payload["targetId"])
+    assert opened_id != pre_id
+    assert provider.registry.tabs[opened_id].page in provider.owned_pages
+    await provider.execute("close", {"targetId": opened_id})
+    assert opened_id in provider.registry.retired_target_ids
+    with pytest.raises(PlaywrightBrowserError, match="not found or is already closed"):
+        await provider.execute("snapshot", {"targetId": opened_id})
+
+
+@pytest.mark.asyncio
+async def test_extension_e2e_lazy_attach_chunked_screenshot_pdf_upload_and_close(tmp_path: Path) -> None:
+    """Real Chromium + Playwright exercises zero-attach discovery, lazy attach ID reuse, >512KiB chunking, console/PDF/upload, and close."""
+    runner, http_port = await start_fixture_http_server(
+        {"/fixture": _FIXTURE_HTML, "/second": "<html><title>Second Tab</title><body>Two</body></html>"},
+    )
+    allowed_root = tmp_path / "allowed"
+    allowed_root.mkdir()
+    sample_upload = allowed_root / "report.txt"
+    sample_upload.write_text("upload-body", encoding="utf-8")
+    filesystem = DesktopFilesystem((allowed_root,))
+    try:
+        async with extension_e2e_harness(
+            tmp_path,
+            initial_url=f"http://127.0.0.1:{http_port}/fixture",
+            filesystem=filesystem,
+        ) as (_hub, sim, provider):
+            await sim.create_unattached_tab(f"http://127.0.0.1:{http_port}/second")
+
+            # 1. status & tabs auto-connect relay with ZERO debugger sessions attached.
+            status = await provider.execute("status", {})
+            assert status.payload["running"] is True
+            assert status.payload["stable_targeting"] is True
+            assert sim.attach_calls == 0
+            assert sim.attached_tab_ids == set()
+
+            tabs = (await provider.execute("tabs", {})).payload["tabs"]
+            assert isinstance(tabs, list)
+            fixture_tab = next(t for t in tabs if "/fixture" in t["url"])
+            second_tab = next(t for t in tabs if "/second" in t["url"])
+            assert fixture_tab["attached"] is False
+            assert second_tab["attached"] is False
+            pre_id, second_id = str(fixture_tab["targetId"]), str(second_tab["targetId"])
+            assert re.fullmatch(r"[0-9a-f]{12}", pre_id)
+
+            # 2. Closing an unattached tab calls tabs.remove directly without attaching a debugger.
+            assert (await provider.execute("close", {"targetId": second_id})).payload["targetId"] == second_id
+            assert sim.attach_calls == 0
+            assert second_id in provider.registry.retired_target_ids
+
+            # 3. Lazy attach via snapshot/focus/act preserves the EXACT same targetId.
+            assert (await provider.execute("snapshot", {"targetId": pre_id})).payload["status"] == "ok"
+            assert sim.attach_calls == 1
+            tabs_after = (await provider.execute("tabs", {})).payload["tabs"]
+            assert next(t for t in tabs_after if t["targetId"] == pre_id)["attached"] is True
+
+            assert (await provider.execute("focus", {"targetId": pre_id})).payload["targetId"] == pre_id
+            await provider.execute(
+                "act",
+                {
+                    "targetId": pre_id,
+                    "request": {"kind": "fill", "fields": [{"selector": "#name-input", "value": "Ada"}]},
+                },
+            )
+            await provider.execute("act", {"targetId": pre_id, "request": {"kind": "click", "ref": "#log-btn"}})
+            await provider.execute(
+                "act",
+                {"targetId": pre_id, "request": {"kind": "resize", "width": 1000, "height": 800}},
+            )
+            eval_res = await provider.execute(
+                "act",
+                {
+                    "targetId": pre_id,
+                    "request": {"kind": "evaluate", "fn": "() => document.getElementById('name-input').value"},
+                },
+            )
+            assert eval_res.payload["result"] == "Ada"
+
+            await _verify_artifacts_and_lifecycle(
+                provider,
+                sim,
+                pre_id=pre_id,
+                http_port=http_port,
+                sample_upload=sample_upload,
+            )
+            await provider.execute("stop", {})
+            assert sim.detach_all_calls >= 1
+            assert sim.attached_tab_ids == set()
+    finally:
+        filesystem.close()
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_extension_e2e_dialog_protection_oopif_child_sessions_and_private_network_guard(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Extension mode preserves unarmed dialogs on user tabs, routes cross-origin OOPIFs, and blocks private fetches on owned tabs."""
+    child_runner, child_port = await start_fixture_http_server(
+        {"/child": "<html><title>Child</title><body><p id='child-text'>from-oopif-frame</p></body></html>"},
+    )
+    parent_html = (
+        f"<html><title>Parent</title><body><h1>Parent</h1>"
+        f"<iframe id='xorigin' src='http://localhost:{child_port}/child'></iframe></body></html>"
+    )
+    parent_runner, parent_port = await start_fixture_http_server(
+        {"/parent": parent_html, "/user": "<html><title>User</title><body>User Tab</body></html>"},
+    )
+    server_hits: list[bytes] = []
+    tcp_server = await asyncio.start_server(_make_loopback_http_ws_handler(server_hits), "127.0.0.1", 0)
+    local_guard_port = tcp_server.sockets[0].getsockname()[1]
+    _patch_fake_dns(monkeypatch, {"private-ext.example.test": "127.0.0.1"})
+
+    try:
+        async with extension_e2e_harness(tmp_path, initial_url=f"http://127.0.0.1:{parent_port}/user") as (
+            hub,
+            sim,
+            provider,
+        ):
+            # 1. Dialog protection on lazily attached pre-existing user tab: unarmed alert is NOT auto-dismissed.
+            user_tab = next(t for t in (await provider.execute("tabs", {})).payload["tabs"] if "/user" in t["url"])
+            user_id = str(user_tab["targetId"])
+            await provider.execute("focus", {"targetId": user_id})
+            tab_page = provider.registry.tabs[user_id].page
+            seen_unarmed: list[Any] = []
+            tab_page.once("dialog", lambda dialog: seen_unarmed.append(dialog))
+            await tab_page.evaluate("() => { setTimeout(() => { window._a = alert('stay'); }, 10); }")
+            await wait_for_condition(lambda: len(seen_unarmed) == 1)
+            await seen_unarmed[0].dismiss()
+
+            await provider.execute("dialog", {"targetId": user_id, "accept": True, "promptText": "accepted-value"})
+            prompt_res = await provider.execute(
+                "act",
+                {"targetId": user_id, "request": {"kind": "evaluate", "fn": "() => prompt('say?')"}},
+            )
+            assert prompt_res.payload["result"] == "accepted-value"
+
+            # 2. Cross-origin iframe (127.0.0.1 -> localhost) routes real Chromium OOPIF child sessions!
+            opened = await provider.execute("open", {"targetUrl": f"http://127.0.0.1:{parent_port}/parent"})
+            parent_page = provider.registry.tabs[str(opened.payload["targetId"])].page
+            child_text = await parent_page.frame_locator("#xorigin").locator("#child-text").text_content(timeout=10_000)
+            assert child_text == "from-oopif-frame"
+            assert sim.child_sessions_seen
+            assert sim.child_commands_routed >= 1
+            await provider.execute("stop", {})
+
+            # 3. Strict mode (allow_private_networks=False) blocks loopback WS and private-DNS HTTP on owned tab!
+            strict_provider = LocalPlaywrightDesktopBrowser(
+                mode="extension",
+                output_dir=tmp_path / "strict-out",
+                allow_private_networks=False,
+                extension_hub=hub,
+            )
+            try:
+                await strict_provider.execute("start", {})
+                context = await strict_provider.primary_context()
+                guarded_page = await context.new_page()
+                strict_provider.owned_pages.add(guarded_page)
+                await strict_provider.install_page_route(guarded_page)
+                await guarded_page.set_content("<html><body>strict-ext-tab</body></html>")
+                expected_close = {"event": "close", "code": 1008, "reason": "Destination blocked"}
+                assert (
+                    await _probe_page_websocket(guarded_page, f"ws://127.0.0.1:{local_guard_port}/ws") == expected_close
+                )
+                assert (
+                    await _probe_page_fetch(guarded_page, f"http://private-ext.example.test:{local_guard_port}/secret")
+                ).startswith("blocked:")
+                assert server_hits == []
+            finally:
+                await strict_provider.close()
+    finally:
+        tcp_server.close()
+        await tcp_server.wait_closed()
+        await parent_runner.cleanup()
+        await child_runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_extension_relay_security_user_attach_id_reuse_and_peer_disconnect(tmp_path: Path) -> None:
+    """Relay rejects Origin/wrong-token/json-version/concurrent-WS, preserves ID on user attach, and recovers after peer disconnect."""
+    runner, http_port = await start_fixture_http_server(
+        {"/page": "<html><title>User Tab</title><body>Hi</body></html>"},
+    )
+    try:
+        async with extension_e2e_harness(tmp_path, initial_url=f"http://127.0.0.1:{http_port}/page") as (
+            hub,
+            sim,
+            provider,
+        ):
+            user_tab = next(t for t in (await provider.execute("tabs", {})).payload["tabs"] if "/page" in t["url"])
+            assert user_tab["attached"] is False
+            pre_id = str(user_tab["targetId"])
+
+            # 1. Verify loopback relay HTTP/WS security controls while Playwright is connected.
+            assert provider._extension is not None
+            assert provider._extension.relay is not None
+            parsed = urlsplit(provider._extension.relay.ws_url)
+            http_base = f"http://{parsed.netloc}"
+            async with httpx.AsyncClient(trust_env=False) as client:
+                assert (await client.get(f"{http_base}/json/version")).status_code == 404
+                assert (await client.get(f"{http_base}/devtools/browser/wrong-token")).status_code == 404
+                assert (
+                    await client.get(f"{http_base}{parsed.path}", headers={"Origin": "https://evil.example"})
+                ).status_code == 403
+                assert (await client.get(f"{http_base}{parsed.path}")).status_code == 409
+
+            # 2. Proactive popup attach (`extension.userAttachTab`) reuses the exact unattached targetId.
+            await sim.trigger_user_attach_tab(provider._extension.unattached_tab_ids[pre_id])
+            await wait_for_condition(lambda: pre_id in provider.registry.tabs)
+            tabs_after = (await provider.execute("tabs", {})).payload["tabs"]
+            assert next(t for t in tabs_after if t["targetId"] == pre_id)["attached"] is True
+
+            # 3. Mid-session peer disconnect cleanly tears down and reports reconnectable error; reconnecting recovers.
+            await sim.disconnect_uds()
+            await wait_for_condition(lambda: not provider.running)
+            with pytest.raises(PlaywrightBrowserError, match="not connected"):
+                await provider.execute("start", {})
+
+            await sim.connect_uds()
+            await wait_for_condition(lambda: hub.active_peer is not None)
+            recovered = await provider.execute("tabs", {})
+            assert recovered.payload["running"] is True
+            assert any("/page" in t["url"] for t in recovered.payload["tabs"])
+    finally:
+        await runner.cleanup()
