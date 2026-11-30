@@ -317,8 +317,8 @@ async def test_accept_kicks_off_requesting_agent_as_its_owner(tmp_path: Path) ->
     assert log_contexts == [{"room_id": ORIGIN_ROOM, "thread_id": ORIGIN_THREAD}]
     runtime.sent("mind_alice").assert_awaited_once_with(
         ORIGIN_ROOM,
-        f"@mind_alice mind_bob accepted your contact request. Continue the task in the contact room {CONTACT_ROOM}: "
-        "Plan the dinner",
+        "@mind_alice mind_bob accepted your contact request. "
+        "Use `contacts_read` to find the contact room and continue the task there: Plan the dinner",
         ORIGIN_THREAD,
         "native:contacts",
         {ORIGINAL_SENDER_KEY: OWNER},
@@ -326,6 +326,9 @@ async def test_accept_kicks_off_requesting_agent_as_its_owner(tmp_path: Path) ->
     )
     for name in ("mind_bob", "mind_carol", "work_bob"):
         runtime.sent(name).assert_not_awaited()
+    with tool_runtime_context(_context(config, paths, "mind_alice", OWNER, runtime)):
+        [contact] = yaml.safe_load(await ContactsTools("mind_alice").contacts_read())["contacts"]
+    assert (contact["status"], contact["room_id"]) == ("active", CONTACT_ROOM)
 
 
 @pytest.mark.asyncio
@@ -364,7 +367,9 @@ async def test_a_person_requester_hears_from_the_accepting_agent_only_in_a_room_
     (call,) = send.await_args_list
     client, room_id, content = call.args
     assert (client, room_id) == (runtime.clients["mind_carol"], ORIGIN_ROOM)
-    assert content["body"] == f"mind_carol accepted your contact request. The contact room is {CONTACT_ROOM}."
+    body = "mind_carol accepted your contact request. The contact room is ready."
+    assert content["body"] == body
+    assert content["formatted_body"] == f"<p>{body}</p>\n"
     assert content["m.relates_to"]["event_id"] == ORIGIN_THREAD
     assert (content["m.mentions"], content[SKIP_MENTIONS_KEY]) == ({}, True)
 
@@ -826,7 +831,7 @@ async def test_an_owner_accepts_on_the_portal_and_the_request_thread_says_so(tmp
         (
             runtime.clients["mind_bob"],
             "$notice",
-            f"Accepted on the Connections page. The contact room is {CONTACT_ROOM}.",
+            "Accepted on the Connections page. The contact room is ready.",
         ),
     ]
     runtime.sent("mind_alice").assert_awaited_once()

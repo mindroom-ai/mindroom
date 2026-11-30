@@ -743,7 +743,7 @@ async def announce_acceptance(actor: ContactActor, record: ContactRecord, agent_
                     origin_room_id,
                     # Only a mentioned agent answers a message in a room with other responders.
                     f"@{requester.id} {target} accepted your contact request. "
-                    f"Continue the task in the contact room {record.room_id}: {record.reason}",
+                    f"Use `contacts_read` to find the contact room and continue the task there: {record.reason}",
                     record.origin_thread_id,
                     _SOURCE_HOOK,
                     {ORIGINAL_SENDER_KEY: requester.local_owner},
@@ -763,7 +763,7 @@ async def announce_acceptance(actor: ContactActor, record: ContactRecord, agent_
         agent_name,
         origin_room_id,
         record.origin_thread_id,
-        f"{target} accepted your contact request. The contact room is {record.room_id}.",
+        f"{target} accepted your contact request. The contact room is ready.",
     )
 
 
@@ -824,7 +824,7 @@ async def accept_contact(
         actor,
         accepted,
         personal,
-        f"Accepted on the Connections page. The contact room is {accepted.room_id}.",
+        "Accepted on the Connections page. The contact room is ready.",
     )
     return accepted
 
