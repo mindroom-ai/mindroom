@@ -21,6 +21,14 @@ from mindroom.logging_config import get_logger
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+__all__ = [
+    "acquire_active_log_path",
+    "maintain_request_logs",
+    "release_active_log_path",
+    "schedule_request_log_maintenance",
+    "wait_for_request_log_maintenance",
+]
+
 logger = get_logger(__name__)
 _DAILY_LOG = re.compile(r"llm-requests-(\d{4}-\d{2}-\d{2})\.jsonl(?:\.gz)?")
 _TEMP_LOG = re.compile(r"\.llm-requests-\d{4}-\d{2}-\d{2}\.jsonl\.gz\..+\.tmp")
