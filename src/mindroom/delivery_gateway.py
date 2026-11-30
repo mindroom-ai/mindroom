@@ -75,6 +75,7 @@ from mindroom.matrix.client_delivery import (
 from mindroom.matrix.inline_media import attach_inline_media
 from mindroom.matrix.large_messages import (
     MatrixEventTooLargeError,
+    MatrixSidecarUploadError,
     fit_reasoning_to_ordinary_event,
     prepare_large_message,
 )
@@ -2555,6 +2556,8 @@ class DeliveryGateway:
                 prepare_for_encrypted_delivery=True,
             )
             return _PreparedWirePayload(content=prepared, previews=prepared is not wire_content)
+        except MatrixSidecarUploadError as error:
+            return MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, str(error))
         except MatrixEventTooLargeError as error:
             return MatrixDeliveryFailure(MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE, str(error))
 

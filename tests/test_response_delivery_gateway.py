@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 import pytest
+from nio.crypto.attachments import decrypt_attachment
 from structlog.testing import capture_logs
 
 from mindroom import reply_lifecycle as rl
@@ -30,6 +31,7 @@ from mindroom.constants import (
     ROUTE_EVENT_TYPE,
     SILENT_SCHEDULE_EVENT_TYPE,
     SILENT_SCHEDULE_NO_REPLY_TOKEN,
+    TOOL_TRACE_CONTENT_KEY,
 )
 from mindroom.delivery_gateway import (
     DeliveryGateway,
@@ -74,7 +76,7 @@ from mindroom.matrix.large_messages import (
 from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
 from mindroom.message_target import MessageTarget
 from mindroom.reply_presentation import NoteKind, Presentation, Segment, note_segment
-from mindroom.reply_scope import current_span, initial_write
+from mindroom.reply_scope import current_span, initial_write, terminal_write
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.response_sources import ResponseSources
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
@@ -1875,6 +1877,63 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert client.upload.await_count == 1
         assert client.room_send.await_count == 1
         assert delivery.result is None
+
+    @pytest.mark.parametrize("reply_scoped", [False, True], ids=["final-message", "reply-write"])
+    async def test_local_sidecar_failure_leaves_no_row_to_freeze(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+        reply_scoped: bool,
+    ) -> None:
+        """A replacement client can send the full reply under the same durable identity after a local upload failure."""
+        gateway = _gateway(tmp_path, alice)
+        poisoned = gateway.deps.runtime.client
+        poisoned.upload.side_effect = nio.LocalProtocolError("local transport detail")
+        healthy = _gateway(tmp_path, alice).deps.runtime.client
+        uri = "mxc://localhost/retried-sidecar"
+        healthy.upload.return_value = (nio.UploadResponse(uri), None)
+        healthy.room_send.return_value = nio.RoomSendResponse(event_id="$sent", room_id=_ROOM_ID)
+        body = "Sample preparation.\n\n🔧 `shell` [1]\n\n| Item | Result |\n|---|---|\n| A | **ok** |"
+        content = _marked(body, [{**_SHELL, "result_preview": "x" * 70_000}])
+        request = SendTextRequest(
+            target=MessageTarget.resolve(_ROOM_ID, None, "$cause"),
+            response_text=body,
+            delivery_turn_id="$cause",
+        )
+
+        async with reply_span(alice, source_event_id="$cause", room_id=_ROOM_ID) as handle:
+            if reply_scoped:
+                write = terminal_write(handle, handle.presentation(body, ()), state=rl.ReplyState.COMPLETED)
+                request = replace(request, reply_write=write)
+            failed = await gateway._send_content(request, _ROOM_ID, content)
+            assert failed == MatrixDeliveryFailure(
+                MatrixDeliveryFailureKind.SEND_EXCEPTION,
+                "Failed to upload Matrix message sidecar",
+            )
+            assert await _turn_rows(alice) == []
+            poisoned.upload.assert_awaited_once()
+            poisoned.room_send.assert_not_awaited()
+
+            gateway.deps.runtime.client = healthy
+            delivered = await gateway._send_content(request, _ROOM_ID, content)
+
+        assert isinstance(delivered, DeliveredMatrixEvent)
+        assert delivered.event_id == "$sent"
+        row = await _turn_row(alice, DeliveryStage.FINAL)
+        assert row.acknowledged_event_id == "$sent"
+        healthy.room_send.assert_awaited_once()
+        assert healthy.room_send.await_args.kwargs["content"] == row.payload
+        assert row.payload["io.mindroom.long_text"]["is_complete_content"] is True
+        assert row.payload["format"] == "org.matrix.custom.html"
+        assert "<table>" in row.payload["formatted_body"]
+        file = row.payload["file"]
+        assert file["url"] == uri
+        healthy.upload.assert_awaited_once()
+        uploaded = healthy.upload.await_args.kwargs["data_provider"](None, None).read()
+        full = json.loads(decrypt_attachment(uploaded, file["key"]["k"], file["hashes"]["sha256"], file["iv"]))
+        assert full["body"] == body
+        assert full["formatted_body"] == content["formatted_body"]
+        assert full[TOOL_TRACE_CONTENT_KEY] == content[TOOL_TRACE_CONTENT_KEY]
 
     @pytest.mark.parametrize(
         ("reasoning_chars", "cut"),

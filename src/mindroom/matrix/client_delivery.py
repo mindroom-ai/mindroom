@@ -23,6 +23,7 @@ from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.inline_media import attach_inline_media
 from mindroom.matrix.large_messages import (
     MatrixEventTooLargeError,
+    MatrixSidecarUploadError,
     fit_reasoning_to_ordinary_event,
     prepare_large_message,
 )
@@ -422,6 +423,8 @@ async def prepare_message_content(
             room_encrypted=encryption_outcome,
             prepare_for_encrypted_delivery=True,
         )
+    except MatrixSidecarUploadError as error:
+        return MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, str(error))
     except MatrixEventTooLargeError as error:
         return MatrixDeliveryFailure(MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE, str(error))
 
@@ -1102,14 +1105,18 @@ def build_edit_event_content(
             # updates return to m.text.
             "msgtype": replacement_content.get("msgtype", "m.text"),
             "body": f"* {new_text}",
-            "format": "org.matrix.custom.html",
-            "formatted_body": new_content.get("formatted_body", new_text),
         },
     )
     if extra_content:
         edit_content.update(
             {key: value for key, value in extra_content.items() if key not in EDIT_REPLACEMENT_ONLY_CONTENT_KEYS},
         )
+    formatted_body = replacement_content.get("formatted_body")
+    if isinstance(formatted_body, str):
+        edit_content.update(format="org.matrix.custom.html", formatted_body=formatted_body)
+    else:
+        edit_content.pop("format", None)
+        edit_content.pop("formatted_body", None)
     return edit_content
 
 

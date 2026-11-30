@@ -21,6 +21,7 @@ from mindroom.matrix.client_delivery import (
     build_edit_event_content,
     edit_message_outcome,
     edit_message_result,
+    prepare_message_content,
     resolve_room_encryption_outcome,
     send_message_outcome,
     send_message_result,
@@ -194,10 +195,9 @@ def test_edit_fallback_formatted_body_is_the_new_html_without_the_marker() -> No
     """Only the plain-text fallback is marked; the HTML one deliberately is not.
 
     The envelope declares ``org.matrix.custom.html`` at top level, so a client
-    that renders the fallback rich shows ``formatted_body``. Ours is the new
-    HTML verbatim -- the replacement's when it has one, the raw new text when
-    it does not -- and never gains the ``"* "`` the plain body gets. Pinned
-    because the asymmetry is invisible from either half alone.
+    that renders the fallback rich shows the replacement's HTML verbatim,
+    without the ``"* "`` the plain body gets. Without HTML in the replacement,
+    the outer event is plain text too.
     """
     with_html = build_edit_event_content(
         event_id="$original:localhost",
@@ -220,8 +220,25 @@ def test_edit_fallback_formatted_body_is_the_new_html_without_the_marker() -> No
         new_text="the corrected answer",
     )
 
-    assert without_html["format"] == "org.matrix.custom.html"
-    assert without_html["formatted_body"] == "the corrected answer"
+    assert "format" not in without_html
+    assert "formatted_body" not in without_html
+
+
+@pytest.mark.parametrize("extra_content", [None, {"format": "org.matrix.custom.html", "formatted_body": 42}])
+def test_plain_edit_fallback_does_not_treat_raw_markdown_as_html(extra_content: dict[str, object] | None) -> None:
+    """A stale format in either input does not make the marked plain body HTML."""
+    text = "| col |\n<b>raw</b> **bold**"
+    envelope = build_edit_event_content(
+        event_id="$original:localhost",
+        new_content={"body": text, "msgtype": "m.text", "format": "org.matrix.custom.html"},
+        new_text=text,
+        extra_content=extra_content,
+    )
+
+    assert envelope["body"] == f"* {text}"
+    assert envelope["m.new_content"]["body"] == text
+    assert "format" not in envelope
+    assert "formatted_body" not in envelope
 
 
 def test_edit_fallback_body_survives_extra_content_metadata() -> None:
@@ -405,6 +422,23 @@ async def test_send_message_outcome_maps_an_unrepresentable_payload() -> None:
 
     assert isinstance(outcome, MatrixDeliveryFailure)
     assert outcome.kind is MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE
+    client.room_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_prepare_message_content_reports_a_local_sidecar_error_as_retryable() -> None:
+    """Callers preparing durable content get a sanitized failure, not a fallback payload to persist."""
+    client = _mock_client()
+    client.upload.side_effect = nio.LocalProtocolError("local transport detail")
+    content = {"body": "x" * 70_000, "msgtype": "m.text"}
+
+    outcome = await prepare_message_content(client, "!room:localhost", content)
+
+    assert outcome == MatrixDeliveryFailure(
+        MatrixDeliveryFailureKind.SEND_EXCEPTION,
+        "Failed to upload Matrix message sidecar",
+    )
+    client.upload.assert_awaited_once()
     client.room_send.assert_not_awaited()
 
 
