@@ -337,6 +337,8 @@ class DesktopBridge:
     _control_grants: dict[str, _ControlGrant] = field(default_factory=dict, init=False)
     _control_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _user_interrupted_event: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
+    _interrupted_controllers: set[str] = field(default_factory=set, init=False, repr=False)
+    _active_control_controller: str | None = field(default=None, init=False, repr=False)
     _escape_kill_switch_armed: bool = field(default=False, init=False)
     _hinted_app_sessions: OrderedDict[tuple[str, str, str], None] = field(
         default_factory=OrderedDict,
@@ -382,19 +384,39 @@ class DesktopBridge:
 
     @property
     def user_interrupted(self) -> bool:
-        """Return whether control was interrupted by the user pressing physical Esc."""
-        return self._user_interrupted_event.is_set()
+        """Return whether any controller is currently interrupted by the user pressing physical Esc."""
+        with self._control_lock:
+            return bool(self._interrupted_controllers) or self._user_interrupted_event.is_set()
+
+    def _is_controller_interrupted(self, controller_key: str) -> bool:
+        with self._control_lock:
+            return controller_key in self._interrupted_controllers or self._user_interrupted_event.is_set()
+
+    def _disarm_safety_guards(self) -> None:
+        with self._control_lock:
+            self._escape_kill_switch_armed = False
+            self._active_control_controller = None
+        try:
+            self._escape_monitor.stop(wait=True)
+        finally:
+            self.display_sleep_assertion.release(force_all=True)
 
     @contextmanager
-    def _active_control_scope(self) -> Iterator[None]:
+    def _active_control_scope(self, controller_key: str) -> Iterator[None]:
         armed = self._escape_monitor.start()
         with self._control_lock:
+            self._user_interrupted_event.clear()
+            self._active_control_controller = controller_key
             self._escape_kill_switch_armed = armed
         try:
             with self.display_sleep_assertion:
                 yield
         finally:
             with self._control_lock:
+                if self._user_interrupted_event.is_set():
+                    self._interrupted_controllers.add(controller_key)
+                    self._user_interrupted_event.clear()
+                self._active_control_controller = None
                 self._escape_kill_switch_armed = False
             self._escape_monitor.stop(wait=False)
 
@@ -403,6 +425,8 @@ class DesktopBridge:
             if not self._escape_kill_switch_armed:
                 return
             self._user_interrupted_event.set()
+            if self._active_control_controller is not None:
+                self._interrupted_controllers.add(self._active_control_controller)
             self._escape_kill_switch_armed = False
         self._escape_monitor.stop(wait=False)
         logger.info("desktop_control_interrupted_by_user_escape")
@@ -726,7 +750,9 @@ class DesktopBridge:
             raise ValueError(msg)
         target = self._primary_controller_key() if controller_key is None else self._require_controller(controller_key)
         with self._control_lock:
-            self._user_interrupted_event.clear()
+            self._interrupted_controllers.discard(target)
+            if not self._interrupted_controllers and self._active_control_controller is None:
+                self._user_interrupted_event.clear()
             self._control_grants[target] = _ControlGrant(
                 deadline=math.inf if duration_seconds is None else self.monotonic_clock() + duration_seconds,
                 expires_at_ms=None if duration_seconds is None else round((self.clock() + duration_seconds) * 1000),
@@ -781,6 +807,7 @@ class DesktopBridge:
         with self._control_lock:
             for removed_key in removed_keys:
                 self._control_grants.pop(removed_key, None)
+                self._interrupted_controllers.discard(removed_key)
         for removed_key in removed_keys:
             if self.shell is not None:
                 self.shell.revoke(controller_key=removed_key)
@@ -790,10 +817,6 @@ class DesktopBridge:
         """Fence admission, settle active work, and give recorded replies a bounded final delivery."""
         self._accepting = False
         self.revoke_local_control()
-        with self._control_lock:
-            self._escape_kill_switch_armed = False
-        self._escape_monitor.stop(wait=True)
-        self.display_sleep_assertion.release(force_all=True)
         if self.shell is not None:
             # Pending approval can otherwise hold the shell lane until the command expires.
             await self.shell.close()
@@ -809,17 +832,15 @@ class DesktopBridge:
                 # Delivery is best effort here; its failure must not prevent callers releasing resources.
                 logger.exception("desktop_stop_response_delivery_failed")
             finally:
-                self._stopped.set()
+                try:
+                    self._disarm_safety_guards()
+                finally:
+                    self._stopped.set()
 
     def close(self) -> None:
         """Close durable command storage, pinned folders, safety guards, and provider AX enablements after workers stop."""
         try:
-            with self._control_lock:
-                self._escape_kill_switch_armed = False
-            try:
-                self._escape_monitor.stop(wait=True)
-            finally:
-                self.display_sleep_assertion.release(force_all=True)
+            self._disarm_safety_guards()
         finally:
             try:
                 if self.provider is not None:
@@ -1115,7 +1136,7 @@ class DesktopBridge:
         *,
         mode: DesktopObservationMode,
     ) -> DesktopResponse | None:
-        if command.action in DESKTOP_CONTROL_ACTIONS and self.user_interrupted:
+        if command.action in DESKTOP_CONTROL_ACTIONS and self._is_controller_interrupted(controller_key):
             self._observations.invalidate_diff_bases(app_id)
             return self._user_interrupted_response(
                 command,
@@ -1236,6 +1257,14 @@ class DesktopBridge:
             allow_diff=execution.allow_diff and obs.warning is None,
         )
 
+    def _require_safe_observation(self, app_id: str) -> None:
+        if os_safety.is_macos_screen_locked():
+            raise DesktopProviderError(SCREEN_LOCKED_ERROR)
+        if is_protected_system_app(app_id):
+            raise DesktopProviderError(protected_security_app_error(app_id))
+        if app_id == PRIMARY_SCREEN_APP_ID and (blocked := os_safety.find_visible_protected_security_app()) is not None:
+            raise DesktopProviderError(protected_security_app_error(blocked, via_primary_screen=True))
+
     async def _observe_follow_up_state(
         self,
         app_id: str,
@@ -1246,6 +1275,7 @@ class DesktopBridge:
         wait_budget_ms: int = 0,
         deadline_monotonic: float | None = None,
     ) -> _FollowUpObservation:
+        self._require_safe_observation(app_id)
         provider = self._required_gui_provider()
         if pinned_window_id is not None:
             try:
@@ -1259,6 +1289,7 @@ class DesktopBridge:
                     deadline_monotonic=deadline_monotonic,
                 )
             except AccessibilityError:
+                self._require_safe_observation(app_id)
                 fallback_state = await asyncio.to_thread(
                     provider.get_app_state,
                     app_id,
@@ -1266,11 +1297,13 @@ class DesktopBridge:
                     window_id=None,
                     deadline_monotonic=deadline_monotonic,
                 )
+                self._require_safe_observation(app_id)
                 return _FollowUpObservation(
                     fallback_state,
                     None,
                     warning=f"Pinned window {pinned_window_id} closed; follow-up fell back to the active window.",
                 )
+            self._require_safe_observation(app_id)
             return _FollowUpObservation(state, pinned_window_id)
         state = await asyncio.to_thread(
             provider.get_app_state,
@@ -1281,6 +1314,7 @@ class DesktopBridge:
             wait_budget_ms=wait_budget_ms,
             deadline_monotonic=deadline_monotonic,
         )
+        self._require_safe_observation(app_id)
         return _FollowUpObservation(state, None)
 
     async def _retry_follow_up_capture(
@@ -1396,21 +1430,13 @@ class DesktopBridge:
     ) -> DesktopResponse:
         try:
             try:
-                if (
-                    app_id == PRIMARY_SCREEN_APP_ID
-                    and (blocked := os_safety.find_visible_protected_security_app()) is not None
-                ):
-                    raise DesktopProviderError(protected_security_app_error(blocked, via_primary_screen=True))
+                self._require_safe_observation(app_id)
                 capture = await asyncio.to_thread(
                     self._required_gui_provider().screenshot,
                     app_id=app_id,
                     state_id=state_id,
                 )
-                if (
-                    app_id == PRIMARY_SCREEN_APP_ID
-                    and (blocked := os_safety.find_visible_protected_security_app()) is not None
-                ):
-                    raise DesktopProviderError(protected_security_app_error(blocked, via_primary_screen=True))
+                self._require_safe_observation(app_id)
             except AccessibilityWindowChangedError as exc:
                 if not is_follow_up or round(self.clock() * 1000) >= command.expires_at_ms:
                     raise
@@ -1515,9 +1541,9 @@ class DesktopBridge:
         return error
 
     def _control_policy_error(self, controller_key: str | None = None) -> str | None:
-        if self.user_interrupted:
-            return USER_INTERRUPTED_ERROR
         key = self._primary_controller_key() if controller_key is None else controller_key
+        if self._is_controller_interrupted(key):
+            return USER_INTERRUPTED_ERROR
         with self._control_lock:
             grant = self._control_grants.get(key)
         if grant is None:
@@ -1643,7 +1669,7 @@ class DesktopBridge:
     ) -> _Execution | DesktopResponse:
         command = prepared.command
         if command.action == "launch_app":
-            return await self._launch_app(provider, command, command.parameters)
+            return await self._launch_app(provider, command, command.parameters, controller_key)
         if command.action in _READ_STATE_PARAMETERS:
             return await self._execute_app_state_read(provider, prepared, controller_key)
         if command.action == "wait_for":
@@ -1674,9 +1700,9 @@ class DesktopBridge:
                 previous_fingerprint=prepared.previous_fingerprint,
             )
         state_id = required_str_parameter(parameters, "state_id")
-        if self.user_interrupted:
+        if self._is_controller_interrupted(controller_key):
             return self._user_interrupted_response(command)
-        with self._active_control_scope(), self._agent_input():
+        with self._active_control_scope(controller_key), self._agent_input():
             try:
                 if command.action in {"click_element", "set_value", "scroll_element", "perform_action", "select_text"}:
                     await execute_semantic_control(provider, command, app_id=app_id, state_id=state_id)
@@ -1693,7 +1719,7 @@ class DesktopBridge:
                 return self._interrupted_execution_response(command, exc, app_id=app_id)
             finally:
                 self._observations.invalidate_fingerprints(app_id)
-        if self.user_interrupted:
+        if self._is_controller_interrupted(controller_key):
             self._observations.invalidate_diff_bases(app_id)
             return self._user_interrupted_response(
                 command,
@@ -1749,18 +1775,19 @@ class DesktopBridge:
         provider: DesktopProvider,
         command: DesktopCommand,
         parameters: dict[str, object],
+        controller_key: str,
     ) -> _Execution | DesktopResponse:
         reject_unexpected_parameters(parameters, allowed=frozenset({"app"}))
         app_id = required_str_parameter(parameters, "app")
-        if self.user_interrupted:
+        if self._is_controller_interrupted(controller_key):
             return self._user_interrupted_response(command)
-        with self._active_control_scope():
+        with self._active_control_scope(controller_key):
             try:
                 await asyncio.to_thread(provider.launch_app, app_id)
             finally:
                 self._observations.invalidate_diff_bases(app_id)
                 self._observations.invalidate_fingerprints(app_id)
-        if self.user_interrupted:
+        if self._is_controller_interrupted(controller_key):
             return self._user_interrupted_response(
                 command,
                 extra={"action": command.action, "action_outcome": "unknown"},
@@ -1787,7 +1814,15 @@ class DesktopBridge:
         had_side_effect = False
         mutated_window_ids: set[int | None] = set()
         follow_up_pinned_window_id = initial_pinned_window_id
-        with self._active_control_scope(), self._agent_input():
+        if self._is_controller_interrupted(controller_key):
+            return self._batch_interrupted_response(
+                command,
+                app_id=app_id,
+                completed_steps=0,
+                total_steps=total_steps,
+                action_outcome="not_sent",
+            )
+        with self._active_control_scope(controller_key), self._agent_input():
             for index, step in enumerate(batch_steps):
                 pre_error = self._batch_step_precheck_error(
                     command,
@@ -1827,7 +1862,7 @@ class DesktopBridge:
                     had_side_effect = True
                     mutated_window_ids.add(step.window_id)
                     follow_up_pinned_window_id = step.pinned_window_id
-                if self.user_interrupted:
+                if self._is_controller_interrupted(controller_key):
                     return self._batch_interrupted_response(
                         command,
                         app_id=app_id,
@@ -2038,6 +2073,35 @@ class DesktopBridge:
         self._observations.invalidate_diff_bases(app_id)
         if len(error_text) > _MAX_ERROR_CHARS:
             error_text = f"{error_text[: _MAX_ERROR_CHARS - 3]}..."
+        skip_follow_up = (
+            _is_security_block_error(error)
+            or is_protected_system_app(app_id)
+            or os_safety.is_macos_screen_locked()
+            or (app_id == PRIMARY_SCREEN_APP_ID and os_safety.find_visible_protected_security_app() is not None)
+        )
+        if skip_follow_up:
+            warning = (
+                f"Desktop batch completed {completed_steps} of {total_steps} steps before step {failed_index} "
+                f"({failed_action}) failed: {error_text} Do not repeat the completed steps automatically; "
+                "no follow-up observation was taken. Request get_app_state once access is safe before deciding the next step."
+            )
+            return success_response(
+                command,
+                result={
+                    "action": command.action,
+                    "action_completed": False,
+                    "action_outcome": "partial",
+                    "completed_steps": completed_steps,
+                    "total_steps": total_steps,
+                    "failed_step": {
+                        "index": failed_index,
+                        "action": failed_action,
+                        "error": error_text,
+                    },
+                    "follow_up_state": "skipped",
+                    "warning": warning,
+                },
+            )
         warning = (
             f"Desktop batch completed {completed_steps} of {total_steps} steps before step {failed_index} "
             f"({failed_action}) failed: {error_text} Do not repeat the completed steps automatically; "
@@ -2281,7 +2345,7 @@ class DesktopBridge:
         }
         with self._control_lock:
             status["escape_kill_switch_armed"] = self._escape_kill_switch_armed
-        if self.user_interrupted:
+        if self._is_controller_interrupted(controller_key) if controller_key is not None else self.user_interrupted:
             status["interrupted_by_user"] = True
         if controller_key is not None:
             with self._control_lock:
@@ -2344,7 +2408,7 @@ class DesktopBridge:
             if self.shell is not None
             else {"auto_approve_remaining_seconds": 0, "auto_approve_until_revoked": False}
         )
-        return {
+        entry: dict[str, object] = {
             "gui_mode": ("control" if available else "observe_only") if self._accepting else "stopped",
             "control_available": available,
             "control_scope": "computer" if computer else "saved_apps",
@@ -2352,6 +2416,9 @@ class DesktopBridge:
             "lease_remaining_seconds": remaining,
             "shell": shell_entry,
         }
+        if self._is_controller_interrupted(controller_key):
+            entry["interrupted_by_user"] = True
+        return entry
 
     def _top_level_lease_summary(self) -> tuple[float, int | None]:
         with self._control_lock:
@@ -2465,7 +2532,10 @@ class DesktopBridge:
             raw_fingerprint=None if fitted_state.truncated else raw_fp,
         )
         if command.action in _READ_STATE_PARAMETERS:
-            self._user_interrupted_event.clear()
+            with self._control_lock:
+                self._interrupted_controllers.discard(controller_key)
+                if not self._interrupted_controllers and self._active_control_controller is None:
+                    self._user_interrupted_event.clear()
         return success_response(command, result=candidate, screenshot=screenshot)
 
     @staticmethod
@@ -2734,6 +2804,14 @@ class DesktopBridge:
             ok=False,
             error=error,
         )
+
+
+def _is_security_block_error(error: str) -> bool:
+    return (
+        error == SCREEN_LOCKED_ERROR
+        or "protected macOS security app" in error
+        or "whether a protected security app is visible" in error
+    )
 
 
 def _follow_up_warning(result: dict[str, object], *, partial: str, completed: str) -> str:

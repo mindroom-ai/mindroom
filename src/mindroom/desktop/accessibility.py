@@ -1397,11 +1397,23 @@ class MacAccessibilityBackend:
             utf16_location = len(raw_value[:location].encode("utf-16-le")) // 2
             utf16_length = len(text.encode("utf-16-le")) // 2
             return utf16_location, utf16_length
+        return self._resolve_numeric_selection_range(reference, start=start, end=end)
+
+    def _resolve_numeric_selection_range(
+        self,
+        reference: object,
+        *,
+        start: int | None,
+        end: int | None,
+    ) -> tuple[int, int]:
         if type(start) is not int or type(end) is not int or start < 0 or end < start:
             msg = "select_text start and end must be non-negative integers with start <= end."
             raise AccessibilityError(msg)
         raw_value = self._copy_attribute(reference, self._services.kAXValueAttribute)
         if isinstance(raw_value, str):
+            if _contains_redacted_sensitive_text(raw_value):
+                msg = "select_text numeric offsets cannot be applied to a field containing redacted sensitive content."
+                raise AccessibilityError(msg)
             if end > len(raw_value):
                 msg = "select_text range exceeds the target element's text length."
                 raise AccessibilityError(msg)
@@ -3361,6 +3373,15 @@ def _bounded_value(value: object) -> str | int | float | bool | None:
     if isinstance(value, float) and math.isfinite(value):
         return value
     return None
+
+
+def _contains_redacted_sensitive_text(raw_value: str) -> bool:
+    if os_safety.redact_sensitive_text(raw_value) != raw_value:
+        return True
+    if len(raw_value) <= _MAX_TEXT_LENGTH:
+        return False
+    bounded_value = raw_value[:_MAX_TEXT_LENGTH]
+    return os_safety.redact_sensitive_text(bounded_value) != bounded_value
 
 
 def _is_secure_role(role: str, subrole: str | None) -> bool:

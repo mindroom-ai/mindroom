@@ -61,9 +61,12 @@ _API_KEY_BODY = (
     rf"{_SK_PREFIXED}|{_SK_BARE}|sk_(?:live|test)_[A-Za-z0-9]{{16,}}"
     r"|gh[po]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}"
 )
-_PEM_KEY_RE = r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+_PEM_KEY_RE = (
+    r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?"
+    r"(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|\Z)"
+)
 _STATIC_REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(_PEM_KEY_RE), "[REDACTED_SECRET]"),
+    (re.compile(_PEM_KEY_RE), "[REDACTED_PRIVATE_KEY]"),
     (re.compile(rf"(?i)\bBearer\s+(?:{_BEARER_VALUE})"), "[REDACTED_BEARER]"),
     (re.compile(r"(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Z0-9])"), "[REDACTED_AWS_KEY]"),
     (re.compile(rf"(?<![A-Za-z0-9_-])(?:{_API_KEY_BODY})(?![A-Za-z0-9_-])"), "[REDACTED_API_KEY]"),

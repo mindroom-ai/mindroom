@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import threading
-from collections.abc import Iterator, Mapping
+from collections import OrderedDict, UserList
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -23,11 +25,13 @@ from mindroom.desktop.accessibility import (
     DesktopRect,
     DesktopWindowInfo,
     KeyboardTarget,
+    MacAccessibilityBackend,
     ScreenshotOnlyAccessibilityBackend,
     app_targetable,
 )
-from mindroom.desktop.bridge import DesktopBridge, DesktopBridgePolicy
+from mindroom.desktop.bridge import DesktopBridge, DesktopBridgePolicy, DesktopControllerPolicy, controller_journal_key
 from mindroom.desktop.displays import DisplayGeometry
+from mindroom.desktop.macos_ax_activation import AXEnablementTracker
 from mindroom.desktop.os_safety import (
     MINDROOM_SYNTHETIC_EVENT_USER_DATA,
     PROTECTED_SECURITY_APP_IDS,
@@ -55,6 +59,11 @@ from tests.desktop_helpers import (
     WINDOW,
     FakeProvider,
     _command,
+)
+from tests.test_desktop_accessibility import (
+    FakeMacServices,
+    FakeRunningApplication,
+    FakeWorkspace,
 )
 
 _CONTROLLER = PinnedMatrixDevice("@cloud:example.org", "CLOUD", "cloud-fingerprint")
@@ -717,7 +726,7 @@ async def test_bridge_holds_display_sleep_assertion_only_during_control_executio
         ("DB_PASSWORD=topsecretvalue99", "DB_PASSWORD=[REDACTED_SECRET]"),
         (
             "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
-            "[REDACTED_SECRET]",
+            "[REDACTED_PRIVATE_KEY]",
         ),
         # Luhn-valid credit cards (Visa 16, Amex 15, hyphenated, spaced, bare)
         ("Card: 4532-0151-1283-0366", "Card: [REDACTED_CREDIT_CARD]"),
@@ -2243,3 +2252,469 @@ def test_primary_screen_fast_capture_enforces_pre_and_post_protected_app_guards(
     with pytest.raises(DesktopProviderError, match=r"com\.apple\.Passwords"):
         provider.screenshot(app_id=PRIMARY_SCREEN_APP_ID, state_id="ps-1")
     assert fast_calls == 1
+
+
+# ---------------------------------------------------------------------------
+# 7. Targeted review fixes: select_text redaction guard, truncated PEM keys,
+#    stop() drain ordering, locked-screen follow-up skip, per-controller Esc
+# ---------------------------------------------------------------------------
+
+
+def test_select_text_rejects_numeric_offsets_on_redacted_fields_and_allows_plain_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Numeric select_text(start, end) rejects fields with redacted secrets and succeeds on plain text."""
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+
+    class _SelectTextMacServices(FakeMacServices):
+        kAXSelectedTextRangeAttribute = "AXSelectedTextRange"  # noqa: N815
+        kAXNumberOfCharactersAttribute = "AXNumberOfCharacters"  # noqa: N815
+        kAXValueCFRangeType = 4  # noqa: N815
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.set_attribute_calls: list[tuple[object, str, object]] = []
+            self.settable_attributes: dict[object, set[str]] = {}
+
+        @staticmethod
+        def CFRange(location: int, length: int) -> SimpleNamespace:  # noqa: N802
+            return SimpleNamespace(location=location, length=length)
+
+        @staticmethod
+        def AXValueCreate(kind: int, value: object) -> SimpleNamespace:  # noqa: N802
+            return SimpleNamespace(kind=kind, value=value)
+
+        def AXUIElementIsAttributeSettable(  # noqa: N802
+            self,
+            reference: object,
+            attribute: str,
+            _unused: object,
+        ) -> tuple[int, bool]:
+            if reference in self.settable_attributes:
+                return 0, attribute in self.settable_attributes[reference]
+            return super().AXUIElementIsAttributeSettable(reference, attribute, _unused)
+
+        def AXUIElementSetAttributeValue(  # noqa: N802
+            self,
+            reference: object,
+            attribute: str,
+            value: object,
+        ) -> int:
+            self.set_attribute_calls.append((reference, attribute, value))
+            return super().AXUIElementSetAttributeValue(reference, attribute, value)
+
+    services = _SelectTextMacServices()
+    services.app_attribute_errors["AXManualAccessibility"] = -25205
+    services.attributes["window-1"]["children"] = UserList(["bearer_field", "api_key_field", "plain_field"])
+    services.attributes["bearer_field"] = {
+        "role": "AXTextField",
+        "title": "Auth Header",
+        "value": "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload123.sig456",
+        "enabled": True,
+        "settable": True,
+    }
+    services.attributes["api_key_field"] = {
+        "role": "AXTextField",
+        "title": "API Key",
+        "value": "key=sk-proj-1234567890abcdef1234",
+        "enabled": True,
+        "settable": True,
+    }
+    services.attributes["plain_field"] = {
+        "role": "AXTextArea",
+        "title": "Notes",
+        "value": "Hello brave world!",
+        "enabled": True,
+        "settable": True,
+    }
+    for ref in ("bearer_field", "api_key_field", "plain_field"):
+        services.settable_attributes[ref] = {"value", "focused", "AXSelectedTextRange"}
+
+    backend = object.__new__(MacAccessibilityBackend)
+    backend._allowed_app_ids = frozenset({"com.example.Editor"})
+    backend._screen_size = lambda: (1920, 1080)
+    backend._services = services
+    backend._workspace = FakeWorkspace(FakeRunningApplication())
+    backend._states = OrderedDict()
+    backend._ax_tracker = AXEnablementTracker.create()
+    backend._ax_enabled_pids = backend._ax_tracker.enabled_pids
+
+    state = backend.get_app_state("com.example.Editor")
+    bearer_el = next(el for el in state.elements if el.name == "Auth Header")
+    api_key_el = next(el for el in state.elements if el.name == "API Key")
+    plain_el = next(el for el in state.elements if el.name == "Notes")
+
+    with pytest.raises(AccessibilityError, match="redacted sensitive content"):
+        backend.select_text("com.example.Editor", state.state_id, bearer_el.index, start=0, end=15)
+    with pytest.raises(AccessibilityError, match="redacted sensitive content"):
+        backend.select_text("com.example.Editor", state.state_id, api_key_el.index, start=0, end=10)
+    assert [call for call in services.set_attribute_calls if call[1] == "AXSelectedTextRange"] == []
+
+    backend.select_text("com.example.Editor", state.state_id, plain_el.index, start=6, end=11)
+    range_calls = [
+        val for ref, attr, val in services.set_attribute_calls if ref == "plain_field" and attr == "AXSelectedTextRange"
+    ]
+    assert len(range_calls) == 1
+    assert (range_calls[0].value.location, range_calls[0].value.length) == (6, 5)  # type: ignore[attr-defined]
+
+
+def test_redact_sensitive_text_redacts_truncated_pem_private_key() -> None:
+    """A 160-character truncated PEM private key without -----END is redacted cleanly while certificates stay intact."""
+    full_pem = (
+        "-----BEGIN RSA PRIVATE KEY-----\n"
+        + "\n".join("MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7" for _ in range(6))
+        + "\n-----END RSA PRIVATE KEY-----"
+    )
+    truncated_160 = full_pem[:160]
+    assert len(truncated_160) == 160
+    assert "-----END" not in truncated_160
+
+    assert redact_sensitive_text(truncated_160) == "[REDACTED_PRIVATE_KEY]"
+    assert redact_sensitive_text(f"Key: {truncated_160}") == "Key: [REDACTED_PRIVATE_KEY]"
+    assert redact_sensitive_text(f"before\n{full_pem}\nafter") == "before\n[REDACTED_PRIVATE_KEY]\nafter"
+
+    public_cert = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----"
+    assert redact_sensitive_text(public_cert) == public_cert
+
+
+@pytest.mark.asyncio
+async def test_bridge_stop_keeps_escape_monitor_and_sleep_assertion_armed_until_execution_drains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """stop() keeps Esc monitoring and display-sleep assertion active while an in-flight chunked worker drains."""
+    transport = _stub_bridge_transport(monkeypatch)
+    monitor_events: list[str] = []
+    assertion_events: list[str] = []
+    loop = asyncio.get_running_loop()
+    worker_entered = asyncio.Event()
+    worker_release = threading.Event()
+
+    class _TrackingMonitor(EscapeInterruptMonitor):
+        def start(self) -> bool:
+            monitor_events.append("start")
+            return True
+
+        def stop(self, *, wait: bool = False) -> None:
+            monitor_events.append(f"stop:{wait}")
+
+    class _SlowChunkedProvider(FakeProvider):
+        def type_text(
+            self,
+            *,
+            app_id: str,
+            state_id: str,
+            text: str,
+            element_index: int | None = None,
+            allow_window_fallback: bool = False,
+            is_interrupted: Callable[[], bool] | None = None,
+        ) -> None:
+            loop.call_soon_threadsafe(worker_entered.set)
+            assert worker_release.wait(timeout=5.0)
+            super().type_text(
+                app_id=app_id,
+                state_id=state_id,
+                text=text,
+                element_index=element_index,
+                allow_window_fallback=allow_window_fallback,
+                is_interrupted=is_interrupted,
+            )
+
+    sleep_assertion = DisplaySleepAssertion(
+        create_assertion=lambda _reason: (assertion_events.append("acquire"), 77)[1],
+        release_assertion=lambda aid: assertion_events.append(f"release:{aid}"),
+    )
+    bridge = DesktopBridge(
+        client=object(),
+        provider=_SlowChunkedProvider(),
+        policy=DesktopBridgePolicy(
+            controller=_CONTROLLER,
+            allowed_requester_ids=frozenset({"@alice:example.org"}),
+            allowed_agent_names=frozenset({"computer"}),
+            allowed_app_ids=frozenset({APP_ID}),
+        ),
+        clock=lambda: NOW_SECONDS,
+        display_sleep_assertion=sleep_assertion,
+        escape_monitor_factory=_TrackingMonitor,
+    )
+    bridge.grant_local_control(computer=True)
+    try:
+        await _handle(bridge, _event(_command("get_app_state", request_id="obs-1", sequence=1)))
+        state_id = _response(transport).result["state"]["state_id"]
+        assert monitor_events == []
+        assert assertion_events == []
+
+        await bridge.on_to_device_event(
+            _event(
+                _command(
+                    "type_text",
+                    request_id="slow-type-2",
+                    sequence=2,
+                    parameters={
+                        "app": APP_ID,
+                        "state_id": state_id,
+                        "element_index": 0,
+                        "text": "hello world",
+                        "observation": "none",
+                    },
+                ),
+            ),
+        )
+        exec_task = asyncio.create_task(bridge.execute_pending(shell_starts=False))
+        await asyncio.wait_for(worker_entered.wait(), timeout=5.0)
+
+        stop_task = asyncio.create_task(bridge.stop())
+        for _ in range(5):
+            await asyncio.sleep(0.005)
+
+        # While the worker still holds _execution_lock, stop() must NOT disarm Esc or drop the sleep assertion.
+        assert not stop_task.done()
+        assert bridge.local_status()["escape_kill_switch_armed"] is True
+        assert monitor_events == ["start"]
+        assert assertion_events == ["acquire"]
+
+        worker_release.set()
+        await exec_task
+        await stop_task
+
+        assert bridge.local_status()["escape_kill_switch_armed"] is False
+        assert monitor_events == ["start", "stop:False", "stop:True"]
+        assert assertion_events == ["acquire", "release:77"]
+    finally:
+        worker_release.set()
+        bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_bridge_batch_screen_lock_skips_follow_up_and_observe_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When step 0 mutates and the screen locks before step 1, ZERO follow-up AX or screenshot calls happen."""
+    transport = _stub_bridge_transport(monkeypatch)
+    locked = False
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: locked)
+
+    class _LockingProvider(FakeProvider):
+        def click_element(
+            self,
+            *,
+            app_id: str,
+            state_id: str,
+            element_index: int,
+            click_count: int = 1,
+            modifiers: list[str] | tuple[str, ...] = (),
+        ) -> None:
+            nonlocal locked
+            super().click_element(
+                app_id=app_id,
+                state_id=state_id,
+                element_index=element_index,
+                click_count=click_count,
+                modifiers=modifiers,
+            )
+            locked = True
+
+    provider = _LockingProvider()
+    bridge = DesktopBridge(
+        client=object(),
+        provider=provider,
+        policy=DesktopBridgePolicy(
+            controller=_CONTROLLER,
+            allowed_requester_ids=frozenset({"@alice:example.org"}),
+            allowed_agent_names=frozenset({"computer"}),
+            allowed_app_ids=frozenset({APP_ID}),
+        ),
+        clock=lambda: NOW_SECONDS,
+    )
+    bridge.grant_local_control(computer=True)
+    try:
+        await _handle(bridge, _event(_command("get_app_state", request_id="obs-1", sequence=1)))
+        state_id = _response(transport).result["state"]["state_id"]
+        ref0 = replace(STATE, state_id=state_id).element_ref(0)
+        provider.calls.clear()
+        transport.reset_mock()
+
+        await _handle(
+            bridge,
+            _event(
+                _command(
+                    "batch",
+                    request_id="batch-lock-2",
+                    sequence=2,
+                    parameters={
+                        "app": APP_ID,
+                        "state_id": state_id,
+                        "observation": "both",
+                        "steps": [
+                            {"action": "click_element", "element_ref": ref0},
+                            {"action": "click_element", "element_ref": ref0},
+                        ],
+                    },
+                ),
+            ),
+        )
+        resp = _response(transport)
+        assert resp.ok is True
+        assert resp.result["action_completed"] is False
+        assert resp.result["action_outcome"] == "partial"
+        assert resp.result["completed_steps"] == 1
+        assert resp.result["total_steps"] == 2
+        assert resp.result["failed_step"]["index"] == 1
+        assert resp.result["failed_step"]["error"] == SCREEN_LOCKED_ERROR
+        assert resp.result["follow_up_state"] == "skipped"
+        assert "state" not in resp.result
+        assert resp.screenshot is None
+        assert [call[0] for call in provider.calls] == ["click_element"]
+
+        # Direct _observe_follow_up_state also fails closed without touching provider.get_app_state.
+        provider.calls.clear()
+        with pytest.raises(DesktopProviderError, match="Screen is locked"):
+            await bridge._observe_follow_up_state(APP_ID, include_elements=True, pinned_window_id=None)
+        assert provider.calls == []
+    finally:
+        bridge.close()
+
+
+def _controller_event(controller: PinnedMatrixDevice, command: DesktopCommand) -> AuthenticatedToDeviceEvent:
+    return AuthenticatedToDeviceEvent(
+        source={"content": command.to_content()},
+        sender=controller.user_id,
+        type=DESKTOP_COMMAND_EVENT_TYPE,
+        authenticated_sender=AuthenticatedDevice(
+            controller.user_id,
+            controller.device_id,
+            f"curve-{controller.device_id}",
+            controller.ed25519,
+        ),
+    )
+
+
+def _make_multi_controller_escape_bridge(
+    ctrl_a: PinnedMatrixDevice,
+    ctrl_b: PinnedMatrixDevice,
+) -> DesktopBridge:
+    captured_callback: list[object] = []
+
+    class _FakeMonitor(EscapeInterruptMonitor):
+        def start(self) -> bool:
+            return True
+
+        def stop(self, *, wait: bool = False) -> None:
+            del wait
+
+    class _InterruptOnClickProvider(FakeProvider):
+        def click_element(
+            self,
+            *,
+            app_id: str,
+            state_id: str,
+            element_index: int,
+            click_count: int = 1,
+            modifiers: list[str] | tuple[str, ...] = (),
+        ) -> None:
+            super().click_element(
+                app_id=app_id,
+                state_id=state_id,
+                element_index=element_index,
+                click_count=click_count,
+                modifiers=modifiers,
+            )
+            if callable(captured_callback[0]):
+                captured_callback[0]()
+
+    return DesktopBridge(
+        client=object(),
+        provider=_InterruptOnClickProvider(),
+        policy=DesktopBridgePolicy(
+            controller=ctrl_a,
+            allowed_requester_ids=frozenset({"@alice:example.org"}),
+            allowed_agent_names=frozenset({"computer"}),
+            allowed_app_ids=frozenset({APP_ID}),
+            controllers=(
+                DesktopControllerPolicy(ctrl_a, frozenset({"@alice:example.org"}), frozenset({"computer"})),
+                DesktopControllerPolicy(ctrl_b, frozenset({"@alice:example.org"}), frozenset({"computer"})),
+            ),
+        ),
+        clock=lambda: NOW_SECONDS,
+        escape_monitor_factory=lambda cb: (captured_callback.append(cb), _FakeMonitor(cb))[1],
+    )
+
+
+@pytest.mark.asyncio
+async def test_bridge_escape_requery_gate_is_scoped_per_controller(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Controller B observing or receiving a grant never clears Controller A's Esc re-observation gate."""
+    transport = _stub_bridge_transport(monkeypatch)
+    ctrl_a = PinnedMatrixDevice("@cloud-a:example.org", "CLOUD_A", "fp-a")
+    ctrl_b = PinnedMatrixDevice("@cloud-b:example.org", "CLOUD_B", "fp-b")
+    key_a, key_b = controller_journal_key(ctrl_a), controller_journal_key(ctrl_b)
+    monkeypatch.setattr(
+        "mindroom.desktop.bridge.authenticated_sender_matches",
+        lambda _client, event, controller: (
+            event.sender == controller.user_id and event.authenticated_sender.device_id == controller.device_id
+        ),
+    )
+    bridge = _make_multi_controller_escape_bridge(ctrl_a, ctrl_b)
+    bridge.grant_local_control(computer=True, controller_key=key_a)
+
+    async def send(controller: PinnedMatrixDevice, command: DesktopCommand) -> DesktopResponse:
+        transport.reset_mock()
+        await _handle(bridge, _controller_event(controller, command))
+        return _response(transport)
+
+    try:
+        # Controller A observes and starts a batch that gets interrupted by physical Esc on step 0.
+        state_id_a = (await send(ctrl_a, _command("get_app_state", request_id="a-1", sequence=1))).result["state"][
+            "state_id"
+        ]
+        ref0 = replace(STATE, state_id=state_id_a).element_ref(0)
+        batch_cmd = _command(
+            "batch",
+            request_id="a-2",
+            sequence=2,
+            parameters={
+                "app": APP_ID,
+                "state_id": state_id_a,
+                "steps": [
+                    {"action": "click_element", "element_ref": ref0},
+                    {"action": "click_element", "element_ref": ref0},
+                ],
+            },
+        )
+        assert (await send(ctrl_a, batch_cmd)).error == USER_INTERRUPTED_ERROR
+        assert bridge.user_interrupted is True
+        assert bridge.local_status()["controllers"][key_a]["interrupted_by_user"] is True
+        assert "interrupted_by_user" not in bridge.local_status()["controllers"][key_b]
+
+        # Remote status scopes interrupted_by_user per controller.
+        assert (
+            "interrupted_by_user"
+            not in (await send(ctrl_b, _command("status", request_id="b-1", sequence=1, parameters={}))).result[
+                "bridge"
+            ]
+        )
+        assert (await send(ctrl_a, _command("status", request_id="a-3", sequence=3, parameters={}))).result["bridge"][
+            "interrupted_by_user"
+        ] is True
+
+        # Controller B observing via get_app_state and screenshot must NOT clear Controller A's gate.
+        assert (await send(ctrl_b, _command("get_app_state", request_id="b-2", sequence=2))).ok is True
+        assert (await send(ctrl_b, _command("screenshot", request_id="b-3", sequence=3))).ok is True
+
+        # Granting control to Controller B also leaves Controller A blocked, while B can act.
+        bridge.grant_local_control(60, controller_key=key_b)
+        assert (await send(ctrl_b, _command("launch_app", request_id="b-4", sequence=4))).ok is True
+
+        blocked_a = await send(ctrl_a, _command("launch_app", request_id="a-4", sequence=4))
+        assert blocked_a.ok is False
+        assert blocked_a.error == USER_INTERRUPTED_ERROR
+        assert blocked_a.result["interrupted_by_user"] is True
+        assert blocked_a.result["requires_requery"] is True
+
+        # Controller A's own get_app_state clears Controller A's gate so A can resume control.
+        assert (await send(ctrl_a, _command("get_app_state", request_id="a-5", sequence=5))).ok is True
+        assert bridge.user_interrupted is False
+        assert "interrupted_by_user" not in bridge.local_status()["controllers"][key_a]
+        assert (await send(ctrl_a, _command("launch_app", request_id="a-6", sequence=6))).ok is True
+    finally:
+        bridge.close()
