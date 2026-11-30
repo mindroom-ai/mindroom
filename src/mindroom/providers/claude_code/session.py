@@ -1,4 +1,4 @@
-"""Own Claude Code starts, parked processes, and the process-wide concurrency cap."""
+"""Start and verify isolated Claude Code processes."""
 
 from __future__ import annotations
 
@@ -11,11 +11,9 @@ import stat
 import sys
 import tempfile
 from contextlib import suppress
-from contextvars import Context
 from dataclasses import dataclass, field
-from functools import cache
+from functools import cache, partial
 from pathlib import Path
-from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from claude_agent_sdk import (
@@ -30,7 +28,6 @@ from claude_agent_sdk import (
 
 from mindroom import __version__
 from mindroom.atomic_file import atomic_write_bytes_at
-from mindroom.background_tasks import create_background_task, wait_for_background_tasks
 from mindroom.claude_sdk_process import ClaudeProcess, user_message
 from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS
 from mindroom.llm.errors import AuthenticationFailed, ProviderError, ProviderUnavailable
@@ -39,7 +36,7 @@ from mindroom.path_confinement import open_directory_within_root
 from mindroom.providers.claude_code.bridge import ToolBridge, tool_names
 from mindroom.providers.claude_code.launcher import CLI_ENV, KEEP_ENV
 from mindroom.providers.claude_code.tool_naming import SERVER_NAME, TOOL_PREFIX
-from mindroom.runtime_shutdown import close_at_process_shutdown
+from mindroom.providers.live_sessions import SWEEP_INTERVAL_SECONDS, LiveProcess, SessionRegistry
 from mindroom.usage.limit_store import record_claude_rate_limit
 
 if TYPE_CHECKING:
@@ -56,10 +53,6 @@ logger = get_logger(__name__)
 
 # The oldest binary this route was run against; before 2.1.295 the model could reach tools beyond ``--tools``.
 _MIN_VERSION = (2, 1, 328)
-_IDLE_TTL_SECONDS = 5 * 60.0
-# A process takes a few hundred megabytes. One that answers a request is never closed to make room for another.
-_MAX_PROCESSES = 8
-_SWEEP_INTERVAL_SECONDS = 60.0
 # How long Claude Code may take to say that it is ready, with MindRoom's tool server connected.
 _READY_SECONDS = 30.0
 # A tool result that holds images comes back from Claude Code as one message.
@@ -81,7 +74,7 @@ _ISOLATION_ENV = {
     # MindRoom already bounds its tool results; Claude Code would replace a longer one with a file it cannot read.
     "MAX_MCP_OUTPUT_TOKENS": "200000",
     # A parked call waits for MindRoom's loop, such as for an approval: Claude Code must outwait the parked process.
-    "MCP_TOOL_TIMEOUT": str(int((CLAUDE_CODE_PARKED_TTL_SECONDS + 10 * _SWEEP_INTERVAL_SECONDS) * 1000)),
+    "MCP_TOOL_TIMEOUT": str(int((CLAUDE_CODE_PARKED_TTL_SECONDS + 10 * SWEEP_INTERVAL_SECONDS) * 1000)),
 }
 # The SDK reads these in the parent during connect, with no options override.
 _SDK_PARENT_ENV = {"CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", "CLAUDE_CODE_STREAM_CLOSE_TIMEOUT"}
@@ -96,8 +89,8 @@ _NOT_FOUND = (
 _OTHER_TOOLS = "Claude Code did not connect exactly MindRoom's tools, so it got no request."
 
 
-@dataclass(eq=False)
-class LiveSession:
+@dataclass(eq=False, slots=True)
+class LiveSession(LiveProcess):
     """One Claude Code process and what it last answered with.
 
     ``inventoried`` says the turn it runs started with exactly MindRoom's tools, before which none of its output
@@ -114,7 +107,10 @@ class LiveSession:
     ledger: dict[str, int] = field(default_factory=dict)
     rejected: RateLimitInfo | None = None
     answer: Answer | None = None
-    rested_at: float = 0.0
+
+    async def close(self) -> None:
+        """Stop the CLI and disconnect its tool bridge."""
+        await self.process.close()
 
     def record_rate_limit(self, info: RateLimitInfo) -> None:
         """Store the latest plan limit on this session and record it in the passive limit store."""
@@ -280,68 +276,17 @@ def _prepare_launcher(home: Path, provider: str) -> Path:
     return launcher
 
 
-type _RestKey = tuple[str, str, tuple[str, ...]]
-
-
-class _SessionRegistry:
-    """Every Claude Code process of this runtime, and the resting ones by the request each answered.
-
-    A resting process is kept under its conversation, the request it answered, and the calls it waits on.
-    A process holds a slot until it is gone: ``starting`` counts the starts without one yet, ``live`` holds the rest.
-    """
-
-    def __init__(self) -> None:
-        self.live: set[LiveSession] = set()
-        self.resting: dict[_RestKey, LiveSession] = {}
-        self.starting = 0
-        self._sweep: asyncio.Task[None] | None = None
-
-    async def start(
-        self,
-        *,
-        provider: str,
-        storage_root: Path,
-        system: str = "",
-        tools: Sequence[ToolSpec] = (),
-        replaces: LiveSession | None = None,
-        **options: Any,  # noqa: ANN401 - fields of ``ClaudeAgentOptions``
-    ) -> LiveSession:
-        """Start and verify a process, reusing its predecessor's slot when replacing it.
-
-        Cancellation cannot cut short startup: only at its end do we know whether the process holds the slot.
-        """
-        if names := sorted(_SDK_PARENT_ENV.intersection(os.environ)):
-            msg = f"Unset {', '.join(names)} in MindRoom's environment. The Claude Agent SDK reads these directly."
-            raise AuthenticationFailed(msg, provider=provider)
-        freed = self._reserve(provider, replaces)
-        starting = create_background_task(
-            self._launch(freed, provider, storage_root, system, tools, options),
-            name="claude_code_start",
-            owner=self,
-            context=Context(),
-            log_exceptions=False,  # The waiting request raises its failure.
-        )
+async def _launch(
+    provider: str,
+    storage_root: Path,
+    system: str,
+    tools: Sequence[ToolSpec],
+    options: dict[str, Any],
+) -> LiveSession:
+    """Launch the CLI and close it if verification fails."""
+    session = prompt = None
+    try:
         try:
-            return await asyncio.shield(starting)
-        except asyncio.CancelledError:
-            # Nothing waits for the process any more, so it closes once its start ended.
-            starting.add_done_callback(lambda done: done.cancelled() or done.exception() or self.retire(done.result()))
-            raise
-
-    async def _launch(
-        self,
-        freed: asyncio.Task[None] | None,
-        provider: str,
-        storage_root: Path,
-        system: str,
-        tools: Sequence[ToolSpec],
-        options: dict[str, Any],
-    ) -> LiveSession:
-        """Start one process in the slot ``start`` took, once ``freed`` ended, and give the slot up if that fails."""
-        session = prompt = None
-        try:
-            if freed is not None:
-                await freed
             bridge = ToolBridge(names=tool_names(tools, provider))
             cli_path = options.get("cli_path")
             cwd, prompt, launcher, cli = await asyncio.to_thread(_prepare, storage_root, system, provider, cli_path)
@@ -372,96 +317,47 @@ class _SessionRegistry:
                 sdk_options.allowed_tools = [f"{TOOL_PREFIX}*"]
             process = await ClaudeProcess.open(sdk_options, messages=bridge.messages)
             session = LiveSession(process, bridge, provider, cli_path=str(cli))
-            self.starting -= 1
-            self.live.add(session)
             async with asyncio.timeout(_READY_SECONDS):
                 await _refuse_unless_ready(process.client, bridge, provider, cli)
-        except BaseException as error:
-            if session is None:
-                self.starting -= 1
-            else:
-                await self.retire(session)
-            if isinstance(error, CLINotFoundError):
-                raise AuthenticationFailed(_NOT_FOUND, provider=provider) from error
-            # The SDK raises a plain exception for a request about its state that Claude Code rejects.
-            if isinstance(error, Exception) and not isinstance(error, ProviderError):
-                msg = f"Claude Code did not start: {error or type(error).__name__}"
-                raise ProviderUnavailable(msg, provider=provider) from error
-            raise
         finally:
             # Claude Code read the prompt when it started.
             if prompt is not None:
                 await asyncio.to_thread(prompt.unlink, missing_ok=True)
+    except BaseException as error:
+        if session is not None:
+            await session.close()
+        if isinstance(error, CLINotFoundError):
+            raise AuthenticationFailed(_NOT_FOUND, provider=provider) from error
+        # The SDK raises a plain exception for a request about its state that Claude Code rejects.
+        if isinstance(error, Exception) and not isinstance(error, ProviderError):
+            msg = f"Claude Code did not start: {error or type(error).__name__}"
+            raise ProviderUnavailable(msg, provider=provider) from error
+        raise
+    return session
+
+
+class _ClaudeSessions(SessionRegistry[LiveSession]):
+    async def start(
+        self,
+        *,
+        provider: str,
+        storage_root: Path,
+        system: str = "",
+        tools: Sequence[ToolSpec] = (),
+        replaces: LiveSession | None = None,
+        **options: Any,  # noqa: ANN401 - fields of ``ClaudeAgentOptions``
+    ) -> LiveSession:
+        """Start and verify a process, reusing its predecessor's slot when replacing it."""
+        if names := sorted(_SDK_PARENT_ENV.intersection(os.environ)):
+            msg = f"Unset {', '.join(names)} in MindRoom's environment. The Claude Agent SDK reads these directly."
+            raise AuthenticationFailed(msg, provider=provider)
+        session = await self.open(
+            provider,
+            partial(_launch, provider, storage_root, system, tools, options),
+            replaces=replaces,
+        )
+        assert session is not None
         return session
 
-    def _reserve(self, provider: str, replaced: LiveSession | None) -> asyncio.Task[None] | None:
-        """Take the slot of a new process, and return the end of the process whose slot it is, which the start awaits.
 
-        That is ``replaced``, or at the limit a resting one this closes, an idle one before a parked one and the
-        longest resting first. With every process answering a request, the new one is refused.
-        """
-        if replaced not in self.live:
-            replaced = None  # A process that is gone holds no slot to take.
-        if replaced is None and len(self.live) + self.starting >= _MAX_PROCESSES:
-            if not self.resting:
-                msg = f"MindRoom already runs its limit of {_MAX_PROCESSES} Claude Code processes. Try again shortly."
-                raise ProviderUnavailable(msg, provider=provider)
-            key = min(self.resting, key=lambda key: (bool(key[2]), self.resting[key].rested_at))
-            replaced = self.resting.pop(key)
-        self.starting += 1
-        return None if replaced is None else self.retire(replaced)
-
-    def claim(self, key: _RestKey) -> LiveSession | None:
-        """Take a resting process out of circulation, so no other request can continue it."""
-        return self.resting.pop(key, None)
-
-    def retire(self, session: LiveSession) -> asyncio.Task[None]:
-        """Close ``session`` on a task no stopped request cuts short; it holds its slot until it is gone."""
-
-        async def run() -> None:
-            try:
-                await session.process.close()
-            finally:
-                self.live.discard(session)
-
-        return create_background_task(run(), name="claude_code_close", owner=self, context=Context())
-
-    def rest(self, key: _RestKey, session: LiveSession) -> None:
-        """Keep ``session`` for the request that follows the answer it just gave."""
-        if (replaced := self.resting.pop(key, None)) is not None:
-            self.retire(replaced)
-        session.rested_at = monotonic()
-        self.resting[key] = session
-        if self._sweep is None or self._sweep.done():
-            self._sweep = create_background_task(self._sweep_expired(), name="claude_code_sweep", context=Context())
-
-    def superseded(self, conversation: str, call_ids: set[str]) -> list[LiveSession]:
-        """Take what a request that starts over supersedes: an idle process, or one that waits on ``call_ids``."""
-        keys = [key for key in self.resting if key[0] == conversation and (not key[2] or call_ids.intersection(key[2]))]
-        return [self.resting.pop(key) for key in keys]
-
-    async def close_expired(self) -> None:
-        """Close each resting process past its time to live, and wait until they closed."""
-        now = monotonic()
-        for key, session in list(self.resting.items()):
-            if now - session.rested_at > (CLAUDE_CODE_PARKED_TTL_SECONDS if key[2] else _IDLE_TTL_SECONDS):
-                self.retire(self.resting.pop(key))
-        await wait_for_background_tasks(owner=self)
-
-    async def close_all(self) -> None:
-        """Close every process, as orderly shutdown does."""
-        self.resting.clear()
-        for session in list(self.live):
-            self.retire(session)
-        if self._sweep is not None:
-            self._sweep.cancel()
-        await wait_for_background_tasks(owner=self)
-
-    async def _sweep_expired(self) -> None:
-        while self.resting:
-            await asyncio.sleep(_SWEEP_INTERVAL_SECONDS)
-            await self.close_expired()
-
-
-SESSIONS = _SessionRegistry()
-close_at_process_shutdown(SESSIONS.close_all)
+SESSIONS = _ClaudeSessions("claude_code", "Claude Code", parked_ttl_seconds=CLAUDE_CODE_PARKED_TTL_SECONDS)

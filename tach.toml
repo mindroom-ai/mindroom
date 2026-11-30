@@ -1462,6 +1462,7 @@ visibility = [
     "mindroom.cli.doctor",
     "mindroom.providers.anthropic.messages",
     "mindroom.providers.gemini",
+    "mindroom.providers.github_copilot.builder",
     "mindroom.providers.openai",
     "mindroom.providers.registry",
     "mindroom.usage.provider_accounts",
@@ -7880,6 +7881,7 @@ depends_on = [
     "mindroom.matrix.users",
     "mindroom.providers.claude_code",
     "mindroom.providers.credentials",
+    "mindroom.providers.github_copilot.builder",
     "mindroom.providers.key_checks",
     "mindroom.providers.names",
     "mindroom.providers.ollama.settings",
@@ -12254,7 +12256,7 @@ visibility = [
 [[modules]]
 path = "mindroom.providers.tool_policy"
 depends_on = []
-visibility = ["mindroom.providers.claude_code", "mindroom.providers.gemini", "mindroom.providers.ollama.adapter", "mindroom.providers.openai"]
+visibility = ["mindroom.providers.claude_code", "mindroom.providers.gemini", "mindroom.providers.github_copilot.adapter", "mindroom.providers.ollama.adapter", "mindroom.providers.openai"]
 
 # Owned provider adapters (stream-only, over mindroom.llm); the provider registry wires them in.
 [[modules]]
@@ -12268,6 +12270,8 @@ depends_on = [
     "mindroom.providers.credentials",
     "mindroom.providers.extra_kwargs",
     "mindroom.providers.gemini",
+    "mindroom.providers.github_copilot.builder",
+    "mindroom.providers.github_copilot.settings",
     "mindroom.providers.names",
     "mindroom.providers.ollama.adapter",
     "mindroom.providers.ollama.settings",
@@ -12362,16 +12366,116 @@ depends_on = [
     "mindroom.providers.errors",
     "mindroom.providers.extra_kwargs",
     "mindroom.providers.identity",
+    "mindroom.providers.session_prompt",
     "mindroom.providers.tool_policy",
     "mindroom.tool_system.dependencies",
     "mindroom.usage.limit_store",
     "mindroom.token_counting.families",
     "mindroom.token_counting.requests",
-    "mindroom.background_tasks",
     "mindroom.claude_sdk_process",
     "mindroom.logging_config",
     "mindroom.providers.prompt_cache_key",
-    "mindroom.runtime_shutdown",
+    "mindroom.providers.live_sessions",
+]
+
+[[modules]]
+path = "mindroom.providers.github_copilot"
+depends_on = []
+
+[[modules]]
+path = "mindroom.providers.github_copilot.adapter"
+depends_on = [
+    "mindroom.llm",
+    "mindroom.providers.assistant_turn",
+    "mindroom.providers.extra_kwargs",
+    "mindroom.providers.github_copilot.errors",
+    "mindroom.providers.github_copilot.prompt",
+    "mindroom.providers.github_copilot.session",
+    "mindroom.providers.github_copilot.turn",
+    "mindroom.providers.tool_policy",
+    "mindroom.token_counting.families",
+    "mindroom.token_counting.requests",
+]
+visibility = ["mindroom.providers.github_copilot.builder"]
+
+[[modules]]
+path = "mindroom.providers.github_copilot.builder"
+depends_on = [
+    "mindroom.llm",
+    "mindroom.providers.credentials",
+    "mindroom.providers.extra_kwargs",
+    "mindroom.providers.github_copilot.adapter",
+    "mindroom.providers.github_copilot.settings",
+    "mindroom.providers.identity",
+    "mindroom.providers.prompt_cache_key",
+    "mindroom.tool_system.dependencies",
+]
+visibility = ["mindroom.cli.doctor", "mindroom.providers.registry"]
+
+[[modules]]
+path = "mindroom.providers.github_copilot.errors"
+depends_on = ["mindroom.llm", "mindroom.providers.errors"]
+visibility = ["mindroom.providers.github_copilot.adapter", "mindroom.providers.github_copilot.turn"]
+
+[[modules]]
+path = "mindroom.providers.github_copilot.options"
+depends_on = ["mindroom.llm"]
+visibility = ["mindroom.providers.github_copilot.session"]
+
+[[modules]]
+path = "mindroom.providers.github_copilot.prompt"
+depends_on = [
+    "mindroom.llm",
+    "mindroom.providers.github_copilot.tool_naming",
+    "mindroom.providers.media_files",
+    "mindroom.providers.session_prompt",
+]
+visibility = ["mindroom.providers.github_copilot.adapter"]
+
+[[modules]]
+path = "mindroom.providers.github_copilot.session"
+depends_on = [
+    "mindroom.llm",
+    "mindroom.logging_config",
+    "mindroom.path_confinement",
+    "mindroom.providers.github_copilot.options",
+    "mindroom.providers.github_copilot.tool_naming",
+    "mindroom.providers.live_sessions",
+]
+visibility = ["mindroom.providers.github_copilot.adapter"]
+
+[[modules]]
+path = "mindroom.providers.github_copilot.settings"
+depends_on = ["mindroom.providers.extra_kwargs"]
+visibility = ["mindroom.providers.github_copilot.builder", "mindroom.providers.registry"]
+
+[[modules]]
+path = "mindroom.providers.github_copilot.tool_naming"
+depends_on = ["mindroom.llm"]
+visibility = ["mindroom.providers.github_copilot.prompt", "mindroom.providers.github_copilot.session"]
+
+[[modules]]
+path = "mindroom.providers.github_copilot.turn"
+depends_on = [
+    "mindroom.llm",
+    "mindroom.providers.assistant_turn",
+    "mindroom.providers.github_copilot.errors",
+    "mindroom.providers.session_prompt",
+]
+visibility = ["mindroom.providers.github_copilot.adapter"]
+
+[[modules]]
+path = "mindroom.providers.live_sessions"
+depends_on = ["mindroom.background_tasks", "mindroom.llm", "mindroom.runtime_shutdown"]
+visibility = ["mindroom.providers.claude_code", "mindroom.providers.github_copilot.session"]
+
+[[modules]]
+path = "mindroom.providers.session_prompt"
+depends_on = ["mindroom.llm"]
+visibility = [
+    "mindroom.providers.claude_code",
+    "mindroom.providers.github_copilot.prompt",
+    "mindroom.providers.github_copilot.turn",
 ]
 
 [[modules]]

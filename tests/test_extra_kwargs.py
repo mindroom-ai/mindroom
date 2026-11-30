@@ -28,6 +28,7 @@ from mindroom.providers.claude_code.settings import ClaudeCodeSettings
 from mindroom.providers.claude_wire_blocks import RebuiltBlock
 from mindroom.providers.extra_kwargs import settings_keys, settings_params
 from mindroom.providers.gemini.settings import GeminiSettings
+from mindroom.providers.github_copilot.settings import GitHubCopilotSettings
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.ollama.settings import OllamaSettings
 from mindroom.providers.openai.build import accepted_extra_kwargs
@@ -144,6 +145,7 @@ _ROUTE_SETTINGS: list[tuple[type[Any], dict[str, Any], frozenset[str]]] = [
         ),
     ),
     (GeminiSettings, {"temperature": 0.3}, frozenset({"api_key", "client_params"})),
+    (GitHubCopilotSettings, {"reasoning_effort": "high"}, frozenset({"api_key"})),
     (OllamaSettings, {"options": {"num_ctx": 8192}}, frozenset({"api_key", "client_params"})),
     (SyntheticSettings, {"seed": 7}, frozenset({"api_key"})),
 ]
@@ -1012,6 +1014,14 @@ def test_an_effort_claude_code_does_not_know_fails_the_model_build(tmp_path: Pat
         fake_cli(tmp_path, {}).provider(effort="ultra")
 
 
+def test_copilot_rejects_unknown_efforts_without_revealing_credentials() -> None:
+    """The SDK effort vocabulary is validated before a runtime can be launched."""
+    expected = "reasoning_effort must be one of none, minimal, low, medium, high, xhigh, max"
+    with pytest.raises(ValueError, match=expected):
+        GitHubCopilotSettings(reasoning_effort="ultra")
+    assert "synthetic-test-credential" not in repr(GitHubCopilotSettings(api_key="synthetic-test-credential"))
+
+
 _MODELS_DOC = Path(__file__).resolve().parents[1] / "docs" / "configuration" / "models.md"
 _CHAT_COMPLETIONS_KEYS_ROW = "`zai`, `llama_cpp` (standard Chat Completions keys)"
 
@@ -1025,8 +1035,9 @@ _CHAT_COMPLETIONS_KEYS_ROW = "`zai`, `llama_cpp` (standard Chat Completions keys
         ("`groq`", "groq"),
         ("`cerebras`", "cerebras"),
         ("`claude_code`", "claude_code"),
+        ("`github_copilot`", "github_copilot"),
     ],
-    ids=["zai", "llama_cpp", "openai-chat", "groq", "cerebras", "claude_code"],
+    ids=["zai", "llama_cpp", "openai-chat", "groq", "cerebras", "claude_code", "github_copilot"],
 )
 def test_the_models_page_lists_the_keys_each_provider_accepts(tmp_path: Path, row: str, provider: str) -> None:
     """The accepted-keys table of the models page names exactly the ``extra_kwargs`` keys the route accepts."""
@@ -1043,9 +1054,10 @@ def test_the_models_page_lists_the_keys_each_provider_accepts(tmp_path: Path, ro
         keys = f"{keys_cell(_CHAT_COMPLETIONS_KEYS_ROW)}, {keys.removeprefix(prefix)}"
     documented = {key.strip().strip("`") for key in keys.split(",")}
 
+    cli_settings = {"claude_code": ClaudeCodeSettings, "github_copilot": GitHubCopilotSettings}
     accepted = (
-        settings_keys(ClaudeCodeSettings)
-        if provider == "claude_code"
+        settings_keys(cli_settings[provider])
+        if provider in cli_settings
         else accepted_extra_kwargs(
             ModelConfig(provider=provider, id="m", api="chat_completions" if provider == "openai" else None),
             _runtime_paths(tmp_path),

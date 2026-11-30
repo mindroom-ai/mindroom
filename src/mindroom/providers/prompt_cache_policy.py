@@ -56,7 +56,7 @@ def configured_prompt_cache_policy(model_config: ModelConfig) -> PromptCachePoli
     if route == "ollama":
         params = extra.get("request_params") or {}
         return _ollama_prompt_cache(params.get("keep_alive", extra.get("keep_alive")))
-    if route in {"claude_code", "synthetic"} or not extra.get("cache_system_prompt", True):
+    if route in {"claude_code", "github_copilot", "synthetic"} or not extra.get("cache_system_prompt", True):
         return None
     extended = extra.get("extended_cache_time", True)
     if route in _CLAUDE_ROUTES:

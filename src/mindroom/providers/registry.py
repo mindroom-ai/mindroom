@@ -28,6 +28,7 @@ from mindroom.providers.credentials import (
 )
 from mindroom.providers.extra_kwargs import reject_unsupported_extra_kwargs, settings_keys
 from mindroom.providers.gemini.settings import GeminiSettings
+from mindroom.providers.github_copilot.settings import GitHubCopilotSettings
 from mindroom.providers.names import provider_route
 from mindroom.providers.ollama.settings import OllamaSettings
 from mindroom.providers.openai.build import ENDPOINT_VARIABLES as OPENAI_ENDPOINT_VARIABLES
@@ -74,6 +75,7 @@ _ENDPOINT_VARIABLES: dict[str, str] = {**OPENAI_ENDPOINT_VARIABLES, **CLAUDE_END
 # The ``extra_kwargs`` keys of each provider whose one settings type takes every key it declares.
 _SETTINGS_KEYS = {
     "claude_code": settings_keys(ClaudeCodeSettings),
+    "github_copilot": settings_keys(GitHubCopilotSettings),
     "google": settings_keys(GeminiSettings),
     "ollama": settings_keys(OllamaSettings),
     "synthetic": settings_keys(SyntheticSettings),
@@ -95,7 +97,7 @@ def configured_model(config: Config, runtime_paths: RuntimePaths, model_name: st
     return resolve_api_key_reference(apply_reasoning_level(model_config), runtime_paths)
 
 
-def _build_adapter(
+def _build_adapter(  # noqa: PLR0911 - one dispatch branch per provider family
     model_config: ModelConfig,
     config: Config,
     runtime_paths: RuntimePaths,
@@ -135,6 +137,12 @@ def _build_adapter(
         )
 
         return build_claude_code_provider(model_config, runtime_paths, execution_identity=execution_identity)
+    if provider == "github_copilot":
+        from mindroom.providers.github_copilot.builder import (  # noqa: PLC0415 - loads only for a model that uses it
+            build_provider as build_github_copilot_provider,
+        )
+
+        return build_github_copilot_provider(model_config, runtime_paths, execution_identity=execution_identity)
     if provider == "synthetic":
         return build_synthetic_provider(model_config, runtime_paths)
     msg = f"Unsupported AI provider: {model_config.provider}"
@@ -156,8 +164,8 @@ def build_model_provider(
 ) -> ModelProvider:
     """Return the provider for the model configured as ``model_name``, with the full request pipeline.
 
-    ``execution_identity`` scopes the prompt-cache and session keys of the Codex and Kimi routes, and the Claude Code
-    processes of the ``claude_code`` route.
+    ``execution_identity`` scopes Codex and Kimi prompt-cache and session keys, and Claude Code and GitHub Copilot
+    processes.
     Raises ``ValueError`` for an unknown model name, an unsupported provider, or ``extra_kwargs`` its route
     does not accept. A model with ``fallbacks`` answers through its fallback chain (``fallback_chain``), whose
     providers are built on first use.

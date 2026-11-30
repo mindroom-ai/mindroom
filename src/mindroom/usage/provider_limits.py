@@ -262,6 +262,8 @@ async def _probe_account(account: AccountSpec, now: datetime) -> ProbeResult:
         return await probe_claude_code(account.target, now)
     if account.probe_kind == "openrouter":
         return await probe_openrouter(account.target, now)
+    if account.probe_kind == "unsupported":
+        return ProbeResult(unavailable_reason="unsupported")
     return ProbeResult(plan="Pay-as-you-go", account_label="Pay-as-you-go", observed_at=now, succeeded=True)
 
 
