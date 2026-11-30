@@ -14,6 +14,7 @@ import pytest
 import pytest_asyncio
 from pydantic import ValidationError
 
+from mindroom.coalescing.batch import requester_coalescing_key
 from mindroom.coalescing.gate import CoalescingGate
 from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
@@ -29,11 +30,14 @@ from mindroom.history.types import HistoryScope
 from mindroom.hooks import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE, CompactionHookContext, HookRegistry, hook
 from mindroom.llm.errors import ModelSafeguardRefusal, ProviderUnavailable
 from mindroom.llm.messages import Message
+from mindroom.llm.prompt_cache import FIXED_5M_PROMPT_CACHE
+from mindroom.llm.provider import Capabilities
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration import idle_compaction_runtime
 from mindroom.orchestration.idle_compaction_runtime import IdleCompactionService, _IdleCompactionWorker
+from mindroom.providers.identity import model_identity
 from mindroom.response_lifecycle import ResponseLifecycleCoordinator
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.types import ConversationSession
@@ -50,7 +54,7 @@ from tests.conftest import (
     seed_session,
     test_runtime_paths,
 )
-from tests.fakes.scripted_model import Await, ScriptedModel, usage
+from tests.fakes.scripted_model import Await, ScriptedModel, tool_call, usage
 from tests.fakes.summary_model import summary_model, summary_steps, summary_turn
 from tests.history_helpers import _plugin
 from tests.journal_helpers import record_room_history_recovery
@@ -350,8 +354,11 @@ def test_quiet_period_follows_the_route_and_honors_the_override(
     """An override can admit a conversation before its route would go cold on its own."""
     config = _config()
     config.models["test"] = ModelConfig(provider=provider, id="test-model", extra_kwargs=extra)
-    policy = resolve_idle_prompt_cache_policy(config, "test", IdleCompactionConfig())
-    assert policy.cold_ttl_seconds == cold_ttl
+    policy = resolve_idle_prompt_cache_policy(config, "test")
+    if policy is not None:
+        assert policy.cold_ttl_seconds == cold_ttl
+    else:
+        assert provider == "synthetic"
     run = _run("fresh", at=_T0 + 5)
     for updated_at in (_T0, _T0 + 10):
         last_touch = max(updated_at, _T0 + 5)
@@ -370,7 +377,7 @@ def test_quiet_period_follows_the_route_and_honors_the_override(
             now=last_touch + cold_ttl,
         )
         assert quiet
-        assert cache.is_cold
+        assert cache.is_cold == (policy is not None)
         quiet, cache = assess_conversation_quietness(
             updated_at,
             [run],
@@ -389,14 +396,23 @@ async def test_spend_guards_skip_small_low_gain_prunable_and_precompacted_histor
 ) -> None:
     """Inexpensive or already small replay never spends on summary generation."""
     case = idle_compaction_env
+    model_config = ModelConfig(provider="ollama", id="test-model", context_window=12_000)
+    case.config.models["default"] = model_config
+    identity = model_identity(model_config)
+    model = ScriptedModel([], identity=identity, capabilities=Capabilities(prompt_cache=FIXED_5M_PROMPT_CACHE))
+    install_model_providers(monkeypatch, {"default": model})
+    case.now += 360
     tiny = _run("tiny", "small", session=f"{_ROOM}:$tiny")
     small_delta = _run("static", "small", session=f"{_ROOM}:$static")
     native = _run("native", session=f"{_ROOM}:$native")
     for run, prompt_tokens in ((small_delta, 5000), (native, 1000)):
-        run.model, run.model_provider = "scripted-model", "Synthetic"
+        run.model, run.model_provider = identity.id, identity.provider
         run.messages[-1].metrics = usage(input_tokens=prompt_tokens, output_tokens=10)
     prunable = _run("tool", "Look it up", session=f"{_ROOM}:$prune")
-    prunable.messages.insert(1, Message(role="tool", content=_LARGE, tool_call_id="tool-1", tool_name="lookup"))
+    prunable.messages[1:1] = [
+        Message(role="assistant", tool_calls=[tool_call("lookup", "tool-1")]),
+        Message(role="tool", content=_LARGE, tool_call_id="tool-1", tool_name="lookup"),
+    ]
     case.seed(tiny)
     case.seed(small_delta)
     case.seed(native)
@@ -414,6 +430,34 @@ async def test_spend_guards_skip_small_low_gain_prunable_and_precompacted_histor
 
     monkeypatch.setattr(idle_compaction_runtime, "load_scope_session", must_not_load)
     await case.sweep()
+
+
+@pytest.mark.asyncio
+async def test_a_long_latest_answer_counts_above_its_small_input(idle_compaction_env: _Environment) -> None:
+    """Stored usage describes input tokens only, so the last answer must count toward the idle threshold."""
+    case = idle_compaction_env
+    run = _run("long-answer", "Explain the project")
+    identity = model_identity(case.config.models["default"])
+    run.model, run.model_provider = identity.id, identity.provider
+    run.messages[-1].content = _LARGE
+    run.messages[-1].metrics = usage(input_tokens=900, output_tokens=2500)
+    store = case.seed(run)
+    await case.sweep()
+    assert _stored(store).summary is not None
+
+
+@pytest.mark.asyncio
+async def test_uncached_route_does_not_credit_pruning_that_would_not_run(idle_compaction_env: _Environment) -> None:
+    """The uncached fallback timer makes a session quiet, but does not enable cold cache pruning."""
+    case = idle_compaction_env
+    first = _run("tool", "Look it up")
+    first.messages[1:1] = [
+        Message(role="assistant", tool_calls=[tool_call("lookup", "tool-1")]),
+        Message(role="tool", content=_LARGE, tool_call_id="tool-1", tool_name="lookup"),
+    ]
+    store = case.seed(first, _run("next", "Small follow-up"))
+    await case.sweep()
+    assert _stored(store).summary is not None
 
 
 @pytest.mark.asyncio
@@ -631,9 +675,29 @@ async def test_activity_immediately_cancels_an_inflight_summary_without_persisti
                 await cancelled.wait()
                 conv.finish_response_turn()
             else:
-                slot = case.bot.gate.enter_lane(ReceiptLaneKey(_ROOM, _REQUESTER))
+                gate = case.bot.gate
+
+                async def discard() -> None:
+                    return None
+
+                unrelated = gate.enter_lane(ReceiptLaneKey(_ROOM, _REQUESTER))
+                gate.submit_lane_slot(
+                    unrelated,
+                    key=requester_coalescing_key(_ROOM, "$unrelated", _REQUESTER),
+                    source_event_id=None,
+                    ready_task=asyncio.create_task(discard()),
+                )
+                await unrelated.settled.wait()
+                assert not cancelled.is_set()
+                slot = gate.enter_lane(ReceiptLaneKey(_ROOM, _REQUESTER))
+                gate.submit_lane_slot(
+                    slot,
+                    key=requester_coalescing_key(_ROOM, _THREAD, _REQUESTER),
+                    source_event_id=None,
+                    ready_task=asyncio.create_task(discard()),
+                )
                 await cancelled.wait()
-                case.bot.gate.release_lane_slot(slot)
+                await slot.settled.wait()
     assert _stored(store).summary is None
     assert case.cursor() is None
 

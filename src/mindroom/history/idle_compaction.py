@@ -161,7 +161,7 @@ def fast_below_idle_threshold(
             answer.videos,
             answer.files,
             native_checkpoint_id(answer),
-        )
+        ),
     ):
         return False
     # An ASCII JSON string bounds even escaped text on byte-level tokenizers. Allow room for the wire's wrapper.

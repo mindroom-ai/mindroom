@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from mindroom.background_tasks import SupervisedLoop, run_blocking_until_complete
 from mindroom.config.models import IdleCompactionConfig
-from mindroom.constants import tracking_dir
+from mindroom.constants import PROMPT_CACHE_IDLE_SECONDS, tracking_dir
 from mindroom.contacts.turns import contact_session_check
 from mindroom.durable_write import write_json_file_durable
 from mindroom.history.compaction import ConversationChangedError
@@ -61,7 +61,6 @@ if TYPE_CHECKING:
     from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.history.compaction import CompactionCommitGuard
     from mindroom.history.session_runs import Cursor
     from mindroom.history.types import CompactionOutcome
     from mindroom.llm.runs import AnyRunRecord
@@ -153,29 +152,18 @@ class _IdleCompactionWorker:
         storage_root = self.runtime_paths.storage_root.expanduser().resolve()
         scopes: list[_CompactionScope] = []
         for name, requester in agent_instances(config, self.runtime_paths, (n for n in enabled if n in config.agents)):
-            identity = (
-                None
-                if requester is None
-                else build_requester_execution_identity(
+            identity = None
+            if requester is not None:
+                identity = build_requester_execution_identity(
                     agent_name=name,
                     runtime_paths=self.runtime_paths,
                     requester_id=requester,
                 )
-            )
-            state_root = resolve_agent_storage(name, config, self.runtime_paths, identity).state_root
-            scopes.append(
-                _CompactionScope(
-                    HistoryScope("agent", name),
-                    identity,
-                    state_root.relative_to(storage_root).as_posix(),
-                    requester,
-                ),
-            )
-        scopes.extend(
-            _CompactionScope(HistoryScope("team", name), None, f"teams/{name}")
-            for name in enabled
-            if name in config.teams
-        )
+            key = resolve_agent_storage(name, config, self.runtime_paths, identity).state_root.relative_to(storage_root)
+            scopes.append(_CompactionScope(HistoryScope("agent", name), identity, key.as_posix(), requester))
+        for name in enabled:
+            if name in config.teams:
+                scopes.append(_CompactionScope(HistoryScope("team", name), None, f"teams/{name}"))
         return scopes
 
     async def _run_cycle(self, config: Config) -> None:
@@ -190,6 +178,12 @@ class _IdleCompactionWorker:
 
         start = self._passes % len(scopes) if scopes else 0
         self._passes += 1
+        # Lower bound only for index scanning. Eligibility uses the actual room/thread route, without a floor.
+        cache_ttls = [float(PROMPT_CACHE_IDLE_SECONDS)]
+        for name in config.models:
+            if (policy := resolve_idle_prompt_cache_policy(config, name)) is not None:
+                cache_ttls.append(policy.cold_ttl_seconds)
+        min_quiet = min(cache_ttls)
         budget = settings.max_sessions_per_cycle
         for scope in scopes[start:] + scopes[:start]:
             if budget <= 0:
@@ -198,7 +192,7 @@ class _IdleCompactionWorker:
             if bot is None or not _ready(bot):
                 continue
             try:
-                due = await asyncio.to_thread(self._due, config, scope, state, now)
+                due = await asyncio.to_thread(self._due, config, scope, state, now, min_quiet)
                 limit = min(budget, settings.max_sessions_per_scope_per_cycle)
                 for session_id, updated_at in due:
                     spent = await self._process_session(config, scope, state, session_id, updated_at, now=now)
@@ -215,6 +209,7 @@ class _IdleCompactionWorker:
         scope: _CompactionScope,
         state: _IdleCompactionState,
         now: float,
+        min_quiet: float,
     ) -> list[tuple[str, int]]:
         path = scope_session_database_path(
             scope=scope.scope,
@@ -243,8 +238,7 @@ class _IdleCompactionWorker:
             for session_id, updated_at in updated_sessions(storage, since=state["entities"][scope.state_key] - 1)
             if not session_id.startswith(DELEGATION_SESSION_PREFIX)
             and not (contact is not None and contact(session_id))
-            # Before resolving the room/thread model, only an explicit idle override supplies a safe lower bound.
-            and now - updated_at >= (idle.idle_seconds or 0)
+            and now - updated_at >= (idle.idle_seconds or min_quiet)
             and (
                 (cursor := cursors.get(session_id)) is None
                 or (cursor["retry_at"] <= now and cursor["updated_at"] < updated_at)
@@ -385,7 +379,7 @@ class _IdleCompactionWorker:
         idle = history.compaction_config.idle
         if idle is None or not history.idle_compaction_enabled:
             return None
-        policy = resolve_idle_prompt_cache_policy(config, turn_model.model_name, idle)
+        policy = resolve_idle_prompt_cache_policy(config, turn_model.model_name)
         quiet, cache_state = assess_conversation_quietness(
             updated_at,
             runs,
@@ -433,11 +427,11 @@ class _IdleCompactionWorker:
             inputs=inputs,
             model=model,
             model_config=model_config,
-            idle_config=idle,
-            cache_is_cold=cache_state.is_cold,
+            idle_threshold=threshold,
+            cache_state=cache_state,
         )
         if not decision.qualifies:
-            return False if decision.reason in {"paused_run", "forced_pending"} else None
+            return None
         target = MessageTarget.resolve(room_id, thread_id, None, room_mode=thread_id is None)
         tool_context = bot.tool_runtime_support.build_turn_context(
             target,
@@ -446,28 +440,26 @@ class _IdleCompactionWorker:
             turn_id=f"idle-compact:{uuid4().hex}",
         )
 
-        async def compact(guard_commit: CompactionCommitGuard) -> CompactionOutcome | None:
-            with tool_runtime_context(tool_context):
-                return await compact_idle_scope(
-                    context=context,
-                    inputs=inputs,
-                    model=model,
-                    config=config,
-                    runtime_paths=self.runtime_paths,
-                    decision=decision,
-                    guard_commit=guard_commit,
-                )
-
-        return await self._watch_and_compact(bot, scope.entity_name, room_id, thread_id, compact)
+        compact = partial(
+            compact_idle_scope,
+            context=context,
+            inputs=inputs,
+            model=model,
+            config=config,
+            runtime_paths=self.runtime_paths,
+            decision=decision,
+        )
+        with tool_runtime_context(tool_context):
+            return await self._watch_and_compact(bot, target, scope.entity_name, compact)
 
     async def _watch_and_compact(
         self,
         bot: AgentBot,
+        target: MessageTarget,
         entity_name: str,
-        room_id: str,
-        thread_id: str | None,
-        compact: Callable[[CompactionCommitGuard], Coroutine[Any, Any, CompactionOutcome | None]],
+        compact: partial[Coroutine[Any, Any, CompactionOutcome | None]],
     ) -> CompactionOutcome | None:
+        room_id, thread_id = target.room_id, target.resolved_thread_id
         if await self._async_busy(bot, room_id, thread_id) or self._sync_busy(bot, entity_name, room_id, thread_id):
             raise ConversationChangedError
         active = asyncio.Event()
@@ -495,7 +487,7 @@ class _IdleCompactionWorker:
             if not committing:
                 task.cancel()
 
-        task = asyncio.create_task(compact(guard_commit))
+        task = asyncio.create_task(compact(guard_commit=guard_commit))
         with bot.watch_conversation_activity(room_id, thread_id, on_active):
             try:
                 return await task

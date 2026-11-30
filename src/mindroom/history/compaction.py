@@ -402,7 +402,6 @@ async def _rewrite_working_session_for_compaction(
     last_chunk: SummaryChunk | None = None
     previous_summary = current_summary_text(persisted_session)
     remaining = list(runs)
-    tail_seq = None
 
     async def _write(chunk: SummaryChunk, basis: ChunkBasis, remaining_after: Sequence[AnyRunRecord]) -> bool:
         append = partial(
@@ -437,10 +436,9 @@ async def _rewrite_working_session_for_compaction(
                 require_unmodified_tail=require_unmodified_tail,
             ),
         )
-        if basis is None or (tail_seq is not None and basis.tail_seq != tail_seq):
+        if basis is None:
             _stop_compaction(ConversationChangedError(), persisted_session.session_id, scope, compacted_run_count)
             break
-        tail_seq = basis.tail_seq
         chunk = await summarize_chunk(
             summarizer,
             previous_summary,
