@@ -33,7 +33,7 @@ class KnowledgeRerankerConfig(BaseModel):
     )
     model: str = Field(
         description=(
-            "Rerank model, such as 'rerank-v3.5', 'BAAI/bge-reranker-v2-m3' or 'semantic-ranker-default@latest'"
+            "Rerank model, such as 'rerank-v5.0-pro', 'BAAI/bge-reranker-v2-m3' or 'semantic-ranker-default@latest'"
         ),
     )
     url: str | None = Field(

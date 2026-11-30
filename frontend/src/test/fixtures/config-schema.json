@@ -3328,7 +3328,7 @@
           "type": "string"
         },
         "model": {
-          "description": "Rerank model, such as 'rerank-v3.5', 'BAAI/bge-reranker-v2-m3' or 'semantic-ranker-default@latest'",
+          "description": "Rerank model, such as 'rerank-v5.0-pro', 'BAAI/bge-reranker-v2-m3' or 'semantic-ranker-default@latest'",
           "title": "Model",
           "type": "string"
         },
