@@ -328,23 +328,10 @@ def _metadata_exact_match(item: Mapping[str, object], query: str) -> int:
     return int(query in (toolkit, function))
 
 
-def _metadata_search_document(
-    item: Mapping[str, object],
-    non_ascii_terms: set[str],
-) -> tuple[Counter[str], int]:
-    counts = Counter(
-        term
-        for key, value in item.items()
-        if key != "next" and isinstance(value, str)
-        for term in tokenize_search_text(value, unicode_words=True)
-    )
-    length = counts.total()
-    # Scripts like Chinese don't delimit every word with spaces. Credit a substring hit
-    # without adding synthetic tokens to the document's length or inflating term frequency.
-    for term in non_ascii_terms - counts.keys():
-        if any(term in token for token in counts):
-            counts[term] = 1
-    return counts, length
+def _metadata_search_document(item: Mapping[str, object]) -> tuple[tuple[str, ...], Counter[str], int]:
+    fields = tuple(value for key, value in item.items() if key != "next" and isinstance(value, str))
+    counts = Counter(term for value in fields for term in tokenize_search_text(value, unicode_words=True))
+    return fields, counts, counts.total()
 
 
 def search_tool_metadata[T: Mapping[str, object]](
@@ -352,23 +339,29 @@ def search_tool_metadata[T: Mapping[str, object]](
     query: str,
     limit: int,
 ) -> list[T]:
-    """Rank any matching metadata terms, preferring exact identities and keeping catalog order on ties."""
+    """Rank exact identities first, then BM25 token matches, then literal substring matches."""
     raw_query = query.strip().lower()
     if not raw_query:
         return list(items[:limit])
     query_groups = bm25_query_groups(query, unicode_words=True)
-    non_ascii_terms = {term for group in query_groups for term in group if not term.isascii()}
-    documents = [_metadata_search_document(item, non_ascii_terms) for item in items]
-    idfs, average_length = bm25_corpus_stats(((counts.keys(), length) for counts, length in documents), query_groups)
+    literal_terms = frozenset(_UNICODE_WORD_RE.findall(raw_query))
+    substring_terms = literal_terms - _STOP_WORDS or literal_terms
+    documents = [_metadata_search_document(item) for item in items]
+    idfs, average_length = bm25_corpus_stats(((counts.keys(), length) for _, counts, length in documents), query_groups)
 
-    matches: list[tuple[int, float, T]] = []
-    for item, (counts, length) in zip(items, documents, strict=True):
+    matches: list[tuple[int, float, int, T]] = []
+    for item, (fields, counts, length) in zip(items, documents, strict=True):
         exact = _metadata_exact_match(item, raw_query)
         score = sum(
             max(bm25_term_score(counts[term], length, average_length, idfs[term]) for term in group)
             for group in query_groups
         )
         if exact or score:
-            matches.append((exact, score, item))
-    matches.sort(key=lambda match: (match[0], match[1]), reverse=True)
-    return [item for _, _, item in matches[:limit]]
+            matches.append((exact, score, 0, item))
+            continue
+        # Partial words and unspaced text match without contributing artificial BM25 terms.
+        searchable = " ".join(fields).lower()
+        if coverage := sum(term in searchable for term in substring_terms):
+            matches.append((0, 0.0, coverage, item))
+    matches.sort(key=lambda match: (match[0], match[1], match[2]), reverse=True)
+    return [item for _, _, _, item in matches[:limit]]

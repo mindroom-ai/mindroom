@@ -73,16 +73,47 @@ def test_search_tool_metadata_does_not_index_follow_up_hints() -> None:
     calculator = {"toolkit": "calculator", "description": "Do arithmetic", "next": hint}
     agenda = {"toolkit": "agenda", "description": "Browse calendar events", "next": hint}
 
+    assert search_tool_metadata([calculator], "search calendar", 5) == []
     assert search_tool_metadata([calculator, agenda], "search calendar", 5) == [agenda]
+
+
+def test_search_tool_metadata_recalls_partial_toolkit_names() -> None:
+    """Equal substring-only matches keep catalog order."""
+    items = [{"toolkit": "email"}, {"toolkit": "gmail"}, {"toolkit": "calendar"}]
+
+    assert search_tool_metadata(items, "mail", 5) == items[:2]
+    assert search_tool_metadata(items, "calend", 5) == items[2:]
+
+
+def test_search_tool_metadata_ranks_substrings_below_exact_and_token_matches() -> None:
+    """Partial names cannot outrank a whole token or exact identity."""
+    substring = {"toolkit": "gmail"}
+    token = {"toolkit": "inbox", "description": "mail"}
+    exact = {"toolkit": "mail", "description": "Manage private message relays and accounts"}
+
+    assert search_tool_metadata([substring, token, exact], "mail", 5) == [exact, token, substring]
+
+
+def test_search_tool_metadata_ranks_substrings_by_coverage_after_token_matches() -> None:
+    """A token match wins even over two substrings, but either partial term can find a tool."""
+    one_substring = {"toolkit": "email"}
+    two_substrings = {"toolkit": "gmail", "description": "Addressbook"}
+    token = {"toolkit": "inbox", "description": "Read mail"}
+
+    assert search_tool_metadata([one_substring, two_substrings, token], "mail address", 5) == [
+        token,
+        two_substrings,
+        one_substring,
+    ]
 
 
 @pytest.mark.parametrize(
     ("description", "query"),
-    [("Погода на неделю", "погода"), ("查看日历事件", "日历")],
-    ids=["cyrillic-word", "cjk-substring"],
+    [("Погода на неделю", "погода"), ("查看日历事件", "日历"), ("读取PDF文件", "PDF"), ("搜索GitHub仓库", "GitHub")],
+    ids=["cyrillic-word", "cjk-substring", "mixed-pdf", "mixed-github"],
 )
-def test_search_tool_metadata_matches_non_latin_descriptions(description: str, query: str) -> None:
-    """Terms in non-Latin prose work even without spaces between words."""
+def test_search_tool_metadata_matches_multilingual_descriptions(description: str, query: str) -> None:
+    """Terms in multilingual prose work even without spaces between words or scripts."""
     matching = {"toolkit": "matching", "description": description}
     unrelated = {"toolkit": "calculator", "description": "Do arithmetic"}
 
