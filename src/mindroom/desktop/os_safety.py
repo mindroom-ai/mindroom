@@ -9,6 +9,7 @@ import re
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from mindroom.logging_config import get_logger
@@ -40,6 +41,15 @@ _SECURITY_CHECK_UNAVAILABLE = "<unverified>"
 SCREEN_LOCKED_ERROR = "Screen is locked. Unlock the Mac before running desktop GUI actions."
 USER_INTERRUPTED_ERROR = "Control interrupted by user pressing Esc — re-observe before asking to resume"
 MINDROOM_SYNTHETIC_EVENT_USER_DATA = 0x4D524454  # ASCII "MRDT" tag stamped on MindRoom synthetic CGEvents.
+
+
+class UserInterruptedError(RuntimeError):
+    """Raised when physical Esc interrupts an in-flight desktop input action."""
+
+    def __init__(self, *, input_sent: bool = False) -> None:
+        super().__init__(USER_INTERRUPTED_ERROR)
+        self.input_sent = input_sent
+
 
 _IOKIT_PATH = "/System/Library/Frameworks/IOKit.framework/IOKit"
 _CF_PATH = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
@@ -122,7 +132,7 @@ def protected_security_app_error(bundle_id: str, *, via_primary_screen: bool = F
 
 
 def _resolve_owner_bundle_id(
-    info: dict[object, Any],
+    info: Mapping[object, Any],
     pid_key: object,
     name_key: object,
     pid_to_bundle: dict[int, str],
@@ -143,13 +153,13 @@ def _resolve_owner_bundle_id(
     return _PROTECTED_WINDOW_OWNER_NAMES.get(owner_name.strip().lower()) if isinstance(owner_name, str) else None
 
 
-def _is_visible_window(info: dict[object, Any], alpha_key: object, bounds_key: object) -> bool:
+def _is_visible_window(info: Mapping[object, Any], alpha_key: object, bounds_key: object) -> bool:
     alpha = info.get(alpha_key, 1.0)
     if isinstance(alpha, (int, float)) and float(alpha) <= 0.0:
         return False
     bounds = info.get(bounds_key)
     return not (
-        isinstance(bounds, dict) and (float(bounds.get("Width", 1)) <= 0 or float(bounds.get("Height", 1)) <= 0)
+        isinstance(bounds, Mapping) and (float(bounds.get("Width", 1)) <= 0 or float(bounds.get("Height", 1)) <= 0)
     )
 
 
@@ -461,29 +471,32 @@ class EscapeInterruptMonitor:
         generation: int | None = None,
     ) -> object:
         """Process one tapped event: re-enable disabled taps and fire debounced Esc callbacks, returning event."""
-        disabled = (
-            int(getattr(quartz, "kCGEventTapDisabledByTimeout", 0xFFFFFFFE)),
-            int(getattr(quartz, "kCGEventTapDisabledByUserInput", 0xFFFFFFFF)),
-        )
-        if event_type in disabled:
-            with self._lock:
-                is_current = self._active and (generation is None or self._generation == generation)
-                active_tap = (tap if tap is not None else self._tap) if is_current else None
-            if active_tap is not None:
-                quartz.CGEventTapEnable(active_tap, True)
-            return event
-        if is_physical_escape_event(quartz, event_type, event):
-            with self._lock:
-                now = self._monotonic_clock()
-                is_current = self._active and (generation is None or self._generation == generation)
-                should_fire = is_current and now - self._last_trigger >= self._debounce_seconds
+        try:
+            disabled = (
+                int(getattr(quartz, "kCGEventTapDisabledByTimeout", 0xFFFFFFFE)),
+                int(getattr(quartz, "kCGEventTapDisabledByUserInput", 0xFFFFFFFF)),
+            )
+            if event_type in disabled:
+                with self._lock:
+                    is_current = self._active and (generation is None or self._generation == generation)
+                    active_tap = (tap if tap is not None else self._tap) if is_current else None
+                if active_tap is not None:
+                    quartz.CGEventTapEnable(active_tap, True)
+                return event
+            if is_physical_escape_event(quartz, event_type, event):
+                with self._lock:
+                    now = self._monotonic_clock()
+                    is_current = self._active and (generation is None or self._generation == generation)
+                    should_fire = is_current and now - self._last_trigger >= self._debounce_seconds
+                    if should_fire:
+                        self._last_trigger = now
                 if should_fire:
-                    self._last_trigger = now
-            if should_fire:
-                try:
-                    self._on_escape()
-                except Exception:
-                    logger.exception("desktop_escape_interrupt_callback_failed")
+                    try:
+                        self._on_escape()
+                    except Exception:
+                        logger.exception("desktop_escape_interrupt_callback_failed")
+        except Exception:
+            logger.exception("desktop_escape_event_handler_failed")
         return event
 
     def _run_tap_loop(self, generation: int, ready: threading.Event) -> None:
@@ -543,6 +556,7 @@ __all__ = [
     "USER_INTERRUPTED_ERROR",
     "DisplaySleepAssertion",
     "EscapeInterruptMonitor",
+    "UserInterruptedError",
     "find_visible_protected_security_app",
     "is_macos_screen_locked",
     "is_physical_escape_event",

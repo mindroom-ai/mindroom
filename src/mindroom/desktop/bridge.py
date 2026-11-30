@@ -51,6 +51,7 @@ from mindroom.desktop.os_safety import (
     USER_INTERRUPTED_ERROR,
     DisplaySleepAssertion,
     EscapeInterruptMonitor,
+    UserInterruptedError,
     is_protected_system_app,
     per_app_guidance_hint,
     protected_security_app_error,
@@ -1062,6 +1063,8 @@ class DesktopBridge:
         command = prepared.command
         try:
             return await self._execute(prepared, controller_key)
+        except UserInterruptedError as exc:
+            return self._interrupted_execution_response(command, exc)
         except (AccessibilityActionOutcomeUnknownError, PlaywrightActionOutcomeUnknownError) as exc:
             if isinstance(exc, AccessibilityError):
                 self._invalidate_app_diff_bases_for_command(command)
@@ -1666,7 +1669,10 @@ class DesktopBridge:
                         app_id=app_id,
                         state_id=state_id,
                         allow_window_fallback=prepared.allow_window_fallback,
+                        is_interrupted=self._user_interrupted_event.is_set,
                     )
+            except UserInterruptedError as exc:
+                return self._interrupted_execution_response(command, exc, app_id=app_id)
             finally:
                 self._observations.invalidate_fingerprints(app_id)
         if self.user_interrupted:
@@ -1782,59 +1788,20 @@ class DesktopBridge:
                         error=pre_error,
                         pinned_window_id=follow_up_pinned_window_id,
                     )
-                try:
-                    await execute_batch_step(
-                        provider,
-                        command,
-                        app_id=app_id,
-                        step_action=step.action,
-                        step_parameters=step.parameters,
-                        state_id=step.state_id,
-                        allow_window_fallback=step.allow_window_fallback,
-                        prior_mutated=step.window_id in mutated_window_ids,
-                        sleep=self.sleep,
-                    )
-                except AccessibilityActionOutcomeUnknownError as exc:
-                    self._observations.invalidate_diff_bases(app_id)
-                    return self._unknown_control_response(
-                        command,
-                        reason=str(exc),
-                        completed_steps=completed_steps,
-                        total_steps=total_steps,
-                        failed_step={"index": index, "action": step.action},
-                    )
-                except (AccessibilityError, DesktopProviderError, DesktopProtocolError) as exc:
-                    if isinstance(exc, AccessibilityError):
-                        self._observations.invalidate_diff_bases(app_id)
-                    return self._batch_safe_failure(
-                        command,
-                        app_id=app_id,
-                        completed_steps=completed_steps,
-                        had_side_effect=had_side_effect,
-                        total_steps=total_steps,
-                        failed_index=index,
-                        failed_action=step.action,
-                        error=str(exc),
-                        pinned_window_id=follow_up_pinned_window_id,
-                    )
-                except Exception:
-                    self._observations.invalidate_diff_bases(app_id)
-                    logger.exception(
-                        "desktop_command_execution_failed",
-                        request_id=command.request_id,
-                        action=command.action,
-                        step_index=index,
-                        step_action=step.action,
-                    )
-                    return self._unknown_control_response(
-                        command,
-                        completed_steps=completed_steps,
-                        total_steps=total_steps,
-                        failed_step={"index": index, "action": step.action},
-                    )
-                finally:
-                    if step.action != "wait":
-                        self._observations.invalidate_fingerprints(app_id)
+                step_failure = await self._run_batch_step(
+                    provider,
+                    command,
+                    app_id=app_id,
+                    step=step,
+                    index=index,
+                    completed_steps=completed_steps,
+                    had_side_effect=had_side_effect,
+                    total_steps=total_steps,
+                    prior_mutated=step.window_id in mutated_window_ids,
+                    pinned_window_id=follow_up_pinned_window_id,
+                )
+                if step_failure is not None:
+                    return step_failure
                 completed_steps = index + 1
                 if step.action != "wait":
                     had_side_effect = True
@@ -1861,6 +1828,103 @@ class DesktopBridge:
             follow_up_app=app_id,
             pinned_window_id=follow_up_pinned_window_id,
             previous_fingerprint=previous_fingerprint,
+        )
+
+    async def _run_batch_step(
+        self,
+        provider: DesktopProvider,
+        command: DesktopCommand,
+        *,
+        app_id: str,
+        step: ResolvedBatchStep,
+        index: int,
+        completed_steps: int,
+        had_side_effect: bool,
+        total_steps: int,
+        prior_mutated: bool,
+        pinned_window_id: int | None,
+    ) -> _Execution | DesktopResponse | None:
+        try:
+            await execute_batch_step(
+                provider,
+                command,
+                app_id=app_id,
+                step_action=step.action,
+                step_parameters=step.parameters,
+                state_id=step.state_id,
+                allow_window_fallback=step.allow_window_fallback,
+                prior_mutated=prior_mutated,
+                sleep=self.sleep,
+                is_interrupted=self._user_interrupted_event.is_set,
+            )
+        except UserInterruptedError as exc:
+            action_outcome = "unknown" if exc.input_sent else ("partial" if had_side_effect else "not_sent")
+            return self._batch_interrupted_response(
+                command,
+                app_id=app_id,
+                completed_steps=completed_steps,
+                total_steps=total_steps,
+                action_outcome=action_outcome,
+            )
+        except AccessibilityActionOutcomeUnknownError as exc:
+            self._observations.invalidate_diff_bases(app_id)
+            return self._unknown_control_response(
+                command,
+                reason=str(exc),
+                completed_steps=completed_steps,
+                total_steps=total_steps,
+                failed_step={"index": index, "action": step.action},
+            )
+        except (AccessibilityError, DesktopProviderError, DesktopProtocolError) as exc:
+            if isinstance(exc, AccessibilityError):
+                self._observations.invalidate_diff_bases(app_id)
+            return self._batch_safe_failure(
+                command,
+                app_id=app_id,
+                completed_steps=completed_steps,
+                had_side_effect=had_side_effect,
+                total_steps=total_steps,
+                failed_index=index,
+                failed_action=step.action,
+                error=str(exc),
+                pinned_window_id=pinned_window_id,
+            )
+        except Exception:
+            self._observations.invalidate_diff_bases(app_id)
+            logger.exception(
+                "desktop_command_execution_failed",
+                request_id=command.request_id,
+                action=command.action,
+                step_index=index,
+                step_action=step.action,
+            )
+            return self._unknown_control_response(
+                command,
+                completed_steps=completed_steps,
+                total_steps=total_steps,
+                failed_step={"index": index, "action": step.action},
+            )
+        finally:
+            if step.action != "wait":
+                self._observations.invalidate_fingerprints(app_id)
+        return None
+
+    def _interrupted_execution_response(
+        self,
+        command: DesktopCommand,
+        exc: UserInterruptedError,
+        *,
+        app_id: str | None = None,
+    ) -> DesktopResponse:
+        if not exc.input_sent:
+            return self._user_interrupted_response(command)
+        if app_id is not None:
+            self._observations.invalidate_diff_bases(app_id)
+        else:
+            self._invalidate_app_diff_bases_for_command(command)
+        return self._user_interrupted_response(
+            command,
+            extra={"action": command.action, "action_outcome": "unknown"},
         )
 
     def _batch_step_precheck_error(

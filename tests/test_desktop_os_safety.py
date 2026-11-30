@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import threading
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -14,16 +15,19 @@ from PIL import Image
 
 from mindroom.desktop.accessibility import (
     PRIMARY_SCREEN_APP_ID,
+    AccessibilityCapture,
     AccessibilityElement,
     AccessibilityError,
     AccessibilityState,
     DesktopApp,
     DesktopRect,
     DesktopWindowInfo,
+    KeyboardTarget,
     ScreenshotOnlyAccessibilityBackend,
     app_targetable,
 )
 from mindroom.desktop.bridge import DesktopBridge, DesktopBridgePolicy
+from mindroom.desktop.displays import DisplayGeometry
 from mindroom.desktop.os_safety import (
     MINDROOM_SYNTHETIC_EVENT_USER_DATA,
     PROTECTED_SECURITY_APP_IDS,
@@ -228,6 +232,56 @@ def test_find_visible_protected_security_app_checks_frontmost_windows_and_fail_c
     failed = find_visible_protected_security_app(appkit_loader=_boom, quartz_loader=lambda: _fake_window_quartz([]))
     assert failed is not None
     assert "could not verify" in protected_security_app_error(failed, via_primary_screen=True)
+
+
+def test_find_visible_protected_security_app_handles_non_dict_mapping_bounds() -> None:
+    """PyObjC NSDictionary-like Mapping bounds with zero width/height are filtered out as invisible windows."""
+
+    class _NSDictionaryLike(Mapping[object, object]):
+        def __init__(self, data: dict[object, object]) -> None:
+            self._data = data
+
+        def __getitem__(self, key: object) -> object:
+            return self._data[key]
+
+        def __iter__(self) -> Iterator[object]:
+            return iter(self._data)
+
+        def __len__(self) -> int:
+            return len(self._data)
+
+    appkit = _fake_appkit(
+        frontmost=_fake_app("com.apple.TextEdit", 200),
+        running=[_fake_app("com.apple.Passwords", 505)],
+    )
+    zero_width_bounds = _NSDictionaryLike({"Width": 0, "Height": 400})
+    zero_height_bounds = _NSDictionaryLike({"Width": 400, "Height": 0})
+    assert not isinstance(zero_width_bounds, dict)
+    assert isinstance(zero_width_bounds, Mapping)
+
+    hidden_windows = [
+        _NSDictionaryLike({"kCGWindowOwnerPID": 505, "kCGWindowAlpha": 1.0, "kCGWindowBounds": zero_width_bounds}),
+        _NSDictionaryLike({"kCGWindowOwnerPID": 505, "kCGWindowAlpha": 1.0, "kCGWindowBounds": zero_height_bounds}),
+    ]
+    assert (
+        find_visible_protected_security_app(
+            appkit_loader=lambda: appkit,
+            quartz_loader=lambda: _fake_window_quartz(hidden_windows),  # type: ignore[arg-type]
+        )
+        is None
+    )
+
+    visible_bounds = _NSDictionaryLike({"Width": 420, "Height": 300})
+    visible_windows = [
+        _NSDictionaryLike({"kCGWindowOwnerPID": 505, "kCGWindowAlpha": 1.0, "kCGWindowBounds": visible_bounds}),
+    ]
+    assert (
+        find_visible_protected_security_app(
+            appkit_loader=lambda: appkit,
+            quartz_loader=lambda: _fake_window_quartz(visible_windows),  # type: ignore[arg-type]
+        )
+        == "com.apple.Passwords"
+    )
 
 
 @pytest.mark.asyncio
@@ -1133,6 +1187,434 @@ async def test_bridge_escape_kill_switch_aborts_in_flight_batch_and_resumes_afte
     assert bridge.local_status()["escape_kill_switch_armed"] is False
     bridge.close()
     assert monitor_events[-1] == "stop:True"
+
+
+def test_escape_interrupt_monitor_callback_never_swallows_event_on_exception() -> None:
+    """Unexpected exceptions in the CGEventTap callback still return the event untouched."""
+    quartz, state = _fake_escape_quartz(tap_available=True)
+
+    def _boom_field(_event: object, _field: int) -> int:
+        msg = "quartz field read error"
+        raise RuntimeError(msg)
+
+    def _boom_enable(_tap: object, _enabled: bool) -> None:
+        msg = "quartz tap enable error"
+        raise RuntimeError(msg)
+
+    quartz.CGEventGetIntegerValueField = _boom_field
+    monitor = EscapeInterruptMonitor(lambda: None, quartz_loader=lambda: quartz)
+    assert monitor.start() is True
+    cb = state["callbacks"][0]  # type: ignore[index]
+    assert callable(cb)
+
+    sentinel_key = object()
+    assert cb(None, quartz.kCGEventKeyDown, sentinel_key, None) is sentinel_key
+
+    quartz.CGEventTapEnable = _boom_enable
+    sentinel_timeout = object()
+    assert cb(None, quartz.kCGEventTapDisabledByTimeout, sentinel_timeout, None) is sentinel_timeout
+    monitor.stop(wait=True)
+
+
+def _make_macos_chunked_input_bridge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[DesktopBridge, list[object]]:
+    """Build a DesktopBridge backed by a real PyAutoGuiDesktopProvider on simulated macOS."""
+    captured_callback: list[object] = []
+
+    class _FakeMonitor(EscapeInterruptMonitor):
+        def start(self) -> bool:
+            return True
+
+        def stop(self, *, wait: bool = False) -> None:
+            del wait
+
+    class _FakeMacAccessibility:
+        def __init__(self) -> None:
+            self.all_apps = False
+            self._count = 0
+
+        def availability(self) -> dict[str, object]:
+            return {"available": True, "backend": "fake-macos"}
+
+        def get_app_state(self, app_id: str, **_kwargs: object) -> AccessibilityState:
+            self._count += 1
+            return replace(
+                STATE,
+                app_id=app_id,
+                state_id=f"state-{self._count}",
+                window_id=None if app_id == PRIMARY_SCREEN_APP_ID else 77,
+            )
+
+        def prepare_keyboard(
+            self,
+            app_id: str,
+            _state_id: str,
+            *,
+            allow_window_fallback: bool = False,
+        ) -> KeyboardTarget:
+            del allow_window_fallback
+            if app_id == PRIMARY_SCREEN_APP_ID:
+                return KeyboardTarget(guard=lambda: None, process_id=None, window_id=None, window=None)
+            return KeyboardTarget(guard=lambda: None, process_id=42, window_id=77, window=WINDOW)
+
+        def prepare_fallback(
+            self,
+            app_id: str,
+            _state_id: str,
+            *,
+            allow_window_fallback: bool = False,
+        ) -> AccessibilityCapture:
+            del allow_window_fallback
+            if app_id == PRIMARY_SCREEN_APP_ID:
+                return AccessibilityCapture(
+                    replace(STATE, app_id=app_id, window_id=None),
+                    process_id=None,
+                    window_id=None,
+                )
+            return AccessibilityCapture(replace(STATE, app_id=app_id, window_id=77), process_id=42, window_id=77)
+
+    fake_pyautogui = SimpleNamespace(
+        FAILSAFE=True,
+        PAUSE=0.0,
+        size=lambda: SimpleNamespace(width=1920, height=1080),
+        position=lambda: SimpleNamespace(x=0, y=0),
+        screenshot=lambda: Image.new("RGB", (1920, 1080), color="white"),
+    )
+    monkeypatch.setitem(sys.modules, "pyautogui", fake_pyautogui)
+    monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "darwin")
+    monkeypatch.setattr("mindroom.desktop.os_safety.find_visible_protected_security_app", lambda: None)
+    monkeypatch.setattr(
+        "mindroom.desktop.provider._macos_window_id",
+        lambda _pid, _region, *, expected_window_id=None: 77 if expected_window_id is None else expected_window_id,
+    )
+    monkeypatch.setattr("mindroom.desktop.macos_input.time.sleep", lambda _delay: None)
+    monkeypatch.setattr("mindroom.desktop.macos_input.macos_skylight.activate_without_raise", lambda *_args: True)
+    monkeypatch.setattr("mindroom.desktop.macos_input.macos_skylight.post_to_pid", lambda *_args, **_kw: False)
+    monkeypatch.setattr("mindroom.desktop.macos_input.macos_skylight.set_integer_field", lambda *_args: False)
+    monkeypatch.setattr("mindroom.desktop.macos_input.macos_skylight.set_window_location", lambda *_args: True)
+    monkeypatch.setattr("mindroom.desktop.macos_input.macos_skylight.window_location_is_window_local", lambda: False)
+
+    provider = PyAutoGuiDesktopProvider(
+        allowed_app_ids=frozenset({APP_ID}),
+        accessibility_backend=_FakeMacAccessibility(),  # type: ignore[arg-type]
+    )
+    provider._display_geometry = lambda: (DisplayGeometry("primary", DesktopRect(0, 0, 1920, 1080), 1920, 1080),)
+    bridge = DesktopBridge(
+        client=object(),
+        provider=provider,
+        policy=DesktopBridgePolicy(
+            controller=_CONTROLLER,
+            allowed_requester_ids=frozenset({"@alice:example.org"}),
+            allowed_agent_names=frozenset({"computer"}),
+            allowed_app_ids=frozenset({APP_ID}),
+        ),
+        clock=lambda: NOW_SECONDS,
+        escape_monitor_factory=lambda cb: (captured_callback.append(cb), _FakeMonitor(cb))[1],
+    )
+    bridge.grant_local_control(computer=True)
+    return bridge, captured_callback
+
+
+@pytest.mark.asyncio
+async def test_bridge_escape_aborts_in_flight_multichunk_type_text_before_next_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Physical Esc after chunk 1 of multi-chunk type_text stops remaining chunks on both background and Unicode paths."""
+    transport = _stub_bridge_transport(monkeypatch)
+    bridge, captured_callback = _make_macos_chunked_input_bridge(monkeypatch)
+    pid_posted: list[dict[str, object]] = []
+    hid_posted: list[dict[str, object]] = []
+
+    def _fire_escape() -> None:
+        cb = captured_callback[0]
+        assert callable(cb)
+        cb()
+
+    def _post_to_pid(_pid: int, event: dict[str, object]) -> None:
+        pid_posted.append(event)
+        # Fire physical Esc right after chunk 1's key-up completes.
+        if event.get("down") is False and len(pid_posted) == 2:
+            _fire_escape()
+
+    def _post_hid(_tap: object, event: dict[str, object]) -> None:
+        hid_posted.append(event)
+        if event.get("down") is False and len(hid_posted) == 2:
+            _fire_escape()
+
+    quartz = SimpleNamespace(
+        CGEventCreateKeyboardEvent=lambda _src, code, down: {"code": code, "down": down},
+        CGEventSetFlags=lambda _event, _flags: None,
+        CGEventSetIntegerValueField=lambda *_args: None,
+        CGEventKeyboardSetUnicodeString=lambda event, _length, text: event.update(text=text),
+        CGEventPostToPid=_post_to_pid,
+        CGEventPost=_post_hid,
+        kCGHIDEventTap=0,
+    )
+    monkeypatch.setitem(sys.modules, "Quartz", quartz)
+
+    # 1. Background PID-routed multi-chunk type_text (16-char chunks; 48 chars = 3 chunks).
+    await _handle(
+        bridge,
+        _event(
+            _command("get_app_state", request_id="t1", sequence=1, parameters={"app": APP_ID, "observation": "tree"}),
+        ),
+    )
+    app_state_id = _response(transport).result["state"]["state_id"]
+
+    transport.reset_mock()
+    await _handle(
+        bridge,
+        _event(
+            _command(
+                "type_text",
+                request_id="t2",
+                sequence=2,
+                parameters={"app": APP_ID, "state_id": app_state_id, "text": "A" * 16 + "B" * 16 + "C" * 16},
+            ),
+        ),
+    )
+    resp = _response(transport)
+    assert [ev["text"] for ev in pid_posted] == ["A" * 16, "A" * 16]
+    assert resp.ok is False
+    assert resp.error == USER_INTERRUPTED_ERROR
+    assert resp.result["interrupted_by_user"] is True
+    assert resp.result["requires_requery"] is True
+    assert resp.result["action_outcome"] == "unknown"
+    assert bridge.user_interrupted is True
+
+    # 2. Re-observe primary-screen (clears user_interrupted) and test _type_macos_unicode (20-char chunks; 50 chars = 3 chunks).
+    transport.reset_mock()
+    await _handle(
+        bridge,
+        _event(
+            _command(
+                "get_app_state",
+                request_id="t3",
+                sequence=3,
+                parameters={"app": PRIMARY_SCREEN_APP_ID, "observation": "tree"},
+            ),
+        ),
+    )
+    ps_state_id = _response(transport).result["state"]["state_id"]
+    assert bridge.user_interrupted is False
+
+    transport.reset_mock()
+    await _handle(
+        bridge,
+        _event(
+            _command(
+                "type_text",
+                request_id="t4",
+                sequence=4,
+                parameters={
+                    "app": PRIMARY_SCREEN_APP_ID,
+                    "state_id": ps_state_id,
+                    "text": "X" * 20 + "Y" * 20 + "Z" * 10,
+                },
+            ),
+        ),
+    )
+    ps_resp = _response(transport)
+    assert [ev["text"] for ev in hid_posted] == ["X" * 20, "X" * 20]
+    assert ps_resp.ok is False
+    assert ps_resp.error == USER_INTERRUPTED_ERROR
+    assert ps_resp.result["interrupted_by_user"] is True
+    assert ps_resp.result["requires_requery"] is True
+    assert ps_resp.result["action_outcome"] == "unknown"
+
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_bridge_escape_aborts_in_flight_batch_multichunk_type_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Physical Esc after chunk 1 of a batch type_text stops remaining chunks and subsequent batch steps."""
+    transport = _stub_bridge_transport(monkeypatch)
+    bridge, captured_callback = _make_macos_chunked_input_bridge(monkeypatch)
+    pid_posted: list[dict[str, object]] = []
+
+    def _post_to_pid(_pid: int, event: dict[str, object]) -> None:
+        pid_posted.append(event)
+        if event.get("down") is False and len(pid_posted) == 2:
+            cb = captured_callback[0]
+            assert callable(cb)
+            cb()
+
+    quartz = SimpleNamespace(
+        CGEventCreateKeyboardEvent=lambda _src, code, down: {"code": code, "down": down},
+        CGEventSetFlags=lambda _event, _flags: None,
+        CGEventSetIntegerValueField=lambda *_args: None,
+        CGEventKeyboardSetUnicodeString=lambda event, _length, text: event.update(text=text),
+        CGEventPostToPid=_post_to_pid,
+    )
+    monkeypatch.setitem(sys.modules, "Quartz", quartz)
+
+    await _handle(
+        bridge,
+        _event(
+            _command("get_app_state", request_id="b1", sequence=1, parameters={"app": APP_ID, "observation": "tree"}),
+        ),
+    )
+    batch_state_id = _response(transport).result["state"]["state_id"]
+
+    transport.reset_mock()
+    await _handle(
+        bridge,
+        _event(
+            _command(
+                "batch",
+                request_id="b2",
+                sequence=2,
+                parameters={
+                    "app": APP_ID,
+                    "state_id": batch_state_id,
+                    "steps": [
+                        {"action": "type_text", "text": "M" * 16 + "N" * 16},
+                        {"action": "type_text", "text": "P" * 16},
+                    ],
+                },
+            ),
+        ),
+    )
+    batch_resp = _response(transport)
+    assert [ev["text"] for ev in pid_posted] == ["M" * 16, "M" * 16]
+    assert batch_resp.ok is False
+    assert batch_resp.error == USER_INTERRUPTED_ERROR
+    assert batch_resp.result["interrupted_by_user"] is True
+    assert batch_resp.result["requires_requery"] is True
+    assert batch_resp.result["action_outcome"] == "unknown"
+    assert batch_resp.result["completed_steps"] == 0
+    assert batch_resp.result["total_steps"] == 2
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_bridge_escape_aborts_in_flight_drag_and_releases_mouse_button(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Physical Esc mid-drag stops remaining drag steps immediately, releases MouseUp cleanly, and reports unknown outcome."""
+    transport = _stub_bridge_transport(monkeypatch)
+    bridge, captured_callback = _make_macos_chunked_input_bridge(monkeypatch)
+    pid_mouse_kinds: list[int] = []
+    hid_mouse_kinds: list[int] = []
+
+    def _fire_escape() -> None:
+        cb = captured_callback[0]
+        assert callable(cb)
+        cb()
+
+    def _post_to_pid(_pid: int, event: dict[str, object]) -> None:
+        kind = int(event["kind"])  # type: ignore[arg-type]
+        pid_mouse_kinds.append(kind)
+        if kind == 6 and pid_mouse_kinds.count(6) == 1:  # First kCGEventLeftMouseDragged
+            _fire_escape()
+
+    def _post_hid(_tap: object, event: dict[str, object]) -> None:
+        kind = int(event["kind"])  # type: ignore[arg-type]
+        hid_mouse_kinds.append(kind)
+        if kind == 6 and hid_mouse_kinds.count(6) == 1:  # First kCGEventLeftMouseDragged
+            _fire_escape()
+
+    quartz = SimpleNamespace(
+        kCGEventLeftMouseDown=1,
+        kCGEventLeftMouseUp=2,
+        kCGEventMouseMoved=5,
+        kCGEventLeftMouseDragged=6,
+        kCGMouseButtonLeft=0,
+        kCGMouseEventClickState=1,
+        kCGHIDEventTap=0,
+        CGEventCreateMouseEvent=lambda _src, kind, point, button: {"kind": kind, "point": point, "button": button},
+        CGEventSetIntegerValueField=lambda *_args: None,
+        CGEventSetFlags=lambda *_args: None,
+        CGEventPostToPid=_post_to_pid,
+        CGEventPost=_post_hid,
+    )
+    monkeypatch.setitem(sys.modules, "Quartz", quartz)
+
+    # 1. Background PID-routed drag aborts after step 1 (out of 20) and releases MouseUp.
+    await _handle(
+        bridge,
+        _event(
+            _command("get_app_state", request_id="d1", sequence=1, parameters={"app": APP_ID, "observation": "tree"}),
+        ),
+    )
+    app_state_id = _response(transport).result["state"]["state_id"]
+
+    transport.reset_mock()
+    await _handle(
+        bridge,
+        _event(
+            _command(
+                "drag",
+                request_id="d2",
+                sequence=2,
+                parameters={
+                    "app": APP_ID,
+                    "state_id": app_state_id,
+                    "start_x": 100,
+                    "start_y": 100,
+                    "end_x": 900,
+                    "end_y": 900,
+                    "duration_ms": 200,
+                },
+            ),
+        ),
+    )
+    drag_resp = _response(transport)
+    assert pid_mouse_kinds.count(6) == 1  # Only 1 of 20 drag steps sent.
+    assert pid_mouse_kinds[-1] == 2  # LeftMouseUp released cleanly in finally.
+    assert drag_resp.ok is False
+    assert drag_resp.error == USER_INTERRUPTED_ERROR
+    assert drag_resp.result["interrupted_by_user"] is True
+    assert drag_resp.result["requires_requery"] is True
+    assert drag_resp.result["action_outcome"] == "unknown"
+
+    # 2. Primary-screen global HID drag also aborts after step 1 and releases MouseUp.
+    transport.reset_mock()
+    await _handle(
+        bridge,
+        _event(
+            _command(
+                "get_app_state",
+                request_id="d3",
+                sequence=3,
+                parameters={"app": PRIMARY_SCREEN_APP_ID, "observation": "tree"},
+            ),
+        ),
+    )
+    ps_state_id = _response(transport).result["state"]["state_id"]
+
+    transport.reset_mock()
+    await _handle(
+        bridge,
+        _event(
+            _command(
+                "drag",
+                request_id="d4",
+                sequence=4,
+                parameters={
+                    "app": PRIMARY_SCREEN_APP_ID,
+                    "state_id": ps_state_id,
+                    "start_x": 100,
+                    "start_y": 100,
+                    "end_x": 900,
+                    "end_y": 900,
+                    "duration_ms": 200,
+                },
+            ),
+        ),
+    )
+    ps_drag_resp = _response(transport)
+    assert hid_mouse_kinds.count(6) == 1
+    assert hid_mouse_kinds[-1] == 2
+    assert ps_drag_resp.ok is False
+    assert ps_drag_resp.error == USER_INTERRUPTED_ERROR
+    assert ps_drag_resp.result["interrupted_by_user"] is True
+    assert ps_drag_resp.result["requires_requery"] is True
+    assert ps_drag_resp.result["action_outcome"] == "unknown"
+    bridge.close()
 
 
 # ---------------------------------------------------------------------------

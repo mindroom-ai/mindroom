@@ -91,6 +91,7 @@ async def execute_fallback_control(
     app_id: str,
     state_id: str,
     allow_window_fallback: bool = False,
+    is_interrupted: Callable[[], bool] | None = None,
 ) -> None:
     """Run one pointer, text, scroll, or key-chord input against the observed app state."""
     parameters = command.parameters
@@ -143,6 +144,7 @@ async def execute_fallback_control(
             end_x=required_int_parameter(parameters, "end_x"),
             end_y=required_int_parameter(parameters, "end_y"),
             duration_ms=required_int_parameter({"duration_ms": 500, **parameters}, "duration_ms"),
+            is_interrupted=is_interrupted,
             **fallback_kwargs,
         )
     elif command.action == "type_text":
@@ -155,6 +157,7 @@ async def execute_fallback_control(
                 state_id=state_id,
                 text=text,
                 element_index=required_int_parameter(parameters, "element_index"),
+                is_interrupted=is_interrupted,
             )
         else:
             await asyncio.to_thread(
@@ -162,6 +165,7 @@ async def execute_fallback_control(
                 app_id=app_id,
                 state_id=state_id,
                 text=text,
+                is_interrupted=is_interrupted,
                 **fallback_kwargs,
             )
     elif command.action == "scroll":
@@ -214,6 +218,7 @@ async def execute_batch_step(
     allow_window_fallback: bool = False,
     prior_mutated: bool = False,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    is_interrupted: Callable[[], bool] | None = None,
 ) -> None:
     """Run one pre-validated batch step: semantic action, fallback input, or bounded wait."""
     if step_action == "wait":
@@ -238,6 +243,7 @@ async def execute_batch_step(
         app_id=app_id,
         state_id=state_id,
         allow_window_fallback=effective_window_fallback,
+        is_interrupted=is_interrupted,
     )
 
 

@@ -26,7 +26,7 @@ from mindroom.desktop.accessibility import (
 from mindroom.desktop.displays import DisplayGeometry, DisplayMappingError, display_for_region, macos_displays
 from mindroom.desktop.input import DESKTOP_SCROLL_DIRECTIONS, normalize_key_chord
 from mindroom.desktop.native_config import MAX_JPEG_QUALITY, MIN_JPEG_QUALITY
-from mindroom.desktop.os_safety import protected_security_app_error, tag_macos_synthetic_event
+from mindroom.desktop.os_safety import UserInterruptedError, protected_security_app_error, tag_macos_synthetic_event
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -218,6 +218,7 @@ class DesktopProvider(Protocol):
         end_y: int,
         duration_ms: int = 500,
         allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Drag within one observed window and release even if movement fails."""
         ...
@@ -230,6 +231,7 @@ class DesktopProvider(Protocol):
         text: str,
         element_index: int | None = None,
         allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Type bounded text after revalidating and focusing the app."""
         ...
@@ -529,6 +531,7 @@ class PyAutoGuiDesktopProvider:
         text: str,
         element_index: int | None = None,
         allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Type bounded text into a validated app or an exact focused text element."""
         if not text or len(text) > 2000:
@@ -541,6 +544,11 @@ class PyAutoGuiDesktopProvider:
                 "characters; send Enter or Tab with keypress."
             )
             raise DesktopProviderError(msg)
+        if element_index is not None and (type(element_index) is not int or element_index < 0):
+            msg = "element_index must be a nonnegative integer."
+            raise DesktopProviderError(msg)
+        if is_interrupted is not None and is_interrupted():
+            raise UserInterruptedError(input_sent=False)
         if element_index is None:
             target = self._accessibility.prepare_keyboard(
                 app_id,
@@ -548,10 +556,8 @@ class PyAutoGuiDesktopProvider:
                 allow_window_fallback=allow_window_fallback,
             )
         else:
-            if type(element_index) is not int or element_index < 0:
-                msg = "element_index must be a nonnegative integer."
-                raise DesktopProviderError(msg)
             target = self._accessibility.prepare_typing(app_id, state_id, element_index)
+        before_chunk = _interruptible_chunk_guard(target, is_interrupted)
         if sys.platform == "darwin":
             if isinstance(target, KeyboardTarget) and target.process_id is not None:
                 if target.window is None:
@@ -562,11 +568,11 @@ class PyAutoGuiDesktopProvider:
                     target.window,
                     expected_window_id=target.window_id,
                 )
-                macos_input.type_text_background(target.process_id, resolved_window_id, text, before_chunk=target)
+                macos_input.type_text_background(target.process_id, resolved_window_id, text, before_chunk=before_chunk)
             else:
-                _type_macos_unicode(text, before_chunk=target)
+                _type_macos_unicode(text, before_chunk=before_chunk)
         else:
-            target()
+            before_chunk()
             self._pyautogui.write(text, interval=0.01)
 
     def scroll(
@@ -716,11 +722,14 @@ class PyAutoGuiDesktopProvider:
         end_y: int,
         duration_ms: int = 500,
         allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Drag within one observed window and release even if movement fails."""
         if type(duration_ms) is not int or not 100 <= duration_ms <= 2000:
             msg = "duration_ms must be an integer between 100 and 2000."
             raise DesktopProviderError(msg)
+        if is_interrupted is not None and is_interrupted():
+            raise UserInterruptedError(input_sent=False)
         target = self._accessibility.prepare_fallback(
             app_id,
             state_id,
@@ -732,6 +741,8 @@ class PyAutoGuiDesktopProvider:
         if sys.platform == "darwin":
 
             def before_press() -> AccessibilityCapture:
+                if is_interrupted is not None and is_interrupted():
+                    raise UserInterruptedError(input_sent=True)
                 return self._accessibility.prepare_fallback(
                     app_id,
                     state_id,
@@ -755,6 +766,7 @@ class PyAutoGuiDesktopProvider:
                         target.process_id,
                         resolved_window_id,
                         target.state.window,
+                        is_interrupted=is_interrupted,
                     ),
                     before_press=before_press,
                 )
@@ -763,15 +775,22 @@ class PyAutoGuiDesktopProvider:
                     start,
                     end,
                     duration=duration_ms / 1000,
+                    check=_interruptible_pointer_check(is_interrupted),
                     before_press=before_press,
                 )
             return
+        if is_interrupted is not None and is_interrupted():
+            raise UserInterruptedError(input_sent=False)
         self._pyautogui.moveTo(*start)
+        if is_interrupted is not None and is_interrupted():
+            raise UserInterruptedError(input_sent=True)
         self._accessibility.prepare_fallback(
             app_id,
             state_id,
             allow_window_fallback=allow_window_fallback,
         )
+        if is_interrupted is not None and is_interrupted():
+            raise UserInterruptedError(input_sent=True)
         try:
             self._pyautogui.mouseDown(button="left")
             self._pyautogui.moveTo(*end, duration=duration_ms / 1000)
@@ -801,12 +820,16 @@ class PyAutoGuiDesktopProvider:
         process_id: int,
         window_id: int,
         window_rect: DesktopRect,
+        *,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> Callable[[tuple[int, int]], None]:
         """Verify the background target window still exists with the same PID/window_id/bounds, ignoring occlusion."""
         posted = False
 
         def check(_point: tuple[int, int]) -> None:
             nonlocal posted
+            if is_interrupted is not None and is_interrupted():
+                raise UserInterruptedError(input_sent=posted)
             try:
                 _macos_window_id(process_id, window_rect, expected_window_id=window_id)
             except DesktopProviderError as exc:
@@ -815,6 +838,8 @@ class PyAutoGuiDesktopProvider:
                     raise AccessibilityError(msg) from exc
                 msg = "The allowed application window changed; input stopped and its outcome may be partial."
                 raise AccessibilityActionOutcomeUnknownError(msg) from exc
+            if is_interrupted is not None and is_interrupted():
+                raise UserInterruptedError(input_sent=posted)
             posted = True
 
         return check
@@ -1055,6 +1080,42 @@ def _pillow_image_from_macos_capture(cg_image: object) -> PillowImage:
         raise DesktopProviderError(msg)
     with Image.open(io.BytesIO(bytes(content))) as image:
         return image.copy()
+
+
+def _interruptible_chunk_guard(
+    guard: Callable[[], None],
+    is_interrupted: Callable[[], bool] | None,
+) -> Callable[[], None]:
+    if is_interrupted is None:
+        return guard
+    chunks_started = 0
+
+    def checked() -> None:
+        nonlocal chunks_started
+        if is_interrupted():
+            raise UserInterruptedError(input_sent=chunks_started > 0)
+        guard()
+        if is_interrupted():
+            raise UserInterruptedError(input_sent=chunks_started > 0)
+        chunks_started += 1
+
+    return checked
+
+
+def _interruptible_pointer_check(
+    is_interrupted: Callable[[], bool] | None,
+) -> Callable[[tuple[int, int]], None] | None:
+    if is_interrupted is None:
+        return None
+    posted = False
+
+    def check(_point: tuple[int, int]) -> None:
+        nonlocal posted
+        if is_interrupted():
+            raise UserInterruptedError(input_sent=posted)
+        posted = True
+
+    return check
 
 
 def _type_macos_unicode(text: str, *, before_chunk: Callable[[], None]) -> None:
