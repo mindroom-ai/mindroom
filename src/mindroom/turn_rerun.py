@@ -15,13 +15,12 @@ from mindroom.reply_lifecycle import ReplyState
 from mindroom.reply_turn.request import ResponseRequest, requester_remains_authorized
 from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
 from mindroom.response_admission import ResponseAdmissionRefusedError
-from mindroom.response_sources import ResponseSources, Unclaimed
+from mindroom.response_sources import ResponseSources
 from mindroom.turn_store import SourcePreparation
 from mindroom.turns.facts import IngressFacts
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine, Sequence
-    from typing import Any
+    from collections.abc import Sequence
 
     import nio
 
@@ -39,19 +38,30 @@ _RERUN_PREFIX = "rerun:"
 async def _find_target(emitter: AgentBot, room_id: str, event_id: str) -> tuple[AgentBot | None, TurnRecord | None]:
     fleet = emitter.orchestrator.agent_bots
     for bot in (emitter, *(candidate for candidate in fleet.values() if candidate is not emitter)):
-        principal = bot.journal_principal()
-        record = await bot._turn_store.turn_record_for_response_event_id(event_id, principal_id=principal.principal_id)
-        if (
-            record is not None
-            and record.response_event_id == event_id
-            and record.conversation_target is not None
-            and record.conversation_target.room_id == room_id
-        ):
-            return bot, record
-        # A rerun has no original prompt of its own in the turn ledger; its reply still has a durable owner.
-        reply = await principal.replies.for_event(event_id)
-        if reply is not None and reply.room_id == room_id:
-            return bot, None
+        try:
+            principal = bot.journal_principal()
+            record = await bot._turn_store.turn_record_for_response_event_id(
+                event_id,
+                principal_id=principal.principal_id,
+            )
+            if (
+                record is not None
+                and record.response_event_id == event_id
+                and record.conversation_target is not None
+                and record.conversation_target.room_id == room_id
+            ):
+                return bot, record
+            # A rerun has no original prompt of its own in the turn ledger; its reply still has a durable owner.
+            reply = await principal.replies.for_event(event_id)
+            if reply is not None and reply.room_id == room_id:
+                return bot, None
+        except Exception:
+            logger.exception(
+                "reaction_turn_target_unavailable",
+                agent=bot.agent_name,
+                room_id=room_id,
+                target_event_id=event_id,
+            )
     return None, None
 
 
@@ -64,11 +74,7 @@ async def bind_turn_rerunner(
     """Bind the classified event's identities, not the mutable hook context fields."""
     room_id, target_id, trigger_id = room.room_id, event.reacts_to.strip(), event.event_id
     timestamp = event.server_timestamp
-    try:
-        bot, record = await _find_target(emitter, room_id, target_id)
-    except Exception:
-        logger.exception("reaction_turn_target_unavailable", room_id=room_id, target_event_id=target_id)
-        bot, record = None, None
+    bot, record = await _find_target(emitter, room_id, target_id)
 
     async def request(*, model_name: str | None = None) -> TurnRerunResult:
         config, paths = emitter.config, emitter.runtime_paths
@@ -209,7 +215,19 @@ async def _prepare_rerun(  # noqa: C901, PLR0911 - one status per refusal
         ),
         # A synthetic source belongs only to this reply. Neither the original sources nor the reaction journal
         # callback (possibly on another bot) may be claimed, edited, or settled by it.
-        sources=ResponseSources((rerun_id,), (rerun_id,)),
+        # Discovery links still let a redaction of an original source find and stop this reply.
+        sources=ResponseSources(
+            (rerun_id,),
+            (rerun_id,),
+            tuple(
+                dict.fromkeys(
+                    (
+                        *record.indexed_event_ids,
+                        *(revision_id for _, revision_id in (record.source_event_revisions or {}).values()),
+                    ),
+                ),
+            ),
+        ),
         # Retain source provenance for history redaction without letting this reply claim those sources.
         matrix_run_metadata=store.build_run_metadata(record),
         prompt_source_event_ids=record.indexed_event_ids,
@@ -237,7 +255,8 @@ async def _schedule_rerun(
     if isinstance(request, TurnRerunResult):
         return request
     rerun_id = request.turn_id
-    admitted = await bot.journal_principal().admit(
+    principal = bot.journal_principal()
+    admitted = await principal.admit(
         InboundEvent(
             event_id=rerun_id,
             room_id=request.room_id,
@@ -254,55 +273,31 @@ async def _schedule_rerun(
     if admitted is not AdmissionResult.ADMITTED:
         return TurnRerunResult("unavailable")
     bot._journal_dispatcher.wake()
-    _track(bot, request.room_id, rerun_id, _run_rerun(bot, rerun_id, request))
+    # Eager handoff uses the same admission and live-owner gates as journal replay.
+    if (event := await principal.load_event(rerun_id)) is not None and event.source:
+        await bot._response_runner.handoff_runtime_source(event)
     return TurnRerunResult("scheduled", agent_name=bot.agent_name, rerun_id=rerun_id)
 
 
-def _track(bot: AgentBot, room_id: str, rerun_id: str, run: Coroutine[Any, Any, None]) -> None:
-    inbox = bot._response_runner.inbox
-    if inbox.has_live_inbox_response(rerun_id):
-        run.close()
-        return
-    inbox.track_inbox_response(
-        run,
-        name=rerun_id,
-        room_id=room_id,
-        recovery_proof_ready=lambda: True,
-        source_event_ids=(rerun_id,),
-    )
-
-
-async def _run_rerun(bot: AgentBot, rerun_id: str, request: ResponseRequest | TurnRerunResult) -> None:
-    if isinstance(request, TurnRerunResult) or isinstance(
-        await bot._response_runner.generate_response(request),
-        Unclaimed,
-    ):
-        await bot._journal_dispatcher.settle_intentionally_ignored_turn_sources((rerun_id,))
-
-
-def handoff_turn_rerun(bot: AgentBot, event: JournalEvent) -> None:
-    """Recover a journaled rerun that has neither a live task nor an approval continuation."""
-    _track(bot, event.room_id, event.event_id, _replay_rerun(bot, event))
-
-
-async def _replay_rerun(bot: AgentBot, event: JournalEvent) -> None:
+async def prepare_rerun_replay(bot: AgentBot, event: JournalEvent) -> ResponseRequest | None:
+    """Revalidate and reconstruct a rerun from its journaled reaction, without copying the original prompt there."""
     target_id, model = event.source.get("target_event_id"), event.source.get("model_name")
-    principal = bot.journal_principal()
-    request: ResponseRequest | TurnRerunResult = TurnRerunResult("not_found")
-    if isinstance(target_id, str) and (model is None or (isinstance(model, str) and model in bot.config.models)):
-        async with bot.admission_fence():
-            record = await bot._turn_store.turn_record_for_response_event_id(
-                target_id,
-                principal_id=principal.principal_id,
-            )
-            if record is not None:
-                request = await _prepare_rerun(
-                    bot,
-                    bot._room_for_journal_event(event.room_id),
-                    target_id,
-                    event.event_id.removeprefix(_RERUN_PREFIX),
-                    event.sender,
-                    record,
-                    model,
-                )
-    await _run_rerun(bot, event.event_id, request)
+    if not isinstance(target_id, str) or (
+        model is not None and (not isinstance(model, str) or model not in bot.config.models)
+    ):
+        return None
+    async with bot.admission_fence():
+        principal = bot.journal_principal()
+        record = await bot._turn_store.turn_record_for_response_event_id(target_id, principal_id=principal.principal_id)
+        if record is None:
+            return None
+        prepared = await _prepare_rerun(
+            bot,
+            bot._room_for_journal_event(event.room_id),
+            target_id,
+            event.event_id.removeprefix(_RERUN_PREFIX),
+            event.sender,
+            record,
+            model,
+        )
+    return prepared if isinstance(prepared, ResponseRequest) else None

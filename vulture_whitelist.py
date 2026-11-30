@@ -535,7 +535,6 @@ _.error_kind  # Agent CLI protocol receipt field serialized on the wire (src/min
 _.default_model_name  # Planner context read by plugins (src/mindroom/hooks/context.py)
 _.model_source  # Planner context read by plugins (src/mindroom/hooks/context.py)
 _.default_agent_mode  # Planner context read by plugins (src/mindroom/hooks/context.py)
-_.minimal_mode_available  # Planner context read by plugins (src/mindroom/hooks/context.py)
 _.prompt_cache_idle_estimate  # Planner context read by plugins (src/mindroom/hooks/context.py)
 _.is_regeneration  # Planner context read by plugins (src/mindroom/hooks/context.py)
 _.is_rerun  # Planner context read by plugins (src/mindroom/hooks/context.py)

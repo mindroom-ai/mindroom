@@ -643,7 +643,16 @@ class TurnDispatcher:
             self.deps.logger.warning("Cannot read a route's prompt; its turn waits", event_id=turn.event.event_id)
             return None
         structured = content.get(ROUTE_PROMPT_STRUCTURED_KEY) is True
-        return replace(turn, event=replace(turn.event, body=body), current_prompt_is_structured=structured)
+        record = turn.handled_turn
+        if prompt_file and record.source_event_ids == (turn.event.event_id,):
+            # The physical route carries the whole prompt; its journal preview cannot be replayed as that prompt.
+            record = canonicalize_turn_record(record, source_event_prompts={turn.event.event_id: body})
+        return replace(
+            turn,
+            event=replace(turn.event, body=body),
+            handled_turn=record,
+            current_prompt_is_structured=structured,
+        )
 
     async def _prepare_text_dispatch(
         self,

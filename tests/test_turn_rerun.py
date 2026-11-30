@@ -13,7 +13,7 @@ from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import ModelConfig
-from mindroom.event_journal import EventClass, EventKind
+from mindroom.event_journal import ApprovalDecisionMetadata, EventClass, EventKind
 from mindroom.hooks import EVENT_REACTION_RECEIVED, EVENT_TURN_RESOLVE_PLAN, TurnPlan, hook
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.users import AgentMatrixUser
@@ -247,9 +247,11 @@ async def test_rerun_refuses_targets_or_requests_that_cannot_be_replayed(
     assert turn.runner.inbox.pending_inbox_response_count == 0
 
 
+@pytest.mark.parametrize("emitter_unavailable", [False, True])
 async def test_reaction_on_a_peer_reply_uses_the_owner_and_the_resolved_requester(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    emitter_unavailable: bool,
 ) -> None:
     """The emitter is the filter scope, but the target's owner reruns under the canonical human identity."""
     turn = await _turn(
@@ -285,6 +287,12 @@ async def test_reaction_on_a_peer_reply_uses_the_owner_and_the_resolved_requeste
         plan_requesters.append(ctx.envelope.requester_id)
 
     _publish_hooks(turn.bot, [rerun, check_requester])
+    if emitter_unavailable:
+        monkeypatch.setattr(
+            peer._turn_store,
+            "turn_record_for_response_event_id",
+            AsyncMock(side_effect=OSError("unavailable")),
+        )
     await _emit(peer, original, sender="@bridge:localhost")
     await turn.runner.inbox.wait_for_source_owned_inbox_responses()
     [result] = seen
@@ -422,11 +430,92 @@ async def test_an_approval_gated_rerun_pauses_and_resumes_on_its_own_journal_sou
     assert await turn.reply() == before
 
 
-async def test_a_journaled_rerun_can_replay_if_its_first_handoff_is_lost(
+@pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize("routed", [False, True], ids=["direct", "steward-routed"])
+async def test_deleting_the_original_question_fences_a_published_rerun_approval(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    routed: bool,
 ) -> None:
-    """A crash after admission but before generation does not lose the rerun or its bound model."""
+    """A late click cannot approve a rerun tool after the original question was redacted."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        tools=[_ECHO_TOOL],
+        scripts={"default": [answer("Original."), calls(tool_call("echo", "approve-me", text="hi"))]},
+    )
+    original = await _original(turn, routed=routed)
+    before = await turn.reply()
+    bot = turn.bot
+    question = "$visible" if routed else "$event"
+    source = "rerun:$reaction"
+
+    @hook(EVENT_REACTION_RECEIVED)
+    async def attempt(ctx: ReactionReceivedContext) -> None:
+        assert (await ctx.request_rerun()).accepted
+
+    _publish_hooks(bot, [attempt])
+    _require_echo_approval(turn)
+    principal = bot.journal_principal()
+    cards = bot._journal_store.principal("router@shared").approvals
+    target = _target(thread_id="$root")
+    try:
+        await _emit(bot, original, journal=True)
+        await turn.runner.inbox.wait_for_source_owned_inbox_responses()
+        waiting = await principal.approvals.approval_continuation_for_source(source)
+        assert waiting is not None
+        assert waiting.state == "waiting"
+        assert waiting.sources.pending_event_ids == waiting.sources.logical_source_event_ids == (source,)
+        assert question in waiting.sources.discovery_event_ids
+        card = await cards.approval_card(room_id=target.room_id, card_event_id="$approval-card")
+        assert card is not None
+        assert not card.decided
+
+        redaction = nio.RedactionEvent.from_dict(
+            {
+                "type": "m.room.redaction",
+                "event_id": "$redaction",
+                "sender": "@user:localhost",
+                "origin_server_ts": 2000,
+                "redacts": question,
+                "content": {},
+            },
+        )
+        await principal.admit(
+            _inbound_event(target.room_id, redaction, EventKind.REDACTION, EventClass.CONTEXT_ONLY),
+            _projected_event(target.room_id, redaction, EventKind.REDACTION, self_sender=bot.matrix_id.full_id),
+        )
+        fenced = await principal.approvals.approval_continuation(waiting.approval_id)
+        assert fenced is not None
+        assert fenced.state == "failing"
+        click = await cards.resolve_approval_call(
+            card.call,
+            requested_status="approved",
+            reason=None,
+            metadata=ApprovalDecisionMetadata(resolved_by="@user:localhost"),
+        )
+        assert not click.continuation_ready
+        assert click.resolution is not None
+        assert click.resolution["status"] == "denied"
+        reply = await principal.replies.for_sources((source,))
+        assert reply is not None
+        assert reply.state is ReplyState.GONE
+        assert await turn.reply() == before
+        original_record = await bot._turn_store.get_turn_record(question)
+        assert original_record is not None
+        assert original_record.source_event_ids == ("$event",)
+    finally:
+        await shutdown_approval_runtime()
+
+
+@pytest.mark.parametrize("parked", [False, True], ids=["interrupted", "draining"])
+async def test_a_journaled_rerun_replays_if_it_cannot_start_immediately(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    parked: bool,
+) -> None:
+    """A lost or parked handoff keeps its rerun and bound model pending for the journal."""
     turn = await _turn(
         tmp_path,
         monkeypatch,
@@ -445,8 +534,12 @@ async def test_a_journaled_rerun_can_replay_if_its_first_handoff_is_lost(
         response.close()
 
     _publish_hooks(turn.bot, [attempt])
-    with patch.object(turn.runner.inbox, "track_inbox_response", side_effect=lose_task):
+    if parked:
+        turn.bot._runtime_view.begin_draining()
         await _emit(turn.bot, original)
+    else:
+        with patch.object(turn.runner.inbox, "track_inbox_response", side_effect=lose_task):
+            await _emit(turn.bot, original)
     principal = turn.bot.journal_principal()
     rerun_id = "rerun:$reaction"
     assert statuses == ["scheduled"]
@@ -455,7 +548,16 @@ async def test_a_journaled_rerun_can_replay_if_its_first_handoff_is_lost(
 
     dispatcher = turn.bot._journal_dispatcher
     dispatcher.release_turn_replay()
-    await dispatcher.drain_once()
+    if parked:
+        await dispatcher.drain_once()
+        assert not turn.runner.inbox.has_live_inbox_response(rerun_id)
+        assert await principal.is_pending(rerun_id)
+        assert turn.bot._runtime_view.resume()
+        event = await principal.load_event(rerun_id)
+        assert event is not None
+        await turn.runner.handoff_runtime_source(event)
+    else:
+        await dispatcher.drain_once()
     await turn.runner.inbox.wait_for_source_owned_inbox_responses()
     assert not await principal.is_pending(rerun_id)
     assert "Recovered." in turn.homeserver.bodies

@@ -471,6 +471,10 @@ class ResponseRunner:
     # Which sources a response waits on in place for a minimal-mode approval.
     cli_waiters: CliWaiters = field(repr=False)
     active_runs: ActiveRunPublisher | None = field(default=None, repr=False)
+    prepare_rerun_replay: Callable[[JournalEvent], Awaitable[ResponseRequest | None]] | None = field(
+        default=None,
+        repr=False,
+    )
     # Own count, distinct from the shared gate's process-wide total: callers like
     # the todo-poke idle check ask whether *this* entity is busy.
     _in_flight_response_count: int = field(default=0, init=False)
@@ -871,6 +875,7 @@ class ResponseRunner:
     ] = {
         EventKind.JOB_FOLLOW_UP: lambda self, event: self._run_job_follow_up(event),
         EventKind.COMPACTION: lambda self, event: self._run_compaction(event),
+        EventKind.TURN_RERUN: lambda self, event: self._run_turn_rerun(event),
     }
 
     async def handoff_runtime_source(self, event: JournalEvent) -> None:
@@ -879,7 +884,7 @@ class ResponseRunner:
         The dispatcher hands over only a source no live owner holds. One that parked while the dispatcher prepared
         the handoff gets no owner here, so a stop never finds a task it registered after draining began.
         """
-        if self.runtime_source_parked(event):
+        if self.runtime_source_parked(event) or self.inbox.has_live_inbox_response(event.event_id):
             return
         self.inbox.track_inbox_response(
             self._RUNTIME_SOURCE_HANDLERS[event.kind](self, event),
@@ -890,8 +895,18 @@ class ResponseRunner:
         )
 
     def runtime_source_parked(self, event: JournalEvent) -> bool:
-        """Return whether a runtime source waits for this runtime to accept work again: a fold starts in no drain."""
-        return event.kind is EventKind.COMPACTION and self.deps.runtime.phase is not RunPhase.ACCEPTING
+        """Keep new folds and reruns pending while this runtime is not accepting work."""
+        return (
+            event.kind in {EventKind.COMPACTION, EventKind.TURN_RERUN}
+            and self.deps.runtime.phase is not RunPhase.ACCEPTING
+        )
+
+    async def _run_turn_rerun(self, event: JournalEvent) -> None:
+        """Run a journaled rerun, or settle it if its original reply no longer qualifies."""
+        assert self.prepare_rerun_replay is not None
+        request = await self.prepare_rerun_replay(event)
+        if request is None or isinstance(await self.generate_response(request), Unclaimed):
+            await self.deps.settle_ignored_sources((event.event_id,))
 
     async def _run_job_follow_up(self, event: JournalEvent) -> None:
         """Run the turn a follow-up asks for, then settle a follow-up no reply took."""

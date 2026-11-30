@@ -764,6 +764,7 @@ async def test_agent_handles_audio_without_router_when_voice_disabled(tmp_path) 
         ),
         response_owner="home",
         requester_id="@alice:example.com",
+        has_media=True,
         history_scope=HistoryScope(kind="agent", scope_id="home"),
         conversation_target=MessageTarget(
             room_id=room.room_id,
@@ -961,6 +962,8 @@ async def test_router_routes_transcribed_audio_when_multiple_agents_are_present(
     assert route.pop(ROUTE_EVENT_TYPE) == {
         "entity": "@mindroom_home:localhost",
         "event_ids": ["$voice_event"],
+        # The transcript and its already-registered attachment travel below, not as raw routed media.
+        "has_media": False,
         "thread_id": "$voice_event",
     }
     assert route == {

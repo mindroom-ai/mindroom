@@ -458,6 +458,7 @@ async def test_agent_responds_in_threads_based_on_participation(  # noqa: PLR091
         assert route_send.kwargs["content"][ROUTE_EVENT_TYPE] == {
             "entity": mock_calculator_agent.user_id,
             "event_ids": [message_event_2.event_id],
+            "has_media": False,
             "thread_id": thread_root_id,
         }
 

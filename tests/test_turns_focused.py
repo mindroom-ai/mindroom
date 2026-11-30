@@ -8916,6 +8916,11 @@ async def test_a_route_too_large_for_one_event_is_read_whole_from_its_file(tmp_p
     assert request.current_prompt_is_structured is True
     assert request.user_id == _SENDER
     assert request.prompt_source_event_ids == ("$question:localhost",)
+    # A later rerun reconstructs from this ledger, not the sidecar or its wire preview.
+    source = request.response_envelope.source_event_id
+    stored = await harness.turn_store.get_turn_record(source)
+    assert stored is not None
+    assert stored.source_event_prompts == {source: prompt}
     client.room_get_event.assert_not_awaited()
 
 

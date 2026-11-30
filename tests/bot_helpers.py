@@ -365,6 +365,7 @@ def _agent_response_handled_turn(
     thread_id: str | None = None,
     requester_id: str | None = None,
     source_event_prompts: dict[str, str] | None = None,
+    has_media: bool | None = None,
 ) -> TurnRecord:
     """Return the handled-turn state persisted for one direct agent response."""
     return replace(
@@ -373,6 +374,7 @@ def _agent_response_handled_turn(
             response_event_id=response_event_id,
             requester_id=requester_id,
             source_event_prompts=source_event_prompts,
+            has_media=has_media,
         ),
         response_owner=agent_name,
         history_scope=HistoryScope(kind="agent", scope_id=agent_name),
