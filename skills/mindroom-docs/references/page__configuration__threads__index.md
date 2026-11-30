@@ -158,6 +158,7 @@ Set `defaults.participation` or `agents.<name>.participation` to let agents that
 Use `participation: {}` to enable it or `participation: {enabled: false}` on an agent to opt out and keep the mention requirement.
 Per-agent fields override the corresponding default fields; omitting the per-agent block or setting it to `null` inherits `defaults.participation`.
 The setting applies in every room where the agent may reply, including ad hoc rooms, and has no per-room override.
+See [Judgments & Decisions](https://docs.mindroom.chat/configuration/judgments/) for backend setup, `judgments.default`, `"disabled"`, and shared limits.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -165,7 +166,7 @@ The setting applies in every room where the agent may reply, including ad hoc ro
 | `debounce_seconds` | number | `3.0` | Quiet window before deciding, from `0` to `30` seconds; a burst of messages from one sender is judged as one turn |
 | `instructions` | string | `""` | Additional guidance for deciding whether the agent should participate |
 | `decline_reaction` | string or null | `null` | Reaction to a deliberate decline, such as `"👀"`; nonblank and at most 64 characters; `null` keeps declines invisible |
-| `judgment` | string or null | `null` | Alias in [`judgments`](#judgment-backends); `null` uses `judgments.default` if configured, and `"disabled"` skips the separate judge |
+| `judgment` | string or null | `null` | Alias in [`judgments`](https://docs.mindroom.chat/configuration/judgments/#judgment-backends); `null` uses `judgments.default` if configured, and `"disabled"` skips the separate judge |
 | `threshold` | number | `0.5` | Minimum probability from `0` to `1` to participate; ignored by LLM backends |
 
 ```yaml
@@ -198,52 +199,7 @@ Without a separate judge, the agent's own reply model decides with tools disable
 Gemini explicit context caches, OpenAI Chat search-only requests, OpenRouter automatic web search, and Groq Compound systems cannot decide this way, so agents using them stay quiet unless a separate judgment backend approves.
 After a judgment backend approves, the agent replies normally with its own model, including those provider modes.
 
-### Judgment Backends
-
-Define reusable decision backends by alias under the top-level `judgments` map.
-A `judgment` field names a configured alias; when it is unset or `null`, it uses `judgments.default` if that entry exists.
-Active sites that inherit `judgments.default` are `router`, `contacts`, enabled `participation` / `mid_turn` / `cold_cache` blocks, and reactive trigger triage with `triage_judgment` omitted; [`reranker`](https://docs.mindroom.chat/knowledge/#judgment-rerankers) stays separate and never inherits `judgments.default`.
-Other aliases are used only when explicitly selected; `"disabled"` is reserved for skipping the separate backend in routing, participation, cold-cache switching, and contact checks.
-Defining `judgments.default` does not enable agent features that require their own configuration block.
-On a per-agent override of `defaults.participation`, `defaults.mid_turn`, or `defaults.cold_cache`, omitting `judgment` inherits the default block's alias, whereas an explicit `judgment: null` clears the inherited alias back to `judgments.default` (similarly, an explicit `instructions: ""` clears inherited guidance).
-
-| Field | Backend | Default | Description |
-|-------|---------|---------|-------------|
-| `provider` | all | Required | `llm` for a configured model alias, `typesafe` for System One, or `openai_decisions` for the OpenAI Decisions API |
-| `model` | `llm` | Required | Existing alias under `models`, which can be cheaper than the reply model |
-| `credentials_service` | `openai_decisions` | `null` | Credential service holding the OpenAI API key, instead of the OpenAI model credential |
-| `timeout_seconds` | all | `5` for `llm`, otherwise `1.5` | Positive deadline of at most `30` seconds; for participation it starts after `debounce_seconds` |
-
-Set `threshold` where you use the backend, not in the registry entry.
-
-```yaml
-judgments:
-  default:
-    provider: llm
-    model: fast  # An existing alias under models
-  classifier:
-    provider: typesafe
-defaults:
-  participation:
-    judgment: classifier
-    threshold: 0.5
-```
-
-To use System One, set `TYPESAFE_API_KEY` in the process environment or config-adjacent `.env`.
-Use `provider: openai_decisions` to judge with `gpt-6-luna` through the OpenAI Decisions API.
-It uses the same OpenAI API key as OpenAI models, from `OPENAI_API_KEY` or the dashboard, and always calls `api.openai.com`, regardless of any model `base_url`.
-When OpenAI models go through a proxy, that credential holds the proxy's key, which `api.openai.com` rejects; set `credentials_service` to a service holding a real OpenAI key instead.
-A named service that has no key skips the backend; it never falls back to the OpenAI model credential.
-No environment variable fills a custom service name, so add its `api_key` in the dashboard or through [credential seeds](https://docs.mindroom.chat/oauth-framework/#credential-seeds).
-
-The LLM backend uses the alias's normal provider credentials and receives no tools, agent system prompt, or agent memory.
-A model alias whose provider adds native tools that cannot be disabled is refused.
-All backends get the same question and context, but their judgments can differ.
-
-At most eight judgments run at once across the process, including [router judgments](https://docs.mindroom.chat/configuration/router/#responder-selection-judgments) but not [reranking](https://docs.mindroom.chat/knowledge/#judgment-rerankers), and one per agent; a judgment that finds the limit full is not queued and is treated as failed.
-Judgment outcome logs record backend, model, decision, latency, token usage, input size, and failure category, plus probability and threshold for TypeSafe and OpenAI Decisions, without request text or credentials.
-
-#### Participation Context and Fallback
+### Participation Context and Fallback
 
 A participation judgment sends the agent's display name, its guidance, and up to eight recent messages, where one reply's consecutive agent messages count as one, with Matrix identities replaced by aliases that tell people (`speaker_1`) from agents (`agent_1`).
 The newest message is sent whole, while long earlier messages are shortened to their start and end and the oldest drop out first, so the request fits 16 KB.
@@ -269,7 +225,7 @@ The setting applies in every room where the agent may reply and has no per-room 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | bool | `true` | Whether to judge queued messages when the block is configured |
-| `judgment` | string or null | `null` | Alias in [`judgments`](#judgment-backends); `null` requires `judgments.default` when enabled, and `"disabled"` is not accepted |
+| `judgment` | string or null | `null` | Alias in [`judgments`](https://docs.mindroom.chat/configuration/judgments/#judgment-backends); `null` requires `judgments.default` when enabled, and `"disabled"` is not accepted |
 | `threshold` | number | `0.8` | Minimum probability from `0` to `1` to let the current task continue; ignored by LLM backends |
 | `instructions` | string | `""` | Extra guidance for the continue-or-wrap-up decision |
 | `defer_reaction` | string or null | `null` | Reaction such as `"👀"` on a queued message that can wait, except another person's message that mentions nobody, which the agent may decline to answer after the task |

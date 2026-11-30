@@ -2,7 +2,7 @@
 
 Routing picks which agent or team answers a message that mentions no one.
 No account needs inviting for it: agents work in any room they are in, and the agent a person talks to posts its own approval cards, voice transcripts and command replies.
-Configure routing under `router:` to choose its model, whose messages are routed, and optional System One or OpenAI Decisions responder selection.
+Configure routing under `router:` to choose its model, whose messages are routed, and an optional [judgment backend](https://docs.mindroom.chat/configuration/judgments/#judgment-backends) for responder selection.
 
 MindRoom also keeps one account of its own, shown as "MindRoom", for the rooms listed in `config.yaml`.
 It creates and administers those rooms, the root Space and the emoji room, and posts their welcome messages.
@@ -20,7 +20,7 @@ router:
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `model` | string | `"default"` | Model alias used for routing decisions |
-| `judgment` | string or null | `null` | Alias in [`judgments`](https://docs.mindroom.chat/configuration/threads/#judgment-backends); `null` uses `judgments.default` if configured, and `"disabled"` skips the judge and uses `router.model` |
+| `judgment` | string or null | `null` | Alias in [`judgments`](https://docs.mindroom.chat/configuration/judgments/#judgment-backends); `null` uses `judgments.default` if configured, and `"disabled"` skips the judge and uses `router.model` |
 | `threshold` | number | `0.65` | Minimum probability from `0` to `1` to accept the judgment; ignored by LLM backends |
 | `access` | object or null | `null` | Whose messages are routed; see [Access Control](https://docs.mindroom.chat/authorization/) |
 
@@ -74,7 +74,7 @@ Mention a specific agent or team to get an answer, or several agents for an ad-h
 
 ## Responder Selection Judgments
 
-A [judgment backend](https://docs.mindroom.chat/configuration/threads/#judgment-backends) can choose among eligible responders before ordinary LLM routing.
+A [judgment backend](https://docs.mindroom.chat/configuration/judgments/#judgment-backends) can choose among eligible responders before ordinary LLM routing.
 The same backend chooses the responder in multi-agent threads and refines ad hoc team mode.
 Without a judge, multi-agent thread selection uses `router.model` with any applicable room or thread model override, and team-mode refinement uses `router.model` directly.
 Both have a five-second deadline.
@@ -107,7 +107,7 @@ Long recent messages are shortened to their start and end, and the oldest drop o
 
 The multi-agent thread judge instead reads up to six recent conversation messages labeled by participant, excluding relay messages and runtime notices.
 Routing prompt overrides apply only to ordinary LLM routing, not to the judgment backend.
-Routing judgments share the process-wide limit and logging described in [Judgment Backends](https://docs.mindroom.chat/configuration/threads/#judgment-backends), with at most one routing judgment at a time.
+Routing judgments share the [process-wide limit and logging](https://docs.mindroom.chat/configuration/judgments/#concurrency-redaction-logging-hooks), with at most one routing judgment at a time.
 
 ## Welcome Messages
 

@@ -29,6 +29,7 @@ nav = [
     { "Config File & Environment" = "configuration/index.md" },
     { "Agents" = "configuration/agents.md" },
     { "Models" = "configuration/models.md" },
+    { "Judgments & Decisions" = "configuration/judgments.md" },
     { "Teams" = "configuration/teams.md" },
     { "Routing & Responder Selection" = "configuration/router.md" },
     { "Threads, Replies & Participation" = "configuration/threads.md" },
