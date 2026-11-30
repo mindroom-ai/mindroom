@@ -6,14 +6,19 @@ A read-only open of a SQLite database in WAL mode can still create its -wal and 
 
 from __future__ import annotations
 
+import gzip
 import json
 import sqlite3
+import zlib
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, LiteralString, cast
+from typing import TYPE_CHECKING, Any, LiteralString, cast
+
+if TYPE_CHECKING:
+    from typing import TextIO
 
 _AI_RUN_KEY = "io.mindroom.ai_run"
 _JOURNAL_SOURCES = ("turns", "event_redactions", "journal_events", "delivery_outbox")
@@ -379,6 +384,34 @@ def _record_matches(record: Mapping[str, Any], ids: _DebugReportIds) -> bool:
     )
 
 
+def _llm_request_log_paths(log_dir: Path) -> list[Path]:
+    """List the daily logs oldest first, reading an archive before any same-day late appends."""
+    return sorted(
+        [*log_dir.glob("llm-requests-*.jsonl.gz"), *log_dir.glob("llm-requests-*.jsonl")],
+        key=lambda path: (path.name.removesuffix(".gz"), path.suffix != ".gz", path.name),
+    )
+
+
+def _open_jsonl(path: Path) -> TextIO:
+    if path.suffix == ".gz":
+        return gzip.open(path, "rt", encoding="utf-8", errors="replace")
+    return path.open(encoding="utf-8", errors="replace")
+
+
+def _matching_jsonl_records(path: Path, ids: _DebugReportIds, needles: tuple[str, ...]) -> Iterator[dict[str, Any]]:
+    with _open_jsonl(path) as handle:
+        for line in handle:
+            # Cheap prefilter: request logs embed whole prompts, so parse only candidate lines.
+            if not any(needle in line for needle in needles):
+                continue
+            try:
+                record = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(record, dict) and _record_matches(record, ids):
+                yield record
+
+
 def _read_jsonl_records(paths: Sequence[Path], ids: _DebugReportIds, *, location: Path) -> _SourceResult:
     """Read JSONL records whose correlation, reply target, or session matches, keeping the newest.
 
@@ -389,22 +422,22 @@ def _read_jsonl_records(paths: Sequence[Path], ids: _DebugReportIds, *, location
         return _SourceResult("missing", [str(location)])
     result = _SourceResult("ok", [str(path) for path in existing])
     needles = tuple(ids.event_ids | ids.session_ids)
+    if not needles:
+        return result
+    failures: list[str] = []
     kept: deque[dict[str, Any]] = deque(maxlen=_MAX_JSONL_RECORDS)
     matches = 0
     for path in existing:
-        with path.open(encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                # Cheap prefilter: request logs embed whole prompts, so parse only candidate lines.
-                if not any(needle in line for needle in needles):
-                    continue
-                try:
-                    record = json.loads(line)
-                except (ValueError, RecursionError):
-                    continue
-                if not isinstance(record, dict) or not _record_matches(record, ids):
-                    continue
+        try:
+            for record in _matching_jsonl_records(path, ids, needles):
                 matches += 1
                 kept.append(record)
+        except (OSError, EOFError, zlib.error) as error:
+            failures.append(f"{path}: {_describe_error(error)}")
+    if failures:
+        result.error = "; ".join(failures)
+        if len(failures) == len(existing):
+            result.status = "error"
     result.items = list(kept)
     result.dropped = matches - len(kept)
     return result
@@ -509,7 +542,7 @@ def build_debug_report(sources: DebugReportSources, ids: _DebugReportIds, *, gen
     )
     results["llm_requests"] = _read_guarded(
         lambda: _read_jsonl_records(
-            sorted(sources.llm_request_log_dir.glob("llm-requests-*.jsonl")),
+            _llm_request_log_paths(sources.llm_request_log_dir),
             ids,
             location=sources.llm_request_log_dir,
         ),

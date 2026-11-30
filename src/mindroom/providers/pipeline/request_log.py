@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from time import monotonic, time
@@ -22,11 +23,16 @@ from mindroom.llm.usage import ProviderCall
 from mindroom.logging_config import get_logger
 from mindroom.model_usage import metrics_context_tokens
 from mindroom.providers.names import ROUTE_PROVIDERS, is_openrouter_gemini_model
+from mindroom.providers.pipeline.request_log_retention import (
+    acquire_active_log_path,
+    release_active_log_path,
+    schedule_request_log_maintenance,
+)
 from mindroom.redaction import redact_sensitive_data
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Coroutine, Mapping, Sequence
     from pathlib import Path
 
     from mindroom.config.models import DebugConfig
@@ -192,8 +198,9 @@ def _write_request_record(
     wrapped_positions = (
         _unwrap_tool_results_for_redaction(safe_body) if _is_openrouter_gemini_request(provider, body, model_id) else []
     )
+    now = datetime.now().astimezone()
     record: dict[str, Any] = {
-        "timestamp": datetime.now().astimezone().isoformat(),
+        "timestamp": now.isoformat(),
         **context,
         "request_log_id": request_log_id,
         "model_name": log.model_name,
@@ -205,6 +212,11 @@ def _write_request_record(
     if wrapped_positions:
         record = _LoggedRequestRecord(record, wrapped_tool_positions=wrapped_positions)
     _write_line(path, record)
+    schedule_request_log_maintenance(
+        path.parent,
+        today=now.date(),
+        retention_days=log.debug.llm_request_log_retention_days,
+    )
 
 
 def _daily_log_path(log_dir: str | None, storage_root: Path, now: datetime) -> Path:
@@ -223,6 +235,28 @@ def _write_line(path: Path, payload: dict[str, Any]) -> None:
     # file system the kernel appends each write(2) whole, so one write per record keeps every record on its own line.
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(redacted) + "\n")
+
+
+async def _finish_log_write(write: Coroutine[Any, Any, None]) -> None:
+    """Keep the path active until an accepted thread write exits, even if the model call is cancelled."""
+    task = asyncio.create_task(write)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait((task,))
+        if not task.cancelled():
+            task.exception()
+        raise
+
+
+def _release_log_path(path: Path, log: RequestLog) -> None:
+    release_active_log_path(
+        path,
+        today=datetime.now().astimezone().date(),
+        retention_days=log.debug.llm_request_log_retention_days,
+    )
 
 
 def _log_usage(
@@ -351,11 +385,12 @@ class _RequestAttempt:
         sink: ProviderCallSink | None,
         context: Mapping[str, Any],
     ) -> None:
-        received = self.reported.received
-        self.record(sink, inner.identity, log.model_name, received)
-        # Preserve the request log's historical no-usage marker for all-zero reports.
-        usage = received if received is not None and received.reported else None
+        logged_path, self.logged_path = self.logged_path, None
         try:
+            received = self.reported.received
+            self.record(sink, inner.identity, log.model_name, received)
+            # Preserve the request log's historical no-usage marker for all-zero reports.
+            usage = received if received is not None and received.reported else None
             _log_usage(
                 inner,
                 log,
@@ -366,7 +401,7 @@ class _RequestAttempt:
                 context,
                 self.provider_attempt_id,
             )
-            if self.logged_path is not None and usage is not None:
+            if logged_path is not None and usage is not None:
                 response: dict[str, Any] = {
                     "timestamp": datetime.now().astimezone().isoformat(),
                     "record": "response",
@@ -381,13 +416,16 @@ class _RequestAttempt:
                         "cache_write_tokens": usage.tokens.cache_write_tokens,
                     },
                 }
-                await asyncio.to_thread(_write_line, self.logged_path, response)
+                await _finish_log_write(asyncio.to_thread(_write_line, logged_path, response))
         except Exception:
             logger.exception(
                 "Failed to emit LLM response telemetry",
                 model_name=log.model_name,
                 model_id=inner.identity.id,
             )
+        finally:
+            if logged_path is not None:
+                _release_log_path(logged_path, log)
 
 
 async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: RequestLog) -> AsyncIterator[StreamEvent]:
@@ -409,18 +447,25 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
             return
         log_path = _daily_log_path(log.debug.llm_request_log_dir, log.storage_root, datetime.now().astimezone())
         try:
-            await asyncio.to_thread(
-                _write_request_record,
-                log_path,
-                body,
-                log,
-                provider=inner.identity.provider,
-                model_id=inner.identity.id,
-                model_params=inner.model_params,
-                deferred_tool_names=sorted(request.deferred_tools.names),
-                request_log_id=request_log_id,
-                context=context,
-            )
+            acquire_active_log_path(log_path)
+            try:
+                await _finish_log_write(
+                    asyncio.to_thread(
+                        _write_request_record,
+                        log_path,
+                        body,
+                        log,
+                        provider=inner.identity.provider,
+                        model_id=inner.identity.id,
+                        model_params=inner.model_params,
+                        deferred_tool_names=sorted(request.deferred_tools.names),
+                        request_log_id=request_log_id,
+                        context=context,
+                    ),
+                )
+            except BaseException:
+                _release_log_path(log_path, log)
+                raise
         except Exception:
             logger.exception("Failed to persist LLM request log", model_name=log.model_name, model_id=inner.identity.id)
         else:

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 import pytest
+from pydantic import ValidationError
 
 from mindroom.config.main import Config
 from mindroom.config.models import DebugConfig
@@ -19,14 +20,31 @@ def test_debug_config_parses() -> None:
     config = Config.model_validate(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
-            "debug": {"log_llm_requests": True, "llm_request_log_dir": "custom-logs"},
+            "debug": {
+                "log_llm_requests": True,
+                "llm_request_log_dir": "custom-logs",
+                "llm_request_log_retention_days": 14,
+            },
         },
     )
-    assert config.debug == DebugConfig(log_llm_requests=True, llm_request_log_dir="custom-logs")
+    assert config.debug == DebugConfig(
+        log_llm_requests=True,
+        llm_request_log_dir="custom-logs",
+        llm_request_log_retention_days=14,
+    )
+    assert DebugConfig().llm_request_log_retention_days == 7
+    assert DebugConfig(llm_request_log_retention_days=0).llm_request_log_retention_days == 0
     assert (
         Config.model_validate({"models": {"default": {"provider": "openai", "id": "test-model"}}}).debug
         == DebugConfig()
     )
+
+
+@pytest.mark.parametrize("value", [-1, True, False])
+def test_debug_config_rejects_invalid_retention_days(value: object) -> None:
+    """Negative durations and YAML booleans are not valid retention settings."""
+    with pytest.raises(ValidationError, match="llm_request_log_retention_days"):
+        DebugConfig.model_validate({"llm_request_log_retention_days": value})
 
 
 def test_json_safe_gives_every_value_a_json_view() -> None:

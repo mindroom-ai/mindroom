@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import hashlib
 import io
 import json
@@ -11,7 +12,9 @@ import subprocess
 import sys
 import threading
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
 from functools import partial
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -59,6 +62,7 @@ from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.media_delivery import VIEWED_IMAGE_ID_PREFIX
 from mindroom.providers.errors import classify_provider_error
 from mindroom.providers.pipeline import request_log as request_log_stage
+from mindroom.providers.pipeline import request_log_retention as retention
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline import webp as webp_stage
 from mindroom.providers.pipeline.guidance_retry import MALFORMED_FUNCTION_CALL_GUIDANCE, guidance_retry_stream
@@ -72,6 +76,7 @@ from mindroom.providers.pipeline.refusal import refusal_stream
 from mindroom.providers.pipeline.request_log import RequestLog, logged_stream
 from mindroom.providers.pipeline.retry import retrying_stream
 from mindroom.providers.pipeline.wrapped import Retry, WrappedProvider, attempts
+from mindroom.tool_system.context_bound_streams import closing_async_stream
 from tests.fakes.request_sizing import PlainRequestSizing
 from tests.fakes.scripted_model import Await, scripted_body
 from tests.fakes.token_counter import fake_token_counter
@@ -80,6 +85,7 @@ from tests.providers.golden_support import pipeline_provider
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+    from datetime import date
     from pathlib import Path
 
     from mindroom.llm.provider import StreamEvent, TokenCounter
@@ -1981,6 +1987,115 @@ def _request_log(tmp_path: Path, *, enabled: bool = True, provider: str = "opena
 def _log_records(tmp_path: Path) -> list[dict[str, object]]:
     (log_file,) = tmp_path.glob("llm-requests-*.jsonl")
     return [json.loads(line) for line in log_file.read_text().splitlines()]
+
+
+@pytest.mark.asyncio
+async def test_request_write_schedules_maintenance_and_coalesces_a_config_change(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 10, 3, 12).astimezone()
+    monkeypatch.setattr(request_log_stage, "datetime", SimpleNamespace(now=lambda: now))
+    closed = tmp_path / "llm-requests-2026-09-30.jsonl"
+    closed.write_bytes(b"{}\n")
+    entered, resume = threading.Event(), threading.Event()
+    maintain = retention.maintain_request_logs
+    passes: list[int] = []
+
+    def paused(log_dir: Path, *, today: date, retention_days: int) -> bool:
+        passes.append(retention_days)
+        if len(passes) == 1:
+            assert threading.current_thread().daemon
+            entered.set()
+            assert resume.wait(10)
+        return maintain(log_dir, today=today, retention_days=retention_days)
+
+    monkeypatch.setattr(retention, "maintain_request_logs", paused)
+    log = _request_log(tmp_path)
+    inner = _ScriptedProvider([[TextDelta("dispatched")], [TextDelta("dispatched again")]])
+    try:
+        # The provider keeps streaming even while maintenance is parked in a separate thread.
+        events = await drain(WrappedProvider(inner, partial(logged_stream, log=log)), _request())
+        assert events == [TextDelta("dispatched")]
+        assert await asyncio.to_thread(entered.wait, 5)
+        shorter = replace(log, debug=log.debug.model_copy(update={"llm_request_log_retention_days": 1}))
+        await drain(WrappedProvider(inner, partial(logged_stream, log=shorter)), _request())
+        assert closed.exists()
+    finally:
+        resume.set()
+        assert retention.wait_for_request_log_maintenance(tmp_path)
+    assert passes == [7, 1]
+    assert not closed.exists()
+    assert not closed.with_suffix(".jsonl.gz").exists()
+
+
+@pytest.mark.asyncio
+async def test_request_spanning_midnight_is_archived_only_after_its_response(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 10, 3, 23, 59).astimezone()
+    monkeypatch.setattr(request_log_stage, "datetime", SimpleNamespace(now=lambda: now))
+    path = tmp_path / "llm-requests-2026-10-03.jsonl"
+    archive = path.with_suffix(".jsonl.gz")
+    usage = MessageMetrics(tokens=TokenCounts(input_tokens=3, output_tokens=1))
+    inner = _ScriptedProvider([[UsageReported(usage), _turn(usage=usage)], [_turn()]])
+    provider = WrappedProvider(inner, partial(logged_stream, log=_request_log(tmp_path)))
+
+    stream = provider.stream(_request())
+    async with closing_async_stream(stream):
+        assert isinstance(await anext(stream), UsageReported)
+        assert path.exists()
+        assert not (tmp_path / ".maintenance.lock").exists()
+        now += timedelta(minutes=2)
+        await drain(provider, _request())
+        assert retention.wait_for_request_log_maintenance(tmp_path)
+        assert path.exists()
+        assert not archive.exists()
+        assert (tmp_path / ".maintenance.lock").exists()  # The rollover pass found, but skipped, the active file.
+
+    assert retention.wait_for_request_log_maintenance(tmp_path)
+    assert not path.exists()
+    request, response = (json.loads(line) for line in gzip.decompress(archive.read_bytes()).splitlines())
+    assert response["record"] == "response"
+    assert response["request_log_id"] == request["request_log_id"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_request_keeps_its_log_path_active_until_the_thread_write_finishes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 10, 3, 23, 59).astimezone()
+    monkeypatch.setattr(request_log_stage, "datetime", SimpleNamespace(now=lambda: now))
+    path = tmp_path / "llm-requests-2026-10-03.jsonl"
+    resume, started = threading.Event(), asyncio.Event()
+    write = request_log_stage._write_line
+    loop = asyncio.get_running_loop()
+
+    def paused(path: Path, record: dict[str, object]) -> None:
+        write(path, record)
+        loop.call_soon_threadsafe(started.set)
+        assert resume.wait(10)
+
+    monkeypatch.setattr(request_log_stage, "_write_line", paused)
+    provider = WrappedProvider(_ScriptedProvider([[_turn()]]), partial(logged_stream, log=_request_log(tmp_path)))
+    task = asyncio.create_task(drain(provider, _request()))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        now += timedelta(minutes=2)
+        await asyncio.sleep(0)  # Deliver cancellation while the writer still owns the path.
+        retention.schedule_request_log_maintenance(tmp_path, today=now.date(), retention_days=7)
+        assert retention.wait_for_request_log_maintenance(tmp_path)
+        assert path.exists()
+    finally:
+        resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert retention.wait_for_request_log_maintenance(tmp_path)
+    assert not path.exists()
+    assert path.with_suffix(".jsonl.gz").is_file()
 
 
 @pytest.mark.asyncio

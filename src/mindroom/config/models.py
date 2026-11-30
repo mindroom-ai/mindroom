@@ -209,6 +209,22 @@ class DebugConfig(BaseModel):
         default=None,
         description="Directory for LLM request logs; defaults to mindroom_data/logs/llm_requests",
     )
+    llm_request_log_retention_days: int = Field(
+        default=7,
+        ge=0,
+        description=(
+            "Days of closed daily LLM request logs to keep; past days are gzip-compressed and files older than "
+            "this many days are deleted (0 keeps compressed closed days indefinitely)"
+        ),
+    )
+
+    @field_validator("llm_request_log_retention_days", mode="before")
+    @classmethod
+    def _reject_boolean_retention_days(cls, value: object) -> object:
+        if isinstance(value, bool):
+            msg = "LLM request log retention days must be an integer, not a boolean"
+            raise ValueError(msg)  # noqa: TRY004 - Pydantic requires ValueError for structured validation errors
+        return value
 
 
 def _normalize_tool_entry_overrides(
