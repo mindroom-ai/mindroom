@@ -34,7 +34,19 @@ if TYPE_CHECKING:
     from playwright.async_api import BrowserContext, Page
 
 _SNAPSHOT_ALLOWED_PARAMS = frozenset(
-    {"targetId", "selector", "depth", "maxChars", "limit", "snapshotFormat", "interactive", "compact", "mode", "refs"},
+    {
+        "targetId",
+        "selector",
+        "depth",
+        "maxChars",
+        "limit",
+        "snapshotFormat",
+        "interactive",
+        "compact",
+        "mode",
+        "refs",
+        "diff",
+    },
 )
 _SCREENSHOT_ALLOWED_PARAMS = frozenset({"targetId", "fullPage", "ref", "element", "type"})
 _UPLOAD_ALLOWED_PARAMS = frozenset({"paths", "ref", "inputRef", "element", "targetId", "timeoutMs"})
@@ -210,6 +222,7 @@ async def _run_snapshot(host: LocalBrowserActionHost, parameters: dict[str, obje
             compact=optional_browser_bool(parameters, "compact"),
             depth=optional_browser_positive_int(parameters, "depth"),
             selector=optional_browser_str(parameters, "selector"),
+            diff=optional_browser_bool(parameters, "diff") or False,
         ),
     )
     if "snapshot" in snapshot_payload and isinstance(snapshot_payload["snapshot"], str):
@@ -351,15 +364,19 @@ async def _run_upload(host: LocalBrowserActionHost, parameters: dict[str, object
         msg = "Desktop browser upload requires configured desktop file access (allowed local folders)."
         raise PlaywrightBrowserError(msg)
     resolved_id, tab = await host.require_bound_tab(optional_browser_str(parameters, "targetId"), action="upload")
-    selector = pc.resolve_selector(
+    target = pc.resolve_ref(
         tab,
         optional_browser_str(parameters, "inputRef")
         or optional_browser_str(parameters, "ref")
         or optional_browser_str(parameters, "element"),
     )
-    if selector is None:
+    if target is None:
         msg = "upload requires ref (snapshot ref or CSS selector)."
         raise PlaywrightBrowserError(msg)
+    if not target.is_targetable:
+        msg = f"ref {target.ref!r} is not targetable (missing DOM node and CSS selector)."
+        raise PlaywrightBrowserError(msg)
+    selector = target.display_target
     try:
         sources = [host.filesystem.resolve_upload_source(cast("str", path)) for path in raw_paths]
     except DesktopFilesystemError as exc:
@@ -390,6 +407,7 @@ async def _run_upload(host: LocalBrowserActionHost, parameters: dict[str, object
                 staging=staging,
                 timeout_ms=optional_browser_positive_int(parameters, "timeoutMs"),
                 is_closing=host.is_closing,
+                target=target,
             ),
         )
     return BrowserProviderResult(
