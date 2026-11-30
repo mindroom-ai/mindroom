@@ -105,13 +105,11 @@ def assess_conversation_quietness(
     policy: PromptCachePolicy | None,
     idle_seconds_override: int | None,
     now: float,
-) -> tuple[bool, PromptCacheState]:
-    """Use the latest storage or assistant activity for quietness, keeping cache warmth distinct on cached routes."""
+) -> tuple[float, PromptCacheState]:
+    """Return the exact idle deadline and the route's current cache state."""
     touched = max(float(updated_at), latest_assistant_touch(visible_runs) or 0.0)
-    cache = assess_idle_prompt_cache(policy, last_touched_at=touched, now=now)
-    if idle_seconds_override is None and policy is not None:
-        return cache.is_cold, cache
-    return now - touched >= (idle_seconds_override or PROMPT_CACHE_IDLE_SECONDS), cache
+    ttl = policy.cold_ttl_seconds if policy is not None else PROMPT_CACHE_IDLE_SECONDS
+    return touched + (idle_seconds_override or ttl), assess_idle_prompt_cache(policy, last_touched_at=touched, now=now)
 
 
 def _latest_usage_anchor(
