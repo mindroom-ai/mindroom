@@ -500,7 +500,8 @@ async def test_latest_native_checkpoint_sizes_what_replays_not_the_request_it_re
     )
     store = case.seed(run)
     await case.sweep()
-    assert case.cursor() is not None
+    assert (entry := case.cursor()) is not None
+    assert entry["updated_at"] == _T0 + 1
     assert _stored(store).summary is None
 
 
