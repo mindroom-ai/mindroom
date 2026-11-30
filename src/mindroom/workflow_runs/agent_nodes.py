@@ -535,8 +535,9 @@ async def await_child(  # noqa: C901
     if jobs.retained_job(job_id) is None:
         # The one place where a handle without the mark proves something, since here the runtime can be read: a
         # job it never admitted did nothing. One it has since deleted may have done anything.
-        kind = "indeterminate" if may_have_written(None if node.handle.dispatched else False) else "interrupted"
-        return (kind, _INTERRUPTED), [], None
+        if may_have_written(None if node.handle.dispatched else False):
+            return ("indeterminate", "The agent's job record is no longer retained."), [], None
+        return ("interrupted", _INTERRUPTED), [], None
     # What the turn has left of its working time, as the node's handle says: an earlier wait may have used some.
     handle, loop, timed_out, claim = node.handle, asyncio.get_running_loop(), False, None
     # Whether the node shows the wait for a person that an earlier wait saw begin, which this one must see end.
@@ -632,7 +633,7 @@ async def _job_outcome(
             # A subagent turn it received whose cost nobody knows makes the sum a lower bound, as an unpriced turn
             # does. A delegation that was refused ran no turn, and changes nothing.
             usage.append((f"sub:{child.delegation_id}:unpriced", attempt, {"cost_usd": None}))
-    stopped = record is not None and reload_stopped_child_result(child, record) is not None
+    stopped = reload_stopped_child_result(child, record) if record is not None else None
     if job.status == "completed" and not stopped:
         # A turn that completed without a record to read its answer from did what nobody can say.
         outcome = ("indeterminate", _NO_ANSWER) if record is None else ("completed", record.handover_content or "")
@@ -648,7 +649,10 @@ async def _job_outcome(
     )
     unread = None in cut_short or (record is None and job.status == "interrupted")
     if may_have_written(None if unread else made):
-        return ("indeterminate", text), usage
+        if job.status == "interrupted":
+            # The delegation's restart advice does not apply once the workflow node is settled.
+            return ("indeterminate", "The agent's turn was interrupted by a runtime restart or shutdown."), usage
+        return ("indeterminate", stopped or text), usage
     return ((job.status, text) if job.status in ("cancelled", "failed") else ("interrupted", _INTERRUPTED)), usage
 
 
@@ -724,7 +728,10 @@ def _turn_outcome(
     if kind == "completed":
         return _answer_outcome(node, text, last=last, made=made, stopping=stopping)
     if kind == "indeterminate" or node.links.get("made"):
-        return indeterminate(node, None if kind == "indeterminate" else text)
+        if kind == "interrupted":
+            # Only the correction turn didn't start a tool call; the earlier turn may already have written.
+            return indeterminate(node)
+        return indeterminate(node, text or None)
     state = WorkflowNodeState.CANCELLED if kind == "cancelled" else WorkflowNodeState.FAILED
     return state, None, {"kind": kind, "message": text}
 
