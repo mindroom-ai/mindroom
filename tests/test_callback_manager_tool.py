@@ -117,6 +117,7 @@ def test_mint_callback_writes_one_bound_script(tmp_path: Path) -> None:
     assert record.auth == "capability"
     assert record.delivery_mode == "single_use"
     assert record.expires_at == record.created_at + 90
+    assert payload["expires_at"] == record.expires_at
     assert record.allowed_kinds == ("mindroom.callback.completed",)
 
     script_text = script_path.read_text(encoding="utf-8")
@@ -408,6 +409,26 @@ def test_pruning_lists_candidates_before_reading_live_ids(tmp_path: Path) -> Non
 
     assert prune_orphaned_callback_scripts(tmp_path, Path(), live_callback_ids=live_ids) == 1
     assert concurrent_script.is_file()
+
+
+def test_pruning_continues_after_an_orphan_cannot_be_removed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unlink error on one orphan does not prevent removing another."""
+    (tmp_path / "callback_1111111111111111.sh").touch()
+    (tmp_path / "callback_2222222222222222.sh").touch()
+    original_unlink = os.unlink
+    failed: list[str] = []
+
+    def deny_first_unlink(name: str, *, dir_fd: int) -> None:
+        if not failed:
+            failed.append(name)
+            msg = "cannot remove this entry"
+            raise PermissionError(msg)
+        original_unlink(name, dir_fd=dir_fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", deny_first_unlink)
+        assert prune_orphaned_callback_scripts(tmp_path, Path(), live_callback_ids=set) == 1
+    assert [path.name for path in tmp_path.iterdir()] == failed
 
 
 def test_cleanup_error_does_not_roll_back_mint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

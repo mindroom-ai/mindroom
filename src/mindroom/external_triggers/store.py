@@ -199,13 +199,13 @@ class ExternalTriggerRecord(BaseModel):
         return self
 
 
-def is_external_trigger_expired(record: ExternalTriggerRecord, *, now: int | None = None) -> bool:
+def _is_external_trigger_expired(record: ExternalTriggerRecord, *, now: int | None = None) -> bool:
     """Return whether the trigger's expiry deadline has passed."""
     return record.expires_at is not None and (int(time.time()) if now is None else now) >= record.expires_at
 
 
 def _is_expired_single_use(record: ExternalTriggerRecord, *, now: int | None = None) -> bool:
-    return record.delivery_mode == "single_use" and is_external_trigger_expired(record, now=now)
+    return record.delivery_mode == "single_use" and _is_external_trigger_expired(record, now=now)
 
 
 def heartbeat_grace_seconds(interval_seconds: int) -> int:
@@ -609,7 +609,7 @@ class ExternalTriggerStore:
     def is_current_replay_scope(self, trigger_id: str, replay_scope: str) -> bool:
         """Return whether ``replay_scope`` still authenticates deliveries for ``trigger_id``."""
         record = self.get_record(trigger_id)
-        return record is not None and not is_external_trigger_expired(record) and _replay_scope(record) == replay_scope
+        return record is not None and not _is_external_trigger_expired(record) and _replay_scope(record) == replay_scope
 
     def delivery_snapshot(
         self,
@@ -620,7 +620,7 @@ class ExternalTriggerStore:
     ) -> TriggerDeliverySnapshot | None:
         """Return one delivery snapshot after revalidating against current config."""
         record = self.get_record(trigger_id)
-        if record is None or is_external_trigger_expired(record):
+        if record is None or _is_external_trigger_expired(record):
             return None
         try:
             self._validate_record_against_config(record, config)

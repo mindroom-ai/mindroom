@@ -122,6 +122,7 @@ class CallbackManagerTools(Toolkit):
                 "callback_manager",
                 "ok",
                 script_path=shell_path,
+                expires_at=record.expires_at,
                 instruction=f'When finished, run: bash {shlex.quote(shell_path)} "<short result summary>"',
             )
         except (

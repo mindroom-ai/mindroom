@@ -1473,8 +1473,9 @@ async def test_heartbeat_monitor_preserves_deadline_and_alert_across_restarts(
 async def test_heartbeat_monitor_prunes_callbacks_only_after_expiry(trigger_api: TriggerApiContext) -> None:
     """A quiet tick never rewrites the store, but expiry causes durable removal."""
     config, paths = config_lifecycle.read_app_committed_runtime_config(api_main.app)
-    _, snapshot = _create_capability_record(trigger_api)
     store = ExternalTriggerStore(paths)
+    existing_records = store.list_records()
+    _, snapshot = _create_capability_record(trigger_api, trigger_id="deploy")
     record = store.get_record(snapshot.trigger_id)
     assert record is not None
     assert record.expires_at is not None
@@ -1491,7 +1492,7 @@ async def test_heartbeat_monitor_prunes_callbacks_only_after_expiry(trigger_api:
     assert store.store_path.stat().st_ino == inode
     assert await monitor._check_once(now=record.expires_at) == 0
     assert store.get_record(record.trigger_id, now=record.created_at) is None
-    assert [item.trigger_id for item in store.list_records()] == ["campground"]
+    assert store.list_records() == existing_records
 
 
 @pytest.fixture

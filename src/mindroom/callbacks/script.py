@@ -114,7 +114,7 @@ def prune_orphaned_callback_scripts(
         for name in candidates:
             if name[:-3] in live_ids:
                 continue
-            with suppress(FileNotFoundError):
+            with suppress(OSError):
                 if stat.S_ISREG(os.lstat(name, dir_fd=dir_fd).st_mode):
                     os.unlink(name, dir_fd=dir_fd)
                     removed += 1
