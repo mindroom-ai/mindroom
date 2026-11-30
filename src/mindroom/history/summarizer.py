@@ -106,6 +106,12 @@ class SummaryChunk:
 class SummaryBudgetExceededError(RuntimeError):
     """The generated summary cannot fit in the scope's replay budget."""
 
+    def __init__(self, summary_tokens: int, max_summary_tokens: int) -> None:
+        self.summary_tokens = summary_tokens
+        super().__init__(
+            f"The summary exceeds the history budget ({summary_tokens} estimated tokens; {max_summary_tokens} available).",
+        )
+
 
 class _SummarySource(NamedTuple):
     unread_runs: list[AnyRunRecord]
@@ -177,9 +183,15 @@ def load_summarizer(
     return Summarizer(primary, fallback, prompt, timeout, history_settings, session_id, scope, on_usage)
 
 
-def _summary_budget_error(tokens: int, max_summary_tokens: int) -> SummaryBudgetExceededError:
-    msg = f"The summary exceeds the history budget ({tokens} estimated tokens; {max_summary_tokens} available)."
-    return SummaryBudgetExceededError(msg)
+async def _summary_budget_error(
+    summary: str,
+    max_summary_tokens: int | None,
+    model: ModelProvider | None,
+) -> SummaryBudgetExceededError | None:
+    if max_summary_tokens is None or model is None:
+        return None
+    tokens = await asyncio.to_thread(estimate_summary_text_tokens, summary, model, upper_bound=True)
+    return SummaryBudgetExceededError(tokens, max_summary_tokens) if tokens > max_summary_tokens else None
 
 
 async def check_summary_budget(
@@ -188,12 +200,9 @@ async def check_summary_budget(
     model: ModelProvider | None,
 ) -> SummaryBudgetExceededError | None:
     """Return a budget error when a non-fork chunk's summary exceeds ``max_summary_tokens``."""
-    if chunk.from_fork or max_summary_tokens is None or model is None:
+    if chunk.from_fork:
         return None
-    tokens = await asyncio.to_thread(estimate_summary_text_tokens, chunk.summary, model, upper_bound=True)
-    if tokens <= max_summary_tokens:
-        return None
-    return _summary_budget_error(tokens, max_summary_tokens)
+    return await _summary_budget_error(chunk.summary, max_summary_tokens, model)
 
 
 def _after_native_checkpoint(previous_summary: str | None, runs: Sequence[AnyRunRecord]) -> _SummarySource | None:
@@ -292,19 +301,17 @@ async def _try_fork_summary(
         _handle_fork_failure(exc, state, log_outcome)
         return None
 
-    if max_summary_tokens is not None and model is not None:
-        summary_tokens = await asyncio.to_thread(estimate_summary_text_tokens, summary, model, upper_bound=True)
-        if summary_tokens > max_summary_tokens:
-            if not state.fallback_on_oversized_fork:
-                raise _summary_budget_error(summary_tokens, max_summary_tokens)
-            log_outcome(
-                "Compaction fork summary exceeded history budget; falling back to XML summary",
-                compaction_strategy="xml",
-                fork_fallback_reason="exceeds_max_summary_tokens",
-                summary_tokens=summary_tokens,
-                max_summary_tokens=max_summary_tokens,
-            )
-            return None
+    if (error := await _summary_budget_error(summary, max_summary_tokens, model)) is not None:
+        if not state.fallback_on_oversized_fork:
+            raise error
+        log_outcome(
+            "Compaction fork summary exceeded history budget; falling back to XML summary",
+            compaction_strategy="xml",
+            fork_fallback_reason="exceeds_max_summary_tokens",
+            summary_tokens=error.summary_tokens,
+            max_summary_tokens=max_summary_tokens,
+        )
+        return None
 
     log_outcome("Compaction fork completed", info=True, compaction_strategy="fork")
     return SummaryChunk(summary, list(runs), state.current_model, from_fork=True)
