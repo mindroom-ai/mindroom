@@ -74,7 +74,7 @@ class _CompactionSummaryTimeoutError(TimeoutError):
 
 
 class SummaryBudgetExceededError(RuntimeError):
-    """A compaction summary cannot fit in the replay budget or the provider's output budget."""
+    """A compaction summary cannot fit its input, output, or replay budget."""
 
 
 class CompactionSummaryOutputLimitError(SummaryBudgetExceededError):

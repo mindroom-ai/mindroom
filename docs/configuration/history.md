@@ -147,7 +147,7 @@ The `Compaction summary chunk` events and the `compaction_*` fields of `Dispatch
 ### Idle compaction
 
 Automatic text compaction also summarizes large Matrix conversations in the background after their prompt cache goes cold.
-The worker considers only conversations updated since it began watching their scope. It skips busy conversations and those that free tool-output pruning would shrink enough.
+The worker considers only conversations updated since it began watching their scope. It skips busy conversations, scopes with authored replay limits, and conversations that free tool-output pruning would shrink enough.
 Idle compaction sends no Matrix notice. It appears in logs, the usage ledger, and `compaction:before` and `compaction:after` hooks with `kind="idle"`.
 
 Set `defaults.compaction.idle.enabled: false` or `defaults.compaction.idle: null` to turn it off without changing foreground compaction.

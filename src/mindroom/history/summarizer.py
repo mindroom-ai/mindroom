@@ -334,9 +334,11 @@ async def summarize_chunk(
         if chunk is not None:
             return chunk
     chunk = await _summarize_xml_chunk(summarizer, previous_summary, runs, st)
-    if chunk is not None and (
-        xml_budget == "each_chunk" or (xml_budget == "last_chunk" and len(chunk.included_runs) == len(runs))
-    ):
+    if chunk is None:
+        if st.terminal_budget_errors:
+            msg = "No compactable content fit the summary input budget."
+            raise SummaryBudgetExceededError(msg)
+    elif xml_budget == "each_chunk" or (xml_budget == "last_chunk" and len(chunk.included_runs) == len(runs)):
         await _check_summary_budget(chunk.summary, max_summary_tokens, model)
     return chunk
 

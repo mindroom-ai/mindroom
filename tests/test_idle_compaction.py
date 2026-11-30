@@ -20,7 +20,7 @@ from mindroom.coalescing.gate import CoalescingGate
 from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.main import Config
-from mindroom.config.models import CompactionOverrideConfig, IdleCompactionConfig, ModelConfig
+from mindroom.config.models import CompactionConfig, CompactionOverrideConfig, IdleCompactionConfig, ModelConfig
 from mindroom.constants import AI_RUN_METADATA_KEY, MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.event_journal import EventClass, EventKind, InboundEvent
 from mindroom.history import compaction
@@ -342,6 +342,23 @@ def test_idle_config_inheritance_opt_out_and_threshold_exclusivity() -> None:
 
 
 @pytest.mark.parametrize(
+    ("parent", "enabled"),
+    [(None, True), (CompactionConfig(enabled=False), True), (CompactionConfig(enabled=False, idle=None), False)],
+)
+def test_reenabled_compaction_inherits_idle_unless_explicitly_disabled(
+    parent: CompactionConfig | None,
+    enabled: bool,
+) -> None:
+    """A disabled parent is not an idle opt-out unless the idle field was explicitly cleared."""
+    config = _config()
+    config.defaults.compaction = parent
+    config.agents["agent"].compaction = CompactionOverrideConfig(enabled=True)
+    history = config.resolve_scope("agent").history_settings
+    assert history.automatic_compaction
+    assert history.idle_compaction_enabled is enabled
+
+
+@pytest.mark.parametrize(
     ("provider", "extra", "cold_ttl"),
     [
         ("anthropic", {"extended_cache_time": False}, 360),
@@ -457,18 +474,19 @@ async def test_a_long_latest_answer_counts_above_its_small_input(idle_compaction
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("wrapper_fits", "expected_requests"), [(False, 0), (True, 1)])
+@pytest.mark.parametrize(("budget", "expected_requests"), [("wrapper", 0), ("oversize", 1), ("output_cap", 1)])
 async def test_idle_summary_budget_rejections_wait_for_new_history(
     idle_compaction_env: _Environment,
-    wrapper_fits: bool,
+    budget: str,
     expected_requests: int,
 ) -> None:
-    """Avoid a request if the wrapper cannot fit; never pay again for rejected oversized output."""
+    """A wrapper that cannot fit or an unfit response ends work until the history changes."""
     case = idle_compaction_env
     assert case.config.defaults.compaction is not None
-    if not wrapper_fits:
+    if budget == "wrapper":
         case.config.defaults.compaction.replay_window_tokens = 20
-    case.summary.turns.append(summary_steps(_LARGE * 5))
+    response = summary_turn("Partial text", stop_reason="output_limit") if budget == "output_cap" else _LARGE * 5
+    case.summary.turns.append(summary_steps(response))
     store = case.seed(_run("unfit"))
 
     await case.sweep()
@@ -484,18 +502,21 @@ async def test_idle_summary_budget_rejections_wait_for_new_history(
 
 
 @pytest.mark.asyncio
-async def test_oversized_idle_warm_fork_does_not_pay_for_xml_fallback(
+@pytest.mark.parametrize("output_cap", [False, True])
+async def test_unfit_idle_warm_fork_does_not_pay_for_xml_fallback(
     idle_compaction_env: _Environment,
     monkeypatch: pytest.MonkeyPatch,
+    output_cap: bool,
 ) -> None:
-    """An oversized warm-fork response is terminal for the unchanged snapshot."""
+    """A warm-fork response that hits a budget limit is terminal for the unchanged snapshot."""
     case = idle_compaction_env
     assert case.config.defaults.compaction is not None
     case.config.defaults.compaction.model = None
     config = ModelConfig(provider="openai", id="scripted-model", context_window=12_000)
     case.config.models["default"] = config
+    response = summary_turn(None, stop_reason="output_limit") if output_cap else _LARGE * 5
     model = ScriptedModel(
-        [summary_steps(_LARGE * 5), summary_steps("This XML fallback must not be requested")],
+        [summary_steps(response), summary_steps("This XML fallback must not be requested")],
         identity=model_identity(config),
         capabilities=Capabilities(prompt_cache=ELASTIC_PROMPT_CACHE),
     )
@@ -547,26 +568,17 @@ async def test_scheduled_run_without_full_history_does_not_hide_a_large_thread(
 
 
 @pytest.mark.asyncio
-async def test_bounded_replay_ignores_usage_including_history_it_no_longer_sends(
+async def test_bounded_replay_never_sends_excluded_history_for_idle_compaction(
     idle_compaction_env: _Environment,
 ) -> None:
-    """Do not pay to compact old history that the authored run limit already excludes from the next prompt."""
+    """Even a qualifying recent run must not cause a summary of runs the next reply cannot replay."""
     case = idle_compaction_env
     case.config.agents["agent"].num_history_runs = 1
-    newest = _run("recent", _LARGE[:5000])
-    identity = model_identity(case.config.models["default"])
-    newest.model, newest.model_provider = identity.id, identity.provider
-    newest.messages[-1].metrics = usage(input_tokens=4000, output_tokens=10)
-    assert newest.metadata is not None
-    newest.metadata[AI_RUN_METADATA_KEY] = {
-        "prepared_context": {"tokens": 4000},
-        "compaction": {"replay_plan": {"estimated_tokens": 2450}},
-    }
-    case.seed(_run("old"), newest)
+    store = case.seed(*(_run(f"excluded-{i}", "Excluded content") for i in range(5)), _run("qualifying"))
     await case.sweep()
     assert not case.summary.requests
-    assert (entry := case.cursor()) is not None
-    assert entry["updated_at"] == _T0 + 1
+    assert _stored(store).summary is None
+    assert case.cursor() is None
 
 
 @pytest.mark.asyncio
