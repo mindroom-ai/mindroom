@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
-from contextlib import asynccontextmanager, closing
+from contextlib import AsyncExitStack, asynccontextmanager, closing
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, unquote, urlparse
@@ -15,7 +16,7 @@ from uuid import uuid4
 
 import nio
 import pytest
-from nio.durable import DurableSyncConfig, RecordKind, SlidingSyncConfig, SyncBatch, SyncRecord
+from nio.durable import DurableSync, DurableSyncConfig, RecordKind, SlidingSyncConfig, SyncBatch, SyncRecord
 from nio.durable.transport import HttpError
 
 from mindroom import bot as bot_module
@@ -32,6 +33,7 @@ from mindroom.hooks import EVENT_BOT_READY, HookRegistry, hook
 from mindroom.matrix._owned_session import MatrixCredentials, open_owned_matrix_session
 from mindroom.matrix.durable_ingestion import consume_one_ingestion_batch
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
+from mindroom.matrix.media import durable_session_closed
 from mindroom.matrix.personal_rooms import PersonalRoomService
 from mindroom.matrix.state import MatrixState
 from mindroom.orchestration import entity_fleet
@@ -40,6 +42,7 @@ from mindroom.personal_room_lifecycle import PersonalRoomTarget
 from mindroom.room_settings import MODEL, resolve_room_setting
 from mindroom.runtime_shutdown import ShutdownBudget
 from mindroom.scheduling.runtime import ScheduledTaskRuntime
+from mindroom.startup_errors import PermanentStartupError
 from tests.access_schema_support import refresh_memberships
 from tests.bot_helpers import _hook_plugin, make_matrix_client_mock
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, legacy_default_store_client, start_call_manager
@@ -54,8 +57,6 @@ from tests.test_room_invites import _INVITEE, _handle_invite, _live_invite_scena
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
-
-    from nio.durable import DurableSync
 
     from mindroom.event_journal.store import PrincipalStore
     from tests.runtime_fakes import ReadyRuntime
@@ -262,6 +263,94 @@ async def _owned_session(bot: AgentBot, config: DurableSyncConfig | None = None)
     finally:
         await opened.session.close()
         await opened.client.close()
+
+
+@pytest.mark.asyncio
+async def test_agent_start_rejects_a_session_poisoned_by_login(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A login that returns after a swallowed crypto write failure must release ownership for a startup retry."""
+    bot = _agent_bot(tmp_path)
+    client = make_matrix_client_mock(user_id=bot.agent_user.user_id)
+    session = SimpleNamespace(poisoned=True, close=AsyncMock())
+    opened = SimpleNamespace(client=client, session=session)
+    monkeypatch.setattr(bot_module, "login_agent_owned_session", AsyncMock(return_value=opened))
+
+    with pytest.raises(RuntimeError, match="was poisoned during startup") as failure:
+        await bot.start()
+
+    assert not isinstance(failure.value, PermanentStartupError)
+    assert not bot.running
+    assert bot.client is None
+    assert bot._ingestion_session is None
+    session.close.assert_awaited_once()
+    client.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not hasattr(DurableSync, "poisoned"), reason="requires mindroom-nio's durable session status API")
+async def test_real_poisoned_sync_recovers_on_the_same_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed SQLite commit causes a fleet replacement, whose new nio client resumes on the same store."""
+    bot = _agent_bot(tmp_path)
+    runtime = cast("ReadyRuntime", bot.orchestrator)
+    successor = _agent_bot(tmp_path, orchestrator=runtime)
+    bot.running = True
+    fresh: DurableSync | None = None
+    frames = iter([b'{"next_batch":"recovered"}'])
+
+    def disk_full() -> None:
+        msg = "disk full"
+        raise sqlite3.OperationalError(msg)
+
+    async def receive(*_args: object, **_kwargs: object) -> bytes:
+        if frame := next(frames, None):
+            return frame
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    async def start_successor() -> None:
+        nonlocal fresh
+        fresh = await sessions.enter_async_context(_owned_session(successor))
+        assert fresh.cursor is None  # A failed commit must not advance the cursor.
+        skip_crypto_maintenance(fresh)
+        fresh._transport.request = receive
+        successor.running = True
+
+    def observe_poison(poisoned: AgentBot) -> None:
+        assert session.poisoned
+        assert not durable_session_closed(session.client)
+        assert bot.durable_ingestion_progress_generation() is None
+        runtime._notify_poisoned_entity(poisoned)
+
+    async with AsyncExitStack() as sessions:
+        session = await sessions.enter_async_context(_owned_session(bot))
+        skip_crypto_maintenance(session)
+        session._transport.request = AsyncMock(return_value=b'{"next_batch":"retry-me"}')
+        monkeypatch.setattr(session._store.database, "commit", disk_full)
+        monkeypatch.setattr(successor, "start", start_successor)
+        monkeypatch.setattr(successor, "_on_ingestion_frame_completion", AsyncMock())
+        monkeypatch.setattr(runtime._rooms, "setup", AsyncMock())
+        monkeypatch.setattr(
+            runtime.fleet,
+            "_hooks",
+            replace(
+                runtime.fleet._hooks,
+                create_bots=AsyncMock(return_value={bot.agent_name: successor}),
+                on_session_poisoned=observe_poison,
+            ),
+        )
+        try:
+            runtime.fleet.start_sync([bot])
+            await asyncio.wait_for(successor._ingestion_admission_progress.wait(), SETTLE_TIMEOUT_SECONDS)
+            assert runtime.agent_bots[bot.agent_name] is successor
+            assert session.poisoned
+            assert durable_session_closed(session.client)
+            assert fresh is not None
+            assert fresh.stream_id == session.stream_id
+            assert fresh.cursor == "recovered"
+        finally:
+            await runtime.stop()
+    assert durable_session_closed(fresh.client)
+    assert not successor.matrix_session_poisoned
+    assert successor.durable_ingestion_progress_generation() is None
 
 
 def _joined_frame(events: list[dict[str, object]]) -> bytes:
@@ -1035,7 +1124,8 @@ async def test_entity_removal_leaves_with_retained_input_before_closing_stores(
         monkeypatch.setattr(orchestrator.scheduled_tasks, "fail_removed", AsyncMock())
         sync_tasks: list[asyncio.Task[object]] = []
 
-        async def run_source(source_bot: AgentBot) -> None:
+        async def run_source(source_bot: AgentBot, *, on_session_poisoned: object = None) -> None:
+            del on_session_poisoned
             task = asyncio.current_task()
             assert task is not None
             sync_tasks.append(task)

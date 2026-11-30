@@ -341,7 +341,7 @@ def durable_session_closed(client: nio.AsyncClient) -> bool:
     closed, so that failure still counts as one.
     """
     session = getattr(client, "_durable_session", None)
-    return session is not None and getattr(session, "_closed", False) is True
+    return session is not None and getattr(session, "closed", False) is True
 
 
 async def upload_media_bytes(

@@ -1523,10 +1523,18 @@ class AgentBot:
             return None
         return time.monotonic() - self._last_sync_monotonic
 
+    @property
+    def matrix_session_poisoned(self) -> bool:
+        """Return whether this bot's owned durable Matrix session has been poisoned."""
+        session = self._ingestion_session
+        return session is not None and getattr(session, "poisoned", False) is True
+
     def durable_ingestion_progress_generation(self) -> int | None:
         """Return nio's commit-gated progress generation for the owned session."""
         session = self._ingestion_session
-        return session.progress_generation if session is not None else None
+        if session is None or getattr(session, "closed", False) is True or self.matrix_session_poisoned:
+            return None
+        return session.progress_generation
 
     def _mark_sync_progress(self) -> None:
         """Advance watchdog and health freshness from one sync progress event."""
@@ -1884,12 +1892,15 @@ class AgentBot:
 
     async def start(self) -> None:
         """Log in with the account the runtime prepared and start this bot's services, without joining rooms yet."""
-        client = await self._open_owned_matrix_client()
-        # Captured the moment it becomes true. A restart that logs in as a new
-        # device must not resend under the old device's transaction IDs
-        # believing they still deduplicate.
-        self._sending_device_id = client.device_id or None
         try:
+            client = await self._open_owned_matrix_client()
+            if self.matrix_session_poisoned:
+                msg = f"Matrix durable sync session for {self.agent_name} was poisoned during startup"
+                raise RuntimeError(msg)  # noqa: TRY301 - release the poisoned session with the other startup failures.
+            # Captured the moment it becomes true. A restart that logs in as a new
+            # device must not resend under the old device's transaction IDs
+            # believing they still deduplicate.
+            self._sending_device_id = client.device_id or None
             self.orchestrator.validate_managed_entity_identities()
             self._active_runs.reopen()
             self._runtime_view.mark_runtime_started()

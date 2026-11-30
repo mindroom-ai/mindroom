@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import sqlite3
 import time
 from contextlib import suppress
 from contextvars import ContextVar
@@ -15,6 +16,7 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from nio import LocalProtocolError
 from structlog.testing import capture_logs
 
 from mindroom import runtime_shutdown
@@ -163,6 +165,7 @@ class _FakeBot:
         self._last_sync_monotonic: float | None = None
         self._first_sync_done = False
         self.ingestion_quiesced = False
+        self.matrix_session_poisoned = False
         self._durable_ingestion_progress_generation: int | None = None
         self.sync_calls = 0
         self.first_call_cancelled = False
@@ -382,6 +385,86 @@ async def test_sync_supervisor_does_not_restart_quiesced_return(
 
     assert starts == 1
     assert not any(entry["event"] in {"sync_loop_returned_while_bot_running", "restarting_sync_loop"} for entry in logs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["commit", "external_write", "backoff"])
+async def test_poisoned_sync_stops_retrying(failure: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A commit failure, even between iterations, hands the dead client back to its owner once."""
+    bot = _FakeBot()
+    during_backoff = failure == "backoff"
+    error = sqlite3.OperationalError("disk full") if failure == "commit" else LocalProtocolError("sync unavailable")
+
+    async def fail_sync() -> None:
+        bot.sync_calls += 1
+        bot.matrix_session_poisoned = not during_backoff
+        raise error
+
+    bot.sync_forever = fail_sync
+
+    def retry_delay(*_args: object, **_kwargs: object) -> float:
+        assert during_backoff, "an already poisoned session must not enter retry backoff"
+        asyncio.get_running_loop().call_soon(setattr, bot, "matrix_session_poisoned", True)
+        return 0.0
+
+    monkeypatch.setattr(runtime_helpers, "retry_delay_seconds", retry_delay)
+    notified = MagicMock()
+    with capture_logs() as logs:
+        await sync_forever_with_restart(bot, max_retries=2, on_session_poisoned=notified)
+
+    notified.assert_called_once_with(bot)
+    assert bot.sync_calls == 1
+    assert bot.prepare_for_sync_shutdown_calls == 0
+    assert bot.membership_invalidations == (["sync_failure"] if during_backoff else []) + ["session_poisoned"]
+    restart = next(log for log in logs if log.get("restart_reason_category") == "session_poisoned")
+    assert (restart["event"], restart["resulting_action"], restart["will_retry"], restart["retry_count"]) == (
+        "matrix_sync_transport_restart",
+        "replace_entity",
+        False,
+        int(during_backoff),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown", ["stop", "quiesce", "cancel"])
+async def test_shutdown_wins_over_poisoned_sync(shutdown: str) -> None:
+    """A simultaneous poisoned session cannot request a replacement during intentional shutdown."""
+    bot = _FakeBot()
+    notified = MagicMock()
+
+    async def finish_sync() -> None:
+        bot.matrix_session_poisoned = True
+        if shutdown == "cancel":
+            raise asyncio.CancelledError
+        bot.running = shutdown != "stop"
+        bot.ingestion_quiesced = shutdown == "quiesce"
+        msg = "disk full"
+        raise sqlite3.OperationalError(msg)
+
+    bot.sync_forever = finish_sync
+    await sync_forever_with_restart(bot, on_session_poisoned=notified)
+    notified.assert_not_called()
+    assert "session_poisoned" not in bot.membership_invalidations
+
+
+@pytest.mark.asyncio
+async def test_bot_stop_does_not_rethrow_a_completed_journal_lane_failure(tmp_path: Path) -> None:
+    """A stop retry can finish after the first stop reports a faulted journal lane."""
+    account = AgentMatrixUser("test_agent", "@test_agent:localhost", "Test Agent", password=TEST_PASSWORD)
+    bot = make_test_agent_bot(account, runtime_paths=test_runtime_paths(tmp_path), config=Config(), rooms=[])
+
+    async def disk_full() -> None:
+        msg = "disk full"
+        raise sqlite3.OperationalError(msg)
+
+    lane = asyncio.create_task(disk_full())
+    await asyncio.wait({lane})
+    worker = bot._journal_dispatcher._worker
+    worker._lanes["!room:localhost"] = lane
+    with pytest.raises(sqlite3.OperationalError, match="disk full"):
+        await bot.stop(shutdown_intent=SYNC_RESTART_SHUTDOWN)
+    assert not worker._lanes
+    await bot.stop(shutdown_intent=SYNC_RESTART_SHUTDOWN)
 
 
 @pytest.mark.asyncio
@@ -1338,7 +1421,7 @@ async def test_sync_forever_with_restart_preserves_runtime_before_retry_backoff(
         call_count += 1
         if call_count == 1:
             msg = "sync failed once"
-            raise RuntimeError(msg)
+            raise LocalProtocolError(msg)
         bot.running = False
 
     async def prepare_for_sync_shutdown(**_kwargs: object) -> None:
@@ -2236,7 +2319,8 @@ def fleet_sync(monkeypatch: pytest.MonkeyPatch) -> _FleetSyncLog:
     """Replace the fleet's Matrix sync loop with one that idles until cancelled and records its cancellation."""
     log = _FleetSyncLog()
 
-    async def idle_sync(bot: AgentBot) -> None:
+    async def idle_sync(bot: AgentBot, *, on_session_poisoned: object = None) -> None:
+        del on_session_poisoned
         log.events.append(f"sync:{bot.agent_name}")
         task = asyncio.current_task()
         assert task is not None
@@ -2413,7 +2497,8 @@ async def test_start_runtime_waits_for_shutdown_after_initial_sync_generation_ex
     exited_sync_loops: set[str] = set()
     first_generation_exited = asyncio.Event()
 
-    async def completed_sync_supervisor(bot: AgentBot) -> None:
+    async def completed_sync_supervisor(bot: AgentBot, *, on_session_poisoned: object = None) -> None:
+        del on_session_poisoned
         exited_sync_loops.add(bot.agent_name)
         if exited_sync_loops == {"router", "general"}:
             first_generation_exited.set()
@@ -3159,13 +3244,18 @@ async def test_orchestrator_stop_cancels_all_tasks(tmp_path: Path, fleet_sync: _
                 ),
                 call(
                     5.0,
+                    owner=orchestrator._poisoned_entity_recovery_task_owner,
+                    shutdown_intent=ORDERLY_SHUTDOWN,
+                ),
+                call(
+                    5.0,
                     owner=orchestrator.turn_recovery.task_owner,
                     shutdown_intent=ORDERLY_SHUTDOWN,
                 ),
                 call(5.0, owner=slack_runtime, shutdown_intent=ORDERLY_SHUTDOWN),
             ],
         )
-        assert mock_wait.await_count == 3
+        assert mock_wait.await_count == 4
         # Slack events are refused before bots begin shutting down and before their deliveries drain,
         # and the drain finishes before any bot stops.
         assert slack_bound_at_bot_shutdown == [False, False]
@@ -3232,7 +3322,8 @@ async def test_orchestrator_stop_prioritizes_quiesce_failure_after_cleanup_failu
     sync_started = asyncio.Event()
     sync_cancelled = asyncio.Event()
 
-    async def sync_failing_on_cancel(_bot: AgentBot) -> None:
+    async def sync_failing_on_cancel(_bot: AgentBot, *, on_session_poisoned: object = None) -> None:
+        del on_session_poisoned
         sync_started.set()
         try:
             await asyncio.Event().wait()

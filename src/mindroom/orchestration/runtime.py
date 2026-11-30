@@ -645,12 +645,49 @@ async def run_shutdown_step[Result](shutdown_phase: str, operation: Awaitable[Re
     return result
 
 
-async def sync_forever_with_restart(bot: AgentBot, max_retries: int = -1) -> None:
-    """Run sync_forever with automatic restart on failure."""
+def _handle_poisoned_session(
+    bot: AgentBot,
+    *,
+    retry_count: int,
+    on_session_poisoned: Callable[[AgentBot], None] | None,
+) -> bool:
+    """Leave an irrecoverable session to the owner that can replace the whole bot."""
+    if getattr(bot, "matrix_session_poisoned", False) is not True:
+        return False
+    # A cancellation during iteration cleanup can arrive while joining a cancelled child.
+    task = asyncio.current_task()
+    if task is not None and task.cancelling():
+        return True
+    bot.invalidate_agent_reply_memberships(reason="session_poisoned")
+    logger.warning(
+        "matrix_sync_transport_restart",
+        agent=bot.agent_name,
+        active_response_count=bot.in_flight_response_count,
+        restart_reason_category="session_poisoned",
+        resulting_action="replace_entity",
+        retry_count=retry_count,
+        will_retry=False,
+    )
+    if on_session_poisoned is not None:
+        on_session_poisoned(bot)
+    return True
+
+
+async def sync_forever_with_restart(
+    bot: AgentBot,
+    max_retries: int = -1,
+    *,
+    on_session_poisoned: Callable[[AgentBot], None] | None = None,
+) -> None:
+    """Restart recoverable receive failures in place; report irreversible poisoning to the bot's owner."""
     retry_count = 0
     while _matrix_sync_receive_loop_active(bot) and (max_retries < 0 or retry_count < max_retries):
+        if _handle_poisoned_session(bot, retry_count=retry_count, on_session_poisoned=on_session_poisoned):
+            break
         outcome = await _run_sync_iteration(bot, attempt=retry_count + 1)
         if outcome.restart_reason_category is None or not _matrix_sync_receive_loop_active(bot):
+            break
+        if _handle_poisoned_session(bot, retry_count=retry_count, on_session_poisoned=on_session_poisoned):
             break
         bot.invalidate_agent_reply_memberships(reason=outcome.restart_reason_category)
         retry_count += 1

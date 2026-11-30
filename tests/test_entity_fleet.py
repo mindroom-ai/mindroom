@@ -139,7 +139,8 @@ def fake_sync(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Replace the Matrix sync loop with one that runs until cancelled and records its cancellation."""
     events: list[str] = []
 
-    async def sync_forever(bot: _Bot) -> None:
+    async def sync_forever(bot: _Bot, *, on_session_poisoned: object = None) -> None:
+        del on_session_poisoned
         events.append(f"sync:{bot.agent_name}")
         try:
             await asyncio.Event().wait()

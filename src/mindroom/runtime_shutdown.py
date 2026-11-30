@@ -83,6 +83,7 @@ RestartReasonCategory = Literal[
     "cache_write_grace_exhausted",
     "watchdog_stall",
     "sync_failure",
+    "session_poisoned",
     "unexpected_sync_return",
     "config_reload",
     "agent_shutdown",
@@ -91,6 +92,7 @@ RestartReasonCategory = Literal[
 RuntimeLifecycleAction = Literal[
     "cancel_receive_loop",
     "restart_receive_loop",
+    "replace_entity",
     "preserve_response_runtime",
     "drain_then_cancel_response_runtime",
 ]

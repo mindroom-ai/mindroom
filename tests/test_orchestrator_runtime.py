@@ -73,6 +73,7 @@ from mindroom.matrix.state import MatrixState
 from mindroom.matrix.users import INTERNAL_USER_ACCOUNT_KEY, AgentMatrixUser
 from mindroom.orchestration import config_lifecycle as config_lifecycle_module
 from mindroom.orchestration.config_updates import ConfigUpdatePlan
+from mindroom.orchestration.entity_fleet import EntityStartResults
 from mindroom.orchestration.plugin_watch import _collect_plugin_root_changes
 from mindroom.orchestration.runtime import (
     STARTUP_RETRY_INITIAL_DELAY_SECONDS,
@@ -358,7 +359,8 @@ async def test_entity_removal_recovers_original_final_before_bot_cleanup(tmp_pat
 
     sync_running = asyncio.Event()
 
-    async def receive(_bot: object) -> None:
+    async def receive(_bot: object, *, on_session_poisoned: object = None) -> None:
+        del on_session_poisoned
         sync_running.set()
         try:
             await asyncio.Event().wait()
@@ -3424,7 +3426,8 @@ class TestMultiAgentOrchestrator:
             startup_recovered.set()
             return _ApprovalStartupSweep(discarded=2, failed=0)
 
-        async def _sync_forever_with_restart(started_bot: object) -> None:
+        async def _sync_forever_with_restart(started_bot: object, *, on_session_poisoned: object = None) -> None:
+            del on_session_poisoned
             await cast("Any", started_bot)._on_sync_response(MagicMock(spec=nio.SyncResponse))
 
         with (
@@ -5944,6 +5947,181 @@ def _matrix_free_startup(orchestrator: _MultiAgentOrchestrator) -> Iterator[Asyn
         patch("mindroom.orchestration.entity_fleet.sync_forever_with_restart", new=AsyncMock()),
     ):
         yield setup
+
+
+@pytest.mark.asyncio
+async def test_poison_recovery_replaces_only_the_dead_bot_while_responses_are_active(tmp_path: Path) -> None:
+    """A live reply on a sibling must not defer a dead client's replacement or be stopped with it."""
+    runtime, _, dead = _startup_waiting_for_first_sync(tmp_path)
+    live, fresh = _startable_bot("live"), _startable_bot("general")
+    install_bots(runtime, {"live": live})
+    runtime.running = True
+    runtime._runtime_ready_event.set()
+    gate = runtime.response_admission_gate
+    assert gate.admit()
+    for bot in (dead, fresh):
+        bot.runtime_paths = runtime.runtime_paths
+        bot.ingestion_quiesced = False
+        bot.prepare_for_sync_shutdown = AsyncMock()
+    dead.matrix_session_poisoned = True
+    fresh.matrix_session_poisoned = False
+    receiving = asyncio.Event()
+
+    async def receive() -> None:
+        receiving.set()
+        await asyncio.Event().wait()
+
+    fresh.sync_forever = AsyncMock(side_effect=receive)
+
+    async def before_replacement() -> None:
+        assert gate.closed
+        assert gate.in_flight_response_count == 1
+
+    async def publish() -> None:
+        assert not gate.closed
+
+    with (
+        patch.object(runtime, "_create_managed_bot", return_value=fresh),
+        patch("mindroom.orchestrator.prepare_managed_accounts", new=AsyncMock(return_value={"general": MagicMock()})),
+        patch.object(runtime._rooms, "setup", new=AsyncMock()) as setup,
+        patch.object(runtime._rooms, "publish_room_state", side_effect=publish) as publication,
+        patch.object(runtime.config_reload, "before_runtime_replacement", side_effect=before_replacement) as before,
+    ):
+        try:
+            runtime.fleet.start_sync([dead])
+            await asyncio.wait_for(runtime.fleet._slots["general"].sync_task, SETTLE_TIMEOUT_SECONDS)
+            await asyncio.wait_for(runtime._poisoned_entity_recovery_task, SETTLE_TIMEOUT_SECONDS)
+            await asyncio.wait_for(receiving.wait(), SETTLE_TIMEOUT_SECONDS)
+            assert runtime.agent_bots["general"] is fresh
+            assert runtime.agent_bots["live"] is live
+            assert gate.in_flight_response_count == 1
+            live.stop.assert_not_awaited()
+            fresh.sync_forever.assert_awaited_once()
+            setup.assert_awaited_once_with([fresh])
+            before.assert_awaited_once()
+            publication.assert_awaited_once()
+        finally:
+            gate.release()
+            await runtime.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace", [False, True])
+async def test_poison_recovery_rechecks_the_generation_after_reload(tmp_path: Path, replace: bool) -> None:
+    """A queued callback cannot restart a generation that hot reload already removed or replaced."""
+    runtime, _, dead = _startup_waiting_for_first_sync(tmp_path)
+    runtime.running = True
+    dead.matrix_session_poisoned = True
+    replacement = _startable_bot("general") if replace else None
+    async with runtime.config_reload._response_admission_apply_lock, runtime._config_update_lock:
+        runtime._notify_poisoned_entity(dead)
+        recovery = runtime._poisoned_entity_recovery_task
+        swap_fleet_bot(runtime, "general", replacement)
+    with patch.object(runtime.fleet, "replace", wraps=runtime.fleet.replace) as replace_entity:
+        await asyncio.wait_for(recovery, SETTLE_TIMEOUT_SECONDS)
+    replace_entity.assert_not_awaited()
+    assert runtime.agent_bots.get("general") is replacement
+    assert not runtime._pending_poisoned_entities
+    runtime._notify_poisoned_entity(dead)
+    assert runtime._poisoned_entity_recovery_task is None
+
+
+@pytest.mark.asyncio
+async def test_poison_recovery_during_first_sync_keeps_startup_admission_closed(tmp_path: Path) -> None:
+    """First-sync wait leaves the apply lock free, but only startup may publish the replacement's rooms."""
+    runtime, _, dead = _startup_waiting_for_first_sync(tmp_path)
+    fresh = _startable_bot("general")
+    dead.matrix_session_poisoned = True
+    dead.prepare_for_sync_shutdown = AsyncMock()
+    dead.stop.side_effect = lambda **_: setattr(dead, "running", False)
+    original_wait = runtime._wait_for_first_syncs
+
+    async def recover_before_publication(*args: object, **kwargs: object) -> bool:
+        runtime._notify_poisoned_entity(dead)
+        await asyncio.wait_for(runtime._poisoned_entity_recovery_task, SETTLE_TIMEOUT_SECONDS)
+        assert runtime.response_admission_gate.startup_hold
+        assert runtime.response_admission_gate.closed
+        assert not runtime._runtime_ready_event.is_set()
+        setup.assert_not_awaited()
+        return await original_wait(*args, **kwargs)
+
+    with (
+        _matrix_free_startup(runtime) as setup,
+        patch("mindroom.orchestrator.prepare_managed_accounts", new=AsyncMock(return_value={"general": MagicMock()})),
+        patch.object(runtime, "_create_managed_bot", return_value=fresh),
+        patch.object(runtime, "_wait_for_first_syncs", side_effect=recover_before_publication),
+    ):
+        await _run_orchestrator_start_until_ready(runtime, wait_for_startup_maintenance=True)
+    setup.assert_awaited_once_with([fresh])
+
+
+@pytest.mark.asyncio
+async def test_poison_recovery_coalesces_bots_and_backs_off_only_the_failure(tmp_path: Path) -> None:
+    """A failed router stop must not strand a poisoned peer, and that peer's re-poison backs off too."""
+    runtime, _, general = _startup_waiting_for_first_sync(tmp_path)
+    owner = _startable_bot(ROUTER_AGENT_NAME)
+    install_bots(runtime, {ROUTER_AGENT_NAME: owner})
+    runtime.running = True
+    owner.matrix_session_poisoned = general.matrix_session_poisoned = True
+    calls: list[str] = []
+    applied = asyncio.Event()
+
+    async def replace_entity(names: list[str]) -> EntityStartResults:
+        (name,) = names
+        calls.append(name)
+        if name == ROUTER_AGENT_NAME:
+            msg = "disk full during stop"
+            raise OSError(msg)
+        swap_fleet_bot(runtime, name, _startable_bot(name))
+        applied.set()
+        return EntityStartResults()
+
+    with (
+        patch.object(orchestrator_module, "time", SimpleNamespace(monotonic=lambda: 100.0)),
+        patch.object(runtime.fleet, "replace", side_effect=replace_entity),
+    ):
+        runtime._notify_poisoned_entity(general)  # The router's failed sync has not yet reported back.
+        try:
+            await asyncio.wait_for(applied.wait(), SETTLE_TIMEOUT_SECONDS)
+            assert calls == [ROUTER_AGENT_NAME, "general"]
+            retry_at = 100.0 + STARTUP_RETRY_INITIAL_DELAY_SECONDS
+            assert runtime._pending_poisoned_entities == {ROUTER_AGENT_NAME: retry_at}
+            fresh = runtime.agent_bots["general"]
+            fresh.matrix_session_poisoned = True
+            runtime._notify_poisoned_entity(fresh)
+            assert runtime._pending_poisoned_entities == {ROUTER_AGENT_NAME: retry_at, "general": retry_at}
+            assert not runtime._config_update_lock.locked()
+        finally:
+            await runtime.stop()
+    assert runtime._poisoned_entity_recovery_task is None
+    assert not runtime._pending_poisoned_entities
+    assert calls == [ROUTER_AGENT_NAME, "general"]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_prevents_an_in_progress_poison_replacement_from_starting(tmp_path: Path) -> None:
+    """The fleet finishes releasing the poisoned client, but shutdown wins before a replacement can start."""
+    runtime, _, dead = _startup_waiting_for_first_sync(tmp_path)
+    runtime.running = True
+    dead.matrix_session_poisoned = True
+    dead.prepare_for_sync_shutdown = AsyncMock()
+    stopping, finish = asyncio.Event(), asyncio.Event()
+
+    async def stop_bot(**_kwargs: object) -> None:
+        stopping.set()
+        await finish.wait()
+
+    dead.stop.side_effect = stop_bot
+    with patch("mindroom.orchestrator.prepare_managed_accounts", new=AsyncMock()) as prepare:
+        runtime._notify_poisoned_entity(dead)
+        await asyncio.wait_for(stopping.wait(), SETTLE_TIMEOUT_SECONDS)
+        shutdown = asyncio.create_task(runtime.stop())
+        await asyncio.sleep(0)  # stop() marks the runtime stopped before its first await.
+        assert not runtime.running
+        finish.set()
+        await asyncio.wait_for(shutdown, SETTLE_TIMEOUT_SECONDS)
+    prepare.assert_not_awaited()
+    assert runtime._poisoned_entity_recovery_task is None
 
 
 @pytest.mark.asyncio
