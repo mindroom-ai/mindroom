@@ -1539,13 +1539,14 @@ class ToolJobRuntime:
                 (hot_terminal if ended else hot_active).append(snapshot)
         end = offset + limit
         hot_active.sort(key=lambda job: (-tool_job_updated_at_us(job.updated_at), job.job_id))
-        if len(hot_active) >= end:
-            return await asyncio.to_thread(deepcopy, hot_active[offset:end])
-        terminal = await self._list_cold_jobs(owner, depth, hot_ids, end - len(hot_active))
-        terminal.extend((tool_job_updated_at_us(job.updated_at), job) for job in hot_terminal)
-        terminal.sort(key=lambda item: (-item[0], item[1].job_id))
-        ordered = [*hot_active, *(job for _, job in terminal)]
-        return await asyncio.to_thread(deepcopy, ordered[offset:end])
+        ordered = hot_active
+        if len(hot_active) < end:
+            terminal = await self._list_cold_jobs(owner, depth, hot_ids, end - len(hot_active))
+            terminal.extend((tool_job_updated_at_us(job.updated_at), job) for job in hot_terminal)
+            terminal.sort(key=lambda item: (-item[0], item[1].job_id))
+            ordered = [*hot_active, *(job for _, job in terminal)]
+        page = ordered[offset:end]
+        return await asyncio.to_thread(lambda: deepcopy(page))
 
     async def wait(
         self,
