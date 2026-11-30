@@ -496,6 +496,63 @@ def test_cli_audit_is_offline(
     assert template_call["verdict"] == ("BLOCK" if policy_enabled else "ALLOW")
 
 
+@pytest.mark.parametrize(
+    ("agent_name", "template_name", "profile", "expected_status"),
+    [
+        ("pet_bob", None, "instance", 0),
+        ("assistant_bob_voice", "assistant_{username}_voice", "instance", 0),
+        ("pet_bob", None, "missing", 1),
+        ("pet_bob", None, "invalid", 1),
+        ("other", None, "instance", 1),
+    ],
+)
+def test_cli_audits_explicit_personal_call_assignments_without_roster(
+    tmp_path: Path,
+    agent_name: str,
+    template_name: str | None,
+    profile: str,
+    expected_status: int,
+) -> None:
+    """Template and instance call destinations both count; unrelated names and unknown profiles still fail."""
+    path = _audit_config_path(tmp_path, primary_blocked=False)
+    source = yaml.safe_load(path.read_text(encoding="utf-8"))
+    source["personal_agents"] = {
+        "pet": {"name": template_name, "agent": {"display_name": "Pet", "compaction": {"enabled": False}}},
+    }
+    source["calls"] = {
+        "enabled": True,
+        "agents": {"pet": "template", agent_name: profile},
+        "profiles": {
+            name: {
+                "backend": "realtime",
+                "voice": "cedar",
+                "model": name,
+                "credentials_service": "openai",
+                "tags": ["local"],
+            }
+            for name in ("template", "instance")
+        },
+    }
+    if profile == "invalid":
+        source["calls"]["profiles"][profile] = {
+            **source["calls"]["profiles"]["instance"],
+            "backend": "live",
+            "agent_model": "unknown_model",
+        }
+    path.write_text(yaml.safe_dump(source), encoding="utf-8")
+
+    result = CliRunner().invoke(app, ["config", "ai-policy", "-p", str(path), "--strict", "--json"])
+    assert result.exit_code == expected_status, result.output
+    if expected_status:
+        assert "Could not load the config source" in result.output
+    else:
+        assert {
+            (row["site"], row["destination"], row["verdict"])
+            for row in json.loads(result.stdout)["entries"]
+            if row["purpose"] == "speech"
+        } == {("calls.profiles.template", "template", "ALLOW"), ("calls.profiles.instance", "instance", "ALLOW")}
+
+
 def test_audit_validate_and_startup_warn_without_rejecting(tmp_path: Path) -> None:
     """A valid mixed-policy configuration emits warnings, but excluded fallbacks are informational only."""
     paths = test_runtime_paths(tmp_path)
@@ -604,6 +661,38 @@ def test_strict_includes_implicit_active_helpers_and_authored_personal_agents(tm
     assert entries["personal_agents.pet.users[@alice:example.org]"]["verdict"] == "ALLOW"
 
 
+@pytest.mark.parametrize("shared_room", [True, False], ids=["shared", "separate"])
+def test_strict_audits_the_implicit_thread_responder_judgment(tmp_path: Path, shared_room: bool) -> None:
+    """Thread judgment uses the router's model under judgment trust, not routing trust."""
+    path = _audit_config_path(tmp_path, primary_blocked=False)
+    source = yaml.safe_load(path.read_text(encoding="utf-8"))
+    source["ai_policy"]["purposes"] = {"judgment": []}
+    source["agents"]["mind"]["rooms"] = ["work"]
+    source["agents"]["buddy"] = {
+        "display_name": "Buddy",
+        "rooms": ["work" if shared_room else "elsewhere"],
+        "compaction": {"enabled": False},
+    }
+    source["rooms"] = {"elsewhere": {}}
+    source["room_models"] = {"work": "backup", "elsewhere": "backup", "!raw:example.org": "backup"}
+    path.write_text(yaml.safe_dump(source), encoding="utf-8")
+
+    result = CliRunner().invoke(app, ["config", "ai-policy", "-p", str(path), "--strict", "--json"])
+    assert result.exit_code == int(shared_room), result.output
+    primary = {row["site"]: row for row in json.loads(result.stdout)["entries"] if row["fallback_of"] is None}
+    assert primary["router.model"]["verdict"] == "ALLOW"
+    blocked = {(site, row["purpose"], row["destination"]) for site, row in primary.items() if row["verdict"] == "BLOCK"}
+    assert blocked == (
+        {
+            ("router.judgment", "judgment", "models.default"),
+            ("room_models.work.judgment", "judgment", "models.backup"),
+            ("room_models.!raw:example.org.judgment", "judgment", "models.backup"),
+        }
+        if shared_room
+        else set()
+    )
+
+
 @pytest.mark.parametrize("review_model", [None, "default"])
 def test_strict_skill_review_can_inherit_its_rooms_model(tmp_path: Path, review_model: str | None) -> None:
     """A chat-allowed room override still needs memory trust unless review pins its own model."""
@@ -622,9 +711,10 @@ def test_strict_skill_review_can_inherit_its_rooms_model(tmp_path: Path, review_
                         "rooms": ["work"],
                         "skill_learning": {"enabled": True, "model": review_model},
                     },
+                    "solo": {"display_name": "Solo", "skill_learning": {"enabled": True}},
                 },
                 "rooms": {"unrelated": {}},
-                "room_models": {"work": "cloud", "unrelated": "cloud"},
+                "room_models": {"work": "cloud", "unrelated": "cloud", "!raw:example.org": "cloud"},
                 "memory": "none",
             },
         ),
@@ -634,9 +724,14 @@ def test_strict_skill_review_can_inherit_its_rooms_model(tmp_path: Path, review_
     assert result.exit_code == int(review_model is None), result.output
     blocked = json.loads(result.stdout)["entries"]
     expected = (
-        [("agents.mind.skill_learning.room_models.work", "memory", "models.cloud")] if review_model is None else []
+        {
+            ("agents.mind.skill_learning.room_models.work", "memory", "models.cloud"),
+            ("agents.mind.skill_learning.room_models.!raw:example.org", "memory", "models.cloud"),
+        }
+        if review_model is None
+        else set()
     )
-    assert [(row["site"], row["purpose"], row["destination"]) for row in blocked] == expected
+    assert {(row["site"], row["purpose"], row["destination"]) for row in blocked} == expected
 
 
 @pytest.mark.parametrize("has_plugin", [False, True])

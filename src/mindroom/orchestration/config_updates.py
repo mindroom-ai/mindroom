@@ -242,7 +242,7 @@ def _call_agents_to_restart(
         for agent_name in old_agents - changed_agents
         if (bot := agent_bots.get(agent_name)) is not None and bot.active_call_requesters
     }
-    if agents_in_call and _authored_outside_knowledge_graph(config) != _authored_outside_knowledge_graph(new_config):
+    if agents_in_call and _active_call_config_signature(config) != _active_call_config_signature(new_config):
         logger.info(
             "call_agent_configuration_changed_during_call_restart_required",
             agents=sorted(agents_in_call),
@@ -252,14 +252,29 @@ def _call_agents_to_restart(
     return changed_agents
 
 
-def _authored_outside_knowledge_graph(config: Config) -> tuple[dict[str, object], object]:
-    """Return the authored config without the knowledge_graph section.
-
-    A call in progress keeps its graph lookups on the settings it joined with, as a reply in progress does, rather than
-    ending for a change that only tunes or rebuilds the graphs.
-    """
+def _active_call_config_signature(config: Config) -> tuple[dict[str, object], object]:
+    """Compare captured call settings, ignoring graph tuning and AI policy metadata."""
     authored = config.authored_model_dump()
     authored.pop("knowledge_graph", None)
+    authored.pop("ai_policy", None)
+    for destination in (
+        *authored.get("models", {}).values(),
+        *authored.get("judgments", {}).values(),
+        authored.get("reranker") or {},
+    ):
+        destination.pop("tags", None)
+    for profile in authored.get("calls", {}).get("profiles", {}).values():
+        for destination in (profile, profile.get("stt", {}), profile.get("tts", {})):
+            destination.pop("tags", None)
+    for section, fields in (("voice", ("stt",)), ("memory", ("embedder", "llm"))):
+        settings = authored.get(section, {})
+        for field in fields:
+            if (destination := settings.get(field)) is not None:
+                destination.pop("tags", None)
+                if not destination and field != "llm":
+                    settings.pop(field)
+        if not settings:
+            authored.pop(section, None)
     return authored, config.tool_approval
 
 

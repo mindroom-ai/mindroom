@@ -276,8 +276,9 @@ class KnowledgeRefreshScheduler:
         if (overlay := request.config.runtime_knowledge_base_overlay(base_id)) is not None:
             config = config.with_runtime_knowledge_base_overlay(base_id, overlay)
         elif base_id in request.config.knowledge_bases and base_id not in config.knowledge_bases:
-            # A dashboard save can reach the API before the runtime reloads.
-            return request.config
+            # A dashboard save can reach the API before the runtime reloads; carry over only the base.
+            knowledge_bases = {**config.knowledge_bases, base_id: request.config.knowledge_bases[base_id]}
+            config = config.model_copy(update={"knowledge_bases": knowledge_bases})
         if target != resolve_refresh_target(
             base_id,
             config=config,

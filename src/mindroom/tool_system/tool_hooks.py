@@ -18,8 +18,9 @@ from functools import reduce
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
-from mindroom.ai_policy import require_tool_allowed
+from mindroom.ai_policy import require_tags_allowed, require_tool_allowed
 from mindroom.background_tasks import wait_for_future_until_complete
+from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.egress_broker.env import egress_broker_enabled
 from mindroom.hooks import (
     EVENT_TOOL_AFTER_CALL,
@@ -630,7 +631,7 @@ def _record_failure(
     )
 
 
-async def _execute_bridge(  # noqa: C901, PLR0915
+async def _execute_bridge(  # noqa: C901, PLR0912, PLR0915
     tool_name: str,
     func: Callable[..., Awaitable[_ToolHookResult]],
     args: dict[str, Any],
@@ -656,11 +657,12 @@ async def _execute_bridge(  # noqa: C901, PLR0915
     policy = (runtime_context.current_config if runtime_context is not None else resolved_context.config).ai_policy
     if registered_toolkit is not None and policy is not None:
         tools = current_plugins(resolved_context.config, resolved_context.runtime_paths).tools
-        require_tool_allowed(
-            policy,
-            registered_toolkit,
-            is_ai_service=is_ai_service_tool(registered_toolkit, tools.get(registered_toolkit)),
-        )
+        is_ai_service = is_ai_service_tool(registered_toolkit, tools.get(registered_toolkit))
+        require_tool_allowed(policy, registered_toolkit, is_ai_service=is_ai_service)
+        if is_ai_service and (construction_policy := config.ai_policy) is not policy:
+            name = canonical_tool_name(registered_toolkit)
+            tags = () if construction_policy is None else construction_policy.tool_tags.get(name, ())
+            require_tags_allowed(policy, purpose="ai_tool", destination=f"tools.{name}", tags=tags, site="ai_tool")
     hook_registry = resolved_context.hooks.registry
     has_before_hooks = hook_registry.has_hooks(EVENT_TOOL_BEFORE_CALL)
     has_after_hooks = hook_registry.has_hooks(EVENT_TOOL_AFTER_CALL)

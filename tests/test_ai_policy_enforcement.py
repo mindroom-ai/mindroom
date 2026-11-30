@@ -51,6 +51,7 @@ from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.voice import handler as voice_handler
+from tests.agent_tool_helpers import call_entrypoint, toolkit_offers
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import bind_runtime_paths, test_runtime_paths
 from tests.contacts.test_turns import CONTACT_ROOM, DAVE, DAVE_PERSON, _bot, _contact, _record
@@ -599,6 +600,68 @@ async def test_ai_tools_hide_before_construction_and_recheck_retained_calls(
         with pytest.raises(AIPolicyError, match="matrix_voice_message"):
             await tool_hooks._execute_bridge("matrix_voice_message", retained, {}, **kwargs)
     retained.assert_awaited_once()
+    assert forbid_outbound_network == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("originally_tagged", [True, False], ids=["cloud-tagged", "no-original-policy"])
+async def test_ai_tool_retag_cannot_authorize_a_retained_endpoint(
+    runtime_paths: RuntimePaths,
+    forbid_outbound_network: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    originally_tagged: bool,
+) -> None:
+    """A local endpoint's new tags do not authorize a retained voice tool that still points at the cloud."""
+    name = "matrix_voice_message"
+
+    def voice_tool_config(endpoint: str, tag: str | None) -> Config:
+        return Config.model_validate(
+            {
+                "agents": {"agent": {"display_name": "Agent", "tools": [{name: {"base_url": endpoint}}]}},
+                "ai_policy": {"default": [tag], "tool_tags": {name: [tag]}} if tag else None,
+            },
+        )
+
+    config = voice_tool_config("https://speech.example.test", "cloud" if originally_tagged else None)
+    monkeypatch.setattr(metadata, "ensure_tool_deps", lambda *_a, **_kw: False)
+    toolkit = metadata.get_tool_by_name(
+        name,
+        runtime_paths,
+        tools=builtin_tool_registry(),
+        runtime_config=config,
+        tool_config_overrides=config.agents["agent"].tools[0].overrides,
+        worker_target=None,
+        runs_in_worker=False,
+    )
+    retained = toolkit_offers(toolkit, name)
+    live = voice_tool_config("http://127.0.0.1:8000", "local")
+    context = make_test_tool_runtime_context(
+        agent_name="agent",
+        target=MessageTarget.resolve("!room:localhost", None, "$event"),
+        requester_id="@user:localhost",
+        client=Mock(),
+        config=live,
+        runtime_paths=runtime_paths,
+        conversation_reader=Mock(),
+        relations=Mock(),
+    )
+
+    async def call_retained(**arguments: str) -> object:
+        return await call_entrypoint(retained, **arguments)
+
+    with tool_runtime_context(context), pytest.raises(AIPolicyError, match=name) as blocked:
+        await tool_hooks._execute_bridge(
+            name,
+            call_retained,
+            {"text": "Private words", "thread_id": "room"},
+            registered_toolkit=name,
+            detached_hooks=HookBindings(),
+            config=config,
+            runtime_paths=runtime_paths,
+            origin=None,
+            approval_gate=None,
+        )
+    assert blocked.value.destination_tags == (("cloud",) if originally_tagged else ())
     assert forbid_outbound_network == []
 
 

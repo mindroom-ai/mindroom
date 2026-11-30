@@ -992,7 +992,7 @@ def config_ai_policy(
     try:
         data, _ = load_yaml_config_source(config_path)
         # Authored config only: don't read a runtime roster, load plugins, or resolve provider settings.
-        expansion = expand_personal_agents(data, [])
+        expansion = expand_personal_agents(data, None)
         config = Config.model_validate(expansion.data, context={"suppress_deprecation_warnings": True})
         config.record_personal_agent_expansion(expansion.instances, expansion.call_templates, expansion.call_agents)
         report = audit_ai_policy(config, control_state_root=control_state_root, blocked_only=blocked_only)

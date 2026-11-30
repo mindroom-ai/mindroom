@@ -2376,6 +2376,11 @@ def _two_call_agents_config(change: Callable[[dict[str, Any]], object] | None = 
             id="tool-approval",
         ),
         pytest.param(lambda d: d["models"]["default"].update(id="new-default"), set(), id="agent-model-definition"),
+        pytest.param(
+            lambda d: d["models"]["default"].update(extra_kwargs={"metadata": {"tags": ["provider-specific"]}}),
+            set(),
+            id="provider-kwargs-tags",
+        ),
         pytest.param(lambda d: d["calls"]["profiles"]["realtime"].update(voice="cedar"), set(), id="voice"),
         pytest.param(
             lambda d: d["calls"]["profiles"]["realtime"].update(model="gpt-realtime-new"),
@@ -2449,6 +2454,29 @@ def test_a_knowledge_graph_change_leaves_an_agent_in_a_call_running() -> None:
     )
 
     assert plan.restart == set()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(lambda d: d.update(ai_policy={"default": []}), id="policy"),
+        pytest.param(lambda d: d["models"]["default"].update(tags=["local"]), id="model-tags"),
+        pytest.param(lambda d: d["calls"]["profiles"]["realtime"].update(tags=["local"]), id="profile-tags"),
+        pytest.param(lambda d: d.update(voice={"stt": {"tags": ["local"]}}), id="implicit-stt-tags"),
+    ],
+)
+def test_ai_policy_metadata_leaves_an_agent_in_a_call_running(change: Callable[[dict[str, Any]], object]) -> None:
+    """Changing trust rules or destination tags does not tear down a connected call."""
+    running_entities = {ROUTER_AGENT_NAME, "general", "writer", "helper"}
+    new_config = _two_call_agents_config(change)
+    plan = build_config_update_plan(
+        current_config=_two_call_agents_config(),
+        new_config=new_config,
+        bots=_call_bots(running_entities, in_call={"general"}),
+    )
+
+    assert not plan.restart
+    assert plan.new_config is new_config
 
 
 def test_config_update_plan_restarts_call_agents_when_administrators_change() -> None:

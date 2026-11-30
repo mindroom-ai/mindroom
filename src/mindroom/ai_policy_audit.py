@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import urlparse
 
@@ -146,8 +147,9 @@ def _agent_sites(config: Config) -> Iterator[_Site | tuple[str, str]]:
             yield _Site(f"{site}.automations.{automation.name}.model", "chat", automation.model)
         if (learning := agent.skill_learning).enabled:
             yield _Site(f"{site}.skill_learning.model", "memory", learning.model or agent.model)
-            for room in dict.fromkeys(agent.rooms if learning.model is None else ()):
-                yield _Site(f"{site}.skill_learning.room_models.{room}", "memory", config.room_models.get(room))
+            for room, ref in config.room_models.items() if learning.model is None and agent.rooms else ():
+                model = ref if room in agent.rooms or room.startswith("!") else None
+                yield _Site(f"{site}.skill_learning.room_models.{room}", "memory", model)
         if auto_flush.enabled and auto_flush.extractor.model is None and resolved.memory_backend == "file":
             yield _Site(f"{site}.memory.auto_flush", "memory", agent.model)
         cold_cache = judgments.cold_cache(config, name)
@@ -174,19 +176,30 @@ def _active_sites(config: Config, triage: dict[str, str | None]) -> Iterator[_Si
     for name, team in config.teams.items():
         yield _Site(f"teams.{name}", "chat", team.model)
         yield _compaction(f"teams.{name}", config.resolve_scope(name).history_settings.compaction_config, team.model)
-    has_entities = bool(config.agents or config.teams)
+    entities = (*config.agents.values(), *config.teams.values())
+    judge = judgments.router_judgment(config)
+    # Without a separate judge, multi-responder threads use the router's turn model.
+    counts = Counter(room for entity in entities for room in set(entity.rooms)) if judge is None else Counter()
+    shared_rooms = {room for room, count in counts.items() if count >= 2}
+    has_named_shared_room = any(not room.startswith("!") for room in shared_rooms)
     for room, ref in config.room_models.items():
         yield _Site(f"room_models.{room}", "chat", ref)
-        if has_entities:
+        if entities:
             yield _Site(f"room_models.{room}.routing", "routing", ref)
+            judgment_model = ref if room in shared_rooms or (has_named_shared_room and room.startswith("!")) else None
+            yield _Site(f"room_models.{room}.judgment", "judgment", judgment_model)
     for room, ref in config.room_thread_summary_models.items():
         yield _Site(f"room_thread_summary_models.{room}", "summary", ref)
-    if has_entities:
+    if entities:
         yield _Site("router.model", "routing", config.router.model)
-        yield _judgment("router.judgment", judgments.router_judgment(config))
+        yield (
+            _judgment("router.judgment", judge)
+            if judge is not None
+            else _Site("router.judgment", "judgment", config.router.model if shared_rooms else None)
+        )
     for trigger, alias in triage.items():
         yield _judgment(f"reactive_triggers.{trigger}.triage", judgments.resolve_judgment(config, alias))
-    if config.defaults.thread_summary_model or has_entities:
+    if config.defaults.thread_summary_model or entities:
         yield _Site("defaults.thread_summary_model", "summary", config.defaults.thread_summary_model or "default")
     rooms = (config.rooms.get(key) for key in config.managed_room_keys())
     if any(room is None or not room.description.strip() for room in rooms):
