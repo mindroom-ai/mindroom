@@ -84,6 +84,7 @@ def trigger_id_creation_lock(runtime_paths: RuntimePaths) -> Iterator[None]:
         yield
 
 
+# Adding tables or indexes requires bumping _SCHEMA_VERSION because current-version DBs skip schema writes on init.
 _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS schema_version (

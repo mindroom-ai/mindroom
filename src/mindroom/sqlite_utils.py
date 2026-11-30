@@ -43,21 +43,19 @@ def ensure_delete_journal(
     retry_seconds: float = _WAL_RETRY_SECONDS,
 ) -> None:
     """Switch to DELETE journal mode, without taking a write lock if already in DELETE mode."""
-    row = connection.execute("PRAGMA journal_mode").fetchone()
-    mode = row[0] if row is not None else None
+    mode = connection.execute("PRAGMA journal_mode").fetchone()[0]
     if str(mode).lower() == "delete":
         return
 
     deadline = time.monotonic() + timeout_seconds
     while True:
         try:
-            row = connection.execute("PRAGMA journal_mode = DELETE").fetchone()
+            mode = connection.execute("PRAGMA journal_mode = DELETE").fetchone()[0]
         except sqlite3.OperationalError as error:
             if error.sqlite_errorcode != sqlite3.SQLITE_BUSY:
                 raise
         else:
             # SQLite can return the unchanged journal mode instead of raising.
-            mode = row[0] if row is not None else mode
             if str(mode).lower() == "delete":
                 return
         if (remaining := deadline - time.monotonic()) <= 0:

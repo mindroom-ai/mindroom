@@ -1575,7 +1575,7 @@ class TriggersTools(Toolkit):
         else:
             clamped_limit = max(1, min(raw_limit, _MAX_HISTORY_LIMIT))
 
-        reactive_store = await run_blocking_until_complete(partial(ReactiveTriggerStore, context.runtime_paths))
+        reactive_store = await run_blocking_until_complete(ReactiveTriggerStore, context.runtime_paths)
         owner_ids = equivalent_requester_ids(context.requester_id, context.config, context.runtime_paths)
         is_admin = self._is_admin(context)
         room_access_cache: dict[str, bool] = {}
