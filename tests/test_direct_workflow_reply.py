@@ -90,6 +90,9 @@ def _after_start(events: list[ToolBeforeCallContext | ToolAfterCallContext]) -> 
     assert before.arguments == after.arguments
     assert after.arguments["action"] == "start"
     assert after.duration_ms >= 0
+    for ctx in (before, after):
+        assert ctx.shown is False
+        assert ctx.chat_preview() is None
     return after
 
 
@@ -123,6 +126,7 @@ async def test_saved_workflow_creates_one_reply_and_an_independent_graph_card(
     local_stack.script_store = ScriptRunStore(turn.bot.runtime_paths)
     local_stack.scripts.store = local_stack.broker.store = local_stack.script_store
     context = _wire(turn, local_stack)
+    assert turn.bot.config.agents["general"].show_tool_calls is True
     events: list[ToolBeforeCallContext | ToolAfterCallContext] = []
     plans, ended = _planner(turn, *_tool_hooks(events))
     request, prompt_block = _attributed_request(structured=structured)
@@ -241,6 +245,7 @@ async def test_start_boundary_never_runs_a_refused_workflow(
         assert _payload(turn)["status"] == "error"
         assert "model" not in _payload(turn)
     if refusal == "veto":
+        assert config.agents["general"].show_tool_calls is True
         after = _after_start(events)
         assert after.blocked
         assert after.error is None

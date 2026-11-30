@@ -18951,6 +18951,7 @@ depends_on = [
     "mindroom.delegation.lifecycle",
     "mindroom.script_runs.manager",
     "mindroom.tool_system.plugins",
+    "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.settings",
     "mindroom.tool_system.worker_routing",
     "mindroom.workflow_runs.limits",

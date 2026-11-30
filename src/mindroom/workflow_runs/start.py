@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
-from dataclasses import fields
+from dataclasses import fields, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -17,6 +17,7 @@ from mindroom.script_runs.manager import workflow_placement
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled, toolkit_is_background_excluded
 from mindroom.tool_system.agent_tools import room_turn_offers
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.settings import resolve_tool_settings
 from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
 from mindroom.tool_system.worker_routing import durable_conversation_scope, serialize_tool_execution_identity
@@ -62,7 +63,7 @@ async def authorize_direct_start(
     if needs_approval:
         msg = "Starting this workflow requires tool approval."
         raise WorkflowRunStoreError(msg)
-    hooks = partial(
+    dispatch = partial(
         dispatch_external_tool_hooks,
         execution_identity=context.execution_identity,
         config=config,
@@ -70,6 +71,11 @@ async def authorize_direct_start(
         tool_name="workflow_write",
         arguments=call,
     )
+
+    async def hooks(**kwargs: Any) -> str | None:  # noqa: ANN401 - forward the phase's hook arguments
+        with tool_runtime_context(replace(context, tool_calls_shown=False)):
+            return await dispatch(**kwargs)
+
     after = partial(hooks, before=False)
     if (declined := await hooks(before=True, registered_toolkit="workflow")) is not None:
         await after(result=declined, blocked=True)
