@@ -9,9 +9,14 @@ from math import isfinite
 from typing import TYPE_CHECKING, Any
 
 from mindroom.ai_run_metadata import ReplyUsage, prior_usage_by_run, turn_usage
-from mindroom.budgets.pricing import format_cost_usd, model_prices, run_cost_usd
+from mindroom.budgets.pricing import format_cost_usd, model_prices, price_provider_calls, run_cost_summary
 from mindroom.constants import AI_RUN_METADATA_VERSION, LEGACY_COST_ID
-from mindroom.delegation.cost import received_subagent_cost_usd, stored_receipts
+from mindroom.delegation.cost import (
+    received_delegation_ids,
+    received_subagent_cost_unknown,
+    received_subagent_cost_usd,
+    stored_receipts,
+)
 from mindroom.llm.runs import TeamRunRecord, provider_calls_from_dicts, run_tool_executions
 from mindroom.llm.usage import TokenCounts, team_run_usage
 from mindroom.logging_config import get_logger
@@ -42,6 +47,7 @@ class RunTelemetry:
     time_to_first_token_ms: float | None = None
     duration_ms: float | None = None
     cost_usd: Decimal | None = None
+    cost_unknown: bool = False
     subagents_cost_usd: Decimal | None = None
     tool_count: int | None = None
     tool_error_count: int | None = None
@@ -80,6 +86,7 @@ def project_run_telemetry(
     budget_fallback_from: str | None,
     earlier_calls: tuple[ProviderCall, ...] = (),
     subagents_usd: float | None = None,
+    subagents_cost_unknown: bool = False,
 ) -> RunTelemetry:
     """Summarize a root run, including its team's members and any usage carried from spent attempts."""
     members = record.ended_member_runs if isinstance(record, TeamRunRecord) else ()
@@ -90,13 +97,16 @@ def project_run_telemetry(
     resolved_name = record.model_name or model_name
     configured = config.models.get(resolved_name) if resolved_name is not None else None
     model_id = record.model or (configured.id if configured is not None else None)
-    cost = run_cost_usd(metrics, model_provider=record.model_provider, model_id=model_id, prices=model_prices(config))
+    provider, prices = record.model_provider, model_prices(config)
+    cost, usage_unknown = run_cost_summary(metrics, model_provider=provider, model_id=model_id, prices=prices)
+    subagents_unknown = subagents_cost_unknown or bool(received_delegation_ids(record.metadata))
     if subagents_usd is None and (receipts := stored_receipts(record.metadata)):
         subagents_usd = sum(receipts.values())
     tools = run_tool_executions(record)
     calls = {call.provider_attempt_id: call for call in earlier_calls}
     for run in (*members, record):
         calls.update((call.provider_attempt_id, call) for call in run.provider_calls)
+    provider_calls, calls_unknown = price_provider_calls(calls.values(), prices)
     workflow_run_id = (record.metadata or {}).get("workflow_run_id")
     return RunTelemetry(
         run_id=record.run_id,
@@ -104,17 +114,18 @@ def project_run_telemetry(
         workflow_run_id=workflow_run_id if isinstance(workflow_run_id, str) else None,
         model_name=resolved_name,
         model_id=model_id,
-        provider=record.model_provider or (configured.provider if configured is not None else None),
+        provider=provider or (configured.provider if configured is not None else None),
         fallback_from=model_name if resolved_name != model_name else None,
         budget_fallback_from=budget_fallback_from,
         tokens=metrics.tokens if metrics is not None and metrics.reported else None,
         time_to_first_token_ms=_milliseconds(metrics.time_to_first_token) if metrics is not None else None,
         duration_ms=_milliseconds(metrics.duration) if metrics is not None else None,
         cost_usd=_usd(cost),
+        cost_unknown=usage_unknown or calls_unknown or subagents_unknown,
         subagents_cost_usd=_usd(subagents_usd),
         tool_count=len(tools),
         tool_error_count=sum(tool.is_error is True for tool in tools),
-        provider_calls=tuple(calls.values()),
+        provider_calls=provider_calls,
     )
 
 
@@ -123,6 +134,7 @@ def workflow_reply_summary(
     origin: str | None,
     run_id: str,
     session_id: str,
+    config: Config,
 ) -> tuple[RunTelemetry, dict[str, Any]]:
     """Project one no-model reply; the child usage ledger, not this reply, owns the spend."""
     payload: dict[str, Any] = {"version": AI_RUN_METADATA_VERSION, "run_id": run_id, "session_id": session_id}
@@ -134,6 +146,8 @@ def workflow_reply_summary(
     calls = {call.provider_attempt_id: call for group in groups for call in group}
     costs = [entry["cost_usd"] for entry in entries if entry.get("cost_usd") is not None]
     spend = sum(costs) if costs else None
+    provider_calls, calls_unknown = price_provider_calls(calls.values(), model_prices(config))
+    cost_unknown = len(costs) != len(entries) or any(entry.get("cost_unknown") for entry in entries) or calls_unknown
     end = datetime.fromisoformat(run.finished_at) if run.finished_at else datetime.now(UTC)
     duration = max(0.0, (end - datetime.fromisoformat(run.created_at)).total_seconds())
     tool_count = sum(entry.get("tools", 0) for entry in entries)
@@ -141,7 +155,7 @@ def workflow_reply_summary(
     payload.update(workflow_run_id=run.run_id, usage=usage, tools={"count": tool_count})
     if spend is not None:
         payload["cost"] = {"subagents_usd": format_cost_usd(spend)}
-    if len(costs) != len(entries):
+    if cost_unknown:
         payload["cost_unknown"] = True
     return RunTelemetry(
         run_id=run_id,
@@ -149,9 +163,10 @@ def workflow_reply_summary(
         tokens=tokens,
         duration_ms=duration * 1000,
         subagents_cost_usd=_usd(spend),
+        cost_unknown=cost_unknown,
         tool_count=tool_count,
         tool_error_count=sum(entry.get("tool_errors", 0) for entry in entries),
-        provider_calls=tuple(sorted(calls.values(), key=lambda call: (call.started_at, call.provider_attempt_id))),
+        provider_calls=tuple(sorted(provider_calls, key=lambda call: (call.started_at, call.provider_attempt_id))),
     ), payload
 
 
@@ -189,6 +204,7 @@ class TurnTelemetry:
                 budget_fallback_from=self.budget_fallback_from,
                 earlier_calls=self.run.provider_calls if self.run is not None else earlier_calls,
                 subagents_usd=received_subagent_cost_usd(),
+                subagents_cost_unknown=received_subagent_cost_unknown(),
             )
         except Exception:
             logger.exception("run_telemetry_projection_failed", run_id=record.run_id)

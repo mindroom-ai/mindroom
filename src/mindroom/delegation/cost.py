@@ -120,6 +120,12 @@ def received_subagent_cost_usd() -> float | None:
     return None if cost is None else cost.usd
 
 
+def received_subagent_cost_unknown() -> bool:
+    """Return whether a subagent turn received in this context lacks a price."""
+    cost = _RECEIVING.get()
+    return cost is not None and cost.unknown
+
+
 def stored_receipts(metadata: Mapping[str, Any] | None) -> dict[str, float]:
     """Return the receipts a run's ``metadata`` stores, as ``receipts_metadata`` wrote them; only a number is a cost."""
     stored = stored_by_id(metadata, SUBAGENT_RECEIPTS_RUN_METADATA_KEY, SUBAGENT_COST_RUN_METADATA_KEY)

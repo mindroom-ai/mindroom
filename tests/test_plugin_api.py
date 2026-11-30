@@ -318,7 +318,7 @@ _SIGNATURES = {
     "PluginLifecycle": "(plugin_name, process_state)",
     "ProviderCall": (
         "(*, provider_attempt_id, provider, started_at, duration_ms, outcome, model_name, model_id, run_id, "
-        "parent_run_id, workflow_run_id, tokens, time_to_first_token_ms)"
+        "parent_run_id, workflow_run_id, tokens, time_to_first_token_ms, cost_usd, node_name)"
     ),
     "PublicFetchError": "(message, *, code, status_code)",
     "PublicFetchResult": "(url, content_type, content)",
@@ -342,7 +342,8 @@ _SIGNATURES = {
     ),
     "RunTelemetry": (
         "(*, run_id, parent_run_id, workflow_run_id, model_name, model_id, provider, fallback_from, budget_fallback_from, "
-        "tokens, time_to_first_token_ms, duration_ms, cost_usd, subagents_cost_usd, tool_count, tool_error_count, provider_calls)"
+        "tokens, time_to_first_token_ms, duration_ms, cost_usd, cost_unknown, subagents_cost_usd, tool_count, "
+        "tool_error_count, provider_calls)"
     ),
     "ScheduleFiredContext": (
         f"({_HOOK}, task_id, workflow, room_id, thread_id, created_by, message_text, suppress, *, {_HOOK_HELPERS})"
@@ -781,7 +782,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 45), "558807b43a56d5ea59cdabdf70ef0a312bc81fd228c047f6292ead61267133e7")
+_PINNED_VERSION = ((1, 46), "6399a6c8258809d4b6ba5d860f7d4cbed7d5495f211d18848701cd217740f9f9")
 
 
 def _is_enum(obj: object) -> bool:

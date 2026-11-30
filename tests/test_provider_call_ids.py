@@ -257,7 +257,14 @@ def test_provider_call_codec_ignores_unknown_fields_but_not_malformed_known_valu
         time_to_first_token_ms=0.0,
     )
     payload = call.to_dict() | {"body": "private", "tokens": {"input_tokens": 7, "future_counter": 1}}
+    assert not {"cost_usd", "node_name"} & payload.keys()
     assert ProviderCall.from_dict(payload) == call
+    priced = ProviderCall.from_dict(payload | {"cost_usd": 0, "node_name": "review"})
+    assert priced is not None
+    assert isinstance(priced.cost_usd, float)
+    assert priced.cost_usd == 0
+    assert priced.to_dict()["node_name"] == "review"
+    assert ProviderCall.from_dict(priced.to_dict()) == priced
     for invalid in (
         {},
         payload | {"duration_ms": True},
@@ -265,6 +272,8 @@ def test_provider_call_codec_ignores_unknown_fields_but_not_malformed_known_valu
         payload | {"started_at": float("nan")},
         payload | {"outcome": "unknown"},
         payload | {"run_id": []},
+        payload | {"node_name": 1},
+        *(payload | {"cost_usd": cost} for cost in (True, -1, float("nan"), float("inf"), 10**400, "0.1")),
         payload | {"tokens": {"input_tokens": True}},
     ):
         assert ProviderCall.from_dict(invalid) is None

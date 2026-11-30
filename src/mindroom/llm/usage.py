@@ -313,6 +313,7 @@ class ProviderCall:
 
     ``started_at`` is the dispatch time in Unix epoch seconds; durations are in milliseconds. An interrupted
     attempt can report tokens even without completing; ``tokens=None`` means no usage was reported.
+    ``cost_usd`` prices this attempt alone; ``node_name`` identifies its workflow node when applicable.
     """
 
     provider_attempt_id: str
@@ -327,6 +328,8 @@ class ProviderCall:
     workflow_run_id: str | None = None
     tokens: TokenCounts | None = None
     time_to_first_token_ms: float | None = None
+    cost_usd: float | None = None
+    node_name: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return the JSON shape, keeping zero timings and counters and omitting absent fields."""
@@ -346,13 +349,13 @@ class ProviderCall:
             )
             or any(
                 values.get(name) is not None and not isinstance(values[name], str)
-                for name in ("model_name", "model_id", "run_id", "parent_run_id", "workflow_run_id")
+                for name in ("model_name", "model_id", "run_id", "parent_run_id", "workflow_run_id", "node_name")
             )
         ):
             return None
-        for name in ("started_at", "duration_ms", "time_to_first_token_ms"):
+        for name in ("started_at", "duration_ms", "time_to_first_token_ms", "cost_usd"):
             value = values.get(name)
-            if name == "time_to_first_token_ms" and value is None:
+            if name in ("time_to_first_token_ms", "cost_usd") and value is None:
                 continue
             minimum = -float_info.max if name == "started_at" else 0
             if isinstance(value, bool) or not isinstance(value, int | float) or not minimum <= value <= float_info.max:

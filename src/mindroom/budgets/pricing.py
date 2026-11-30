@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from math import isfinite
 from typing import TYPE_CHECKING
 
 from mindroom.llm.usage import TokenCounts
@@ -12,11 +13,11 @@ from mindroom.providers.identity import model_identity
 from mindroom.usage.legacy_usage_storage import current_provider_name
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Mapping
 
     from mindroom.config.main import Config
     from mindroom.config.models import ModelPricing
-    from mindroom.llm.usage import RunMetrics
+    from mindroom.llm.usage import ProviderCall, RunMetrics
 
 logger = get_logger(__name__)
 
@@ -103,6 +104,27 @@ def _priced_counts(counts: TokenCounts) -> TokenCounts:
     )
 
 
+def price_provider_calls(
+    calls: Iterable[ProviderCall],
+    prices: Mapping[tuple[str, str], PricedModel],
+) -> tuple[tuple[ProviderCall, ...], bool]:
+    """Fill absent attempt prices and report whether any billable counters remain unpriced."""
+    priced_calls = []
+    unknown = False
+    for call in calls:
+        tokens = call.tokens
+        if call.cost_usd is None and tokens is not None and (counts := _priced_counts(tokens)) != TokenCounts():
+            model_id = call.model_id
+            priced = prices.get((current_provider_name(call.provider), model_id)) if model_id is not None else None
+            amount = cost_usd(counts, priced) if priced is not None else None
+            if amount is not None and isfinite(amount):
+                priced_calls.append(replace(call, cost_usd=amount))
+                continue
+            unknown = True
+        priced_calls.append(call)
+    return tuple(priced_calls), unknown
+
+
 def run_cost_usd(
     metrics: RunMetrics | None,
     *,
@@ -115,22 +137,44 @@ def run_cost_usd(
     Per-model details price every model the run used, such as team members on other models,
     as budgets do; without them the run's usage counters are priced at the run's own model.
     """
+    return run_cost_summary(metrics, model_provider=model_provider, model_id=model_id, prices=prices)[0]
+
+
+def run_cost_summary(
+    metrics: RunMetrics | None,
+    *,
+    model_provider: str | None,
+    model_id: str | None,
+    prices: Mapping[tuple[str, str], PricedModel],
+) -> tuple[float | None, bool]:
+    """Return the known spend and whether any billable run counters were not priced."""
     if metrics is None:
-        return None
+        return None, False
     # A run paused before its route's per-API name was retired resumes with entries under that name.
     entries = [
         ((current_provider_name(entry.provider), entry.id), _priced_counts(entry.tokens))
         for model_type_entries in (metrics.details or {}).values()
         for entry in model_type_entries
     ]
-    if not entries and model_provider is not None and model_id is not None:
-        entries = [((model_provider, model_id), _priced_counts(metrics.tokens))]
+    root = _priced_counts(metrics.tokens)
+    unknown = False
+    if entries:
+        # A carried or member run without per-model details can leave counters outside the breakdown.
+        covered = sum((totals for _, totals in entries[1:]), entries[0][1])
+        unknown = root != covered and any(count > 0 for count in (root - covered).to_dict().values())
+    elif model_provider is not None and model_id is not None:
+        entries = [((model_provider, model_id), root)]
+    else:
+        return None, root != TokenCounts()
     cost: float | None = None
     for key, totals in entries:
-        priced = prices.get(key)
-        if priced is not None and totals != TokenCounts():
+        if totals == TokenCounts():
+            continue
+        if (priced := prices.get(key)) is None:
+            unknown = True
+        else:
             cost = (cost or 0.0) + cost_usd(totals, priced)
-    return cost
+    return cost, unknown
 
 
 def format_cost_usd(value: float) -> str:

@@ -121,6 +121,7 @@ async def test_terminal_hooks_share_usage_and_recorded_tool_errors(
     assert run is terminal
     assert run.tokens == first.tokens + second.tokens
     assert run.cost_usd is None
+    assert run.cost_unknown
     assert run.subagents_cost_usd is None
     assert (run.tool_count, run.tool_error_count) == (1, 1)
     attempt_ids = {call.provider_attempt_id for call in run.provider_calls}
@@ -174,9 +175,10 @@ async def test_budget_selection_and_provider_failover_have_distinct_predecessors
     assert run is not None
     assert (run.model_name, run.fallback_from, run.budget_fallback_from) == ("backup", "budget", "default")
     assert run.cost_usd == Decimal("0.000005")
-    assert [(call.model_id, call.outcome) for call in run.provider_calls] == [
-        ("budget-route", "failed"),
-        ("backup-route", "completed"),
+    assert not run.cost_unknown
+    assert [(call.model_id, call.outcome, call.cost_usd) for call in run.provider_calls] == [
+        ("budget-route", "failed", None),
+        ("backup-route", "completed", 0.000005),
     ]
 
 

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, cast
 
 from mindroom.ai import run_delegated_child_response
 from mindroom.ai_run_metadata import merge_usage, prior_usage_by_run, turn_usage
-from mindroom.budgets.pricing import model_prices, run_cost_usd
+from mindroom.budgets.pricing import model_prices, run_cost_summary
 from mindroom.constants import LEGACY_COST_ID
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.cost import SubagentCost, received_delegation_ids, stored_direct_runs, stored_receipts
@@ -618,6 +618,7 @@ async def _job_outcome(
     )
     usage: _TurnUsage = []
     prices = model_prices(runtime.config)
+    node_name = node.name or node.key
     for is_final, rec in (*((False, r) for r in cut_short), (True, record)):
         if rec is None:
             continue
@@ -625,12 +626,15 @@ async def _job_outcome(
         attempt = (reading.attempt if is_final else reading.attempt - 1) if continued else node.attempt
         prior = prior_usage_by_run(rec.metadata)
         used = turn_usage(tuple(prior.values()), rec.metrics)
-        own = run_cost_usd(used, model_provider=rec.model_provider, model_id=rec.model, prices=prices)
+        own, cost_unknown = run_cost_summary(used, model_provider=rec.model_provider, model_id=rec.model, prices=prices)
         tools = {run_id: tool_evidence.get(run_id, []) for run_id in (rec.run_id, *prior)}
         worked = own is not None or any(tools.values()) or _did_model_work(rec, used)
         if worked or (is_final and job.status == "completed"):
             key: int | str = turn_num if is_final else f"{_EARLIER_TURN}{rec.run_id}"
-            usage.append((key, attempt, await _spent(rec, used, own, runtime, reading.run_id, evidence=tools)))
+            entry = await _spent(rec, used, own, runtime, reading.run_id, node_name=node_name, evidence=tools)
+            if cost_unknown or received_delegation_ids(rec.metadata):
+                entry["cost_unknown"] = True
+            usage.append((key, attempt, entry))
         theirs = child.subagents_cost_usd if is_final else SubagentCost(stored_receipts(rec.metadata)).usd
         if theirs is not None:
             # An entry of its own: a turn without a price keeps what its subagents are known to have cost.
@@ -704,6 +708,7 @@ async def _spent(
     runtime: AgentRuntime,
     workflow: str,
     *,
+    node_name: str,
     evidence: ChildToolEvidence,
 ) -> dict[str, object]:
     """Keep content-free evidence separately from the charges already attributed to the child turns."""
@@ -737,7 +742,11 @@ async def _spent(
         "tools": len(tools),
         "tool_errors": sum(tool.is_error is True for tool in tools),
         "provider_calls": [
-            replace(call, workflow_run_id=call.workflow_run_id or workflow).to_dict()
+            replace(
+                call,
+                workflow_run_id=call.workflow_run_id or workflow,
+                node_name=(call.node_name or node_name) if record is run else call.node_name,
+            ).to_dict()
             for record in (run, *children)
             for call in record.provider_calls
         ],
