@@ -62,6 +62,7 @@ from mindroom.file_access import agent_file_access
 from mindroom.logging_config import get_logger
 from mindroom.media_delivery import view_agent_image
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
+from mindroom.room_model_policy import RoomModelPolicy, room_model_policy_scope
 from mindroom.runtime_env_policy import (
     CREDENTIALS_ENCRYPTION_KEY_ENV,
     KUBERNETES_POD_LIMIT_ENV_NAMES,
@@ -154,6 +155,7 @@ from mindroom.workers.protocol import (
     ViewFileRequest,
     ViewFileResponse,
     WorkerFailure,
+    WorkerRoomModelScope,
     WorkerRoute,
 )
 
@@ -638,6 +640,7 @@ class PreparedSandboxRunnerExecuteRequest(BaseModel):
     tool_output_workspace_root: str | None = None
     run_as_job: bool = False
     structured_result: bool = False
+    room_model_scope: WorkerRoomModelScope | None = None
     track_output_writes: bool = False
     sandbox: bool = False
     shell_scope_id: str | None = None
@@ -1268,6 +1271,7 @@ def _prepare_execute_request(call: _ExecuteCall) -> _PreparedSandboxRequestConte
         function_name=request.function_name,
         run_as_job=request.run_as_job,
         structured_result=request.structured_result,
+        room_model_scope=request.room_model_scope,
         track_output_writes=call.track_output_writes,
         shell_scope_id=request.shell_scope_id,
         args=list(request.args),
@@ -1430,17 +1434,22 @@ async def _execute_prepared_request_inprocess(
     *,
     credentials_manager: CredentialsManager | None = None,
 ) -> ExecuteResponse:
-    try:
-        execution_identity, toolkit, entrypoint = _resolve_prepared_entrypoint(
-            prepared,
-            runtime_paths,
-            config,
-            tools,
-            credentials_manager=credentials_manager,
-        )
-    except OAuthConnectionRequired as exc:
-        return _oauth_connection_required_response(prepared, exc)
-    return await _invoke_resolved_entrypoint(prepared, execution_identity, toolkit, entrypoint)
+    scope = prepared.room_model_scope
+    lock = RoomModelPolicy(*scope) if isinstance(scope, tuple) else None
+    if lock is not None and (metadata := tools.get(prepared.tool_name)) is not None and metadata.ai_service_tool:
+        return ExecuteResponse(ok=False, error="Tool is disabled by the room model lock.", failure_kind="tool")
+    with room_model_policy_scope(lock) if scope is not None else nullcontext():
+        try:
+            execution_identity, toolkit, entrypoint = _resolve_prepared_entrypoint(
+                prepared,
+                runtime_paths,
+                config,
+                tools,
+                credentials_manager=credentials_manager,
+            )
+        except OAuthConnectionRequired as exc:
+            return _oauth_connection_required_response(prepared, exc)
+        return await _invoke_resolved_entrypoint(prepared, execution_identity, toolkit, entrypoint)
 
 
 _inprocess_shell_registry = ProcessRegistry()

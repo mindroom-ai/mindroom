@@ -21,6 +21,7 @@ from pydantic import ValidationError
 from mindroom.credentials.manager import load_scoped_credentials
 from mindroom.credentials.policy import credential_service_policy
 from mindroom.logging_config import get_logger
+from mindroom.room_model_policy import PolicyScopeState, RoomModelPolicy, current_room_model_policy
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_system.media_transport import decode_media_result, is_media_result_envelope
@@ -62,6 +63,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import CallOutputStream
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
     from mindroom.workers.backend import WorkerBackend
+    from mindroom.workers.protocol import WorkerRoomModelScope
 
 _SANDBOX_PROXY_TOKEN_HEADER = "x-mindroom-sandbox-token"  # noqa: S105
 _EXECUTE_CANCEL_TIMEOUT_SECONDS = 10.0
@@ -633,6 +635,13 @@ def _worker_error_outcome(result: object, *, counts_as_tool_failure: bool = True
     )
 
 
+def _worker_room_model_scope() -> WorkerRoomModelScope | None:
+    policy = current_room_model_policy()
+    if isinstance(policy, RoomModelPolicy):
+        return policy.room_id, policy.allowed_models, policy.fail_closed_reason
+    return "unlocked" if policy is PolicyScopeState.UNLOCKED else None
+
+
 def execute_worker_proxy_request(
     *,
     config: WorkerProxyClientConfig,
@@ -684,6 +693,7 @@ def execute_worker_proxy_request(
                 sent: dict[str, object] = {
                     "run_as_job": run_as_job,
                     "structured_result": structured_result_requested(),
+                    "room_model_scope": _worker_room_model_scope(),
                     **({"shell_scope_id": shell_scope.scope_id} if shell_scope is not None else {}),
                 }
                 sent.update(

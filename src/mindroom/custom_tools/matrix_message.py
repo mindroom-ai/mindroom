@@ -17,6 +17,7 @@ from mindroom.custom_tools.attachment_helpers import (
     resolve_context_thread_id,
     resolve_requested_room_id,
     room_access_allowed,
+    room_model_access_allowed,
 )
 from mindroom.custom_tools.matrix_agent_discovery import available_room_agents
 from mindroom.custom_tools.matrix_helpers import check_rate_limit
@@ -141,6 +142,8 @@ async def _resolve_dispatch_target(
         candidates = await available_room_agents(context, room_id)
         selected = next((candidate for candidate in candidates if candidate.name == recipient), None)
         if selected is None:
+            if not await room_model_access_allowed(context, room_id):
+                return "Recipient is not available in this room."
             names = ", ".join(candidate.name for candidate in candidates) or "none"
             return f"Recipient '{recipient}' is not available in this room. Available recipients: {names}."
         recipient_user_id = selected.matrix_user_id
@@ -360,6 +363,8 @@ class MatrixMessageTools(Toolkit):
         limit: int | None,
         send_claim: MatrixMessageSendClaim | None = None,
     ) -> str:
+        if not await room_model_access_allowed(context, room_id, write=action != "read"):
+            return self._payload("error", room_id=room_id, message="Room model lock denies access to the target room.")
         child = running_child_run() if action == "send" and room_id == context.room_id else None
         rate_limit = partial(self._check_rate_limit, context, room_id, weight=1 + len(attachments))
         # Keep the original rate-limit order except where a child's final target must be checked first.

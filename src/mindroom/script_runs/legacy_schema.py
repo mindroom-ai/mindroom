@@ -8,6 +8,8 @@ if TYPE_CHECKING:
     import sqlite3
 
 _SCRIPT_RUN_COLUMN_MIGRATIONS = (
+    # Existing runs still use their durable Matrix execution identity as an origin.
+    ("origin_room_ids_json", "ALTER TABLE script_runs ADD COLUMN origin_room_ids_json TEXT NOT NULL DEFAULT '[]'"),
     # LEGACY_COMPAT: Script-run rows without a recovery signature column.
     # Legacy format: Script-run rows lacked recovery_signature.
     # Last legacy release: v2026.9.123; replacement: v2026.9.124 added recovery_signature for adopting a running worker.

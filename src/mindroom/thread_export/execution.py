@@ -14,6 +14,8 @@ import nio
 from mindroom.logging_config import get_logger
 from mindroom.matrix.joined_members import read_joined_members
 from mindroom.matrix.room_history_reads import enumerate_room_thread_root_ids
+from mindroom.room_model_policy import RoomLockState, room_lock_state
+from mindroom.room_settings import refresh_allowed_models
 from mindroom.thread_export.models import (
     ThreadExportAccumulator,
     ThreadExportRoom,
@@ -116,12 +118,21 @@ async def _authorized_room_accumulators(
     client: nio.AsyncClient,
     room: ThreadExportRoom,
     accumulators: Sequence[ThreadExportAccumulator],
+    config: Config,
+    runtime_paths: RuntimePaths,
 ) -> list[ThreadExportAccumulator]:
     """Return targets authorized for one room, removing exports only on definitive revocation."""
-    eligible = [accumulator for accumulator in accumulators if target_accepts_room(accumulator.target, room)]
+    await refresh_allowed_models(client, runtime_paths, room.room_id)
+    lock = room_lock_state(config, runtime_paths, room.room_id, require_observed=True)
+    eligible = []
     for accumulator in accumulators:
-        if not target_accepts_room(accumulator.target, room):
+        if not target_accepts_room(accumulator.target, room, lock):
             await asyncio.to_thread(retract_room_export, accumulator, room)
+        elif lock is RoomLockState.UNVERIFIED:
+            accumulator.retained_room_keys.add(room.key)
+            accumulator.failed_items.append(failure_for_room(room, "Could not verify room model lock state"))
+        else:
+            eligible.append(accumulator)
 
     scoped = [accumulator for accumulator in eligible if accumulator.target.required_member_user_ids]
     authorized = [accumulator for accumulator in eligible if not accumulator.target.required_member_user_ids]
@@ -342,7 +353,7 @@ async def export_threads_for_targets_for_client(
     accumulators = tuple(ThreadExportAccumulator(target=target) for target in targets)
 
     for room in rooms:
-        authorized = await _authorized_room_accumulators(client, room, accumulators)
+        authorized = await _authorized_room_accumulators(client, room, accumulators, config, runtime_paths)
         if not authorized:
             continue
         for accumulator in authorized:

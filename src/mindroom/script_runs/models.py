@@ -73,6 +73,7 @@ class ScriptRunRecord:
     grants: tuple[ScriptToolGrant, ...]
     token_hash: str
     preapprove_launch_grants: bool = False
+    origin_room_ids: tuple[str, ...] = ()
     thread_root_event_id: str | None = None
     execution_identity: dict[str, object] = field(default_factory=dict)
     worker_key: str | None = None

@@ -49,10 +49,12 @@ from mindroom.tool_system.invocation import (
     ToolCall,
     ToolCallContext,
     ToolNext,
+    ai_service_tool_refusal,
     client_tool_result,
     run_tool_call,
 )
 from mindroom.tool_system.progress import structured_tool_result
+from mindroom.tool_system.room_policy import tool_context_room_policy
 from mindroom.tool_system.runtime_context import (
     DetachedToolRuntime,
     tool_execution_scope,
@@ -708,25 +710,28 @@ class ScriptToolBroker:
         correlation_id = f"background-script:{run.run_id}:{call.call_id}"
         execution_started = False
         try:
-            prepared = await asyncio.to_thread(
-                self._prepare_execution,
-                run,
-                call,
-                correlation_id,
-            )
-            # A failed connect raises before the call starts; the close finishes before its receipt is published.
-            async with toolkit_call_lifetime(prepared.toolkit, self._cleanups):
-                execution_started = True
-                # Workflows store whole results and their metadata; the shared shell SDK also needs the exit code.
-                structured = workflow or structured_shell
-                with structured_tool_result() if structured else nullcontext() as metadata:
-                    result = await self._run_prepared_execution(
-                        prepared,
-                        run=run,
-                        call=call,
-                        origin=origin,
-                        arguments=request.arguments,
-                    )
+            context = await asyncio.to_thread(self.runtime_resolver.resolve, run, correlation_id=correlation_id)
+            async with tool_context_room_policy(context, run.origin_room_ids, force=False):
+                prepared = await asyncio.to_thread(
+                    self._prepare_execution,
+                    run,
+                    call,
+                    correlation_id,
+                    context,
+                )
+                # A failed connect raises before the call starts; the close finishes before its receipt is published.
+                async with toolkit_call_lifetime(prepared.toolkit, self._cleanups):
+                    execution_started = True
+                    # Workflows store whole results and their metadata; the shared shell SDK also needs the exit code.
+                    structured = workflow or structured_shell
+                    with structured_tool_result() if structured else nullcontext() as metadata:
+                        result = await self._run_prepared_execution(
+                            prepared,
+                            run=run,
+                            call=call,
+                            origin=origin,
+                            arguments=request.arguments,
+                        )
             if workflow:
                 # The tool's effect happened and its receipt is not saved yet: where a crash test stops MindRoom.
                 await hold("before_receipt")
@@ -840,18 +845,21 @@ class ScriptToolBroker:
             )
 
             workflow_call = _WORKFLOW_CALL.get()
-            if workflow_call is None:
-                return await run_tool_call(function, arguments, call_context, middleware=(policy,))
 
-            async def mark_effect_started(tool_call: ToolCall, call_next: ToolNext) -> object:
-                if workflow_call.gate_only:
-                    # Past hooks and approval, which is all that was asked: the tool has no effect to start here.
-                    return None
-                # Past hooks and approval: from here a crash leaves the call's outcome unknown.
-                await asyncio.to_thread(self.store.mark_call_effect_started, run.run_id, call.call_id)
-                return await call_next(tool_call.arguments)
+            async def scoped_effect(tool_call: ToolCall, call_next: ToolNext) -> object:
+                # An approval wait can outlive a room state change. Re-enter without widening the original scope.
+                async with tool_context_room_policy(context, run.origin_room_ids, force=False):
+                    if (refusal := ai_service_tool_refusal(function.registered_toolkit)) is not None:
+                        self._mark_script_check_tool_denied(run.run_id)
+                        return ToolOutcome(content=refusal, is_error=True, counts_as_tool_failure=False)
+                    if workflow_call is not None:
+                        if workflow_call.gate_only:
+                            return None
+                        # Past hooks and approval: from here a crash leaves the call's outcome unknown.
+                        await asyncio.to_thread(self.store.mark_call_effect_started, run.run_id, call.call_id)
+                    return await call_next(tool_call.arguments)
 
-            return await run_tool_call(function, arguments, call_context, middleware=(policy, mark_effect_started))
+            return await run_tool_call(function, arguments, call_context, middleware=(policy, scoped_effect))
 
     async def _current_execution_decision(
         self,
@@ -902,11 +910,15 @@ class ScriptToolBroker:
         run: ScriptRunRecord,
         call: ScriptCallRecord,
         correlation_id: str,
+        context: ToolExecutionContext,
     ) -> _PreparedExecution:
-        context = self.runtime_resolver.resolve(run, correlation_id=correlation_id)
         source_config = context.current_config
         if not self._live_authorization(run, config=source_config) or not run.launch_allows(call.grant):
             raise _CurrentGrantRevokedError
+        with tool_execution_scope(context):
+            if (refusal := ai_service_tool_refusal(call.grant.toolkit_name)) is not None:
+                self._mark_script_check_tool_denied(run.run_id)
+                raise ValueError(refusal)
         resolved = resolve_current_script_tool(
             context,
             call.grant,

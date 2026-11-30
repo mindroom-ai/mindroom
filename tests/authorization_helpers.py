@@ -6,11 +6,13 @@ from contextlib import nullcontext
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import DEFAULT, AsyncMock, MagicMock, Mock
+
+import nio
+
+from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 
 if TYPE_CHECKING:
-    import nio
-
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.bot import AgentBot
     from mindroom.commands.handler import CommandHandlerContext
@@ -53,6 +55,24 @@ def _add_default_responder_candidate_resolver(kwargs: dict[str, Any]) -> None:
     kwargs["responder_candidates_for_room"] = resolve_responder_candidates
 
 
+def serve_unlocked_room_model_state(client: Any, owning_room_id: str) -> None:  # noqa: ANN401 - accommodates unit-test client doubles
+    """Give an unscripted client an unlocked state response for its own room without replacing scripted reads."""
+    read = getattr(client, "room_get_state_event", None)
+    if read is not None and not (
+        isinstance(read, Mock) and read.side_effect is None and read._mock_return_value is DEFAULT
+    ):
+        return
+    if not hasattr(client, "__dict__"):
+        return
+
+    async def get_state(room_id: str, event_type: str, state_key: str = "") -> object:
+        if (room_id, event_type, state_key) == (owning_room_id, ROOM_SETTINGS_EVENT_TYPE, "allowed_models"):
+            return nio.RoomGetStateEventResponse({}, event_type, state_key, room_id)
+        return DEFAULT
+
+    client.room_get_state_event = AsyncMock(side_effect=get_state)
+
+
 def make_test_tool_runtime_context(*args: Any, **kwargs: Any) -> ToolRuntimeContext:  # noqa: ANN401
     """Build a detached tool context with an explicit isolated membership index.
 
@@ -64,7 +84,9 @@ def make_test_tool_runtime_context(*args: Any, **kwargs: Any) -> ToolRuntimeCont
     kwargs.setdefault("agent_reply_memberships", isolated_membership_index())
     if "plugins" not in kwargs:
         kwargs["plugins"] = config_plugins(kwargs["config"], kwargs["runtime_paths"])
-    return ToolRuntimeContext(*args, **kwargs)
+    context = ToolRuntimeContext(*args, **kwargs)
+    serve_unlocked_room_model_state(context.client, context.room_id)
+    return context
 
 
 def make_test_turn_policy_deps(*args: Any, **kwargs: Any) -> TurnPolicyDeps:  # noqa: ANN401

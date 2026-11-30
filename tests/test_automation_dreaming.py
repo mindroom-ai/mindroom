@@ -23,8 +23,10 @@ from mindroom.config.automations import DreamingAutomation
 from mindroom.config.main import Config
 from mindroom.config.models import RouterConfig
 from mindroom.constants import resolve_runtime_paths
+from mindroom.matrix.state import update_matrix_state
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
+from tests.room_settings_helpers import seed_unlocked_room
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -109,6 +111,9 @@ class _Workspace:
             router=RouterConfig(model="default"),
         )
         paths = resolve_runtime_paths(config_path=self.tmp_path / "config.yaml", storage_path=self.tmp_path)
+        room_id = "!room:example.test"
+        update_matrix_state(paths, lambda state: state.add_room("room", room_id, "#room:example.test", "Room"))
+        seed_unlocked_room(paths, room_id)
         identity = (
             None
             if self.requester_id is None
@@ -385,6 +390,9 @@ def test_an_entry_that_vanishes_during_the_scan_is_skipped(tmp_path: Path) -> No
         def __init__(self, entry: os.DirEntry[str]) -> None:
             self.name = entry.name
             self._entry = entry
+
+        def is_dir(self, *, follow_symlinks: bool) -> bool:
+            return self._entry.is_dir(follow_symlinks=follow_symlinks)
 
         def stat(self, *, follow_symlinks: bool) -> os.stat_result:
             if self.name.endswith(".tmp"):

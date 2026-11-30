@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.history.session_runs import RedactedEventIds
+    from mindroom.history.session_runs import RedactedEventIds, RoomLockReader
 
 
 @dataclass
@@ -26,6 +26,7 @@ class KnowledgeGraphRuntime:
     runtime_paths: RuntimePaths
     config_provider: Callable[[], Config | None]
     redacted_event_ids: RedactedEventIds
+    room_lock_reader: RoomLockReader | None = None
     _store: GraphitiStore | None = field(default=None, init=False)
     _loop: SupervisedLoop | None = field(default=None, init=False)
 
@@ -42,6 +43,7 @@ class KnowledgeGraphRuntime:
             config_provider=self.config_provider,
             store=store,
             redacted_event_ids=self.redacted_event_ids,
+            room_lock_reader=self.room_lock_reader,
         )
         self._store = store
         set_knowledge_graph_store(store)

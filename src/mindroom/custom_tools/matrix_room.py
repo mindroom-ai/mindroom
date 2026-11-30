@@ -15,7 +15,11 @@ from aiohttp import ClientError
 
 from mindroom.approval.manager import get_approval_store
 from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY
-from mindroom.custom_tools.attachment_helpers import resolve_requested_room_id, room_access_allowed
+from mindroom.custom_tools.attachment_helpers import (
+    resolve_requested_room_id,
+    room_access_allowed,
+    room_model_access_allowed,
+)
 from mindroom.custom_tools.matrix_agent_discovery import available_room_agents
 from mindroom.custom_tools.matrix_helpers import check_rate_limit
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
@@ -552,6 +556,8 @@ class MatrixRoomTools(Toolkit):
             """Return a shared room's rows, whether it has older threads, and why reading it failed."""
             async with reads:
                 try:
+                    if not await room_model_access_allowed(context, room_id):
+                        return [], False, None
                     roots, next_token = await get_room_threads_page(context.client, room_id, limit=limit)
                     labels = await self._thread_labels(context, room_id, roots, identities)
                 except Exception as exc:  # One unreadable room must not hide the others.
@@ -705,6 +711,14 @@ class MatrixRoomTools(Toolkit):
             events=state_events,
         )
 
+    @staticmethod
+    async def _room_access_error(context: ToolRuntimeContext, room_id: str) -> str | None:
+        if not await room_access_allowed(context, room_id, contact_room_ok=True):
+            return "Not authorized to access the target room."
+        if not await room_model_access_allowed(context, room_id):
+            return "Room model lock denies access to the target room."
+        return None
+
     async def matrix_room(  # noqa: PLR0911
         self,
         action: Literal["room_info", "members", "agents", "threads", "state"] = "room_info",
@@ -740,13 +754,8 @@ class MatrixRoomTools(Toolkit):
         resolved_room_id, room_error = await resolve_requested_room_id(context, room_id)
         if room_error is not None or resolved_room_id is None:
             return self._payload("error", action=action, message=room_error)
-        if not await room_access_allowed(context, resolved_room_id, contact_room_ok=True):
-            return self._payload(
-                "error",
-                action=action,
-                room_id=resolved_room_id,
-                message="Not authorized to access the target room.",
-            )
+        if (access_error := await self._room_access_error(context, resolved_room_id)) is not None:
+            return self._payload("error", action=action, room_id=resolved_room_id, message=access_error)
 
         if (limit_error := self._check_rate_limit(context, resolved_room_id)) is not None:
             return self._payload(

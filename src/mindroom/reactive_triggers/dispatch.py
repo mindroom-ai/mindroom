@@ -39,6 +39,8 @@ from mindroom.requester_identity import (
     is_persisted_managed_entity_id,
     managed_entity_user_ids,
 )
+from mindroom.room_model_policy import may_send_to_room_under_policy, refresh_room_model_policy
+from mindroom.room_settings import refresh_allowed_models
 from mindroom.thread_tags import reopen_thread_if_resolved
 
 if TYPE_CHECKING:
@@ -587,7 +589,7 @@ async def _check_dispatch_preconditions(
     assert target_bot is not None
 
     effective_source_bot = source_bot if source_bot is not None else target_bot
-    return await check_reactive_source_access(
+    rejection = await check_reactive_source_access(
         rule=rule,
         event=firing.event,
         source_bot=effective_source_bot,
@@ -597,6 +599,25 @@ async def _check_dispatch_preconditions(
         known_room_states=room_states,
         event_sources=event_sources,
     )
+    if rejection is not None:
+        return rejection
+
+    source_room_id = rule.source_room_id
+    target_room_id = rule.target.room_id
+    if source_room_id is not None and source_room_id != target_room_id:
+        policy = await refresh_room_model_policy(config, runtime_paths, source_room_id, effective_source_bot.client)
+        if policy is not None:
+            assert target_bot.client is not None
+            await refresh_allowed_models(target_bot.client, runtime_paths, target_room_id)
+            if not may_send_to_room_under_policy(config, runtime_paths, target_room_id, current_policy=policy):
+                logger.warning(
+                    "reactive_trigger_room_model_lock_blocked_dispatch",
+                    trigger_id=rule.trigger_id,
+                    source_room_id=source_room_id,
+                    target_room_id=target_room_id,
+                )
+                return DispatchResult(status="skipped", reason="room_model_lock")
+    return None
 
 
 def _check_owner_reply_authorization(

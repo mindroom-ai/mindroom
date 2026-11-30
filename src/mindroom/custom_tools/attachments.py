@@ -19,6 +19,7 @@ from mindroom.attachments.storage import (
 )
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.constants import SKIP_MENTIONS_KEY, SUPPRESS_PUSH_KEY
+from mindroom.custom_tools.attachment_helpers import room_model_access_allowed
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.file_access import resolve_agent_file
 from mindroom.llm.media import Audio, File, Video, is_document_mime_type, named_mime_type
@@ -36,6 +37,7 @@ from mindroom.matrix.media import resolve_image_mime_type
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.media_delivery import MAX_SOURCE_BYTES, image_result, media_error, view_agent_image
 from mindroom.path_confinement import open_regular_file_within_root
+from mindroom.room_model_policy import may_read_room_under_policy
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.media_attachments import finalize_tool_media
 from mindroom.tool_system.output_files import (
@@ -104,7 +106,16 @@ def _attachment_record_payload(record: AttachmentRecord, *, tools_use_worker: bo
     return payload
 
 
-def _get_attachment_listing(
+def _foreign_attachment_room(context: ToolRuntimeContext, attachment: AttachmentRecord) -> str | None:
+    return attachment.room_id if attachment.room_id != context.room_id else None
+
+
+async def _may_read_attachment(context: ToolRuntimeContext, attachment: _ResolvedSendAttachment) -> bool:
+    source_room = _foreign_attachment_room(context, attachment) if isinstance(attachment, AttachmentRecord) else None
+    return source_room is None or await room_model_access_allowed(context, source_room)
+
+
+async def _get_attachment_listing(
     context: ToolRuntimeContext,
     target: str | None,
     *,
@@ -129,7 +140,7 @@ def _get_attachment_listing(
         if context.storage_path is None:
             continue
         attachment_record = load_attachment(context.storage_path, attachment_id)
-        if attachment_record is not None:
+        if attachment_record is not None and await _may_read_attachment(context, attachment_record):
             attachments.append(_attachment_record_payload(attachment_record, tools_use_worker=tools_use_worker))
             resolved_attachment_ids.append(attachment_id)
     missing_attachment_ids = [
@@ -168,6 +179,11 @@ def read_context_attachment(
     return _read_attachment_bytes(attachment, byte_limit=byte_limit, limit_label=limit_label)
 
 
+def _may_read_cached_attachment(context: ToolRuntimeContext, attachment: AttachmentRecord) -> bool:
+    source_room = _foreign_attachment_room(context, attachment)
+    return source_room is None or may_read_room_under_policy(context.current_config, context.runtime_paths, source_room)
+
+
 def resolve_context_attachment_record(
     context: ToolRuntimeContext,
     attachment_id: str,
@@ -181,7 +197,7 @@ def resolve_context_attachment_record(
         return f"Ephemeral attachment {attachment_id} can be sent but has no local file."
 
     attachment = load_attachment(context.storage_path, attachment_id)
-    if attachment is None:
+    if attachment is None or not _may_read_cached_attachment(context, attachment):
         return f"Attachment metadata not found: {attachment_id}"
     if not attachment.local_path.is_file():
         return f"Attachment file is missing on disk: {attachment_id}"
@@ -633,7 +649,7 @@ class AttachmentTools(Toolkit):
         view: bool,
     ) -> str | ToolValue:
         if action == "list":
-            return self._list_attachments(context, parsed.attachment_id)
+            return await self._list_attachments(context, parsed.attachment_id)
         if action == "get":
             assert parsed.attachment_id is not None
             return await self._get_attachment(
@@ -703,8 +719,8 @@ class AttachmentTools(Toolkit):
             return finalized if isinstance(finalized, (str, dict)) else result
         return result
 
-    def _list_attachments(self, context: ToolRuntimeContext, target: str | None) -> str:
-        requested_attachment_ids, attachments, missing_attachment_ids, error = _get_attachment_listing(
+    async def _list_attachments(self, context: ToolRuntimeContext, target: str | None) -> str:
+        requested_attachment_ids, attachments, missing_attachment_ids, error = await _get_attachment_listing(
             context,
             target,
             tools_use_worker=self._workspace_in_worker,
@@ -726,7 +742,7 @@ class AttachmentTools(Toolkit):
         mindroom_output_path: str | None,
         view: bool,
     ) -> str | ToolValue:
-        _, attachments, missing_attachment_ids, error = _get_attachment_listing(
+        _, attachments, missing_attachment_ids, error = await _get_attachment_listing(
             context,
             requested_attachment_id,
             tools_use_worker=self._workspace_in_worker,
@@ -922,6 +938,12 @@ class AttachmentTools(Toolkit):
         if isinstance(resolved, str):
             return _attachment_tool_payload("error", message=resolved)
         record = resolved
+        if not await _may_read_attachment(context, record) or not await room_model_access_allowed(
+            context,
+            context.room_id,
+            write=True,
+        ):
+            return _attachment_tool_payload("error", message="Attachment is unavailable in this context.")
         if not record.mime_type or not record.mime_type.startswith("image/"):
             return _attachment_tool_payload(
                 "error",

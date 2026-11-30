@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.constants import RuntimePaths  # noqa: TC001  # resolved by tool contract introspection
+from mindroom.custom_tools.attachment_helpers import room_model_access_allowed
 from mindroom.delegation.lifecycle import running_child_id, running_child_run
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_EVENT_TYPE
 from mindroom.matrix.state import resolve_room_aliases
@@ -319,7 +320,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             msg = f"Invalid nodes filter {nodes!r}. Expected one of: active, failed, all."
             raise WorkflowRunStoreError(msg)
         engine, context = _runtime()
-        run = _owned(engine, context, run_id)
+        run = await _owned(engine, context, run_id)
         listed = await asyncio.to_thread(engine.store.nodes, run.run_id, light=True)
         calls = [node for node in listed if node.kind != "group"]
         shown = _NODE_FILTERS[nodes]
@@ -372,7 +373,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
 
     async def _node(self, run_id: str, node_id: str) -> str:
         engine, context = _runtime()
-        run = _owned(engine, context, run_id)
+        run = await _owned(engine, context, run_id)
         node = await asyncio.to_thread(engine.store.node_by_id, run.run_id, node_id)
         if node is None:
             msg = f"Run {run.run_id} has no call {node_id}."
@@ -391,7 +392,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
 
     async def _cancel(self, run_id: str) -> str:
         engine, context = _runtime()
-        run = _owned(engine, context, run_id)
+        run = await _owned(engine, context, run_id)
         # The end of a run waits until its calls have stopped, so a call inside it would wait for itself.
         inside = (_outer_call() or (None,))[0]
         while inside is not None:
@@ -447,7 +448,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
 
     async def _save(self, run_id: str, name: str, description: str | None) -> str:
         engine, context = _runtime()
-        run = _owned(engine, context, run_id)
+        run = await _owned(engine, context, run_id)
         try:
             workspace = await asyncio.to_thread(context.agent_workspace_root, create=True)
             await asyncio.to_thread(save_source, workspace, name, run.source, description)
@@ -585,7 +586,14 @@ async def _resumption(
     max_cost = validate_max_cost_usd(arguments.get("max_cost_usd"))
     if source is not None and path is not None:
         raise WorkflowRunStoreError(_AT_MOST_ONE_SOURCE)
-    run = _owned(engine, context, str(arguments.get("run_id")))
+    run = await _owned(engine, context, str(arguments.get("run_id")))
+    if (
+        run.room_id is not None
+        and run.room_id.startswith("!")
+        and not await room_model_access_allowed(context, run.room_id, write=True)
+    ):
+        msg = "Room model lock denies continuing the workflow in its original room."
+        raise WorkflowRunStoreError(msg)
     if accepted is not None or owner in (run.owner, *run.claims):
         return run, accepted or {}
     engine.resumable(run.run_id, context, rerun, limits, max_cost_usd=max_cost)
@@ -825,8 +833,12 @@ def _waiting_runtime() -> tuple[WorkflowEngine, ToolRuntimeContext]:
     return engine, context
 
 
-def _owned(engine: WorkflowEngine, context: ToolRuntimeContext, run_id: str) -> WorkflowRun:
-    return owned_run(engine.store, run_id, agent_name=context.agent_name, requester_id=context.requester_id)
+async def _owned(engine: WorkflowEngine, context: ToolRuntimeContext, run_id: str) -> WorkflowRun:
+    run = owned_run(engine.store, run_id, agent_name=context.agent_name, requester_id=context.requester_id)
+    for room_id in set(run.origin_room_ids).union((run.room_id,)) - {None, context.room_id}:
+        if room_id is not None and room_id.startswith("!") and not await room_model_access_allowed(context, room_id):
+            raise WorkflowRunNotFoundError(run_id)
+    return run
 
 
 def _jobs_enabled(context: ToolRuntimeContext) -> bool:

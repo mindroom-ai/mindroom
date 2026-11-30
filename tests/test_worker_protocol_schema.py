@@ -28,21 +28,21 @@ _SCHEMA_DIGESTS = {
     12: "25d680524f1632af22f889aa725da1d9efa512dc2cda7e6080b8563d54961e45",
     13: "170aae16eebaeda975f897e98c9dcf8e6ac12613d9d2e63be24194c0e79807e6",
     14: "5ea67313bd11253bfeded87408407a95aa11c7bf2a6207033640641c7de3197b",
+    15: "98c3c1e2861b77258b633ae4c73fc2b95e3d7f938b3254944f5d0f2729938d44",
 }
 # The opt-in fields of each wire model, with the worker protocol that was current when each one was added.
 _OPT_IN_FIELDS = {
     "ExecuteRequest": {"structured_result": 8},
     "ExecuteResponse": {"metadata": 8},
 }
-# What a call that asks for nothing new sends and gets back at protocol 14, as main renders them without any opt-in
-# field.
+# What a plain call sends and gets back at protocol 15 with no opt-in field.
 _PLAIN_REQUEST = (
-    '{"protocol":14,"worker_key":null,"worker_scope":null,"routing_agent_name":null,"execution_identity":null,'
+    '{"protocol":15,"worker_key":null,"worker_scope":null,"routing_agent_name":null,"execution_identity":null,'
     '"private_agent_names":null,"config_snapshot":null,"base_dir":null,"tool_name":"shell",'
     '"function_name":"run_shell_command","args":[],"kwargs":{"args":"echo hi"},"lease_id":null,'
     '"tool_config_overrides":{},"tool_init_overrides":{},"execution_env":{},'
     '"environment":{"set_names":[],"unset_names":[],"path_prepend":[]},"extra_env_passthrough":null,'
-    '"request_id":null,"run_as_job":false,"stream_io":false,"sandbox":false,"shell_scope_id":null}'
+    '"request_id":null,"run_as_job":false,"stream_io":false,"sandbox":false,"shell_scope_id":null,"room_model_scope":null}'
 )
 _PLAIN_ANSWERS = (
     '{"ok":true,"result":"hi","error":null,"failure_kind":null,"is_error":false,"counts_as_tool_failure":true,"shell_backgrounded":false}',
@@ -155,10 +155,10 @@ def test_response_serialization_schema_preserves_properties() -> None:
     assert {"ok", "result", "error", "failure_kind", "is_error", "metadata"} <= set(schema["properties"])
 
 
-def test_a_plain_call_is_byte_identical_to_the_wire_before_the_opt_in_fields() -> None:
-    """A call that asks for nothing new sends and gets the bodies a peer from before the opt-in fields knows."""
+def test_a_plain_call_has_no_opt_in_fields() -> None:
+    """A plain request and response carry only the versioned wire fields."""
     request = protocol.ExecuteRequest(
-        protocol=14,
+        protocol=protocol.WORKER_PROTOCOL_VERSION,
         tool_name="shell",
         function_name="run_shell_command",
         kwargs={"args": "echo hi"},
@@ -183,4 +183,18 @@ def test_a_call_that_opts_in_carries_its_field_which_an_older_peer_refuses() -> 
     assert answer.model_dump(mode="json")["metadata"] == {"exit_code": 3}
     assert protocol.ExecuteResponse.model_validate_json(answer.model_dump_json()) == answer
     with pytest.raises(ValidationError, match="unknown_field"):
-        protocol.CancelRequest.model_validate({"protocol": 14, "request_id": "r", "unknown_field": True})
+        protocol.CancelRequest.model_validate(
+            {"protocol": protocol.WORKER_PROTOCOL_VERSION, "request_id": "r", "unknown_field": True},
+        )
+
+
+@pytest.mark.parametrize("scope", ["unlocked", ("!room:test", ("local",), None), ("!room:test", (), "Unverified")])
+def test_worker_call_round_trips_room_model_scope(scope: protocol.WorkerRoomModelScope) -> None:
+    """An unlocked call is distinct from an unchecked call, and locked calls keep their exact restrictions."""
+    request = protocol.ExecuteRequest(
+        protocol=protocol.WORKER_PROTOCOL_VERSION,
+        tool_name="shell",
+        function_name="run_shell_command",
+        room_model_scope=scope,
+    )
+    assert protocol.ExecuteRequest.model_validate_json(request.model_dump_json()).room_model_scope == scope

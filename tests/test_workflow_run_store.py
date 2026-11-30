@@ -838,7 +838,7 @@ def test_migrations_run_in_order_from_version_zero(
     path = tmp_path / "w.sqlite3"
     store = open_store(path)
     store.reserve_run(_run())
-    assert _schema_version(path) == store_module.SCHEMA_VERSION == 2
+    assert _schema_version(path) == store_module.SCHEMA_VERSION == 3
 
     calls: list[str] = []
 
@@ -854,14 +854,14 @@ def test_migrations_run_in_order_from_version_zero(
     for _ in range(2):
         open_store(path)
     assert calls == ["second", "third"]
-    assert _schema_version(path) == 4
+    assert _schema_version(path) == store_module.SCHEMA_VERSION + 2
     with closing(sqlite3.connect(path)) as connection, connection:
         assert connection.execute("SELECT placeholder FROM workflow_runs").fetchall() == [("migrated",)]
 
     fresh = tmp_path / "fresh.sqlite3"
     open_store(fresh)
     assert calls == ["second", "third", "second", "third"]
-    assert _schema_version(fresh) == 4
+    assert _schema_version(fresh) == store_module.SCHEMA_VERSION + 2
 
 
 def test_failed_migration_leaves_the_version_unchanged(
@@ -1131,6 +1131,8 @@ def test_v1_to_v2_migration_adds_attempt_column_and_scopes_log_queries(open_stor
                 **store_module._row_values(store_module.asdict(run), store_module._RUN_JSON_FIELDS),
                 "reservation_digest": "d",
             }
+            # Model the historical row without provenance; migration adds the new column.
+            del values["origin_room_ids_json"]
             store_module._insert(conn, "INSERT INTO workflow_runs", values)
             conn.execute(
                 "INSERT INTO workflow_log (run_id, created_at, text) VALUES (?, ?, ?)",
@@ -1139,7 +1141,8 @@ def test_v1_to_v2_migration_adds_attempt_column_and_scopes_log_queries(open_stor
         conn.commit()
 
     store = open_store(path)
-    assert _schema_version(path) == 2
+    assert _schema_version(path) == store_module.SCHEMA_VERSION
+    assert store.get_run(_RUN_A).origin_room_ids == ()
     with closing(sqlite3.connect(path)) as conn, conn:
         cols = [row[1] for row in conn.execute("PRAGMA table_info(workflow_log)")]
         indexes = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}

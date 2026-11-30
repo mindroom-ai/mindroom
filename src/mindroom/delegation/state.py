@@ -239,6 +239,9 @@ class DelegationChild:
     workflow_run_id: str | None = None
     workflow_node_key: str | None = None
     workflow_generation: int | None = None
+    # Legacy snapshots lack this provenance. Their Matrix execution identity still supplies the owning room.
+    origin_room_ids: tuple[str, ...] = ()
+    model_is_explicit: bool = False
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DelegationChild:
@@ -247,6 +250,7 @@ class DelegationChild:
         The worker fields are defaulted on the model instead (see their ``LEGACY_COMPAT`` marker).
         """
         fields: dict[str, Any] = dict(data)
+        fields["origin_room_ids"] = tuple(fields.get("origin_room_ids", ()))
         persona = fields.pop("persona")
         raw_sandbox = fields.pop("worker_sandbox", None)
         try:

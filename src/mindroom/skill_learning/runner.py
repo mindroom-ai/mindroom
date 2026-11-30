@@ -27,6 +27,15 @@ from mindroom.llm.runs import RunRecord
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.message_builder import build_message_content
+from mindroom.room_model_policy import (
+    RoomLockState,
+    RoomModelPolicy,
+    current_room_model_policy,
+    resolve_room_model_policy,
+    room_lock_state,
+    room_model_policy_scope,
+)
+from mindroom.room_settings import refresh_allowed_models
 from mindroom.runtime_resolution import resolve_agent_execution, resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.skill_learning.library import archive_unused_skills
@@ -148,6 +157,11 @@ class SkillReviewRunner:
         ``captured`` is the response's final model request, which the review forks when it belongs to ``run_id``, and
         ``correlation_id`` is the response's, which the review's logs carry.
         """
+        if isinstance(current_room_model_policy(), RoomModelPolicy):
+            return
+        room_id = identity.room_id if identity is not None else None
+        if room_id is not None and resolve_room_model_policy(config, self.runtime_paths, room_id) is not None:
+            return
         scope = _ReviewScope(agent_name, session_id, identity)
         replies, restarted = await asyncio.to_thread(_response_replies, config, self.runtime_paths, scope, run_id)
         key = scope.key(config, self.runtime_paths)
@@ -195,16 +209,43 @@ class SkillReviewRunner:
         # The review runs in a fresh context, so it binds its conversation's fields, as the response's turn did, for
         # its LLM usage, request, and notice logs.
         log_context = _review_log_context(scope, correlation_id)
-        with bound_log_context(**log_context), bind_llm_request_log_context(**log_context):
-            await self._run_review(config, scope, captured)
+        room_id = log_context.get("room_id")
 
-    async def _run_review(self, config: Config, scope: _ReviewScope, captured: CapturedRequest | None) -> None:
+        def may_learn() -> bool:
+            return (
+                room_id is None
+                or room_lock_state(config, self.runtime_paths, room_id, require_observed=True) is RoomLockState.UNLOCKED
+            )
+
+        if room_id is not None:
+            bot = self.bot_provider(scope.agent)
+            client = bot.client if bot is not None and bot.running else None
+            if client is not None:
+                await refresh_allowed_models(client, self.runtime_paths, room_id)
+        if not may_learn():
+            return
+        with (
+            room_model_policy_scope(None),
+            bound_log_context(**log_context),
+            bind_llm_request_log_context(**log_context),
+        ):
+            await self._run_review(config, scope, captured, may_learn)
+
+    async def _run_review(
+        self,
+        config: Config,
+        scope: _ReviewScope,
+        captured: CapturedRequest | None,
+        may_learn: Callable[[], bool],
+    ) -> None:
         settings = config.agents[scope.agent].skill_learning
         progress = ReviewProgress()
         try:
             skills_root = await asyncio.to_thread(_skills_root, config, self.runtime_paths, scope)
             # Archival moves whole skill directories, so a chat skill_manage call waits instead of writing into one.
             async with library_turn(skills_root):
+                if not may_learn():
+                    return
                 archived = await run_blocking_until_complete(
                     partial(
                         archive_unused_skills,
@@ -225,6 +266,7 @@ class SkillReviewRunner:
                     skills_root=skills_root,
                     captured=captured,
                     progress=progress,
+                    may_learn=may_learn,
                 ),
                 timeout=settings.timeout_seconds,
             )

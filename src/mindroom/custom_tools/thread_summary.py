@@ -6,6 +6,7 @@ from mindroom.custom_tools.attachment_helpers import (
     resolve_canonical_tool_thread_target,
     resolve_requested_room_id,
     room_access_allowed,
+    room_model_access_allowed,
 )
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.thread_summary.notices import ThreadSummaryWriteError, set_manual_thread_summary
@@ -63,6 +64,14 @@ class ThreadSummaryTools(Toolkit):
                 action="set",
                 room_id=resolved_room_id,
                 message="Not authorized to access the target room.",
+            )
+
+        if not await room_model_access_allowed(context, resolved_room_id, write=True):
+            return self._payload(
+                "error",
+                action="set",
+                room_id=resolved_room_id,
+                message="Room model lock denies this write.",
             )
 
         if not summary.strip():

@@ -52,11 +52,13 @@ from mindroom.helper_usage import helper_usage_context
 from mindroom.history.interrupted_replay import NO_TURN_INPUT, TurnInput, persist_interrupted_replay_snapshot
 from mindroom.history.run_checkpoint import recover_stopped_run
 from mindroom.history.session_context import load_scrubbed_scope_session
+from mindroom.history.session_runs import ROOM_MODEL_LOCKED_RUN_METADATA_KEY
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.llm.runs import RunRequirement, RunStatus, ToolExecution
 from mindroom.logging_config import get_logger
+from mindroom.room_model_policy import RoomModelPolicy, current_room_model_policy
 from mindroom.streaming import StreamingLifecycleSuspensionError, StreamingPresentation, StreamInputChunk
 from mindroom.tool_jobs.consumption import finalize_consumption, set_consumption_storage
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
@@ -183,6 +185,8 @@ def build_matrix_run_metadata(
     metadata = dict(extra_metadata or {})
     if room_id is not None:
         metadata["room_id"] = room_id
+        if isinstance(current_room_model_policy(), RoomModelPolicy):
+            metadata[ROOM_MODEL_LOCKED_RUN_METADATA_KEY] = True
     if thread_id is not None:
         metadata["thread_id"] = thread_id
     if reply_to_event_id is not None:

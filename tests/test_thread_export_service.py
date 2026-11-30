@@ -27,6 +27,7 @@ from tests.conftest import runtime_paths_for
 from tests.thread_export_helpers import (
     mark_thread_export_root,
     successful_group_result,
+    thread_export_client,
     thread_export_config,
     write_invited_rooms,
     write_thread_export_matrix_state,
@@ -34,7 +35,7 @@ from tests.thread_export_helpers import (
 
 
 def _client_for_group(_group: ThreadExportGroup) -> Mock:
-    return Mock()
+    return thread_export_client()
 
 
 def _source_for_group(group: ThreadExportGroup) -> ThreadExportSource:

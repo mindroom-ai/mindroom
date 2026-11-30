@@ -40,11 +40,13 @@ from mindroom.delegation.workers import (
 from mindroom.llm.messages import is_own_model_message
 from mindroom.llm.runs import RunStatus
 from mindroom.logging_config import get_logger
+from mindroom.room_model_policy import RoomModelPolicyViolation
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.models import utc_timestamp
 from mindroom.tool_jobs.runtime import TERMINAL_STATUSES, JobAccessError
 from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT
+from mindroom.tool_system.room_policy import tool_context_room_policy
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_execution_scope
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
 from mindroom.workflow_runs.limits import budget_exceeded
@@ -453,19 +455,20 @@ async def launch_child(
 
     job_id = _turn_job_id(run, node.key, node.generation, turn)
     with runtime.node_scope(run, node), tool_execution_scope(context):
-        target, child, spec = _prepare_turn_spec(
-            context,
-            run,
-            node,
-            owner,
-            job_runtime,
-            prompt=prompt,
-            job_id=job_id,
-            session=session,
-            follow_up=follow_up,
-            correction=correction,
-            previous=previous,
-        )
+        async with tool_context_room_policy(context, run.origin_room_ids):
+            target, child, spec = _prepare_turn_spec(
+                context,
+                run,
+                node,
+                owner,
+                job_runtime,
+                prompt=prompt,
+                job_id=job_id,
+                session=session,
+                follow_up=follow_up,
+                correction=correction,
+                previous=previous,
+            )
         handle = DispatchHandle(
             "job",
             job_id,
@@ -745,7 +748,7 @@ async def dispatch_agent(
     """
     try:
         node = await launch_child(engine, run, node, run.epoch, timeout=timeout, follow_up=follow_up)
-    except AgentNodeError as exc:
+    except (AgentNodeError, RoomModelPolicyViolation) as exc:
         # Nothing ran. The node is saved already when the job runtime refused the job it names.
         error: dict[str, object] = {"kind": "refused", "message": str(exc)}
         if not await engine.settle_node(node, run.epoch, state=WorkflowNodeState.FAILED, error=error) and not node.seq:
@@ -932,7 +935,7 @@ async def _correct(
             if not block:
                 raise
             await asyncio.sleep(RECHECK_SECONDS)
-        except AgentNodeError as exc:
+        except (AgentNodeError, RoomModelPolicyViolation) as exc:
             refused: Outcome = WorkflowNodeState.FAILED, None, {"kind": "refused", "message": str(exc)}
             return unless_proven(node, made, refused)
 

@@ -25,6 +25,7 @@ from mindroom.entity_resolution import current_entity_id
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.matrix.user_masquerade import create_user_masquerade_client
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, ResponsePausedForApproval
+from mindroom.room_model_policy import RoomModelPolicy, room_model_policy_scope
 from mindroom.tool_system.runtime_context import (
     get_tool_runtime_context,
     register_tool_runtime_media_attachment,
@@ -688,6 +689,20 @@ async def test_send_to_a_person_uses_their_newest_dm(config: Config, paths: Runt
     # The oldest is not looked at, and nothing is made or recorded.
     assert homeserver.requests_to(_members_path(old)) == []
     assert len(_changes(homeserver)) == 1
+
+
+@pytest.mark.asyncio
+async def test_locked_turn_cannot_send_to_owner_dm(config: Config, paths: RuntimePaths) -> None:
+    """Resolve the recipient's DM before deciding whether it may receive the locked turn's text."""
+    dm = "!dm:example.com"
+    homeserver = FakeHomeserver(
+        {DIRECT_PATH: {BOB: [dm]}, _members_path(dm): _members(alice="join", bob="join")},
+    )
+    with room_model_policy_scope(RoomModelPolicy(ROOM, ("default",))):
+        result = await _write(config, paths, homeserver, action="send", user_id=BOB, message="Private text")
+    assert result == error_result("send", "Room model lock denies writing to the target room.")
+    assert homeserver.requests_to(_members_path(dm))
+    assert not _changes(homeserver)
 
 
 @pytest.mark.asyncio

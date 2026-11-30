@@ -78,6 +78,8 @@ from mindroom.plugin_lifecycle import PluginLifespans
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.response_activity import ActiveResponseIdentity
 from mindroom.response_admission import ResponseAdmissionGate
+from mindroom.room_model_policy import RoomLockState, room_lock_state
+from mindroom.room_settings import refresh_allowed_models
 from mindroom.runtime_shutdown import (
     CONFIG_RELOAD_SHUTDOWN,
     ORDERLY_SHUTDOWN,
@@ -438,6 +440,7 @@ class _MultiAgentOrchestrator:
             runtime_paths=self.runtime_paths,
             config_provider=lambda: self.config,
             redacted_event_ids=self.redacted_event_ids,
+            room_lock_reader=self._read_room_lock,
         )
         self._todo_poke_runtime = TodoPokeRuntimeCoordinator(
             runtime_paths=self.runtime_paths,
@@ -468,6 +471,7 @@ class _MultiAgentOrchestrator:
             runtime_paths=self.runtime_paths,
             config_provider=lambda: self.config,
             redacted_event_ids=self.redacted_event_ids,
+            room_lock_reader=self._read_room_lock,
         )
         self._listening = ListeningService(
             self.runtime_paths,
@@ -1080,7 +1084,8 @@ class _MultiAgentOrchestrator:
         return service_hook_bindings(self, self._hook_lifetime)
 
     async def on_room_model_lock_changed(self, room_id: str) -> None:
-        """Notify every call manager: a call can carry a brief from a different room."""
+        """Queue export reconciliation and notify every call manager, including calls carrying the room's brief."""
+        self._thread_export_runner.mark_room_activity(room_id)
         await asyncio.gather(
             *(
                 manager.on_room_model_lock_changed(room_id)
@@ -1088,6 +1093,15 @@ class _MultiAgentOrchestrator:
                 if (manager := bot.call_manager) is not None
             ),
         )
+
+    async def _read_room_lock(self, config: Config, room_id: str) -> RoomLockState:
+        """Check a stored conversation's room through a joined client before background ingestion."""
+        steward = self.room_steward(room_id)
+        client = steward.client if steward is not None else None
+        if client is not None:
+            await refresh_allowed_models(client, self.runtime_paths, room_id, force=True)
+        state = room_lock_state(config, self.runtime_paths, room_id, require_observed=True)
+        return RoomLockState.UNVERIFIED if client is None and state is RoomLockState.UNLOCKED else state
 
     def room_steward(self, room_id: str) -> AgentBot | None:
         """Return the bot that does one room's shared invisible work now."""

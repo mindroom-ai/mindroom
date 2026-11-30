@@ -2365,8 +2365,10 @@ def test_script_broker_refuses_a_call_outside_its_launch_grants(tmp_path: Path) 
     run = broker.store.get_run(call.run_id)
     forged = replace(call, grant=ScriptToolGrant("calculator", "other"))
 
+    correlation_id = "background-script:forged"
+    context = broker.runtime_resolver.resolve(run, correlation_id=correlation_id)
     with pytest.raises(broker_module._CurrentGrantRevokedError):
-        broker._prepare_execution(run, forged, "background-script:forged")
+        broker._prepare_execution(run, forged, correlation_id, context)
 
 
 @pytest.mark.asyncio

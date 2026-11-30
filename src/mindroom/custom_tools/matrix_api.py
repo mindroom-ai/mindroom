@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, get_args
 import nio
 
 from mindroom.constants import ACTING_REQUESTER_KEY
-from mindroom.custom_tools.attachment_helpers import room_access_allowed
+from mindroom.custom_tools.attachment_helpers import room_access_allowed, room_model_access_allowed
 from mindroom.custom_tools.matrix_helpers import check_rate_limit
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.logging_config import get_logger
@@ -381,25 +381,19 @@ class MatrixApiTools(Toolkit):
     def _normalize_search_context_payload(
         cls,
         raw_context: object,
+        room_id: str,
     ) -> dict[str, object] | None:
         context_dict = cls._copy_string_keyed_dict(raw_context)
         if context_dict is None:
             return None
 
-        events_before = context_dict.get("events_before")
-        events_after = context_dict.get("events_after")
-        normalized_context: dict[str, object] = {
-            "events_before": (
-                [cls._normalize_search_event_payload(event) for event in events_before]
-                if isinstance(events_before, list)
-                else []
-            ),
-            "events_after": (
-                [cls._normalize_search_event_payload(event) for event in events_after]
-                if isinstance(events_after, list)
-                else []
-            ),
-        }
+        normalized_context: dict[str, object] = {}
+        for key in ("events_before", "events_after"):
+            events = context_dict.get(key)
+            normalized = (
+                (cls._normalize_search_event_payload(event) for event in events) if isinstance(events, list) else ()
+            )
+            normalized_context[key] = [event for event in normalized if event["room_id"] in ("", room_id)]
         if isinstance(context_dict.get("start"), str):
             normalized_context["start"] = context_dict["start"]
         if isinstance(context_dict.get("end"), str):
@@ -426,19 +420,14 @@ class MatrixApiTools(Toolkit):
 
         filter_payload = dict(raw_filter)
         rooms = filter_payload.get("rooms")
-        if rooms is None:
-            filter_payload["rooms"] = [room_id]
-        elif (
-            not isinstance(rooms, list)
-            or any(not isinstance(entry, str) for entry in rooms)
-            or any(entry != room_id for entry in rooms)
-        ):
+        if rooms is not None and (not isinstance(rooms, list) or any(entry != room_id for entry in rooms)):
             error_message = "filter.rooms must be omitted or contain only the target room_id."
             raise ValueError(error_message)
 
         if "limit" in filter_payload:
             error_message = "filter.limit is not supported; use the top-level limit parameter."
             raise ValueError(error_message)
+        filter_payload["rooms"] = [room_id]
         filter_payload["limit"] = limit
         return filter_payload
 
@@ -1265,13 +1254,19 @@ class MatrixApiTools(Toolkit):
             include_context = event_context is not None
             for raw_result in response.results:
                 event_payload = self._normalize_search_event_payload(raw_result.get("result"))
+                if event_payload["room_id"] != room_id:
+                    return self._error_payload(
+                        action="search",
+                        room_id=room_id,
+                        message="Matrix returned results outside the target room.",
+                    )
                 rank = raw_result.get("rank")
                 normalized_result: dict[str, object] = {
                     "rank": float(rank) if isinstance(rank, (int, float)) else 0.0,
                     **event_payload,
                 }
                 if include_context:
-                    context_payload = self._normalize_search_context_payload(raw_result.get("context"))
+                    context_payload = self._normalize_search_context_payload(raw_result.get("context"), room_id)
                     if context_payload is not None:
                         normalized_result["context"] = context_payload
                 normalized_results.append(normalized_result)
@@ -1329,6 +1324,12 @@ class MatrixApiTools(Toolkit):
                 action=normalized_action,
                 room_id=resolved_room_id,
                 message="Not authorized to access the target room.",
+            )
+        if not await room_model_access_allowed(context, resolved_room_id, write=function_name == "matrix_api_write"):
+            return self._error_payload(
+                action=normalized_action,
+                room_id=resolved_room_id,
+                message="Room model lock denies access to the target room.",
             )
         return context, normalized_action, resolved_room_id
 

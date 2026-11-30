@@ -16,6 +16,7 @@ from mindroom.api.connection_agents import AgentToolContext, resolve_connection_
 from mindroom.attachments.storage import load_attachment
 from mindroom.config.approval import ToolApprovalConfig
 from mindroom.entity_resolution import entity_identity_registry
+from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.mcp_gateway import tools as gateway
 from mindroom.teams.members import resolve_exact_team_members
 from mindroom.tool_system.events import tool_markers_out_of_text
@@ -46,6 +47,7 @@ from tests.matrix_user_helpers import (
     room_event,
     search_answer,
     sync_answer,
+    text_message,
 )
 from tests.tool_approval_helpers import gated_functions
 from tests.tool_position_helpers import _SHELL, _marked
@@ -375,6 +377,27 @@ async def test_a_search_in_a_room_named_by_alias_searches_the_room_it_names(
     assert (lookup.method, lookup.path) == ("GET", DIRECTORY_PATH)
     assert (search.method, search.path) == ("POST", search_path)
     assert search.body["search_categories"]["room_events"]["filter"]["rooms"] == [ALIASED_ROOM]
+
+
+@pytest.mark.asyncio
+async def test_owner_search_filters_locked_room_hits(config: Config, paths: RuntimePaths) -> None:
+    """Search through the owner's client never returns a locked room's snippets to an unlocked turn."""
+    locked = f"/_matrix/client/v3/rooms/{ALIASED_ROOM}/state/{ROOM_SETTINGS_EVENT_TYPE}/allowed_models"
+    homeserver = FakeHomeserver(
+        {
+            locked: {"value": ["default"]},
+            "/_matrix/client/v3/search": search_answer(
+                text_message("$private", "private hit", room_id=ALIASED_ROOM),
+                text_message("$public", "public hit", room_id=ROOM),
+            ),
+        },
+    )
+    with owner_turn(config, paths), homeserver.serving_the_toolkit():
+        result = await owner_toolkit(config, paths).matrix_user_read(action="search", query="hit")
+    assert json.loads(result)["status"] == "ok"
+    assert "public hit" in result
+    assert "private hit" not in result
+    assert len(homeserver.requests_to(locked)) == 1
 
 
 @pytest.mark.asyncio

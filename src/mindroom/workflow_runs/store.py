@@ -42,7 +42,7 @@ _MAX_PREVIEW_JSON_BYTES = 16 * 1024
 _PREVIEW_CHARS = 200
 # The longest report a run keeps for the call it was taken from; a longer one is not kept.
 _MAX_KEPT_REPORT_CHARS = 64 * 1024
-_RUN_JSON_FIELDS = frozenset({"execution_identity", "persona", "args", "result", "claims"})
+_RUN_JSON_FIELDS = frozenset({"execution_identity", "persona", "args", "result", "claims", "origin_room_ids"})
 _NODE_JSON_FIELDS = frozenset({"request", "handle", "members", "result", "error", "links"})
 # A run keeps the owner and the origin key it was reserved with; a redelivered start is checked against both.
 _OWNER_COLUMNS = ("agent_name", "owner_user_id", "room_id", "thread_root_event_id")
@@ -806,7 +806,11 @@ def _record_fields(row: sqlite3.Row) -> dict[str, Any]:
 def _run_from_row(row: sqlite3.Row) -> WorkflowRun:
     values = _record_fields(row)
     del values["reservation_digest"]
-    values.update(state=WorkflowRunState(values["state"]), large=bool(values["large"]))
+    values.update(
+        state=WorkflowRunState(values["state"]),
+        large=bool(values["large"]),
+        origin_room_ids=tuple(values["origin_room_ids"]),
+    )
     return WorkflowRun(**values)
 
 
@@ -1130,6 +1134,10 @@ def _add_log_attempt(connection: sqlite3.Connection) -> None:
     connection.execute("CREATE INDEX IF NOT EXISTS workflow_log_run_attempt_idx ON workflow_log(run_id, attempt, id)")
 
 
+def _add_origin_room_ids(connection: sqlite3.Connection) -> None:
+    connection.execute("ALTER TABLE workflow_runs ADD COLUMN origin_room_ids_json TEXT NOT NULL DEFAULT '[]'")
+
+
 # Each entry upgrades the database by one schema version; the stored version is how many have run.
-_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (_create_schema, _add_log_attempt)
+_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (_create_schema, _add_log_attempt, _add_origin_room_ids)
 SCHEMA_VERSION = len(_MIGRATIONS)

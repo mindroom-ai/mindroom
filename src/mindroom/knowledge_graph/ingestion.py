@@ -12,13 +12,21 @@ import contextlib
 import json
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 from mindroom.automations.threads import automation_threads
 from mindroom.contacts.turns import contact_session_check
 from mindroom.durable_write import write_json_file_durable
 from mindroom.entity_resolution import prepared_entity_names_by_user_id
-from mindroom.history.session_runs import Cursor, back_off, caught_up, due_conversations, start_seq, unredacted
+from mindroom.history.session_runs import (
+    Cursor,
+    back_off,
+    caught_up,
+    conversation_room_lock,
+    due_conversations,
+    start_seq,
+    unredacted,
+)
 from mindroom.knowledge_graph.async_support import UnusableExtractionError
 from mindroom.knowledge_graph.episodes import (
     RUN_DONE,
@@ -33,6 +41,7 @@ from mindroom.knowledge_graph.scope import graph_scopes
 from mindroom.knowledge_graph.store import record_knowledge_graph_failure
 from mindroom.knowledge_graph.usage import UsageTarget
 from mindroom.logging_config import get_logger
+from mindroom.room_model_policy import RoomLockState, room_model_policy_scope
 from mindroom.session_storage.agent_storage import create_session_storage
 
 if TYPE_CHECKING:
@@ -41,7 +50,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.history.session_runs import DueConversation, RedactedEventIds
+    from mindroom.history.session_runs import DueConversation, RedactedEventIds, RoomLockReader
     from mindroom.knowledge_graph.names import EntityNames
     from mindroom.knowledge_graph.scope import GraphScope
     from mindroom.knowledge_graph.store import GraphStore
@@ -76,6 +85,8 @@ class _SessionState(Cursor):
     bad_outputs: int
     # The failing episode, as its kind and where that kind stopped, which stays put while it fails; empty when none.
     failing_piece: list[int | str]
+    # Do not use skipped turns to supply names for future episodes.
+    locked_through: NotRequired[int]
 
 
 class _GraphState(TypedDict):
@@ -161,6 +172,7 @@ class KnowledgeGraphIngestionWorker:
     config_provider: Callable[[], Config | None]
     store: GraphStore
     redacted_event_ids: RedactedEventIds
+    room_lock_reader: RoomLockReader | None = None
     _wake_event: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(_CONCURRENT_GRAPHS), init=False)
     # Whether each maintained graph's last pass was clean, kept only after a pass that tried something, so one graph's
@@ -351,6 +363,32 @@ class KnowledgeGraphIngestionWorker:
         names: EntityNames,
         now: float,
     ) -> bool | None:
+        """Check the room's lock before ingesting the conversation."""
+        lock = await conversation_room_lock(session, config, self.runtime_paths, self.room_lock_reader)
+        if lock is not RoomLockState.UNLOCKED:
+            entry = state["sessions"].setdefault(session.session_id, _new_session_state())
+            if lock is RoomLockState.LOCKED:
+                seq = session.turns[-1].seq
+                entry["markers"] = {kind: [seq, RUN_DONE] for kind in _EPISODE_KINDS}
+                entry["locked_through"] = seq
+                _finish(entry, session.updated_at)
+            else:
+                entry["retry_at"] = now + _FIRST_RETRY_SECONDS
+            await self._persist(scope.graph_name, state)
+            return None
+        with room_model_policy_scope(None):
+            return await self._ingest_unlocked(config, scope, state, session, automation_thread_ids, names, now)
+
+    async def _ingest_unlocked(
+        self,
+        config: Config,
+        scope: GraphScope,
+        state: _GraphState,
+        session: DueConversation,
+        automation_thread_ids: set[str],
+        names: EntityNames,
+        now: float,
+    ) -> bool | None:
         """Ingest a bounded number of one conversation's new episodes and return whether none failed or was dropped.
 
         Return None when nothing was added because its agent cannot say yet what was redacted, the check failed, or the
@@ -374,8 +412,10 @@ class KnowledgeGraphIngestionWorker:
             cutoff=state["started_at"] - settings.backfill_days * _DAY_SECONDS,
         )
         thread_kind = classify_thread(session.turns, automation_thread_ids)
-        # From every finished turn, not only the new ones, so a person keeps their name in a turn stored without it.
-        display_names = await asyncio.to_thread(newest_display_names, kept)
+        # Reuse names across turns only since the last private turn skipped by ingestion.
+        locked_through = entry.get("locked_through", 0)
+        shareable_turns = [turn for turn in kept if turn.seq > locked_through]
+        display_names = await asyncio.to_thread(newest_display_names, shareable_turns)
         clean = True
         added = 0
         for kind in _EPISODE_KINDS:

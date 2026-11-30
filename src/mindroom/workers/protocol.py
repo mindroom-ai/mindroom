@@ -37,11 +37,14 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity, WorkerSco
 # 12: scoped shell calls carry `shell_scope_id`, report `shell_backgrounded`, and stop on /execute/shell-scope/kill.
 # 13: ExecuteResponse carries `is_error` and `counts_as_tool_failure` so failed tool outcomes cross the worker boundary without raising.
 # 14: sandbox requests confine runner-side filesystem tools to file_access="workspace" with no shared directory roots.
+# 15: /execute carries the primary's verified room model scope, including an explicit unlock.
 # A wire model change bumps this, except an opt-in field declared with ``exclude_if``;
 # `tests/test_worker_protocol_schema.py` pins each version's schema.
-WORKER_PROTOCOL_VERSION = 14
+WORKER_PROTOCOL_VERSION = 15
 
 FailureKind = Literal["tool", "worker"]
+# This authenticated, in-flight scope carries the primary's decision to a tool-only worker without a Matrix reader.
+WorkerRoomModelScope = tuple[str, tuple[str, ...], str | None] | Literal["unlocked"]
 
 
 class _WireModel(BaseModel):
@@ -119,6 +122,7 @@ class ExecuteRequest(WorkerRoute):
     shell_scope_id: str | None = Field(default=None, max_length=64)
     # The caller stores the result itself: no size moves it to a workspace file, and the answer carries `metadata`.
     structured_result: bool = Field(default=False, exclude_if=operator.not_)
+    room_model_scope: WorkerRoomModelScope | None = None
 
 
 class SaveAttachmentRequest(WorkerRoute):

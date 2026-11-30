@@ -43,6 +43,7 @@ from tests.conftest import (
     serve_media_from_download,
     test_runtime_paths,
 )
+from tests.room_settings_helpers import seed_unlocked_room
 from tests.scheduling_helpers import persist_schedule_writer
 
 if TYPE_CHECKING:
@@ -205,6 +206,7 @@ async def test_matrix_room_explicit_cross_room_members_allowed() -> None:
     """Authorized cross-room member lookups should target the requested room."""
     tool = MatrixRoomTools()
     ctx = _make_context()
+    seed_unlocked_room(ctx.runtime_paths, "!other:localhost")
     members_resp = MagicMock(spec=nio.JoinedMembersResponse)
     members_resp.members = []
     ctx.client.joined_members = AsyncMock(return_value=members_resp)
@@ -1608,6 +1610,7 @@ async def test_room_info_exposes_only_selected_rooms_conversation(*, other_room:
     """Current targeting metadata belongs to room discovery and must not leak across rooms."""
     ctx = _make_context(thread_id="$current-thread")
     room_id = "!other:localhost" if other_room else ctx.room_id
+    seed_unlocked_room(ctx.runtime_paths, room_id)
     ctx.client.rooms[room_id] = _make_cached_room(room_id)
     with tool_runtime_context(ctx), patch("mindroom.custom_tools.matrix_room.room_access_allowed", return_value=True):
         payload = json.loads(await MatrixRoomTools().matrix_room(action="room_info", room_id=room_id))
@@ -1846,6 +1849,8 @@ def _all_rooms_context(shared_members: object = None, **members: object) -> Tool
         **{f"!{name}:localhost": answer for name, answer in members.items()},
     }
     ctx.client.rooms = {room_id: MagicMock() for room_id in joined}
+    for room_id in joined:
+        seed_unlocked_room(ctx.runtime_paths, room_id)
 
     async def joined_members(room_id: str) -> object:
         if isinstance(answer := joined[room_id], Exception):

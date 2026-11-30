@@ -14,6 +14,7 @@ from mindroom.config.resolution import authored_tool_entries
 from mindroom.delegation.lifecycle import running_child_run
 from mindroom.script_runs.manager import workflow_placement
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.room_policy import tool_origin_room_ids
 from mindroom.tool_system.settings import resolve_tool_settings
 from mindroom.tool_system.worker_routing import durable_conversation_scope, serialize_tool_execution_identity
 from mindroom.workflow_runs.limits import WorkflowLimits, ceiling
@@ -59,6 +60,7 @@ async def reserve_workflow(
     raw = await resolve_source(engine, context, arguments) if source is None else source
     text = preflight_source(raw)
     hours = limits.max_runtime_hours
+    outer_run = engine.store.get_run(outer[0]) if outer else None
     intent = WorkflowRun(
         run_id=new_workflow_run_id(),
         agent_name=context.agent_name,
@@ -66,9 +68,13 @@ async def reserve_workflow(
         room_id=durable_conversation_scope(context.execution_identity),
         thread_root_event_id=context.execution_identity.resolved_thread_id,
         execution_identity=serialize_tool_execution_identity(context.execution_identity),
+        origin_room_ids=tool_origin_room_ids(
+            context.execution_identity.room_id,
+            *(outer_run.origin_room_ids if outer_run is not None else ()),
+        ),
         # The tools a narrowed agent was left with are the run's, whatever its agent has, and a run inside a
         # run has no more than that run.
-        persona=ceiling(context, engine.store.get_run(outer[0]).persona if outer else None),
+        persona=ceiling(context, outer_run.persona if outer_run is not None else None),
         # Kept whole: a frame that shows it shortens it.
         title=str(title) if title else None,
         source=text,
@@ -87,8 +93,8 @@ async def reserve_workflow(
         # starts a run is no agent: its run's agents are as deep as its own.
         depth=child.child.depth
         if (child := running_child_run()) is not None
-        else engine.store.get_run(outer[0]).depth
-        if outer
+        else outer_run.depth
+        if outer_run is not None
         else 0,
     )
     store = engine.store

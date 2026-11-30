@@ -937,6 +937,7 @@ def test_proxy_wraps_tool_calls(monkeypatch: pytest.MonkeyPatch) -> None:
         "stream_io": False,
         "sandbox": False,
         "shell_scope_id": None,
+        "room_model_scope": None,
     }
     assert captured["headers"] == {"x-mindroom-sandbox-token": "test-token"}
 

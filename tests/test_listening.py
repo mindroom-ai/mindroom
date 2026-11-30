@@ -297,6 +297,7 @@ def _service(config: Config, runtime_paths: RuntimePaths, bot: _Bot) -> Listenin
 def _bot(config: Config, runtime_paths: RuntimePaths, journal: PrincipalStore, agent_name: str = "scribe") -> _Bot:
     scribe = entity_ids(config, runtime_paths)[agent_name]
     client = make_matrix_client_mock(user_id=scribe.full_id)
+    client.room_get_state_event.return_value = nio.RoomGetStateEventError("Absent", "M_NOT_FOUND", room_id=ROOM)
     client.room_send.return_value = nio.RoomSendResponse("$reaction", ROOM)
     hydrator = _Hydrator(journal)
     reader = ConversationReader(store=journal, hydrator=cast("Any", hydrator))

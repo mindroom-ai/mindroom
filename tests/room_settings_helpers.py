@@ -62,6 +62,15 @@ def set_room_setting[T: str](
     )
 
 
+def seed_unlocked_room(runtime_paths: RuntimePaths, room_id: str) -> None:
+    """Give a check with no live Matrix client authoritative empty model-lock state."""
+    seed_room_settings(
+        runtime_paths,
+        room_id,
+        [{"type": ROOM_SETTINGS_EVENT_TYPE, "state_key": "allowed_models", "content": {}}],
+    )
+
+
 def set_room_model_override(runtime_paths: RuntimePaths, *, room_id: str, model_name: str) -> None:
     """Give the runtime a room's `model` setting."""
     set_room_setting(MODEL, runtime_paths, room_id, model_name)

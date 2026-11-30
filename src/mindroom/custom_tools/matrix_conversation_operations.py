@@ -21,6 +21,8 @@ from mindroom.constants import (
 )
 from mindroom.contacts.policy import ContactVerdict, check_contact_message
 from mindroom.contacts.turns import contact_room
+from mindroom.conversation_resolver import authorize_model_locked_fork_access
+from mindroom.custom_tools.attachment_helpers import room_model_access_allowed
 from mindroom.custom_tools.attachments import (
     resolve_send_attachment,
     send_resolved_attachments,
@@ -41,7 +43,6 @@ from mindroom.matrix.guarded_rooms import allowed_send
 from mindroom.matrix.inline_media import strip_inline_media_from_content
 from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.message_builder import build_reaction_content
-from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
 from mindroom.matrix.thread_forks import with_fork_prefix
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.thread_summary.notices import set_initial_thread_summary
@@ -432,6 +433,17 @@ class MatrixMessageOperations:
             if isinstance(resolution, str):
                 return self._result("error", action="send", message=resolution, **asdict(state))
             attachment, newly_registered = resolution
+            if (
+                isinstance(attachment, AttachmentRecord)
+                and attachment.room_id is not None
+                and not await room_model_access_allowed(context, attachment.room_id)
+            ):
+                return self._result(
+                    "error",
+                    action="send",
+                    message="Room model lock denies reading the attachment.",
+                    **asdict(state),
+                )
             resolved.append(attachment)
             state.resolved_attachment_ids.append(attachment.attachment_id)
             if newly_registered:
@@ -662,7 +674,7 @@ class MatrixMessageOperations:
             room_id=room_id,
             thread_id=thread_id,
             read_thread=lambda parent_room_id, parent_id: complete_thread_history(reader, parent_room_id, parent_id),
-            authorize_cross_room=lambda hop: authorize_cross_room_fork_access(
+            authorize_cross_room=lambda hop: authorize_model_locked_fork_access(
                 client=context.client,
                 config=context.config,
                 runtime_paths=context.runtime_paths,

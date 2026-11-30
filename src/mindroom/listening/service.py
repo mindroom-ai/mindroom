@@ -39,6 +39,12 @@ from mindroom.matrix.conversation_reads import projected_visible_messages
 from mindroom.matrix.state import resolve_room_aliases
 from mindroom.matrix.transport_progress import is_unfinished_reply
 from mindroom.response_admission import ResponseAdmissionRefusedError
+from mindroom.room_model_policy import (
+    active_lock_policy,
+    redirect_model_for_policy,
+    refresh_room_model_policy,
+    room_model_policy_scope,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -341,11 +347,7 @@ class ListeningService:
         try:
             async with bot.admission_fence():
                 # Admission may have waited out a replacement, whose config judges this batch again on the next poll.
-                if (
-                    self.config_provider() is not config
-                    or not bot.accepting_work
-                    or not self._start_run(agent_name, room_id, listen, clock())
-                ):
+                if self.config_provider() is not config or not bot.accepting_work:
                     return
                 turn = bot.create_owned_task(
                     self._run_turn(bot, agent_name, listen, room_id, config, marker, heard, page_end, clock),
@@ -383,25 +385,38 @@ class ListeningService:
         if failures is None or failures.marker != marker:
             failures = _Failures(marker)
         batch = heard if failures.batch is None else heard[: failures.batch]
+        client = bot.client
+        if client is None:
+            return
+        policy = await refresh_room_model_policy(config, self.runtime_paths, room_id, client)
         try:
-            async with asyncio.timeout(_TURN_TIMEOUT_SECONDS):
-                batch = await heard_within_window(
-                    agent_name=agent_name,
-                    room_id=room_id,
-                    heard=batch,
-                    listen=listen,
-                    config=config,
-                    runtime_paths=self.runtime_paths,
-                )
-                await run_silent_turn(
-                    bot=bot,
-                    agent_name=agent_name,
-                    room_id=room_id,
-                    heard=batch,
-                    listen=listen,
-                    config=config,
-                    runtime_paths=self.runtime_paths,
-                )
+            with room_model_policy_scope(policy):
+                lock = active_lock_policy()
+                if self.config_provider() is not config or (lock is not None and lock.is_fail_closed):
+                    return
+                if not self._start_run(agent_name, room_id, listen, clock()):
+                    return
+                if lock is not None and listen.model is not None and not lock.allows_model(listen.model):
+                    model = redirect_model_for_policy(config, self.runtime_paths, room_id, lock)
+                    listen = listen.model_copy(update={"model": model})
+                async with asyncio.timeout(_TURN_TIMEOUT_SECONDS):
+                    batch = await heard_within_window(
+                        agent_name=agent_name,
+                        room_id=room_id,
+                        heard=batch,
+                        listen=listen,
+                        config=config,
+                        runtime_paths=self.runtime_paths,
+                    )
+                    await run_silent_turn(
+                        bot=bot,
+                        agent_name=agent_name,
+                        room_id=room_id,
+                        heard=batch,
+                        listen=listen,
+                        config=config,
+                        runtime_paths=self.runtime_paths,
+                    )
         except Exception as error:
             if _outage(error):
                 self._resting[agent_name] = clock() + _OUTAGE_REST_SECONDS

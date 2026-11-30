@@ -296,6 +296,15 @@ class WorkspaceThreadExportRunner:
         if not targets:
             return
         state_rooms = await asyncio.to_thread(export_rooms, runtime_paths, None)
+        lock_room_ids = (
+            room_ids.union(
+                (room.room_id for room in state_rooms),
+                (room_id for bot in active_bots.values() for room_id in bot.approval_room_ids),
+            )
+            if full_pass
+            else room_ids
+        )
+        lock_candidates = _select_agent_rooms((), lock_room_ids, state_rooms)
         sources: list[ThreadExportSource] = []
         for agent_name, agent_targets in target_groups.items():
             joined_room_ids = joined_room_ids_by_agent.get(agent_name)
@@ -324,6 +333,7 @@ class WorkspaceThreadExportRunner:
             runtime_paths=runtime_paths,
             sources=sources,
             targets=targets,
+            lock_candidates=lock_candidates,
             full_pass=full_pass,
         )
         _log_pass(stats, room_ids=None if full_pass else sorted(room_ids))

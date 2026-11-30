@@ -21,6 +21,7 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.conftest import make_latest_thread_event_id_mock, make_thread_reply_lookup
 from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
+from tests.room_settings_helpers import seed_unlocked_room
 from tests.test_background_delegation import _prepared_child
 from tests.test_matrix_agent_discovery import context as context  # noqa: PLC0414
 
@@ -905,6 +906,8 @@ async def test_subagent_cannot_replay_keyed_send_to_inherited_thread(
 ) -> None:
     """Hydrate the stored target before checking the child, not the retry's requested new thread."""
     config, owner, child = _prepared_child(context.runtime_paths)
+    assert owner.room_id is not None
+    seed_unlocked_room(context.runtime_paths, owner.room_id)
     await start_child_turn(
         child,
         parent_run_id=None,

@@ -8,8 +8,10 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
+from urllib.parse import quote
 
 import aiohttp
+import nio
 import pytest
 import tiktoken
 
@@ -92,7 +94,14 @@ class _Bot:
     """The agent bot as the runner sees it, recording every hook message it sends."""
 
     sent: list[dict[str, Any]] = field(default_factory=list)
-    client: Any = field(default_factory=lambda: MagicMock(user_id="@mindroom_mind:example.test"))
+    client: Any = field(
+        default_factory=lambda: MagicMock(
+            user_id="@mindroom_mind:example.test",
+            room_get_state_event=AsyncMock(
+                return_value=nio.RoomGetStateEventError("Absent", "M_NOT_FOUND", room_id=ROOM),
+            ),
+        ),
+    )
     conversation_reader: Any = field(default_factory=MagicMock)
 
     @property
@@ -694,8 +703,8 @@ async def test_dreaming_runs_its_dream_and_review_through_the_runner(tmp_path: P
     assert root is not None
     (root / "memory").mkdir(parents=True)
     (root / "memory" / "people.md").write_text("- Sam lives in Delft.\n", encoding="utf-8")
-    (root / "thread_exports" / "room").mkdir(parents=True)
-    (root / "thread_exports" / "room" / "thread.yaml").write_text(
+    (root / "thread_exports" / quote(ROOM, safe="")).mkdir(parents=True)
+    (root / "thread_exports" / quote(ROOM, safe="") / "thread.yaml").write_text(
         "messages: [Sam moved to Utrecht]\n",
         encoding="utf-8",
     )
@@ -747,8 +756,8 @@ async def test_one_agents_automations_never_overlap(tmp_path: Path) -> None:
     ]
     root = resolve_agent_runtime("mind", config, paths, None).workspace.file_memory_path
     assert root is not None
-    (root / "thread_exports" / "room").mkdir(parents=True)
-    (root / "thread_exports" / "room" / "thread.yaml").write_text("messages: [hello]\n", encoding="utf-8")
+    (root / "thread_exports" / quote(ROOM, safe="")).mkdir(parents=True)
+    (root / "thread_exports" / quote(ROOM, safe="") / "thread.yaml").write_text("messages: [hello]\n", encoding="utf-8")
 
     await _tick(runner, NOON)
     await _tick(runner, DAY_LATER)

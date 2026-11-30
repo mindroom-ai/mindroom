@@ -60,12 +60,23 @@ from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.requester_identity import is_access_checked_requester_id
+from mindroom.room_model_policy import (
+    RoomModelPolicy,
+    RoomModelPolicyViolation,
+    active_lock_policy,
+    current_room_model_policy,
+    intersect_policies,
+    redirect_model_for_policy,
+    resolve_origin_rooms_policy,
+)
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_system.progress import cap_report, report_tool_progress, structured_tool_result
 from mindroom.tool_system.registry import builtin_tool_registry
+from mindroom.tool_system.room_policy import live_tool_room_policy, tool_origin_room_ids
 from mindroom.tool_system.runtime_context import (
     attachment_id_available_in_tool_runtime_context,
+    current_budget_monitor,
     get_detached_requester_context,
     get_tool_runtime_context,
 )
@@ -607,10 +618,17 @@ async def child_run_context(
     cancelled, reason = False, "Delegated run ended without a retained terminal outcome."
     try:
         # The operator's current setting decides, not the snapshot the parent's response started with.
-        placement = child_placement(child, live_delegation_config(config), runtime_paths)
+        live_config = live_delegation_config(config)
+        placement = child_placement(child, live_config, runtime_paths)
+        room_id = child_execution_identity(child).room_id
+        origins = tool_origin_room_ids(room_id, *child.origin_room_ids)
         # The child's run collects what its subagents cost, a resumed run too, which has no turn of its own.
         # A parent's structured result request is for the delegation call, not the child's tools.
-        async with shell_background_scope():
+        async with (
+            live_tool_room_policy(live_config, runtime_paths, origins, context),
+            shell_background_scope(),
+        ):
+            _enforce_child_model(child, live_config, runtime_paths, room_id)
             with (
                 dedicated_worker_placement(child.session_id, placement),
                 receiving_subagent_cost(observation.subagent_cost),
@@ -894,12 +912,55 @@ def authorize_delegation(  # noqa: PLR0911
 
     if depth >= MAX_DELEGATION_DEPTH:
         return "Cannot delegate: the maximum delegation depth was reached."
-    if model is not None and (not isinstance(model, str) or model not in active_config.models):
-        reason = unsupported_level_message(active_config.models, model)
-        available_models = ", ".join(sorted(active_config.models))
+    return _explicit_model_refusal(model, active_config, runtime_paths, authorization_room_id) or active_config
+
+
+def _explicit_model_refusal(model: str | None, config: Config, paths: RuntimePaths, room_id: str | None) -> str | None:
+    if model is None:
+        return None
+    if not isinstance(model, str) or model not in config.models:
+        reason = unsupported_level_message(config.models, model)
+        available_models = ", ".join(sorted(config.models))
         detail = reason or f"Unknown model '{model}'. Available models: {available_models}"
         return f"Cannot delegate: {detail}."
-    return active_config
+    policy = _delegation_policy(config, paths, tool_origin_room_ids(room_id))
+    if policy is not None and not policy.allows_model(model):
+        return f"Cannot delegate: model {model!r} is not permitted by the room model lock."
+    return None
+
+
+def _delegation_policy(config: Config, paths: RuntimePaths, origins: tuple[str, ...]) -> RoomModelPolicy | None:
+    active = current_room_model_policy()
+    return intersect_policies(
+        active if isinstance(active, RoomModelPolicy) else None,
+        resolve_origin_rooms_policy(config, paths, origins),
+    )
+
+
+def _enforce_child_model(child: DelegationChild, config: Config, paths: RuntimePaths, room_id: str | None) -> None:
+    policy = active_lock_policy()
+    if policy is None:
+        return
+    requested = child.requested_model_name
+    if child.model_is_explicit and not policy.allows_model(requested):
+        msg = f"Model {requested!r} is not permitted by the room model lock"
+        raise RoomModelPolicyViolation(msg)
+    if policy.allows_model(child.model_name):
+        return
+    if policy.allows_model(requested):
+        msg = f"Budget fallback model {child.model_name!r} is not permitted by the room model lock"
+        raise RoomModelPolicyViolation(msg)
+    redirected = resolve_turn_model(
+        config,
+        paths,
+        ModelScope(
+            entity=child.child_agent_name,
+            room_id=room_id,
+            explicit=redirect_model_for_policy(config, paths, room_id, policy),
+        ),
+        TurnBudget(monitor=current_budget_monitor(), requester_id=child_execution_identity(child).requester_id),
+    )
+    child.model_name, child.requested_model_name = redirected.model_name, redirected.requested_model_name
 
 
 def prepare_child_turn(
@@ -929,6 +990,7 @@ def prepare_child_turn(
     again against the owner's budget.
     """
     delegation_id = uuid4().hex
+    explicit = previous is None and model is not None
     if previous is None:
         session_id = f"delegate:{caller_name}:{agent_name}:{delegation_id}"
         identity = replace(owner, agent_name=agent_name, session_id=session_id)
@@ -944,6 +1006,12 @@ def prepare_child_turn(
             previous.worker_sandbox,
         )
         title = previous.title
+    origins = tool_origin_room_ids(owner.room_id, identity.room_id, *(previous.origin_room_ids if previous else ()))
+    # A prior choice is inherited on a follow-up, not a request to bypass a newer lock.
+    if previous is not None:
+        policy = _delegation_policy(config, runtime_paths, origins)
+        if policy is not None and model is not None and not policy.allows_model(model) and not policy.is_fail_closed:
+            model = redirect_model_for_policy(config, runtime_paths, identity.room_id, policy)
     # Each turn checks the budget against the requested model, so a follow-up recovers once spend is under the cap.
     turn_model = resolve_turn_model(
         config,
@@ -971,6 +1039,8 @@ def prepare_child_turn(
         execution_identity=serialize_tool_execution_identity(identity),
         subagent_id=subagent_id,
         previous_delegation_id=previous_delegation_id,
+        origin_room_ids=origins,
+        model_is_explicit=explicit,
         parent_requirement_id=parent_requirement_id,
         storage_bindings=freeze_delegation_storage(config, (caller_name, agent_name)),
         agent_mode=agent_mode,

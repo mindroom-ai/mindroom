@@ -43,6 +43,7 @@ from mindroom.matrix.client_room_admin import get_room_members
 from mindroom.matrix.personal_room_store import personal_room_record_path, read_personal_room
 from mindroom.matrix.state import resolve_room_id
 from mindroom.requester_identity import agent_instances, is_human_requester_id, resolve_human_requester_alias
+from mindroom.room_settings import refresh_allowed_models
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.thread_summary.notices import ThreadSummaryWriteError, set_manual_thread_summary
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, set_thread_tag
@@ -51,6 +52,8 @@ from mindroom.tool_system.worker_routing import build_requester_execution_identi
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from pathlib import Path
+
+    import nio
 
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.automations.registry import AutomationDefinition
@@ -163,11 +166,24 @@ def _state_dir(runtime_paths: RuntimePaths, chain: _Chain, state_root: Path) -> 
     return primary_records_dir(state_root, runtime_paths) / "automations"
 
 
+def _export_room_refresher(client: nio.AsyncClient | None, runtime_paths: RuntimePaths) -> Callable[[str], None] | None:
+    """Let the synchronous check refresh an export room on the Matrix client's event loop."""
+    if client is None:
+        return None
+    loop = asyncio.get_running_loop()
+
+    def refresh(room_id: str) -> None:
+        asyncio.run_coroutine_threadsafe(refresh_allowed_models(client, runtime_paths, room_id), loop).result()
+
+    return refresh
+
+
 def _check(
     config: Config,
     runtime_paths: RuntimePaths,
     chain: _Chain,
     definition: AutomationDefinition,
+    refresh_export_room: Callable[[str], None] | None,
 ) -> Ask | None:
     """Run one automation's check; raises ``OSError`` or ``ValueError`` when it cannot read what it checks."""
     agent_name, automation = chain.agent_name, chain.settings
@@ -202,6 +218,7 @@ def _check(
         execution_identity=identity,
         workspace=runtime.workspace.root,
         state_dir=_state_dir(runtime_paths, chain, runtime.state_root),
+        refresh_export_room=refresh_export_room,
     )
     return definition.check(context)
 
@@ -360,7 +377,14 @@ class AutomationRunner:
                 )
                 return
             try:
-                step = await asyncio.to_thread(_check, config, self.runtime_paths, chain, definition)
+                step = await asyncio.to_thread(
+                    _check,
+                    config,
+                    self.runtime_paths,
+                    chain,
+                    definition,
+                    _export_room_refresher(bot.client, self.runtime_paths),
+                )
             except (OSError, ValueError) as exc:
                 logger.warning(
                     "Automation check failed",

@@ -52,6 +52,7 @@ from tests.conftest import (
     serve_media_download,
 )
 from tests.journal_membership_helpers import admit_room_membership
+from tests.room_settings_helpers import seed_unlocked_room
 from tests.thread_export_helpers import thread_export_config
 from tests.tool_position_helpers import _SHELL, _marked
 
@@ -941,6 +942,8 @@ async def workspace_pass(
 ) -> list[str]:
     """Run one workspace export pass over the thread and return the bodies its file holds."""
     config = thread_export_config(tmp_path)
+    runtime_paths = runtime_paths_for(config)
+    seed_unlocked_room(runtime_paths, ROOM)
     output_dir = tmp_path / "exports"
     source = ThreadExportSource(
         client=homeserver,  # type: ignore[arg-type]
@@ -956,7 +959,7 @@ async def workspace_pass(
     ):
         (stats,) = await export_threads_to_sources(
             config=config,
-            runtime_paths=runtime_paths_for(config),
+            runtime_paths=runtime_paths,
             sources=(source,),
             targets=(ThreadExportTarget(output_dir=output_dir),),
             full_pass=False,

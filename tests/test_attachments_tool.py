@@ -54,6 +54,7 @@ from tests.conftest import (
     make_relation_lookup,
     patch_send_file_outcome,
 )
+from tests.room_settings_helpers import seed_unlocked_room
 from tests.test_media_delivery import image_bytes
 
 if TYPE_CHECKING:
@@ -322,6 +323,8 @@ async def test_get_attachment_view_shows_an_image_the_turn_was_given_from_anothe
         attachment_ids=("att_parent",) if in_turn_ids else (),
         fork_parent_scopes=parent_scopes,
     )
+    if room_id is not None:
+        seed_unlocked_room(context.runtime_paths, room_id)
     if not in_turn_ids:
         context.runtime_attachment_ids.append("att_parent")
 

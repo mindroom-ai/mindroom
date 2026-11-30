@@ -15,6 +15,7 @@ from mindroom.embeddings.health_state import (
 from mindroom.helper_usage import HelperUsageOwner, get_helper_usage_owner, record_helper_usage, record_system_usage
 from mindroom.logging_config import get_logger
 from mindroom.memory_scope_ids import agent_scope_user_id
+from mindroom.room_model_policy import active_lock_policy, policy_allows_embedder
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.timing import timed
@@ -226,6 +227,8 @@ class Mem0MemoryBackend:
         execution_identity: ToolExecutionIdentity | None = None,
     ) -> None:
         """Add one mem0 memory for an agent scope."""
+        if active_lock_policy() is not None:
+            return
         scope = self._agent_scope(agent_name, config, execution_identity)
         metadata = dict(metadata or {})
         metadata["agent"] = agent_name
@@ -274,6 +277,8 @@ class Mem0MemoryBackend:
         each released before the next is built, because each Mem0 instance builds
         its own embedder, which for a local model is a full copy of that model.
         """
+        if not policy_allows_embedder(config, active_lock_policy()):
+            return MemorySearchOutcome(results=[], degraded_reason="disabled by the room model lock")
         health_recorder = capture_embedder_health_recorder()
         results: list[MemoryResult] = []
         degraded_reason: str | None = None
@@ -306,6 +311,8 @@ class Mem0MemoryBackend:
         execution_identity: ToolExecutionIdentity | None = None,
     ) -> list[MemoryResult]:
         """List mem0 memories stored for an agent."""
+        if not policy_allows_embedder(config, active_lock_policy()):
+            return []
         scope = self._agent_scope(agent_name, config, execution_identity)
         memory = await self.create_memory(scope.root, config)
         return _mem0_results(await memory.get_all(filters={"user_id": scope.user_id}, top_k=limit))
@@ -319,6 +326,8 @@ class Mem0MemoryBackend:
         execution_identity: ToolExecutionIdentity | None = None,
     ) -> MemoryResult | None:
         """Return one mem0 memory of a scope the agent reads."""
+        if not policy_allows_embedder(config, active_lock_policy()):
+            return None
         found = await self._find(memory_id, agent_name, config, execution_identity)
         return found[1] if found is not None else None
 
@@ -332,6 +341,8 @@ class Mem0MemoryBackend:
         execution_identity: ToolExecutionIdentity | None = None,
     ) -> None:
         """Update one mem0 memory of a scope the agent reads."""
+        if active_lock_policy() is not None:
+            return
         health_recorder = capture_embedder_health_recorder()
 
         async def update_memory() -> None:
@@ -351,6 +362,8 @@ class Mem0MemoryBackend:
         execution_identity: ToolExecutionIdentity | None = None,
     ) -> None:
         """Delete one mem0 memory of a scope the agent reads."""
+        if active_lock_policy() is not None:
+            return
         if (found := await self._find(memory_id, agent_name, config, execution_identity)) is None:
             raise MemoryNotFoundError(memory_id)
         await found[0].delete(memory_id)
@@ -368,6 +381,8 @@ class Mem0MemoryBackend:
         execution_identity: ToolExecutionIdentity | None = None,
     ) -> None:
         """Extract one conversation turn's memories into the agent's scope or the team's."""
+        if active_lock_policy() is not None:
+            return
         messages = build_memory_messages(prompt, thread_history, user_id)
         if not messages:
             return

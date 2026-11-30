@@ -22,6 +22,7 @@ from uuid import uuid4
 
 from mindroom.attachments.storage import filter_attachments_for_context, load_attachment
 from mindroom.constants import AGENT_AUTHORED_KEY
+from mindroom.custom_tools.attachment_helpers import room_model_access_allowed
 from mindroom.custom_tools.attachments import resolve_context_attachment_record
 from mindroom.custom_tools.matrix_helpers import check_rate_limit
 from mindroom.custom_tools.matrix_user_reads import (
@@ -221,6 +222,9 @@ async def _write(  # noqa: PLR0911 - one return per action
 ) -> dict[str, object]:
     if write.user_id == actor.person_user_id:
         raise MatrixRequestError(_NOT_THE_OWNER)
+    if write.action != "send":
+        target = write.room_id if write.room_id is not None and write.room_id.startswith("!") else None
+        await _require_send_policy(client, turn, target)
     file = None if write.attachment is None else _turn_file(turn, write.attachment)
     limited = check_rate_limit(
         lock=_RATE_LIMIT_LOCK,
@@ -335,6 +339,12 @@ def _delivered(outcome: MatrixSendOutcome) -> str:
     raise MatrixRequestError(_UNCONFIRMED)
 
 
+async def _require_send_policy(client: nio.AsyncClient, turn: ToolRuntimeContext, room_id: str | None) -> None:
+    if not await room_model_access_allowed(turn, room_id, write=True, client=client):
+        msg = "Room model lock denies writing to the target room."
+        raise MatrixRequestError(msg)
+
+
 async def _send(
     client: nio.AsyncClient,
     actor: MatrixUserActor,
@@ -349,6 +359,18 @@ async def _send(
     if room_id is None:
         room_id = await _direct_room(client, actor.person_user_id, str(write.user_id))
         written.room_id = room_id
+    await _require_send_policy(client, turn, room_id)
+    if (
+        file is not None
+        and file.room_id is not None
+        and not await room_model_access_allowed(
+            turn,
+            file.room_id,
+            client=client,
+        )
+    ):
+        msg = "Room model lock denies reading the attachment."
+        raise MatrixRequestError(msg)
     return await _send_into(client, turn, write, written, file, marker, room_id)
 
 

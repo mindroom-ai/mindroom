@@ -16,6 +16,7 @@ from mindroom.judgment.state import (
     clip_judgment_text,
 )
 from mindroom.logging_config import get_logger
+from mindroom.room_model_policy import active_lock_policy, policy_allows_judgment
 
 if TYPE_CHECKING:
     from mindroom.config.judgment import JudgmentConfig
@@ -61,6 +62,9 @@ async def evaluate_triage(
     judgment_cfg = resolve_judgment(config, triage.judgment)
     if judgment_cfg is None:
         return TriageOutcome(act=False, reason=None, failure="unknown_judgment")
+
+    if not policy_allows_judgment(judgment_cfg, active_lock_policy()):
+        return TriageOutcome(act=False, failure="room_model_lock")
 
     question_id = f"reactive_trigger:{rule.trigger_id}"
     question = JudgmentQuestion(

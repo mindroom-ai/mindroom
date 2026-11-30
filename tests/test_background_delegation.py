@@ -75,6 +75,7 @@ from tests.delegation_helpers import (
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids, persist_entity_accounts
+from tests.room_settings_helpers import seed_unlocked_room
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.tool_job_helpers import (
     DELEGATING_REQUESTER,
@@ -843,7 +844,9 @@ async def test_a_delegated_child_s_job_is_owned_by_the_agent_that_delegated(
 def _prepared_child(paths: RuntimePaths) -> tuple[Config, ToolExecutionIdentity, DelegationChild]:
     """Return a config where ``leader`` may run ``code``, the leader's owner, and a fresh child turn of ``code``."""
     config = Config(agents={"leader": AgentConfig(display_name="Leader"), "code": AgentConfig(display_name="Code")})
-    owner = ToolExecutionIdentity("matrix", "leader", "@alice:example.org", "!room:example.org", None, None, "parent")
+    room_id = "!room:example.org"
+    owner = ToolExecutionIdentity("matrix", "leader", "@alice:example.org", room_id, None, None, "parent")
+    seed_unlocked_room(paths, room_id)
     child = prepare_child_turn(
         "leader",
         "code",

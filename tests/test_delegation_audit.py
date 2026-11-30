@@ -45,6 +45,7 @@ from mindroom.tool_system.worker_routing import (
 from tests.approval_continuation_helpers import answered_calls
 from tests.conftest import record_store_threads, test_runtime_paths
 from tests.fakes.scripted_model import tool_call
+from tests.room_settings_helpers import seed_unlocked_room
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
@@ -118,7 +119,8 @@ async def test_audit_snapshot_cannot_settle_child_or_release_followup(tmp_path: 
 
 
 async def _start(child: DelegationChild, config: Config, runtime_paths: RuntimePaths) -> None:
-    """Start the child's record as the leader's parent run does."""
+    """Start the child's record after the caller's room has been observed, as in a real parent run."""
+    seed_unlocked_room(runtime_paths, "!room:localhost")
     await start_child_turn(
         child,
         parent_run_id="parent-run",

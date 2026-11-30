@@ -117,6 +117,7 @@ from tests.access_schema_support import with_responder_access
 from tests.conftest import bind_runtime_paths
 from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, default_delegation_executor
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.room_settings_helpers import seed_unlocked_room
 from tests.test_kubernetes_worker_backend import _backend, _named_backend, _named_spec
 from tests.test_kubernetes_worker_backend import _spec as _k8s_spec
 from tests.tool_job_helpers import tool_job_journal
@@ -1037,11 +1038,11 @@ def _write_sandbox_runner_fixture(tmp_path: Path) -> tuple[str, Path, Path, Path
     return worker_key, repo_dir, shared_dir, manifest_path
 
 
-def test_sandbox_runner_confines_filesystem_tool_autosave_unprefixed_and_enforces_protocol_14(
+def test_sandbox_runner_confines_filesystem_tool_autosave_unprefixed_and_enforces_worker_protocol(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Runner with sandbox=True enforces file_access='workspace', empty shared roots, unprefixed auto-save, and protocol 14."""
+    """Runner with sandbox=True enforces file_access='workspace', empty shared roots, unprefixed auto-save, and the current protocol."""
     worker_key, repo_dir, shared_dir, manifest_path = _write_sandbox_runner_fixture(tmp_path)
 
     monkeypatch.setenv("MINDROOM_SANDBOX_PROXY_TOKEN", _RUNNER_TOKEN)
@@ -1074,10 +1075,10 @@ def test_sandbox_runner_confines_filesystem_tool_autosave_unprefixed_and_enforce
                 assert response.status_code == 200
                 return json.loads([line for line in response.text.splitlines() if line.strip()][-1])
 
-            # Protocol 13 is refused by protocol 14 runner.
-            stale = execute(protocol=13, kwargs={"path": "inside.txt"})
+            # A worker must not silently downgrade away explicit room scope.
+            stale = execute(protocol=14, kwargs={"path": "inside.txt"})
             assert stale["ok"] is False
-            assert "protocol 13" in str(stale["error"])
+            assert "protocol 14" in str(stale["error"])
 
             # Inside mount_dir succeeds.
             ok = execute(kwargs={"path": "inside.txt"})
@@ -1982,6 +1983,8 @@ async def test_sandbox_subagent_tool_jobs_enforces_live_revocation_inline(
     )
     cfg = config_box[0]
     sandbox = WorkerSandboxConfig()
+    assert child_identity.room_id is not None
+    seed_unlocked_room(paths, child_identity.room_id)
     child_context = replace(
         _delegate_runtime_context(cfg, paths, execution_identity=child_identity),
         agent_name="helper",

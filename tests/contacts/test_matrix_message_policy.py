@@ -35,6 +35,7 @@ from tests.conftest import (
 )
 from tests.contacts.test_admission import _validator
 from tests.identity_helpers import persist_entity_accounts
+from tests.room_settings_helpers import seed_unlocked_room
 from tests.test_generated_agents import BASE, CO_OWNER, OWNER, _load, _personal
 from tests.test_tool_hooks import _plugin
 
@@ -140,6 +141,8 @@ def _context(
     agent_name: str = "mind_alice",
 ) -> ToolRuntimeContext:
     """Alice's agent in a turn in ``room_id``, a contact turn by default; Alice was only invited to the contact room."""
+    seed_unlocked_room(paths, CONTACT_ROOM)
+    seed_unlocked_room(paths, PERSONAL_ROOM)
     client = make_matrix_client_mock(user_id=_agent(paths, agent_name))
     client.room_send = AsyncMock(side_effect=_room_send)
     client.joined_members = AsyncMock(

@@ -30,6 +30,7 @@ from mindroom.history.session_runs import (
     Cursor,
     back_off,
     caught_up,
+    conversation_room_lock,
     due_conversations,
     start_seq,
     unredacted,
@@ -46,6 +47,7 @@ from mindroom.memory.legacy_auto_flush import (
 )
 from mindroom.providers import registry as provider_registry
 from mindroom.requester_identity import agent_instances
+from mindroom.room_model_policy import RoomLockState, room_model_policy_scope
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
@@ -57,7 +59,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.config.memory import MemoryAutoFlushConfig
     from mindroom.constants import RuntimePaths
-    from mindroom.history.session_runs import DueConversation, RedactedEventIds
+    from mindroom.history.session_runs import DueConversation, RedactedEventIds, RoomLockReader
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.memory._shared import MemoryResult
     from mindroom.session_storage.store import LoggedRun
@@ -363,6 +365,7 @@ class _MemoryAutoFlushWorker:
     config_provider: Callable[[], Config | None]
     redacted_event_ids: RedactedEventIds
     clock: Callable[[], float] = time.time
+    room_lock_reader: RoomLockReader | None = None
     _passes: int = field(default=0, init=False)
 
     async def run(self) -> None:
@@ -457,6 +460,27 @@ class _MemoryAutoFlushWorker:
         return scan.due, bool(scan.empty or scan.unreadable)
 
     async def _flush(
+        self,
+        config: Config,
+        scope: _FlushScope,
+        state: _FlushState,
+        conversation: DueConversation,
+    ) -> int:
+        """Check the room's lock before flushing the conversation."""
+        lock = await conversation_room_lock(conversation, config, self.runtime_paths, self.room_lock_reader)
+        if lock is not RoomLockState.UNLOCKED:
+            entry = state["scopes"][scope.key].setdefault(conversation.session_id, _new_conversation())
+            if lock is RoomLockState.LOCKED:
+                entry["seq"] = conversation.turns[-1].seq
+                caught_up(entry, conversation.updated_at)
+            else:
+                entry["retry_at"] = self.clock() + config.memory.auto_flush.retry_cooldown_seconds
+            await self._persist(state)
+            return 0
+        with room_model_policy_scope(None):
+            return await self._flush_unlocked(config, scope, state, conversation)
+
+    async def _flush_unlocked(
         self,
         config: Config,
         scope: _FlushScope,
@@ -594,6 +618,7 @@ class MemoryAutoFlushService:
     runtime_paths: RuntimePaths
     config_provider: Callable[[], Config | None]
     redacted_event_ids: RedactedEventIds
+    room_lock_reader: RoomLockReader | None = None
     _loop: SupervisedLoop = field(init=False)
 
     def __post_init__(self) -> None:
@@ -618,5 +643,6 @@ class MemoryAutoFlushService:
             runtime_paths=self.runtime_paths,
             config_provider=self.config_provider,
             redacted_event_ids=self.redacted_event_ids,
+            room_lock_reader=self.room_lock_reader,
         )
         await worker.run()

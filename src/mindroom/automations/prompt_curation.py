@@ -26,14 +26,16 @@ from mindroom.memory import read_scope_memory_files
 from mindroom.path_confinement import read_regular_file_within_root
 from mindroom.preload_cap import cap_preload_text
 from mindroom.providers.registry import model_token_counter
+from mindroom.thread_export.policy import export_room_is_unlocked
 from mindroom.token_counting.counts import count
 from mindroom.token_counting.families import finish_loading
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
     from pathlib import Path
 
     from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import TokenCounter
 
 logger = get_logger(__name__)
@@ -49,6 +51,7 @@ class _CurationPlan:
 
     agent_name: str
     root: Path
+    runtime_paths: RuntimePaths | None
     settings: PromptCurationAutomation
     # Curated files, by workspace-relative path, as they were at fire time; only compared, never written.
     snapshot: Mapping[str, bytes]
@@ -111,19 +114,40 @@ def _curated_paths(config: Config, agent_name: str) -> list[str]:
     return list(dict.fromkeys([_ENTRYPOINT, *workspace_context_files(config, agent_name)]))
 
 
+def _may_read_path(
+    config: Config,
+    runtime_paths: RuntimePaths | None,
+    path: str,
+    refresh: Callable[[str], None] | None = None,
+) -> bool:
+    root, _, relative = path.partition("/")
+    if root != "thread_exports":
+        return True
+    room, _, filename = relative.partition("/")
+    if runtime_paths is None or not filename:
+        return False
+    return export_room_is_unlocked(config, runtime_paths, room, refresh)
+
+
 def _plan_curation(
     config: Config,
     root: Path,
     agent_name: str,
     settings: PromptCurationAutomation,
     counter: TokenCounter,
+    *,
+    runtime_paths: RuntimePaths | None = None,
+    refresh_export_room: Callable[[str], None] | None = None,
 ) -> _CurationPlan | None:
     """Return the plan for a due prompt over the file memory at ``root``, or None while the files are within the limits.
 
     Raises ``OSError``, ``ValueError``, or ``UnicodeDecodeError`` for a file that cannot be read safely.
     """
     curated_payloads = {
-        path: payload for path in _curated_paths(config, agent_name) if (payload := _read(root, path)) is not None
+        path: payload
+        for path in _curated_paths(config, agent_name)
+        if _may_read_path(config, runtime_paths, path, refresh_export_room)
+        and (payload := _read(root, path)) is not None
     }
     curated = {path: _tokens(counter, payload) for path, payload in curated_payloads.items()}
     measured = sum(curated.values())
@@ -135,6 +159,7 @@ def _plan_curation(
     return _CurationPlan(
         agent_name=agent_name,
         root=root,
+        runtime_paths=runtime_paths,
         settings=settings,
         snapshot=curated_payloads,
         memory_tokens=_memory_dir_tokens(root, curated_payloads, counter),
@@ -270,7 +295,15 @@ def check_curation(ctx: AutomationContext) -> Ask | None:
         ),
     )
     # The workspace of an agent with file memory, which this automation requires, is its file-memory root.
-    plan = _plan_curation(config, ctx.workspace, agent_name, ctx.entry, counter)
+    plan = _plan_curation(
+        config,
+        ctx.workspace,
+        agent_name,
+        ctx.entry,
+        counter,
+        runtime_paths=ctx.runtime_paths,
+        refresh_export_room=ctx.refresh_export_room,
+    )
     if plan is None:
         return None
     logger.info(
@@ -286,6 +319,8 @@ def check_curation(ctx: AutomationContext) -> Ask | None:
 
 
 def _after_curation(plan: _CurationPlan, config: Config, thread_id: str, _timed_out: bool) -> Ask | Done:
+    if not all(_may_read_path(config, plan.runtime_paths, path) for path in plan.curated):
+        return Done("Prompt maintenance stopped because a thread export is no longer available.")
     result = _verify_curation(plan)
     logger.info(
         "Prompt curation verified",

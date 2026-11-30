@@ -19,6 +19,7 @@ from mindroom.custom_tools.attachment_helpers import (
     resolve_current_room_thread_root,
     resolve_requested_room_id,
     room_access_allowed,
+    room_model_access_allowed,
 )
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.entity_resolution import entity_identity_registry
@@ -242,6 +243,8 @@ async def _prepare_move(  # noqa: PLR0911
         return f"Invite {context.transport_agent_name or context.agent_name} to the target room before moving a thread there."
     if not await room_access_allowed(context, target_room_id):
         return "Not authorized to access the target room."
+    if not await room_model_access_allowed(context, target_room_id, write=True):
+        return "Room model lock denies moving the thread to the target room."
     history = await complete_thread_history(context.conversation_reader, context.room_id, root_id)
     if not history.is_full_history:
         return "This thread could not be read in full, so it cannot be moved."

@@ -948,7 +948,7 @@ async def test_search_covers_joined_rooms_or_one_room(client: nio.AsyncClient, h
         ],
         "next_page_token": "b1",
     }
-    assert one_room == everywhere
+    assert one_room == {**everywhere, "messages": [f"{ROOM} | {message_line('$due', 'Budget is due', minute=1)}"]}
     first, second = homeserver.requests
     assert first.method == "POST"
     assert first.body == {

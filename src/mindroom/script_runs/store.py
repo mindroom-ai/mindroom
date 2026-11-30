@@ -122,8 +122,9 @@ class ScriptRunStore:
                         resource_profile, resource_requests_json, resource_limits_json,
                         max_tool_calls_per_minute, max_runtime_seconds, state, created_at,
                         started_at, finished_at, exit_code, error, output,
-                        cancel_requested_at, cancellation_reason, workflow_run_id, script_check_rule_uid, runtime
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        cancel_requested_at, cancellation_reason, workflow_run_id, script_check_rule_uid, runtime,
+                        origin_room_ids_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     _run_values(run),
                 )
@@ -696,6 +697,7 @@ def _run_values(run: ScriptRunRecord) -> tuple[object, ...]:
         run.workflow_run_id,
         run.script_check_rule_uid,
         run.runtime,
+        json.dumps(run.origin_room_ids),
     )
 
 
@@ -716,6 +718,7 @@ def _run_from_row(row: sqlite3.Row) -> ScriptRunRecord:
         preapprove_launch_grants=bool(row["preapprove_launch_grants"]),
         thread_root_event_id=_nullable_string(row["thread_root_event_id"]),
         execution_identity=cast("dict[str, object]", execution_identity),
+        origin_room_ids=tuple(json.loads(row["origin_room_ids_json"])),
         worker_key=_nullable_string(row["worker_key"]),
         worker_id=_nullable_string(row["worker_id"]),
         worker_backend_locator=_nullable_string(row["worker_backend_locator"]),

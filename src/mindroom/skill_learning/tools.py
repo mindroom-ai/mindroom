@@ -168,6 +168,7 @@ class SkillTools:
     catalog: dict[str, _CatalogEntry]
     reserved_names: frozenset[str]
     progress: ReviewProgress | None = None
+    may_learn: Callable[[], bool] | None = None
     _reads: dict[tuple[str, str], SkillFile] = field(default_factory=dict, init=False)
     _turn: asyncio.Lock = field(init=False)
 
@@ -252,6 +253,8 @@ class SkillTools:
             return await self._apply(change)
 
     async def _apply(self, change: SkillChange) -> str:
+        if self.may_learn is not None and not self.may_learn():
+            return _refusal("Skill learning is disabled by the room model lock.")
         entry = self.catalog.get(change.name)
         if change.action != "create" and (refusal := self._edit_refusal(change.name, entry)) is not None:
             return refusal

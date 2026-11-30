@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 from typing import TYPE_CHECKING
 
 import pytest
@@ -315,7 +316,10 @@ def _replace_with_a_link(root: Path) -> None:
         (_delete_a_file, "USER.md shrank 100% (more than 25%)"),
         (_corrupt, "MEMORY.md is no longer valid UTF-8"),
         (_grow_past_the_read_cap, "MEMORY.md cannot be read (File exceeds its size limit: MEMORY.md)"),
-        (_replace_with_a_link, "MEMORY.md cannot be read ([Errno 40] Too many levels of symbolic links: 'MEMORY.md')"),
+        (
+            _replace_with_a_link,
+            f"MEMORY.md cannot be read ([Errno {errno.ELOOP}] Too many levels of symbolic links: 'MEMORY.md')",
+        ),
     ],
 )
 def test_a_run_that_misses_the_bounds_is_asked_to_recheck_and_left_as_is(

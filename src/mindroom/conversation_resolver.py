@@ -30,7 +30,7 @@ from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.message_content import resolve_event_source_content
 from mindroom.matrix.thread_diagnostics import is_thread_history_degraded
 from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
-from mindroom.matrix.thread_forks import is_thread_fork_root, with_fork_prefix
+from mindroom.matrix.thread_forks import CrossRoomForkDecision, is_thread_fork_root, with_fork_prefix
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix.thread_membership import (
     RelatedEventUnavailableError,
@@ -43,6 +43,7 @@ from mindroom.matrix.thread_membership import (
     thread_messages_thread_membership_access,
 )
 from mindroom.message_target import MessageTarget
+from mindroom.room_model_policy import may_read_room_under_policy, refresh_room_model_policy
 from mindroom.runtime_protocols import SupportsClientConfig  # noqa: TC001
 from mindroom.thread_utils import check_agent_mentioned, should_skip_mentions
 
@@ -52,6 +53,7 @@ if TYPE_CHECKING:
     import nio
     import structlog
 
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.dispatch_handoff import DispatchEvent, DispatchPayloadMetadata
     from mindroom.hooks import MessageEnvelope
@@ -59,10 +61,45 @@ if TYPE_CHECKING:
     from mindroom.matrix.identity import MatrixID
     from mindroom.matrix.media import MatrixMediaEvent
     from mindroom.matrix.relation_lookup import RelationLookup
+    from mindroom.matrix.thread_forks import CrossRoomForkAuthorization, CrossRoomForkHop
     from mindroom.turns.facts import IngressFacts
 
 # nio retries a stalled or rate-limited homeserver read without limit.
 _RELATED_THREAD_LOOKUP_TIMEOUT_SECONDS = 10.0
+
+
+async def authorize_model_locked_fork_access(
+    *,
+    client: nio.AsyncClient | None,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    hop: CrossRoomForkHop,
+    requester_id: str | None,
+    nonblocking: bool,
+    target_room: nio.MatrixRoom | None = None,
+    output_room_id: str | None = None,
+    output_room: nio.MatrixRoom | None = None,
+) -> CrossRoomForkAuthorization | CrossRoomForkDecision:
+    """Check the parent lock before reading its history, then check Matrix audience and encryption."""
+    if not nonblocking and client is not None:
+        parent_room_id = hop.parent_room_id
+        await refresh_room_model_policy(config, runtime_paths, parent_room_id, client)
+        target_policy = await refresh_room_model_policy(config, runtime_paths, hop.target_room_id, client)
+        if not may_read_room_under_policy(config, runtime_paths, parent_room_id, current_policy=target_policy) or (
+            output_room_id is not None and not may_read_room_under_policy(config, runtime_paths, parent_room_id)
+        ):
+            return CrossRoomForkDecision.DENIED
+    return await authorize_cross_room_fork_access(
+        client=client,
+        config=config,
+        runtime_paths=runtime_paths,
+        hop=hop,
+        requester_id=requester_id,
+        nonblocking=nonblocking,
+        target_room=target_room,
+        output_room_id=output_room_id,
+        output_room=output_room,
+    )
 
 
 def _with_skip_mentions_metadata(content: dict[str, Any], skip_mentions: bool) -> dict[str, Any]:
@@ -672,7 +709,7 @@ class ConversationResolver:
                 parent_id,
                 mode=mode,
             ),
-            authorize_cross_room=lambda hop: authorize_cross_room_fork_access(
+            authorize_cross_room=lambda hop: authorize_model_locked_fork_access(
                 client=self.deps.runtime.client,
                 config=self.deps.runtime.config,
                 runtime_paths=self.deps.runtime_paths,

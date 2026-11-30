@@ -84,7 +84,7 @@ from mindroom.workflow_runs.recovery import recover_runs
 from mindroom.workflow_runs.store import WorkflowRunStore
 from mindroom.workflow_runs.view import RunViews
 from tests.access_schema_support import with_responder_access
-from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.authorization_helpers import make_test_tool_runtime_context, serve_unlocked_room_model_state
 from tests.conftest import (
     SETTLE_TIMEOUT_SECONDS,
     bind_runtime_paths,
@@ -657,6 +657,7 @@ class StackRoom(FrameRoom):
 
     def __init__(self, room_id: str, *, encrypted: bool = False) -> None:
         super().__init__(encrypted=encrypted, room_id=room_id)
+        serve_unlocked_room_model_state(self.client, room_id)
         self.events: list[tuple[str, str, dict[str, Any]]] = []
         """Each event the room took: its ID, its type and its content."""
         self.refuse_sends = False

@@ -324,6 +324,16 @@ class ReactiveTriggerRecord(BaseModel):
     created_at: float = Field(allow_inf_nan=False)
     updated_at: float = Field(allow_inf_nan=False)
 
+    @property
+    def source_room_id(self) -> str | None:
+        """Return the room bound by a room-backed rule, not a room ID supplied as event data."""
+        source = self.source
+        return (
+            source.room_id
+            if isinstance(source, (RoomMessageSourceSpec, ThreadTagSourceSpec, ScriptCheckSourceSpec))
+            else None
+        )
+
     @field_validator("trigger_id")
     @classmethod
     def validate_trigger_id(cls, value: str) -> str:

@@ -10,6 +10,7 @@ from mindroom.custom_tools.attachment_helpers import (
     resolve_context_thread_id,
     resolve_requested_room_id,
     room_access_allowed,
+    room_model_access_allowed,
 )
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.matrix.room_history_reads import RoomThreadsPageError
@@ -177,6 +178,17 @@ class ThreadTagsTools(Toolkit):
                 action=action,
                 room_id=resolved_room_id,
                 message="Not authorized to access the target room.",
+            )
+
+        if not (
+            await room_model_access_allowed(context, resolved_room_id)
+            and (action == "list" or await room_model_access_allowed(context, resolved_room_id, write=True))
+        ):
+            return self._payload(
+                "error",
+                action=action,
+                room_id=resolved_room_id,
+                message="Room model lock denies access to this room.",
             )
 
         if action == "tag":

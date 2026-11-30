@@ -238,6 +238,7 @@ def _make_fake_bot(
     }
     client = SimpleNamespace(
         rooms=rooms,
+        room_get_state_event=AsyncMock(return_value=nio.RoomGetStateEventError("Absent", "M_NOT_FOUND")),
         room_get_state=AsyncMock(
             side_effect=lambda room_id: nio.RoomGetStateResponse([_member_state_source(_OWNER)], room_id),
         ),

@@ -12,11 +12,18 @@ from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.models import split_model_reference
 from mindroom.entity_resolution import canonical_room_reference, resolve_room_scoped_value
 from mindroom.logging_config import get_logger
-from mindroom.room_settings import cached_allowed_models_state, resolve_room_model_override
+from mindroom.room_settings import (
+    allowed_models_state_recent,
+    cached_allowed_models_state,
+    refresh_allowed_models,
+    resolve_room_model_override,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
     from pathlib import Path
+
+    import nio
 
     from mindroom.config.judgment import JudgmentConfig
     from mindroom.config.main import Config
@@ -35,6 +42,14 @@ class PolicyScopeState(Enum):
     """Distinguish an unchecked execution path from one explicitly scoped to an unlocked room."""
 
     UNSCOPED = "unscoped"
+    UNLOCKED = "unlocked"
+
+
+class RoomLockState(Enum):
+    """Distinguish private history to skip permanently from a room that must be checked again."""
+
+    LOCKED = "locked"
+    UNVERIFIED = "unverified"
     UNLOCKED = "unlocked"
 
 
@@ -66,6 +81,26 @@ def _configured_ceiling(config: Config, runtime_paths: RuntimePaths, room_id: st
         (models for ref, models in by_room.items() if canonical_room_reference(ref, runtime_paths) == room_id),
         None,
     )
+
+
+def room_lock_state(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    room_id: str,
+    *,
+    require_observed: bool = False,
+) -> RoomLockState:
+    """Classify a room for shared storage, deferring rather than discarding history on read errors."""
+    state = cached_allowed_models_state(runtime_paths, room_id)
+    if state.malformed or _configured_ceiling(config, runtime_paths, room_id) is not None:
+        return RoomLockState.LOCKED
+    if state.read_failed_unverified:
+        return RoomLockState.UNVERIFIED
+    if state.values is not None:
+        return RoomLockState.LOCKED
+    if require_observed and not allowed_models_state_recent(runtime_paths, room_id):
+        return RoomLockState.UNVERIFIED
+    return RoomLockState.UNLOCKED
 
 
 def resolve_room_model_policy(config: Config, runtime_paths: RuntimePaths, room_id: str) -> RoomModelPolicy | None:
@@ -118,12 +153,64 @@ def resolve_origin_rooms_policy(
 
 
 def policy_is_subset_of(narrower: RoomModelPolicy | None, broader: RoomModelPolicy | None) -> bool:
-    """Whether every model permitted by the narrower policy is also permitted by the broader one."""
+    """Whether the narrower policy permits only models allowed by the broader, excluding unusable locks."""
+    if (narrower is not None and narrower.is_fail_closed) or (broader is not None and broader.is_fail_closed):
+        return False
     if broader is None:
         return True
     if narrower is None:
         return False
-    return narrower.is_fail_closed or all(broader.allows_model(model) for model in narrower.allowed_models)
+    return all(broader.allows_model(model) for model in narrower.allowed_models)
+
+
+async def refresh_room_model_policy(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    room_id: str,
+    client: nio.AsyncClient | None = None,
+) -> RoomModelPolicy | None:
+    """Resolve a room's policy after refreshing missing or expired Matrix state when possible."""
+    if client is not None:
+        await refresh_allowed_models(client, runtime_paths, room_id)
+    return resolve_room_model_policy(config, runtime_paths, room_id)
+
+
+def may_read_room_under_policy(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    target_room_id: str,
+    *,
+    current_policy: RoomModelPolicy | PolicyScopeState | None = PolicyScopeState.UNSCOPED,
+) -> bool:
+    """Allow reads only when the reader cannot expose the target to any additional models."""
+    current = current_room_model_policy() if current_policy is PolicyScopeState.UNSCOPED else current_policy
+    source = current if isinstance(current, RoomModelPolicy) else None
+    target = resolve_room_model_policy(config, runtime_paths, target_room_id)
+    return _same_room(source, target, target_room_id) or policy_is_subset_of(source, target)
+
+
+def may_send_to_room_under_policy(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    target_room_id: str,
+    *,
+    current_policy: RoomModelPolicy | PolicyScopeState | None = PolicyScopeState.UNSCOPED,
+) -> bool:
+    """Allow sends from locked rooms only to destinations with no additional permitted models."""
+    current = current_room_model_policy() if current_policy is PolicyScopeState.UNSCOPED else current_policy
+    if not isinstance(current, RoomModelPolicy):
+        return True
+    target = resolve_room_model_policy(config, runtime_paths, target_room_id)
+    return _same_room(current, target, target_room_id) or policy_is_subset_of(target, current)
+
+
+def _same_room(source: RoomModelPolicy | None, target: RoomModelPolicy | None, target_room_id: str) -> bool:
+    return (
+        source is not None
+        and source.room_id == target_room_id
+        and not source.is_fail_closed
+        and (target is None or not target.is_fail_closed)
+    )
 
 
 def redirect_model_for_policy(

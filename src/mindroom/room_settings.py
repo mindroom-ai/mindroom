@@ -523,6 +523,16 @@ def cached_allowed_models_state(runtime_paths: RuntimePaths, room_id: str) -> Al
     )
 
 
+def allowed_models_state_recent(runtime_paths: RuntimePaths, room_id: str) -> bool:
+    """Whether a recent observation is safe for shared readers, which never trust an unlock after a failed read."""
+    known = _known.get(_key(ALLOWED_MODELS, runtime_paths, room_id), _NEVER_READ)
+    return (
+        known.observed_at is not None
+        and time.monotonic() - known.observed_at < _REREAD_AFTER_SECONDS
+        and not (known.read_failed and known.value is None)
+    )
+
+
 async def refresh_allowed_models(
     client: nio.AsyncClient,
     runtime_paths: RuntimePaths,

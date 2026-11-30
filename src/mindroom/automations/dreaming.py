@@ -36,9 +36,10 @@ from mindroom.path_confinement import (
     read_regular_file_within_root,
     write_file_within_root,
 )
+from mindroom.thread_export.policy import export_room_is_unlocked
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Iterable, Iterator, Mapping
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -200,15 +201,18 @@ def _walk(directory_fd: int, prefix: str, found: dict[str, os.stat_result], reje
                 rejected.append(path)
 
 
-def _regular_files(root: Path, directory: str) -> dict[str, os.stat_result]:
-    """Return the regular files below ``directory`` by root-relative path, or none when it does not exist."""
-    found: dict[str, os.stat_result] = {}
-    try:
-        with open_directory_within_root(root, directory) as directory_fd:
-            _walk(directory_fd, directory, found, [])
-    except FileNotFoundError:
-        pass
-    return found
+def _export_files(ctx: AutomationContext) -> Iterator[dict[str, os.stat_result]]:
+    """Walk only room directories verified unlocked, before reading even their indexes."""
+    with suppress(FileNotFoundError), open_directory_within_root(ctx.workspace, _EXPORTS_DIR) as exports_fd:
+        with os.scandir(exports_fd) as entries:
+            rooms = sorted(entry.name for entry in entries if entry.is_dir(follow_symlinks=False))
+        for room in rooms:
+            if not export_room_is_unlocked(ctx.config, ctx.runtime_paths, room, ctx.refresh_export_room):
+                continue
+            found: dict[str, os.stat_result] = {}
+            with suppress(FileNotFoundError), open_directory_within_root(exports_fd, room) as room_fd:
+                _walk(room_fd, f"{_EXPORTS_DIR}/{room}", found, [])
+            yield found
 
 
 def _read_memory_tree(root: Path, base: str) -> _Tree:
@@ -294,19 +298,19 @@ def _last_messages(root: Path, exports: Mapping[str, os.stat_result]) -> dict[st
 
 
 def _collect_inputs(
-    root: Path,
+    ctx: AutomationContext,
     snapshot: Mapping[str, bytes],
     versions: Mapping[str, tuple[int, int]],
     today: str,
     automation_thread_ids: set[str],
 ) -> dict[str, _Input]:
     inputs: dict[str, _Input] = {}
-    exports = _regular_files(root, _EXPORTS_DIR)
-    last_messages = _last_messages(root, exports)
-    for path, status in sorted(exports.items()):
-        if path.endswith(".yaml") and _thread_id(path) not in automation_thread_ids:
-            version = (status.st_mtime_ns, status.st_size)
-            inputs[path] = _Input(path, "conversation", version, last_messages.get(path, status.st_mtime_ns))
+    for exports in _export_files(ctx):
+        last_messages = _last_messages(ctx.workspace, exports)
+        for path, status in sorted(exports.items()):
+            if path.endswith(".yaml") and _thread_id(path) not in automation_thread_ids:
+                version = (status.st_mtime_ns, status.st_size)
+                inputs[path] = _Input(path, "conversation", version, last_messages.get(path, status.st_mtime_ns))
     for path, version in versions.items():
         if path in snapshot and (match := _DAILY_NOTE.fullmatch(path)) and match.group(1) < today:
             inputs[path] = _Input(path, "daily_note", version, version[0])
@@ -386,7 +390,7 @@ def check_dreaming(ctx: AutomationContext) -> Ask | None:
     excluded = frozenset({f"{_MEMORY_DIR}/{today}.md", *context_files, *tree.rejected})
     snapshot = {path: payload for path, payload in tree.files.items() if path not in excluded}
     state = _load_state(ctx.state_dir)
-    inputs = _collect_inputs(root, snapshot, tree.versions, today, automation_threads(runtime_paths))
+    inputs = _collect_inputs(ctx, snapshot, tree.versions, today, automation_threads(runtime_paths))
     if seeded := _unseen_and_old(inputs.values(), state, now):
         state.reviewed.update(seeded)
         _save_state(ctx.state_dir, state)

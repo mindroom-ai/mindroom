@@ -76,6 +76,7 @@ from tests.conftest import (
 )
 from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
+from tests.room_settings_helpers import seed_unlocked_room
 from tests.test_background_delegation import _prepared_child
 from tests.tool_position_helpers import _case, _sent, _wire
 
@@ -340,6 +341,7 @@ async def test_matrix_message_send_resolves_room_alias_before_send(tmp_path: Pat
     """Explicit room aliases should resolve to room IDs before authorization and delivery."""
     tool = MatrixMessageTools()
     ctx = _make_context(storage_path=tmp_path, thread_id=None)
+    seed_unlocked_room(ctx.runtime_paths, "!ops:localhost")
     state = MatrixState()
     state.add_room("ops", room_id="!ops:localhost", alias="#ops:localhost", name="Ops")
     save_matrix_state(state, ctx.runtime_paths)
@@ -367,6 +369,7 @@ async def test_matrix_message_send_resolves_a_room_alias_through_the_directory()
     """An alias of a room MindRoom did not create resolves through Matrix before authorization and delivery."""
     tool = MatrixMessageTools()
     ctx = _make_context(thread_id=None)
+    seed_unlocked_room(ctx.runtime_paths, "!ideas:localhost")
     ctx.client.room_resolve_alias = AsyncMock(
         return_value=nio.RoomResolveAliasResponse(
             room_alias="#ideas:example.org",
@@ -2474,6 +2477,7 @@ async def test_matrix_message_cross_room_send_does_not_inherit_context_thread() 
     """Authorized cross-room send should not inherit the origin room's thread."""
     tool = MatrixMessageTools()
     ctx = _make_context(thread_id="$origin-thread:localhost")
+    seed_unlocked_room(ctx.runtime_paths, "!other:localhost")
 
     with (
         patch("mindroom.custom_tools.matrix_message.room_access_allowed", return_value=True),
@@ -2497,6 +2501,7 @@ async def test_matrix_message_cross_room_read_defaults_to_room_level() -> None:
     """Authorized cross-room read should not use the origin room's thread."""
     tool = MatrixMessageTools()
     ctx = _make_context(thread_id="$origin-thread:localhost")
+    seed_unlocked_room(ctx.runtime_paths, "!other:localhost")
     response = MagicMock(spec=nio.RoomMessagesResponse)
     response.chunk = []
     ctx.client.room_messages.return_value = response
@@ -2907,6 +2912,8 @@ async def test_subagent_cannot_send_into_its_parent_conversation(
         relations=make_thread_reply_lookup("$nested", "$thread:localhost"),
     )
     config, owner, child = _prepared_child(ctx.runtime_paths)
+    assert owner.room_id is not None
+    seed_unlocked_room(ctx.runtime_paths, owner.room_id)
     await start_child_turn(
         child,
         parent_run_id=None,

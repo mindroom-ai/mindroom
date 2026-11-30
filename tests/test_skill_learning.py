@@ -90,6 +90,8 @@ from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.fakes.token_counter import fake_token_counter
 from tests.providers.golden_support import SentRequest, httpx2_transport, streamed_reply
 from tests.providers.openai_family_support import provider_runtime
+from tests.room_settings_helpers import seed_unlocked_room
+from tests.test_room_model_policy import _observe
 from tests.tool_job_helpers import NewerMessageWaits
 from tests.turn_model_helpers import turn_model
 
@@ -324,6 +326,8 @@ class _NoticeBot:
 
 
 def _runner(paths: RuntimePaths, client: object | None = None) -> SkillReviewRunner:
+    assert ALICE.room_id is not None
+    seed_unlocked_room(paths, ALICE.room_id)
     bot = _NoticeBot(client)
     return SkillReviewRunner(paths, bot_provider=lambda _agent: bot)
 
@@ -1306,6 +1310,29 @@ async def test_private_reviews_stay_in_the_requester_workspace(tmp_path: Path, m
     assert "bob private result" not in model.requests[0][-1]
     assert (_skills_root(config, paths, ALICE) / "deploy-checks/SKILL.md").exists()
     assert not (_skills_root(config, paths, BOB) / "deploy-checks").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_private_review_cannot_write_after_the_room_locks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A learner model's in-flight response cannot save a skill after a lock is observed."""
+    config, paths = _learner(tmp_path, private=True)
+    _seed(config, paths, _tool_turn("r1"), identity=ALICE)
+    model = _model(("skill_manage", {"action": "create", "name": "deploy-checks", "content": LEARNED}))
+    model.release = asyncio.Event()
+    install_model_providers(monkeypatch, {"default": model})
+    runner = _runner(paths)
+    task = await _count(runner, config, identity=ALICE)
+    assert task is not None
+    await asyncio.wait_for(model.blocked.get(), timeout=10)
+    assert ALICE.room_id is not None
+    _observe(paths, {"value": ["default"]}, room_id=ALICE.room_id)
+    model.release.set()
+    await asyncio.wait_for(task, timeout=10)
+    assert any("disabled by the room model lock" in message for message in model.requests[-1])
+    assert not (_skills_root(config, paths, ALICE) / "deploy-checks").exists()
 
 
 def test_unknown_review_model_is_rejected() -> None:

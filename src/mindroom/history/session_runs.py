@@ -12,21 +12,28 @@ from typing import TYPE_CHECKING, TypedDict
 
 from mindroom.history.types import HistoryScope
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.room_model_policy import RoomLockState, room_lock_state
+from mindroom.session_ids import session_in_room
 from mindroom.session_storage.store import logged_runs
 from mindroom.session_storage.summary_rows import read_redaction_basis
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
 
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.store import ConversationStore, LoggedRun
     from mindroom.session_storage.summary_rows import RedactionBasis
 
 # Which of a room's events an agent saw redacted, or None until that agent's running bot has finished its first sync.
 type RedactedEventIds = Callable[[str, str, tuple[str, ...]], Awaitable[frozenset[str] | None]]
+type RoomLockReader = Callable[[Config, str], Awaitable[RoomLockState]]
 
 # A task another agent delegated runs in a session of its own, named after the delegation.
 DELEGATION_SESSION_PREFIX = "delegate:"
+# A durable provenance bit, even if the room unlocks before a background reader sees the run.
+ROOM_MODEL_LOCKED_RUN_METADATA_KEY = "room_model_locked"
 # LEGACY_COMPAT: Historical Dynamic Workflow participant sessions in existing conversation stores.
 # Legacy format: Pre-removal Dynamic Workflow participants used session IDs containing `:dynamic_workflow:`.
 # Last legacy release: v2026.11.590; replacement: unreleased; deleted the Dynamic Workflows engine.
@@ -58,6 +65,23 @@ class DueConversation:
     updated_at: int
     turns: list[LoggedRun]
     redaction: RedactionBasis
+
+
+async def conversation_room_lock(
+    conversation: DueConversation,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    reader: RoomLockReader | None,
+) -> RoomLockState:
+    """Check the conversation's room before a background reader sends its turns to a shared store."""
+    room_id = (conversation.turns[0].run.metadata or {}).get("room_id")
+    # Delegated runs record the room in metadata rather than in their session key.
+    if not isinstance(room_id, str) or not (
+        session_in_room(conversation.session_id, room_id)
+        or conversation.session_id.startswith(DELEGATION_SESSION_PREFIX)
+    ):
+        return RoomLockState.UNVERIFIED
+    return room_lock_state(config, runtime_paths, room_id) if reader is None else await reader(config, room_id)
 
 
 @dataclass(frozen=True)
@@ -197,7 +221,7 @@ async def unredacted(
     agent_name: str,
     redacted_event_ids: RedactedEventIds,
 ) -> list[LoggedRun] | None:
-    """Return the completed turns a redaction the agent saw leaves in its history, or None while it cannot tell.
+    """Return unredacted, shareable completed turns, or None while the agent cannot tell what was redacted.
 
     A redaction removes the first element of the agent's history holding the event, of any status, and everything
     after it, only when the agent next replies there, so readers skip those turns here. The cut is decided from the
@@ -206,7 +230,12 @@ async def unredacted(
     # Old-format history only: a legacy summary row (before v2026.9.315) is not consulted, so neither its removal of the
     # whole history when it may hold the event nor the retirement of legacy summaries when another element holds it
     # (which deletes the runs that folded mid-turn) is mirrored; the agent's next reply removes those turns from history.
-    completed = [turn for turn in conversation.turns if turn.run.status == RunStatus.completed]
+    completed = [
+        turn
+        for turn in conversation.turns
+        if turn.run.status == RunStatus.completed
+        and (turn.run.metadata or {}).get(ROOM_MODEL_LOCKED_RUN_METADATA_KEY) is not True
+    ]
     candidates = conversation.redaction.candidates()
     if not conversation.turns or not candidates:
         return completed

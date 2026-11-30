@@ -35,7 +35,8 @@ from mindroom.tool_system.worker_routing import (
     resolve_worker_key,
 )
 from tests.conftest import bind_runtime_paths, runtime_paths_for, swap_fleet_bot, test_runtime_paths
-from tests.thread_export_helpers import write_thread_export_matrix_state
+from tests.test_room_model_policy import _observe
+from tests.thread_export_helpers import thread_export_client, write_thread_export_matrix_state
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -56,7 +57,7 @@ class _FakeBot:
 
     user_id: str
     running: bool = True
-    client: object | None = field(default_factory=Mock)
+    client: object | None = field(default_factory=thread_export_client)
     principal: object = field(default_factory=Mock)
     rooms: list[str] = field(default_factory=lambda: ["!lobby:localhost", "!dev:localhost"])
     invited_room_ids: frozenset[str] = frozenset()
@@ -493,8 +494,12 @@ async def test_full_pass_with_no_joined_rooms_preserves_existing_exports(tmp_pat
     assert stale_thread.exists()
 
 
-async def test_failed_joined_room_lookup_preserves_existing_exports(tmp_path: Path) -> None:
-    """An unknown current-membership snapshot cannot authorize cleanup."""
+@pytest.mark.parametrize("locked", [False, True])
+async def test_failed_joined_room_lookup_preserves_only_exports_without_a_known_lock(
+    tmp_path: Path,
+    locked: bool,
+) -> None:
+    """Even without a usable current-membership snapshot, a known room lock retracts its export."""
     config = _config(tmp_path, {"code": AgentConfig(display_name="Code", thread_exports=AgentThreadExportConfig())})
     runtime_paths = runtime_paths_for(config)
     write_thread_export_matrix_state(tmp_path)
@@ -503,10 +508,12 @@ async def test_failed_joined_room_lookup_preserves_existing_exports(tmp_path: Pa
     code = _FakeBot("@mindroom_code:localhost", joined_rooms_error=RuntimeError("unavailable"))
     runner = _runner(config, _bots(code))
 
+    if locked:
+        _observe(runtime_paths, {"value": []}, room_id="!lobby:localhost")
     runner.queue_full_pass()
     await runner._run_pass_once()
 
-    assert stale_thread.exists()
+    assert stale_thread.exists() is not locked
 
 
 async def test_failed_room_lookup_keeps_target_in_overlap_validation(tmp_path: Path) -> None:

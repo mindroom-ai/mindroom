@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from mindroom.logging_config import get_logger
 from mindroom.preload_cap import cap_preload_text
 from mindroom.prompt_templates import render_prompt_template
+from mindroom.room_model_policy import RoomModelPolicy, current_room_model_policy
 from mindroom.timing import timed
 
 from ._backend import resolve_memory_backend
@@ -338,7 +339,7 @@ async def store_conversation_memory(
     execution_identity: ToolExecutionIdentity | None = None,
 ) -> None:
     """Store one conversation turn of an agent, or of the team the members in ``caller`` form, for future recall."""
-    if not prompt:
+    if not prompt or isinstance(current_room_model_policy(), RoomModelPolicy):
         return
     if (backend := resolve_memory_backend(caller, config, runtime_paths)) is None:
         return

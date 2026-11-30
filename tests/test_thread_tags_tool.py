@@ -36,6 +36,7 @@ from tests.conftest import (
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.room_settings_helpers import seed_unlocked_room
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
@@ -549,6 +550,7 @@ async def test_thread_tags_cross_room_does_not_inherit_context_thread() -> None:
     """Cross-room tagging should not silently reuse the origin room thread context."""
     tool = ThreadTagsTools()
     context = _make_context(thread_id="$origin-thread:localhost")
+    seed_unlocked_room(context.runtime_paths, "!other:localhost")
 
     with (
         patch("mindroom.custom_tools.thread_tags.room_access_allowed", return_value=True),

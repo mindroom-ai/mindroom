@@ -39,7 +39,7 @@ from mindroom.matrix_identifiers import has_agent_username
 from mindroom.tool_system.events import tool_markers_in_text
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Awaitable, Callable, Iterable, Mapping
     from pathlib import Path
 
     import nio
@@ -73,6 +73,8 @@ _MAX_RATE_LIMIT_WAIT_SECONDS = 5.0
 # The wait after a 429 that names none.
 _DEFAULT_RATE_LIMIT_WAIT_SECONDS = 1.0
 _ROOMS_LIMIT, _MAX_ROOMS_LIMIT = 20, 200
+# Match the bounded fan-out for other tools listing their shared Matrix rooms.
+_ROOM_LOCK_CHECK_CONCURRENCY = 6
 _MEMBERS_LIMIT, _MAX_MEMBERS_LIMIT = 50, 200
 _PEOPLE_LIMIT, _MAX_PEOPLE_LIMIT = 10, 50
 _MESSAGES_LIMIT, _MAX_MESSAGES_LIMIT = 30, 100
@@ -397,7 +399,30 @@ def _invited_room(room_id: str, room: dict[str, Any], person: str) -> _ListedRoo
     )
 
 
-async def read_rooms(client: nio.AsyncClient, *, query: str | None, limit: int | None) -> dict[str, object]:
+async def _readable_rooms(
+    room_ids: Iterable[str],
+    can_read: Callable[[str], Awaitable[bool]] | None,
+) -> set[str]:
+    rooms = {room for room in room_ids if room.startswith("!")}
+    if can_read is None:
+        return rooms
+    checks = asyncio.Semaphore(_ROOM_LOCK_CHECK_CONCURRENCY)
+
+    async def check(room: str) -> bool:
+        async with checks:
+            return await can_read(room)
+
+    readable = await asyncio.gather(*(check(room) for room in rooms))
+    return {room for room, allowed in zip(rooms, readable, strict=True) if allowed}
+
+
+async def read_rooms(
+    client: nio.AsyncClient,
+    *,
+    query: str | None,
+    limit: int | None,
+    can_read: Callable[[str], Awaitable[bool]] | None = None,
+) -> dict[str, object]:
     """Return the person's rooms: unread first, then invitations, then the rest, each group by name.
 
     A room without a name is named by the other person of a direct chat, else by the members the homeserver picks.
@@ -420,6 +445,8 @@ async def read_rooms(client: nio.AsyncClient, *, query: str | None, limit: int |
     ]
     if query and (needle := query.strip().casefold()):
         listed = [room for room in listed if room.name is not None and needle in room.name.casefold()]
+    readable = await _readable_rooms((room.room_id for room in listed), can_read)
+    listed = [room for room in listed if room.room_id in readable]
     listed.sort(key=_ListedRoom.order)
     shown = listed[: _clamped(limit, _ROOMS_LIMIT, _MAX_ROOMS_LIMIT)]
     return {"rooms": [room.line() for room in shown], "left_out": len(listed) - len(shown)}
@@ -738,6 +765,7 @@ async def search_messages(
     room_id: str | None,
     page_token: str | None,
     limit: int | None,
+    can_read: Callable[[str], Awaitable[bool]] | None = None,
 ) -> dict[str, object]:
     """Return the messages the homeserver finds for ``query``, newest first, each line starting with its room.
 
@@ -755,10 +783,18 @@ async def search_messages(
     found = _mapping(_mapping(answer.get("search_categories")).get("room_events"))
     # By message and sender: an edit by anyone else never takes the place of the author's line.
     lines: dict[tuple[object, object], str] = {}
-    for hit in json_objects(found, "results"):
-        event = _mapping(hit.get("result"))
+    events = [_mapping(hit.get("result")) for hit in json_objects(found, "results")]
+    readable = (
+        {room_id}
+        if room_id is not None
+        else await _readable_rooms(
+            (room for event in events if isinstance(room := event.get("room_id"), str)),
+            can_read,
+        )
+    )
+    for event in events:
         room = event.get("room_id")
-        if redacted(event) or not isinstance(room, str):
+        if not isinstance(room, str) or room not in readable or redacted(event):
             continue
         if _relation(event).get("rel_type") != _EDIT:
             if _is_message(event):

@@ -369,9 +369,10 @@ def test_origin_room_policies_intersect_and_resolve_live(paths: RuntimePaths) ->
         (("trusted", "local"), ("local", "trusted"), True),
         (("local", "trusted"), ("local",), False),
         (("local",), ("trusted",), False),
-        ((), ("local",), True),
+        ((), ("local",), False),
         (("local",), (), False),
-        ((), (), True),
+        ((), (), False),
+        ((), None, False),
     ],
 )
 def test_policy_subset_truth_table(
@@ -380,7 +381,7 @@ def test_policy_subset_truth_table(
     *,
     expected: bool,
 ) -> None:
-    """An unlocked scope has no restrictions; a fail-closed scope permits no models."""
+    """An unlocked scope has no restrictions; a fail-closed scope is not a usable subset or superset."""
     left = None if narrower is None else policy.RoomModelPolicy(ROOM, narrower)
     right = None if broader is None else policy.RoomModelPolicy(OTHER, broader)
     assert policy.policy_is_subset_of(left, right) is expected

@@ -512,10 +512,19 @@ async def review_conversation(
     skills_root: Path,
     captured: CapturedRequest | None,
     progress: ReviewProgress,
+    may_learn: Callable[[], bool] | None = None,
 ) -> None:
     """Run one review, recording each skill it creates or updates in ``progress`` as the write lands."""
     catalog = await asyncio.to_thread(load_skill_catalog, config, runtime_paths, agent_name, skills_root)
-    tools = SkillTools(skills_root, dict(catalog.entries), catalog.reserved_names, progress=progress)
+    if may_learn is not None and not may_learn():
+        return
+    tools = SkillTools(
+        skills_root,
+        dict(catalog.entries),
+        catalog.reserved_names,
+        progress=progress,
+        may_learn=may_learn,
+    )
     review = _fork(config, agent_name, captured, tools, catalog) or await _replay(
         config=config,
         runtime_paths=runtime_paths,

@@ -17,6 +17,7 @@ from mindroom.custom_tools.attachment_helpers import (
     resolve_context_thread_id,
     resolve_requested_room_id,
     room_access_allowed,
+    room_model_access_allowed,
 )
 from mindroom.custom_tools.matrix_conversation_operations import MatrixMessageOperationResult, MatrixMessageOperations
 from mindroom.custom_tools.matrix_helpers import check_rate_limit
@@ -289,6 +290,13 @@ class MatrixVoiceMessageTools(Toolkit):
                 "error",
                 room_id=resolved_room_id,
                 message="Not authorized to access the target room.",
+            )
+
+        if not await room_model_access_allowed(context, resolved_room_id, write=True):
+            return self._payload(
+                "error",
+                room_id=resolved_room_id,
+                message="Room model lock denies sending to the target room.",
             )
 
         if (limit_error := self._check_rate_limit(context, resolved_room_id)) is not None:

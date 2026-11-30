@@ -22,6 +22,7 @@ from mindroom.memory import (
     update_agent_memory,
 )
 from mindroom.redaction import redact_sensitive_text
+from mindroom.room_model_policy import RoomModelPolicy, current_room_model_policy
 from mindroom.tool_system.authoring import Toolkit
 
 if TYPE_CHECKING:
@@ -207,13 +208,16 @@ class MemoryTools(Toolkit):
             Formatted result or error message.
 
         """
-        if err := _validate_memory_params(
+        err = _validate_memory_params(
             action,
             content=content,
             query=query,
             memory_id=memory_id,
             limit=limit,
-        ):
+        )
+        if action in {"add", "update", "delete"} and isinstance(current_room_model_policy(), RoomModelPolicy):
+            err = "Error: Memory writes are disabled by the room model lock."
+        if err is not None:
             return err
         if action == "add":
             assert content is not None

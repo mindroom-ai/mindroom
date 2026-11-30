@@ -220,6 +220,7 @@ def _bot(
     resolved_client = AsyncMock() if client is None else client
     if client is None:
         resolved_client.rooms = {room_id: SimpleNamespace(room_id=room_id) for room_id in joined_rooms}
+        resolved_client.room_get_state_event.return_value = nio.RoomGetStateEventError("Absent", "M_NOT_FOUND")
     return SimpleNamespace(
         running=running,
         client=resolved_client,

@@ -14,8 +14,19 @@ from mindroom.requester_identity import (
     is_human_requester_id,
     resolve_human_requester_alias,
 )
+from mindroom.room_model_policy import (
+    RoomModelPolicy,
+    current_room_model_policy,
+    may_read_room_under_policy,
+    may_send_to_room_under_policy,
+    refresh_room_model_policy,
+    resolve_room_model_policy,
+    room_model_policy_scope,
+)
 
 if TYPE_CHECKING:
+    import nio
+
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 
@@ -88,6 +99,27 @@ async def room_access_allowed(
     return resolve_human_requester_alias(context.requester_id, config, context.runtime_paths) == owner and (
         not require_membership or await requester_joined_target_room(context, room_id)
     )
+
+
+async def room_model_access_allowed(
+    context: ToolRuntimeContext,
+    room_id: str | None,
+    *,
+    write: bool = False,
+    client: nio.AsyncClient | None = None,
+) -> bool:
+    """Check the model lock independently of requester access, refreshing foreign rooms before use."""
+    config, paths = context.current_config, context.runtime_paths
+    # Ingress refreshes the conversation room; still compare its latest cached policy against the active scope.
+    if room_id is not None and room_id != context.room_id:
+        await refresh_room_model_policy(config, paths, room_id, client or context.client)
+    if not write:
+        return room_id is not None and may_read_room_under_policy(config, paths, room_id)
+    # A lock established during the turn must also constrain outgoing data. A new room is not locked.
+    with room_model_policy_scope(resolve_room_model_policy(config, paths, context.room_id)):
+        if room_id is None:
+            return not isinstance(current_room_model_policy(), RoomModelPolicy)
+        return may_send_to_room_under_policy(config, paths, room_id)
 
 
 async def resolve_requested_room_id(

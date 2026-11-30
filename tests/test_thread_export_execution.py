@@ -42,6 +42,7 @@ from tests.conftest import (
 from tests.test_matrix_room_tool import _MOCK_TARGET, _edited, _summary_notice, _thread_event, _thread_message
 from tests.thread_export_helpers import (
     mark_thread_export_root,
+    thread_export_client,
 )
 from tests.thread_export_helpers import (
     thread_export_config as _config,
@@ -142,7 +143,7 @@ async def test_export_threads_fetches_from_matrix_source_and_writes_yaml(tmp_pat
         ) as fetch_thread,
     ):
         stats = await _export_threads_for_client(
-            client=Mock(),
+            client=thread_export_client(),
             config=config,
             runtime_paths=runtime_paths,
             output_dir=tmp_path / "exports",
@@ -258,7 +259,7 @@ async def test_export_writes_room_index_with_summary_and_participants(tmp_path: 
         ),
     ):
         stats = await _export_threads_for_client(
-            client=Mock(),
+            client=thread_export_client(),
             config=config,
             runtime_paths=runtime_paths,
             output_dir=tmp_path / "exports",
@@ -336,11 +337,13 @@ async def test_export_summary_matches_the_thread_listing(
 ) -> None:
     """A thread file carries the summary `matrix_room` lists for the thread, person-set and edited titles included."""
     config = membership_config(tmp_path, access={"users": [_OWNER_ID]})
+    client = make_matrix_client_mock()
+    client.room_get_state_event = thread_export_client().room_get_state_event
     ctx = make_test_tool_runtime_context(
         agent_name="talent",
         target=MessageTarget.resolve(room_id=_SUMMARY_ROOM_ID, thread_id="$thread1", reply_to_event_id=None),
         requester_id=_OWNER_ID,
-        client=make_matrix_client_mock(),
+        client=client,
         config=config,
         runtime_paths=runtime_paths_for(config),
         relations=make_relation_lookup(),
@@ -411,7 +414,7 @@ async def test_room_index_not_rewritten_when_unchanged(tmp_path: Path) -> None:
         ),
     ):
         await _export_threads_for_client(
-            client=Mock(),
+            client=thread_export_client(),
             config=config,
             runtime_paths=runtime_paths,
             output_dir=tmp_path / "exports",
@@ -424,7 +427,7 @@ async def test_room_index_not_rewritten_when_unchanged(tmp_path: Path) -> None:
             wraps=thread_export_storage._room_index_payload,
         ) as build_index:
             await _export_threads_for_client(
-                client=Mock(),
+                client=thread_export_client(),
                 config=config,
                 runtime_paths=runtime_paths,
                 output_dir=tmp_path / "exports",
@@ -471,7 +474,7 @@ async def test_pass_indexes_the_threads_it_wrote_without_parsing_their_files(tmp
             ),
         ):
             return await _export_threads_for_client(
-                client=Mock(),
+                client=thread_export_client(),
                 config=config,
                 runtime_paths=runtime_paths,
                 output_dir=output_dir,
@@ -551,7 +554,7 @@ async def test_nonempty_enumeration_repairs_index_after_committed_yaml_removal(t
         ),
     ):
         await _export_threads_for_client(
-            client=Mock(),
+            client=thread_export_client(),
             config=config,
             runtime_paths=runtime_paths,
             output_dir=output_dir,
@@ -575,7 +578,7 @@ async def test_nonempty_enumeration_repairs_index_after_committed_yaml_removal(t
         ),
     ):
         stats = await _export_threads_for_client(
-            client=Mock(),
+            client=thread_export_client(),
             config=config,
             runtime_paths=runtime_paths,
             output_dir=output_dir,
@@ -613,7 +616,7 @@ async def test_export_threads_skips_rewrite_when_content_unchanged(tmp_path: Pat
         ),
     ):
         first_stats = await _export_threads_for_client(
-            client=Mock(),
+            client=thread_export_client(),
             config=config,
             runtime_paths=runtime_paths,
             output_dir=tmp_path / "exports",
@@ -622,7 +625,7 @@ async def test_export_threads_skips_rewrite_when_content_unchanged(tmp_path: Pat
         exported_file = next((tmp_path / "exports" / "lobby").glob("*.yaml"))
         first_bytes = exported_file.read_bytes()
         second_stats = await _export_threads_for_client(
-            client=Mock(),
+            client=thread_export_client(),
             config=config,
             runtime_paths=runtime_paths,
             output_dir=tmp_path / "exports",
@@ -667,7 +670,7 @@ async def test_export_threads_rewrites_when_content_changed(tmp_path: Path) -> N
             new=AsyncMock(return_value=first_history),
         ):
             await _export_threads_for_client(
-                client=Mock(),
+                client=thread_export_client(),
                 config=config,
                 runtime_paths=runtime_paths,
                 output_dir=tmp_path / "exports",
@@ -678,7 +681,7 @@ async def test_export_threads_rewrites_when_content_changed(tmp_path: Path) -> N
             new=AsyncMock(return_value=second_history),
         ):
             stats = await _export_threads_for_client(
-                client=Mock(),
+                client=thread_export_client(),
                 config=config,
                 runtime_paths=runtime_paths,
                 output_dir=tmp_path / "exports",
@@ -721,7 +724,7 @@ async def test_export_threads_rewrites_when_existing_file_corrupt(tmp_path: Path
         ),
     ):
         stats = await _export_threads_for_client(
-            client=Mock(),
+            client=thread_export_client(),
             config=config,
             runtime_paths=runtime_paths,
             output_dir=tmp_path / "exports",
@@ -763,7 +766,7 @@ async def test_export_threads_rewrites_existing_file_with_invalid_utf8(tmp_path:
         ),
     ):
         stats = await _export_threads_for_client(
-            client=Mock(),
+            client=thread_export_client(),
             config=config,
             runtime_paths=runtime_paths,
             output_dir=tmp_path / "exports",
@@ -799,7 +802,7 @@ async def test_multi_target_export_fetches_each_thread_once(tmp_path: Path) -> N
         patch("mindroom.thread_export.execution.fetch_projected_thread_history", new=fetch_thread),
     ):
         accumulators = await _export_threads_for_targets_for_client(
-            client=Mock(),
+            client=thread_export_client(),
             reader=Mock(),
             config=config,
             runtime_paths=runtime_paths,
@@ -843,7 +846,7 @@ async def test_complete_room_export_removes_stale_thread_files(tmp_path: Path) -
             new=AsyncMock(return_value=(["$old:localhost"], False)),
         ):
             await _export_threads_for_client(
-                client=Mock(),
+                client=thread_export_client(),
                 config=config,
                 runtime_paths=runtime_paths,
                 output_dir=tmp_path / "exports",
@@ -854,7 +857,7 @@ async def test_complete_room_export_removes_stale_thread_files(tmp_path: Path) -
             new=AsyncMock(return_value=(["$new:localhost"], False)),
         ):
             await _export_threads_for_client(
-                client=Mock(),
+                client=thread_export_client(),
                 config=config,
                 runtime_paths=runtime_paths,
                 output_dir=tmp_path / "exports",
@@ -894,7 +897,7 @@ async def test_empty_complete_enumeration_preserves_existing_thread_exports(tmp_
         ),
     ):
         await _export_threads_for_client(
-            client=Mock(),
+            client=thread_export_client(),
             config=config,
             runtime_paths=runtime_paths,
             output_dir=output_dir,
@@ -912,7 +915,7 @@ async def test_empty_complete_enumeration_preserves_existing_thread_exports(tmp_
     ):
         for _ in range(2):
             stats = await _export_threads_for_client(
-                client=Mock(),
+                client=thread_export_client(),
                 config=config,
                 runtime_paths=runtime_paths,
                 output_dir=output_dir,
@@ -984,7 +987,7 @@ async def test_empty_complete_enumeration_repairs_index_after_committed_yaml_add
         new=AsyncMock(return_value=([], False)),
     ):
         stats = await _export_threads_for_client(
-            client=Mock(),
+            client=thread_export_client(),
             config=config,
             runtime_paths=runtime_paths,
             output_dir=output_dir,
@@ -1019,7 +1022,7 @@ async def test_definitive_non_member_on_non_aliased_target_removes_room_export(
             room_id=room_id,
         )
 
-    client = Mock()
+    client = thread_export_client()
     client.joined_members = AsyncMock(side_effect=joined_members)
     mark_thread_export_root(tmp_path / "exports")
     stale_dev_dir = tmp_path / "exports" / "dev"
@@ -1069,7 +1072,7 @@ async def test_admitted_empty_root_handles_retraction_and_zero_thread_export_wit
     runtime_paths = runtime_paths_for(config)
     output_dir = tmp_path / "exports"
     mark_thread_export_root(output_dir)
-    client = Mock()
+    client = thread_export_client()
     rooms = (
         _ThreadExportRoom(
             key="!invited:localhost",
@@ -1138,7 +1141,7 @@ async def test_room_removal_failure_is_scoped_to_the_rejected_target(
         name="Room",
         invited=invited,
     )
-    client = Mock()
+    client = thread_export_client()
     if required_member_user_ids:
         client.joined_members = AsyncMock(
             return_value=nio.JoinedMembersResponse(members=[], room_id=room.room_id),
@@ -1224,7 +1227,7 @@ async def test_target_membership_and_invited_room_setting_are_both_enforced(tmp_
             room_id=room_id,
         )
 
-    client = Mock()
+    client = thread_export_client()
     client.joined_members = AsyncMock(side_effect=joined_members)
     enumerate_threads = AsyncMock(return_value=([], False))
     targets = (
@@ -1284,7 +1287,7 @@ async def test_target_requires_every_configured_room_member(tmp_path: Path) -> N
             room_id=room_id,
         )
 
-    client = Mock()
+    client = thread_export_client()
     client.joined_members = AsyncMock(side_effect=joined_members)
     enumerate_threads = AsyncMock(return_value=([], False))
 
@@ -1325,7 +1328,7 @@ async def test_member_filter_reads_a_member_list_refused_for_a_membership_change
     """A member list the client refused for a membership change during the read is read again, not a failure."""
     config = _config(tmp_path)
     runtime_paths = runtime_paths_for(config)
-    client = Mock()
+    client = thread_export_client()
     client.joined_members = AsyncMock(
         side_effect=[
             nio.LocalProtocolError("room membership changed during lookup"),
@@ -1356,7 +1359,7 @@ async def test_member_filter_lookup_failure_keeps_exports_and_records_failure(tm
     config = _config(tmp_path)
     runtime_paths = runtime_paths_for(config)
     _write_matrix_state(tmp_path)
-    client = Mock()
+    client = thread_export_client()
     client.joined_members = AsyncMock(return_value=Mock())
     mark_thread_export_root(tmp_path / "exports")
     for room_key in ("lobby", "dev"):
@@ -1423,7 +1426,7 @@ async def test_history_failure_preserves_existing_export_and_diagnostic(tmp_path
         ),
     ):
         await _export_threads_for_client(
-            client=Mock(),
+            client=thread_export_client(),
             config=config,
             runtime_paths=runtime_paths,
             output_dir=output_dir,
@@ -1433,7 +1436,7 @@ async def test_history_failure_preserves_existing_export_and_diagnostic(tmp_path
         original_bytes = exported_file.read_bytes()
 
         stats = await _export_threads_for_client(
-            client=Mock(),
+            client=thread_export_client(),
             config=config,
             runtime_paths=runtime_paths,
             output_dir=output_dir,
@@ -1477,7 +1480,7 @@ async def test_export_threads_continues_after_one_thread_failure(tmp_path: Path)
         ),
     ):
         stats = await _export_threads_for_client(
-            client=Mock(),
+            client=thread_export_client(),
             config=config,
             runtime_paths=runtime_paths,
             output_dir=tmp_path / "exports",
@@ -1508,7 +1511,7 @@ async def test_export_threads_counts_only_enumerated_rooms(tmp_path: Path) -> No
         new=AsyncMock(side_effect=enumerate_side_effect),
     ):
         stats = await _export_threads_for_client(
-            client=Mock(),
+            client=thread_export_client(),
             config=config,
             runtime_paths=runtime_paths,
             output_dir=tmp_path / "exports",
@@ -1550,7 +1553,7 @@ def _remembering_source(
     reader = Mock()
     reader.completeness.thread_fingerprint = fingerprint
     return ThreadExportSource(
-        client=Mock(),
+        client=thread_export_client(),
         reader=reader,
         rooms=(room,),
         entity_name=ROUTER_AGENT_NAME,

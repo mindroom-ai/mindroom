@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.custom_tools.matrix_user_authority import MatrixUserActor, MatrixUserRefused, matrix_user_actor
 from mindroom.custom_tools.matrix_user_reads import (
     REQUEST_FAILURES,
+    MatrixRequestError,
     download_file,
     read_messages,
     read_people,
@@ -26,6 +28,7 @@ from mindroom.custom_tools.matrix_user_reads import (
 )
 from mindroom.custom_tools.matrix_user_writes import MatrixUserWrite, write_as_person
 from mindroom.matrix.user_masquerade import create_user_masquerade_client, user_appservice_token
+from mindroom.room_model_policy import may_read_room_under_policy, refresh_room_model_policy
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.runtime_context import (
     append_tool_runtime_attachment_id,
@@ -151,6 +154,13 @@ class MatrixUserTools(Toolkit):
             await client.close()
         return self._payload("ok", action=action, **fields)
 
+    async def _can_read_room(self, client: nio.AsyncClient, room_id: str) -> bool:
+        """Use the owner's client, which can see locks on rooms the agent has not joined."""
+        context = get_tool_runtime_context()
+        config = context.current_config if context is not None else self._runtime_config
+        await refresh_room_model_policy(config, self._runtime_paths, room_id, client)
+        return may_read_room_under_policy(config, self._runtime_paths, room_id)
+
     async def _download(
         self,
         client: nio.AsyncClient,
@@ -159,6 +169,12 @@ class MatrixUserTools(Toolkit):
         event_id: str,
     ) -> dict[str, object]:
         """Fetch a message's file as an attachment of the turn's conversation, which its tools are then offered."""
+        if room_id != turn.room_id:
+            config = turn.current_config
+            target = await refresh_room_model_policy(config, self._runtime_paths, turn.room_id, turn.client)
+            if not may_read_room_under_policy(config, self._runtime_paths, room_id, current_policy=target):
+                msg = "Room model lock denies downloading this attachment into the current room."
+                raise MatrixRequestError(msg)
         fields = await download_file(
             client,
             room_id,
@@ -186,13 +202,17 @@ class MatrixUserTools(Toolkit):
 
         The arguments have no ``_read_problem``.
         """
+        can_read = partial(self._can_read_room, client)
         if action == "rooms":
-            return await read_rooms(client, query=query, limit=limit)
+            return await read_rooms(client, query=query, limit=limit, can_read=can_read)
         if action == "people":
             return await read_people(client, str(query), limit=limit)
         # rooms and people take no room, so a stray room_id of theirs is not looked up; search may have none.
         if room_id is not None:
             room_id = await room_named(client, room_id, self._runtime_paths)
+            if not await can_read(room_id):
+                msg = "Room model lock denies reading the target room."
+                raise MatrixRequestError(msg)
         if action == "room":
             return await read_room(client, str(room_id), limit=limit)
         if action == "messages":
@@ -207,7 +227,14 @@ class MatrixUserTools(Toolkit):
         if action == "download":
             return await self._download(client, require_tool_runtime_context(), str(room_id), str(event_id))
         # The only action left: search.
-        return await search_messages(client, str(query), room_id=room_id, page_token=page_token, limit=limit)
+        return await search_messages(
+            client,
+            str(query),
+            room_id=room_id,
+            page_token=page_token,
+            limit=limit,
+            can_read=can_read,
+        )
 
     async def _write(
         self,

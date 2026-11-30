@@ -21,6 +21,14 @@ from mindroom.knowledge.utils import configured_reranker
 from mindroom.logging_config import get_logger
 from mindroom.memory_scope_ids import agent_scope_user_id
 from mindroom.path_confinement import open_directory_within_root, open_regular_file_within_root
+from mindroom.room_model_policy import (
+    RoomModelPolicy,
+    RoomModelPolicyViolation,
+    active_lock_policy,
+    current_room_model_policy,
+    policy_allows_embedder,
+    policy_allows_reranker,
+)
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.timing import timed
 
@@ -281,8 +289,15 @@ def _require_rewritable(memory_file: _ScopeMemoryFile) -> None:
         raise ValueError(msg)
 
 
+def _require_memory_write_allowed() -> None:
+    if isinstance(current_room_model_policy(), RoomModelPolicy):
+        msg = "Memory writes are disabled by the room model lock."
+        raise RoomModelPolicyViolation(msg)
+
+
 def write_scope_markdown_file(scope_path: Path, relative_path: Path, payload: bytes) -> None:
     """Publish one memory file descriptor-relative, never through a planted entry, keeping its permissions."""
+    _require_memory_write_allowed()
     with (
         open_directory_within_root(scope_path) as scope_fd,
         open_directory_within_root(scope_fd, relative_path.parent, create=True) as directory_fd,
@@ -490,6 +505,7 @@ def _append_scope_memory_entry(
     content: str,
     relative_path: str = FILE_MEMORY_ENTRYPOINT,
 ) -> MemoryResult:
+    _require_memory_write_allowed()
     scope.root.mkdir(parents=True, exist_ok=True)
     initial_text = f"{FILE_MEMORY_ENTRYPOINT_HEADER}\n\n".encode() if relative_path == FILE_MEMORY_ENTRYPOINT else b""
     memory_id = new_memory_id()
@@ -850,12 +866,18 @@ class FileMemoryBackend:
         search_config = memory_search(config, agent_name)
         # Semantic matches are read-only locators, so an editable search matches by keyword.
         semantic_search = search_config.mode == "semantic" and not editable
+        policy = active_lock_policy() if semantic_search else None
+        semantic_search = semantic_search and policy_allows_embedder(config, policy)
         reranks = (
             search_config.rerank
             if search_config.rerank is not None
             else config.reranker is not None and config.reranker.provider in _RERANK_BY_DEFAULT_PROVIDERS
         )
-        reranker = configured_reranker(config, self.runtime_paths) if semantic_search and reranks else None
+        reranker = (
+            configured_reranker(config, self.runtime_paths)
+            if semantic_search and reranks and policy_allows_reranker(config, policy)
+            else None
+        )
         # Recall chooses from a fixed 20; a reranked tool search reorders at least 20 and still returns its whole limit.
         candidate_limit = limit
         if recall:

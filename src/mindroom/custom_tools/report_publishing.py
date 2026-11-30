@@ -19,8 +19,10 @@ from mindroom.report_publishing.store import (
     ReportPublishingError,
     ReportPublishingStore,
 )
+from mindroom.room_model_policy import RoomLockState, RoomModelPolicy, current_room_model_policy, room_lock_state
+from mindroom.room_settings import refresh_allowed_models
 from mindroom.tool_system.authoring import Toolkit, tool
-from mindroom.workflow_runs.models import WorkflowRunState
+from mindroom.workflow_runs.models import WorkflowRun, WorkflowRunState
 from mindroom.workflow_runs.store import (
     WorkflowRunNotFoundError,
     WorkflowRunStore,
@@ -80,7 +82,7 @@ class ReportPublishingTools(Toolkit):
             else "anyone with the link"
         )
         try:
-            publishable = await run_blocking_until_complete(_resolve_publishable_source, context, source_type, source)
+            publishable = await _resolve_publishable_source(context, source_type, source)
             store = ReportPublishingStore(context.runtime_paths.storage_root)
             # A cancelled call never shows its link, so its requester could neither use nor revoke it.
             report = await run_blocking_or_compensate(
@@ -128,14 +130,14 @@ class ReportPublishingTools(Toolkit):
         )
 
 
-def _resolve_publishable_source(
+async def _resolve_publishable_source(
     context: ToolRuntimeContext,
     source_type: str,
     source: dict[str, Any],
 ) -> PublishableReport:
     normalized_source_type = source_type.strip()
     if normalized_source_type == "workflow_run":
-        return _resolve_workflow_run_source(context, source)
+        return await _resolve_workflow_run_source(context, source)
     if normalized_source_type == "dynamic_workflow_run":
         msg = (
             "Report source_type 'dynamic_workflow_run' was removed with Dynamic Workflows; "
@@ -143,7 +145,7 @@ def _resolve_publishable_source(
         )
         raise ReportPublishingError(msg)
     if normalized_source_type == "static_site":
-        return _resolve_static_site_source(context, source)
+        return await run_blocking_until_complete(_resolve_static_site_source, context, source)
     msg = f"Unsupported report source_type '{source_type}'."
     raise ReportPublishingError(msg)
 
@@ -178,7 +180,7 @@ def _resolve_static_site_source(
     )
 
 
-def _resolve_workflow_run_source(
+async def _resolve_workflow_run_source(
     context: ToolRuntimeContext,
     source: dict[str, Any],
 ) -> PublishableReport:
@@ -186,10 +188,12 @@ def _resolve_workflow_run_source(
     run_id = _required_source_text(source, "run_id", context="workflow_run source")
     explicit_title = _optional_source_text(source, "title", context="workflow_run source")
     try:
-        with _workflow_run_store(context, run_id) as store:
-            run = owned_run(store, run_id, agent_name=context.agent_name, requester_id=context.requester_id)
+        run = await run_blocking_until_complete(_owned_workflow_run, context, run_id)
     except WorkflowRunStoreError as exc:
         raise ReportPublishingError(str(exc)) from exc
+    if not await _workflow_origins_allow_publication(context, run):
+        msg = "The room model lock blocks publishing this workflow report."
+        raise ReportPublishingError(msg)
     if run.state is not WorkflowRunState.COMPLETED:
         msg = "Only completed workflow runs can be published."
         raise ReportPublishingError(msg)
@@ -210,6 +214,23 @@ def _resolve_workflow_run_source(
         requested_by=run.owner_user_id,
         html_content=_render_report_html(title=title, body=body),
     )
+
+
+def _owned_workflow_run(context: ToolRuntimeContext, run_id: str) -> WorkflowRun:
+    with _workflow_run_store(context, run_id) as store:
+        return owned_run(store, run_id, agent_name=context.agent_name, requester_id=context.requester_id)
+
+
+async def _workflow_origins_allow_publication(context: ToolRuntimeContext, run: WorkflowRun) -> bool:
+    if isinstance(current_room_model_policy(), RoomModelPolicy):
+        return False
+    paths, config = context.runtime_paths, context.current_config
+    for room_id in dict.fromkeys((*run.origin_room_ids, run.room_id)):
+        if room_id is not None and room_id.startswith("!"):
+            await refresh_allowed_models(context.client, paths, room_id)
+            if room_lock_state(config, paths, room_id, require_observed=True) is not RoomLockState.UNLOCKED:
+                return False
+    return True
 
 
 def _workflow_run_store(

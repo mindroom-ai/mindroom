@@ -98,6 +98,7 @@ class WorkflowRun:
     """Working time left; `None` is no limit."""
     origin_job_id: str | None
     """The key the run is found again by: the job ID, or the key of an inline start."""
+    origin_room_ids: tuple[str, ...] = ()
     parent_run_id: str | None = None
     parent_node_key: str | None = None
     state: WorkflowRunState = WorkflowRunState.STARTING

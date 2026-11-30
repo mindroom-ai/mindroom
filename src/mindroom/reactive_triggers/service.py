@@ -51,6 +51,7 @@ from mindroom.requester_identity import (
     is_persisted_managed_entity_id,
     managed_entity_user_ids,
 )
+from mindroom.room_model_policy import refresh_room_model_policy, room_model_policy_scope
 from mindroom.thread_tags import (
     THREAD_TAGS_EVENT_TYPE,
     parse_thread_tag_record,
@@ -1428,14 +1429,29 @@ class ReactiveTriggerService:
 
         triage_reason: str | None = None
         if rule.triage is not None:
-            with judgment_observation(
-                self._hook_bindings() if self._hook_bindings is not None else None,
-                config,
-                self.runtime_paths,
-                owner=self,
-                agent_name=rule.target.agent,
-                room_id=rule.target.room_id,
-                thread_id=rule.target.thread_id,
+            source_room_id = rule.source_room_id
+            source_bot = self._pick_bot_for_source(rule)
+            policy = (
+                await refresh_room_model_policy(
+                    config,
+                    self.runtime_paths,
+                    source_room_id,
+                    source_bot.client if source_bot is not None else None,
+                )
+                if source_room_id is not None
+                else None
+            )
+            with (
+                room_model_policy_scope(policy),
+                judgment_observation(
+                    self._hook_bindings() if self._hook_bindings is not None else None,
+                    config,
+                    self.runtime_paths,
+                    owner=self,
+                    agent_name=rule.target.agent,
+                    room_id=rule.target.room_id,
+                    thread_id=rule.target.thread_id,
+                ),
             ):
                 outcome = await evaluate_triage(
                     rule,

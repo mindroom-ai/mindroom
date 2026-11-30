@@ -20,6 +20,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.custom_tools.report_publishing import ReportPublishingTools
+from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.message_target import MessageTarget
 from mindroom.report_publishing.store import PublishableReport, ReportPublishingError, ReportPublishingStore
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -38,6 +39,7 @@ from tests.conftest import (
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.room_settings_helpers import RoomStateHomeserver
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -1133,6 +1135,21 @@ async def test_workflow_run_title_override_and_fallback(
     store = ReportPublishingStore(context.runtime_paths.storage_root)
     loaded = store.get_public_report(published["slug"])
     assert loaded.title == (expected_title or f"Workflow Run {run_id}")
+
+
+@pytest.mark.asyncio
+async def test_workflow_report_cannot_publish_locked_origin(tmp_path: Path) -> None:
+    """A revocable public link is less restrictive than a locked Matrix room, even for the owner."""
+    control_root, run_id = _seed_workflow_run(tmp_path)
+    context = _make_workflow_report_context(tmp_path, control_state_root=control_root)
+    server = RoomStateHomeserver()
+    server.events[ROOM_SETTINGS_EVENT_TYPE, "allowed_models"] = {"value": ["default"]}
+    with tool_runtime_context(replace(context, client=server.client())):
+        response = _tool_payload(
+            await ReportPublishingTools().publish_report("workflow_run", {"run_id": run_id}, confirm_public=True),
+        )
+    assert response["status"] == "error"
+    assert "room model lock" in response["message"]
 
 
 @pytest.mark.asyncio

@@ -45,6 +45,7 @@ from tests.conftest import (
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.room_settings_helpers import seed_unlocked_room
 from tests.tool_position_helpers import reply_with_calls
 
 
@@ -1250,6 +1251,7 @@ async def test_matrix_api_search_room_scoping_uses_target_room_id() -> None:
     """Search should scope the Matrix request body to the explicitly requested room."""
     tool = MatrixApiTools()
     ctx = _make_context()
+    seed_unlocked_room(ctx.runtime_paths, "!other:localhost")
     ctx.client._send.return_value = _MatrixSearchResponse(
         count=1,
         next_batch=None,
@@ -2210,6 +2212,7 @@ async def test_matrix_api_cross_room_access_allowed_uses_target_room_id(
     """Authorized cross-room actions should dispatch using the requested room id."""
     tool = MatrixApiTools()
     ctx = _make_context()
+    seed_unlocked_room(ctx.runtime_paths, "!other:localhost")
     getattr(ctx.client, client_attr).return_value = response
 
     with (
@@ -2255,6 +2258,7 @@ async def test_matrix_api_cross_room_get_event_uses_target_room_id() -> None:
     """Authorized cross-room get_event should fetch the raw Matrix event for that room."""
     tool = MatrixApiTools()
     ctx = _make_context()
+    seed_unlocked_room(ctx.runtime_paths, "!other:localhost")
     ctx.client.room_get_event.return_value = _event_response(room_id="!other:localhost")
 
     with (

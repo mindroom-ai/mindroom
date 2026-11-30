@@ -21,6 +21,7 @@ from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentRo
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.matrix_user import MatrixUserTools
+from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.matrix.user_masquerade import create_user_masquerade_client
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -298,7 +299,12 @@ class FakeHomeserver:
         body = _parsed(data) if isinstance(data, str) else None
         uploaded = b"".join([chunk async for chunk in data]) if isinstance(data, AsyncIterable) else None
         query = parse_qs(split.query)
-        self.requests.append(HomeserverRequest(method, url, path, query, body, dict(headers), uploaded))
+        # Preserve exact transport assertions for unrelated operations; a scripted lock read is still recorded.
+        unlocked_default = (
+            path.endswith(f"/state/{ROOM_SETTINGS_EVENT_TYPE}/allowed_models") and path not in self.answers
+        )
+        if not unlocked_default:
+            self.requests.append(HomeserverRequest(method, url, path, query, body, dict(headers), uploaded))
         answer = self._answer(path)
         content = answer.body if isinstance(answer.body, bytes) else json.dumps(answer.body).encode()
         return _Response(answer.status, answer.headers, _Content(content))

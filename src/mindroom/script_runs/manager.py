@@ -70,6 +70,7 @@ from mindroom.shell.supervisor import (
     ensure_shell_supervisor,
 )
 from mindroom.tool_system.placement import sandbox_proxy_config
+from mindroom.tool_system.room_policy import tool_context_room_policy, tool_origin_room_ids
 from mindroom.tool_system.sandbox_proxy import runner_config_snapshot
 from mindroom.tool_system.worker_routing import (
     build_agent_toolkit_worker_target,
@@ -345,11 +346,13 @@ class ScriptRunManager:
         limits: ScriptRunLimits,
     ) -> tuple[ScriptToolGrant, ...]:
         """Resolve one launch snapshot and apply its authored toolkit allowlist."""
-        launch_grants = await asyncio.to_thread(self.grant_resolver, context)
-        if limits.allowed_tools is None:
-            return launch_grants
+        # Verify the origins at launch; the broker can then follow the normal room-settings refresh cadence.
+        async with tool_context_room_policy(context, ()):
+            launch_grants = await asyncio.to_thread(self.grant_resolver, context)
+            if limits.allowed_tools is None:
+                return launch_grants
+            eligible_toolkits = await asyncio.to_thread(self.toolkit_name_resolver, context)
         allowed_tools = frozenset(limits.allowed_tools)
-        eligible_toolkits = await asyncio.to_thread(self.toolkit_name_resolver, context)
         unknown_toolkits = allowed_tools - eligible_toolkits
         if unknown_toolkits:
             names = ", ".join(sorted(unknown_toolkits))
@@ -450,6 +453,7 @@ class ScriptRunManager:
             room_id=durable_conversation_scope(execution_identity),
             thread_root_event_id=execution_identity.resolved_thread_id,
             execution_identity=serialize_tool_execution_identity(execution_identity),
+            origin_room_ids=tool_origin_room_ids(execution_identity.room_id),
             source_digest=source_digest,
             grants=launch_grants,
             token_hash=token_hash,

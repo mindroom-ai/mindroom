@@ -7,6 +7,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindroom.logging_config import get_logger
+from mindroom.room_model_policy import RoomLockState, room_lock_state
 from mindroom.thread_export.execution import export_threads_for_targets_for_client, retract_room_export
 from mindroom.thread_export.models import (
     ThreadExportAccumulator,
@@ -63,12 +64,15 @@ def _record_group_failure(
     accumulators: Sequence[ThreadExportAccumulator],
     rooms: Sequence[ThreadExportRoom],
     error: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
 ) -> None:
     """Record an account-level failure without retracting rooms whose authorization is unknown."""
     for room in rooms:
+        lock = room_lock_state(config, runtime_paths, room.room_id)
         for accumulator in accumulators:
             target = accumulator.target
-            if not target_accepts_room(target, room):
+            if not target_accepts_room(target, room, lock):
                 retract_room_export(accumulator, room)
                 continue
             accumulator.retained_room_keys.add(room.key)
@@ -226,7 +230,14 @@ async def _run_export_source(
         await source.reader.reader.hydrator.cancel_pending()
         raise
     except Exception as exc:
-        await asyncio.to_thread(_record_group_failure, accumulators, source.rooms, f"Export group failed: {exc}")
+        await asyncio.to_thread(
+            _record_group_failure,
+            accumulators,
+            source.rooms,
+            f"Export group failed: {exc}",
+            config,
+            runtime_paths,
+        )
         return
     for accumulator, source_accumulator in zip(accumulators, source_accumulators, strict=True):
         _merge_accumulator(accumulator, source_accumulator)
@@ -244,7 +255,7 @@ async def _export_sources(
 ) -> None:
     """Export every source into already-validated targets, then reconcile a full pass."""
     for rooms, error in unreadable_rooms:
-        await asyncio.to_thread(_record_group_failure, accumulators, rooms, error)
+        await asyncio.to_thread(_record_group_failure, accumulators, rooms, error, config, runtime_paths)
     for source in sources:
         await _run_export_source(
             source,
@@ -281,6 +292,18 @@ def _bound_output_dirs(sources: Sequence[ThreadExportSource]) -> frozenset[Path]
     return _canonical_output_dirs(output_dir for source in sources for output_dir in source.target_output_dirs or ())
 
 
+def _retract_confirmed_locks(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    rooms: Sequence[ThreadExportRoom],
+    accumulators: Sequence[ThreadExportAccumulator],
+) -> None:
+    for room in rooms:
+        if room_lock_state(config, runtime_paths, room.room_id) is RoomLockState.LOCKED:
+            for accumulator in accumulators:
+                retract_room_export(accumulator, room)
+
+
 async def export_threads_to_sources(
     *,
     config: Config,
@@ -288,6 +311,7 @@ async def export_threads_to_sources(
     sources: Sequence[ThreadExportSource],
     targets: Sequence[ThreadExportTarget],
     unreadable_rooms: _UnreadableRooms = (),
+    lock_candidates: Sequence[ThreadExportRoom] = (),
     full_pass: bool,
     max_thread_roots: int = 2000,
 ) -> tuple[ThreadExportStats, ...]:
@@ -298,12 +322,15 @@ async def export_threads_to_sources(
     An unbound source retains the existing all-target fan-out behavior.
     ``unreadable_rooms`` records a failure per room for rooms no source could
     read this pass, without retracting anything already exported for them.
+    ``lock_candidates`` also retract known locks where no source is available.
     ``full_pass`` removes room directories the pass did not retain.
     """
     if not targets:
         return ()
     accumulators, validated_targets = await _validated_accumulators(targets)
     if validated_targets:
+        if lock_candidates:
+            await asyncio.to_thread(_retract_confirmed_locks, config, runtime_paths, lock_candidates, validated_targets)
         await _export_sources(
             sources,
             config=config,
