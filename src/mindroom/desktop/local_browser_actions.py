@@ -208,8 +208,8 @@ def _optional_settle_ms(parameters: dict[str, object]) -> int | None:
 
 
 def _optional_max_width(parameters: dict[str, object]) -> int | None:
-    snake = optional_browser_positive_int(parameters, "max_width")
-    camel = optional_browser_positive_int(parameters, "maxWidth")
+    snake = optional_browser_nonnegative_int(parameters, "max_width")
+    camel = optional_browser_nonnegative_int(parameters, "maxWidth")
     if snake is not None and camel is not None and snake != camel:
         msg = "Conflicting max_width and maxWidth browser parameters."
         raise PlaywrightBrowserError(msg)
@@ -303,7 +303,9 @@ async def _run_screenshot(host: LocalBrowserActionHost, parameters: dict[str, ob
         msg = "Browser parameter type must be 'png' or 'jpeg'."
         raise PlaywrightBrowserError(msg)
     max_width = _optional_max_width(parameters)
-    resolved_max_width = pc.DEFAULT_SCREENSHOT_MAX_WIDTH if max_width is None else max_width
+    resolved_max_width = (
+        None if max_width == 0 else (pc.DEFAULT_SCREENSHOT_MAX_WIDTH if max_width is None else max_width)
+    )
     resolved_id, tab = await host.require_bound_tab(optional_browser_str(parameters, "targetId"), action="screenshot")
     image_bytes, resolved_type, selector = await host.run_dispatched(
         "screenshot",
@@ -319,7 +321,7 @@ async def _run_screenshot(host: LocalBrowserActionHost, parameters: dict[str, ob
     return BrowserProviderResult(
         payload={
             **host.base_payload("screenshot", running=True),
-            "fullPage": full_page,
+            "fullPage": full_page and selector is None,
             "selector": selector,
             "targetId": resolved_id,
             "type": resolved_type,

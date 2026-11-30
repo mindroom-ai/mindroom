@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 if TYPE_CHECKING:
     import weakref
@@ -471,20 +471,23 @@ async def dispatch_click(page: Page, target: ResolvedRef, request: Mapping[str, 
     if request.get("doubleClick") is True:
         click_kwargs["click_count"] = 2
     raw_button = request.get("button")
-    button = raw_button.strip() if isinstance(raw_button, str) and raw_button.strip() else None
-    if button is not None:
+    button: Literal["left", "middle", "right"] | None = None
+    if raw_button is not None:
+        if not isinstance(raw_button, str) or raw_button.strip() not in {"left", "middle", "right"}:
+            msg = f"Unsupported click button {raw_button!r}; supported: left, middle, right"
+            raise ValueError(msg)
+        button = cast("Literal['left', 'middle', 'right']", raw_button.strip())
         click_kwargs["button"] = button
     raw_modifiers = request.get("modifiers")
     modifiers = [str(m) for m in raw_modifiers] if isinstance(raw_modifiers, list) else []
     if isinstance(raw_modifiers, list):
         click_kwargs["modifiers"] = modifiers
     if target.needs_cdp_targeting:
-        cdp_btn: Literal["left", "middle", "right"] = button if button in {"left", "middle", "right"} else "left"
         await _cdp_click(
             page,
             target,
             click_count=int(click_kwargs.get("click_count", 1)),
-            button=cdp_btn,
+            button=button or "left",
             modifiers=modifiers,
         )
         return

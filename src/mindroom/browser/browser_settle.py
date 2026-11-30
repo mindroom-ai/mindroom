@@ -100,7 +100,7 @@ async def _settle_after_action(
             continue
         if callable(wait_load):
             with suppress(Exception):
-                await wait_load("domcontentloaded", timeout=min(int(remaining * 1000), 250))
+                await wait_load("domcontentloaded", timeout=max(1, min(int(remaining * 1000), 250)))
         remaining = deadline - time.monotonic()
         if remaining <= 0 or _page_closed(page):
             return

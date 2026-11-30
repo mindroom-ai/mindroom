@@ -10,7 +10,9 @@ import shutil
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp import web
@@ -22,15 +24,19 @@ from mindroom.browser import page_controller as pc
 from mindroom.browser.browser_settle import (
     DEFAULT_SETTLE_MAX_WAIT_MS,
     MAX_SETTLE_MS,
+    _settle_after_action,
     browser_settle_scope,
     normalize_settle_ms,
     wait_for_browser_settle,
 )
+from mindroom.browser.cdp_targeting import dispatch_click
+from mindroom.browser.page_act import execute_act
 from mindroom.browser.page_act_schema import is_stale_ref_error
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.custom_tools.browser import BrowserTools
 from mindroom.desktop.browser_contract import PlaywrightBrowserError
 from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
+from mindroom.desktop.protocol import DesktopResponse, EncryptedDesktopMedia
 from mindroom.tool_system.tool_function import ToolValue
 
 if TYPE_CHECKING:
@@ -944,3 +950,417 @@ async def test_batch_and_settle_integrate_with_cdp_shadow_dom_refs_and_untargeta
             await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": sh_vanish_ref}})
         assert "Fresh page snapshot" in str(stale_shadow_exc.value)
         assert "Shadow Vanish" not in str(stale_shadow_exc.value)
+
+
+@pytest.mark.asyncio
+async def test_hidden_checkbox_behind_modal_overlay_cannot_be_toggled_but_unobstructed_can(tmp_path: Path) -> None:
+    """Hidden checkboxes behind a full-viewport modal overlay fail and stay unchecked; unobstructed ones toggle."""
+    html = """<!doctype html><html><head><title>Hidden Overlay Guard</title><style>
+      .sr-only {
+        position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+        overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+      }
+      .disp-none { display: none; }
+      .opacity-zero { opacity: 0; }
+      #modal-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.5); z-index: 9999; display: block; }
+    </style></head><body>
+      <input id="sr-cb" type="checkbox" class="sr-only" />
+      <label for="sr-cb" style="display:inline-block;padding:12px;">SR Only Toggle</label>
+
+      <input id="disp-cb" type="checkbox" class="disp-none" />
+      <label for="disp-cb" style="display:inline-block;padding:12px;">Display None Toggle</label>
+
+      <input id="op-cb" type="checkbox" class="opacity-zero" />
+      <label for="op-cb" style="display:inline-block;padding:12px;">Opacity Zero Toggle</label>
+
+      <div id="modal-backdrop">Blocking Modal Overlay</div>
+    </body></html>"""
+
+    async with _loopback_app({"/": html}) as base_url, _local_browser(tmp_path) as provider:
+        opened = await provider.execute("open", {"targetUrl": f"{base_url}/"})
+        target_id = str(opened.payload["targetId"])
+        _set_tab_timeout(provider, target_id, 1_000)
+
+        # While the modal overlay is covering the viewport, NONE of the hidden checkboxes may toggle.
+        for selector in ("#sr-cb", "#disp-cb", "#op-cb"):
+            with pytest.raises(PlaywrightBrowserError) as exc_info:
+                await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": selector}})
+            assert "Fresh page snapshot" not in str(exc_info.value)
+            checked = await provider.execute(
+                "act",
+                {
+                    "targetId": target_id,
+                    "request": {"kind": "evaluate", "fn": f"document.querySelector({selector!r}).checked"},
+                },
+            )
+            assert checked.payload["result"] is False
+
+        # Once the overlay is dismissed, all three unobstructed hidden checkboxes toggle cleanly.
+        await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "request": {
+                    "kind": "evaluate",
+                    "fn": "() => { document.getElementById('modal-backdrop').style.display = 'none'; }",
+                },
+            },
+        )
+        for selector in ("#sr-cb", "#disp-cb", "#op-cb"):
+            await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": selector}})
+            checked = await provider.execute(
+                "act",
+                {
+                    "targetId": target_id,
+                    "request": {"kind": "evaluate", "fn": f"document.querySelector({selector!r}).checked"},
+                },
+            )
+            assert checked.payload["result"] is True
+
+
+@pytest.mark.asyncio
+async def test_cancelled_contenteditable_beforeinput_fails_and_preserves_original_text(tmp_path: Path) -> None:
+    """A contenteditable element whose beforeinput calls preventDefault() must fail without mutating text."""
+    html = """<!doctype html><html><head><title>Cancelled BeforeInput</title></head><body>
+      <div id="blocked-ed" contenteditable="true" style="min-height:40px;border:1px solid #333;">Keep Original</div>
+      <div id="allowed-ed" contenteditable="true" style="min-height:40px;border:1px solid #333;">Before</div>
+      <script>
+        window.__blockedInputCount = 0;
+        const blocked = document.getElementById("blocked-ed");
+        blocked.addEventListener("beforeinput", (ev) => { ev.preventDefault(); });
+        blocked.addEventListener("input", () => { window.__blockedInputCount += 1; });
+      </script>
+    </body></html>"""
+
+    async with _loopback_app({"/": html}) as base_url, _local_browser(tmp_path) as provider:
+        opened = await provider.execute("open", {"targetUrl": f"{base_url}/"})
+        target_id = str(opened.payload["targetId"])
+        _set_tab_timeout(provider, target_id, 1_500)
+
+        with pytest.raises(PlaywrightBrowserError, match="contenteditable"):
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "request": {"kind": "type", "ref": "#blocked-ed", "text": "Attempted Write"}},
+            )
+        state = await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "request": {
+                    "kind": "evaluate",
+                    "fn": "() => ({ text: document.getElementById('blocked-ed').innerText, inputs: window.__blockedInputCount })",
+                },
+            },
+        )
+        assert state.payload["result"] == {"text": "Keep Original", "inputs": 0}
+
+        # Non-cancelled contenteditable still fills cleanly.
+        await provider.execute(
+            "act",
+            {"targetId": target_id, "request": {"kind": "type", "ref": "#allowed-ed", "text": "Updated Text"}},
+        )
+        allowed_text = await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "request": {"kind": "evaluate", "fn": "document.getElementById('allowed-ed').innerText"},
+            },
+        )
+        assert allowed_text.payload["result"] == "Updated Text"
+
+
+@pytest.mark.asyncio
+async def test_batch_prevalidation_rejects_malformed_fill_fields_and_invalid_click_button(tmp_path: Path) -> None:
+    """Malformed fill entries and unsupported click buttons (including Shadow DOM refs) fail before step 0."""
+    html = """<!doctype html><html><head><title>Prevalidation</title></head><body>
+      <input id="first" type="text" aria-label="First Field" />
+      <input id="second" type="text" aria-label="Second Field" />
+      <div id="sh-host"></div>
+      <script>
+        window.__shadowClicks = 0;
+        const root = document.getElementById("sh-host").attachShadow({ mode: "open" });
+        root.innerHTML = `<button id="sh-btn" type="button">Shadow Button</button>`;
+        root.getElementById("sh-btn").addEventListener("click", () => { window.__shadowClicks += 1; });
+      </script>
+    </body></html>"""
+
+    async with _loopback_app({"/": html}) as base_url, _local_browser(tmp_path) as provider:
+        opened = await provider.execute("open", {"targetUrl": f"{base_url}/"})
+        target_id = str(opened.payload["targetId"])
+        snap = await provider.execute("snapshot", {"targetId": target_id})
+        snap_text = str(snap.payload["snapshot"])
+        tab = provider.registry.tabs[target_id]
+
+        first_ref = _ref_for_name(snap_text, "First Field")
+        second_ref = _ref_for_name(snap_text, "Second Field")
+        sh_btn_ref = _ref_for_name(snap_text, "Shadow Button")
+        assert tab.ref_targets[sh_btn_ref].needs_cdp_targeting is True
+
+        # (a) Batch with step 0 valid fill + step 1 fill containing one valid and one malformed field -> zero mutation!
+        for bad_field in ("not-a-dict", {"value": "missing-target"}, {"ref": "", "value": "empty-ref"}):
+            with pytest.raises(PlaywrightBrowserError, match="valid ref or selector"):
+                await provider.execute(
+                    "act",
+                    {
+                        "targetId": target_id,
+                        "request": {
+                            "kind": "batch",
+                            "steps": [
+                                {"kind": "fill", "fields": [{"ref": first_ref, "value": "mutated-step-0"}]},
+                                {
+                                    "kind": "fill",
+                                    "fields": [{"ref": second_ref, "value": "valid"}, bad_field],
+                                },
+                            ],
+                        },
+                    },
+                )
+            vals = await provider.execute(
+                "act",
+                {
+                    "targetId": target_id,
+                    "request": {
+                        "kind": "evaluate",
+                        "fn": "() => ({ first: document.getElementById('first').value, second: document.getElementById('second').value })",
+                    },
+                },
+            )
+            assert vals.payload["result"] == {"first": "", "second": ""}
+
+        # (b) Single click & batch with button='rigth' (including on Shadow DOM ref) fail pre-validation with zero mutation!
+        with pytest.raises(PlaywrightBrowserError, match="Unsupported click button 'rigth'"):
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "request": {"kind": "click", "ref": sh_btn_ref, "button": "rigth"}},
+            )
+        with pytest.raises(PlaywrightBrowserError, match="Unsupported click button 'rigth'"):
+            await provider.execute(
+                "act",
+                {
+                    "targetId": target_id,
+                    "request": {
+                        "kind": "batch",
+                        "steps": [
+                            {"kind": "fill", "fields": [{"ref": first_ref, "value": "should-not-mutate"}]},
+                            {"kind": "click", "ref": sh_btn_ref, "button": "rigth"},
+                        ],
+                    },
+                },
+            )
+        # Direct dispatch_click on a CDP target also rejects unsupported buttons rather than defaulting to 'left'.
+        with pytest.raises(ValueError, match="Unsupported click button 'rigth'"):
+            await dispatch_click(tab.page, tab.ref_targets[sh_btn_ref], {"button": "rigth"})
+
+        state = await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "request": {
+                    "kind": "evaluate",
+                    "fn": "() => ({ first: document.getElementById('first').value, clicks: window.__shadowClicks })",
+                },
+            },
+        )
+        assert state.payload["result"] == {"first": "", "clicks": 0}
+
+
+@pytest.mark.asyncio
+async def test_desktop_return_attachment_preserves_full_resolution_and_downscales_model_copy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Desktop returnAttachment=True registers full-resolution bytes while returning a <=1568px model image."""
+    html = (
+        "<!doctype html><html><body style='margin:0;background:linear-gradient(90deg,#123,#def);'>"
+        "<div id='tall-box' style='width:900px;height:1900px;background:#357;'>Tall Element</div>"
+        "</body></html>"
+    )
+    runtime_paths = resolve_primary_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "state",
+        process_env={"BROWSER_EXECUTABLE_PATH": str(_chromium_executable())},
+    )
+
+    async with _loopback_app({"/": html}) as base_url, _local_browser(tmp_path) as provider:
+        opened = await provider.execute("open", {"targetUrl": f"{base_url}/"})
+        target_id = str(opened.payload["targetId"])
+        await provider.execute(
+            "act",
+            {"targetId": target_id, "request": {"kind": "resize", "width": 2200, "height": 1400}},
+        )
+
+        # Direct local_browser_actions maxWidth=0 returns full 2200x1400 bytes.
+        raw_full = await provider.execute("screenshot", {"targetId": target_id, "type": "png", "maxWidth": 0})
+        assert raw_full.image is not None
+        with PILImage.open(io.BytesIO(raw_full.image.content)) as full_img:
+            assert full_img.size == (2200, 1400)
+
+        # Wire BrowserTools(target='desktop', returnAttachment=True) to the real LocalPlaywrightDesktopBrowser.
+        recorded_params: list[dict[str, object]] = []
+        uploaded_images: dict[str, bytes] = {}
+
+        async def fake_router_request(_target: object, command: Any, *, timeout_seconds: float) -> DesktopResponse:  # noqa: ANN401, ARG001
+            action = str(command.parameters["browser_action"])
+            params = dict(command.parameters["browser_parameters"])
+            recorded_params.append(params)
+            if action == "status":
+                return DesktopResponse(
+                    request_id=command.request_id,
+                    session_id=command.session_id,
+                    ok=True,
+                    result={"stable_targeting": True, "running": True},
+                )
+            res = await provider.execute(action, params)
+            assert res.image is not None
+            media_url = f"mxc://example.org/{command.request_id}"
+            uploaded_images[media_url] = res.image.content
+            return DesktopResponse(
+                request_id=command.request_id,
+                session_id=command.session_id,
+                ok=True,
+                result=res.payload,
+                screenshot=EncryptedDesktopMedia(
+                    url=media_url,
+                    key="k",
+                    iv="i",
+                    sha256="s",
+                    mime_type=res.image.mime_type,
+                    size=len(res.image.content),
+                ),
+            )
+
+        context = SimpleNamespace(
+            requester_id="@alice:example.org",
+            agent_name="computer",
+            client=object(),
+            storage_path=None,
+            attachment_ids=(),
+            runtime_attachment_ids=[],
+            runtime_media_attachments={},
+        )
+        monkeypatch.setattr("mindroom.custom_tools.browser.get_tool_runtime_context", lambda: context)
+        monkeypatch.setattr(
+            "mindroom.custom_tools.browser.desktop_response_router",
+            lambda _client: SimpleNamespace(request=fake_router_request),
+        )
+        monkeypatch.setattr(
+            "mindroom.custom_tools.browser.download_encrypted_screenshot",
+            AsyncMock(side_effect=lambda _client, media, **_kw: uploaded_images[media.url]),
+        )
+
+        desktop_tool = BrowserTools(
+            runtime_paths,
+            default_target="desktop",
+            device_user_id="@desktop:example.org",
+            device_id="DESKTOP",
+            device_ed25519="fingerprint",
+        )
+        shot = await desktop_tool.browser_read(
+            action="screenshot",
+            targetId=target_id,
+            type="png",
+            returnAttachment=True,
+        )
+        assert isinstance(shot, ToolValue)
+        assert len(shot.images) == 1
+        assert any(params.get("maxWidth") == 0 for params in recorded_params)
+
+        receipt = json.loads(shot.content)
+        attachment_id = receipt["attachment_id"]
+        attachment = context.runtime_media_attachments[attachment_id]
+        attachment_bytes = uploaded_images[attachment.url]
+        assert attachment.size == len(attachment_bytes)
+        with PILImage.open(io.BytesIO(attachment_bytes)) as att_img:
+            assert att_img.size == (2200, 1400)
+        with PILImage.open(io.BytesIO(shot.images[0].content)) as model_img:
+            assert model_img.width == 1568
+            assert model_img.height == 998
+
+
+@pytest.mark.asyncio
+async def test_host_element_screenshot_caps_long_edge_even_when_full_page_requested(tmp_path: Path) -> None:
+    """Host element screenshot ignores fullPage for downscaling so tall elements cap their long edge at <=1568px."""
+    html = (
+        "<!doctype html><html><body style='margin:0;'>"
+        "<div id='tall-box' style='width:900px;height:1900px;background:#357;'>Tall Element</div>"
+        "</body></html>"
+    )
+    runtime_paths = resolve_primary_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "host-el-state",
+        process_env={"BROWSER_EXECUTABLE_PATH": str(_chromium_executable())},
+    )
+    host_tool = BrowserTools(runtime_paths, output_dir=tmp_path / "host-el-out", allow_private_networks=True)
+    try:
+        async with _loopback_app({"/": html}) as base_url:
+            await host_tool.browser_control(action="open", targetUrl=f"{base_url}/")
+            el_shot = await host_tool.browser_read(action="screenshot", fullPage=True, ref="#tall-box", type="png")
+            assert isinstance(el_shot, ToolValue)
+            el_receipt = json.loads(el_shot.content)
+            assert el_receipt["fullPage"] is False
+            with PILImage.open(Path(el_receipt["path"])) as saved_el_img:
+                assert saved_el_img.size == (900, 1900)
+            with PILImage.open(io.BytesIO(el_shot.images[0].content)) as model_el_img:
+                assert max(model_el_img.size) == 1568
+    finally:
+        await host_tool.aclose()
+
+
+@pytest.mark.asyncio
+async def test_settle_never_passes_zero_timeout_and_act_preserves_receipt_on_snapshot_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sub-millisecond settle budget clamps wait_for_load_state timeout to >= 1ms; snapshot failures preserve act receipt."""
+    recorded_timeouts: list[int] = []
+
+    class _SubMsPage:
+        def is_closed(self) -> bool:
+            return False
+
+        async def wait_for_load_state(self, _state: str, *, timeout: int) -> None:  # noqa: ASYNC109
+            recorded_timeouts.append(timeout)
+
+        async def evaluate(self, _script: str, _arg: object) -> str:
+            return "quiet"
+
+    # Simulate remaining = 0.0004s (0.4ms -> int(remaining * 1000) == 0 before clamping to max(1, ...)).
+    times = iter([100.0, 100.0006, 100.002])
+    monkeypatch.setattr("mindroom.browser.browser_settle.time.monotonic", lambda: next(times, 100.002))
+    page: Any = _SubMsPage()
+    await _settle_after_action(
+        page,
+        inflight=set(),
+        request_event=asyncio.Event(),
+        quiet_ms=10,
+        max_wait_ms=1,
+    )
+    assert recorded_timeouts == [1]
+
+    # Post-action observation='snapshot' failure attaches snapshotError instead of throwing away a completed action.
+    clicked: list[str] = []
+
+    class _ActPage:
+        def is_closed(self) -> bool:
+            return False
+
+        def locator(self, selector: str) -> Any:  # noqa: ANN401
+            async def _click(**_kw: object) -> None:
+                clicked.append(selector)
+
+            return SimpleNamespace(first=SimpleNamespace(click=_click))
+
+    tab = pc.BrowserTabState(target_id="tab-1", page=_ActPage(), refs={"e1": "#go"})  # type: ignore[arg-type]
+    monkeypatch.setattr(
+        "mindroom.browser.page_act.capture_observation_snapshot",
+        AsyncMock(side_effect=RuntimeError("renderer busy")),
+    )
+    kind, extra = await execute_act(
+        tab,
+        {"kind": "click", "ref": "e1"},
+        on_close=lambda: None,
+        observation="snapshot",
+        settle_ms=0,
+    )
+    assert kind == "click"
+    assert clicked == ["#go"]
+    assert extra["snapshotError"] == "renderer busy"

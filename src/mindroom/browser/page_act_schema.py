@@ -36,6 +36,7 @@ ACT_REQUEST_KINDS = (
     "close",
 )
 BATCH_STEP_KINDS = ("click", "fill", "type", "press", "select", "wait", "hover")
+CLICK_BUTTONS = frozenset({"left", "right", "middle"})
 MAX_BATCH_STEPS = 10
 _SNAPSHOT_REF_RE = re.compile(r"^e[1-9]\d*$")
 _STALE_REF_SNAPSHOT_TIMEOUT_SECONDS = 3.0
@@ -247,25 +248,36 @@ def _validate_batch_steps(tab: BrowserTabState, request: Mapping[str, Any]) -> N
             raise ValueError(msg) from exc
 
 
+def _validate_click_button(raw_button: object) -> None:
+    if raw_button is None:
+        return
+    if not isinstance(raw_button, str) or raw_button.strip() not in CLICK_BUTTONS:
+        msg = f"Unsupported click button {raw_button!r}; supported: {', '.join(sorted(CLICK_BUTTONS))}"
+        raise ValueError(msg)
+
+
 def _validate_fill_fields(tab: BrowserTabState, fields: object) -> None:
     if not isinstance(fields, list) or not fields:
         msg = "fill requires request.fields"
         raise ValueError(msg)
-    has_valid = False
-    for item in fields:
+    for index, item in enumerate(fields):
         if not isinstance(item, dict):
-            continue
-        raw_target = clean_str(item.get("ref")) or clean_str(item.get("selector"))
-        target = resolve_ref(tab, raw_target)
-        if target is None:
-            continue
-        if not target.is_targetable:
-            msg = f"ref {target.ref or raw_target!r} is not targetable (missing DOM node and CSS selector)"
+            msg = f"fill field {index} must be an object with a valid ref or selector"
+            raise ValueError(msg)  # noqa: TRY004
+        raw_ref = item.get("ref")
+        raw_selector = item.get("selector")
+        if raw_ref is not None and clean_str(raw_ref) is None:
+            msg = f"fill field {index} has an invalid ref; expected a valid ref or selector"
             raise ValueError(msg)
-        has_valid = True
-    if not has_valid:
-        msg = "fill requires at least one field with a valid ref or selector"
-        raise ValueError(msg)
+        if raw_selector is not None and clean_str(raw_selector) is None:
+            msg = f"fill field {index} has an invalid selector; expected a valid ref or selector"
+            raise ValueError(msg)
+        raw_target = clean_str(raw_ref) or clean_str(raw_selector)
+        _require_targetable_ref(
+            tab,
+            raw_target,
+            missing_message=f"fill field {index} requires a valid ref or selector",
+        )
 
 
 def _validate_resize(width: object, height: object) -> None:
@@ -302,6 +314,8 @@ def validate_act_request(  # noqa: C901, PLR0912
         _validate_batch_steps(tab, request)
     elif kind in {"click", "type", "hover"}:
         _require_targetable_ref(tab, clean_str(request.get("ref")), missing_message=f"{kind} requires request.ref")
+        if kind == "click":
+            _validate_click_button(request.get("button"))
     elif kind == "press":
         if clean_str(request.get("key")) is None:
             msg = "press requires request.key"
@@ -346,6 +360,7 @@ def validate_act_request(  # noqa: C901, PLR0912
 __all__ = [
     "ACT_REQUEST_KINDS",
     "BATCH_STEP_KINDS",
+    "CLICK_BUTTONS",
     "MAX_BATCH_STEPS",
     "BrowserRefError",
     "best_effort_snapshot",

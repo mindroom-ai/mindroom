@@ -387,6 +387,7 @@ def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
     input_ref: str | None,
     element: str | None,
     image_type: str | None,
+    return_attachment: bool = False,
     level: str | None,
     paths: list[str] | None,
     timeout_ms: int | None,
@@ -549,6 +550,8 @@ def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
         return parameters
     if action == "screenshot":
         parameters = {"fullPage": bool(full_page)}
+        if return_attachment and stable_targeting is not False:
+            parameters["maxWidth"] = 0
         for key, value in (
             ("targetId", normalized_target_id),
             ("ref", _clean_str(ref)),
@@ -570,6 +573,31 @@ def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
         msg = f"Browser target=desktop does not support targetId for action={action}."
         raise ValueError(msg)
     return {}
+
+
+async def _downscale_desktop_model_screenshot(
+    image_bytes: bytes,
+    *,
+    mime_type: str,
+    result_payload: Mapping[str, object],
+    full_page: bool,
+    ref: str | None,
+    element: str | None,
+) -> bytes:
+    """Downscale full-resolution desktop attachment bytes for the model-visible copy."""
+    resolved_type = "jpeg" if result_payload.get("type") == "jpeg" or mime_type == "image/jpeg" else "png"
+    has_target = (
+        _clean_str(element) is not None
+        or _clean_str(ref) is not None
+        or _clean_str(result_payload.get("selector")) is not None
+    )
+    return await asyncio.to_thread(
+        pc.downscale_screenshot,
+        image_bytes,
+        image_type=resolved_type,
+        max_width=pc.DEFAULT_SCREENSHOT_MAX_WIDTH,
+        full_page=full_page and not has_target,
+    )
 
 
 def _stage_browser_upload_paths(
@@ -1353,6 +1381,7 @@ class BrowserTools(Toolkit):
             input_ref=input_ref,
             element=element,
             image_type=image_type,
+            return_attachment=return_attachment,
             level=level,
             paths=paths,
             timeout_ms=timeout_ms,
@@ -1392,6 +1421,7 @@ class BrowserTools(Toolkit):
                     input_ref=input_ref,
                     element=element,
                     image_type=image_type,
+                    return_attachment=return_attachment,
                     level=level,
                     paths=paths,
                     timeout_ms=timeout_ms,
@@ -1443,7 +1473,19 @@ class BrowserTools(Toolkit):
             response.screenshot,
             timeout_seconds=self._timeout_seconds,
         )
-        result = await asyncio.to_thread(image_result, image_bytes, metadata=result_payload)
+        model_image_bytes = (
+            await _downscale_desktop_model_screenshot(
+                image_bytes,
+                mime_type=response.screenshot.mime_type,
+                result_payload=result_payload,
+                full_page=bool(full_page),
+                ref=ref,
+                element=element,
+            )
+            if return_attachment
+            else image_bytes
+        )
+        result = await asyncio.to_thread(image_result, model_image_bytes, metadata=result_payload)
         return await asyncio.to_thread(finalize_tool_media, result)
 
     async def _ensure_desktop_stable_targeting(
@@ -1815,13 +1857,13 @@ class BrowserTools(Toolkit):
                 image_bytes,
                 image_type=resolved_type,
                 max_width=pc.DEFAULT_SCREENSHOT_MAX_WIDTH,
-                full_page=full_page,
+                full_page=full_page and selector is None,
             )
         )
         return (
             {
                 "action": "screenshot",
-                "fullPage": full_page,
+                "fullPage": full_page and selector is None,
                 "path": str(output_path),
                 "profile": profile_name,
                 "selector": selector,

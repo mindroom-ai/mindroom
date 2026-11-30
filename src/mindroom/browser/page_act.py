@@ -121,12 +121,10 @@ async def _dispatch_fill_act(tab: BrowserTabState, request: Mapping[str, Any]) -
     assert isinstance(fields, list)
     updated: list[dict[str, str]] = []
     for item in fields:
-        if not isinstance(item, dict):
-            continue
+        assert isinstance(item, dict)
         raw_ref = clean_str(item.get("ref")) or clean_str(item.get("selector"))
         target = resolve_ref(tab, raw_ref)
-        if target is None:
-            continue
+        assert target is not None
         value = str(item.get("value", ""))
         if target.needs_cdp_targeting:
             await dispatch_fill(tab.page, target, value)
@@ -303,12 +301,14 @@ async def execute_act(
             snapshot_max_chars=snapshot_max_chars,
         )
 
-    if (
-        resolved_obs == "snapshot"
-        and kind != "close"
-        and (obs := await capture_observation_snapshot(tab, max_chars=snapshot_max_chars)) is not None
-    ):
-        extra.update(obs)
+    if resolved_obs == "snapshot" and kind != "close":
+        try:
+            obs = await capture_observation_snapshot(tab, max_chars=snapshot_max_chars)
+        except Exception as exc:
+            extra["snapshotError"] = str(exc) or type(exc).__name__
+        else:
+            if obs is not None:
+                extra.update(obs)
     return kind, extra
 
 
