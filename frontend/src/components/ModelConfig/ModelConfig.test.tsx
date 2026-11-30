@@ -403,6 +403,76 @@ describe("ModelConfig", () => {
     });
   });
 
+  describe("OpenRouter API selection", () => {
+    const hostedSol = {
+      provider: "openrouter",
+      id: "openai/gpt-6.2-sol",
+      api: "responses",
+      context_window: 1050000,
+      extra_kwargs: { reasoning_effort: "low" },
+    };
+
+    beforeEach(() => {
+      vi.mocked(useConfigSchema).mockReturnValue({
+        schema: configSchema as JsonSchema,
+        error: null,
+        retry: vi.fn(),
+      });
+    });
+
+    it.each(["openrouter", "OpenRouter"])(
+      "keeps Responses on the hosted Sol default when saving a display name (%s)",
+      async (provider) => {
+        const model = { ...hostedSol, provider };
+        addModels({ default: model });
+        render(<ModelConfig />);
+        const row = editRow("default");
+        fireEvent.change(within(row).getByLabelText("Display name"), {
+          target: { value: "Sol" },
+        });
+        fireEvent.click(within(row).getByRole("button", { name: "Save" }));
+
+        await waitFor(() => {
+          expect(mockStore.updateConfigValue).toHaveBeenCalledWith(
+            ["models", "default"],
+            { ...model, display_name: "Sol" },
+          );
+        });
+      },
+    );
+
+    it("edits the API in More settings but clears it when switching to Anthropic", async () => {
+      addModels({ default: hostedSol });
+      render(<ModelConfig />);
+      const row = editRow("default");
+      fireEvent.click(
+        screen.getByRole("button", { name: /More settings for default/ }),
+      );
+      const api = screen.getByRole("combobox", { name: "API" });
+      expect(api).toHaveValue("responses");
+      fireEvent.change(api, { target: { value: "chat_completions" } });
+      expect(mockStore.updateConfigValue).toHaveBeenCalledWith(
+        ["models", "default", "api"],
+        "chat_completions",
+      );
+
+      chooseProvider(row, /Anthropic/i);
+      expect(screen.queryByRole("combobox", { name: "API" })).toBeNull();
+      fireEvent.click(within(row).getByRole("button", { name: "Save" }));
+
+      await waitFor(() => {
+        expect(mockStore.updateConfigValue).toHaveBeenCalledWith(
+          ["models", "default"],
+          {
+            provider: "anthropic",
+            id: hostedSol.id,
+            context_window: hostedSol.context_window,
+          },
+        );
+      });
+    });
+  });
+
   it("keeps a non-OpenAI model's base URL when its row is saved", async () => {
     const gateway = {
       provider: "anthropic",

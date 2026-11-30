@@ -46,7 +46,7 @@ from mindroom.path_safety import (
     write_resolved_file,
 )
 from mindroom.shared_directories.tool_roots import no_shared_directory_roots, shared_directory_aware
-from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.authoring import Toolkit, tool
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Iterator
@@ -894,6 +894,7 @@ class FilesystemTools(Toolkit):
     def _file_lock(self, resolved: Path) -> AbstractContextManager[None]:
         return _directory_lock(resolved) if self.in_sandbox_request else _primary_file_lock(resolved)
 
+    @tool(read_only=True)
     @shared_directory_aware("path", writes=False)
     def read_file(
         self,
@@ -927,6 +928,7 @@ class FilesystemTools(Toolkit):
             text = raw.decode("utf-8", errors="replace")
         return _format_read_output(text, offset, limit)
 
+    @tool
     @shared_directory_aware("path", writes=True)
     def edit_file(
         self,
@@ -965,6 +967,7 @@ class FilesystemTools(Toolkit):
         except OSError as e:
             return f"Error: {e}{_NO_CHANGES}"
 
+    @tool
     @shared_directory_aware("path", writes=True)
     def write_file(self, path: str, content: str) -> str:
         """Write content to a file, creating parent directories if needed.
@@ -1015,6 +1018,7 @@ class FilesystemTools(Toolkit):
             return f"Error removing file: {e}"
         return f"Deleted {path}"
 
+    @tool(read_only=True)
     @shared_directory_aware("path", writes=False)
     def grep(
         self,
@@ -1065,6 +1069,7 @@ class FilesystemTools(Toolkit):
             return _python_grep_fallback(*search, self.restrict_to_base_dir)
         return rg_result
 
+    @tool(read_only=True)
     @shared_directory_aware("path", writes=False)
     def find_files(
         self,
@@ -1110,6 +1115,7 @@ class FilesystemTools(Toolkit):
             restrict_to_base_dir=self.restrict_to_base_dir,
         )
 
+    @tool(read_only=True)
     @shared_directory_aware("path", writes=False)
     def ls(self, path: str | None = None, limit: int = _DEFAULT_LS_LIMIT) -> str:
         """List directory contents with directory indicators.

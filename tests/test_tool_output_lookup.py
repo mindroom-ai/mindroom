@@ -56,8 +56,10 @@ from tests.turn_model_helpers import turn_model
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.agent_loop.build import AgentBuild
     from mindroom.llm.runs import RunRecord
     from mindroom.session_storage.types import ConversationSession
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 _SCOPE = HistoryScope(kind="agent", scope_id="code")
 _NAME = "read_tool_output"
@@ -467,19 +469,18 @@ def test_only_team_leader_and_not_voice_get_lookup(tmp_path: Path, monkeypatch: 
     assert _NAME not in call.spec.functions
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("surface", ["minimal", "minimal-sandbox", "standard-sandbox"])
-async def test_lookup_in_minimal_or_sandbox_builds(tmp_path: Path, surface: str) -> None:
-    """Only ordinary minimal hides lookup behind Bash; sandboxes have no CLI."""
-    runtime = _cli_runtime(tmp_path)
+def _lookup_build(tmp_path: Path, surface: str, runtime: ToolRuntimeContext | None = None) -> AgentBuild:
     sandboxed = surface.endswith("-sandbox")
     if sandboxed:
         paths = _sandbox_paths(tmp_path, _K8S_ENV)
-        config, name, identity = _sandbox_config(paths), "leader", _sandbox_identity()
+        config, name = _sandbox_config(paths), _SCOPE.scope_id
+        config.agents[name] = config.agents["leader"]
+        identity = _sandbox_identity(name, session_id="s1")
     else:
+        assert runtime is not None
         config, paths, name, identity = runtime.config, runtime.runtime_paths, "helper", runtime.execution_identity
         config.agents[name] = AgentConfig(display_name="Helper", tools=["shell"])
-    build = create_agent(
+    return create_agent(
         name,
         config,
         paths,
@@ -492,7 +493,15 @@ async def test_lookup_in_minimal_or_sandbox_builds(tmp_path: Path, surface: str)
         provider=ScriptedModel([]),
         plugins=config_plugins(config, paths),
     )
-    if sandboxed:
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["minimal", "minimal-sandbox", "standard-sandbox"])
+async def test_lookup_in_minimal_or_sandbox_builds(tmp_path: Path, surface: str) -> None:
+    """Only ordinary minimal hides lookup behind Bash; sandboxes have no CLI."""
+    runtime = _cli_runtime(tmp_path)
+    build = _lookup_build(tmp_path, surface, runtime)
+    if surface.endswith("-sandbox"):
         assert not build.surface.cli_shell
         if surface == "minimal-sandbox":
             assert set(presented_build(build).spec.functions) == {"bash", _NAME}
@@ -505,7 +514,7 @@ async def test_lookup_in_minimal_or_sandbox_builds(tmp_path: Path, surface: str)
     assert set(presented_build(build).spec.functions) == {"bash"}
     turn = minimal_turn(build, session_preamble="", transient_memory="", system_enrichment=(), transient_enrichment=())
     assert _NAME in system_text(turn.system_messages)
-    session = _session("s1", agent_id=name)
+    session = _session("s1", agent_id=build.spec.id)
     ctx = RunContext(run_id="r", user_id=runtime.requester_id, session=session)
     with tool_runtime_context(runtime):
         catalog = await prepare_minimal_catalog(
@@ -518,3 +527,41 @@ async def test_lookup_in_minimal_or_sandbox_builds(tmp_path: Path, surface: str)
             assert any(item["toolkit"] == item["function"] == _NAME for item in catalog.metadata())
         finally:
             await catalog.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["minimal-sandbox", "standard-sandbox"])
+async def test_sandbox_lookup_is_scoped_to_its_session(
+    tmp_path: Path,
+    store: ConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    surface: str,
+) -> None:
+    """The sandbox reads its own pruned output, not other sessions or file paths."""
+    build = _lookup_build(tmp_path, surface)
+    function = (presented_build(build) if surface == "minimal-sandbox" else build).spec.functions[_NAME]
+    own = _result("own")
+    foreign = _result("foreign", "Foreign stored output. " * 100)
+    own_session = _seed(store, _run("own-run", own), marks={"own": 2})
+    _seed(store, _run("foreign-run", foreign), marks={"foreign": 2}, session_id="s2")
+    reader = bind_tool_output_reader(RunStorage(store, own_session, _SCOPE))
+    ctx = RunContext(run_id="sandbox-run", session=own_session, tool_output_reader=reader).call_context("read")
+
+    async def read(call_id: str) -> str:
+        response = await run_tool_call(function, {"tool_call_id": call_id}, ctx, middleware=())
+        assert response.succeeded
+        assert isinstance(response.value, str)
+        return response.value
+
+    assert own.get_content_string() in await read("call-own")
+    not_found = "No pruned tool output is available for this tool_call_id in the visible history of this conversation."
+    assert await read("call-foreign") == not_found
+
+    def forbid_file_open(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("A path-like tool_call_id must not open files outside the conversation store")
+
+    with monkeypatch.context() as guard:
+        for open_function in ("builtins.open", "io.open", "os.open"):
+            guard.setattr(open_function, forbid_file_open)
+        for call_id in ("../sessions/code.db", "/etc/passwd", "../../secret"):
+            assert await read(call_id) == not_found

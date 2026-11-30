@@ -167,7 +167,7 @@ const SETTINGS_SECTIONS: readonly SettingsSection[] = [
       { root: "authorization" },
       { root: "bot_accounts" },
       { root: "mindroom_user" },
-      { root: "external_trigger_policy" },
+      { root: "triggers" },
       { root: "email_invites" },
       { root: "slack" },
     ],

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import httpx
 
 from mindroom.logging_config import get_logger
-from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tools.native_helpers import reject_unexpected_args, require_enabled_action, restrict_actions
 
 if TYPE_CHECKING:
@@ -76,7 +76,9 @@ class SerperTools(Toolkit):
         self._enabled_actions: tuple[_SerperAction, ...] = tuple(
             action for action, enabled in toggles.items() if enabled
         )
-        super().__init__(name="serper_tools", tools=[self.serper] if self._enabled_actions else [])
+        super().__init__(name="serper_tools", tools=[self.serper])
+        if not self._enabled_actions:
+            self.functions.pop("serper")
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
         """Narrow ``serper`` schema and parameters to enabled actions."""
@@ -110,6 +112,7 @@ class SerperTools(Toolkit):
             return _error_json(str(exc))
         return response.text
 
+    @tool(read_only=True)
     def serper(
         self,
         action: _SerperAction,

@@ -18,7 +18,7 @@ from mindroom.script_runs.transport import (
     ScriptGatewayTransport,
 )
 
-__all__ = ["MindRoomToolCallError", "MindRoomTools"]
+__all__ = ["MindRoomToolCallError", "MindRoomTools", "json_wire_arguments"]
 
 _DEFAULT_HTTP_TIMEOUT_SECONDS = 15.0
 _DEFAULT_POLL_INTERVAL_SECONDS = 0.5
@@ -76,25 +76,31 @@ class _Receipt:
 
 
 class MindRoomTools:
-    """Blocking governed-tool client for one launcher-injected script run."""
+    """Blocking governed-tool client for one launcher-injected script run.
+
+    With structured_shell, completed shell commands return their output and exit code instead of just text.
+    """
 
     def __init__(
         self,
         *,
         http_timeout_seconds: float = _DEFAULT_HTTP_TIMEOUT_SECONDS,
         poll_interval_seconds: float = _DEFAULT_POLL_INTERVAL_SECONDS,
+        structured_shell: bool = False,
     ) -> None:
         if not math.isfinite(poll_interval_seconds) or poll_interval_seconds <= 0:
             msg = "poll_interval_seconds must be positive."
             raise ValueError(msg)
         self._transport = ScriptGatewayTransport(timeout_seconds=http_timeout_seconds)
         self._poll_interval_seconds = poll_interval_seconds
+        self._structured_shell = structured_shell
 
     def call(self, toolkit_name: str, function_name: str, /, **arguments: object) -> object:
         """Execute one logical governed call and poll only its stable call ID."""
         call_id = uuid.uuid4().hex
-        wire_arguments = _json_wire_arguments(arguments, call_id=call_id)
-        arguments_digest = digest_arguments(wire_arguments)
+        wire_arguments = json_wire_arguments(arguments, call_id=call_id)
+        structured_shell = self._structured_shell and (toolkit_name, function_name) == ("shell", "run_shell_command")
+        arguments_digest = digest_arguments(wire_arguments, structured_shell=structured_shell)
         receipt: _Receipt | None = None
         # Only a 4xx answer proves the gateway did not record a submission.
         maybe_accepted = False
@@ -106,6 +112,7 @@ class MindRoomTools:
                     function_name,
                     wire_arguments,
                     arguments_digest=arguments_digest,
+                    structured_shell=structured_shell,
                 )
             except MindRoomToolCallError as exc:
                 maybe_accepted = maybe_accepted or exc.kind not in {"request_rejected", "rate_limited"}
@@ -140,14 +147,17 @@ class MindRoomTools:
         arguments: dict[str, object],
         *,
         arguments_digest: str,
+        structured_shell: bool,
     ) -> _Receipt:
-        payload = {
+        payload: dict[str, object] = {
             "run_id": self._transport.run_id,
             "call_id": call_id,
             "toolkit_name": toolkit_name,
             "function_name": function_name,
             "arguments": arguments,
         }
+        if structured_shell:
+            payload["structured_shell"] = True
         return self._request(
             "POST",
             "calls",
@@ -211,7 +221,8 @@ class MindRoomTools:
         )
 
 
-def _json_wire_arguments(arguments: dict[str, object], *, call_id: str) -> dict[str, object]:
+def json_wire_arguments(arguments: dict[str, object], *, call_id: str) -> dict[str, object]:
+    """Normalize tool arguments to the finite JSON representation received by the broker."""
     try:
         _reject_mixed_mapping_key_types(arguments)
         encoded = json.dumps(

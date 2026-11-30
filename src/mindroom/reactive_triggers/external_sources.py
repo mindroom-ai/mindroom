@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
-from mindroom.config.external_trigger_policy import (
+from mindroom.config.triggers import (
     Ed25519EventSourceConfig,
     ExternalEventSourceConfig,
     GitHubEventSourceConfig,
@@ -120,10 +120,7 @@ def check_external_event_source_access(
     runtime_paths: RuntimePaths,
 ) -> str | None:
     """Recheck shared external event source existence, subscriber allowlist, and event/repo grants."""
-    if (
-        source_spec.is_registered
-        or (source := config.external_trigger_policy.event_sources.get(source_spec.source_id)) is None
-    ):
+    if source_spec.is_registered or (source := config.triggers.event_sources.get(source_spec.source_id)) is None:
         return "source_removed"
     if not is_source_subscriber_allowed(source, owner_user_id, config, runtime_paths):
         return "source_subscriber_revoked"

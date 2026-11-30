@@ -31,6 +31,7 @@ _ENTITY_CONSTRUCTION_PROMPTS = frozenset(
         "DELEGATE_BACKGROUND_JOB_INSTRUCTIONS",
         "DELEGATE_TOOLKIT_INSTRUCTIONS_TEMPLATE",
         "DYNAMIC_TOOLING_INSTRUCTION_TEMPLATE",
+        "EGRESS_CREDENTIALS_PROMPT",
         "HIDDEN_TOOL_CALLS_PROMPT",
         "INTERACTIVE_QUESTION_PROMPT",
         "NATIVE_TOOL_SEARCH_INSTRUCTION_TEMPLATE",
@@ -39,7 +40,9 @@ _ENTITY_CONSTRUCTION_PROMPTS = frozenset(
         "PERSONALITY_CONTEXT_SECTION_HEADING",
         "PRELOAD_FILE_CUT_MARKER_TEMPLATE",
         "QUEUED_MESSAGE_NOTICE_TEXT",
+        "SECRET_TOOLS_PROMPT",
         "SKILLS_TOOL_USAGE_PROMPT",
+        "TEMPORARY_SECRETS_PROMPT",
         "WORKSPACE_SKILL_AUTHORING_PROMPT",
     },
 )
@@ -378,7 +381,7 @@ def _reply_authorization_inputs_changed(config: Config, new_config: Config) -> b
         or config.rooms != new_config.rooms
         or config.router.access != new_config.router.access
         or config.personal_rooms != new_config.personal_rooms
-        or config.external_trigger_policy != new_config.external_trigger_policy
+        or config.triggers != new_config.triggers
     )
 
 

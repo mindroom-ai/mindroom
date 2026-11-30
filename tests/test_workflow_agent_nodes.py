@@ -23,6 +23,7 @@ import pytest_asyncio
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.approval import manager as approval_manager
 from mindroom.delegation.background import delegation_child
+from mindroom.delegation.recovery import read_child_run
 from mindroom.event_journal import BackgroundApprovalDecision
 from mindroom.llm.errors import ProviderError
 from mindroom.orchestration import workflow_runtime
@@ -39,6 +40,7 @@ from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.models import DispatchHandle, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.store import SupersededAttemptError
+from tests.conftest import SETTLE_TIMEOUT_SECONDS, install_model_providers
 from tests.delegation_helpers import offered_tools
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
@@ -48,6 +50,7 @@ from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a py
     settled_receipt,
     shell_cli_owner,
 )
+from tests.providers.golden_support import pipeline_provider
 from tests.scripted_agent_helpers import raising
 from tests.tool_job_helpers import JobApprovalCards, wait_for_status
 from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, tool_args, workflow_stack
@@ -508,31 +511,55 @@ async def test_a_stop_waits_for_all_its_agents_together_and_not_under_the_runs_l
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """One deadline for every agent of the run, not one each; meanwhile the run's lock is free and no call gets in."""
-    monkeypatch.setattr(engine_module, "_STOP_SECONDS", 0.6)
-    stack.child_script(*([Await(asyncio.Event().wait), *answer("late")] for _ in range(4)))
-    for index in range(4):
+    agent_count, stop_seconds = 4, 1.0
+    monkeypatch.setattr(engine_module, "_STOP_SECONDS", stop_seconds)
+    gate, all_started = asyncio.Event(), asyncio.Event()
+    started = 0
+
+    async def held() -> None:
+        nonlocal started
+        started += 1
+        if started == agent_count:
+            all_started.set()
+        await gate.wait()
+
+    stack.child_script(*([Await(held), *answer("late")] for _ in range(agent_count)))
+    for index in range(agent_count):
         await stack.submit(f"@{index}", "agent", {"prompt": f"Task {index}"})
-    asked: list[str] = []
+    await asyncio.wait_for(all_started.wait(), 10)
+
+    lock, clock = stack.engine.condition(stack.run_id), asyncio.get_running_loop().time
+    expected_jobs = {job.job_id for job in _node_jobs(stack)}
+    asked: dict[str, float] = {}
+    polling = asyncio.Event()
+    polled_states: list[tuple[set[str], bool]] = []
+    works = engine_module.works
 
     async def ignored(job_id: str) -> None:
-        asked.append(job_id)
+        asked.setdefault(job_id, clock())
+
+    def observed_works(runtime: agent_nodes.AgentRuntime | None, job_id: str) -> bool:
+        polled_states.append((set(asked), lock.locked()))
+        polling.set()
+        return works(runtime, job_id)
 
     monkeypatch.setattr(stack.jobs, "request_cancel", ignored)
-    lock, clock = stack.engine.condition(stack.run_id), asyncio.get_running_loop().time
-    began = clock()
-
+    monkeypatch.setattr(engine_module, "works", observed_works)
     stop = asyncio.create_task(stack.engine.cancel(stack.run_id, reason="Stopped."))
-    # Every agent is asked before any is waited for.
-    async with asyncio.timeout(0.5):
-        while len(asked) < 4:  # noqa: ASYNC110 - the fake has no event.
-            await asyncio.sleep(0.01)
+    await asyncio.wait_for(polling.wait(), 5)
+    assert polled_states
+    assert all(state == (expected_jobs, False) for state in polled_states), polled_states
+    first_ask, *_, last_ask = asked.values()
+    assert last_ask - first_ask < stop_seconds / 2
+    assert not stop.done()
     with pytest.raises(SupersededAttemptError):
-        await asyncio.wait_for(stack.submit("@4", "agent", _PROMPT), 0.3)
+        await asyncio.wait_for(stack.submit("@4", "agent", _PROMPT), 5)
     assert (lock.locked(), stop.done()) == (False, False)
     ended = await asyncio.wait_for(stop, 5)
+    assert all(state == (expected_jobs, False) for state in polled_states), polled_states
 
-    # Four waits one after the other take 2.4 seconds.
-    assert clock() - began < 1.8
+    # Count only the time after cancellation reaches the agents. Four sequential waits take four seconds.
+    assert clock() - first_ask < 3 * stop_seconds
     states = {node.state for node in stack.store.nodes(stack.run_id)}
     assert (ended.state, states, len(_node_jobs(stack))) == (
         WorkflowRunState.CANCELLED,
@@ -1368,6 +1395,31 @@ async def test_child_that_needs_approval_waits_and_resumes(gated: WorkflowStack)
     assert await gated.result("@0", "agent", _PROMPT) == "sent"
     assert (gated.counting_tool.lines, _node(gated).waiting_on) == (["a"], None)
     assert gated.store.get_run(gated.run_id).state is WorkflowRunState.RUNNING
+
+
+@pytest.mark.asyncio
+async def test_workflow_agent_persists_provider_call_attribution_across_approval(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The workflow ID survives storage and belongs to calls both before and after a node's approval pause."""
+    model = gated.child_script(
+        calls(tool_call("append", "c1", line="a"), metrics=usage(11, 3)),
+        answer("sent", usage(17, 5)),
+    )
+    install_model_providers(monkeypatch, {"default": pipeline_provider(model)})
+    cards: JobApprovalCards = gated.cards  # type: ignore[attr-defined]
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await gated.submit("@0", "agent", _PROMPT)
+        await cards.posted.wait()
+        cards.decision.set_result(BackgroundApprovalDecision("approved", None))
+        assert await gated.result("@0", "agent", _PROMPT) == "sent"
+
+    child = delegation_child(gated.node_job("@0"))
+    run = await read_child_run(child, gated.context.config, gated.context.runtime_paths)
+    assert run is not None
+    assert (run.metadata or {}).get("workflow_run_id") == gated.run_id
+    assert [call.workflow_run_id for call in run.provider_calls] == [gated.run_id, gated.run_id]
 
 
 @pytest.mark.asyncio

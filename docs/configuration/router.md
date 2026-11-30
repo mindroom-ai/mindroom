@@ -49,14 +49,19 @@ Then:
 
 1. If the room's [reply mode](threads.md#reply-mode) is `mentions`, nobody answers unless the message is in a thread an agent or team already replied in or is still answering.
 2. If the thread requires explicit targeting, nothing is routed; eligible individual agents already in the thread may still use opt-in [adaptive participation](threads.md#adaptive-participation).
-3. If exactly one eligible responder remains, it answers directly without an AI routing call.
+3. If exactly one eligible responder has replied in the thread, or only one candidate remains in the room, it answers directly without an AI routing call.
 4. If several remain, routing reads the message and up to three previous thread messages (each cut to 100 characters) and picks the best match from the candidates' roles, tools, and instructions.
 5. The chosen agent or team answers the message: the account doing the routing answers itself when it is chosen, and tells any other choice with a hidden event.
    No routing message appears in the room.
 
 One MindRoom account per room does the routing: the one with the highest power level there, the lowest Matrix ID breaking a tie.
 In the rooms MindRoom creates from `config.yaml` that is usually the MindRoom owner account, and elsewhere usually an agent or team, but the same rule decides in every room; an agent or team that routes answers itself when it is the best match.
-If the routing call fails, for example because of a model error or an invalid choice, the candidate with the lowest Matrix ID answers.
+If ordinary room routing fails, for example because of a model error or an invalid choice, the candidate with the lowest Matrix ID answers.
+
+In a thread with one human and at least two eligible responders that have already replied, the steward judges among those participants only.
+A short follow-up usually stays with the last responder; a joint reply is reserved for requests for multiple perspectives or work across domains.
+If judgment fails or abstains, the most recent eligible responder (including a team) answers, or the last candidate in participation order when there is no prior responder.
+Tag an agent to choose it directly, or tag multiple agents to explicitly form a team.
 If no candidate fits the message, nobody answers; mention an agent or team to get an answer.
 Mentioning an agent or team with `@name` always bypasses routing, but the entity still answers only if it is in the room, listed for that room in its `rooms` when the room is configured, and allowed by its `access`.
 An entity invited into a configured room that does not list it posts a note when it joins, and repeats that note instead of answering when it alone is mentioned there: the room's agents are managed in the MindRoom configuration, so talk to the entity in a new room it is invited to.
@@ -72,9 +77,11 @@ Mention a specific agent or team to get an answer, or several agents for an ad-h
 
 ## Responder Selection Judgments
 
-Set `router.judgment` to let System One (TypeSafe) or the OpenAI Decisions API choose among the eligible agents and teams before ordinary LLM routing.
-It is off by default, even when the backend's API key is set.
-Explicit mentions, thread participation rules, access control, and the single-candidate shortcut work the same way with or without it.
+Set `router.judgment` to let System One (TypeSafe), the OpenAI Decisions API, or a tool-free LLM choose among eligible responders before ordinary LLM routing.
+The same setting chooses the responder in multi-agent threads and refines ad hoc team mode.
+When it is unset, multi-agent thread selection uses `router.model` with any applicable room or thread model override, and team-mode refinement uses `router.model` directly.
+Both have a five-second deadline.
+Explicit mentions still choose who can answer, and access control and the single-candidate shortcut are unchanged.
 
 Set `TYPESAFE_API_KEY` in the process environment or the `.env` next to `config.yaml`, then enable it:
 
@@ -88,16 +95,18 @@ router:
 ```
 
 For the OpenAI Decisions API, set `provider: openai_decisions`; it uses the OpenAI API key described in [Judgment Backends](threads.md#judgment-backends).
+For a tool-free model, set `provider: llm` and `model` to an alias defined in `models`.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `provider` | string | Required | `typesafe` or `openai_decisions` |
-| `threshold` | float | `0.8` | From `0` to `1`; both the chosen option's probability and the backend's confidence must reach it |
-| `timeout_seconds` | float | `1.5` | Positive deadline of at most `30` seconds |
+| `provider` | string | Required | `typesafe`, `openai_decisions`, or `llm` |
+| `model` | string | Required for `llm` | Configured model alias; not available for the decision APIs |
+| `threshold` | float | `0.8` | From `0` to `1`; both the chosen option's probability and the backend's confidence must reach it; decision APIs only |
+| `timeout_seconds` | float | `1.5` (decision APIs) or `5` (`llm`) | Positive deadline of at most `30` seconds |
 
 Unknown fields are rejected.
 
-The backend receives each candidate's role, tools, delegation targets, and brief instructions, the current message, and the last three visible messages with senders replaced by aliases.
+For ordinary room routing, the backend receives each candidate's role, tools, delegation targets, and brief instructions, the current message, and the last three visible messages with senders replaced by aliases.
 Tool calls in those messages appear as `<tool>` tags with the same short input and output previews the chat shows.
 It does not receive system prompts, full tool output, attachment contents, or the rest of the conversation.
 It runs only with 2 to 253 candidates and a request of at most 16,000 bytes.
@@ -110,7 +119,8 @@ Long recent messages are shortened to their start and end, and the oldest drop o
 | `multiple` | Ordinary LLM routing picks one responder; several agents are never launched |
 | Tie, low confidence, abstention, missing key, full judgment limit, timeout, or error | Ordinary LLM routing with `router.model` |
 
-Routing prompt overrides apply only to LLM routing, not to the judgment backend.
+The multi-agent thread judge instead reads up to six recent conversation messages labeled by participant, excluding relay messages and runtime notices.
+Routing prompt overrides apply only to ordinary LLM routing, not to the judgment backend.
 Routing judgments share the process-wide limit and logging described in [Judgment Backends](threads.md#judgment-backends), with at most one routing judgment at a time.
 
 ## Welcome Messages

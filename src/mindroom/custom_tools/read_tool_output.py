@@ -7,7 +7,7 @@ from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING
 
-from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.invocation import current_tool_call
 
 if TYPE_CHECKING:
@@ -123,6 +123,7 @@ class ReadToolOutputTools(Toolkit):
         """Keep the derived schema but validate raw arguments without coercion."""
         return replace(function, entrypoint=self.read_tool_output)
 
+    @tool(read_only=True)
     async def read_tool_output(
         self,
         tool_call_id: str,

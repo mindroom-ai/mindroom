@@ -59,7 +59,7 @@ def _config(*, enabled: bool = True) -> Config:
                 },
             },
             "rooms": {"lobby": {"display_name": "Lobby"}},
-            "external_trigger_policy": {"enabled": enabled},
+            "triggers": {"enabled": enabled},
             "administrators": ["@owner:example.org"],
         },
     )

@@ -4477,7 +4477,7 @@ requires-dist = [
     { name = "mcp", extras = ["cli"], specifier = ">=2.3,<3" },
     { name = "mdit-py-plugins", specifier = ">=0.5" },
     { name = "mem0ai", marker = "extra == 'mem0'", specifier = ">=2.2.1" },
-    { name = "mindroom-nio", extras = ["e2e"], specifier = "==1.4.4" },
+    { name = "mindroom-nio", extras = ["e2e"], specifier = "==1.4.5" },
     { name = "moviepy", marker = "extra == 'moviepy-video-tools'" },
     { name = "neo4j", marker = "extra == 'neo4j'" },
     { name = "newspaper4k", marker = "extra == 'newspaper'" },
@@ -4614,7 +4614,7 @@ dev = [
 
 [[package]]
 name = "mindroom-nio"
-version = "1.4.4"
+version = "1.4.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiofiles" },
@@ -4626,9 +4626,9 @@ dependencies = [
     { name = "pycryptodome" },
     { name = "unpaddedbase64" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/8b/83/150c44d8dd71b6115dc6ea08ba615fccd39aa53e5643eafaa144dea71e4f/mindroom_nio-1.4.4.tar.gz", hash = "sha256:46daf21cc246ec165e9c8210e3a3e6931f1dbe0c6938da1701f497e7e515ed97", size = 222852, upload-time = "2026-11-22T19:33:24.028Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e1/2b/5d538a6e60f6f344fcfb5e54e486641751d0316a2825d1403db249af7ddb/mindroom_nio-1.4.5.tar.gz", hash = "sha256:04fe445981cdd01628706808533c3deb117fa56e4feee6d1a215e648f5bbe1c8", size = 223011, upload-time = "2026-11-29T18:19:21.951Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/66/8d/4e185530734005d0c34404a3ee425a257fb718c340542829dc31b5ca0d67/mindroom_nio-1.4.4-py3-none-any.whl", hash = "sha256:f3f8fd7f1f639186515e8f18237085d3008b8b36ab7c9c10c7cdac9e91ada98f", size = 259117, upload-time = "2026-11-22T19:33:22.461Z" },
+    { url = "https://files.pythonhosted.org/packages/0c/88/74fe01dc612f5b73b583bdaa430e8117ab66caa3ae55b935f018e4b7b642/mindroom_nio-1.4.5-py3-none-any.whl", hash = "sha256:d2d5cce3411827aabbef762248bdad9109398593ebddd232633e9bbc38d2bf89", size = 259347, upload-time = "2026-11-29T18:19:20.252Z" },
 ]
 
 [package.optional-dependencies]

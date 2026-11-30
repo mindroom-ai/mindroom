@@ -25,7 +25,14 @@ from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_system.media_transport import decode_media_result, is_media_result_envelope
 from mindroom.tool_system.output_files import saved_output_envelope
-from mindroom.tool_system.progress import report_tool_metadata, report_tool_progress, structured_result_requested
+from mindroom.tool_system.progress import (
+    OUTPUT_WRITE_STARTED,
+    note_tool_output_write,
+    output_write_tracking_headers,
+    report_tool_metadata,
+    report_tool_progress,
+    structured_result_requested,
+)
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.workers.in_flight import acquire_worker_in_flight
 from mindroom.workers.models import WorkerHandle, normalize_sandbox_runner_api_root, worker_api_endpoint
@@ -660,7 +667,7 @@ def execute_worker_proxy_request(
     maybe_backgrounded = True
     try:
         try:
-            headers = worker_request_headers(worker_handle, config=config)
+            headers = worker_request_headers(worker_handle, config=config) | output_write_tracking_headers()
             runner_api_root = normalize_sandbox_runner_api_root(config.proxy_url or "")
             execute_url = (
                 worker_api_endpoint(worker_handle, "execute")
@@ -734,6 +741,7 @@ def execute_worker_proxy_request(
                     on_frame=on_frame,
                 )
         except Exception as exc:
+            note_tool_output_write()  # A lost response cannot prove that no output was written.
             _record_proxy_exception_for_worker(
                 exc,
                 worker_handle=worker_handle,
@@ -745,14 +753,7 @@ def execute_worker_proxy_request(
                 # The client that reached the command's stdin is closed.
                 stream.write_stdin = None
 
-        answer = _checked_worker_answer(
-            data,
-            ExecuteResponse,
-            worker_handle=worker_handle,
-            worker_manager=worker_manager,
-            operation="execute",
-            failure="Sandbox execution failed.",
-        )
+        answer = _checked_execute_answer(data, worker_handle=worker_handle, worker_manager=worker_manager)
         maybe_backgrounded = answer.shell_backgrounded
     finally:
         lease_adopted = False
@@ -768,12 +769,37 @@ def execute_worker_proxy_request(
                 in_flight_release()
     if worker_handle is not None:
         worker_manager.touch_worker(worker_handle.worker_key)
-    report_tool_metadata(**(answer.metadata or {}))
     return (
         _worker_error_outcome(answer.result, counts_as_tool_failure=answer.counts_as_tool_failure)
         if answer.is_error
         else answer.result
     )
+
+
+def _checked_execute_answer(
+    data: object,
+    *,
+    worker_handle: WorkerHandle | None,
+    worker_manager: WorkerBackend,
+) -> ExecuteResponse:
+    try:
+        answer = _checked_worker_answer(
+            data,
+            ExecuteResponse,
+            worker_handle=worker_handle,
+            worker_manager=worker_manager,
+            operation="execute",
+            failure="Sandbox execution failed.",
+        )
+    except Exception:
+        note_tool_output_write()
+        raise
+    metadata = dict(answer.metadata or {})
+    if metadata.pop(OUTPUT_WRITE_STARTED, None) is not False:
+        # An older worker reports no proof; treat its output as a possible write.
+        note_tool_output_write()
+    report_tool_metadata(**metadata)
+    return answer
 
 
 def _create_credential_lease(

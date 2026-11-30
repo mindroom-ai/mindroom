@@ -192,7 +192,7 @@ async def _check_script_check_source_access(
         runtime_paths,
         source.agent,
         owner_user_id=rule.owner_user_id,
-        require_placement=True,
+        require_placement=source.requires_placement,
     ):
         return DispatchResult(status="skipped", reason=failure.code)
     room_state = await _resolve_source_room_state(
@@ -528,7 +528,7 @@ async def check_reactive_target_access(
     room_states: dict[str, RoomStateSnapshot] | None = None,
 ) -> DispatchResult | None:
     """Verify policy, target bot readiness, owner reply authorization, and live owner target-room membership."""
-    if not config.external_trigger_policy.is_reactive_active:
+    if not config.triggers.is_reactive_active:
         return DispatchResult(status="skipped", reason="reactive_triggers_disabled")
     if target_bot is None or not target_bot.running or target_bot.client is None:
         return DispatchResult(status="retry", reason="target_bot_unavailable")

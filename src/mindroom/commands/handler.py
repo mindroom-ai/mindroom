@@ -183,7 +183,7 @@ async def _workflows_command(
         statuses = {
             run.run_id: display_run_status(run, engine.store.nodes(run.run_id, light=True))
             for run in runs
-            if run.state is WorkflowRunState.STARTING
+            if run.state in (WorkflowRunState.STARTING, WorkflowRunState.WAITING)
         }
         saved: list[tuple[str, SavedWorkflow]] = []
         if candidate_entities:

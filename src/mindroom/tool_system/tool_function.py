@@ -21,6 +21,13 @@ if TYPE_CHECKING:
 type ToolkitClose = Callable[[], Awaitable[None]]
 type ToolkitConnect = Callable[[], Awaitable[ToolkitClose | None]]
 
+OUTPUT_PATH_ARGUMENT = "mindroom_output_path"
+
+
+def normalize_output_path_argument(raw_path: object) -> object | None:
+    """Return the canonical runtime value for the reserved output-path argument."""
+    return None if isinstance(raw_path, str) and not raw_path.strip() else raw_path
+
 
 class ToolGate(StrEnum):
     """Why a call of a function waits before it runs; a function without a gate runs each call at once."""
@@ -90,6 +97,8 @@ class ToolFunction:
     offer_background_after: bool = True
     offer_output_path: bool = True
     allow_output_files: bool = True
+    # Only tools explicitly proven not to mutate may be replayed after an uncertain outcome.
+    read_only: bool = False
     entrypoint: Callable[..., Any]
     middleware: tuple[ToolMiddleware, ...] = ()
 
@@ -106,6 +115,10 @@ class ToolFunction:
         """Return the model-facing definition a provider adapter formats; a field the tool never set is None."""
         return ToolSpec(name=self.name, description=self.description, parameters=self.parameters, strict=self.strict)
 
+    def is_read_only_call(self, arguments: Mapping[str, Any] | None) -> bool:
+        """Whether the tool body is read-only and the call does not explicitly request a write."""
+        return self.read_only and normalize_output_path_argument((arguments or {}).get(OUTPUT_PATH_ARGUMENT)) is None
+
     def planned_execution(self, call_id: str, arguments: dict[str, Any] | None) -> ToolExecution:
         """Return the execution a call of this function starts as, before it runs.
 
@@ -115,6 +128,7 @@ class ToolFunction:
         # Deferred so that these tool values import no pydantic, which run records pull in through redaction.
         from mindroom.llm.runs import ToolExecution  # noqa: PLC0415
 
+        # This execution is checkpointed before dispatch. A read may still auto-save its result.
         execution = ToolExecution(tool_call_id=call_id, tool_name=self.name, tool_args=arguments)
         if self.gate in CONFIRMATION_GATES:
             execution.requires_confirmation = True

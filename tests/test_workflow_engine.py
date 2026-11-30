@@ -6,6 +6,7 @@ Level: engine harness (`WorkflowStack`): the real stores, broker and engine; the
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 import sys
 import threading
@@ -20,7 +21,9 @@ import pytest_asyncio
 from mindroom.approval.tool_approval import ToolApprovalDecision
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import DefaultsConfig
+from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
 from mindroom.hooks import EVENT_TOOL_RESULT_TRANSFORM, HookBindings, HookRegistry, ToolResultTransformContext, hook
+from mindroom.llm.errors import ProviderError
 from mindroom.orchestration.workflow_runtime import WorkflowRuntimeLifecycle
 from mindroom.script_runs.broker import ScriptBrokerAuthenticationError, ScriptToolCallRequest, _shell_exit_completes
 from mindroom.script_runs.launch_contract import digest_arguments
@@ -36,8 +39,10 @@ from mindroom.script_runs.reasons import RUNTIME_RESTARTED
 from mindroom.script_runs.store import mint_script_capability
 from mindroom.tool_system.invocation import CallResult
 from mindroom.tool_system.tool_function import ToolOutcome
-from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
+from mindroom.tool_system.worker_routing import agent_workspace_root_path, serialize_tool_execution_identity
 from mindroom.workers.runtime import idle_worker_cleanup_owner
+from mindroom.workflow_runs import agent_nodes
+from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.engine import SupersededAttemptError
 from mindroom.workflow_runs.models import (
@@ -49,7 +54,10 @@ from mindroom.workflow_runs.models import (
 )
 from mindroom.workflow_runs.replay import node_digest
 from mindroom.workflow_runs.store import WorkflowRunStoreError
+from mindroom.workflow_runs.structured import SCHEMA_TURNS
 from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.fakes.scripted_model import answer, calls, tool_call
+from tests.scripted_agent_helpers import raising
 from tests.test_tool_hooks import _plugin
 from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, tool_args, workflow_stack
 
@@ -73,6 +81,60 @@ async def stack(tmp_path: Path) -> AsyncIterator[WorkflowStack]:
         await stack.engine.close()
 
 
+@pytest_asyncio.fixture
+async def agent_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[WorkflowStack]:
+    """Start a workflow with scripted agents and their real filesystem toolkit."""
+    monkeypatch.setattr(engine_module, "RECHECK_SECONDS", 0.05)
+    monkeypatch.setattr(agent_nodes, "RECHECK_SECONDS", 0.05)
+    with workflow_stack(tmp_path, extra_tools=("workflow", "filesystem"), require_approval=()) as stack:
+        await stack.open_jobs()
+        stack.script_agents(monkeypatch)
+        await stack.start()
+        yield stack
+        await stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["provider", "schema"])
+@pytest.mark.parametrize("call_kind", ["small_read", "large_read", "write"])
+async def test_agent_replay_requires_proof_its_tools_did_not_write(
+    agent_stack: WorkflowStack,
+    failure: str,
+    call_kind: str,
+) -> None:
+    """A saved read is replayable; a write still needs an explicit rerun."""
+    stack = agent_stack
+    request: dict[str, object] = {"prompt": "Report what happened."}
+    workspace = agent_workspace_root_path(stack.context.runtime_paths.storage_root, stack.context.agent_name)
+    if call_kind == "write":
+        call = tool_call("append", "call", line="a")
+    else:
+        workspace.mkdir(parents=True, exist_ok=True)
+        size = DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES if call_kind == "large_read" else 1
+        (workspace / "notes.txt").write_text("x" * size, encoding="utf-8")
+        call = tool_call("read_file", "call", path="notes.txt")
+    if failure == "schema":
+        request["schema"] = {"type": "boolean"}
+        stack.child_script(calls(call), *(answer("not JSON") for _ in range(SCHEMA_TURNS)))
+    else:
+        stack.child_script(calls(call), [raising(ProviderError("Lost connection.", provider="Synthetic"))])
+
+    with pytest.raises(NodeFailed) as failed:
+        await stack.result("@0", "agent", request)
+
+    if call_kind == "small_read":
+        assert failed.value.receipt.state is WorkflowNodeState.FAILED
+        await stack.end_attempt(ScriptRunState.FAILED)
+        await stack.resume(stack.run_id)
+        stack.child_script(answer("true" if failure == "schema" else "Recovered."))
+        assert await stack.result("@0", "agent", request) == (True if failure == "schema" else "Recovered.")
+    else:
+        assert failed.value.receipt.state is WorkflowNodeState.INDETERMINATE
+    assert stack.store.usage_summary(stack.run_id).totals["tool_calls"] == 1
+    assert stack.counting_tool.lines == (["a"] if call_kind == "write" else [])
+    assert len(list(workspace.glob("mindroom_tool_outputs/read_file-*.txt"))) == (1 if call_kind == "large_read" else 0)
+
+
 def _script_runtime(stack: WorkflowStack, pass_timeout_seconds: float = 30.0) -> SimpleNamespace:
     """Return what the workflow lifecycle reads of the script runtime it follows."""
     return SimpleNamespace(
@@ -83,6 +145,28 @@ def _script_runtime(stack: WorkflowStack, pass_timeout_seconds: float = 30.0) ->
         resolver=stack.resolver,
         config_provider=lambda: stack.context.config,
     )
+
+
+@pytest.mark.asyncio
+async def test_workflow_store_stays_open_while_the_job_runtime_quiesces(agent_stack: WorkflowStack) -> None:
+    """Follow the primary's shutdown order: a live workflow job must stay resumable."""
+    stack = agent_stack
+    stack.continues = lambda job: job.kind == "workflow"
+    handle = json.loads(await stack.call("workflow_write", action="start", source="def main(args): return args"))
+    await stack.until(lambda: stack.store.get_run(handle["run_id"]).state is WorkflowRunState.RUNNING)
+    runtime = WorkflowRuntimeLifecycle(engine=stack.engine, script_runtime=_script_runtime(stack))  # type: ignore[arg-type]
+
+    await runtime.shutdown()
+    await stack.coordinator.quiesce()
+
+    job = stack.jobs.retained_job(handle["job_id"])
+    assert job is not None
+    assert job.status == "running"
+    assert stack.store.get_run(handle["run_id"]).state is WorkflowRunState.RUNNING
+
+    await runtime.close_store()
+    with pytest.raises(WorkflowRunStoreError, match="closed"):
+        stack.store.get_run(handle["run_id"])
 
 
 def _broker_call(stack: WorkflowStack, key: str = "@0") -> ScriptCallRecord:
@@ -1022,24 +1106,23 @@ def _withhold_hooks() -> HookBindings:
     return HookBindings(registry=HookRegistry.from_plugins([_plugin("guard", [withhold])]))
 
 
-def test_shell_exit_completes_distinguishes_plain_and_workflow_contracts() -> None:
-    """_shell_exit_completes settles only non-counting shell outcomes (with int exit_code for workflows)."""
+def test_shell_exit_completes_requires_an_exit_code_for_structured_calls() -> None:
+    """A nonzero exit is a result, not a tool failure, when the required exit code is available."""
     sh, other = ScriptToolGrant("shell", "run_shell_command"), ScriptToolGrant("counter", "append")
-    cases: list[tuple[str | None, ScriptToolGrant, str, bool, dict[str, object] | None, bool]] = [
-        (None, sh, "failed", False, None, True),
-        ("wf-1", sh, "failed", False, {"exit_code": 2}, True),
-        ("wf-1", sh, "failed", False, None, False),
-        ("wf-1", sh, "failed", False, {"exit_code": True}, False),
-        (None, sh, "failed", True, {"exit_code": 2}, False),
-        ("wf-1", sh, "declined", True, {"exit_code": 2}, False),
-        (None, other, "failed", False, {"exit_code": 2}, False),
+    cases: list[tuple[bool, ScriptToolGrant, str, bool, dict[str, object] | None, bool]] = [
+        (False, sh, "failed", False, None, True),
+        (True, sh, "failed", False, {"exit_code": 2}, True),
+        (True, sh, "failed", False, None, False),
+        (True, sh, "failed", False, {"exit_code": True}, False),
+        (False, sh, "failed", True, {"exit_code": 2}, False),
+        (True, sh, "declined", True, {"exit_code": 2}, False),
+        (False, other, "failed", False, {"exit_code": 2}, False),
     ]
-    for wf, grant, status, counts, meta, expected in cases:
-        run = ScriptRunRecord("r", "a", "@u:t", "!r:t", "d", (grant,), "h", workflow_run_id=wf)
+    for structured, grant, status, counts, meta, expected in cases:
         call = ScriptCallRecord("r", "c", grant, "d", ScriptCallState.PENDING, "2026-01-01T00:00:00Z")
         ref = "plugin_hook" if status == "declined" else None
         out = ToolOutcome(content="e", is_error=True, counts_as_tool_failure=counts, refused_by=ref)
-        assert _shell_exit_completes(run, call, CallResult(status, out), meta) is expected  # type: ignore[arg-type]
+        assert _shell_exit_completes(call, CallResult(status, out), meta, structured=structured) is expected  # type: ignore[arg-type]
 
 
 @pytest.mark.asyncio

@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 
-from mindroom.config.external_trigger_policy import EVENT_SOURCE_ID_PATTERN
+from mindroom.config.triggers import EVENT_SOURCE_ID_PATTERN
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
@@ -343,7 +343,7 @@ class EventSourceRegistry:
                 raise ValueError(msg)
 
         with self._lock:
-            if source_id in self._config_provider().external_trigger_policy.event_sources:
+            if source_id in self._config_provider().triggers.event_sources:
                 msg = f"Event source {source_id!r} collides with a YAML-configured external event source"
                 raise ValueError(msg)
             existing = self._entries.get(source_id)

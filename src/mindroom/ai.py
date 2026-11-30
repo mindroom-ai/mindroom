@@ -259,7 +259,7 @@ class _AgentAttempt:
     run_input: list[Message]
     run_id: str
     stream_state: _StreamingAttemptState
-    # The metadata its run's record stores: the turn's, with the usage of the attempts the turn spent before it.
+    # The metadata its run's record stores, including prior attempts' usage and workflow attribution when present.
     metadata: dict[str, Any] | None
 
     def partial_snapshot(self) -> TurnPartialSnapshot:
@@ -526,11 +526,14 @@ def _begin_attempt(
         ),
         usage_kind=run_context.turn.usage_kind,
     )
+    metadata = with_prior_usage(run_context.metadata, run.prior_usage)
+    if (workflow_run_id := run_context.turn.workflow_run_id) is not None:
+        metadata = {**(metadata or {}), "workflow_run_id": workflow_run_id}
     attempt = run.attempt = _AgentAttempt(
         run_input=prepared_run.run_input(),
         run_id=continuation.active_run_id or str(uuid4()),
         stream_state=stream_state,
-        metadata=with_prior_usage(run_context.metadata, run.prior_usage),
+        metadata=metadata,
     )
     return storage, attempt
 
@@ -1261,7 +1264,10 @@ async def run_delegated_child_response(
         include_interactive_questions=False,
         tool_function_filter=context.tool_function_filter if context is not None else None,
         delegation_depth=child.depth,
-        supports_native_tool_approval=supports_native_tool_approval and child.agent_mode == "standard",
+        workflow_run_id=child.workflow_run_id,
+        supports_native_tool_approval=(
+            supports_native_tool_approval and child.agent_mode == "standard" and identity.channel != "headless"
+        ),
     )
     sinks = TurnSinks(
         # Delegation recovery records a child's interruption.

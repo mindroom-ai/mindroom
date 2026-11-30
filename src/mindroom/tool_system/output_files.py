@@ -22,8 +22,13 @@ from mindroom.atomic_file import atomic_write_bytes_at
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES, DEFAULT_TOOL_OUTPUT_MAX_BYTES
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import is_git_metadata_path, open_directory_within_root
-from mindroom.tool_system.progress import structured_result_requested
-from mindroom.tool_system.tool_function import ToolOutcome, read_tool_value
+from mindroom.tool_system.progress import note_tool_output_write, structured_result_requested
+from mindroom.tool_system.tool_function import (
+    OUTPUT_PATH_ARGUMENT,
+    ToolOutcome,
+    normalize_output_path_argument,
+    read_tool_value,
+)
 from mindroom.workspaces import resolve_relative_path_within_root_preserving_leaf
 
 if TYPE_CHECKING:
@@ -32,7 +37,6 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-OUTPUT_PATH_ARGUMENT = "mindroom_output_path"
 # Beside a workdir, the path is below the saved outputs, which tools working in the workdir open by absolute path.
 _WORKDIR_OUTPUT_PATH_ARGUMENT_DESCRIPTION = "Optional path under saved tool outputs dir: save full supported output and return a receipt with its absolute path."
 _MAX_BYTES_ENV = "MINDROOM_TOOL_OUTPUT_REDIRECT_MAX_BYTES"
@@ -303,13 +307,6 @@ def _with_optional_output_path(parameters: Mapping[str, Any], *, tools_use_workd
     return finished
 
 
-def normalize_output_path_argument(raw_path: object) -> object | None:
-    """Return the canonical runtime value for the reserved output-path argument."""
-    if isinstance(raw_path, str) and raw_path.strip() == "":
-        return None
-    return raw_path
-
-
 def _path_has_environment_expansion(raw_path: str) -> bool:
     return raw_path.startswith("~") or "$" in raw_path or "%" in raw_path
 
@@ -483,6 +480,7 @@ def _write_atomic(
     *,
     file_mode: int | None = None,
 ) -> str | None:
+    note_tool_output_write()
     try:
         # Open the workspace as spelled so a workspace replaced by a link is refused, not followed.
         with open_directory_within_root(

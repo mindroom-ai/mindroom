@@ -28,6 +28,7 @@ from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
+from mindroom.mid_turn import MidTurnMode
 from mindroom.router.relay import execute_router_relay
 from mindroom.routing_judgment import ResponderSelection
 from mindroom.teams.formation import TeamResolution
@@ -165,7 +166,7 @@ class TestAgentBot(AgentBotTestBase):
             patch(
                 "mindroom.turns.dispatch.execute_router_relay",
                 new_callable=AsyncMock,
-                return_value=False,
+                return_value=None,
             ) as mock_relay,
             patch("mindroom.turn_policy.get_agents_in_thread", return_value=[]),
             patch("mindroom.turn_policy.thread_requires_explicit_agent_targeting", return_value=False),
@@ -189,6 +190,7 @@ class TestAgentBot(AgentBotTestBase):
             media_events=[event],
             handled_turn=None,
             prompt_is_structured=False,
+            mid_turn_mode=MidTurnMode.AUTO,
         )
 
     @pytest.mark.asyncio
@@ -228,7 +230,7 @@ class TestAgentBot(AgentBotTestBase):
             dispatch_started_at=0.0,
         )
 
-        with patch("mindroom.turns.dispatch.execute_router_relay", new=AsyncMock(return_value=False)) as relay:
+        with patch("mindroom.turns.dispatch.execute_router_relay", new=AsyncMock(return_value=None)) as relay:
             await bot._turn_dispatcher._execute_route_plan(prepared, None)
 
         assert relay.await_args.args[2] is image
@@ -335,7 +337,7 @@ class TestAgentBot(AgentBotTestBase):
             patch(
                 "mindroom.turns.dispatch.execute_router_relay",
                 new_callable=AsyncMock,
-                return_value=False,
+                return_value=None,
             ) as mock_relay,
             patch("mindroom.turn_policy.get_agents_in_thread", return_value=[]),
             patch("mindroom.turn_policy.thread_requires_explicit_agent_targeting", return_value=False),
@@ -426,7 +428,7 @@ class TestAgentBot(AgentBotTestBase):
             patch(
                 "mindroom.turns.dispatch.execute_router_relay",
                 new_callable=AsyncMock,
-                return_value=False,
+                return_value=None,
             ) as mock_relay,
             patch("mindroom.turn_policy.classify_responder_candidates_from_cached_room") as mock_get_available,
             patch("mindroom.turn_policy.TurnPolicy.can_reply_to_sender_in_room", return_value=True),
@@ -731,7 +733,7 @@ class TestAgentBot(AgentBotTestBase):
             patch(
                 "mindroom.turns.dispatch.execute_router_relay",
                 new_callable=AsyncMock,
-                return_value=False,
+                return_value=None,
             ) as mock_relay,
             patch("mindroom.turn_policy.get_agents_in_thread", return_value=[]),
             patch("mindroom.turn_policy.thread_requires_explicit_agent_targeting", return_value=False),
@@ -793,7 +795,7 @@ class TestAgentBot(AgentBotTestBase):
             patch(
                 "mindroom.turns.dispatch.execute_router_relay",
                 new_callable=AsyncMock,
-                return_value=False,
+                return_value=None,
             ) as mock_relay,
             patch("mindroom.turn_policy.get_agents_in_thread", return_value=[]),
             patch("mindroom.turn_policy.thread_requires_explicit_agent_targeting", return_value=False),
@@ -910,7 +912,7 @@ class TestAgentBot(AgentBotTestBase):
             patch(
                 "mindroom.turns.dispatch.execute_router_relay",
                 new_callable=AsyncMock,
-                return_value=False,
+                return_value=None,
             ) as mock_relay,
             patch("mindroom.turn_policy.get_agents_in_thread", return_value=[]),
             patch("mindroom.turn_policy.thread_requires_explicit_agent_targeting", return_value=False),

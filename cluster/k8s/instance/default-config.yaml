@@ -3,8 +3,11 @@
 models:
   default:
     provider: openrouter
-    id: google/gemini-4-hydrogen
-    context_window: 1048576
+    id: openai/gpt-6.2-sol
+    context_window: 1050000
+    api: responses
+    extra_kwargs:
+      reasoning_effort: low
   astra:
     provider: openrouter
     id: openai/gpt-6.2-astra
@@ -112,12 +115,15 @@ tool_approval:
     action: require_approval
   - match: matrix_user_write
     action: require_approval
+  - match: publish_report
+    action: require_approval
 defaults:
   tools:
   - scheduler
   markdown: true
   compaction:
     enabled: true
+    threshold_tokens: 200000
 voice:
   enabled: true
   stt:
@@ -174,7 +180,11 @@ personal_agents:
         defer: true
       - name: thread_resolution
         defer: true
+      - name: thread_snooze
+        defer: true
       - name: compact_context
+        defer: true
+      - name: triggers
         defer: true
       - name: callback_manager
         defer: true
@@ -183,6 +193,8 @@ personal_agents:
         overrides:
           enable_show_canvas: true
       - name: usage_stats
+        defer: true
+      - name: report_publishing
         defer: true
       delegate_to:
       - mind

@@ -103,7 +103,9 @@ _WORKING_METHOD_NOTE = (
 _NAMED_WORKERS_NOTE = (
     "Named workers: pass `worker` (short name) for an isolated pod (own processes, ports, `/tmp`; same workspace), "
     "started on first use and reused across calls in this reply (`background_after=0` fans out in parallel; scripts "
-    "can call `mindroom-agent workers run NAME -- COMMAND`). `[worker: NAME, started]` marks MindRoom-recorded "
+    "can call `mindroom-agent workers run NAME -- COMMAND`). "
+    "Cold pod startup counts toward the foreground `background_after` wait "
+    "(`timeout` applies inside the worker after boot). `[worker: NAME, started]` marks MindRoom-recorded "
     "startup, not pod restarts. Removed when reply/jobs end or after several idle minutes—save outputs to workspace "
     "and keep long work in the call itself (not detached). Give each worker its own output dir and git worktree; "
     "pre-install shared deps in workspace (caches start empty). `request_network_access` does not apply to named "

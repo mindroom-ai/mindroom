@@ -66,14 +66,16 @@ Private agents, and agents that can reach a private agent through `delegate_to`,
 MindRoom forms a team without any `teams:` entry when:
 
 1. **Several agents are tagged in one message**, for example `@code @research analyze this`.
-2. **An untagged follow-up in a thread** where several agents were mentioned earlier or several agents have replied.
+2. **An untagged follow-up in a single-person thread** where multiple eligible agents have participated, if the room steward selects a team rather than one responder.
 3. **An untagged message in the main timeline of a DM room** that contains several agents.
 
 Tagging exactly one agent gets a reply from that agent alone.
+Earlier mentions alone do not count as participation, and the steward can choose to continue the last ad hoc team without adding other participants.
 Threads where two or more people have posted never form a team from earlier thread context; tag the agents again in the current message (see [Multi-Human Thread Protection](threads.md#multi-human-thread-protection)).
 
 If any tagged agent cannot take part, for example because it is not in the room or not available to you, MindRoom replies with the reason instead of forming a partial team, such as `Team request includes agent 'code' that is not available to you in this room.`
-For teams formed from thread context or a DM room, unavailable agents are left out, and if only one remains it answers alone.
+For untagged messages in a thread or a DM room, unavailable agents are left out, and if only one eligible participant remains it answers alone.
 
-The `default` model picks the mode for each ad hoc team from the request: `coordinate` when the agents have different subtasks, `collaborate` for opinions or brainstorming, and `collaborate` when the choice fails.
+The configured router judgment, or `router.model` if no judgment is configured, tries to pick `coordinate` for distinct subtasks and `collaborate` for shared work or multiple perspectives.
+If it cannot decide, explicit tags fall back to `coordinate`, while steward-selected thread teams and DM teams fall back to `collaborate`.
 Ad hoc teams take their history and compaction settings from `defaults`; see [Team History and Compaction](history.md#team-history-and-compaction).

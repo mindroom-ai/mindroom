@@ -855,28 +855,64 @@ def test_desktop_exposes_folder_actions_and_separate_run_desktop_shell_tool() ->
     assert (control_fn.offer_background_after, control_fn.offer_output_path) == (False, False)
     assert read_fn.parameters["required"] == ["action"]
     assert control_fn.parameters["required"] == ["action", "app"]
-    assert len(properties) == 8
-    assert len(control_properties) == 21
+    assert (len(properties), len(control_properties)) == (18, 22)
+    assert "wait_for" in properties["action"]["enum"]
+    assert (
+        properties["text"]["type"],
+        properties["role"]["type"],
+        properties["state"]["enum"],
+        properties["timeout_ms"]["minimum"],
+        properties["timeout_ms"]["maximum"],
+    ) == ("string", "string", ["present", "absent"], 1, 10000)
+    assert (properties["window_id"]["type"], properties["window_id"]["minimum"]) == ("integer", 1)
+    assert (properties["full_state"]["type"], properties["full_state"]["default"]) == ("boolean", False)
+    assert "batch" in control_properties["action"]["enum"]
+    steps_schema = control_properties["steps"]
+    assert (
+        steps_schema["type"],
+        steps_schema["minItems"],
+        steps_schema["maxItems"],
+        steps_schema["items"]["additionalProperties"],
+    ) == ("array", 1, 10, False)
+    assert {"interactive_only", "query", "root_ref", "include_bounds"} <= set(properties)
+    assert (properties["interactive_only"]["type"], properties["include_bounds"]["type"]) == ("boolean", "boolean")
+    assert (properties["query"]["type"], properties["query"]["maxLength"]) == ("string", 256)
+    assert (properties["root_ref"]["type"], properties["root_ref"]["maxLength"]) == ("string", 256)
     assert properties["observation"]["enum"] == ["tree", "screenshot", "both"]
     assert control_properties["observation"]["enum"] == ["none", "tree", "screenshot", "both"]
     assert "default" not in control_properties["observation"]
-    assert control_properties["settle_ms"]["type"] == "integer"
-    assert (control_properties["settle_ms"]["minimum"], control_properties["settle_ms"]["maximum"]) == (0, 2000)
+    assert (
+        control_properties["settle_ms"]["type"],
+        control_properties["settle_ms"]["minimum"],
+        control_properties["settle_ms"]["maximum"],
+    ) == ("integer", 0, 2000)
     assert "default" not in control_properties["settle_ms"]
     assert {"list_folders", "list_directory", "read_file"} <= set(properties["action"]["enum"])
     assert not ({"run_shell", "check_shell", "kill_shell"} & set(properties["action"]["enum"]))
     assert not ({"command", "cwd", "timeout_seconds", "handle", "force"} & set(properties))
-    assert properties["root_id"]["type"] == "string"
-    assert properties["path"]["maxLength"] == 4096
+    assert (properties["root_id"]["type"], properties["path"]["maxLength"]) == ("string", 4096)
     assert (properties["offset"]["type"], properties["offset"]["minimum"]) == ("integer", 0)
     assert "read_file" in properties["offset"]["description"]
     assert "check_shell" not in properties["offset"]["description"]
     read_desc = read_fn.description or ""
     control_desc = control_fn.description or ""
-    assert "run_desktop_shell" in control_desc
+    for phrase in (
+        "run_desktop_shell",
+        "action='batch'",
+        "Coordinate steps",
+        "Never issue multiple desktop_control calls in parallel",
+        "base_state_id",
+    ):
+        assert phrase in control_desc
     assert "check_shell" not in read_desc
     assert "kill_shell" not in read_desc
-    assert "gui_mode (observe_only/control) covers app control only" in read_desc
+    for phrase in (
+        "gui_mode (observe_only/control) covers app control only",
+        "[x, y, w, h]",
+        "base_state_id",
+        "full_state=true",
+    ):
+        assert phrase in read_desc
 
     shell_fn = toolkit_offers(DesktopTools(), "run_desktop_shell")
     shell_schema = shell_fn.parameters
@@ -1903,7 +1939,7 @@ async def test_observation_none_settle_ms_validation_wire_omission_and_legacy_co
     assert (short_payload["status"], "shorter than the request timeout" in short_payload["message"]) == ("error", True)
     request.assert_not_awaited()
 
-    none_res = await click(observation="none", settle_ms=0)
+    none_res = await click(observation="none")
     assert (json.loads(none_res.content)["status"], bool(none_res.images)) == ("ok", False)
     assert request.await_args_list[0].args[1].parameters == {
         "app": "com.example.Editor",
@@ -1915,12 +1951,12 @@ async def test_observation_none_settle_ms_validation_wire_omission_and_legacy_co
     }
 
     assert json.loads((await click(observation="tree", settle_ms=0)).content)["status"] == "ok"
-    assert "settle_ms" not in request.await_args_list[1].args[1].parameters
+    assert request.await_args_list[1].args[1].parameters["settle_ms"] == 0
 
     assert json.loads((await click(observation="tree", settle_ms=500)).content)["status"] == "ok"
     assert request.await_args_list[2].args[1].parameters["settle_ms"] == 500
 
-    for idx_count, kwargs in ((4, {"observation": "none"}), (5, {"settle_ms": 500})):
+    for idx_count, kwargs in ((4, {"observation": "none"}), (5, {"settle_ms": 0})):
         legacy = json.loads((await click(**kwargs)).content)
         assert legacy["status"] == "error"
         assert "older version" in legacy["message"]
@@ -1929,3 +1965,734 @@ async def test_observation_none_settle_ms_validation_wire_omission_and_legacy_co
 
     assert json.loads((await click(observation="both")).content)["status"] == "partial"
     assert json.loads((await click(observation="none")).content)["status"] == "partial"
+
+
+@pytest.mark.asyncio
+async def test_desktop_read_wait_for_validation_encoding_results_and_partial_degradation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """wait_for validates condition/timeout locally, encodes parameters cleanly, and handles matched/timeout/partial replies."""
+    matched_both = {
+        "action": "wait_for",
+        "matched": True,
+        "elapsed_ms": 120,
+        "observation": {"mode": "both"},
+        "state": {
+            "state_id": "s-match",
+            "elements": [{"index": 0, "role": "AXButton", "name": "Confirm", "ref": "r0"}],
+        },
+    }
+    timeout_tree = {
+        "action": "wait_for",
+        "matched": False,
+        "elapsed_ms": 3000,
+        "observation": {"mode": "tree"},
+        "state": {"state_id": "s-timeout", "elements": []},
+    }
+    degraded_warn = {
+        "action": "wait_for",
+        "matched": True,
+        "elapsed_ms": 80,
+        "observation": {"mode": "both"},
+        "follow_up_screenshot": "failed",
+        "warning": "Accessibility state was read, but its app-window screenshot failed.",
+        "state": {"state_id": "s-warn", "elements": []},
+    }
+    request = _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse("r1", "s", True, result=matched_both, screenshot=MEDIA),
+        DesktopResponse("r2", "s", True, result=timeout_tree),
+        DesktopResponse("r3", "s", True, result=degraded_warn),
+    )
+    monkeypatch.setattr(
+        "mindroom.custom_tools.desktop.download_encrypted_screenshot",
+        AsyncMock(return_value=b"jpeg-bytes"),
+    )
+    tool = _configured_tool(monkeypatch)
+
+    # Validation errors never hit the wire.
+    for call in (
+        tool.desktop_read("wait_for", text="Confirm"),
+        tool.desktop_read("wait_for", app="com.example.Editor"),
+        tool.desktop_read("wait_for", app="com.example.Editor", text=""),
+        tool.desktop_read("wait_for", app="com.example.Editor", role=""),
+        tool.desktop_read("wait_for", app="com.example.Editor", text="Confirm", state="hidden"),
+        tool.desktop_read("wait_for", app="com.example.Editor", text="Confirm", timeout_ms=0),
+        tool.desktop_read("wait_for", app="com.example.Editor", text="Confirm", timeout_ms=10_001),
+        tool.desktop_read("wait_for", app="com.example.Editor", text="Confirm", timeout_ms=True),
+        tool.desktop_read("wait_for", app="com.example.Editor", text="Confirm", observation="none"),
+        tool.desktop_read("get_app_state", app="com.example.Editor", text="Confirm"),
+        tool.desktop_read("get_app_state", app="com.example.Editor", role="AXButton"),
+        tool.desktop_read("list_folders", timeout_ms=1000),
+    ):
+        assert json.loads((await call).content)["status"] == "error"
+    request.assert_not_awaited()
+
+    # Matched wait_for with default observation="both" returns image + matched payload.
+    res1 = await tool.desktop_read(
+        "wait_for",
+        app="com.example.Editor",
+        text="Confirm",
+        role="AXButton",
+        state="present",
+        timeout_ms=2500,
+    )
+    payload1 = json.loads(res1.content)
+    assert (payload1["status"], payload1["result"]["matched"], len(res1.images)) == ("ok", True, 1)
+    assert request.await_args_list[0].args[1].parameters == {
+        "app": "com.example.Editor",
+        "text": "Confirm",
+        "role": "AXButton",
+        "state": "present",
+        "timeout_ms": 2500,
+    }
+
+    # Timed-out wait_for with observation="tree" returns ok with matched=False and fresh state.
+    res2 = await tool.desktop_read(
+        "wait_for",
+        app="com.example.Editor",
+        role="AXProgressIndicator",
+        state="absent",
+        observation="tree",
+    )
+    payload2 = json.loads(res2.content)
+    assert (payload2["status"], payload2["result"]["matched"], len(res2.images)) == ("ok", False, 0)
+    assert request.await_args_list[1].args[1].parameters == {
+        "app": "com.example.Editor",
+        "role": "AXProgressIndicator",
+        "state": "absent",
+        "observation": "tree",
+    }
+
+    # Warning without screenshot degrades cleanly to partial.
+    res3 = await tool.desktop_read("wait_for", app="com.example.Editor", text="Confirm")
+    payload3 = json.loads(res3.content)
+    assert (payload3["status"], payload3["result"]["matched"], len(res3.images)) == ("partial", True, 0)
+
+
+@pytest.mark.asyncio
+async def test_desktop_read_window_id_validation_wire_forwarding_and_legacy_compat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """window_id validates locally, forwards on get_app_state/screenshot, omits when absent, and translates legacy errors."""
+    ok_tree = {
+        "action": "get_app_state",
+        "observation": {"mode": "tree"},
+        "state": {"state_id": "s1", "window_id": 202, "elements": []},
+    }
+    request = _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse("r1", "s", True, result=ok_tree),
+        DesktopResponse("r2", "s", True, result=ok_tree),
+        DesktopResponse("r3", "s", False, error="Unexpected desktop parameters: window_id."),
+    )
+    tool = _configured_tool(monkeypatch)
+
+    for call in (
+        tool.desktop_read("get_app_state", app="com.example.Editor", window_id=0),
+        tool.desktop_read("get_app_state", app="com.example.Editor", window_id=-1),
+        tool.desktop_read("screenshot", app="com.example.Editor", window_id=True),
+        tool.desktop_read("status", window_id=202),
+        tool.desktop_read("list_apps", window_id=202),
+        tool.desktop_read("list_folders", window_id=202),
+    ):
+        assert json.loads((await call).content)["status"] == "error"
+    request.assert_not_awaited()
+
+    pinned = await tool.desktop_read("get_app_state", app="com.example.Editor", window_id=202, observation="tree")
+    assert json.loads(pinned.content)["status"] == "ok"
+    assert request.await_args_list[0].args[1].parameters == {
+        "app": "com.example.Editor",
+        "window_id": 202,
+        "observation": "tree",
+    }
+
+    unpinned = await tool.desktop_read("get_app_state", app="com.example.Editor", observation="tree")
+    assert json.loads(unpinned.content)["status"] == "ok"
+    assert "window_id" not in request.await_args_list[1].args[1].parameters
+
+    legacy = json.loads(
+        (await tool.desktop_read("get_app_state", app="com.example.Editor", window_id=202, observation="tree")).content,
+    )
+    assert legacy["status"] == "error"
+    assert "older version" in legacy["message"]
+    assert "window_id" in legacy["message"]
+
+
+@pytest.mark.asyncio
+async def test_desktop_read_get_app_state_filter_and_bounds_parameters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """desktop_read forwards get_app_state filter/bounds options and rejects invalid or misplaced combinations."""
+    ok_state = {
+        "action": "get_app_state",
+        "observation": {"mode": "tree"},
+        "state": {"state_id": "s1", "elements": [], "truncated": False, "stability": "stable"},
+    }
+    request = _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse("r1", "s", True, result=ok_state),
+        DesktopResponse("r2", "s", True, result=ok_state),
+    )
+    tool = _configured_tool(monkeypatch)
+
+    # Invalid/misplaced combinations fail locally without sending a command.
+    for call in (
+        tool.desktop_read("screenshot", app="com.example.Editor", interactive_only=True),
+        tool.desktop_read("list_apps", query="Save"),
+        tool.desktop_read("list_folders", root_ref="a1b2c3d4"),
+        tool.desktop_read("get_app_state", app="com.example.Editor", observation="screenshot", interactive_only=True),
+        tool.desktop_read("get_app_state", app="com.example.Editor", observation="screenshot", include_bounds=True),
+        tool.desktop_read("get_app_state", app="com.example.Editor", query="   "),
+        tool.desktop_read("get_app_state", app="com.example.Editor", root_ref=""),
+        tool.desktop_read("get_app_state", app="com.example.Editor", interactive_only="yes"),  # type: ignore[arg-type]
+        tool.desktop_read("get_app_state", app="com.example.Editor", include_bounds=1),  # type: ignore[arg-type]
+    ):
+        assert json.loads((await call).content)["status"] == "error"
+    request.assert_not_awaited()
+
+    # Default get_app_state omits default boolean filter flags on the wire.
+    default_res = await tool.desktop_read("get_app_state", app="com.example.Editor", observation="tree")
+    assert json.loads(default_res.content)["status"] == "ok"
+    assert request.await_args_list[0].args[1].parameters == {"app": "com.example.Editor", "observation": "tree"}
+
+    # Explicit filter/bounds options are forwarded cleanly.
+    filtered_res = await tool.desktop_read(
+        "get_app_state",
+        app="com.example.Editor",
+        observation="tree",
+        interactive_only=True,
+        query="Save",
+        root_ref="a1b2c3d4",
+        include_bounds=True,
+    )
+    assert json.loads(filtered_res.content)["status"] == "ok"
+    assert request.await_args_list[1].args[1].parameters == {
+        "app": "com.example.Editor",
+        "interactive_only": True,
+        "query": "Save",
+        "root_ref": "a1b2c3d4",
+        "include_bounds": True,
+        "observation": "tree",
+    }
+
+
+@pytest.mark.asyncio
+async def test_get_app_state_threads_full_state_and_rejects_other_actions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """full_state=True forwards on get_app_state, omits by default, and fails before delivery elsewhere."""
+    responses = iter(
+        [
+            DesktopResponse(
+                "r1",
+                "s",
+                True,
+                result={"observation": {"mode": "tree"}, "state": {"state_id": "s1", "elements": []}},
+            ),
+            DesktopResponse(
+                "r2",
+                "s",
+                True,
+                result={"observation": {"mode": "tree"}, "state": {"state_id": "s2", "elements": []}},
+            ),
+        ],
+    )
+    request = AsyncMock(side_effect=lambda *_args, **_kwargs: next(responses))
+    monkeypatch.setattr(
+        "mindroom.custom_tools.desktop.get_tool_runtime_context",
+        lambda: SimpleNamespace(requester_id="@alice:example.org", agent_name="computer", client=object()),
+    )
+    monkeypatch.setattr(
+        "mindroom.custom_tools.desktop.desktop_response_router",
+        lambda _client: SimpleNamespace(request=request),
+    )
+    tool = _configured_tool(monkeypatch)
+
+    default_res = await tool.desktop_read("get_app_state", app="com.example.Editor", observation="tree")
+    assert json.loads(default_res.content)["status"] == "ok"
+    assert request.await_args_list[0].args[1].parameters == {"app": "com.example.Editor", "observation": "tree"}
+
+    full_res = await tool.desktop_read("get_app_state", app="com.example.Editor", observation="tree", full_state=True)
+    assert json.loads(full_res.content)["status"] == "ok"
+    assert request.await_args_list[1].args[1].parameters == {
+        "app": "com.example.Editor",
+        "observation": "tree",
+        "full_state": True,
+    }
+
+    for action, kwargs in (
+        ("screenshot", {"app": "com.example.Editor", "full_state": True}),
+        ("list_apps", {"full_state": True}),
+        ("read_file", {"root_id": "r", "path": "a.txt", "full_state": True}),
+        ("get_app_state", {"app": "com.example.Editor", "full_state": "yes"}),
+    ):
+        err = await tool.desktop_read(action, **kwargs)  # type: ignore[arg-type]
+        assert json.loads(err.content)["status"] == "error"
+    assert request.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_screenshot_failure_preserves_state_id_for_empty_no_change_delta_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Screenshot decryption failure keeps state_id on an empty no-change diff, but strips it on an empty tree."""
+    context = SimpleNamespace(
+        session_id="session-1",
+        requester_id="@alice:example.org",
+        agent_name="computer",
+        client=object(),
+    )
+    no_change_diff = {
+        "state_id": "state-diff",
+        "elements": [],
+        "diff": {"base_state_id": "state-1", "added": 0, "changed": 0, "removed": 0, "unchanged": 4},
+        "removed": [],
+        "truncated": False,
+        "stability": "stable",
+    }
+    truly_empty = {
+        "state_id": "state-empty",
+        "elements": [],
+        "truncated": False,
+        "stability": "stable",
+    }
+    responses = iter(
+        [
+            DesktopResponse(
+                "r1",
+                "session-1",
+                True,
+                result={"observation": {"mode": "both"}, "state": no_change_diff},
+                screenshot=MEDIA,
+            ),
+            DesktopResponse(
+                "r2",
+                "session-1",
+                True,
+                result={"observation": {"mode": "both"}, "state": truly_empty},
+                screenshot=MEDIA,
+            ),
+        ],
+    )
+    monkeypatch.setattr("mindroom.custom_tools.desktop.get_tool_runtime_context", lambda: context)
+    monkeypatch.setattr(
+        "mindroom.custom_tools.desktop.desktop_response_router",
+        lambda _client: SimpleNamespace(request=AsyncMock(side_effect=lambda *_args, **_kwargs: next(responses))),
+    )
+    monkeypatch.setattr(
+        "mindroom.custom_tools.desktop.download_encrypted_screenshot",
+        AsyncMock(side_effect=DesktopMediaError("Decryption failed.")),
+    )
+    tool = _configured_tool(monkeypatch)
+
+    diff_payload = json.loads((await tool.desktop_read("get_app_state", app="com.example.Editor")).content)
+    assert diff_payload["status"] == "partial"
+    assert diff_payload["result"]["state"]["state_id"] == "state-diff"
+
+    empty_payload = json.loads((await tool.desktop_read("get_app_state", app="com.example.Editor")).content)
+    assert empty_payload["status"] == "partial"
+    assert "state_id" not in empty_payload["result"]["state"]
+
+
+@pytest.mark.asyncio
+async def test_desktop_read_combines_window_id_with_full_state_and_filters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """window_id forwards alongside full_state and filter options on get_app_state."""
+    ok_tree = {
+        "action": "get_app_state",
+        "observation": {"mode": "tree"},
+        "state": {"state_id": "s1", "window_id": 202, "elements": []},
+    }
+    request = _route_desktop_requests(monkeypatch, DesktopResponse("r1", "s", True, result=ok_tree))
+    tool = _configured_tool(monkeypatch)
+
+    result = await tool.desktop_read(
+        "get_app_state",
+        app="com.example.Editor",
+        window_id=202,
+        observation="tree",
+        full_state=True,
+        interactive_only=True,
+        query="Save",
+        include_bounds=True,
+    )
+    assert json.loads(result.content)["status"] == "ok"
+    assert request.await_args_list[0].args[1].parameters == {
+        "app": "com.example.Editor",
+        "window_id": 202,
+        "full_state": True,
+        "interactive_only": True,
+        "query": "Save",
+        "include_bounds": True,
+        "observation": "tree",
+    }
+
+
+@pytest.mark.asyncio
+async def test_batch_and_element_targeted_keypress_validation_and_wire_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch mutual exclusion, wait/settle budgets, and element-targeted keypress validate locally before delivery."""
+    ok_tree = {
+        "action": "batch",
+        "action_completed": True,
+        "completed_steps": 3,
+        "total_steps": 3,
+        "observation": {"mode": "tree"},
+        "state": {"state_id": "s2", "elements": []},
+    }
+    ok_keypress = {
+        "action": "keypress",
+        "action_completed": True,
+        "observation": {"mode": "tree"},
+        "state": {"state_id": "s3", "elements": []},
+    }
+    ok_none = {
+        "action": "batch",
+        "action_completed": True,
+        "completed_steps": 1,
+        "total_steps": 1,
+        "observation": {"mode": "none"},
+    }
+    request = _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse("r1", "s", True, result=ok_keypress),
+        DesktopResponse("r2", "s", True, result=ok_tree),
+        DesktopResponse("r3", "s", True, result=ok_none),
+    )
+    tool = _configured_tool(monkeypatch)
+
+    # Mutual exclusion & local validation errors fail before Matrix delivery.
+    for call in (
+        tool.desktop_control(
+            "click",
+            app="com.example.Editor",
+            state_id="s1",
+            x=10,
+            y=10,
+            steps=[{"action": "wait", "ms": 10}],
+        ),
+        tool.desktop_control(
+            "batch",
+            app="com.example.Editor",
+            state_id="s1",
+            x=10,
+            steps=[{"action": "wait", "ms": 10}],
+        ),
+        tool.desktop_control(
+            "batch",
+            app="com.example.Editor",
+            state_id="s1",
+            value="hi",
+            steps=[{"action": "wait", "ms": 10}],
+        ),
+        tool.desktop_control(
+            "batch",
+            app="com.example.Editor",
+            state_id="s1",
+            element_ref="ref0",
+            steps=[{"action": "wait", "ms": 10}],
+        ),
+        tool.desktop_control(
+            "batch",
+            app="com.example.Editor",
+            state_id="s1",
+            button="right",
+            steps=[{"action": "wait", "ms": 10}],
+        ),
+        tool.desktop_control("batch", app="com.example.Editor", state_id="s1", steps=[]),
+        tool.desktop_control("batch", app="com.example.Editor", steps=[{"action": "wait", "ms": 100}]),
+        tool.desktop_control(
+            "batch",
+            app="com.example.Editor",
+            steps=[{"action": "click_element", "element_index": 0}],
+        ),
+        tool.desktop_control(
+            "batch",
+            app="com.example.Editor",
+            state_id="s1",
+            steps=[{"action": "wait", "ms": 2_000}],
+            settle_ms=1_500,
+        ),
+        tool.desktop_control(
+            "keypress",
+            app="com.example.Editor",
+            state_id="s1",
+            keys=["return"],
+            element_index=-1,
+        ),
+    ):
+        assert json.loads((await call).content)["status"] == "error"
+
+    short = DesktopTools(
+        timeout_seconds=1.5,
+        credentials_manager=MagicMock(spec=CredentialsManager),
+        worker_target=_desktop_target(),
+    )
+    short_res = json.loads(
+        (
+            await short.desktop_control(
+                "batch",
+                app="com.example.Editor",
+                state_id="s1",
+                steps=[{"action": "drag", "start_x": 0, "start_y": 0, "end_x": 10, "end_y": 10, "duration_ms": 1_000}],
+                settle_ms=600,
+            )
+        ).content,
+    )
+    assert (short_res["status"], "shorter than the request timeout" in short_res["message"]) == ("error", True)
+    request.assert_not_awaited()
+
+    # Valid element-targeted keypress sends element_ref on the wire.
+    kp_res = await tool.desktop_control(
+        "keypress",
+        app="com.example.Editor",
+        state_id="s1",
+        element_ref="ref-field",
+        keys=["Return"],
+        observation="tree",
+    )
+    assert json.loads(kp_res.content)["status"] == "ok"
+    assert request.await_args_list[0].args[1].parameters == {
+        "app": "com.example.Editor",
+        "state_id": "s1",
+        "element_ref": "ref-field",
+        "keys": ["return"],
+        "observation": "tree",
+    }
+
+    # Valid batch normalizes steps and transmits settle_ms/observation.
+    batch_res = await tool.desktop_control(
+        "batch",
+        app="com.example.Editor",
+        state_id="s1",
+        steps=[
+            {"action": "set_value", "element_ref": "ref-field", "value": "hello"},
+            {"action": "wait", "ms": 200},
+            {"action": "keypress", "element_ref": "ref-field", "keys": ["Return"]},
+        ],
+        observation="tree",
+        settle_ms=300,
+    )
+    assert json.loads(batch_res.content)["status"] == "ok"
+    assert request.await_args_list[1].args[1].parameters == {
+        "app": "com.example.Editor",
+        "state_id": "s1",
+        "steps": [
+            {"action": "set_value", "element_ref": "ref-field", "value": "hello"},
+            {"action": "wait", "ms": 200},
+            {"action": "keypress", "element_ref": "ref-field", "keys": ["return"]},
+        ],
+        "observation": "tree",
+        "settle_ms": 300,
+    }
+
+    # Valid batch with per-step state_id (no top-level state_id) and observation="none".
+    per_step_res = await tool.desktop_control(
+        "batch",
+        app="com.example.Editor",
+        steps=[{"action": "click_element", "state_id": "s1", "element_index": 0}],
+        observation="none",
+    )
+    assert (json.loads(per_step_res.content)["status"], bool(per_step_res.images)) == ("ok", False)
+    assert request.await_args_list[2].args[1].parameters == {
+        "app": "com.example.Editor",
+        "steps": [{"action": "click_element", "state_id": "s1", "element_index": 0}],
+        "observation": "none",
+    }
+
+
+@pytest.mark.asyncio
+async def test_batch_partial_outcome_maps_screenshot_and_state_to_partial_tool_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Partial batch responses always return status='partial' and attach the decrypted follow-up screenshot when present."""
+    partial_body = {
+        "action": "batch",
+        "action_completed": False,
+        "action_outcome": "partial",
+        "completed_steps": 1,
+        "total_steps": 2,
+        "failed_step": {"index": 1, "action": "click", "error": "Accessibility state changed."},
+        "warning": "Desktop batch completed 1 of 2 steps before step 1 (click) failed.",
+        "observation": {"mode": "both"},
+        "state": {"state_id": "fresh-2", "elements": [], "truncated": False, "stability": "stable"},
+    }
+    screenshot = EncryptedDesktopMedia(
+        url="mxc://example.org/shot",
+        key="k",
+        iv="iv",
+        sha256="hash",
+        mime_type="image/jpeg",
+        size=12,
+    )
+    _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse("r1", "s", True, result=partial_body, screenshot=screenshot),
+        DesktopResponse("r2", "s", True, result={**partial_body, "observation": {"mode": "tree"}}),
+        DesktopResponse("r3", "s", True, result=partial_body, screenshot=screenshot),
+    )
+    downloads = [b"jpeg-bytes", DesktopMediaError("bad key")]
+
+    async def fake_download(*_args: object, **_kwargs: object) -> bytes:
+        outcome = downloads.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr("mindroom.custom_tools.desktop.download_encrypted_screenshot", fake_download)
+    tool = _configured_tool(monkeypatch)
+    steps = [{"action": "click_element", "element_index": 0}, {"action": "click", "x": 10, "y": 10}]
+
+    # 1. Partial batch with screenshot -> status="partial" + image attached + fresh state preserved.
+    with_shot = await tool.desktop_control("batch", app="com.example.Editor", state_id="s1", steps=steps)
+    payload1 = json.loads(with_shot.content)
+    assert payload1["status"] == "partial"
+    assert payload1["result"]["completed_steps"] == 1
+    assert payload1["result"]["state"]["state_id"] == "fresh-2"
+    assert len(with_shot.images) == 1
+    assert (with_shot.images[0].content, with_shot.images[0].mime_type) == (b"jpeg-bytes", "image/jpeg")
+
+    # 2. Partial batch without screenshot (tree mode) -> status="partial" without erroring on missing screenshot.
+    tree_only = await tool.desktop_control(
+        "batch",
+        app="com.example.Editor",
+        state_id="s1",
+        steps=steps,
+        observation="tree",
+    )
+    payload2 = json.loads(tree_only.content)
+    assert (payload2["status"], bool(tree_only.images)) == ("partial", False)
+    assert payload2["result"]["failed_step"]["index"] == 1
+
+    # 3. Partial batch when screenshot decryption fails -> status="partial" without claiming full completion.
+    dec_fail = await tool.desktop_control("batch", app="com.example.Editor", state_id="s1", steps=steps)
+    payload3 = json.loads(dec_fail.content)
+    assert (payload3["status"], bool(dec_fail.images)) == ("partial", False)
+    assert "1 of 2 steps" in payload3["message"]
+    assert "The desktop action completed," not in payload3["message"]
+
+
+@pytest.mark.asyncio
+async def test_desktop_tool_wait_for_window_id_diff_filter_guards_and_batch_settle_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """wait_for forwards window_id, rejects get_app_state-only filters, degrades on decrypt error; batch forwards settle_ms=0."""
+    matched_tree = {
+        "action": "wait_for",
+        "matched": True,
+        "elapsed_ms": 90,
+        "observation": {"mode": "tree"},
+        "state": {"state_id": "s-wait", "window_id": 202, "elements": []},
+    }
+    matched_both = {
+        "action": "wait_for",
+        "matched": True,
+        "elapsed_ms": 90,
+        "observation": {"mode": "both"},
+        "state": {"state_id": "s-wait-2", "window_id": 202, "elements": []},
+    }
+    batch_ok = {
+        "action": "batch",
+        "action_completed": True,
+        "completed_steps": 1,
+        "total_steps": 1,
+        "observation": {"mode": "tree"},
+        "state": {"state_id": "s-batch", "elements": []},
+    }
+    request = _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse("r1", "s", True, result=matched_tree),
+        DesktopResponse("r2", "s", False, error="Unexpected desktop parameters: window_id."),
+        DesktopResponse("r3", "s", True, result=matched_both, screenshot=MEDIA),
+        DesktopResponse("r4", "s", True, result=batch_ok),
+        DesktopResponse("r5", "s", True, result=batch_ok),
+    )
+    monkeypatch.setattr(
+        "mindroom.custom_tools.desktop.download_encrypted_screenshot",
+        AsyncMock(side_effect=DesktopMediaError("bad key")),
+    )
+    tool = _configured_tool(monkeypatch)
+
+    for invalid_call in (
+        tool.desktop_read("wait_for", app="com.example.Editor", text="Ready", window_id=0),
+        tool.desktop_read("wait_for", app="com.example.Editor", text="Ready", full_state=True),
+        tool.desktop_read("wait_for", app="com.example.Editor", text="Ready", interactive_only=True),
+        tool.desktop_read("wait_for", app="com.example.Editor", text="Ready", query="x"),
+        tool.desktop_read("wait_for", app="com.example.Editor", text="Ready", include_bounds=True),
+    ):
+        assert json.loads((await invalid_call).content)["status"] == "error"
+    request.assert_not_awaited()
+
+    res_pinned = await tool.desktop_read(
+        "wait_for",
+        app="com.example.Editor",
+        window_id=202,
+        role="AXSheet",
+        timeout_ms=2500,
+        observation="tree",
+    )
+    assert json.loads(res_pinned.content)["status"] == "ok"
+    assert request.await_args_list[0].args[1].parameters == {
+        "app": "com.example.Editor",
+        "window_id": 202,
+        "role": "AXSheet",
+        "timeout_ms": 2500,
+        "observation": "tree",
+    }
+
+    legacy = json.loads(
+        (
+            await tool.desktop_read(
+                "wait_for",
+                app="com.example.Editor",
+                window_id=202,
+                text="Ready",
+                observation="tree",
+            )
+        ).content,
+    )
+    assert (legacy["status"], "older version" in legacy["message"], "window_id" in legacy["message"]) == (
+        "error",
+        True,
+        True,
+    )
+
+    decrypt_fail = await tool.desktop_read("wait_for", app="com.example.Editor", window_id=202, text="Ready")
+    decrypt_payload = json.loads(decrypt_fail.content)
+    assert (decrypt_payload["status"], bool(decrypt_fail.images)) == ("partial", False)
+    assert "could not be decrypted" in decrypt_payload["message"]
+
+    steps = [{"action": "click_element", "element_ref": "r0"}]
+    assert (
+        json.loads(
+            (
+                await tool.desktop_control(
+                    "batch",
+                    app="com.example.Editor",
+                    state_id="s1",
+                    steps=steps,
+                    observation="tree",
+                    settle_ms=0,
+                )
+            ).content,
+        )["status"]
+        == "ok"
+    )
+    assert request.await_args_list[3].args[1].parameters["settle_ms"] == 0
+
+    assert (
+        json.loads(
+            (
+                await tool.desktop_control(
+                    "batch",
+                    app="com.example.Editor",
+                    state_id="s1",
+                    steps=steps,
+                    observation="tree",
+                )
+            ).content,
+        )["status"]
+        == "ok"
+    )
+    assert "settle_ms" not in request.await_args_list[4].args[1].parameters

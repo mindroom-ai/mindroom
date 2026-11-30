@@ -33,7 +33,7 @@ from mindroom.config.models import ToolConfigEntry
 from mindroom.llm.events import TextDelta, ToolCompleted
 from mindroom.llm.media import File
 from mindroom.runtime_state import get_api_server_address
-from mindroom.script_runs.launch_contract import RUN_ID_ENV
+from mindroom.script_runs.launch_contract import ENTRY_ENV, RUN_ID_ENV
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
@@ -421,7 +421,7 @@ async def test_unavailable_raw_result_retains_registered_attachments(
         )
 
     async with _live_bridge(tmp_path, running_api, _toolkit("data", export_report)) as (owner, client):
-        owner.catalog.runtime_context = replace(owner.catalog.runtime_context, storage_path=tmp_path / "storage")
+        owner.catalog.authority = replace(owner.catalog.runtime_context, storage_path=tmp_path / "storage")
         async with owner._window("first"):
             route = await _submit(client, "export_report", window="first")
             receipt = await _receipt(client, route, window="first")
@@ -582,6 +582,7 @@ def test_inline_and_durable_sdk_capabilities(monkeypatch: pytest.MonkeyPatch) ->
         with pytest.raises(workflow.WorkflowError, match="only available inside durable workflows"):
             durable_call()
     monkeypatch.setenv(RUN_ID_ENV, "durable-wins")
+    monkeypatch.setenv(ENTRY_ENV, "workflow")
     with pytest.raises(workflow.WorkflowError, match="inside main"):
         workflow.tool("calculator", "calculate")
     for discover in discovery:

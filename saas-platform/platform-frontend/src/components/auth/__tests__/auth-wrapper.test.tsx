@@ -1,4 +1,5 @@
 import { render, screen, waitFor, within } from '@testing-library/react'
+import { Auth as AuthUI } from '@supabase/auth-ui-react'
 import { AuthWrapper } from '../auth-wrapper'
 import { createClient } from '@/lib/supabase/client'
 import { useRouter } from 'next/navigation'
@@ -59,6 +60,8 @@ describe('AuthWrapper', () => {
 
     mockSupabaseClient = {
       auth: {
+        getSession: jest.fn().mockResolvedValue({ data: { session: null }, error: null }),
+        getUser: jest.fn().mockResolvedValue({ data: { user: null }, error: null }),
         onAuthStateChange: jest.fn((callback) => {
           // Store the callback for testing
           mockSupabaseClient.auth._authCallback = callback
@@ -75,20 +78,20 @@ describe('AuthWrapper', () => {
   })
 
   describe('Basic Rendering', () => {
-    it('should render Auth component with default props', () => {
+    it('should render Auth component with default props', async () => {
       render(<AuthWrapper />)
 
-      const authUi = screen.getByTestId('auth-ui')
+      const authUi = await screen.findByTestId('auth-ui')
       expect(authUi).toBeInTheDocument()
       expect(screen.getByText('View: sign_in')).toBeInTheDocument()
       expect(screen.getByText('Providers: google, github')).toBeInTheDocument()
       expect(screen.getByText('Theme: ThemeSupa')).toBeInTheDocument()
     })
 
-    it('should render with sign_up view', () => {
+    it('should render with sign_up view', async () => {
       render(<AuthWrapper view="sign_up" />)
 
-      expect(screen.getByText('View: sign_up')).toBeInTheDocument()
+      expect(await screen.findByText('View: sign_up')).toBeInTheDocument()
     })
 
     it('should render an unavailable state when Supabase is not configured', () => {
@@ -153,7 +156,6 @@ describe('AuthWrapper', () => {
     it('should set correct redirect URL with origin', async () => {
       render(<AuthWrapper />)
 
-      // Wait for useEffect to set origin
       await waitFor(() => {
         const redirectText = screen.getByText(/RedirectTo:/)
         expect(redirectText.textContent).toContain('http://localhost:3000/auth/callback')
@@ -179,11 +181,12 @@ describe('AuthWrapper', () => {
   })
 
   describe('Glass Auth Styling', () => {
-    it('should use glass-friendly input colors when dark mode is enabled', () => {
+    it('should use glass-friendly input colors when dark mode is enabled', async () => {
       ;(useDarkMode as jest.Mock).mockReturnValue({ isDarkMode: true })
 
       const { Auth } = require('@supabase/auth-ui-react')
       render(<AuthWrapper />)
+      await screen.findByTestId('auth-ui')
 
       const authCall = Auth.mock.calls[0][0]
       expect(authCall.appearance.variables.default.colors.inputBackground).toBe('rgba(8, 10, 22, 0.46)')
@@ -191,11 +194,12 @@ describe('AuthWrapper', () => {
       expect(authCall.appearance.variables.default.colors.inputText).toBe('#f8f5ff')
     })
 
-    it('should keep the same glass input colors when dark mode is disabled', () => {
+    it('should keep the same glass input colors when dark mode is disabled', async () => {
       ;(useDarkMode as jest.Mock).mockReturnValue({ isDarkMode: false })
 
       const { Auth } = require('@supabase/auth-ui-react')
       render(<AuthWrapper />)
+      await screen.findByTestId('auth-ui')
 
       const authCall = Auth.mock.calls[0][0]
       expect(authCall.appearance.variables.default.colors.inputBackground).toBe('rgba(8, 10, 22, 0.46)')
@@ -205,27 +209,102 @@ describe('AuthWrapper', () => {
   })
 
   describe('Authentication State Handling', () => {
-    it('should subscribe to auth state changes on mount', () => {
+    const session = { user: { id: 'user-123' } }
+    const revokedUser = { data: { user: null }, error: new Error('Session revoked') }
+
+    it.each(['sign_in', 'sign_up'] as const)(
+      'should redirect a verified existing session for %s without showing the form',
+      async (view) => {
+        mockSupabaseClient.auth.getSession.mockResolvedValue({ data: { session }, error: null })
+        mockSupabaseClient.auth.getUser.mockResolvedValue({ data: { user: session.user }, error: null })
+
+        render(<AuthWrapper view={view} redirectTo="/dashboard" />)
+
+        await waitFor(() => expect(mockRouter.replace).toHaveBeenCalledWith('http://localhost:3000/dashboard'))
+        expect(screen.getByText('Loading authentication...')).toBeInTheDocument()
+        expect(AuthUI).not.toHaveBeenCalled()
+      }
+    )
+
+    it('should show the form without redirecting when the local session is revoked', async () => {
+      mockSupabaseClient.auth.getSession.mockResolvedValue({ data: { session }, error: null })
+      mockSupabaseClient.auth.getUser.mockResolvedValue(revokedUser)
+
       render(<AuthWrapper />)
+      mockSupabaseClient.auth._authCallback('INITIAL_SESSION', session)
+
+      expect(await screen.findByTestId('auth-ui')).toBeInTheDocument()
+      expect(mockSupabaseClient.auth.getUser).toHaveBeenCalledTimes(1)
+      expect(mockRouter.replace).not.toHaveBeenCalled()
+    })
+
+    it('should not redirect when SIGNED_IN fires during restoration of a revoked session', async () => {
+      const restored = Promise.withResolvers()
+      mockSupabaseClient.auth.getSession.mockReturnValue(restored.promise)
+      mockSupabaseClient.auth.getUser.mockResolvedValue(revokedUser)
+      render(<AuthWrapper />)
+
+      // Supabase can restore the session under its auth lock; the listener must not return a Promise.
+      expect(mockSupabaseClient.auth._authCallback('SIGNED_IN', session)).toBeUndefined()
+      expect(mockRouter.replace).not.toHaveBeenCalled()
+      restored.resolve({ data: { session }, error: null })
+
+      expect(await screen.findByTestId('auth-ui')).toBeInTheDocument()
+      expect(mockRouter.replace).not.toHaveBeenCalled()
+    })
+
+    it('should show the form without verifying a user when there is no local session', async () => {
+      render(<AuthWrapper />)
+
+      expect(await screen.findByTestId('auth-ui')).toBeInTheDocument()
+      expect(mockSupabaseClient.auth.getSession).toHaveBeenCalledTimes(1)
+      expect(mockSupabaseClient.auth.getUser).not.toHaveBeenCalled()
+      expect(mockRouter.replace).not.toHaveBeenCalled()
+    })
+
+    it('should verify and redirect only once when SIGNED_IN overlaps the mount check', async () => {
+      const verification = Promise.withResolvers()
+      mockSupabaseClient.auth.getSession.mockResolvedValue({ data: { session }, error: null })
+      mockSupabaseClient.auth.getUser.mockReturnValue(verification.promise)
+      render(<AuthWrapper />)
+
+      await waitFor(() => expect(mockSupabaseClient.auth.getUser).toHaveBeenCalledTimes(1))
+      mockSupabaseClient.auth._authCallback('SIGNED_IN', session)
+      expect(mockRouter.replace).not.toHaveBeenCalled()
+      verification.resolve({ data: { user: session.user }, error: null })
+
+      await waitFor(() => expect(mockRouter.replace).toHaveBeenCalledWith('http://localhost:3000/auth/callback'))
+      expect(mockSupabaseClient.auth.getUser).toHaveBeenCalledTimes(1)
+      expect(mockRouter.replace).toHaveBeenCalledTimes(1)
+    })
+
+    it('should subscribe to auth state changes on mount', async () => {
+      render(<AuthWrapper />)
+      await screen.findByTestId('auth-ui')
 
       expect(mockSupabaseClient.auth.onAuthStateChange).toHaveBeenCalledWith(
         expect.any(Function)
       )
     })
 
-    it('should redirect on SIGNED_IN event', async () => {
+    it('should verify a new SIGNED_IN after a failed mount verification', async () => {
+      mockSupabaseClient.auth.getSession.mockResolvedValue({ data: { session }, error: null })
+      mockSupabaseClient.auth.getUser
+        .mockResolvedValueOnce(revokedUser)
+        .mockResolvedValueOnce({ data: { user: session.user }, error: null })
       render(<AuthWrapper redirectTo="/dashboard" />)
+      await screen.findByTestId('auth-ui')
 
-      // Simulate sign in
-      await waitFor(() => {
-        mockSupabaseClient.auth._authCallback('SIGNED_IN', { user: { id: 'user-123' } })
-      })
+      mockSupabaseClient.auth._authCallback('SIGNED_IN', session)
 
-      expect(mockRouter.replace).toHaveBeenCalledWith('http://localhost:3000/dashboard')
+      await waitFor(() => expect(mockRouter.replace).toHaveBeenCalledWith('http://localhost:3000/dashboard'))
+      expect(mockSupabaseClient.auth.getUser).toHaveBeenCalledTimes(2)
+      expect(mockRouter.replace).toHaveBeenCalledTimes(1)
     })
 
     it('should not redirect on other auth events', async () => {
       render(<AuthWrapper />)
+      await screen.findByTestId('auth-ui')
 
       // Simulate other events
       mockSupabaseClient.auth._authCallback('SIGNED_OUT', null)
@@ -237,6 +316,7 @@ describe('AuthWrapper', () => {
 
     it('should not redirect if no session on SIGNED_IN', async () => {
       render(<AuthWrapper />)
+      await screen.findByTestId('auth-ui')
 
       // Simulate sign in without session
       mockSupabaseClient.auth._authCallback('SIGNED_IN', null)
@@ -254,48 +334,54 @@ describe('AuthWrapper', () => {
   })
 
   describe('Auth UI Configuration', () => {
-    it('should pass correct providers', () => {
+    it('should pass correct providers', async () => {
       const { Auth } = require('@supabase/auth-ui-react')
       render(<AuthWrapper />)
+      await screen.findByTestId('auth-ui')
 
       const authCall = Auth.mock.calls[0][0]
       expect(authCall.providers).toEqual(['google', 'github'])
     })
 
-    it('should show links only for sign_in view', () => {
+    it('should show links only for sign_in view', async () => {
       const { Auth } = require('@supabase/auth-ui-react')
 
       // Test sign_in view
       render(<AuthWrapper view="sign_in" />)
+      await screen.findByText('View: sign_in')
       let authCall = Auth.mock.calls[0][0]
       expect(authCall.showLinks).toBe(true)
 
       // Clear mocks and test sign_up view
       Auth.mockClear()
       render(<AuthWrapper view="sign_up" />)
+      await screen.findByText('View: sign_up')
       authCall = Auth.mock.calls[0][0]
       expect(authCall.showLinks).toBe(false)
     })
 
-    it('should disable magic link', () => {
+    it('should disable magic link', async () => {
       const { Auth } = require('@supabase/auth-ui-react')
       render(<AuthWrapper />)
+      await screen.findByTestId('auth-ui')
 
       const authCall = Auth.mock.calls[0][0]
       expect(authCall.magicLink).toBe(false)
     })
 
-    it('should allow email/password authentication', () => {
+    it('should allow email/password authentication', async () => {
       const { Auth } = require('@supabase/auth-ui-react')
       render(<AuthWrapper />)
+      await screen.findByTestId('auth-ui')
 
       const authCall = Auth.mock.calls[0][0]
       expect(authCall.onlyThirdPartyProviders).toBe(false)
     })
 
-    it('should apply correct styling classes', () => {
+    it('should apply correct styling classes', async () => {
       const { Auth } = require('@supabase/auth-ui-react')
       render(<AuthWrapper />)
+      await screen.findByTestId('auth-ui')
 
       const authCall = Auth.mock.calls[0][0]
       expect(authCall.appearance.className.button).toContain('font-semibold')
@@ -305,9 +391,10 @@ describe('AuthWrapper', () => {
       expect(authCall.appearance.className.anchor).toContain('text-[#f4b47e]')
     })
 
-    it('should set brand colors', () => {
+    it('should set brand colors', async () => {
       const { Auth } = require('@supabase/auth-ui-react')
       render(<AuthWrapper />)
+      await screen.findByTestId('auth-ui')
 
       const authCall = Auth.mock.calls[0][0]
       expect(authCall.appearance.variables.default.colors.brand).toBe('#f4b47e')
@@ -336,8 +423,9 @@ describe('AuthWrapper', () => {
 
     // Removed test for edge case that will never happen in production
 
-    it('should create new Supabase client instance', () => {
+    it('should create new Supabase client instance', async () => {
       render(<AuthWrapper />)
+      await screen.findByTestId('auth-ui')
 
       expect(createClient).toHaveBeenCalled()
     })

@@ -1,4 +1,4 @@
-"""External trigger policy configuration."""
+"""Configuration for MindRoom triggers."""
 
 from __future__ import annotations
 
@@ -407,8 +407,8 @@ ExternalEventSourceConfig = Annotated[
 ]
 
 
-class ExternalTriggerPolicyConfig(BaseModel):
-    """Global policy for tool-managed external trigger records."""
+class TriggersConfig(BaseModel):
+    """Configure direct signed webhooks, reactive watches, shared event sources, and script checks."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -468,6 +468,10 @@ class ExternalTriggerPolicyConfig(BaseModel):
     min_github_pr_poll_interval_seconds: int = Field(default=60, ge=30, le=3600, description="Min PR poll interval (s)")
     max_github_pr_watches_per_owner: int = Field(default=20, ge=1, le=200, description="Max github_pr watches/owner")
     script_check_enabled: bool = Field(default=True, description="Enable scheduled script_check triggers")
+    script_check_runtime: Literal["auto", "monty", "worker"] = Field(
+        default="auto",
+        description="Runtime for new scheduled script checks",
+    )
     min_script_check_poll_interval_seconds: int = Field(
         default=60,
         ge=30,
@@ -521,7 +525,7 @@ class ExternalTriggerPolicyConfig(BaseModel):
         return self.enabled and self.reactive_enabled
 
     @model_validator(mode="after")
-    def validate_defaults_fit_caps(self) -> ExternalTriggerPolicyConfig:
+    def validate_defaults_fit_caps(self) -> TriggersConfig:
         """Ensure defaults never exceed policy caps."""
         if self.default_replay_window_seconds > self.max_replay_window_seconds:
             msg = "default_replay_window_seconds must not exceed max_replay_window_seconds"

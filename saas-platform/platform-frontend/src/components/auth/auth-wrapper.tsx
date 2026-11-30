@@ -8,7 +8,7 @@ import {
   isSupabaseConfigured,
   type RuntimeConfig,
 } from '@/lib/runtime-config'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 
 interface AuthWrapperProps {
@@ -26,6 +26,14 @@ function readRuntimeConfig(): RuntimeConfig | null {
   } catch {
     return null
   }
+}
+
+function LoadingAuth() {
+  return (
+    <div className="rounded-lg border border-white/16 bg-white/8 px-4 py-3 text-sm text-white/72">
+      Loading authentication...
+    </div>
+  )
 }
 
 function UnavailableAuth({ view }: Pick<AuthWrapperProps, 'view'>) {
@@ -46,31 +54,60 @@ function ConfiguredAuthWrapper({
   redirectTo,
   runtimeConfig,
 }: AuthWrapperProps & { runtimeConfig: RuntimeConfig }) {
-  const [origin, setOrigin] = useState('')
+  const [checkingSession, setCheckingSession] = useState(true)
+  const hasRedirected = useRef(false)
   const router = useRouter()
-
-  useEffect(() => {
-    setOrigin(window.location.origin)
-  }, [])
-
   const supabase = useMemo(() => createClient(runtimeConfig), [runtimeConfig])
+  const { auth } = supabase
+  const computedRedirect = redirectTo?.startsWith('http')
+    ? redirectTo
+    : `${window.location.origin}${redirectTo || '/auth/callback'}`
 
-  const computedRedirect = useMemo(() => {
-    if (redirectTo && redirectTo.startsWith('http')) return redirectTo
-    const target = redirectTo || '/auth/callback'
-    return origin ? `${origin}${target}` : target
-  }, [redirectTo, origin])
-
-  // For password sign-in flows, the Auth UI does not auto-redirect.
-  // Redirect on SIGNED_IN so email/password follows the same callback chain as OAuth.
   useEffect(() => {
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
-      if (event === 'SIGNED_IN' && session) {
-        router.replace(computedRedirect)
-      }
+    let active = true
+    let pendingVerification: Promise<void> | null = null
+    function redirect() {
+      if (!active || hasRedirected.current) return
+      hasRedirected.current = true
+      setCheckingSession(true)
+      router.replace(computedRedirect)
+    }
+
+    function verifyAndRedirect() {
+      if (!active || hasRedirected.current) return
+      return pendingVerification ??= Promise.resolve()
+        .then(() => auth.getUser())
+        .catch(() => null)
+        .then((result) => {
+          if (result && !result.error && result.data.user) redirect()
+        })
+        .finally(() => { pendingVerification = null })
+    }
+
+    // SIGNED_IN can be emitted for a restored local session, not just a new sign-in.
+    // Do not await in the listener: getUser() can need the same auth lock.
+    const { data: { subscription } } = auth.onAuthStateChange((event, session) => {
+      if (event === 'SIGNED_IN' && session) void verifyAndRedirect()
     })
-    return () => subscription.unsubscribe()
-  }, [router, supabase.auth, computedRedirect])
+
+    async function checkInitialSession() {
+      try {
+        const { data: { session }, error } = await auth.getSession()
+        if (!error && session) await verifyAndRedirect()
+      } catch {
+        // Let visitors sign in if the local session cannot be read.
+      }
+      if (active && !hasRedirected.current) setCheckingSession(false)
+    }
+    void checkInitialSession()
+
+    return () => {
+      active = false
+      subscription.unsubscribe()
+    }
+  }, [auth, computedRedirect, router])
+
+  if (checkingSession) return <LoadingAuth />
 
   return (
     <Auth
@@ -125,11 +162,7 @@ export function AuthWrapper({ view = 'sign_in', redirectTo }: AuthWrapperProps) 
   }, [])
 
   if (runtimeConfig === undefined) {
-    return (
-      <div className="rounded-lg border border-white/16 bg-white/8 px-4 py-3 text-sm text-white/72">
-        Loading authentication...
-      </div>
-    )
+    return <LoadingAuth />
   }
 
   if (runtimeConfig === null || !isSupabaseConfigured(runtimeConfig)) {

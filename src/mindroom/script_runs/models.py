@@ -11,6 +11,18 @@ from uuid import UUID
 
 from mindroom.workers.models import process_worker_key
 
+RunKind = Literal["script", "workflow", "script_check"]
+
+
+def script_run_kind(workflow_run_id: str | None, script_check_rule_uid: str | None) -> RunKind:
+    """Classify a run without storing a second discriminator alongside its owning IDs."""
+    if workflow_run_id is not None:
+        if script_check_rule_uid is not None:
+            msg = "Cannot specify both workflow_run_id and script_check_rule_uid."
+            raise ValueError(msg)
+        return "workflow"
+    return "script_check" if script_check_rule_uid is not None else "script"
+
 
 class ScriptRunState(StrEnum):
     """Durable lifecycle states for one background script run."""
@@ -69,11 +81,12 @@ class ScriptRunRecord:
     snapshot_locator: str | None = None
     recovery_signature: str | None = None
     workflow_run_id: str | None = None
-    """The workflow run this script run is an attempt of; `None` for a plain script."""
+    """The workflow run this process is an attempt of, if any."""
     script_check_rule_uid: str | None = None
     """The reactive trigger rule UID when this run is an ephemeral script_check tick."""
     name: str | None = None
     local_unsafe: bool = False
+    runtime: Literal["process", "monty"] = "process"
     resource_profile: str | None = None
     resource_requests: dict[str, str] = field(default_factory=dict)
     resource_limits: dict[str, str] = field(default_factory=dict)
@@ -90,32 +103,30 @@ class ScriptRunRecord:
     cancellation_reason: str | None = None
 
     def __post_init__(self) -> None:
-        """Reject runs marked as both a workflow attempt and a script_check tick."""
-        if self.workflow_run_id is not None and self.script_check_rule_uid is not None:
-            msg = "ScriptRunRecord cannot specify both workflow_run_id and script_check_rule_uid."
+        """Validate the run kind and that Monty runs do not claim process ownership."""
+        kind = script_run_kind(self.workflow_run_id, self.script_check_rule_uid)
+        if self.runtime == "monty" and (
+            kind != "script_check" or self.local_unsafe or self.worker_key or self.worker_id
+        ):
+            msg = "Only a script check without process ownership may use Monty."
             raise ValueError(msg)
 
     @property
-    def is_script_check(self) -> bool:
-        """Whether this run is an ephemeral scheduled script_check tick."""
-        return self.script_check_rule_uid is not None
-
-    @property
-    def is_plain_script(self) -> bool:
-        """Whether this run is a standalone user-facing background script."""
-        return self.workflow_run_id is None and self.script_check_rule_uid is None
+    def run_kind(self) -> RunKind:
+        """Whether this run is a standalone script, a workflow attempt, or a scheduled check."""
+        return script_run_kind(self.workflow_run_id, self.script_check_rule_uid)
 
     @property
     def entry(self) -> Literal["script", "workflow"]:
         """What the shim does with the source: run it as `__main__`, or hand it to the workflow SDK."""
-        return "script" if self.workflow_run_id is None else "workflow"
+        return "workflow" if self.run_kind == "workflow" else "script"
 
     def launch_allows(self, grant: ScriptToolGrant) -> bool:
         """Whether the launch lets the run call *grant*; the owner's live tools are checked at every call besides.
 
         A plain script may call only its launch snapshot; workflow and script_check runs answer to live tools alone.
         """
-        return (not self.is_plain_script) or grant in self.grants
+        return self.run_kind != "script" or grant in self.grants
 
     @property
     def accepts_calls(self) -> bool:

@@ -419,7 +419,8 @@ Rename `dynamic_workflow` to `workflow` in `config.yaml` and write Python workfl
 ## [`report_publishing`]
 
 `report_publishing` lets an agent publish a completed [`workflow`](https://docs.mindroom.chat/tools/workflows/) run result or a workspace static site through a revocable public link.
-Add it to the agent's `tools:`; it is often enabled next to `workflow`.
+The `mindroom config init` starter and new hosted instances give it to Mind as a deferred tool.
+Add it to other agents that need to publish reports or sites.
 
 ```yaml
 agents:
@@ -436,7 +437,8 @@ The tool exposes `publish_report(source_type, source, confirm_public)` and `revo
 `confirm_public=True` is required, so an accidental call publishes nothing.
 A successful publish returns a `slug` and the public path `/reports/public/<slug>`, plus an absolute `public_url` when `MINDROOM_PUBLIC_URL` is set.
 Anyone with the link can open it without signing in until it is revoked, unless the deployment sets [`MINDROOM_PUBLISHED_REPORTS_ACCESS`](https://docs.mindroom.chat/connections-portal/#published-reports) to `signed_in`; the result's `who_can_open` names who can.
-To have a person approve each publication, add a [tool approval](https://docs.mindroom.chat/tool-approval/) rule for `publish_report`.
+The starter config and hosted seed require approval for `publish_report`.
+Custom configs can add a [tool approval](https://docs.mindroom.chat/tool-approval/) rule for `publish_report`.
 Only the user who requested the source run or published the link can revoke it.
 The tool never accepts arbitrary filesystem paths; it publishes only these sources, and only when the current requester may read them:
 

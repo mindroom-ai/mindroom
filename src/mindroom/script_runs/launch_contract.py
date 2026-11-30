@@ -18,6 +18,7 @@ WORKSPACE_ROOT_ENV = "MINDROOM_SCRIPT_WORKSPACE_ROOT"
 # What the shim does with the validated source: `script` runs it as `__main__`, `workflow` hands it to the workflow SDK.
 ENTRY_ENV = "MINDROOM_SCRIPT_ENTRY"
 MAX_SOURCE_BYTES = 128 * 1024
+MAX_SCRIPT_TOOL_REQUEST_BYTES = 64 * 1024
 MAX_TOKEN_BYTES = 4096
 SOURCE_FILE_NAME = "source.py"
 CAPABILITY_FILE_NAME = "capability"
@@ -28,8 +29,8 @@ def snapshot_dir(run_id: str) -> Path:
     return Path(".mindroom") / "script-runs" / run_id
 
 
-def digest_arguments(arguments: dict[str, object]) -> str:
-    """Hash a tool call's JSON-wire arguments, which the SDK and the broker must digest byte for byte alike."""
+def digest_arguments(arguments: dict[str, object], *, structured_shell: bool = False) -> str:
+    """Hash the JSON-wire arguments and any opt-in to a structured shell result."""
     encoded = json.dumps(
         arguments,
         allow_nan=False,
@@ -37,4 +38,5 @@ def digest_arguments(arguments: dict[str, object]) -> str:
         separators=(",", ":"),
         sort_keys=True,
     ).encode()
-    return hashlib.sha256(encoded).hexdigest()
+    # Keep the digest identical for existing calls; structured shell calls occupy a separate domain.
+    return hashlib.sha256(b"structured-shell\0" + encoded if structured_shell else encoded).hexdigest()

@@ -18,7 +18,7 @@ from mindroom.authorization import (
     is_sender_allowed_for_agent_reply_in_room,
 )
 from mindroom.background_tasks import run_blocking_until_complete
-from mindroom.config.external_trigger_policy import (
+from mindroom.config.triggers import (
     Ed25519EventSourceConfig,
     GitHubEventSourceConfig,
     HmacEventSourceConfig,
@@ -86,12 +86,12 @@ from mindroom.reactive_triggers.models import (
     TriggerTargetSpec,
     generate_trigger_id,
 )
+from mindroom.reactive_triggers.monty_check import resolve_script_check_source
 from mindroom.reactive_triggers.script_check import (
     build_script_check_dry_run_event,
     check_script_check_access,
     clamp_script_check_poll_interval,
     script_check_health_summary,
-    validate_script_check_source,
 )
 from mindroom.reactive_triggers.store import (
     ReactiveTriggerDuplicateError,
@@ -116,7 +116,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from mindroom.bot import AgentBot
-    from mindroom.config.external_trigger_policy import ExternalEventSourceConfig, ExternalTriggerPolicyConfig
+    from mindroom.config.triggers import ExternalEventSourceConfig, TriggersConfig
     from mindroom.event_sources import EventSource, EventSourceDescriptor, EventSourceRegistry
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.matrix.room_reconciliation import RoomStateSnapshot
@@ -277,8 +277,8 @@ class TriggersTools(Toolkit):
         return AgentReplyMembershipIndex()
 
     @staticmethod
-    def _require_reactive_policy(context: ToolRuntimeContext) -> ExternalTriggerPolicyConfig:
-        policy = context.config.external_trigger_policy
+    def _require_reactive_policy(context: ToolRuntimeContext) -> TriggersConfig:
+        policy = context.config.triggers
         if not policy.enabled:
             msg = "External triggers are disabled by configuration."
             raise ReactiveTriggerStoreError(msg)
@@ -292,7 +292,7 @@ class TriggersTools(Toolkit):
         context: ToolRuntimeContext,
         args: _TriggerParams,
         *,
-        policy: ExternalTriggerPolicyConfig,
+        policy: TriggersConfig,
         now: float,
         allow_triage: bool = True,
         default_max_fires_per_hour: int = _DEFAULT_MAX_FIRES_PER_HOUR,
@@ -574,7 +574,7 @@ class TriggersTools(Toolkit):
                 event=None,
                 room_state_cache=room_state_cache,
             )
-        cfg = context.config.external_trigger_policy.event_sources.get(rule.source.source_id)
+        cfg = context.config.triggers.event_sources.get(rule.source.source_id)
         allowed = cfg is not None and is_source_subscriber_allowed(
             cfg,
             context.requester_id,
@@ -788,7 +788,7 @@ class TriggersTools(Toolkit):
         context: ToolRuntimeContext,
         args: _TriggerParams,
         *,
-        policy: ExternalTriggerPolicyConfig,
+        policy: TriggersConfig,
         common: tuple[str | None, TriageSpec | None, float | None, int, int],
         source: TriggerSourceSpec,
         target: TriggerTargetSpec,
@@ -866,7 +866,7 @@ class TriggersTools(Toolkit):
         except _TOOL_ERRORS as exc:
             return self._payload("error", message=str(exc))
 
-    @tool(offer_background_after=False, offer_output_path=True)
+    @tool(offer_background_after=False, offer_output_path=True, read_only=True)
     async def triggers_read(
         self,
         action: Literal["list", "history", "test"],
@@ -1168,8 +1168,12 @@ class TriggersTools(Toolkit):
             args["poll_interval_seconds"],
             min_seconds=policy.min_script_check_poll_interval_seconds,
         )
-        source_bytes = await script_manager.resolve_source(context, source=args["source"], path=args["path"])
-        source_text, digest = validate_script_check_source(source_bytes)
+        source_text, digest, runtime = await resolve_script_check_source(
+            context.config,
+            context.runtime_paths,
+            context.agent_name,
+            partial(script_manager.resolve_source, context, source=args["source"], path=args["path"]),
+        )
         current_room_id = resolve_room_id(context.room_id, context.runtime_paths)
         current_thread_id = context.resolved_thread_id or context.thread_id
         target = await self._resolve_reactive_target(
@@ -1183,6 +1187,7 @@ class TriggersTools(Toolkit):
             agent=context.agent_name,
             room_id=current_room_id,
             source_digest=digest,
+            runtime=runtime,
             poll_interval_seconds=poll_s,
         )
         identity_json = {**serialize_tool_execution_identity(context.execution_identity), "room_id": current_room_id}
@@ -1450,7 +1455,7 @@ class TriggersTools(Toolkit):
                     now=now,
                     refreshed_tag_present=refreshed_tag_present,
                 )
-            pol = context.config.external_trigger_policy
+            pol = context.config.triggers
             updated = reactive_store.update_trigger(
                 validated,
                 expected_rule_uid=existing.rule_uid,
@@ -1747,12 +1752,7 @@ class TriggersTools(Toolkit):
         triage_decision: bool | None = None
         triage_reason: str | None = None
         if matched and rule.triage is not None:
-            outcome = await evaluate_triage(
-                rule,
-                event,
-                config=context.config,
-                runtime_paths=context.runtime_paths,
-            )
+            outcome = await evaluate_triage(rule, event, config=context.config, runtime_paths=context.runtime_paths)
             triage_decision = outcome.act
             triage_reason = outcome.reason if outcome.act else (outcome.failure or outcome.reason)
 
@@ -1876,7 +1876,7 @@ def _build_github_pr_source_spec(
     *,
     repo: str,
     number: int,
-    policy: ExternalTriggerPolicyConfig,
+    policy: TriggersConfig,
 ) -> GitHubPRSourceSpec:
     raw_poll = args["poll_interval_seconds"]
     if raw_poll is not None and (isinstance(raw_poll, bool) or not isinstance(raw_poll, int)):
@@ -1908,7 +1908,7 @@ def _build_github_pr_source_spec(
     )
 
 
-def _validate_max_fires_per_hour(max_fires_per_hour: int, *, policy: ExternalTriggerPolicyConfig) -> None:
+def _validate_max_fires_per_hour(max_fires_per_hour: int, *, policy: TriggersConfig) -> None:
     if isinstance(max_fires_per_hour, bool) or max_fires_per_hour < 1:
         msg = "max_fires_per_hour must be an integer of at least 1."
         raise ValueError(msg)
@@ -1971,12 +1971,12 @@ def _resolve_event_source(
     *,
     expect_registered: bool = False,
 ) -> tuple[ExternalEventSourceConfig | None, EventSource | None]:
-    yaml_config = context.config.external_trigger_policy.event_sources.get(source_id)
+    yaml_config = context.config.triggers.event_sources.get(source_id)
     registry = _event_sources_registry(context)
     registered = registry.get(source_id) if registry is not None else None
     if yaml_config is not None and (registered is not None or expect_registered):
         msg = (
-            f"Event source {source_id!r} conflicts between YAML external_trigger_policy.event_sources "
+            f"Event source {source_id!r} conflicts between YAML triggers.event_sources "
             "and a registered EventSource; remove the duplicate YAML event source."
         )
         raise ValueError(msg)
@@ -2047,7 +2047,7 @@ def _yaml_event_source_entry(source_id: str, cfg: ExternalEventSourceConfig) -> 
 
 
 async def _visible_event_sources_payload(context: ToolRuntimeContext) -> list[dict[str, object]]:
-    policy = context.config.external_trigger_policy
+    policy = context.config.triggers
     if not policy.is_reactive_active:
         return []
     registry = _event_sources_registry(context)
@@ -2129,7 +2129,7 @@ async def _build_updated_reactive_record(
     args: _TriggerParams,
     now: float,
 ) -> ReactiveTriggerRecord:
-    policy = context.config.external_trigger_policy
+    policy = context.config.triggers
     new_source = await _resolve_updated_source(context, existing=existing, args=args)
     new_triage = _resolve_updated_triage(context, existing=existing, args=args)
     if args["max_fires_per_hour"] is not None:
@@ -2199,7 +2199,7 @@ async def _resolve_updated_source(
 ) -> TriggerSourceSpec:
     _validate_source_update_field_compatibility(existing.source, args)
 
-    policy = context.config.external_trigger_policy
+    policy = context.config.triggers
     if isinstance(existing.source, ScriptCheckSourceSpec) and args["poll_interval_seconds"] is not None:
         poll_s = clamp_script_check_poll_interval(
             args["poll_interval_seconds"],
@@ -2858,7 +2858,12 @@ async def _read_initial_room_cursor(
 
 
 def _require_script_check_authoring(context: ToolRuntimeContext) -> ScriptRunManager:
-    if failure := check_script_check_access(context.config, context.runtime_paths, context.agent_name):
+    if failure := check_script_check_access(
+        context.config,
+        context.runtime_paths,
+        context.agent_name,
+        require_placement=False,
+    ):
         raise ReactiveTriggerStoreError(failure.message)
     if (
         is_automation_source_kind(context.source_kind)
@@ -2900,5 +2905,10 @@ def _require_script_check_authoring(context: ToolRuntimeContext) -> ScriptRunMan
 
 
 def _require_script_check_reenable(context: ToolRuntimeContext, source: ScriptCheckSourceSpec) -> None:
-    if failure := check_script_check_access(context.config, context.runtime_paths, source.agent):
+    if failure := check_script_check_access(
+        context.config,
+        context.runtime_paths,
+        source.agent,
+        require_placement=source.requires_placement,
+    ):
         raise ReactiveTriggerStoreError(failure.message)

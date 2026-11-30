@@ -228,6 +228,8 @@ class ApprovalContinuation:
     # from that span like ``span_id`` below, so it takes no part in comparing two continuations.
     final_delivery_id: str = field(kw_only=True, compare=False)
     runtime_model_name: str | None = None
+    # The budget fallback origin belongs to the whole turn, not one resumed provider run.
+    budget_fallback_from: str | None = None
     team_member_names: tuple[str, ...] = ()
     team_member_model_names: tuple[tuple[str, str], ...] = ()
     team_mode: str | None = None
@@ -284,6 +286,11 @@ def _context(continuation: ApprovalContinuation) -> dict[str, object]:
         "delegation_storage_bindings": continuation.delegation_storage_bindings,
         "execution_identity": serialize_tool_execution_identity(continuation.execution_identity),
         "runtime_model_name": continuation.runtime_model_name,
+        **(
+            {"budget_fallback_from": continuation.budget_fallback_from}
+            if continuation.budget_fallback_from is not None
+            else {}
+        ),
         "team_member_names": list(continuation.team_member_names),
         "team_member_model_names": [list(item) for item in continuation.team_member_model_names],
         "team_mode": continuation.team_mode,
@@ -393,6 +400,7 @@ def _from_rows(
             error_prefix="Approval continuation execution_identity",
         ),
         runtime_model_name=cast("str | None", stored["runtime_model_name"]),
+        budget_fallback_from=cast("str | None", stored.get("budget_fallback_from")),
         team_member_names=tuple(cast("list[str]", stored["team_member_names"])),
         team_member_model_names=tuple(
             (str(item[0]), str(item[1])) for item in cast("list[list[str]]", stored["team_member_model_names"])

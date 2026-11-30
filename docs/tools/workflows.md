@@ -10,6 +10,7 @@ Every `agent()`, `tool()` and `shell()` call of the script is saved with its res
 
 A run that stopped or failed can be resumed: its saved calls are reused, and only what changed or failed runs again.
 A run that a MindRoom restart interrupts is resumed the same way on its own.
+Use the [Python automation chooser](background-scripts.md#choose-the-right-tool) if you need a live process, scheduled check, or quick inline tool batch instead.
 
 Treat `workflow` as trusted arbitrary code with authority comparable to `shell`.
 The script is ordinary Python, so nothing restricts its imports, file access, subprocesses, or network clients.
@@ -18,7 +19,10 @@ Everything workflow agents say or send each other is visible to the room, so run
 
 ## Enable The Tool
 
-Add `workflow` to the agent, together with the toolkits its scripts call.
+The `mindroom config init` starter gives Mind the `workflow` tool with `defer: true`.
+Local execution without a worker requires Linux; on macOS, use a dedicated worker.
+Hosted instances do not support `workflow` because it cannot run on their shared `static_runner` sidecar.
+Add `workflow` to other agents, together with the toolkits their scripts call.
 
 ```yaml
 agents:
@@ -58,8 +62,10 @@ Do not rely on an after-call hook running exactly once for a workflow call.
 Workflow operations are split into read-only `workflow_read(action=...)` and mutating `workflow_write(action=...)`:
 
 ```text
+workflow_read(action="help")
 workflow_read(action="list")
-workflow_read(action="get", run_id=..., nodes="active", messages=False)
+workflow_read(action="get", run_id=..., nodes="active", messages=False, include_source=False)
+workflow_read(action="node", run_id=..., node_id="n4")
 workflow_write(action="start", source=None, path=None, name=None, args=None, title=None, max_concurrent=16, resource_profile=None, max_cost_usd=None)
 workflow_write(action="cancel", run_id=...)
 workflow_write(action="resume", run_id=..., source=None, path=None, rerun=None, max_cost_usd=None)
@@ -69,10 +75,18 @@ workflow_write(action="save", run_id=..., name=..., description=None)
 - `action="start"` takes exactly one of `source` (inline Python), `path` (a file in the agent's workspace), or `name` (a saved workflow under `workflows/<name>.py`) and returns `{job_id, run_id, status, title}` at once.
   The report reaches the agent through the [background job](agent-orchestration.md#background-jobs) of the run, in full; a failed run delivers the last 4 KiB of the script's output and traceback.
   `max_cost_usd` stops the run as `interrupted` at that cost so it can be resumed with a higher limit; see [Cost Limit](#cost-limit).
-- `action="get"` returns the run's status, attempt, node counts, usage, waiting and failed calls, and the calls `nodes` selects: `active`, `failed`, or `all`.
+  Start and edited resume compile the resolved Python before changing a run or launching a worker, reporting syntax errors and obvious `main(args)` mistakes without executing the script.
+- `action="help"` returns the `mindroom.workflow` SDK guide and the available agents, models, and saved workflows.
+- `action="get"` returns status, attempt, timestamps, cost limit, remaining working time, usage, waiting and failed calls, and the calls `nodes` selects: `active`, `failed`, or `all`.
+  The `logs` field holds the current attempt's last 20 log entries, including script `log()` messages and engine warnings.
+  Each returned node includes its phase, attempt, generation and cache status, plus a short result preview when available.
+  Pass `include_source=True` to see the run's current script.
   Pass `messages=True` to include the full, uncapped peer message history (`messages`) and shared state (`shared_state`).
   For a run that has ended it also returns `result`: the report, or why the run has none.
   See [Cost](#cost) for `usage`.
+- `action="node"` inspects a single call by its display ID and returns its state, request, result or error, and links.
+  Oversized requests, results, and error messages are returned as text previews ending in `... [truncated]`.
+  Use the request and links to check the effects of an `indeterminate` call before naming it in `rerun`.
 - `action="cancel"` stops the run's script and ends the run `cancelled`; its finished calls stay saved.
   Cancelling the run's job, for example with `!cancel_job`, does the same.
   A call of a run, its script's or one of its agents', cannot cancel that run or a run it is inside: it is refused with `A call of a run cannot cancel that run or one it is inside. Return from main() or raise to end the script.`
@@ -125,6 +139,7 @@ def main(args):
 - `ask_user(question, options=None)` asks the run's requester in the thread and returns the answer; see [Questions](#questions).
 - `send(to, text)`, `inbox(wait_seconds=0)`, `state.get(key, default=None)` and `state.set(key, value)` exchange messages and shared state with the run's agents; see [Peer Messages And Shared State](#peer-messages-and-shared-state).
 - `shell(command)` runs a command with the agent's `shell` tool and returns `.ok`, `.exit_code`, and `.output`.
+  Pass `workdir` to change the command's starting directory without changing the workspace.
   It returns at most the last 50 KiB of output; redirect to a file and read it for more.
 - `tool(toolkit, function, **arguments)` calls any other tool of the agent and returns its result.
   Name the toolkit as it is registered: another name of it, such as `file` for `filesystem`, is refused as a tool the run does not have.
@@ -172,7 +187,7 @@ The options are those of `run_subagent` under shorter names.
 
 A run may name itself, every agent in its agent's `delegate_to`, and every other agent whose bot is in the run's room and that may reply to the requester there.
 So an agent with `workflow` can run the agents of its room without a `delegate_to` entry for them.
-The description of `workflow_write` lists the `delegate_to` agents and the agents configured for the room.
+`workflow_read(action="help")` lists the `delegate_to` agents and the agents configured for the room.
 That list is read from the configuration alone; whether a listed agent's bot is in the room and may reply to the requester is checked when the call starts.
 While the bot of a room's agent has not finished starting, for example right after a restart, or the requester's access to that agent is still loading, the call is not refused: it waits and starts once both are known.
 An agent whose bot failed to start for good is waited for in the same way, until the run is stopped or its working time ends.

@@ -14,22 +14,28 @@ __all__ = [
     "CliOperationError",
     "CliOperationOwner",
     "CliTurnOwner",
+    "ScopedAgentCliEndpoint",
     "TurnToolBridge",
     "TurnToolRegistry",
     "cli_turn_owner",
+    "headless_agent_cli_endpoint",
+    "scoped_agent_cli_endpoint",
 ]
 
 import hashlib
 import hmac
 import secrets
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, cast
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Iterator
 
     from mindroom.agent_cli.protocol import AgentCliOperation
     from mindroom.response_turn import ResponseTurnContext
+    from mindroom.tool_system.agent_tool_calls import HeadlessToolAuthority
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -72,10 +78,14 @@ class CliTurnOwner:
 
 
 def cli_turn_owner(
-    runtime_context: ToolRuntimeContext,
+    runtime_context: ToolRuntimeContext | None,
     turn_context: ResponseTurnContext,
+    *,
+    detached: HeadlessToolAuthority | None = None,
 ) -> CliTurnOwner:
     """Build one owner only from matching trusted runtime objects."""
+    if runtime_context is None:
+        return _headless_cli_turn_owner(detached, turn_context)
     if runtime_context.agent_name not in runtime_context.config.agents:
         msg = "CLI turn owner requires an agent dispatch"
         raise ValueError(msg)
@@ -119,6 +129,32 @@ def cli_turn_owner(
         turn_id=cast("str", turn_id),
         generation=cast("str", turn_context.run_id),
     )
+
+
+def _headless_cli_turn_owner(
+    detached: HeadlessToolAuthority | None,
+    turn: ResponseTurnContext,
+) -> CliTurnOwner:
+    msg = "CLI turn owner requires matching headless requester and turn identities"
+    if detached is None:
+        raise ValueError(msg)
+    identity = detached.execution_identity
+    requester = detached.context.requester_id
+    if (
+        headless_agent_cli_endpoint(identity) is None
+        or turn.execution_identity != identity
+        or turn.room_id is not None
+        or identity.agent_name != turn.entity_label
+        or not requester
+        or identity.requester_id != requester
+        or turn.requester_id != requester
+        or not identity.session_id
+        or identity.session_id != turn.session_id
+        or not turn.correlation_id
+        or not turn.run_id
+    ):
+        raise ValueError(msg)
+    return CliTurnOwner(identity, turn.correlation_id, turn.run_id)
 
 
 class CliAuthenticationError(ValueError):
@@ -223,7 +259,7 @@ class CliOperationOwner(Protocol):
 
 
 class TurnToolRegistry:
-    """One orchestrator's live turn registrations, with no global execution lock."""
+    """One listener's live turn registrations, with no global execution lock."""
 
     def __init__(self) -> None:
         self._owners: list[CliOperationOwner] = []
@@ -264,3 +300,34 @@ class TurnToolRegistry:
         self._closed = True
         for owner in self._owners:
             owner.revoke()
+
+
+@dataclass(frozen=True, slots=True)
+class ScopedAgentCliEndpoint:
+    """The transport and registry owned by one detached turn and its subagents."""
+
+    registry: TurnToolRegistry
+    base_url: str
+
+
+_SCOPED_CLI_ENDPOINT: ContextVar[ScopedAgentCliEndpoint | None] = ContextVar(
+    "mindroom_scoped_cli_endpoint",
+    default=None,
+)
+
+
+@contextmanager
+def scoped_agent_cli_endpoint(endpoint: ScopedAgentCliEndpoint | None) -> Iterator[None]:
+    """Bind a turn's private endpoint, or mask an enclosing turn's endpoint."""
+    token = _SCOPED_CLI_ENDPOINT.set(endpoint)
+    try:
+        yield
+    finally:
+        _SCOPED_CLI_ENDPOINT.reset(token)
+
+
+def headless_agent_cli_endpoint(identity: ToolExecutionIdentity | None) -> ScopedAgentCliEndpoint | None:
+    """Return the scoped CLI endpoint only for a roomless headless identity."""
+    if identity is None or identity.channel != "headless" or identity.room_id is not None:
+        return None
+    return _SCOPED_CLI_ENDPOINT.get()

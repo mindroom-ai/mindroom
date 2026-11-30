@@ -4198,6 +4198,50 @@ class TestInteractiveQuestionClaims:
         selection_rows = await _interactive_selection_rows(journal_store)
         assert [row["source_event_id"] for row in selection_rows] == ["$answer"]
 
+    async def test_text_prompt_read_matches_the_oldest_and_honors_a_frozen_selection(
+        self,
+        alice: PrincipalStore,
+        journal_store: EventJournalStore,
+    ) -> None:
+        """A steward must not check options beyond the oldest prompt or lose a frozen answer after an edit."""
+        await admit(alice, "$turn")
+        await _activate_interactive_question(alice, "$first", options={"2": "two"}, ts=1_000)
+        await _activate_interactive_question(alice, "$second", ts=2_000)
+
+        async def check(
+            selection_key: str,
+            *,
+            source_event_id: str = "$answer",
+            thread_id: str = "$thread",
+            owners: tuple[str, ...] = ("agent@alice",),
+        ) -> bool:
+            return await journal_store.has_open_interactive_text_prompt(
+                room_id=ROOM,
+                thread_id=thread_id,
+                selection_key=selection_key,
+                source_event_id=source_event_id,
+                eligible_principal_ids=owners,
+            )
+
+        assert not await check("1")
+        assert not await check("2", thread_id="$other")
+        assert await check("2")
+        assert not await check("2", owners=("agent@bob", "agent@carol"))
+
+        await admit(alice, "$answer", thread_id="$thread", content=text("2"), ts=2_500)
+        await _activate_interactive_question(alice, "$first", revision_event_id="$edited", options={"1": "one"})
+
+        assert not await check("2", source_event_id="$other")
+        assert await check("2")
+        assert not await check("2", owners=("agent@bob", "agent@carol"))
+        assert not await check("2", owners=())
+
+        assert await alice.claim_interactive_text(source_event_id="$answer") is not None
+        await alice.settle("$answer")
+        assert await check("2", owners=("agent@bob", "agent@carol"))
+        assert await check("2", owners=())
+        assert not await check("2", source_event_id="$other", owners=())
+
     async def test_room_level_text_claim_matches_a_room_level_question(
         self,
         alice: PrincipalStore,

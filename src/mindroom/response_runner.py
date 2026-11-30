@@ -63,6 +63,7 @@ from mindroom.history.runtime import compact_scope_now
 from mindroom.history.session_context import load_scope_session, load_scrubbed_scope_session
 from mindroom.history.storage import has_queued_force_compaction, read_scope_state
 from mindroom.history.turn_recorder import TurnRecorder
+from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_cache_model
 from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
 from mindroom.matrix.presence import should_use_streaming
@@ -131,6 +132,7 @@ from mindroom.response_turn import (
 )
 from mindroom.room_activity.note import with_room_activity_note
 from mindroom.room_tree.note import with_room_tree
+from mindroom.run_telemetry import TurnTelemetry
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.scheduling.scheduled_run_records import record_silent_schedule_started_if_needed
 from mindroom.skill_learning.capture import SkillReviewCapture
@@ -644,7 +646,16 @@ class ResponseRunner:
             self._in_flight_response_count += 1
             try:
                 # A contact turn reaches its contact room only through sends its message policy approved.
-                with guarded_room(request.room_id) if request.contact is not None else nullcontext():
+                with (
+                    bot_judgment_observation(
+                        self.deps.tool_runtime.hook_context,
+                        correlation_id=correlation_id_for_request(request),
+                        room_id=request.room_id,
+                        thread_id=request.thread_id,
+                        turn_id=request.turn_id,
+                    ),
+                    guarded_room(request.room_id) if request.contact is not None else nullcontext(),
+                ):
                     async with self.deps.replies.span_scope():
                         fate = await self.lifecycle_coordinator.run_locked_response(
                             target=request.response_envelope.target,
@@ -2025,6 +2036,7 @@ class ResponseRunner:
             media_inputs=request.media or MediaInputs(),
             model_prompt=prepared_prompt,
             active_model_name=team_models.team_model_name,
+            budget_fallback_from=team_models.budget_fallback_from,
             show_tool_calls=show_tool_calls,
             tool_context=replace(tool_context, tool_calls_shown=show_tool_calls and not request.quiet),
         )
@@ -2144,9 +2156,14 @@ class ResponseRunner:
                 used_streaming=use_streaming,
             )
         # The turn driver writes the turn's record; this runner reads how it ended.
-        recorder = TurnRecorder()
+        telemetry = TurnTelemetry(
+            self.deps.runtime.config,
+            turn.runtime.active_model_name,
+            turn.runtime.budget_fallback_from,
+        )
+        recorder = TurnRecorder(telemetry=telemetry)
         progress = TurnProgress()
-        lifecycle = self.locked.build_lifecycle(request, response_kind=turn.response_kind)
+        lifecycle = self.locked.build_lifecycle(request, response_kind=turn.response_kind, telemetry=telemetry)
 
         # Set once the turn's generation returned a delivery; a turn cut short later, such as by a Stop during
         # message:before_response, has a completed record but did not deliver it.
@@ -2207,6 +2224,7 @@ class ResponseRunner:
                     show_tool_calls=dispatched.runtime.show_tool_calls,
                     team_member_names=dispatched.team_member_names,
                     team_mode=dispatched.team_mode,
+                    budget_fallback_from=dispatched.runtime.budget_fallback_from,
                 ),
                 participation=dispatched.runtime.participation,
                 reply_session=ReplySession(dispatched.history_scope, dispatched.runtime.tool_context),
@@ -2257,6 +2275,8 @@ class ResponseRunner:
         tool_trace: list[ToolTraceEntry] = []
 
         def note_resolved_model(model_name: str) -> None:
+            if recorder.telemetry is not None:
+                recorder.telemetry.model_name = model_name
             handle.set_reply_model(model_payload(self.deps.runtime.config, model_name))
 
         sinks = TurnSinks(
@@ -2505,7 +2525,7 @@ class ResponseRunner:
         resolved_target = request.response_envelope.target
         media_inputs = request.media or MediaInputs()
         resolved_model_prompt = request.model_prompt or request.prompt
-        active_model_name = resolve_turn_model(
+        turn_model = resolve_turn_model(
             self.deps.runtime.config,
             self.deps.runtime_paths,
             ModelScope(
@@ -2515,7 +2535,8 @@ class ResponseRunner:
                 explicit=active_model_name if active_model_name is not None else request.scheduled_model,
             ),
             self._turn_budget(request),
-        ).model_name
+        )
+        active_model_name = turn_model.model_name
         tool_context = self.deps.tool_runtime.build_turn_context(
             resolved_target,
             user_id=request.user_id,
@@ -2535,6 +2556,7 @@ class ResponseRunner:
             # so its tool hooks read its calls as hidden.
             tool_context=replace(tool_context, tool_calls_shown=show_tool_calls and not request.quiet),
             participation=participation,
+            budget_fallback_from=turn_model.budget_fallback_from,
         )
 
     async def generate_response(self, request: ResponseRequest) -> SourceFate:

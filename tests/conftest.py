@@ -60,6 +60,7 @@ from structlog.typing import BindableLogger, Context, Processor, WrappedLogger
 
 import mindroom.agent_cli.shell_access as agent_cli_shell_access_module
 import mindroom.api.sandbox_exec as sandbox_exec_module
+import mindroom.api.worker_services as worker_services_module
 import mindroom.approval.continuation_runner as continuation_runner_module
 import mindroom.approval.manager as approval_manager_module
 import mindroom.bot  # noqa: F401
@@ -1280,6 +1281,7 @@ def _remove_postgres_container(docker: str, container_name: str) -> None:
     raise RuntimeError(msg)
 
 
+@pytest.hookimpl(optionalhook=True)
 def pytest_configure_node(node: "WorkerController") -> None:
     """Own the shared Postgres server's run from the xdist controller.
 
@@ -3980,6 +3982,20 @@ def real_shell_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
 def _reset_livekit_service_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep a LiveKit service URL one test discovered from answering a later test's discovery."""
     monkeypatch.setattr("mindroom.matrix_rtc.focus._discovered_service_urls", {})
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _isolate_worker_service_ports() -> Generator[None]:
+    """Give xdist workers disjoint service ports in their shared network namespace."""
+    worker = re.fullmatch(r"gw(\d+)", os.environ.get("PYTEST_XDIST_WORKER", ""))
+    worker_count = os.environ.get("PYTEST_XDIST_WORKER_COUNT")
+    with pytest.MonkeyPatch.context() as patcher:
+        if worker is not None and worker_count is not None:
+            full = worker_services_module._SERVICE_PORTS
+            # Stride so each worker also gets ports below 13000 for the narrowed-range test.
+            ports = range(full.start + int(worker[1]), full.stop, int(worker_count))
+            patcher.setattr(worker_services_module, "_SERVICE_PORTS", ports)
+        yield
 
 
 @pytest.fixture(autouse=True, scope="session")

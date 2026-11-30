@@ -15,7 +15,7 @@ from urllib.parse import quote
 import httpx
 
 from mindroom import github_client as ghc
-from mindroom.config.external_trigger_policy import GitHubEventSourceConfig
+from mindroom.config.triggers import GitHubEventSourceConfig
 from mindroom.credentials.manager import CredentialsUnreadableError
 from mindroom.external_triggers.policy import is_source_subscriber_allowed
 from mindroom.logging_config import get_logger
@@ -106,7 +106,7 @@ def find_covering_github_webhook_source(
 ) -> str | None:
     """Return the first authorized GitHub webhook source covering ``repo`` and ``events``, or None."""
     target_repo = repo.lower()
-    for source_id, source in sorted(config.external_trigger_policy.event_sources.items()):
+    for source_id, source in sorted(config.triggers.event_sources.items()):
         if not isinstance(source, GitHubEventSourceConfig):
             continue
         if not any(allowed_repo.lower() == target_repo for allowed_repo in source.allowed_repos):
@@ -124,7 +124,7 @@ def check_github_pr_source_access(
     runtime_paths: RuntimePaths,
 ) -> str | None:
     """Verify current policy and webhook source grants for a github_pr rule."""
-    policy = config.external_trigger_policy
+    policy = config.triggers
     if source_spec.webhook_source_id is None:
         return None if policy.github_pr_polling_enabled else "github_pr_polling_disabled"
     github_source = policy.event_sources.get(source_spec.webhook_source_id)
@@ -237,7 +237,7 @@ class GitHubPRPoller:
         """Poll all due (scheduled or webhook-nudged) github_pr triggers once and return enqueued count."""
         config = self._config_provider()
         current_time = time.time() if now is None else now
-        policy = config.external_trigger_policy
+        policy = config.triggers
         if not policy.is_reactive_active:
             return 0
         due_watches = await asyncio.to_thread(
@@ -345,7 +345,7 @@ class GitHubPRPoller:
             _fetch,
             now=now,
         )
-        min_poll = float(config.external_trigger_policy.min_github_pr_poll_interval_seconds)
+        min_poll = float(config.triggers.min_github_pr_poll_interval_seconds)
         base_interval = max(min_poll, float(source_spec.poll_interval_seconds))
         low_quota = 10 if auth_mode == "anonymous" else 100
         slowdown = 2.0 if remaining_limits and min(remaining_limits) < low_quota else 1.0

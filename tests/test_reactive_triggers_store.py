@@ -14,12 +14,12 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from pydantic import ValidationError
 
-from mindroom.config.external_trigger_policy import (
-    Ed25519EventSourceConfig,
-    ExternalTriggerPolicyConfig,
-    GitHubEventSourceConfig,
-)
 from mindroom.config.main import Config
+from mindroom.config.triggers import (
+    Ed25519EventSourceConfig,
+    GitHubEventSourceConfig,
+    TriggersConfig,
+)
 from mindroom.constants import PER_FIRE_THREAD_ROOT_KEY, SOURCE_KIND_KEY, RuntimePaths, resolve_primary_runtime_paths
 from mindroom.dispatch_source import (
     REACTIVE_TRIGGER_SOURCE_KIND,
@@ -133,10 +133,10 @@ def _make_event(
 # --- Config tests ---
 
 
-def test_external_trigger_policy_reactive_defaults() -> None:
+def test_triggers_reactive_defaults() -> None:
     """New reactive policy fields default safely without breaking existing configs."""
     config = Config.model_validate(_base_config())
-    policy = config.external_trigger_policy
+    policy = config.triggers
 
     assert policy.reactive_enabled is True
     assert policy.max_reactive_triggers_per_owner == 50
@@ -149,7 +149,7 @@ def test_github_and_ed25519_event_source_configs_and_yaml_roundtrip() -> None:
     config = Config.model_validate(
         {
             **_base_config(),
-            "external_trigger_policy": {
+            "triggers": {
                 "reactive_enabled": True,
                 "max_reactive_triggers_per_owner": 25,
                 "max_fires_per_hour": 30,
@@ -171,7 +171,7 @@ def test_github_and_ed25519_event_source_configs_and_yaml_roundtrip() -> None:
         },
     )
 
-    sources = config.external_trigger_policy.event_sources
+    sources = config.triggers.event_sources
     github = sources["github-main"]
     assert isinstance(github, GitHubEventSourceConfig)
     assert github.secret_env == "GITHUB_WEBHOOK_SECRET"  # noqa: S105
@@ -198,7 +198,7 @@ def test_github_and_ed25519_event_source_configs_and_yaml_roundtrip() -> None:
     yaml_text = yaml.dump(config.authored_model_dump())
     loaded = yaml.safe_load(yaml_text)
     assert (
-        loaded["external_trigger_policy"]["event_sources"]["github-main"]["secret_env"] == "GITHUB_WEBHOOK_SECRET"  # noqa: S105
+        loaded["triggers"]["event_sources"]["github-main"]["secret_env"] == "GITHUB_WEBHOOK_SECRET"  # noqa: S105
     )
     assert "!!python" not in yaml_text
 
@@ -221,7 +221,7 @@ def test_github_event_source_rejects_invalid_secret_env(bad_env: str) -> None:
 def test_policy_rejects_invalid_event_source_keys(bad_source_key: str) -> None:
     """Event source keys must match ^[A-Za-z0-9_-]{1,64}$."""
     with pytest.raises(ValidationError):
-        ExternalTriggerPolicyConfig(
+        TriggersConfig(
             event_sources={
                 bad_source_key: GitHubEventSourceConfig(
                     secret_env="GH_SECRET",  # noqa: S106

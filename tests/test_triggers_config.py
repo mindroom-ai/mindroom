@@ -1,4 +1,4 @@
-"""Tests for external trigger policy configuration."""
+"""Tests for trigger configuration."""
 
 from __future__ import annotations
 
@@ -20,11 +20,11 @@ def _base_config() -> dict[str, object]:
     }
 
 
-def test_external_trigger_policy_defaults() -> None:
+def test_triggers_defaults() -> None:
     """External trigger policy defaults are enabled and capped."""
     config = Config.model_validate(_base_config())
 
-    policy = config.external_trigger_policy
+    policy = config.triggers
 
     assert policy.enabled is True
     assert policy.default_replay_window_seconds == 300
@@ -42,12 +42,12 @@ def test_external_triggers_config_key_is_rejected(value: object) -> None:
         Config.model_validate({**_base_config(), "external_triggers": value})
 
 
-def test_external_trigger_policy_dump_is_plain_yaml_safe() -> None:
+def test_triggers_dump_is_plain_yaml_safe() -> None:
     """Policy authored dumps are YAML-safe data."""
     config = Config.model_validate(
         {
             **_base_config(),
-            "external_trigger_policy": {
+            "triggers": {
                 "enabled": True,
                 "admin_users": ["@admin:example.org"],
                 "default_replay_window_seconds": 120,
@@ -59,7 +59,7 @@ def test_external_trigger_policy_dump_is_plain_yaml_safe() -> None:
     yaml_text = yaml.dump(config.authored_model_dump())
     loaded = yaml.safe_load(yaml_text)
 
-    assert loaded["external_trigger_policy"]["admin_users"] == ["@admin:example.org"]
+    assert loaded["triggers"]["admin_users"] == ["@admin:example.org"]
     assert "!!python" not in yaml_text
 
 
@@ -84,13 +84,13 @@ def test_private_agent_targets_are_not_rejected_by_config() -> None:
     assert config.get_all_configured_rooms() == {"lobby"}
 
 
-def test_external_trigger_policy_rejects_defaults_above_caps() -> None:
+def test_triggers_rejects_defaults_above_caps() -> None:
     """Policy defaults must fit inside policy caps."""
     with pytest.raises(ValueError, match="default_replay_window_seconds"):
         Config.model_validate(
             {
                 **_base_config(),
-                "external_trigger_policy": {
+                "triggers": {
                     "default_replay_window_seconds": 600,
                     "max_replay_window_seconds": 300,
                 },
@@ -113,7 +113,7 @@ def test_event_source_subscribers_accept_valid_matrix_server_names(subscriber: s
     config = Config.model_validate(
         {
             **_base_config(),
-            "external_trigger_policy": {
+            "triggers": {
                 "event_sources": {
                     "gh": {
                         "kind": "github",
@@ -125,7 +125,7 @@ def test_event_source_subscribers_accept_valid_matrix_server_names(subscriber: s
             },
         },
     )
-    assert config.external_trigger_policy.event_sources["gh"].subscribers == [subscriber]
+    assert config.triggers.event_sources["gh"].subscribers == [subscriber]
 
 
 @pytest.mark.parametrize(
@@ -148,7 +148,7 @@ def test_event_source_subscribers_reject_invalid_matrix_user_ids(subscriber: str
         Config.model_validate(
             {
                 **_base_config(),
-                "external_trigger_policy": {
+                "triggers": {
                     "event_sources": {
                         "gh": {
                             "kind": "github",
@@ -167,7 +167,7 @@ def test_hmac_event_source_config_defaults_and_custom_fields() -> None:
     config = Config.model_validate(
         {
             **_base_config(),
-            "external_trigger_policy": {
+            "triggers": {
                 "event_sources": {
                     "default_hmac": {
                         "kind": "hmac",
@@ -190,7 +190,7 @@ def test_hmac_event_source_config_defaults_and_custom_fields() -> None:
         },
     )
 
-    default_src = config.external_trigger_policy.event_sources["default_hmac"]
+    default_src = config.triggers.event_sources["default_hmac"]
     assert default_src.kind == "hmac"
     assert default_src.signature_header == "X-Webhook-Signature-256"
     assert default_src.signature_prefix == "sha256="
@@ -200,7 +200,7 @@ def test_hmac_event_source_config_defaults_and_custom_fields() -> None:
     assert default_src.allowed_kinds == []
     assert default_src.max_body_bytes == 262144
 
-    linear_src = config.external_trigger_policy.event_sources["linear"]
+    linear_src = config.triggers.event_sources["linear"]
     assert linear_src.kind == "hmac"
     assert linear_src.signature_header == "Linear-Signature"
     assert linear_src.signature_prefix == ""
@@ -237,34 +237,34 @@ def test_hmac_event_source_config_rejects_invalid_fields(overrides: dict[str, ob
         Config.model_validate(
             {
                 **_base_config(),
-                "external_trigger_policy": {
+                "triggers": {
                     "event_sources": {"custom": source_cfg},
                 },
             },
         )
 
 
-def test_external_trigger_policy_github_pr_fields_defaults_and_bounds() -> None:
-    """ExternalTriggerPolicyConfig exposes validated github_pr polling policy defaults and bounds."""
+def test_triggers_github_pr_fields_defaults_and_bounds() -> None:
+    """TriggersConfig exposes validated github_pr polling policy defaults and bounds."""
     default_cfg = Config.model_validate(_base_config())
-    pol = default_cfg.external_trigger_policy
+    pol = default_cfg.triggers
     assert pol.github_pr_polling_enabled is True
     assert pol.min_github_pr_poll_interval_seconds == 60
     assert pol.max_github_pr_watches_per_owner == 20
     gh_cfg = Config.model_validate(
         {
             **_base_config(),
-            "external_trigger_policy": {
+            "triggers": {
                 "event_sources": {
                     "gh": {"kind": "github", "secret_env": "GH_SECRET", "allowed_repos": ["org/repo"]},
                 },
             },
         },
-    ).external_trigger_policy.event_sources["gh"]
+    ).triggers.event_sources["gh"]
     assert gh_cfg.kind == "github"
     assert {"issue_comment", "pull_request_review_comment", "check_run"} <= set(gh_cfg.allowed_events)
 
     with pytest.raises(ValueError, match="min_github_pr_poll_interval_seconds"):
         Config.model_validate(
-            {**_base_config(), "external_trigger_policy": {"min_github_pr_poll_interval_seconds": 10}},
+            {**_base_config(), "triggers": {"min_github_pr_poll_interval_seconds": 10}},
         )

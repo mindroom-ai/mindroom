@@ -17,6 +17,7 @@ from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowe
 from mindroom.background_tasks import SupervisedLoop
 from mindroom.event_journal import ConversationCursor
 from mindroom.event_sources import EventSourceRegistry
+from mindroom.hooks.execution import judgment_observation
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.conversation_reads import projected_visible_messages
@@ -61,6 +62,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.hooks.context import HookBindings
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
 logger = get_logger(__name__)
@@ -180,12 +182,14 @@ class ReactiveTriggerService:
         memberships: AgentReplyMembershipIndex,
         store: ReactiveTriggerStore | None = None,
         script_check_runner: ScriptCheckTickRunner | None = None,
+        hook_bindings: Callable[[], HookBindings] | None = None,
     ) -> None:
         """Initialize the reactive trigger service and its supervised delivery loop."""
         self.runtime_paths = runtime_paths
         self.config_provider = config_provider
         self.bots = bots
         self.memberships = memberships
+        self._hook_bindings = hook_bindings
         if store is not None:
             self._store: ReactiveTriggerStore | None = store
         elif runtime_paths.control_state_root is not None:
@@ -250,7 +254,7 @@ class ReactiveTriggerService:
 
     async def sync(self, config: Config) -> None:
         """Start or stop the background loop to match the active reactive trigger policy."""
-        if self._store is not None and config.external_trigger_policy.is_reactive_active:
+        if self._store is not None and config.triggers.is_reactive_active:
             self.start()
             self._schedule_thread_tag_reconcile()
             self.notify_work()
@@ -338,7 +342,7 @@ class ReactiveTriggerService:
         store = self._store
         config = self.config_provider()
         source = self.event_sources.get(source_id)
-        if store is None or not config.external_trigger_policy.is_reactive_active or source is None:
+        if store is None or not config.triggers.is_reactive_active or source is None:
             return 0
         if event.source_type != "external_event" or event.source_id != source_id:
             msg = f"Event source_type/source_id mismatch for {source_id!r}"
@@ -538,7 +542,7 @@ class ReactiveTriggerService:
         if self._store is None:
             return
         config = self.config_provider()
-        if not config.external_trigger_policy.is_reactive_active:
+        if not config.triggers.is_reactive_active:
             return
         observed = _extract_thread_tag_observation(source)
         if observed is None:
@@ -671,11 +675,7 @@ class ReactiveTriggerService:
     async def restore_room(self, bot: AgentBot, room_id: str) -> None:
         """Reconcile thread_tag rules against room state on startup/join without reading rooms lacking rules."""
         client = bot.client
-        if (
-            self._store is None
-            or client is None
-            or not self.config_provider().external_trigger_policy.is_reactive_active
-        ):
+        if self._store is None or client is None or not self.config_provider().triggers.is_reactive_active:
             return
         if self._still_watched(bot, room_id):
             return
@@ -863,7 +863,7 @@ class ReactiveTriggerService:
         if self._store is None:
             return
         config = self.config_provider()
-        if not config.external_trigger_policy.is_reactive_active:
+        if not config.triggers.is_reactive_active:
             return
 
         now = time.time()
@@ -1338,7 +1338,7 @@ class ReactiveTriggerService:
         """Return True when policy, rule state, target/source access, and optional claim guards allow proceeding."""
         assert self._store is not None
         store = self._store
-        if not config.external_trigger_policy.is_reactive_active:
+        if not config.triggers.is_reactive_active:
             await self._run_store_update_safe(store.mark_skipped, firing.id, "reactive_triggers_disabled")
             return False
         if not rule.enabled or _is_rule_expired(rule, time.time()):
@@ -1368,7 +1368,7 @@ class ReactiveTriggerService:
             guard_status = await asyncio.to_thread(
                 store.can_claim_now,
                 firing.id,
-                policy_max_fires_per_hour=config.external_trigger_policy.max_fires_per_hour,
+                policy_max_fires_per_hour=config.triggers.max_fires_per_hour,
             )
             if guard_status != "ok":
                 if guard_status != "missing":
@@ -1411,12 +1411,21 @@ class ReactiveTriggerService:
 
         triage_reason: str | None = None
         if rule.triage is not None:
-            outcome = await evaluate_triage(
-                rule,
-                firing.event,
-                config=config,
-                runtime_paths=self.runtime_paths,
-            )
+            with judgment_observation(
+                self._hook_bindings() if self._hook_bindings is not None else None,
+                config,
+                self.runtime_paths,
+                owner=self,
+                agent_name=rule.target.agent,
+                room_id=rule.target.room_id,
+                thread_id=rule.target.thread_id,
+            ):
+                outcome = await evaluate_triage(
+                    rule,
+                    firing.event,
+                    config=config,
+                    runtime_paths=self.runtime_paths,
+                )
             if not outcome.act:
                 await self._run_store_update_safe(store.mark_triaged_no, firing.id, outcome.failure or outcome.reason)
                 return False, None
@@ -1429,7 +1438,7 @@ class ReactiveTriggerService:
             store.claim_firing,
             firing.id,
             triage_reason=triage_reason,
-            policy_max_fires_per_hour=config.external_trigger_policy.max_fires_per_hour,
+            policy_max_fires_per_hour=config.triggers.max_fires_per_hour,
         )
         return claim_status == "claimed", triage_reason
 

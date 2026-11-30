@@ -18,7 +18,6 @@ from structlog.testing import capture_logs
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.auth import AuthorizationConfig
-from mindroom.config.external_trigger_policy import ExternalTriggerPolicyConfig
 from mindroom.config.judgment import (
     JudgmentConfig,
     LLMJudgmentConfig,
@@ -27,6 +26,7 @@ from mindroom.config.judgment import (
 )
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
+from mindroom.config.triggers import TriggersConfig
 from mindroom.constants import ORIGINAL_SENDER_KEY, PER_FIRE_THREAD_ROOT_KEY, SOURCE_KIND_KEY
 from mindroom.dispatch_source import EXTERNAL_TRIGGER_SOURCE_KIND, REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.entity_resolution import current_entity_id
@@ -80,7 +80,7 @@ _ROOM_B = "!roomB:localhost"
 def _config(
     tmp_path: Path,
     *,
-    policy: ExternalTriggerPolicyConfig | None = None,
+    policy: TriggersConfig | None = None,
     aliases: dict[str, list[str]] | None = None,
     agent_users: list[str] | None = None,
     bot_accounts: list[str] | None = None,
@@ -99,7 +99,7 @@ def _config(
             },
             bot_accounts=bot_accounts or [],
             authorization=AuthorizationConfig(aliases=aliases or {}),
-            external_trigger_policy=policy or ExternalTriggerPolicyConfig(enabled=True, reactive_enabled=True),
+            triggers=policy or TriggersConfig(enabled=True, reactive_enabled=True),
         ),
         test_runtime_paths(tmp_path),
     )
@@ -486,10 +486,12 @@ async def test_evaluate_triage_llm_true_false_and_untrusted_boundary(
         *,
         owner: str,
         question_id: str,
+        summary_question_id: str,
     ) -> Callable[[JudgmentRequest], Awaitable[JudgmentResult[bool]]]:
         captured["settings"] = settings
         captured["owner"] = owner
         captured["question_id"] = question_id
+        assert summary_question_id == "reactive_trigger"
         return fake_evaluator
 
     monkeypatch.setattr("mindroom.reactive_triggers.triage.create_judgment_evaluator", fake_create)
@@ -569,6 +571,7 @@ async def test_evaluate_triage_probability_providers(
         *,
         owner: str,  # noqa: ARG001
         question_id: str,  # noqa: ARG001
+        summary_question_id: str,  # noqa: ARG001
     ) -> AsyncMock:
         captured_settings.append(settings)
         return AsyncMock(
@@ -740,8 +743,8 @@ async def test_dispatch_reactive_trigger_policy_and_bot_guards(tmp_path: Path) -
     """Dispatch skips when disabled and retries when target bot is unavailable."""
     for idx, policy in enumerate(
         (
-            ExternalTriggerPolicyConfig(enabled=False, reactive_enabled=True),
-            ExternalTriggerPolicyConfig(enabled=True, reactive_enabled=False),
+            TriggersConfig(enabled=False, reactive_enabled=True),
+            TriggersConfig(enabled=True, reactive_enabled=False),
         ),
     ):
         disabled_config = _config(tmp_path / f"disabled_{idx}", policy=policy)
@@ -810,7 +813,7 @@ async def test_dispatch_reactive_trigger_owner_auth_and_membership_checks(
         Config(
             agents={"research": AgentConfig(display_name="Research", access={"current_room_members": True})},
             models={"default": ModelConfig(provider="openai", id="gpt-test")},
-            external_trigger_policy=ExternalTriggerPolicyConfig(enabled=True, reactive_enabled=True),
+            triggers=TriggersConfig(enabled=True, reactive_enabled=True),
         ),
         test_runtime_paths(tmp_path / "pending"),
     )
@@ -1532,7 +1535,7 @@ async def test_include_bots_source_access_allows_other_internal_bot_and_blocks_t
             },
             bot_accounts=["@ext_bot:example.org"],
             models={"default": ModelConfig(provider="openai", id="gpt-test")},
-            external_trigger_policy=ExternalTriggerPolicyConfig(enabled=True, reactive_enabled=True),
+            triggers=TriggersConfig(enabled=True, reactive_enabled=True),
         ),
         test_runtime_paths(tmp_path),
     )
@@ -1647,7 +1650,7 @@ async def test_include_bots_uses_persisted_account_not_synthetic_generated_id(tm
                 "helper": AgentConfig(display_name="Helper", rooms=[_ROOM_A], access={"users": [_OWNER]}),
             },
             models={"default": ModelConfig(provider="openai", id="gpt-test")},
-            external_trigger_policy=ExternalTriggerPolicyConfig(enabled=True, reactive_enabled=True),
+            triggers=TriggersConfig(enabled=True, reactive_enabled=True),
         ),
         test_runtime_paths(tmp_path),
     )

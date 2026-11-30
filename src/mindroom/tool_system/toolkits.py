@@ -222,6 +222,7 @@ def _adapt_function(
             else offer_background_after,
             offer_output_path=toolkit.offer_output_path if offer_output_path is None else offer_output_path,
             allow_output_files=toolkit.allow_output_files,
+            read_only=mark is not None and mark.read_only,
             entrypoint=validated_entrypoint(function) if derived else function,
         ),
     )

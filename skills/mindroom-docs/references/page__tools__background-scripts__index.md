@@ -1,16 +1,24 @@
 # Background Python Scripts
 
 The `script` tool lets an agent start a Python program that keeps running after the chat turn ends.
-Use it for watchers, polling loops, and other small automations that should wake the agent only when something changes.
-The script can call a chosen subset of the agent's tools through the `MindRoomTools` SDK, with the same hooks, approval rules, worker routing, and audit trail as an ordinary tool call.
+
+## Choose The Right Tool
+
+- Use [native event sources or webhooks](https://docs.mindroom.chat/external-triggers/) first when the system can notify MindRoom of a change.
+- Use [`triggers_write(action="watch_script")`](https://docs.mindroom.chat/external-triggers/#scheduled-python-checks-actionwatch_script) for periodic checks that wake an agent only when something changes.
+- Use [`workflow`](https://docs.mindroom.chat/tools/workflows/) for multi-step or multi-agent work that should resume after an interruption without repeating completed calls.
+- Use [`mindroom-agent python`](https://docs.mindroom.chat/tools/agent-cli/#run-inline-python) for quick tool batches during the current turn.
+- Use `script` for a process that must stay live, such as a stream, socket connection, or sub-minute loop, and should not be restarted from the beginning automatically.
+
+A background script can call a chosen subset of the agent's tools under the same approval rules as an ordinary tool call.
 
 Treat `script` as trusted arbitrary code with authority comparable to `shell`.
-`allowed_tools` limits only calls made through `MindRoomTools`; it does not restrict Python imports, filesystem access, operating-system calls, subprocesses, or direct network clients in the script.
+`allowed_tools` limits only MindRoom tool calls; it does not restrict Python imports, filesystem access, operating-system calls, subprocesses, or direct network clients in the script.
 
 ## Enable The Tool
 
 Add `script` to the agent that will own the process, together with the toolkits the script may call.
-This example lets a watcher read a URL and send a Matrix message to its own agent when the value changes.
+This example lets a stream monitor read its configuration from a URL.
 
 ```yaml
 models:
@@ -19,22 +27,18 @@ models:
     id: claude-sonnet-5-5
 
 agents:
-  watcher:
-    display_name: Watcher
-    role: Watch configured values and investigate meaningful changes.
+  stream_monitor:
+    display_name: Stream Monitor
+    role: Monitor a live event stream.
     model: default
     rooms: [operations]
     tools:
       - script:
-          allowed_tools: [website, matrix_message]
+          allowed_tools: [website]
           max_concurrent_runs: 3
           max_tool_calls_per_minute: 30
           max_runtime_hours: 24
       - website
-      - matrix_message
-    instructions:
-      - Use background scripts only for bounded, observable automation.
-      - Cancel watchers that are no longer needed.
 
 defaults:
   tools: []
@@ -44,7 +48,7 @@ Scripts also need a worker backend or explicit local execution; see [Worker And 
 
 | Option | Default | Meaning |
 |--------|---------|---------|
-| `allowed_tools` | `[]` | Toolkit names (not function names) the script may call through `MindRoomTools` |
+| `allowed_tools` | `[]` | Toolkit names (not function names) the script may call |
 | `max_concurrent_runs` | `3` | Maximum unfinished runs for one requester and agent, at least `1` |
 | `max_tool_calls_per_minute` | `30` | Maximum new SDK calls per minute for one run, at least `1`; automatic SDK retries and status polling do not count |
 | `max_runtime_hours` | `24` | Maximum lifetime of one run in hours, positive and finite; the deadline holds even while the primary runtime is offline |
@@ -103,29 +107,27 @@ script_write(
 
 ## Calling Agent Tools From A Script
 
-The worker environment includes the `mindroom.script_sdk` client, which reads its connection settings from the environment the launcher provides.
-Create one `MindRoomTools` instance and call tools by toolkit name, function name, and JSON-compatible keyword arguments.
+Import `tool` and `ToolError` from `mindroom.workflow` and pass the toolkit and function names followed by JSON-compatible keyword arguments.
 
 ```python
-from mindroom.script_sdk import MindRoomTools
+from mindroom.workflow import ToolError, tool
 
-tools = MindRoomTools()
-result = tools.call("website", "website_read_url", url="https://example.org/status.txt")
-print(result, flush=True)
+try:
+    config = tool("website", "website_read_url", url="https://example.org/stream-config.txt")
+except ToolError as exc:
+    raise SystemExit(f"Cannot load stream configuration: {exc}") from exc
 ```
 
-`MindRoomTools.call(toolkit_name, function_name, /, **arguments)` takes the toolkit and function positionally, blocks until the call finishes and returns a JSON-compatible value.
-A tool that produces media such as an image returns an object with its text under `content` and an `attachments` list that gives each medium's `kind`, `mime_type`, and `url` when it has one, without the media's bytes.
-Arguments must have an unambiguous strict-JSON representation.
-A result larger than about 64 KiB fails the call with kind `result_too_large`.
-Calls within one run execute one at a time, in order.
-The SDK retries transient failures automatically without repeating the side effect.
+`tool()` blocks until the call finishes and returns a JSON-compatible value.
+`shell()` returns `ok`, `exit_code`, and `output` from the agent's shell tool.
+Use `foreach()` or `parallel()` to run Python functions concurrently; the agent's tool calls from one script still execute one at a time.
+Script calls are not replayed or reused as workflow steps.
 
-Failures raise `MindRoomToolCallError`, which exposes `kind`, `retryable`, and `call_id` so a script can log or stop predictably.
-Its `state` is `failed` or `indeterminate` from the call's final receipt, `rejected` when its arguments or every submission were refused so the tool never ran, and `None` when the call may have been accepted but no final receipt settled it.
-A denied approval raises a non-retryable error with kind `approval_denied`.
-A call a plugin hook declines raises a non-retryable error with kind `tool_failure` whose message gives the hook's reason.
-An `indeterminate` call means MindRoom accepted the call but cannot prove whether its side effect happened, so the script must not repeat it automatically.
+A tool that produces media such as an image returns an object with its text under `content` and an `attachments` list of references, not the media bytes.
+Results larger than about 64 KiB are unavailable.
+If `ToolError.kind` is `indeterminate` or `result_unavailable`, check the tool's effects before repeating the call.
+
+Existing scripts can still use `MindRoomTools.call()` and catch `MindRoomToolCallError` from `mindroom.script_sdk`.
 
 A script, or a program it starts, can also call tools with the [agent CLI](https://docs.mindroom.chat/tools/agent-cli/) through the same access:
 
@@ -140,53 +142,6 @@ When the CLI cannot read the final receipt of a call MindRoom may have accepted,
 Inside a script the CLI cannot look a call up again, so check the tool's effect before repeating an `indeterminate` call.
 A failed or indeterminate call also prints its `call_id`, and its outcome gives the error and its `kind`.
 A refused command exits `2`, and a missing script capability exits `4` without a receipt.
-
-## Complete Watcher Example
-
-This watcher polls a text endpoint and wakes the same agent once per observed value change.
-Replace the URL and agent name with values for your deployment.
-
-```python
-from __future__ import annotations
-
-import time
-
-from mindroom.script_sdk import MindRoomTools
-
-
-STATUS_URL = "https://example.org/controlled-status.txt"
-AGENT_NAME = "watcher"
-POLL_SECONDS = 15
-
-
-def main() -> None:
-    tools = MindRoomTools()
-    previous = tools.call("website", "website_read_url", url=STATUS_URL)
-
-    while True:
-        time.sleep(POLL_SECONDS)
-        current = tools.call("website", "website_read_url", url=STATUS_URL)
-        if current == previous:
-            continue
-
-        previous = current
-        tools.call(
-            "matrix_message",
-            "matrix_message",
-            action="send",
-            message=f"The watched value changed; inspect {STATUS_URL} now.",
-            recipient=AGENT_NAME,
-        )
-
-
-if __name__ == "__main__":
-    main()
-```
-
-The script runs in the room, thread, and requester context it was started from, so omitting `room_id` sends to that conversation, and sending to another room still requires normal Matrix authorization.
-Setting `recipient` to the agent's own name starts a new turn for that agent; see [Matrix Message](https://docs.mindroom.chat/tools/matrix-message/#agent-conversations) for recipient rules.
-Self-messaging requires a human requester, so start a self-triggering watcher from a turn a person started.
-Make the watcher edge-triggered: update its observed value before sending, and never react to its own unchanged output.
 
 ## Worker And Network Requirements
 
@@ -231,7 +186,8 @@ export MINDROOM_SCRIPT_GATEWAY_ISOLATED=true
 - Each run gets its own dedicated worker and filesystem root, even when other runs belong to the same requester and agent.
 - The worker sees the requester-and-agent scoped workspace (see [Filesystem isolation and agent data](https://docs.mindroom.chat/deployment/sandbox-proxy/#filesystem-isolation-and-agent-data)), and the script can read and modify files there; runs of the same requester and agent share that workspace, so they see each other's files in it.
 - The script can read operator-provided worker environment values, including backend `extra_env` and workspace environment overlays.
-- Global worker credentials are not copied into script workers; `MindRoomTools` calls get their normal authority through the gateway, and each call runs where that tool normally runs, not in the script's worker.
+- Global worker credentials are not copied into script workers.
+  A tool call still runs where that tool normally runs.
 - Worker mode isolates processes and files, not the network: direct network access follows the worker's Docker, host, and egress policy, and `allowed_tools` does not govern it.
 - [Private agents](https://docs.mindroom.chat/configuration/agents/#private-instances) must use `private.per: user_agent`; other private scopes fail with `Background-script workers for private agents require private.per=user_agent.`
 
@@ -239,7 +195,7 @@ export MINDROOM_SCRIPT_GATEWAY_ISOLATED=true
 
 Setting `MINDROOM_SANDBOX_EXECUTION_MODE` to `off`, `local`, or `disabled` runs scripts in local execution mode instead of a worker.
 Local execution is marked unsafe, runs under the primary host account, inherits the primary process environment, and provides no secret isolation.
-It requires Linux and fails on other platforms with `Background scripts require Linux process-group containment.`
+Local execution is supported on Linux and macOS.
 Use local execution only for trusted development scripts.
 
 ## Lifecycle And Failure Semantics
@@ -273,7 +229,7 @@ A run is also interrupted when:
 - a restart changes what the run depends on, such as the gateway URL, worker ownership or storage, the selected resource profile's resources, or the `MINDROOM_SCRIPT_GATEWAY_ISOLATED` attestation.
 
 Changing an unused resource profile does not interrupt runs.
-MindRoom never relaunches an interrupted script automatically, so design watchers to checkpoint their observed state for a deliberate relaunch.
+MindRoom never relaunches an interrupted script automatically.
 
 If the Docker daemon, worker storage root, or worker name prefix changed while MindRoom was offline, script launches stay blocked until the old runs are retired.
 Restore the previous settings, restart once so MindRoom can retire those runs, then apply the new settings.

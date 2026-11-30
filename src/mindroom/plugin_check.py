@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.catalog import ToolMetadata
 
 # The plugin API, as docs/plugins.md documents it: the modules a plugin may import whole, and the names it may import
-# from other modules, plus the client docs/tools/background-scripts.md offers to scripts, such as a skill's. Every other
+# from other modules, plus the SDKs docs/tools/background-scripts.md offers to scripts, such as a skill's. Every other
 # `mindroom` module can change in any release.
 _PLUGIN_API = (
     "mindroom.custom_tools.google_service.GoogleCloudToolkit",
@@ -36,6 +36,7 @@ _PLUGIN_API = (
     "mindroom.plugin_api",
     "mindroom.plugin_http",
     "mindroom.script_sdk",
+    "mindroom.workflow",
 )
 # Each entry with a trailing dot, so an import matches it only on whole name parts: `mindroom.plugin_apix` is outside.
 _PLUGIN_API_PREFIXES = tuple(f"{public}." for public in _PLUGIN_API)

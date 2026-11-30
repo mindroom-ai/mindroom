@@ -131,6 +131,16 @@ def reject_legacy_defaults_fields(value: object) -> object:
     return _reject_fields(value, _REJECTED_DEFAULTS_FIELDS)
 
 
+def _rename_legacy_root_key(data: dict[str, object], old: str, new: str) -> dict[str, object]:
+    if old not in data:
+        return data
+    if new in data:
+        msg = f"Both {old!r} and {new!r} are set; {old!r} is the retired name, so remove it."
+        raise ValueError(msg)
+    data[new] = data.pop(old)
+    return data
+
+
 # LEGACY_COMPAT: Root knowledge_reranker setting.
 # Legacy format: the root reranker was configured as knowledge_reranker, when only search_knowledge_base used it.
 # Last legacy release: v2026.11.415; replacement: v2026.11.416 renamed it; memory searches can rerank too, so the setting is reranker.
@@ -140,15 +150,19 @@ def reject_legacy_defaults_fields(value: object) -> object:
 #   tests/test_config_validation_helpers.py::test_both_reranker_keys_rejected.
 def rename_legacy_knowledge_reranker(data: dict[str, object]) -> dict[str, object]:
     """Rename a retired ``knowledge_reranker`` key of root config ``data`` to ``reranker`` in place, and return ``data``."""
-    if "knowledge_reranker" not in data:
-        return data
-    if "reranker" in data:
-        msg = (
-            "Both 'knowledge_reranker' and 'reranker' are set; 'knowledge_reranker' is the retired name, so remove it."
-        )
-        raise ValueError(msg)
-    data["reranker"] = data.pop("knowledge_reranker")
-    return data
+    return _rename_legacy_root_key(data, "knowledge_reranker", "reranker")
+
+
+# LEGACY_COMPAT: Root external_trigger_policy setting.
+# Legacy format: the top-level trigger settings were configured under external_trigger_policy.
+# Last legacy release: v2026.11.749; replacement: unreleased, renames the root key to triggers.
+# Handling: Rename the key before validation and null normalization; dumps use triggers. Reject configs with both keys.
+# Coverage: tests/test_config_validation_helpers.py::test_external_trigger_policy_key_still_loads,
+#   tests/test_config_validation_helpers.py::test_null_external_trigger_policy_loads_defaults,
+#   tests/test_config_validation_helpers.py::test_both_trigger_keys_rejected.
+def rename_legacy_external_trigger_policy(data: dict[str, object]) -> dict[str, object]:
+    """Rename the retired trigger settings key to ``triggers`` in place, and return ``data``."""
+    return _rename_legacy_root_key(data, "external_trigger_policy", "triggers")
 
 
 # LEGACY_COMPAT: Retired push-model auto-flush settings.
@@ -397,7 +411,7 @@ _RETIRED_SLACK_FUNCTIONS: dict[str, str] = {"slack_watch": "triggers_write"}
 # Legacy format: `tool_approval.rules[].match` could gate or allow the old Dynamic Workflows functions
 #   (`run_workflow`, `create_workflow`, `update_workflow`, `get_workflow_run`, `list_workflows`).
 # Last legacy release: v2026.11.590; replacement: unreleased; `dynamic_workflow` now aliases `workflow`, whose
-#   functions are `workflow_read` (`list`, `get`) and `workflow_write` (`start`, `cancel`, `resume`, `save`).
+#   functions are `workflow_read` (`list`, `get`, `node`, `help`) and `workflow_write` (`start`, `cancel`, `resume`, `save`).
 # Handling: When the config authors `dynamic_workflow`, allow replacement functions when already decided by an exact
 #   `match` rule, and otherwise reject `tool_approval.rules` when a retired function is decided by an approval script or
 #   its effective approval decision differs from its replacement function's effective decision.

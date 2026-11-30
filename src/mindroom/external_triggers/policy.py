@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING
 from mindroom.requester_identity import equivalent_requester_ids, resolve_human_requester_alias
 
 if TYPE_CHECKING:
-    from mindroom.config.external_trigger_policy import ExternalEventSourceConfig
     from mindroom.config.main import Config
+    from mindroom.config.triggers import ExternalEventSourceConfig
     from mindroom.constants import RuntimePaths
 
 
@@ -19,10 +19,7 @@ def is_external_trigger_administrator(
 ) -> bool:
     """Return whether one canonical or aliased requester may administer triggers."""
     canonical_requester = resolve_human_requester_alias(requester_id, config, runtime_paths)
-    return (
-        canonical_requester in config.administrators
-        or canonical_requester in config.external_trigger_policy.admin_users
-    )
+    return canonical_requester in config.administrators or canonical_requester in config.triggers.admin_users
 
 
 def is_source_subscriber_allowed(

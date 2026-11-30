@@ -40,7 +40,6 @@ from mindroom.config.budgets import BudgetsConfig  # noqa: TC001
 from mindroom.config.calls import CallsConfig, CascadedCallProfile, LiveCallProfile
 from mindroom.config.egress_broker import EgressBrokerConfig
 from mindroom.config.email_invites import EmailInvitesConfig
-from mindroom.config.external_trigger_policy import ExternalTriggerPolicyConfig
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig, RerankerConfig
 from mindroom.config.knowledge_graph import KnowledgeGraphConfig
@@ -49,6 +48,7 @@ from mindroom.config.legacy_fields import (
     RETIRED_PROMPT_NAMES,
     drop_retired_fields,
     dynamic_workflow_deprecation_warning,
+    rename_legacy_external_trigger_policy,
     rename_legacy_knowledge_reranker,
 )
 from mindroom.config.matrix import (
@@ -91,6 +91,7 @@ from mindroom.config.resolution import cheap_model as agent_cheap_model
 from mindroom.config.schema_hints import DashboardJsonSchema, dashboard_hint, redact_config_for_display
 from mindroom.config.slack import SlackConfig, validate_slack_agents
 from mindroom.config.tailnet_ssh import TailnetSshConfig
+from mindroom.config.triggers import TriggersConfig
 from mindroom.config.validation import TimezoneName  # noqa: TC001
 from mindroom.config.voice import VoiceConfig
 from mindroom.config.yaml_includes import ConfigIncludeError, source_files_fingerprint
@@ -138,6 +139,7 @@ if TYPE_CHECKING:
     from mindroom.agent_policy import AgentPolicySeed, ResolvedAgentPolicy
     from mindroom.config.agent import RoomReplyMode
     from mindroom.config.generated_agents import GeneratedAgentInfo
+    from mindroom.config.judgment import JudgmentConfig
     from mindroom.config.personal_agents import PersonalAgentInstance
     from mindroom.room_settings import RoomThreadMode, SettingRead
     from mindroom.tool_system.worker_routing import WorkerScope
@@ -177,7 +179,7 @@ _OPTIONAL_SECTION_NAMES = (
     "matrix_space",
     "server_emoji",
     "debug",
-    "external_trigger_policy",
+    "triggers",
     "matrix_sync",
     "tool_approval",
     "tailnet_ssh",
@@ -402,9 +404,9 @@ class Config(BaseModel):
         default_factory=dict,
         description="MCP server configurations keyed by server id",
     )
-    external_trigger_policy: ExternalTriggerPolicyConfig = Field(
-        default_factory=ExternalTriggerPolicyConfig,
-        description="Global policy for tool-managed signed external triggers",
+    triggers: TriggersConfig = Field(
+        default_factory=TriggersConfig,
+        description="Global settings for direct signed webhooks, reactive watches, shared event sources, and script checks",
     )
     # Validating the default turns it into a ``ModelTable`` too, so an omitted ``models`` still reads references.
     models: dict[str, ModelConfig] = Field(
@@ -609,6 +611,7 @@ class Config(BaseModel):
         if not isinstance(data, dict):
             return data
         normalized = rename_legacy_knowledge_reranker(cast("dict[str, Any]", data.copy()))
+        normalized = rename_legacy_external_trigger_policy(normalized)
         for name in _OPTIONAL_SECTION_NAMES:
             if normalized.get(name) is None:
                 normalized[name] = {}
@@ -1578,20 +1581,22 @@ class Config(BaseModel):
         room = resolve_room_scoped_value(self.rooms, room_id, runtime_paths)
         return "auto" if room is None else room.reply_mode
 
+    def _validate_judgment_model(self, judgment: JudgmentConfig | None, label: str) -> None:
+        if isinstance(judgment, LLMJudgmentConfig) and judgment.model not in self.models:
+            msg = self._unknown_model_message(label, judgment.model)
+            raise ValueError(msg)
+
     @model_validator(mode="after")
     def validate_agent_helper_models(self) -> Config:
-        """Validate dedicated judgment and skill-review model aliases for opted-in agents."""
+        """Validate dedicated judgment and skill-review model aliases."""
+        self._validate_judgment_model(self.router.judgment, "router.judgment.model")
         if self.defaults.cheap_model is not None and self.defaults.cheap_model not in self.models:
             msg = self._unknown_model_message("defaults.cheap_model", self.defaults.cheap_model)
             raise ValueError(msg)
         for agent_name, agent in self.agents.items():
             for settings in (agent.participation, agent.mid_turn, agent.cold_cache, agent.contacts):
-                if settings is None:
-                    continue
-                judgment = settings.judgment
-                if isinstance(judgment, LLMJudgmentConfig) and judgment.model not in self.models:
-                    msg = self._unknown_model_message(f"judgment model for agent {agent_name!r}", judgment.model)
-                    raise ValueError(msg)
+                if settings is not None:
+                    self._validate_judgment_model(settings.judgment, f"judgment model for agent {agent_name!r}")
             cheap_model = agent_cheap_model(self, agent_name)
             # An inherited default is checked only where an agent uses it.
             if cheap_model is not None and (agent.cheap_model is not None or agent.cold_cache is not None):

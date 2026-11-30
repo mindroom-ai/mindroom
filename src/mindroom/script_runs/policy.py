@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from mindroom.script_runs.models import ScriptToolGrant
-from mindroom.tool_system.agent_tools import resolve_agent_tools
+from mindroom.tool_system.agent_tools import offered_without_room, resolve_agent_tools, turn_keeps_room_tools
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.toolkits import adapt_toolkit, toolkit_function
 
@@ -15,9 +15,10 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.config.models import EffectiveToolConfig
+    from mindroom.script_runs.models import RunKind
     from mindroom.tool_system.agent_tools import AgentTools
     from mindroom.tool_system.authoring import Toolkit
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.runtime_context import ToolExecutionContext
     from mindroom.tool_system.tool_function import ToolFunction
 
 __all__ = [
@@ -68,7 +69,7 @@ _SCRIPT_CHECK_RESTRICTED_TOOLKITS = _SCRIPT_RESTRICTED_TOOLKITS | frozenset(
 )
 
 
-def resolve_script_launch_grants(context: ToolRuntimeContext) -> tuple[ScriptToolGrant, ...]:
+def resolve_script_launch_grants(context: ToolExecutionContext) -> tuple[ScriptToolGrant, ...]:
     """Resolve the stable registered function surface captured when a script launches."""
     agent_tools, entries = _resolve_script_tools(context, context.config)
     toolkits = _build_script_toolkits(context, agent_tools, entries)
@@ -80,7 +81,7 @@ def resolve_script_launch_grants(context: ToolRuntimeContext) -> tuple[ScriptToo
     )
 
 
-def resolve_script_launch_toolkit_names(context: ToolRuntimeContext) -> frozenset[str]:
+def resolve_script_launch_toolkit_names(context: ToolExecutionContext) -> frozenset[str]:
     """Resolve eligible toolkit names independently of their current function catalogs."""
     return frozenset(entry.name for entry in _visible_script_tool_entries(context, context.config))
 
@@ -94,18 +95,17 @@ class CurrentScriptTool:
 
 
 def resolve_current_script_tool(
-    context: ToolRuntimeContext,
+    context: ToolExecutionContext,
     grant: ScriptToolGrant,
     *,
-    workflow: bool = False,
-    script_check: bool = False,
+    run_kind: RunKind = "script",
     rejected_toolkit_cleanup: Callable[[Toolkit], None] | None = None,
 ) -> CurrentScriptTool | None:
     """Build one requested live toolkit only when its granted function remains visible, adapting that function alone."""
     config = context.current_config
     if context.agent_name not in config.agents:
         return None
-    agent_tools, entries = _resolve_script_tools(context, config, workflow=workflow, script_check=script_check)
+    agent_tools, entries = _resolve_script_tools(context, config, run_kind=run_kind)
     tool_entry = next((entry for entry in entries if entry.name == grant.toolkit_name), None)
     if tool_entry is None:
         return None
@@ -127,49 +127,44 @@ def resolve_current_script_tool(
 
 
 def _resolve_script_tools(
-    context: ToolRuntimeContext,
+    context: ToolExecutionContext,
     config: Config,
     *,
-    workflow: bool = False,
-    script_check: bool = False,
+    run_kind: RunKind = "script",
 ) -> tuple[AgentTools, tuple[EffectiveToolConfig, ...]]:
-    if workflow and script_check:
-        msg = "Cannot resolve script tools as both workflow and script_check."
-        raise ValueError(msg)
     if context.agent_name not in config.agents:
         msg = f"Background scripts require a configured agent owner; {context.agent_name!r} is not an agent."
         raise ValueError(msg)
     # The registry the call's tool hooks come from, so its toolkits and hooks share one generation.
     tools = context.plugins.tools
     agent_tools = resolve_agent_tools(config, context.agent_name, tools)
-    if script_check:
+    if run_kind == "script_check":
         restricted = _SCRIPT_CHECK_RESTRICTED_TOOLKITS
-        allowed = config.external_trigger_policy.script_check_allowed_tools
+        allowed = config.triggers.script_check_allowed_tools
         allowed_set = None if allowed is None else frozenset(allowed)
     else:
-        restricted = _WORKFLOW_RESTRICTED_TOOLKITS if workflow else _SCRIPT_RESTRICTED_TOOLKITS
+        restricted = _WORKFLOW_RESTRICTED_TOOLKITS if run_kind == "workflow" else _SCRIPT_RESTRICTED_TOOLKITS
         allowed_set = None
     entries = tuple(
         entry
-        for entry in agent_tools.candidates()
+        for entry in agent_tools.candidates(room_tools=turn_keeps_room_tools(context.execution_identity))
         if entry.name in tools and entry.name not in restricted and (allowed_set is None or entry.name in allowed_set)
     )
     return agent_tools, entries
 
 
 def _visible_script_tool_entries(
-    context: ToolRuntimeContext,
+    context: ToolExecutionContext,
     config: Config,
     *,
-    workflow: bool = False,
-    script_check: bool = False,
+    run_kind: RunKind = "script",
 ) -> tuple[EffectiveToolConfig, ...]:
-    _, entries = _resolve_script_tools(context, config, workflow=workflow, script_check=script_check)
+    _, entries = _resolve_script_tools(context, config, run_kind=run_kind)
     return entries
 
 
 def _build_script_toolkits(
-    context: ToolRuntimeContext,
+    context: ToolExecutionContext,
     agent_tools: AgentTools,
     tool_entries: Sequence[EffectiveToolConfig],
 ) -> dict[str, Toolkit]:
@@ -205,7 +200,7 @@ def _build_script_toolkits(
 
 
 def _visible_function_names(
-    context: ToolRuntimeContext,
+    context: ToolExecutionContext,
     tool_entry: EffectiveToolConfig,
     toolkit: Toolkit,
 ) -> tuple[str, ...]:
@@ -220,12 +215,17 @@ def _visible_function_names(
     return tuple(function.name for function in functions if _grantable(context, function))
 
 
-def _grantable(context: ToolRuntimeContext, function: ToolFunction) -> bool:
+def _grantable(context: ToolExecutionContext, function: ToolFunction) -> bool:
     """Whether a script may call ``function``: the run's filter keeps it, and it cannot stop the run.
 
     A script's call answers the script, never a run, so it cannot make one that stops the run.
     """
     run_filter = context.tool_function_filter
-    return not (function.controls_run or function.require_explicit_approval) and (
-        run_filter is None or run_filter(function)
+    return (
+        (
+            turn_keeps_room_tools(context.execution_identity)
+            or offered_without_room(function.registered_toolkit or "", function.name)
+        )
+        and not (function.controls_run or function.require_explicit_approval)
+        and (run_filter is None or run_filter(function))
     )

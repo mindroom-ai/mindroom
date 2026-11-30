@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from mindroom.redaction import redact_sensitive_text
@@ -29,6 +30,46 @@ _REPORT_WINDOW_CHARS = 8000
 
 _REPORTER: ContextVar[Callable[[str], None] | None] = ContextVar("tool_progress_reporter", default=None)
 _RESULT_METADATA: ContextVar[dict[str, object] | None] = ContextVar("tool_result_metadata", default=None)
+
+
+# Reported by the runner separately from the model-visible output, which hooks may replace.
+OUTPUT_WRITE_STARTED = "output_write_started"
+OUTPUT_WRITE_TRACKING_HEADER = "x-mindroom-track-output-writes"
+
+
+@dataclass(slots=True)
+class _OutputWrites:
+    started: bool = False
+
+
+_OUTPUT_WRITES: ContextVar[_OutputWrites | None] = ContextVar("tool_output_writes", default=None)
+
+
+@contextmanager
+def track_tool_output_writes(*, enabled: bool) -> Iterator[_OutputWrites]:
+    """Observe an output-file write, including one started by a thread or a nested call."""
+    writes = _OutputWrites()
+    if not enabled:
+        yield writes
+        return
+    token = _OUTPUT_WRITES.set(writes)
+    try:
+        yield writes
+    finally:
+        _OUTPUT_WRITES.reset(token)
+        if writes.started:
+            note_tool_output_write()
+
+
+def output_write_tracking_headers() -> dict[str, str]:
+    """Opt into a separate worker receipt fact only where the caller needs replay proof."""
+    return {OUTPUT_WRITE_TRACKING_HEADER: "1"} if _OUTPUT_WRITES.get() is not None else {}
+
+
+def note_tool_output_write() -> None:
+    """Record that an output write may have begun, regardless of how the call finishes."""
+    if (writes := _OUTPUT_WRITES.get()) is not None:
+        writes.started = True
 
 
 def cap_progress(text: str) -> str:

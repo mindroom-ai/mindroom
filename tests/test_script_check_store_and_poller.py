@@ -13,8 +13,8 @@ import pytest
 from pydantic import ValidationError
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.config.external_trigger_policy import ExternalTriggerPolicyConfig
 from mindroom.config.main import Config
+from mindroom.config.triggers import TriggersConfig
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot
 from mindroom.reactive_triggers.models import (
@@ -28,7 +28,6 @@ from mindroom.reactive_triggers.models import (
     TriggerTargetSpec,
 )
 from mindroom.reactive_triggers.script_check import (
-    SCRIPT_CHECK_BOOTSTRAP_SOURCE,
     agent_supports_script_check,
     build_script_check_dry_run_event,
     check_script_check_access,
@@ -81,7 +80,7 @@ def _cfg(paths: RuntimePaths, *, policy: dict[str, Any] | None = None, allow_loc
                     "watcher": {"display_name": "Watcher", "tools": ["triggers"]},
                 },
                 "defaults": {"allow_shell_without_worker": allow_local},
-                "external_trigger_policy": policy or {},
+                "triggers": policy or {},
             },
         ),
         paths,
@@ -128,21 +127,21 @@ def _req_cp(store: ReactiveTriggerStore, tid: str) -> ScriptCheckCheckpoint:
 def test_script_check_policy_models_and_access(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Policy defaults/validators, spec/checkpoint models, and unified check_script_check_access enforce bounds."""
     monkeypatch.setattr(script_manager_module, "background_script_supervision_supported", lambda: True)
-    pol = ExternalTriggerPolicyConfig()
+    pol = TriggersConfig()
     assert (pol.script_check_enabled, pol.min_script_check_poll_interval_seconds, pol.max_script_checks_per_owner) == (
         True,
         60,
         10,
     )
     assert (pol.script_check_timeout_seconds, pol.script_check_allowed_tools) == (30, None)
-    assert ExternalTriggerPolicyConfig(enabled=True, reactive_enabled=False).is_reactive_active is False
+    assert TriggersConfig(enabled=True, reactive_enabled=False).is_reactive_active is False
     for kwargs in (
         {"min_script_check_poll_interval_seconds": 9},
         {"min_script_check_poll_interval_seconds": 86401},
         {"script_check_timeout_seconds": 4},
     ):
         with pytest.raises(ValidationError):
-            ExternalTriggerPolicyConfig(**kwargs)
+            TriggersConfig(**kwargs)
     with pytest.raises(ValidationError):
         ScriptCheckSourceSpec(agent="coder", room_id=_ROOM, source_digest="not-hex")
 
@@ -200,8 +199,7 @@ def test_script_check_policy_models_and_access(tmp_path: Path, monkeypatch: pyte
 
 
 def test_validate_source_state_and_normalize_event() -> None:
-    """AST validation, finite-JSON state checks, event normalization, and bootstrap result cap work cleanly."""
-    assert "64 * 1024" in SCRIPT_CHECK_BOOTSTRAP_SOURCE
+    """Validate source, finite JSON state, and size-limited event payloads."""
     text, digest = validate_script_check_source(b"def check():\n    return {'ok': True}\n")
     assert digest == hashlib.sha256(text.encode()).hexdigest()
     validate_script_check_source(b"def check(*, y=2, **kw):\n    return None\n")
@@ -609,17 +607,19 @@ def test_script_runs_store_migrates_script_check_rule_uid(tmp_path: Path) -> Non
         "local_unsafe": True,
     }
     plain = store.create_run(ScriptRunRecord(run_id=f"script-{'1' * 32}", **base))  # type: ignore[arg-type]
-    assert (plain.is_plain_script, plain.is_script_check) == (True, False)
+    assert plain.run_kind == "script"
 
     with closing(sqlite3.connect(store.database_path)) as conn:
         assert "script_check_rule_uid" in {row[1] for row in conn.execute("PRAGMA table_info(script_runs)").fetchall()}
         conn.execute("ALTER TABLE script_runs DROP COLUMN script_check_rule_uid")
         conn.commit()
     reopened = ScriptRunStore(paths)
-    assert reopened.get_run(plain.run_id).script_check_rule_uid is None
+    assert reopened.get_run(plain.run_id).run_kind == "script"
 
     sc = reopened.create_run(ScriptRunRecord(run_id=f"script-{'2' * 32}", script_check_rule_uid="uid-2", **base))  # type: ignore[arg-type]
-    assert (sc.is_script_check, sc.is_plain_script) == (True, False)
+    assert reopened.get_run(sc.run_id).run_kind == "script_check"
+    wf = reopened.create_run(ScriptRunRecord(run_id=f"script-{'4' * 32}", workflow_run_id="wf-1", **base))  # type: ignore[arg-type]
+    assert reopened.get_run(wf.run_id).run_kind == "workflow"
     with pytest.raises(ValueError, match="workflow_run_id and script_check_rule_uid"):
         ScriptRunRecord(run_id=f"script-{'3' * 32}", workflow_run_id="wf-1", script_check_rule_uid="uid-3", **base)  # type: ignore[arg-type]
 

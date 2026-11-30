@@ -134,6 +134,8 @@ Matrix sync callback
 | `response_turn.py` | The streaming response-turn driver behind agent and team turns and the collector blocking callers read it with (attempt loop, model-switch continuation, empty-run retry, the turn record and its interrupted row), `ResponseTurnContext` with a turn's inputs, and the run metadata and request-log context a turn binds around its model requests and stream pulls |
 | `loop_hooks.py` | The hooks every run or resume installs on the agent loop, composed once in the order the turn applies them; `agent_loop_hooks` and `leader_loop_hooks` name what an agent's and a team leader's run differ by, and `HookTurn` holds what every run takes from its turn |
 | `run_storage.py` | Where an agent or team run stores (`RunStorage`, taken from a scope context or bound to a turn), the terminal record it hands over and the error when it hands none, and the persist callback that keeps and stores it |
+| `judgment/observation.py` | Content-free judgment summaries and scope binding for their observer |
+| `run_telemetry.py` | Typed run identity, model, usage, and provider-attempt summary for terminal turn hooks |
 | `response_attempt.py` | Runs one visible response attempt as its reply span's cancellable task |
 | `final_delivery.py` | `TurnEnding`, the one typed value of how a reply turn ended, the delivery outcome that carries it, and the views derived from it: an approval's failure, the `message:cancelled` reason, and the timing label |
 | `response_lifecycle.py` | Shared response lifecycle helpers, the response hooks and silent-schedule result record, queued-notice state, and the approval holds it follows from `ApprovalSignals` |
@@ -694,7 +696,7 @@ Matrix sync callback
 | `authorization.py` | Sender and per-agent authorization checks |
 | `room_agent_access.py` | The room access check the worker Computer and plugin routes share, and each admitted agent's workspace root and file and terminal access for one caller in one room |
 | `api/agent_profiles.py` | `GET /api/rooms/{room_id}/agents/{agent_user_id}/profile`: an agent's role, the model it runs in the room, and a catalog of the toolkits its config gives its Matrix turns there (registry names, descriptions, categories; no toolkit is built), for Chat's agent card |
-| `api/room_triggers.py` | `GET`/`PATCH`/`DELETE /api/rooms/{room_id}/triggers`: client-session room-scoped trigger listing (with cross-room watch redaction and allowlisted fields) plus strict owner-only enable/disable and delete |
+| `api/room_triggers.py` | `GET`/`PATCH`/`DELETE /api/rooms/{room_id}/triggers`: client-session room-scoped trigger listing (with cross-room watch redaction and allowlisted fields) plus strict owner-only enable/disable and delete; `GET /api/client/triggers`: same listing grouped by joined room |
 | `api/workspace_files.py` | Chat clients' `/api/rooms/{room_id}` routes to the workspaces of a room's agents: list them, read and change their files, follow changes |
 | `workspace_files/operations.py` | The file operations behind those routes, confined to the workspace without following links out, and the credentials they hide (`is_hidden`) |
 | `workspace_files/watch.py` | One scanner per workspace that feeds its change streams the changed paths, scanning without following links |
@@ -755,6 +757,7 @@ Matrix sync callback
 | `slack/legacy_watch_migration.py` | One-time atomic migration of legacy `<control_state>/slack/watches.json` rules and unexpired replay watch thread roots into `reactive_triggers.db` before archiving `watches.json.migrated` |
 | `custom_tools/slack.py` | The `slack` toolkit: personal calls with the requester's own Slack user token, project calls with the app's bot token only in listed channels the bot belongs to; search, recent conversations, read, post, edit, delete, react, workspace downloads and uploads through `slack/files.py`, rendered by `slack/render.py`, refusing writes during Slack trigger turns |
 | `event_sources.py` | Slim internal and plugin-extensible `EventSource` base class, descriptors, `EventSourceContext`, `ValidatedSubscription`, reload-safe token-fenced `EventSourceRegistry`, and `EventSourceEmitter` seam |
+| `config/triggers.py` | The top-level `triggers:` section for direct signed webhooks, reactive watches, shared event sources, and script checks |
 | `external_triggers/heartbeat.py` | Supervised monitor for reusable webhooks that posts quiet-period notices without waking agents |
 | `reactive_triggers/` | Durable event-driven reactive triggers in the primary runtime: room messages, thread tag transitions, GitHub PR watches, scheduled `script_check` triggers, YAML webhook and registered `EventSource` external event sources, tool-less cheap triage, and owner-scoped Matrix wake-agent dispatch |
 | `reactive_triggers/models.py` | Validated Pydantic models for reactive trigger rules, source specs (`room_message`, `thread_tag`, `external_event`, `github_pr`, `script_check`), checkpoints (`ScriptCheckCheckpoint`), triage specs, target specs, normalized `TriggerEvent`, and firing records |

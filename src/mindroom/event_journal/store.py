@@ -220,6 +220,27 @@ class EventJournalStore:
             _approval_signals=self.approval_signals,
         )
 
+    async def has_open_interactive_text_prompt(
+        self,
+        *,
+        room_id: str,
+        thread_id: str | None,
+        selection_key: str,
+        source_event_id: str,
+        eligible_principal_ids: tuple[str, ...],
+    ) -> bool:
+        """Return whether an eligible owner expects this answer or any owner has already consumed it."""
+        return await self.backend.read(
+            partial(
+                interactive_questions.has_open_text_prompt,
+                room_id=room_id,
+                thread_id=thread_id,
+                selection_key=selection_key,
+                source_event_id=source_event_id,
+                eligible_principal_ids=eligible_principal_ids,
+            ),
+        )
+
     async def load_approval_signals(self) -> None:
         """Load every principal's paused replies into the approval signals, before any bot follows them."""
         await self.backend.write(approval_signals.load)

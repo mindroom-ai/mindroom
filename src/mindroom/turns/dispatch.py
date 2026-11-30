@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
+from uuid import uuid4
 
 from mindroom.attachments.storage import parse_attachment_ids_from_event_source
 from mindroom.authorization import addressable_responder_names, is_requester_joined_to_room
@@ -19,6 +20,7 @@ from mindroom.constants import (
     ROUTE_PROMPT_FILE_KEY,
     ROUTE_PROMPT_STRUCTURED_KEY,
     ROUTE_REVISION_KEY,
+    ROUTE_TEAM_OWNER_KEY,
     ROUTE_TOO_LARGE_KEY,
     ROUTE_TOO_LARGE_NOTICE,
     ROUTE_VOICE_TRANSCRIPTS_KEY,
@@ -40,6 +42,7 @@ from mindroom.dispatch_source import (
 )
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.hooks import MessageEnvelope, hook_ingress_policy
+from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.logging_config import bound_log_context
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.media import is_matrix_media_msgtype
@@ -56,6 +59,7 @@ from mindroom.response_payload_preparation import (
 from mindroom.response_sources import ResponseSources
 from mindroom.router.relay import execute_router_relay
 from mindroom.teams.formation import TeamIntent, select_ad_hoc_team_mode
+from mindroom.teams.spec import TeamMode
 from mindroom.thread_models import apply_root_thread_model, copy_thread_model_override
 from mindroom.thread_summary.automatic import maybe_generate_prompt_summary
 from mindroom.thread_summary.schedule import first_reply_reaches_first_threshold
@@ -93,7 +97,6 @@ if TYPE_CHECKING:
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
     from mindroom.response_runner import ResponseRunner
     from mindroom.response_sources import SourceFate
-    from mindroom.teams.spec import TeamMode
     from mindroom.turn_policy import DispatchPlan, TurnPolicy
     from mindroom.turn_store import TurnClaim, TurnStore
     from mindroom.turns.facts import RunIdentity
@@ -671,11 +674,11 @@ class TurnDispatcher:
             return
         message_attachment_ids, trusted_attachment_ids, route_extra_content = _attachment_parts(prepared)
         if plan.kind == "route":
-            if not await self._execute_route_plan(prepared, route_extra_content or None):
+            local_action = await self._execute_route_plan(prepared, route_extra_content or None)
+            if local_action is None:
                 return
-            # The steward selected itself, so it answers as if the message had named it.
+            response_action = local_action
             self._queue_prompt_summary(prepared)
-            response_action = ResponseAction(kind="individual")
         else:
             assert plan.response_action is not None
             response_action = plan.response_action
@@ -794,28 +797,35 @@ class TurnDispatcher:
         self,
         prepared: _PreparedTextDispatch,
         extra_content: dict[str, Any] | None,
-    ) -> bool:
-        """Route a turn as the room's steward; return whether the steward itself was selected and answers it."""
+    ) -> ResponseAction | None:
+        """Route a turn as the room's steward, returning an action when the steward itself answers it."""
         turn = prepared.turn
         ids = prepared.handled_turn.source_event_ids
         route_event = turn.media_events[0] if turn.media_events and len(ids) == 1 else turn.event
         # Config application waits until the selection and its relay delivery finish.
         async with self.deps.runtime.admission_fence():
-            return await execute_router_relay(
-                self.deps,
-                turn.room,
-                route_event,
-                prepared.dispatch.context.thread_history,
-                prepared.dispatch.target.resolved_thread_id,
-                message=turn.event.body if turn.media_events else None,
-                requester_user_id=prepared.dispatch.requester_user_id,
-                extra_content=extra_content,
-                media_events=list(turn.media_events) or None,
-                handled_turn=None
-                if ids in ((), (turn.event.event_id,), (route_event.event_id,))
-                else prepared.handled_turn,
-                prompt_is_structured=turn.current_prompt_is_structured,
-            )
+            with bot_judgment_observation(
+                self.deps.ingress_hook_runner.hook_context,
+                correlation_id=route_event.event_id,
+                room_id=turn.room.room_id,
+                thread_id=prepared.dispatch.target.resolved_thread_id,
+            ):
+                return await execute_router_relay(
+                    self.deps,
+                    turn.room,
+                    route_event,
+                    prepared.dispatch.context.thread_history,
+                    prepared.dispatch.target.resolved_thread_id,
+                    message=turn.event.body if turn.media_events else None,
+                    requester_user_id=prepared.dispatch.requester_user_id,
+                    extra_content=extra_content,
+                    media_events=list(turn.media_events) or None,
+                    handled_turn=None
+                    if ids in ((), (turn.event.event_id,), (route_event.event_id,))
+                    else prepared.handled_turn,
+                    prompt_is_structured=turn.current_prompt_is_structured,
+                    mid_turn_mode=prepared.dispatch.mid_turn_mode,
+                )
 
     async def _has_newer_unresponded_in_thread(
         self,
@@ -1082,6 +1092,8 @@ class TurnDispatcher:
             current_prompt_is_structured=turn.current_prompt_is_structured,
             stopped_reply=turn.stopped_reply,
             mid_turn_mode=turn.mid_turn_mode,
+            routed_team=bool(facts.routed_event_ids) and ROUTE_TEAM_OWNER_KEY in event.source,
+            source_thread_id=EventInfo.from_event(event.source).thread_id,
             scheduled_history_budget=_scheduled_history_budget_for_dispatch(event, origin.intent),
             scheduled_model=_scheduled_model_for_dispatch(event, origin.intent),
         )
@@ -1145,7 +1157,7 @@ class TurnDispatcher:
                 return
 
             if not dispatch.context.am_i_mentioned:
-                self.deps.logger.info("Will respond: only agent in thread")
+                self.deps.logger.info("Will respond to unmentioned turn")
 
             context_ready_monotonic = time.monotonic()
 
@@ -1156,17 +1168,26 @@ class TurnDispatcher:
             current_timestamp_ms = normalize_timestamp_ms(event.server_timestamp)
             target_member_names: tuple[str, ...] | None = None
             team_mode: TeamMode | None = None
+            turn_id = uuid4().hex
             if action.kind == "team":
                 assert action.form_team is not None
                 assert action.form_team.mode is not None
                 target_member_names = action.form_team.eligible_member_names
                 if action.form_team.intent is not TeamIntent.CONFIGURED_TEAM and event.body:
-                    team_mode = await select_ad_hoc_team_mode(
-                        event.body,
-                        action.form_team.eligible_member_names,
-                        self.deps.runtime.config,
-                        self.deps.runtime_paths,
-                    )
+                    with bot_judgment_observation(
+                        self.deps.ingress_hook_runner.hook_context,
+                        correlation_id=dispatch.correlation_id,
+                        room_id=dispatch.target.room_id,
+                        thread_id=dispatch.target.resolved_thread_id,
+                        turn_id=turn_id,
+                    ):
+                        team_mode = await select_ad_hoc_team_mode(
+                            event.body,
+                            action.form_team.eligible_member_names,
+                            self.deps.runtime.config,
+                            self.deps.runtime_paths,
+                            fallback_mode=TeamMode.COLLABORATE if dispatch.routed_team else action.form_team.mode,
+                        )
             payload_preparation = ResponsePayloadPreparation(
                 dispatch=dispatch,
                 prompt=event.body,
@@ -1194,6 +1215,7 @@ class TurnDispatcher:
                 # A replay finds the reply its earlier attempt left through the reply's records.
                 response_envelope=dispatch.envelope,
                 correlation_id=dispatch.correlation_id,
+                turn_id=turn_id,
                 matrix_run_metadata=matrix_run_metadata,
                 requires_model_history_refresh=dispatch.context.requires_model_history_refresh,
                 scheduled_history_budget=dispatch.scheduled_history_budget,

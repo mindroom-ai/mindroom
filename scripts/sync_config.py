@@ -28,6 +28,7 @@ def saas_config() -> dict:
     # Hosted tenants choose from the central OpenRouter presets in the dashboard.
     config["models"] = {name: preset.to_config_dict() for name, preset in model_defaults.SAAS_MODEL_PRESETS.items()}
     config["router"]["model"] = "luna"
+    config["defaults"]["compaction"] = {"enabled": True, "threshold_tokens": 200_000}
 
     # The instance image does not ship sentence_transformers (torch), and Hobby/Pro
     # tenants may only have an OpenRouter key, so semantic memory search embeds via OpenRouter.
@@ -58,13 +59,13 @@ def saas_config() -> dict:
         },
     }
 
-    # Tenants have no shell to log in to matrix-mcp, and `script` cannot run in a sandbox
-    # worker, so it would run tenant Python in the primary pod beside tenant credentials.
+    # Tenants have no shell on the primary to log in to matrix-mcp.
     config.pop("mcp_servers")
     # The platform upgrades hosted instances, so tenants cannot act on update notices.
     config["defaults"]["tools"].remove("update_awareness")
-    # Hosted tenants get thread_snooze only when someone adds it to an agent.
-    hosted_excluded_tools = {"update_awareness", "script", "mcp_matrix_mcp", "thread_snooze"}
+    # In worker mode, script and workflow need a dedicated backend that can retire workers;
+    # neither can run on the shared static_runner sidecar.
+    hosted_excluded_tools = {"update_awareness", "script", "workflow", "mcp_matrix_mcp"}
     for agent in config["agents"].values():
         agent["tools"] = [
             tool

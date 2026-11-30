@@ -7,12 +7,13 @@ import math
 import re
 import sqlite3
 import sys
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, TypeGuard, cast
 
 from mindroom.constants import RuntimePaths, resolve_session_state_root
+from mindroom.llm.runs import provider_calls_from_dicts
 from mindroom.llm.usage import TOKEN_FIELDS
 from mindroom.private_storage.legacy_private_storage_aliases import is_verified_private_instance_alias
 from mindroom.private_storage.private_instance_identity import (
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
 
     from mindroom.config.main import Config
+    from mindroom.llm.usage import ProviderCall
     from mindroom.session_storage.usage_reader import RecordedMeta, StoredSession, StoredUsageRead
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.usage.storage import UsageKind
@@ -116,6 +118,8 @@ class UsageRunNode:
     kind: UsageKind = "run"
     voice_seconds: float | None = None
     voice_finalized: bool = False
+    # None means provider-attempt detail was absent or malformed; aggregate counters and requests still read.
+    provider_calls: tuple[ProviderCall, ...] | None = field(default=None, kw_only=True)
 
     @property
     def run_count(self) -> int:
@@ -611,6 +615,7 @@ def _extract_run(
         kind=cast("UsageKind", kind),
         voice_seconds=float(voice_seconds) if isinstance(voice_seconds, (int, float)) else None,
         voice_finalized=voice_finalized is True,
+        provider_calls=provider_calls_from_dicts(run.get("provider_calls")),
     )
 
 

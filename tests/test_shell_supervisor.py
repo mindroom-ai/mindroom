@@ -272,6 +272,31 @@ async def _assert_pid_dead(pid: int, *, timeout_seconds: float = 2.0) -> None:
     raise AssertionError(message)
 
 
+async def _assert_script_pid_not_running(pid: int) -> None:
+    """Allow dead but unreaped script processes on Linux and macOS."""
+    if sys.platform.startswith("linux"):
+        await assert_linux_pid_not_running(pid)
+        return
+
+    for _ in range(40):
+        ps = await asyncio.create_subprocess_exec(
+            "/bin/ps",
+            "-o",
+            "stat=",
+            "-p",
+            str(pid),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        state, error = await ps.communicate()
+        assert not error, error
+        assert ps.returncode in (0, 1)
+        if not state.strip() or state.lstrip().startswith(b"Z"):
+            return
+        await asyncio.sleep(0.05)
+    pytest.fail(f"Process {pid} is still running")
+
+
 # ---------------------------------------------------------------------------
 # Server protocol
 # ---------------------------------------------------------------------------
@@ -989,7 +1014,7 @@ async def test_backgrounded_handle_is_discarded_when_client_died_in_same_cycle(
 async def test_ordinary_shell_run_does_not_use_script_parent_death_wrapper(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Only caller-owned script handles should pay for the Linux watchdog wrapper."""
+    """Only caller-owned script handles should pay for the watchdog wrapper."""
     observed_argv: list[str] = []
 
     async def record_run(*_args: object, **kwargs: object) -> object:
@@ -1079,13 +1104,18 @@ async def test_supervisor_terminate_kills_children_and_invalidates_handles(
     assert "Unknown handle" in await _check(new_socket_path, handle)
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux parent-death signal regression")
+@pytest.mark.skipif(
+    not (sys.platform.startswith("linux") or sys.platform == "darwin"),
+    reason="Script supervision requires Linux or macOS",
+)
 @pytest.mark.asyncio
-async def test_supervisor_sigkill_terminates_supervised_process_group(
+@pytest.mark.parametrize("hard_parent_death", [True, False], ids=["supervisor-sigkill", "force-cancel"])
+async def test_supervised_script_group_dies_on_sigkill(
     manager: _ShellSupervisorManager,
     tmp_path: Path,
+    hard_parent_death: bool,
 ) -> None:
-    """A hard-crashed supervisor must not leave a script or its child running."""
+    """Neither a hard crash nor force-cancel may leave the watchdog, script, or grandchild running."""
     socket_path = manager.ensure()
     ready_path = tmp_path / "child-ready"
     child = (
@@ -1112,15 +1142,22 @@ async def test_supervisor_sigkill_terminates_supervised_process_group(
     supervisor = manager._supervisor
     assert supervisor is not None
     try:
-        supervisor.process.kill()
-        supervisor.process.wait(timeout=10)
+        if hard_parent_death:
+            supervisor.process.kill()
+            supervisor.process.wait(timeout=10)
+        else:
+            assert "Force-killed" in await _kill(socket_path, _extract_handle(result), force=True)
 
-        await assert_linux_pid_not_running(supervised_pid)
-        await assert_linux_pid_not_running(script_pid)
-        await assert_linux_pid_not_running(descendant_pid)
+        await _assert_script_pid_not_running(supervised_pid)
+        await _assert_script_pid_not_running(script_pid)
+        await _assert_script_pid_not_running(descendant_pid)
+        assert supervised_pid != script_pid, "the script was not launched under a watchdog"
     finally:
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(supervised_pid, signal.SIGKILL)
+        for pid in (script_pid, descendant_pid):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
 
 
 @pytest.mark.asyncio
@@ -1166,7 +1203,37 @@ async def test_supervisor_sigterm_preserves_target_graceful_exit(
         await _kill(socket_path, handle, force=True)
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux process-group cleanup regression")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "exit_code"),
+    [("raise SystemExit(23)", 23), ("import os, signal; os.kill(os.getpid(), signal.SIGTERM)", -signal.SIGTERM)],
+    ids=["exit-code", "signal"],
+)
+async def test_supervised_script_preserves_exit_status(
+    manager: _ShellSupervisorManager,
+    command: str,
+    exit_code: int,
+) -> None:
+    """A script's exit status must pass through its watchdog unchanged."""
+    socket_path = manager.ensure()
+    spawned = await spawn_background_via_supervisor(
+        socket_path,
+        namespace="ns",
+        argv=[sys.executable, "-c", command],
+        env=_MINIMAL_ENV,
+        cwd=None,
+        handle=f"shell:{'c' * 32}",
+    )
+    assert spawned.handle is not None
+    await _wait_for_finished(socket_path, spawned.handle)
+    status = await asyncio.to_thread(check_command_via_supervisor, socket_path, namespace="ns", handle=spawned.handle)
+    assert status.exit_code == exit_code
+
+
+@pytest.mark.skipif(
+    not (sys.platform.startswith("linux") or sys.platform == "darwin"),
+    reason="Script supervision requires Linux or macOS",
+)
 @pytest.mark.asyncio
 async def test_finished_script_kills_same_group_descendants(
     manager: _ShellSupervisorManager,
@@ -1189,6 +1256,7 @@ async def test_finished_script_kills_same_group_descendants(
         argv=[sys.executable, "-c", script, str(child_pid_path)],
         env=_MINIMAL_ENV,
         cwd=None,
+        handle=f"shell:{'d' * 32}",
     )
     assert spawned.handle is not None
     handle = spawned.handle
@@ -1203,7 +1271,7 @@ async def test_finished_script_kills_same_group_descendants(
         child_pid = int(child_pid_text)
 
         assert "FINISHED" in await _wait_for_finished(socket_path, handle)
-        await assert_linux_pid_not_running(child_pid)
+        await _assert_script_pid_not_running(child_pid)
     finally:
         if child_pid is not None:
             with contextlib.suppress(ProcessLookupError, PermissionError):

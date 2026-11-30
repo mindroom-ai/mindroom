@@ -212,7 +212,7 @@ async def test_static_runner_and_macos_local_runs_are_refused(tmp_path: Path, mo
     with pytest.raises(ScriptRunManagerError) as refused:
         await local_manager.run(_context(tmp_path / "local", mode="local"), source="print('ok')\n", workflow_run_id=RUN)
 
-    assert str(refused.value) == _REFUSAL
+    assert "requires Linux process-group containment" in str(refused.value)
     assert client.launched_run_ids == []
     assert manager.store.list_runs() == local_manager.store.list_runs() == []
 
@@ -340,7 +340,7 @@ def test_grants_include_memory_and_delegate_but_not_compact_context(tmp_path: Pa
     """A workflow may call what a plain script may not, except the tools that act on a calling turn."""
     context = _owner_context(tmp_path, ["calculator", "memory", "delegate", "compact_context", "dynamic_tools"])
 
-    entries = policy_module._visible_script_tool_entries(context, context.config, workflow=True)
+    entries = policy_module._visible_script_tool_entries(context, context.config, run_kind="workflow")
     workflow_toolkits = {entry.name for entry in entries}
     script_toolkits = {grant.toolkit_name for grant in resolve_script_launch_grants(context)}
 
@@ -353,18 +353,21 @@ def test_workflow_refuses_plain_script_toolkit(tmp_path: Path) -> None:
     """A workflow run cannot invoke the plain-script launcher, which would snapshot owner grants outside its ceiling."""
     context = _owner_context(tmp_path, ["calculator", "script"])
 
-    entries = policy_module._visible_script_tool_entries(context, context.config, workflow=True)
+    entries = policy_module._visible_script_tool_entries(context, context.config, run_kind="workflow")
 
     assert "script" not in {entry.name for entry in entries}
-    assert resolve_current_script_tool(context, ScriptToolGrant("script", "script_write"), workflow=True) is None
-    assert resolve_current_script_tool(context, ScriptToolGrant("calculator", "calculate"), workflow=True) is not None
+    assert resolve_current_script_tool(context, ScriptToolGrant("script", "script_write"), run_kind="workflow") is None
+    assert (
+        resolve_current_script_tool(context, ScriptToolGrant("calculator", "calculate"), run_kind="workflow")
+        is not None
+    )
 
 
 def test_tool_removed_after_launch_is_refused_at_the_call(tmp_path: Path) -> None:
     """A workflow's call is resolved from the owner's live tools at every call, in both directions."""
 
     def offered(context: ToolRuntimeContext, toolkit: str, function: str) -> bool:
-        return resolve_current_script_tool(context, ScriptToolGrant(toolkit, function), workflow=True) is not None
+        return resolve_current_script_tool(context, ScriptToolGrant(toolkit, function), run_kind="workflow") is not None
 
     context = _owner_context(tmp_path, ["calculator"])
     assert offered(context, "calculator", "calculate")

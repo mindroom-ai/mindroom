@@ -10,6 +10,9 @@ from mindroom.dispatch_source import (
     is_automation_source_kind,
     is_voice_event,
 )
+from mindroom.judgment.observation import JudgmentSummary
+from mindroom.llm.usage import ProviderCall, TokenCounts
+from mindroom.run_telemetry import RunTelemetry
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 
 from .context import (
@@ -27,6 +30,7 @@ from .context import (
     HookBindings,
     HookContext,
     HookContextSupport,
+    JudgmentCompletedContext,
     MessageEnrichContext,
     MessageEnvelope,
     MessageReceivedContext,
@@ -72,6 +76,7 @@ from .types import (
     EVENT_COMPACTION_BEFORE,
     EVENT_CONFIG_RELOADED,
     EVENT_CONTACT_BEFORE_SEND,
+    EVENT_JUDGMENT_COMPLETED,
     EVENT_MESSAGE_AFTER_RESPONSE,
     EVENT_MESSAGE_BEFORE_RESPONSE,
     EVENT_MESSAGE_CANCELLED,
@@ -120,6 +125,7 @@ __all__ = [
     "EVENT_COMPACTION_BEFORE",
     "EVENT_CONFIG_RELOADED",
     "EVENT_CONTACT_BEFORE_SEND",
+    "EVENT_JUDGMENT_COMPLETED",
     "EVENT_MESSAGE_AFTER_RESPONSE",
     "EVENT_MESSAGE_BEFORE_RESPONSE",
     "EVENT_MESSAGE_CANCELLED",
@@ -167,19 +173,24 @@ __all__ = [
     "HookRegistryState",
     "HookRoomStatePutter",
     "HookRoomStateQuerier",
+    "JudgmentCompletedContext",
+    "JudgmentSummary",
     "MessageEnrichContext",
     "MessageEnvelope",
     "MessageReceivedContext",
+    "ProviderCall",
     "ReactionReceivedContext",
     "RegisteredHook",
     "ResponseDraft",
     "ResponseResult",
     "RoomMemberJoinedContext",
     "RoomMemberLeftContext",
+    "RunTelemetry",
     "ScheduleFiredContext",
     "SenderKind",
     "SessionHookContext",
     "SystemEnrichContext",
+    "TokenCounts",
     "ToolAfterCallContext",
     "ToolBeforeCallContext",
     "ToolEnvironmentContext",

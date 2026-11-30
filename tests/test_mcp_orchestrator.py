@@ -78,7 +78,7 @@ def _config_with_code_agent(
     tmp_path: Path,
     *,
     role: str = "Write code",
-    external_trigger_policy: dict[str, object] | None = None,
+    triggers: dict[str, object] | None = None,
 ) -> Config:
     payload: dict[str, object] = {
         "models": {"default": {"provider": "openai", "id": "test-model"}},
@@ -89,8 +89,8 @@ def _config_with_code_agent(
             },
         },
     }
-    if external_trigger_policy is not None:
-        payload["external_trigger_policy"] = external_trigger_policy
+    if triggers is not None:
+        payload["triggers"] = triggers
     return validate_config_with_runtime(
         payload,
         _runtime_paths(tmp_path),
@@ -111,13 +111,13 @@ def test_config_update_plan_restarts_only_entities_using_changed_mcp_server(tmp_
     assert "plain" not in plan.restart
 
 
-def test_external_trigger_policy_change_does_not_restart_entities(tmp_path: Path) -> None:
+def test_triggers_change_does_not_restart_entities(tmp_path: Path) -> None:
     """Trigger policy is support config, not bot room membership."""
     plan = build_config_update_plan(
         current_config=_config_with_code_agent(tmp_path),
         new_config=_config_with_code_agent(
             tmp_path,
-            external_trigger_policy={"default_max_body_bytes": 4096, "max_body_bytes": 4096},
+            triggers={"default_max_body_bytes": 4096, "max_body_bytes": 4096},
         ),
         bots=dict.fromkeys(configured_entity_names(_config_with_code_agent(tmp_path)), MagicMock(running=True)),
     )
@@ -291,7 +291,7 @@ async def test_trigger_support_only_reload_rebinds_external_trigger_runtime(tmp_
     current_config = _config_with_code_agent(tmp_path)
     new_config = _config_with_code_agent(
         tmp_path,
-        external_trigger_policy={"default_max_body_bytes": 4096, "max_body_bytes": 4096},
+        triggers={"default_max_body_bytes": 4096, "max_body_bytes": 4096},
     )
     orchestrator = _MultiAgentOrchestrator(runtime_paths=_runtime_paths(tmp_path), config=current_config)
     orchestrator.running = True
@@ -956,7 +956,7 @@ async def test_update_config_removes_and_stops_entities_before_publishing_and_sy
     [
         pytest.param({"defaults": {"enable_streaming": False}}, False, id="publishes-during-replies"),
         pytest.param(
-            {"external_trigger_policy": {"default_max_body_bytes": 4096, "max_body_bytes": 4096}},
+            {"triggers": {"default_max_body_bytes": 4096, "max_body_bytes": 4096}},
             True,
             id="drained",
         ),

@@ -5,19 +5,16 @@ from __future__ import annotations
 import asyncio
 import math
 import os
-import site
 import sys
-import sysconfig
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
-from importlib import metadata as importlib_metadata
 from itertools import chain
-from pathlib import Path
 from typing import TYPE_CHECKING
 from weakref import ReferenceType, WeakKeyDictionary, ref
 
 from pydantic import StrictFloat  # noqa: TC002 - tool validation uses this annotation at runtime.
 
+from mindroom import monty_runtime
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.tool_function import ToolOutcome
 
@@ -51,39 +48,6 @@ def _sandbox_slots() -> asyncio.Semaphore:
     slots = asyncio.Semaphore(_MAX_PARALLEL_RUNS)
     _LOOP_SLOTS[loop] = ref(slots)
     return slots
-
-
-def _monty_binary_candidates(name: str) -> Iterator[Path]:
-    # The selected runtime distribution can live outside the worker's virtualenv.
-    try:
-        runtime = importlib_metadata.distribution("pydantic-monty-runtime")
-    except importlib_metadata.PackageNotFoundError:
-        pass
-    else:
-        for entry in runtime.files or ():
-            if entry.name == name:
-                yield Path(str(runtime.locate_file(entry))).absolute()
-
-    directories: list[Path] = []
-    if executable := sys.executable:
-        directories.append(Path(executable).absolute().parent)
-    if scripts := sysconfig.get_path("scripts"):
-        directories.append(Path(scripts).absolute())
-    if sys.prefix == sys.base_prefix and site.ENABLE_USER_SITE:
-        user_scheme = sysconfig.get_preferred_scheme("user")
-        directories.append(Path(sysconfig.get_path("scripts", scheme=user_scheme)).absolute())
-    # A symlinked base interpreter is only a fallback; prefer the active install's worker.
-    if executable:
-        directories.append(Path(executable).resolve().parent)
-    yield from (directory / name for directory in dict.fromkeys(directories))
-
-
-def _resolve_monty_binary() -> Path:
-    name = "monty.exe" if sys.platform == "win32" else "monty"
-    for candidate in _monty_binary_candidates(name):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return candidate
-    raise FileNotFoundError(_MISSING_BINARY_ERROR)
 
 
 def _bounded_text(parts: Iterable[str], limit: int) -> str:
@@ -230,7 +194,7 @@ class PythonSandboxTools(Toolkit):
         self.max_output_bytes = int(max_output_bytes)
         super().__init__(name=self.name, tools=(self.python_sandbox,))
 
-    @tool
+    @tool(read_only=True)
     async def python_sandbox(self, code: str, timeout: StrictFloat | None = None) -> str | ToolOutcome:  # noqa: ASYNC109
         """Run a Python 3.14 subset in an isolated Monty sandbox.
 
@@ -256,7 +220,7 @@ class PythonSandboxTools(Toolkit):
         counts_as_tool_failure = False
         try:
             try:
-                binary_path = _resolve_monty_binary()
+                binary_path = monty_runtime.resolve_monty_binary()
             except FileNotFoundError:
                 return self._error(_MISSING_BINARY_ERROR, counts_as_tool_failure=True)
             async with (

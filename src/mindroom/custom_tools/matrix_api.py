@@ -1332,7 +1332,7 @@ class MatrixApiTools(Toolkit):
             )
         return context, normalized_action, resolved_room_id
 
-    @tool(offer_background_after=False, offer_output_path=True)
+    @tool(offer_background_after=False, offer_output_path=True, read_only=True)
     async def matrix_api_read(
         self,
         action: Literal["get_state", "get_event", "search"],

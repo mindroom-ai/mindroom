@@ -154,7 +154,7 @@ def test_a_team_reply_records_the_history_scope_of_the_members_it_formed_with(tm
         )
     ]
     form_team = TeamResolution.team(
-        intent=TeamIntent.IMPLICIT_THREAD_TEAM,
+        intent=TeamIntent.EXPLICIT_MEMBERS,
         requested_members=[member.agent for member in members],
         member_statuses=members,
         mode=TeamMode.COLLABORATE,

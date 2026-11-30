@@ -115,7 +115,7 @@ def _catalog(runtime: ToolRuntimeContext) -> PreparedAgentToolCatalog:
     session = ConversationSession(session_id="session-1", kind="agent", owner_id="helper")
     return PreparedAgentToolCatalog(
         run=RunContext(run_id="generation-1", user_id=runtime.requester_id, session=session),
-        runtime_context=runtime,
+        authority=runtime,
         store=None,
         middleware=(),
         max_tool_calls_per_turn=None,

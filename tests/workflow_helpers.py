@@ -47,7 +47,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.providers.identity import model_identity
 from mindroom.script_runs.broker import ScriptRuntimeWorkerAuthority, ScriptToolBroker
-from mindroom.script_runs.launch_contract import GATEWAY_URL_ENV, RUN_ID_ENV, TOKEN_PATH_ENV
+from mindroom.script_runs.launch_contract import ENTRY_ENV, GATEWAY_URL_ENV, RUN_ID_ENV, TOKEN_PATH_ENV
 from mindroom.script_runs.manager import ScriptRunManager
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunRecord, ScriptRunState
 from mindroom.script_runs.reasons import (
@@ -116,7 +116,7 @@ if TYPE_CHECKING:
     from mindroom.script_runs.manager import ScriptRunLimits
     from mindroom.script_runs.models import ScriptToolGrant
     from mindroom.tool_jobs.runtime import BackgroundJob, JobGrant
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
     from mindroom.workflow_runs.engine import ResumeAccess
     from tests.tool_job_helpers import ProcessRuntime
 
@@ -275,6 +275,7 @@ class FakeWorkflowGateway:
 
 def sdk_env(monkeypatch: pytest.MonkeyPatch, gateway: FakeWorkflowGateway) -> None:
     """Point the SDK at *gateway* as the launcher would, with no pause between retries."""
+    monkeypatch.setenv(ENTRY_ENV, "workflow")
     monkeypatch.setenv(GATEWAY_URL_ENV, gateway.url)
     monkeypatch.setenv(RUN_ID_ENV, SCRIPT_RUN_ID)
     monkeypatch.setenv(TOKEN_PATH_ENV, str(gateway.token_path))
@@ -398,7 +399,7 @@ class _StackResolver:
         self,
         run: ScriptRunRecord,
         *,
-        context: ToolRuntimeContext,
+        context: ToolExecutionContext,
     ) -> ScriptRuntimeWorkerAuthority:
         return ScriptRuntimeWorkerAuthority(
             worker_id=run.worker_id,
@@ -1075,6 +1076,7 @@ class WorkflowStack:
                 await self.jobs.quiesce()
             await self.jobs.close_journal()
             release_background_tool_jobs(self.context.runtime_paths, self._instance)
+        await asyncio.to_thread(self.store.close)
         self._open()
         if self.has_jobs:
             await (await self.open_jobs()).recover()
@@ -1201,4 +1203,8 @@ def workflow_stack(
     """Build the engine harness with its `counter` toolkit registered for the block."""
     counting_tool = CountingTool(tmp_path / "counter.txt")
     with registered_toolkit("counter", counting_tool.toolkit()):
-        yield stack_type(tmp_path, counting_tool, **owner_options)
+        stack = stack_type(tmp_path, counting_tool, **owner_options)
+        try:
+            yield stack
+        finally:
+            stack.store.close()

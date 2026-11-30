@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, cast
 
 import httpcore2
 import httpx2
+import mcp.client.sse as mcp_sse_client
 import pytest
 from httpcore2._backends.anyio import AnyIOBackend
 from mcp import ClientSession, MCPError
@@ -646,6 +647,47 @@ async def test_sse_401_is_latched_and_classified_through_the_sdk(
 
     assert MCPServerManager._runtime_exception_has_http_status(exc_info.value, 401)
     assert handle.authorization_rejected()
+
+
+@pytest.mark.asyncio
+async def test_mcp_sse_open_does_not_change_other_sdk_clients_limits(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """MindRoom opens without a cap, but even a host stream opened while its session is live keeps the SDK limit."""
+    limits: list[int | None] = []
+    real_source = httpx2.EventSource
+
+    def event_source(response: httpx2.Response, *, max_event_size: int | None) -> httpx2.EventSource:
+        limits.append(max_event_size)
+        return real_source(response, max_event_size=max_event_size)
+
+    def sse_response(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            text="event: endpoint\ndata: /messages\n\n",
+            request=request,
+        )
+
+    monkeypatch.setattr(httpx2, "EventSource", event_source)
+    monkeypatch.setattr(
+        transport_module,
+        "ServerFetchAsyncHTTPX2Transport",
+        lambda **_kwargs: httpx2.MockTransport(sse_response),
+    )
+    url = "https://mcp.example/events"
+    handle = build_transport_handle("demo", MCPServerConfig(transport="sse", url=url), _runtime_paths(tmp_path))
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(sse_response)) as host_client:
+        async with handle.opener(), mcp_sse_client.sse_within_origin(host_client, url):
+            pass
+        async with mcp_sse_client.sse_within_origin(host_client, url):
+            pass
+        async with mcp_sse_client.sse_within_origin(host_client, url, max_event_size=4096):
+            pass
+
+    assert limits == [None, 1048576, 1048576, 4096]
 
 
 @asynccontextmanager

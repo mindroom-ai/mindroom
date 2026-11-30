@@ -19,8 +19,8 @@ from mindroom import github_client as ghc
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.approval.tool_approval import evaluate_tool_approval, tool_may_require_approval, toolkit_approval_alias
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
-from mindroom.config.external_trigger_policy import ExternalTriggerPolicyConfig, GitHubEventSourceConfig
 from mindroom.config.main import Config
+from mindroom.config.triggers import GitHubEventSourceConfig, TriggersConfig
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.credentials.manager import CredentialsUnreadableError
 from mindroom.custom_tools.triggers import TriggersTools
@@ -83,7 +83,7 @@ def _config(
     state = MatrixState.load(runtime_paths=paths)
     state.add_room("lobby", _ROOM, "#lobby:example.org", "Lobby")
     save_matrix_state(state, paths)
-    policy = ExternalTriggerPolicyConfig(
+    policy = TriggersConfig(
         event_sources=event_sources or {},
         github_pr_polling_enabled=github_pr_polling_enabled,
         min_github_pr_poll_interval_seconds=min_poll,
@@ -95,7 +95,7 @@ def _config(
         "models": {"default": {"provider": "openai", "id": "gpt-test"}},
         "agents": {"dev": dev},
         "rooms": {"lobby": {"display_name": "Lobby"}},
-        "external_trigger_policy": policy.model_dump(mode="json"),
+        "triggers": policy.model_dump(mode="json"),
     }
     return bind_runtime_paths(Config.model_validate(raw), paths), paths
 

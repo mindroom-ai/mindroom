@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 import mindroom.workflow as workflow_sdk
+from mindroom.script_runs.launch_contract import ENTRY_ENV, RUN_ID_ENV
 from tests.workflow_helpers import TOKEN, FakeWorkflowGateway, completed, failed, sdk_env
 
 if TYPE_CHECKING:
@@ -55,6 +56,71 @@ def run_source(sdk: ModuleType, tmp_path: Path) -> Callable[[str], None]:
         sdk.run_workflow(str(path))
 
     return run
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("agent", ("hi",)),
+        ("spawn", ("peer",)),
+        ("phase", ("work",)),
+        ("log", ("ready",)),
+        ("now", ()),
+        ("random", ()),
+        ("ask_user", ("Ready?",)),
+        ("sleep", (0,)),
+        ("sleep_until", ("2026-01-01T00:00:00Z",)),
+        ("send", ("peer", "hi")),
+        ("inbox", ()),
+        ("state.get", ("key",)),
+        ("state.set", ("key", 1)),
+        ("run", ("saved",)),
+    ],
+)
+def test_plain_script_refuses_durable_helpers(
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    arguments: tuple[object, ...],
+) -> None:
+    """Plain scripts get durable workflow guidance rather than a missing main(args) error."""
+    monkeypatch.setenv(ENTRY_ENV, "script")
+    monkeypatch.setenv(RUN_ID_ENV, "plain")
+    namespace, _, method = name.partition(".")
+    helper = getattr(workflow_sdk, namespace)
+    if method:
+        helper = getattr(helper, method)
+    with pytest.raises(
+        workflow_sdk.WorkflowError,
+        match=r"only available inside durable workflows \(use the workflow tool\)",
+    ):
+        helper(*arguments)
+
+
+@pytest.mark.parametrize(("name", "value"), [("sleep", 0), ("sleep_until", "2026-01-01T00:00:00Z")])
+def test_inline_cli_refuses_timers(monkeypatch: pytest.MonkeyPatch, name: str, value: object) -> None:
+    """Both timers are SDK exports, but an inline token does not make a workflow durable."""
+    monkeypatch.delenv(RUN_ID_ENV, raising=False)
+    monkeypatch.setenv("MINDROOM_AGENT_CLI_TOKEN", "unused")
+    assert name in workflow_sdk.__all__
+    with pytest.raises(workflow_sdk.WorkflowError, match=rf"{name}\(\) is only available inside durable workflows"):
+        getattr(workflow_sdk, name)(value)
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [("list_tools", ()), ("search_tools", ("shell",)), ("describe_tool", ("shell",))],
+)
+def test_plain_script_refuses_inline_discovery_even_with_cli_token(
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    arguments: tuple[object, ...],
+) -> None:
+    """An inherited inline token does not turn a background script into an inline session."""
+    monkeypatch.setenv(ENTRY_ENV, "script")
+    monkeypatch.setenv(RUN_ID_ENV, "plain")
+    monkeypatch.setenv("MINDROOM_AGENT_CLI_TOKEN", "unused")
+    with pytest.raises(workflow_sdk.WorkflowError, match="only available in inline Python or CLI execution"):
+        getattr(workflow_sdk, name)(*arguments)
 
 
 @pytest.mark.usefixtures("in_main")
