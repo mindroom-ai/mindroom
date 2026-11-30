@@ -129,6 +129,9 @@ class MatrixDeliveryWorker:
         compare=False,
     )
 
+    # A deferred row must become wire-ready before its first claim freezes it.
+    prepare_before_claim: Callable[[MatrixDelivery], Awaitable[bool]] | None = None
+
     def _delivery_lock(self, delivery_id: str) -> asyncio.Lock:
         """Return the lock ordering visible delivery for one durable identity."""
         lock = self.delivery_locks.get(delivery_id)
@@ -149,8 +152,9 @@ class MatrixDeliveryWorker:
         edits_event_id: str | None = None,
         permanent_failure_reason: str | None = None,
         turn_key: str | None = None,
+        defer_send: bool = False,
     ) -> str | None:
-        """Enqueue, claim, send, and acknowledge one delivery.
+        """Enqueue a delivery and send it unless recovery owes its preparation.
 
         Enqueueing an already-attempted delivery leaves the stored payload
         alone, so a turn that ran twice still sends what was sent the first
@@ -161,8 +165,8 @@ class MatrixDeliveryWorker:
 
         Nothing means the delivery must not become visible: either the store
         refused the intent, the row was retired between recording it and
-        claiming it, or a FINAL already superseded an INITIAL. None is a
-        failure to report.
+        claiming it, or a FINAL already superseded an INITIAL. A deferred row
+        also returns None; its preparation and send are owed to recovery.
 
         A refusal is the one outcome that must leave the turn where it was.
         Nothing durable owes the answer afterwards -- there is no row -- so
@@ -188,6 +192,7 @@ class MatrixDeliveryWorker:
                 edits_event_id=edits_event_id,
                 permanent_failure_reason=permanent_failure_reason,
                 turn_key=turn_key,
+                defer_send=defer_send,
             )
         return await self._finish_flush(outcome)
 
@@ -221,6 +226,8 @@ class MatrixDeliveryWorker:
                 return ReplyRowDelivery(enqueue=enqueued)
             if self.handoff is not None and enqueued.settled_event_ids:
                 self.handoff(enqueued.settled_event_ids)
+            if prepared.defer_send:
+                return ReplyRowDelivery(enqueue=enqueued)
             if not await self._flush_reply_rows(request.reply_id, before_sequence=enqueued.sequence):
                 # An earlier row cannot be sent yet; recovery sends both in order.
                 return ReplyRowDelivery(enqueue=enqueued)
@@ -304,6 +311,7 @@ class MatrixDeliveryWorker:
         edits_event_id: str | None,
         permanent_failure_reason: str | None,
         turn_key: str | None,
+        defer_send: bool = False,
     ) -> _FlushOutcome:
         """Finish a delivery whose durable handoff may already have committed."""
         completed: _FlushOutcome | None = None
@@ -334,7 +342,7 @@ class MatrixDeliveryWorker:
                 return completed
             if handoff is not None:
                 handoff(handed_over)
-            if process_shutdown_requested:
+            if defer_send or process_shutdown_requested:
                 completed = _FlushOutcome(event_id=None)
                 return completed
             outcome = await self._flush(
@@ -450,6 +458,29 @@ class MatrixDeliveryWorker:
             )
         return await self._finish_flush(outcome)
 
+    async def _prepare_pending_delivery(self, delivery_id: str, stage: DeliveryStage) -> _FlushOutcome | None:
+        """Return a retry or permanent refusal when preparation cannot produce a claimable payload."""
+        if self.prepare_before_claim is None:
+            return None
+        pending = await self.store.load_matrix_delivery(delivery_id=delivery_id, stage=stage)
+        if (
+            pending is None
+            or pending.attempted
+            or pending.retired
+            or pending.permanently_failed
+            or pending.acknowledged_event_id is not None
+        ):
+            return None
+        try:
+            if await self.prepare_before_claim(pending):
+                return None
+        except PermanentDeliveryError as error:
+            outcome = await self._record_permanent_failure(pending, error)
+            if pending.reply_id is not None and self.reply_row_resolved is not None:
+                self.reply_row_resolved(pending.reply_id)
+            return outcome
+        return _FlushOutcome(event_id=None, retry_required=True)
+
     async def _flush(
         self,
         *,
@@ -459,6 +490,9 @@ class MatrixDeliveryWorker:
         on_cancelled: Callable[[], None] | None = None,
     ) -> _FlushOutcome:
         """Send one delivery while holding its visible-delivery lock."""
+        preparation_outcome = await self._prepare_pending_delivery(delivery_id, stage)
+        if preparation_outcome is not None:
+            return preparation_outcome
         claimed = await self.store.claim_matrix_delivery(
             delivery_id=delivery_id,
             stage=stage,
@@ -618,13 +652,16 @@ class MatrixDeliveryWorker:
         try:
             event_id = await self.send(claimed)
         except PermanentDeliveryError as error:
-            failure = await self.store.record_permanent_matrix_delivery_failure(
-                delivery_id=claimed.delivery_id,
-                stage=claimed.stage,
-                reason=str(error),
-            )
-            return _FlushOutcome(event_id=failure.acknowledged_event_id, reply_effects=failure.reply_effects)
+            return await self._record_permanent_failure(claimed, error)
         return await self._acknowledge(claimed, event_id)
+
+    async def _record_permanent_failure(self, delivery: MatrixDelivery, error: PermanentDeliveryError) -> _FlushOutcome:
+        failure = await self.store.record_permanent_matrix_delivery_failure(
+            delivery_id=delivery.delivery_id,
+            stage=delivery.stage,
+            reason=str(error),
+        )
+        return _FlushOutcome(event_id=failure.acknowledged_event_id, reply_effects=failure.reply_effects)
 
     async def _acknowledge(self, claimed: MatrixDelivery, event_id: str) -> _FlushOutcome:
         """Bind the row, completing in the same transaction the turn a non-AI FINAL answers.

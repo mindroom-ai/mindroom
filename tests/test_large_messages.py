@@ -660,15 +660,33 @@ async def test_sidecar_upload_refused_by_a_stopped_owner_logs_at_warning(
         client.begin_process_shutdown_transport_fence()
 
     try:
-        with capture_logs() as logs, pytest.raises(MatrixSidecarUploadError) as raised:
-            await upload_json_sidecar(client, "!room:server", {"body": "full"}, room_encrypted=False, durable=True)
+        with capture_logs() as logs:
+            assert await upload_json_sidecar(
+                client,
+                "!room:server",
+                {"body": "full"},
+                room_encrypted=False,
+                durable=True,
+            ) == (
+                None,
+                None,
+            )
+            with pytest.raises(MatrixSidecarUploadError) as raised:
+                await upload_json_sidecar(
+                    client,
+                    "!room:server",
+                    {"body": "full"},
+                    room_encrypted=False,
+                    durable=True,
+                    raise_on_local_error=True,
+                )
     finally:
         if session is not None:
             await session.close()
     assert isinstance(raised.value.__cause__, cause)
     assert [(log["event"], log["log_level"], "exc_info" in log) for log in logs] == [
         ("Failed to upload text", log_level, log_level == "error"),
-    ]
+    ] * 2
 
 
 @pytest.mark.asyncio
@@ -1360,13 +1378,45 @@ async def test_prepare_large_message_preview_html_follows_the_truncated_text(
         return calculate_event_size(event)
 
     assert size(result) <= _MATRIX_EVENT_HARD_LIMIT
-    # Sidecar-backed previews use most of the hard limit; sidecarless HTML first fits the softer preview budget.
-    if not upload_succeeds:
-        assert "<strong>bold</strong>" in preview["formatted_body"]
-        return
+    # A preview one quarter longer would not fit, even if its outer fallback were empty.
     longer_body = _create_preview(text, int(len(preview["body"].encode("utf-8")) * 1.25))
     longer = {**preview, "body": longer_body, "formatted_body": markdown_to_html(longer_body)}
     assert size({**result, "body": "", "m.new_content": longer} if is_edit else longer) > _MATRIX_EVENT_HARD_LIMIT
+
+
+@pytest.mark.asyncio
+async def test_encrypted_rich_edit_fallback_keeps_all_text_that_fits_on_wire() -> None:
+    """Refusing a sidecar must not truncate an edit that only exceeded the soft edit limit."""
+    room_id = "!room:server"
+    client = _UploadClient(_bare_upload_error(507))
+    text = "| Sample | Result |\n|---|---|\n| A | **ok** |\n\n" + "x" * 14_900
+    html = markdown_to_html(text)
+    message = {"body": text, "msgtype": "m.text", "format": "org.matrix.custom.html", "formatted_body": html}
+    edit = {
+        "msgtype": "m.text",
+        "body": f"* {text}",
+        "m.new_content": message,
+        "m.relates_to": {"rel_type": "m.replace", "event_id": "$target"},
+    }
+    assert calculate_event_size(edit) > EDIT_MESSAGE_SIZE_LIMIT
+    assert _actual_encrypted_event_size(edit, room_id=room_id) <= _MATRIX_EVENT_HARD_LIMIT
+
+    with patch("mindroom.matrix.large_messages.markdown_to_html") as render:
+        result = await prepare_large_message(
+            client,
+            room_id,
+            edit,
+            room_encrypted=True,
+            prepare_for_encrypted_delivery=True,
+        )
+
+    render.assert_not_called()
+    assert result["body"] == edit["body"]
+    assert result["m.new_content"]["body"] == text
+    assert result["m.new_content"]["format"] == "org.matrix.custom.html"
+    assert result["m.new_content"]["formatted_body"] == html
+    assert "io.mindroom.long_text" not in result["m.new_content"]
+    assert _actual_encrypted_event_size(result, room_id=room_id) <= _MATRIX_EVENT_HARD_LIMIT
 
 
 @pytest.mark.asyncio

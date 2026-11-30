@@ -644,6 +644,7 @@ class PreparedReplyRow:
     permanent_failure_reason: str | None = None
     # The body an edit carries when the reply's create binds its target only after this row is prepared.
     new_text: str | None = None
+    defer_send: bool = False
 
 
 @dataclass(frozen=True, slots=True)

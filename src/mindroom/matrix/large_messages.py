@@ -494,7 +494,6 @@ def _fit_preview(
     continuation_indicator: str,
     calculate_event_size: Callable[[dict[str, Any]], int],
     inline_media_source: Mapping[str, Any] | None = None,
-    size_limit: int = _MATRIX_EVENT_HARD_LIMIT,
 ) -> dict[str, Any]:
     """Return the preview whose event fits, shrinking its text in proportion to the overshoot.
 
@@ -514,13 +513,13 @@ def _fit_preview(
     limit = len(preview_content["body"].encode("utf-8"))
     preview = build(limit)
     used = calculate_event_size(preview)
-    if used <= size_limit:
+    if used <= _MATRIX_EVENT_HARD_LIMIT:
         return preview
     overhead = calculate_event_size(build(0))
-    if overhead > size_limit:
+    if overhead > _MATRIX_EVENT_HARD_LIMIT:
         raise MatrixEventTooLargeError(_UNREPRESENTABLE_MESSAGE_ERROR)
-    budget = size_limit - overhead
-    while used > size_limit:
+    budget = _MATRIX_EVENT_HARD_LIMIT - overhead
+    while used > _MATRIX_EVENT_HARD_LIMIT:
         limit = int(limit * budget / (used - overhead) * _PREVIEW_SHRINK_MARGIN)
         preview = build(limit)
         used = calculate_event_size(preview)
@@ -624,6 +623,7 @@ async def _build_file_content(
         full_content,
         room_encrypted=room_encrypted,
         durable=durable,
+        **({"raise_on_local_error": True} if durable else {}),
     )
 
     available = size_limit - _LARGE_MESSAGE_PREVIEW_OVERHEAD_BYTES
@@ -755,12 +755,13 @@ async def upload_json_sidecar(
     *,
     room_encrypted: bool,
     durable: bool = False,
+    raise_on_local_error: bool = False,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Upload one JSON payload as an MXC sidecar and return ``(mxc_uri, file_info)``.
 
     ``room_encrypted`` is the authoritative room encryption state and decides whether the upload is encrypted.
-    A ``durable`` caller freezes the result, so transient homeserver failures are waited out and local upload
-    exceptions raise ``MatrixSidecarUploadError``. Other upload failures return ``(None, None)``.
+    A ``durable`` caller waits out transient homeserver failures. With ``raise_on_local_error`` it also raises
+    ``MatrixSidecarUploadError`` on local upload exceptions. Otherwise failed uploads return ``(None, None)``.
     """
     text_bytes = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     try:
@@ -812,7 +813,7 @@ async def upload_json_sidecar(
         )
         log = logger.warning if shutdown_fenced else logger.exception
         log("Failed to upload text")
-        if durable:
+        if durable and raise_on_local_error:
             msg = "Failed to upload Matrix message sidecar"
             raise MatrixSidecarUploadError(msg) from error
         return None, None
@@ -833,34 +834,18 @@ def _build_text_fallback_content(
         msg = "Large message needs a sidecar, which could not be used"
         raise MatrixEventTooLargeError(msg)
     preview_limit = max(0, size_limit - _LARGE_MESSAGE_PREVIEW_OVERHEAD_BYTES)
+    body = _create_preview(preview_text, preview_limit, continuation_indicator=_SIDECAR_UPLOAD_FALLBACK_INDICATOR)
     preview_content: dict[str, Any] = {
         "msgtype": "m.notice" if source_content.get("msgtype") == "m.notice" else "m.text",
-        "body": preview_text,
+        "body": body,
     }
     _copy_preview_metadata(source_content, preview_content)
     if isinstance(formatted_body, str):
-        preview_content.update(format="org.matrix.custom.html", formatted_body=formatted_body)
-        try:
-            return _fit_preview(
-                preview_content,
-                preview_text,
-                continuation_indicator=_SIDECAR_UPLOAD_FALLBACK_INDICATOR,
-                calculate_event_size=calculate_event_size,
-                size_limit=size_limit,
-            )
-        except MatrixEventTooLargeError:
-            # The fixed metadata leaves no room for HTML, even with an empty body.
-            preview_content.pop("format")
-            preview_content.pop("formatted_body")
-    while True:
-        preview_content["body"] = _create_preview(
-            preview_text,
-            preview_limit,
-            continuation_indicator=_SIDECAR_UPLOAD_FALLBACK_INDICATOR,
+        preview_content.update(
+            format="org.matrix.custom.html",
+            formatted_body=formatted_body if body == preview_text else markdown_to_html(body),
         )
-        if calculate_event_size(preview_content) <= size_limit or preview_limit == 0:
-            return preview_content
-        preview_limit //= 2
+    return preview_content
 
 
 def _ensure_minimum_preview_can_fit(
@@ -1180,6 +1165,7 @@ async def prepare_large_message(
             content,
             room_encrypted=encrypted_delivery_safe,
             durable=prepare_for_encrypted_delivery,
+            **({"raise_on_local_error": True} if prepare_for_encrypted_delivery else {}),
         )
         if not sidecar_upload_is_usable(
             mxc_uri,
@@ -1278,6 +1264,14 @@ async def prepare_large_message(
             fallback_log = "large_message_sidecar_envelope_too_large_using_text_fallback"
 
     if not sidecar_usable:
+        logger.warning(
+            fallback_log,
+            room_id=room_id,
+            original_size_bytes=current_size,
+            is_edit=is_edit,
+            has_mxc_uri=bool(mxc_uri),
+            has_file_info=bool(file_info),
+        )
         modified_content = _fit_large_message_text_fallback(
             content,
             source_content,
@@ -1288,14 +1282,6 @@ async def prepare_large_message(
             is_edit=is_edit,
             room_encrypted=room_encrypted,
             calculate_event_size=calculate_delivery_event_size,
-        )
-        logger.warning(
-            fallback_log,
-            room_id=room_id,
-            original_size_bytes=current_size,
-            is_edit=is_edit,
-            has_mxc_uri=bool(mxc_uri),
-            has_file_info=bool(file_info),
         )
 
     _ensure_event_fits(

@@ -469,6 +469,8 @@ class MatrixDelivery:
     reply_sequence: int | None = None
     # What the row's acknowledgement and late edit target need; never sent.
     reply_row: ReplyRowFacts | None = None
+    # An earlier create must bind the edit target before this row can be claimed.
+    edit_target_pending: bool = False
 
     @property
     def permanently_failed(self) -> bool:

@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 
 _OUTBOX_COLUMNS = """
     delivery_id, stage, event_type, room_id, membership_epoch, thread_id, transaction_id,
-    payload_json, result_json, edits_event_id, acknowledged_event_id, created_at_ns,
+    payload_json, result_json, edits_event_id, edit_target_pending, acknowledged_event_id, created_at_ns,
     attempted, retired, permanent_failure_reason, sending_device_id,
     reply_id, span_id, reply_sequence, reply_row_json
 """
@@ -231,6 +231,39 @@ def enqueue(
         ),
     )
     return transaction_id
+
+
+def update_unattempted_payload(
+    transaction: Transaction,
+    principal_id: str,
+    *,
+    delivery_id: str,
+    stage: DeliveryStage,
+    payload: Mapping[str, object],
+    result: Mapping[str, object] | None,
+    reply_row: ReplyRowFacts | None = None,
+) -> bool:
+    """Replace deferred content without changing the identity of a live, unclaimed row."""
+    return (
+        transaction.fetchone(
+            """
+        UPDATE matrix_delivery_outbox
+        SET payload_json = ?, result_json = ?, reply_row_json = COALESCE(?, reply_row_json)
+        WHERE principal_id = ? AND delivery_id = ? AND stage = ?
+          AND attempted = 0 AND retired = 0 AND acknowledged_event_id IS NULL AND permanent_failure_reason IS NULL
+        RETURNING delivery_id
+        """,
+            (
+                _delivery_payload_json(principal_id, delivery_id, stage, payload),
+                _delivery_result_json(result),
+                None if reply_row is None else _reply_row_json(reply_row),
+                principal_id,
+                delivery_id,
+                stage.value,
+            ),
+        )
+        is not None
+    )
 
 
 def is_attempted(
@@ -867,6 +900,7 @@ def _delivery(row: Row) -> MatrixDelivery:
         transaction_id=row["transaction_id"],
         payload=payload,
         edits_event_id=row["edits_event_id"],
+        edit_target_pending=bool(row["edit_target_pending"]),
         acknowledged_event_id=row["acknowledged_event_id"],
         created_at_ns=int(row["created_at_ns"]),
         result=result,

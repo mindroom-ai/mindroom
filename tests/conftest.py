@@ -133,6 +133,7 @@ from mindroom.event_journal import (
     turn_rows,
 )
 from mindroom.event_journal import reads as journal_reads
+from mindroom.event_journal.models import ReplyRowFacts
 from mindroom.event_journal.outbox import matrix_delivery_payload
 from mindroom.execution_preparation import _build_unseen_context_messages
 from mindroom.final_delivery import Completed, Failed, FailureCause, FinalDeliveryOutcome, TurnEnding
@@ -1939,6 +1940,34 @@ class FakeOutbox:
         """Return one delivery without claiming it."""
         return self.rows.get((delivery_id, stage.value))
 
+    async def update_unattempted_matrix_delivery(
+        self,
+        *,
+        delivery_id: str,
+        stage: DeliveryStage,
+        payload: Mapping[str, object],
+        result: Mapping[str, object] | None,
+        reply_row: ReplyRowFacts | None = None,
+    ) -> bool:
+        """Install a prepared payload only while the delivery is live and unclaimed."""
+        key = (delivery_id, stage.value)
+        row = self.rows.get(key)
+        if (
+            row is None
+            or row.attempted
+            or row.retired
+            or row.acknowledged_event_id is not None
+            or row.permanently_failed
+        ):
+            return False
+        self.rows[key] = replace(
+            row,
+            payload=matrix_delivery_payload(self.principal_id, delivery_id, stage, payload),
+            result=result,
+            reply_row=row.reply_row if reply_row is None else reply_row,
+        )
+        return True
+
     async def record_permanent_matrix_delivery_failure(
         self,
         *,
@@ -2223,6 +2252,24 @@ class DiesAfterAcknowledgement:
     async def load_matrix_delivery(self, *, delivery_id: str, stage: DeliveryStage) -> MatrixDelivery | None:
         """Return one delivery without claiming it."""
         return await self.inner.load_matrix_delivery(delivery_id=delivery_id, stage=stage)
+
+    async def update_unattempted_matrix_delivery(
+        self,
+        *,
+        delivery_id: str,
+        stage: DeliveryStage,
+        payload: Mapping[str, object],
+        result: Mapping[str, object] | None,
+        reply_row: ReplyRowFacts | None = None,
+    ) -> bool:
+        """Install a prepared payload before the wrapped store claims it."""
+        return await self.inner.update_unattempted_matrix_delivery(
+            delivery_id=delivery_id,
+            stage=stage,
+            payload=payload,
+            result=result,
+            reply_row=reply_row,
+        )
 
     async def record_permanent_matrix_delivery_failure(
         self,

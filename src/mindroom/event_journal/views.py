@@ -50,6 +50,7 @@ if TYPE_CHECKING:
         PendingPage,
         PermanentDeliveryFailure,
         RefreshRequest,
+        ReplyRowFacts,
         RoomPage,
         SemanticConsumer,
         UnreadableMatrixDelivery,
@@ -633,6 +634,25 @@ class MatrixDeliveryView(_MembershipEpochView):
     async def load_matrix_delivery(self, *, delivery_id: str, stage: DeliveryStage) -> MatrixDelivery | None:
         """Return one delivery without claiming it."""
         return await self._read(outbox.load, delivery_id=delivery_id, stage=stage)
+
+    async def update_unattempted_matrix_delivery(
+        self,
+        *,
+        delivery_id: str,
+        stage: DeliveryStage,
+        payload: Mapping[str, object],
+        result: Mapping[str, object] | None,
+        reply_row: ReplyRowFacts | None = None,
+    ) -> bool:
+        """Install a prepared payload only while the delivery is live and unclaimed."""
+        return await self._write(
+            outbox.update_unattempted_payload,
+            delivery_id=delivery_id,
+            stage=stage,
+            payload=payload,
+            result=result,
+            reply_row=reply_row,
+        )
 
     async def record_permanent_matrix_delivery_failure(
         self,

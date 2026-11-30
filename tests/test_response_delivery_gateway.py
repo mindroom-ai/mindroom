@@ -34,6 +34,7 @@ from mindroom.constants import (
     TOOL_TRACE_CONTENT_KEY,
 )
 from mindroom.delivery_gateway import (
+    _WIRE_PREPARATION_PENDING_KEY,
     DeliveryGateway,
     DeliveryGatewayDeps,
     DeliveryStage,
@@ -60,6 +61,7 @@ from mindroom.final_delivery import (
     Completed,
     Failed,
     FailureCause,
+    Owed,
     StreamTransportOutcome,
     Suppressed,
     Suppression,
@@ -76,7 +78,7 @@ from mindroom.matrix.large_messages import (
 from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
 from mindroom.message_target import MessageTarget
 from mindroom.reply_presentation import NoteKind, Presentation, Segment, note_segment
-from mindroom.reply_scope import current_span, initial_write, terminal_write
+from mindroom.reply_scope import current_span, initial_write
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.response_sources import ResponseSources
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
@@ -1878,62 +1880,172 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert client.room_send.await_count == 1
         assert delivery.result is None
 
-    @pytest.mark.parametrize("reply_scoped", [False, True], ids=["final-message", "reply-write"])
-    async def test_local_sidecar_failure_leaves_no_row_to_freeze(
+    @pytest.mark.parametrize("existing_event_id", [None, "$placeholder"], ids=["message", "edit"])
+    async def test_completed_reply_waits_for_its_sidecar_without_losing_the_answer(
         self,
         tmp_path: Path,
         alice: PrincipalStore,
-        reply_scoped: bool,
+        existing_event_id: str | None,
     ) -> None:
-        """A replacement client can send the full reply under the same durable identity after a local upload failure."""
+        """A finished reply survives a failed upload, then resends its first frozen wire payload after a failed send."""
         gateway = _gateway(tmp_path, alice)
         poisoned = gateway.deps.runtime.client
         poisoned.upload.side_effect = nio.LocalProtocolError("local transport detail")
+        body = "Sample preparation.\n\n🔧 `shell` [1]\n\n| Item | Result |\n|---|---|\n| A | **ok** |"
+        tool_call = ToolTraceEntry(
+            type="tool_call_completed",
+            tool_name="shell",
+            result_preview="Sample detail. " * 3900,
+        )
+        request = replace(self._final_request(body), existing_event_id=existing_event_id, tool_trace=[tool_call])
+
+        outcome = await final_in_span(gateway, alice, request, end_failed_span=True)
+
+        assert outcome.ending == Owed()
+        reply = await alice.replies.for_sources(("$cause",))
+        assert reply is not None
+        assert reply.state is not rl.ReplyState.FAILED
+        assert "Delivery failed" not in reply.presentation
+        pending = await _turn_row(alice, DeliveryStage.FINAL)
+        assert not pending.attempted
+        assert pending.acknowledged_event_id is None
+        assert pending.result == {_WIRE_PREPARATION_PENDING_KEY: True}
+        original = pending.payload["m.new_content"] if existing_event_id is not None else pending.payload
+        assert original["body"] == body
+        assert original[TOOL_TRACE_CONTENT_KEY]["events"][0]["result_preview"] == tool_call.result_preview
+        poisoned.upload.assert_awaited_once()
+        poisoned.room_send.assert_not_awaited()
+
         healthy = _gateway(tmp_path, alice).deps.runtime.client
         uri = "mxc://localhost/retried-sidecar"
         healthy.upload.return_value = (nio.UploadResponse(uri), None)
-        healthy.room_send.return_value = nio.RoomSendResponse(event_id="$sent", room_id=_ROOM_ID)
-        body = "Sample preparation.\n\n🔧 `shell` [1]\n\n| Item | Result |\n|---|---|\n| A | **ok** |"
-        content = _marked(body, [{**_SHELL, "result_preview": "x" * 70_000}])
+        healthy.room_send.side_effect = [
+            nio.LocalProtocolError("lost transport"),
+            nio.RoomSendResponse("$sent", _ROOM_ID),
+        ]
+        gateway.deps.runtime.client = healthy
+        assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=0, failed=1)
+
+        frozen = await _turn_row(alice, DeliveryStage.FINAL)
+        assert frozen.attempted
+        assert frozen.acknowledged_event_id is None
+        assert frozen.result is None
+        assert frozen.edits_event_id == existing_event_id
+        sent = frozen.payload["m.new_content"] if existing_event_id is not None else frozen.payload
+        assert sent["io.mindroom.long_text"]["is_complete_content"] is True
+        assert "<table>" in sent["formatted_body"]
+        file = sent["file"]
+        assert file["url"] == uri
+        uploaded = healthy.upload.await_args.kwargs["data_provider"](None, None).read()
+        full = json.loads(decrypt_attachment(uploaded, file["key"]["k"], file["hashes"]["sha256"], file["iv"]))
+        assert (full["m.new_content"] if existing_event_id is not None else full) == original
+        assert not await alice.update_unattempted_matrix_delivery(
+            delivery_id=frozen.delivery_id,
+            stage=frozen.stage,
+            payload={"body": "must not replace"},
+            result=None,
+        )
+
+        assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=1, failed=0)
+        acknowledged = await _turn_row(alice, DeliveryStage.FINAL)
+        assert acknowledged.acknowledged_event_id == "$sent"
+        healthy.upload.assert_awaited_once()
+        first_send, retry = healthy.room_send.await_args_list
+        assert first_send == retry
+        assert retry.kwargs["content"] == frozen.payload == acknowledged.payload
+        assert retry.kwargs["tx_id"] == pending.transaction_id
+
+    async def test_deferred_final_message_recovers_without_a_reply_span(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+    ) -> None:
+        """A durable send with no reply span also records its preparation debt for recovery."""
+        gateway = _gateway(tmp_path, alice)
+        client = gateway.deps.runtime.client
+        client.upload.side_effect = nio.LocalProtocolError("local transport detail")
+        body = "x" * 70_000
         request = SendTextRequest(
             target=MessageTarget.resolve(_ROOM_ID, None, "$cause"),
             response_text=body,
             delivery_turn_id="$cause",
+            delivery_result={"sample_result": "kept"},
         )
 
-        async with reply_span(alice, source_event_id="$cause", room_id=_ROOM_ID) as handle:
-            if reply_scoped:
-                write = terminal_write(handle, handle.presentation(body, ()), state=rl.ReplyState.COMPLETED)
-                request = replace(request, reply_write=write)
-            failed = await gateway._send_content(request, _ROOM_ID, content)
-            assert failed == MatrixDeliveryFailure(
-                MatrixDeliveryFailureKind.SEND_EXCEPTION,
-                "Failed to upload Matrix message sidecar",
-            )
-            assert await _turn_rows(alice) == []
-            poisoned.upload.assert_awaited_once()
-            poisoned.room_send.assert_not_awaited()
+        assert await gateway._send_content(
+            request,
+            _ROOM_ID,
+            {"msgtype": "m.text", "body": body},
+        ) == MatrixDeliveryFailure(
+            MatrixDeliveryFailureKind.SEND_EXCEPTION,
+            "Failed to upload Matrix message sidecar",
+        )
+        pending = await _turn_row(alice, DeliveryStage.FINAL)
+        assert not pending.attempted
+        assert pending.result == {"sample_result": "kept", _WIRE_PREPARATION_PENDING_KEY: True}
 
-            gateway.deps.runtime.client = healthy
-            delivered = await gateway._send_content(request, _ROOM_ID, content)
+        # Recovery may also run before the client is repaired. It must not freeze the oversized payload.
+        assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=0, failed=1)
+        assert await _turn_row(alice, DeliveryStage.FINAL) == pending
+        client.room_send.assert_not_awaited()
+        client.upload.side_effect = None
+        client.upload.return_value = (nio.UploadResponse("mxc://localhost/deferred"), None)
+        client.room_send.return_value = nio.RoomSendResponse("$sent", _ROOM_ID)
 
-        assert isinstance(delivered, DeliveredMatrixEvent)
-        assert delivered.event_id == "$sent"
+        assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=1, failed=0)
         row = await _turn_row(alice, DeliveryStage.FINAL)
         assert row.acknowledged_event_id == "$sent"
-        healthy.room_send.assert_awaited_once()
-        assert healthy.room_send.await_args.kwargs["content"] == row.payload
-        assert row.payload["io.mindroom.long_text"]["is_complete_content"] is True
-        assert row.payload["format"] == "org.matrix.custom.html"
-        assert "<table>" in row.payload["formatted_body"]
-        file = row.payload["file"]
-        assert file["url"] == uri
-        healthy.upload.assert_awaited_once()
-        uploaded = healthy.upload.await_args.kwargs["data_provider"](None, None).read()
-        full = json.loads(decrypt_attachment(uploaded, file["key"]["k"], file["hashes"]["sha256"], file["iv"]))
-        assert full["body"] == body
-        assert full["formatted_body"] == content["formatted_body"]
-        assert full[TOOL_TRACE_CONTENT_KEY] == content[TOOL_TRACE_CONTENT_KEY]
+        assert row.result == {"sample_result": "kept"}
+        assert row.payload["file"]["url"] == "mxc://localhost/deferred"
+        client.room_send.assert_awaited_once()
+        assert client.room_send.await_args.kwargs["content"] == row.payload
+
+    async def test_deferred_reply_fits_the_edit_after_its_create_binds(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+    ) -> None:
+        """Recovery sizes the real m.replace envelope after replaying a create with an unknown outcome."""
+        gateway = _gateway(tmp_path, alice)
+        client = gateway.deps.runtime.client
+        client.room_send.side_effect = [
+            nio.LocalProtocolError("initial send unavailable"),
+            nio.RoomSendResponse("$placeholder", _ROOM_ID),
+            nio.RoomSendResponse("$edit", _ROOM_ID),
+        ]
+        client.upload.side_effect = nio.LocalProtocolError("initial upload unavailable")
+        request = self._final_request("Sample **detail**.\n\n" * 4000)
+        async with reply_span(alice, source_event_id="$cause", room_id=_ROOM_ID) as handle:
+            placeholder = initial_write(handle, Presentation(), placeholder_only=True)
+            assert (
+                await gateway.send_text(SendTextRequest(request.target, "Thinking...", reply_write=placeholder)) is None
+            )
+            assert (await gateway.deliver_final(request)).ending == Owed()
+
+        pending = await _turn_row(alice, DeliveryStage.FINAL)
+        assert pending.edit_target_pending
+        assert not pending.attempted
+        client.upload.assert_awaited_once()
+        client.room_send.assert_awaited_once()  # Enqueue did not even retry the earlier create.
+        client.upload.side_effect = None
+        client.upload.return_value = (nio.UploadResponse("mxc://localhost/late-edit"), None)
+
+        assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=2, failed=0)
+        frozen = await _turn_row(alice, DeliveryStage.FINAL)
+        assert frozen.acknowledged_event_id == "$edit"
+        assert frozen.edits_event_id == "$placeholder"
+        assert frozen.payload["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$placeholder"}
+        assert frozen.payload["m.new_content"]["file"]["url"] == "mxc://localhost/late-edit"
+        assert client.room_send.await_args.kwargs["content"] == frozen.payload
+        assert (
+            _calculate_delivery_event_size(
+                dict(frozen.payload),
+                room_id=_ROOM_ID,
+                room_encrypted=True,
+                device_id=None,
+            )
+            <= _MATRIX_EVENT_HARD_LIMIT
+        )
 
     @pytest.mark.parametrize(
         ("reasoning_chars", "cut"),
