@@ -4049,7 +4049,7 @@
     "functions": [
       {
         "name": "run_shell_command",
-        "description": "Run a command via non-login Bash (prepared env; pass ``[\"bash\", \"-lc\", cmd]`` only if login startup is needed).\nReturns stdout then stderr. Set ``tail`` for just the last lines; failure keeps all retained stderr.\nLarge output is saved to a file with a tail preview. Waits up to 120s in foreground:\n``timeout`` <= 120 stops the process group inline and returns output so far; if still running at 120s, calls\nwith ``background_after`` (unset) return a job handle (runs until done, ``timeout``, or cancel), while other\ncalls (including subagents) background with PID/log/wait/stop commands and stop at ``timeout`` or turn end.\nSet ``timeout`` on commands that may hang; detach servers meant to outlive the turn via\n``nohup cmd > out.log 2>&1 &``; poll in one command (``until <check>; do sleep 10; done`` + ``timeout``)\ninstead of repeated ``sleep`` turns. With ``mindroom_output_path``, saves full output (up to byte limit)\nignoring ``tail`` (managed top-level jobs save on completion; stopped/in-turn-backgrounded calls save none).\n\nCWD is your agent workspace. Always use relative paths or `$MINDROOM_AGENT_WORKSPACE` instead of `~` (worker-routed execution maps `~` to the workspace; local execution maps it to the host home).\n\nWorking method: sample large inputs first (head/tail/grep/wc) rather than dumping them, but compute over full input. Filter on the extracted field value, not the whole line, and sanity-check samples. Never raw-concat text files (missing trailing newlines merge boundary tokens/records): process separately or insert a separator and test without trailing newlines (except byte-for-byte split chunks). For single-value edits, replace only that span preserving all other bytes/comments/spacing. Verify outputs back, grep for leftover old names after renames, run tests, and recheck suspicious results (e.g. zero counts).",
+        "description": "Run a command via non-login Bash (prepared env; pass ``[\"bash\", \"-lc\", cmd]`` only if login startup is needed).\nReturns stdout then stderr (all retained stderr on failure).\n\nWaits up to 120s in the foreground. If still running with `timeout` omitted or >120s, it moves to the background with PID/log/wait/stop commands and stops at `timeout` (if set) or when the turn ends. Detach servers meant to outlive the turn with `nohup cmd > out.log 2>&1 &`. Wait in one command (`until <check>; do sleep 10; done`), not in repeated tool calls. Omit `timeout` (null) for builds, tests, or remote commands; only set `timeout` to hard-kill a command that may hang. `mindroom_output_path` saves full output (up to the byte limit, ignoring `tail`) on completion. Stopped or backgrounded commands save no file.\n\nCWD is your agent workspace. Always use relative paths or `$MINDROOM_AGENT_WORKSPACE` instead of `~` (worker-routed execution maps `~` to the workspace; local execution maps it to the host home).\n\nWorking method: sample large inputs first (head/tail/grep/wc) rather than dumping them, but compute over full input. Filter on the extracted field value, not the whole line, and sanity-check samples. Never raw-concat text files (missing trailing newlines merge boundary tokens/records): process separately or insert a separator and test without trailing newlines (except byte-for-byte split chunks). For single-value edits, replace only that span preserving all other bytes/comments/spacing. Verify outputs back, grep for leftover old names after renames, run tests, and recheck suspicious results (e.g. zero counts).",
         "parameters": {
           "type": "object",
           "properties": {
@@ -4069,11 +4069,11 @@
             },
             "tail": {
               "type": "integer",
-              "description": "Last lines of each stream to return, or null for the default inline limits."
+              "description": "Omit (null) to let large output auto-spill to writable storage with a preview.\nSet only for the last N lines of each stream."
             },
             "timeout": {
               "type": "integer",
-              "description": "Stop command + process group after N seconds (<= 120 inline; null/> 120 backgrounds at 120s)."
+              "description": "Hard-kill the command and its process group after this many seconds."
             },
             "workdir": {
               "type": "string",

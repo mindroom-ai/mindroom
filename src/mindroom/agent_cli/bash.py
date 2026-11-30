@@ -20,16 +20,13 @@ __all__ = ["minimal_bash_toolkit"]
 
 
 def _bash_description(*, sandboxed: bool = False) -> str:
-    cli_clause = "" if sandboxed else ", and cannot make\nnew ``mindroom-agent`` CLI calls after handoff"
+    cli_clause = "" if sandboxed else " No new `mindroom-agent` CLI calls after handoff."
     return (
-        "Run a Bash command and return its output.\n"
-        "By default the call waits at most 120 seconds in the foreground. A command still running after 120 seconds\n"
-        "(with ``timeout`` omitted or > 120) moves to the background and returns its PID, live log path, and\n"
-        f"wait/stop commands; it stops automatically after ``timeout`` (if set) or when the turn ends{cli_clause}. "
-        "Start servers or work meant to outlive the turn detached with\n"
-        "``nohup cmd > out.log 2>&1 &`` and read the log in later commands. Wait for something inside one command,\n"
-        "such as ``until <check>; do sleep 10; done`` with a ``timeout``, not with repeated ``sleep`` calls: every\n"
-        "call is a model turn."
+        "Run Bash and return its output. Waits up to 120s; if still running with `timeout` omitted or >120s, "
+        "backgrounds with a PID, live log path, and wait/stop commands. The command stops at `timeout` (if set) "
+        f"or turn end.{cli_clause} Omit `timeout` (null) for builds, tests, or remote commands; only set "
+        "`timeout` to hard-kill a command that may hang. For work that must outlive the turn, use "
+        "`nohup cmd > out.log 2>&1 &`. Wait inside one command, not via repeated `sleep` calls."
     )
 
 
@@ -49,15 +46,16 @@ def minimal_bash_toolkit(
         command: str,
         timeout: int | None = None,  # noqa: ASYNC109
         tail: int | None = None,
+        workdir: str | None = None,
     ) -> str | ToolValue:
         """Run a Bash command and return its output.
 
         Args:
             command: The Bash command to run.
-            timeout: Seconds after which the command and every process it started are stopped. Values <= 120 stop
-                the command inline and return the output so far; null or > 120 moves it to the background after 120
-                seconds and stops it after ``timeout`` (if set) or when the turn ends.
-            tail: Last lines of each stream to return, or null for the default inline limits.
+            timeout: Hard-kill the command and its process group after this many seconds.
+            tail: Omit (null) to let large output auto-spill to writable storage with a preview.
+                Set only for the last N lines of each stream.
+            workdir: Existing directory for this call (absolute or relative to the default command directory).
 
         """
         if not command.strip():
@@ -68,6 +66,8 @@ def minimal_bash_toolkit(
             arguments["tail"] = tail
         if timeout is not None:
             arguments["timeout"] = timeout
+        if workdir is not None:
+            arguments["workdir"] = workdir
         call = current_tool_call()
         call_id = call.context.call_id if call is not None else None
         if execute is None or not call_id:

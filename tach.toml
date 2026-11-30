@@ -11571,6 +11571,8 @@ expose = [
     "DeferredToolkit",
     "ToolDeferral",
     "defer_toolkit",
+    "search_definition_projection",
+    "search_definitions",
 ]
 from = ["mindroom.tool_system.dynamic_toolkits"]
 
@@ -13802,6 +13804,7 @@ depends_on = [
     "mindroom.tool_system.toolkits",
     "mindroom.tool_system.call_record",
     "mindroom.tool_system.dedicated_threads",
+    "mindroom.tool_system.dynamic_toolkits",
     "mindroom.tool_system.invocation",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_function",
@@ -17310,6 +17313,7 @@ depends_on = [
     "mindroom.custom_tools.tool_payloads",
     "mindroom.llm",
     "mindroom.tool_system.authoring",
+    "mindroom.tool_system.dynamic_toolkits",
     "mindroom.tool_system.invocation",
     "mindroom.tool_system.tool_access",
 ]

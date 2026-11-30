@@ -944,7 +944,7 @@ def test_desktop_exposes_folder_actions_and_separate_run_desktop_shell_tool() ->
         "no TTY",
         "local-only",
         "120s",
-        "job cancel",
+        'job(action="cancel")',
         "mindroom_output_path",
     ):
         assert phrase in shell_desc
