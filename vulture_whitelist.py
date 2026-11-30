@@ -397,7 +397,6 @@ _.controller_session_id  # serialized TypedDict field (src/mindroom/worker_compu
 get_provider_setup_status  # FastAPI endpoint (src/mindroom/api/provider_setup.py)
 connect_provider  # FastAPI endpoint (src/mindroom/api/provider_setup.py)
 
-create_session  # FastAPI Computer endpoint (src/mindroom/api/computers.py)
 session_status  # FastAPI Computer endpoint (src/mindroom/api/computers.py)
 stream_ticket  # FastAPI Computer endpoint (src/mindroom/api/computers.py)
 delete_session  # FastAPI Computer endpoint (src/mindroom/api/computers.py)

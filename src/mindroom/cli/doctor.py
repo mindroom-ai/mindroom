@@ -586,6 +586,9 @@ def _check_single_provider(provider: str, config: Config, runtime_paths: Runtime
     if provider == "claude_code":
         return _check_claude_code(config, runtime_paths)
 
+    if provider == "github_copilot":
+        return _check_github_copilot(config, runtime_paths)
+
     env_key = env_key_for_provider(provider)
     if not env_key:
         return 0, 0, 0
@@ -629,6 +632,40 @@ def _check_claude_code(config: Config, runtime_paths: RuntimePaths) -> tuple[int
             "claude_code: Claude Code is signed in to a Claude subscription",
             "claude_code: Claude Code cannot answer",
             "claude_code: could not check Claude Code",
+        )
+        passed, failed, warnings = passed + p, failed + f, warnings + w
+    return passed, failed, warnings
+
+
+def _check_github_copilot(config: Config, runtime_paths: RuntimePaths) -> tuple[int, int, int]:
+    """Check each model's Copilot sign-in, entitlement, and settings without sending a prompt."""
+    from mindroom.providers.github_copilot.builder import build_provider  # noqa: PLC0415 - optional SDK route
+    from mindroom.providers.registry import configured_model  # noqa: PLC0415 - loads the provider families
+
+    passed = failed = warnings = 0
+    valid: bool | None
+    for name, model in config.models.items():
+        if provider_route(model.provider) != "github_copilot":
+            continue
+        try:
+            resolved = configured_model(config, runtime_paths, name)
+            if variable := unset_api_key_variable(resolved, runtime_paths):
+                valid, detail = False, f"{variable} not set"
+            else:
+                provider = build_provider(resolved, runtime_paths, execution_identity=None, auto_install=False)
+                asyncio.run(provider.preflight())
+                valid, detail = True, ""
+        except OSError as exc:
+            valid, detail = None, str(exc)
+        except (ProviderError, ValueError, ImportError) as exc:
+            valid, detail = (None if isinstance(exc, ProviderError) and exc.retryable else False), str(exc)
+        subject = f"github_copilot ({name})"
+        p, f, w = _print_validation(
+            valid,
+            detail,
+            f"{subject}: sign-in and model access verified",
+            f"{subject}: GitHub Copilot cannot answer",
+            f"{subject}: could not check GitHub Copilot",
         )
         passed, failed, warnings = passed + p, failed + f, warnings + w
     return passed, failed, warnings

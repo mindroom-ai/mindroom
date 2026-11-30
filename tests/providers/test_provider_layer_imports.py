@@ -36,11 +36,13 @@ OWNED_PROVIDER_MODULES = (
     "mindroom.providers.gemini.files",
     "mindroom.providers.ollama.adapter",
     "mindroom.providers.claude_code.adapter",
+    "mindroom.providers.github_copilot.adapter",
+    "mindroom.providers.session_prompt",
     "mindroom.providers.synthetic_adapter",
     "mindroom.providers.registry",
 )
 # The provider SDKs, which load only when a model of their family is built.
-_PROVIDER_SDKS = ("anthropic", "claude_agent_sdk", "google.genai", "ollama", "openai")
+_PROVIDER_SDKS = ("anthropic", "claude_agent_sdk", "copilot", "google.genai", "ollama", "openai")
 
 # Imports each module in turn and reports the first one after which an Agno module is loaded.
 _PROBE = """
@@ -103,6 +105,7 @@ with tempfile.TemporaryDirectory() as root:
     [
         ("anthropic", "anthropic"),
         ("claude_code", "claude_agent_sdk"),
+        ("github_copilot", "copilot"),
         ("google", "google.genai"),
         ("ollama", "ollama"),
         ("openai", "openai"),
@@ -137,6 +140,7 @@ with tempfile.TemporaryDirectory() as root:
     families = ("openai", "codex", "anthropic", "vertexai_claude", "google", "ollama")
     models = {name: {"provider": name, "id": "m", "extra_kwargs": {"timeout": 5}} for name in families}
     models["claude_code"] = {"provider": "claude_code", "id": "m", "extra_kwargs": {"effort": "high"}}
+    models["github_copilot"] = {"provider": "github_copilot", "id": "m", "extra_kwargs": {"reasoning_effort": "high"}}
     validate_config_with_runtime({"models": {**models, "synthetic": {"provider": "synthetic", "id": "m"}}}, paths)
     print(json.dumps(sorted(set(sys.argv[1:]) & set(sys.modules))))
 """

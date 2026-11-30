@@ -797,6 +797,73 @@ describe("ModelConfig", () => {
     expect(within(row).queryByPlaceholderText("Paste new API key")).toBeNull();
   });
 
+  it("shows and edits optional model tokens for GitHub Copilot aliases", async () => {
+    addModels({
+      copilot_empty: { provider: "github_copilot", id: "test-model" },
+      copilot_saved: { provider: "github-copilot", id: "test-model" },
+      copilot_config: {
+        provider: "copilot",
+        id: "test-model",
+        api_key: "configured-token",
+      },
+    });
+    keyStatusByService["model:copilot_saved"] = {
+      has_key: true,
+      source: "ui",
+      masked_key: "tok...1234",
+    };
+    render(<ModelConfig />);
+
+    const saved = within(screen.getByRole("row", { name: /copilot_saved/ }));
+    expect(await saved.findByText("tok...1234")).toBeInTheDocument();
+    const configured = within(
+      screen.getByRole("row", { name: /copilot_config/ }),
+    );
+    expect(configured.getByText("Config key")).toBeInTheDocument();
+    expect(configured.queryByTitle("Copy API key")).not.toBeInTheDocument();
+    const empty = within(screen.getByRole("row", { name: /copilot_empty/ }));
+    expect(empty.getByText("N/A")).toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalledWith(
+      expect.stringMatching(/\/credentials\/(github[_-]copilot|copilot)\//),
+    );
+    expect(screen.getByRole("table").closest("[aria-busy]")).toHaveAttribute(
+      "aria-busy",
+      "false",
+    );
+
+    const editingSaved = within(editRow("copilot_saved"));
+    fireEvent.click(
+      editingSaved.getByRole("button", { name: "Clear custom key" }),
+    );
+    expect(
+      editingSaved.getByText(/otherwise the host login/),
+    ).toBeInTheDocument();
+    delete keyStatusByService["model:copilot_saved"];
+    fireEvent.click(editingSaved.getByRole("button", { name: "Save" }));
+    expect(await saved.findByText("N/A")).toBeInTheDocument();
+    expect(deleteCallsFor("model:copilot_saved")).toHaveLength(1);
+
+    const editingEmpty = within(editRow("copilot_empty"));
+    fireEvent.change(editingEmpty.getByPlaceholderText("Paste new API key"), {
+      target: { value: "replacement-token" },
+    });
+    fireEvent.click(editingEmpty.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(editingEmpty.queryByRole("button", { name: "Save" })).toBeNull();
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/credentials/model:copilot_empty/api-key",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          service: "model:copilot_empty",
+          api_key: "replacement-token",
+          key_name: "api_key",
+        }),
+      }),
+    );
+  });
+
   it("labels a config.yaml key without offering to copy it", async () => {
     addKeyedOpenAIModel({ api_key: "sk-openai-config" });
     keyStatusByService["openai"] = {

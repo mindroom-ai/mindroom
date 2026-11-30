@@ -27,6 +27,7 @@ IGNORED_GROUPS: set[str] = {
     "dynamic_workflow",  # Earlier name of workflow, kept so `uv sync --extra dynamic_workflow` still resolves.
     "external_trigger_manager",  # Earlier name of triggers, kept so `uv sync --extra external_trigger_manager` still resolves.
     "file",  # Earlier name of filesystem, kept so `uv sync --extra file` still resolves.
+    "github_copilot",  # Model provider, not a registered tool.
     "kubernetes",
     "matrix-e2ee",
     "matrix_calls",

@@ -57,7 +57,11 @@ import {
 import { cn } from "@/lib/utils";
 import { useUnsavedDraft } from "@/hooks/useUnsavedDraft";
 import { ProviderLogo } from "./ProviderLogos";
-import { getProviderInfo, getProviderList } from "@/lib/providers";
+import {
+  getProviderInfo,
+  getProviderList,
+  isGitHubCopilotProvider,
+} from "@/lib/providers";
 import type {
   ModelConfig as ModelConfigType,
   ProviderType,
@@ -346,12 +350,16 @@ function keyFallbackHint(
   keepsCustomKey: boolean,
   usesConfigKey: boolean,
   providerKey: KeyStatus | undefined,
+  isGitHubCopilot: boolean,
 ): string {
   if (keepsCustomKey) {
     return "This model keeps its saved custom key.";
   }
   if (usesConfigKey) {
     return "No custom key provided. This model will use its config.yaml key.";
+  }
+  if (isGitHubCopilot) {
+    return "Optional model token. Without it, Copilot uses the host token (from the environment or a token file) if configured, otherwise the host login.";
   }
   if (providerKey?.hasKey) {
     const maskedKey = providerKey.maskedKey ? ` ${providerKey.maskedKey}` : "";
@@ -367,7 +375,8 @@ function getKeyStatusDisplay(
   modelKeys: Record<string, KeyStatus>,
   providerKeys: Record<string, KeyStatus>,
 ): KeyDisplayInfo | null {
-  if (!getProviderInfo(provider).requiresApiKey) {
+  const { requiresApiKey } = getProviderInfo(provider);
+  if (!requiresApiKey && !isGitHubCopilotProvider(provider)) {
     return null;
   }
 
@@ -394,6 +403,10 @@ function getKeyStatusDisplay(
       sourceLabel: "config.yaml",
       copyable: false,
     };
+  }
+
+  if (!requiresApiKey) {
+    return null;
   }
 
   const providerKey = providerKeys[provider];
@@ -563,7 +576,9 @@ export function ModelConfig() {
     const modelEntries = Object.entries(config.models);
     const uniqueProviders = [
       ...new Set(modelEntries.map(([_, model]) => model.provider)),
-    ].filter((provider) => provider !== "ollama");
+    ].filter(
+      (provider) => provider !== "ollama" && !isGitHubCopilotProvider(provider),
+    );
 
     const [providerResults, modelResults] = await Promise.all([
       Promise.all(
@@ -1215,7 +1230,8 @@ export function ModelConfig() {
     setDraft: Dispatch<SetStateAction<RowDraft>>,
     currentModelName?: string,
   ) => {
-    if (!getProviderInfo(draft.provider).requiresApiKey) {
+    const isGitHubCopilot = isGitHubCopilotProvider(draft.provider);
+    if (!isGitHubCopilot && !getProviderInfo(draft.provider).requiresApiKey) {
       return (
         <span className="text-xs text-muted-foreground">
           No key needed for {getProviderInfo(draft.provider).name}
@@ -1376,6 +1392,7 @@ export function ModelConfig() {
               hasCustomKey && !isClearingCustomKey,
               usesConfigKey,
               providerFallbackKey,
+              isGitHubCopilot,
             )}
           </p>
         )}
@@ -1750,7 +1767,9 @@ export function ModelConfig() {
       isBusy={Object.entries(models).some(
         ([name, model]) =>
           model.provider !== "ollama" &&
-          (!modelKeys[name] || !providerKeys[model.provider]),
+          (!modelKeys[name] ||
+            (!isGitHubCopilotProvider(model.provider) &&
+              !providerKeys[model.provider])),
       )}
       onSave={handleSaveAllChanges}
       onDelete={() => {}}
