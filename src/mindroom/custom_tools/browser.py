@@ -43,10 +43,10 @@ from mindroom.custom_tools.desktop_attachment import (
     register_runtime_screenshot_attachment,
     screenshot_attachment_result_fields,
 )
+from mindroom.desktop.browser_contract import SUPPORTED_BROWSER_ACTIONS, browser_action_requires_control
 from mindroom.desktop.client import desktop_response_router
 from mindroom.desktop.configuration import DesktopConfigurationStatus
 from mindroom.desktop.media import download_encrypted_screenshot
-from mindroom.desktop.playwright_mcp import SUPPORTED_BROWSER_ACTIONS, browser_action_requires_control
 from mindroom.desktop.protocol import MAX_COMMAND_TTL_MS, DesktopCommand
 from mindroom.file_access import AuthorizedFile, resolve_agent_file
 from mindroom.logging_config import get_logger
@@ -361,6 +361,7 @@ def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
     refs: str | None,
     interactive: bool | None,
     compact: bool | None,
+    diff: bool | None,
     selector: str | None,
     depth: int | None,
     full_page: bool | None,
@@ -394,6 +395,7 @@ def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
             raise ValueError(msg)
         ext_unsupported = {
             "compact": compact,
+            "diff": diff,
             "inputRef": input_ref,
             "interactive": interactive,
             "limit": limit,
@@ -509,6 +511,8 @@ def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
             parameters["interactive"] = interactive
         if compact is True or (stable_targeting is True and compact is not None):
             parameters["compact"] = compact
+        if diff is True or (stable_targeting is True and diff is not None):
+            parameters["diff"] = diff
         return parameters
     if action == "screenshot":
         parameters = {"fullPage": bool(full_page)}
@@ -785,6 +789,7 @@ class BrowserTools(Toolkit):
         refs: str | None = None,
         interactive: bool | None = None,
         compact: bool | None = None,
+        diff: bool | None = None,
         depth: int | None = None,
         selector: str | None = None,
         frame: str | None = None,
@@ -812,6 +817,7 @@ class BrowserTools(Toolkit):
             refs: Snapshot refs mode (desktop requires stable targeting).
             interactive: Interactive-only snapshot filter (desktop requires stable targeting).
             compact: Compact snapshot output (desktop requires stable targeting).
+            diff: Return compact incremental snapshot diff against previous snapshot (default False; desktop requires stable targeting).
             depth: Snapshot depth.
             selector: Snapshot root CSS selector.
             frame: Host-target frame selector.
@@ -845,6 +851,7 @@ class BrowserTools(Toolkit):
             refs=refs,
             interactive=interactive,
             compact=compact,
+            diff=diff,
             depth=depth,
             selector=selector,
             frame=frame,
@@ -935,6 +942,7 @@ class BrowserTools(Toolkit):
         refs: str | None = None,
         interactive: bool | None = None,
         compact: bool | None = None,
+        diff: bool | None = None,
         depth: int | None = None,
         selector: str | None = None,
         frame: str | None = None,
@@ -991,6 +999,7 @@ class BrowserTools(Toolkit):
                 refs=refs,
                 interactive=interactive,
                 compact=compact,
+                diff=diff,
                 selector=selector,
                 depth=depth,
                 full_page=fullPage,
@@ -1072,6 +1081,7 @@ class BrowserTools(Toolkit):
                         refs_mode=_clean_str(refs),
                         interactive=interactive,
                         compact=compact,
+                        diff=diff,
                         depth=depth,
                         selector=_clean_str(selector),
                     ),
@@ -1232,6 +1242,7 @@ class BrowserTools(Toolkit):
         refs: str | None,
         interactive: bool | None,
         compact: bool | None,
+        diff: bool | None,
         selector: str | None,
         depth: int | None,
         full_page: bool | None,
@@ -1269,7 +1280,7 @@ class BrowserTools(Toolkit):
             or _clean_str(target_id) is not None
             or any(
                 value is not None and value is not False
-                for value in (compact, input_ref, interactive, limit, mode, refs, snapshot_format, timeout_ms)
+                for value in (compact, diff, input_ref, interactive, limit, mode, refs, snapshot_format, timeout_ms)
             )
         )
         probe_stable = needs_stable or (action == "snapshot" and interactive is False)
@@ -1288,6 +1299,7 @@ class BrowserTools(Toolkit):
             refs=refs,
             interactive=interactive,
             compact=compact,
+            diff=diff,
             selector=selector,
             depth=depth,
             full_page=full_page,
@@ -1325,6 +1337,7 @@ class BrowserTools(Toolkit):
                     refs=refs,
                     interactive=interactive,
                     compact=compact,
+                    diff=diff,
                     selector=selector,
                     depth=depth,
                     full_page=full_page,
@@ -1623,10 +1636,16 @@ class BrowserTools(Toolkit):
     ) -> dict[str, Any]:
         state = await self._ensure_profile(profile_name)
         resolved_target_id, tab = await self._resolve_tab(state, target_id)
-        selector = self._resolve_selector(tab, input_ref or ref or element)
-        if selector is None:
+        ref_or_selector = input_ref or ref or element
+        target = pc.resolve_ref(tab, ref_or_selector)
+        if target is None:
             msg = "upload requires ref (snapshot ref or CSS selector)"
             raise ValueError(msg)
+        selector = (
+            target.display_target
+            if target.needs_cdp_targeting
+            else (self._resolve_selector(tab, ref_or_selector) or target.display_target)
+        )
         sources = [self._resolve_upload_path(path) for path in paths]
         # Count this upload before another one measures the budget, so parallel uploads cannot each spend all of it.
         session = self._session
@@ -1655,6 +1674,7 @@ class BrowserTools(Toolkit):
                 staging=staging,
                 timeout_ms=timeout_ms,
                 is_closing=lambda: state.cleanup_required,
+                target=target,
             )
         return {
             "action": "upload",
@@ -1750,8 +1770,9 @@ class BrowserTools(Toolkit):
         refs_mode: str | None,
         interactive: bool | None,
         compact: bool | None,
-        depth: int | None,
-        selector: str | None,
+        diff: bool | None = None,
+        depth: int | None = None,
+        selector: str | None = None,
     ) -> dict[str, Any]:
         _, tab = await self._require_running_read_tab(
             profile_name,
@@ -1769,6 +1790,7 @@ class BrowserTools(Toolkit):
             compact=compact,
             depth=depth,
             selector=selector,
+            diff=bool(diff),
         )
         return {**payload, "mode": mode, "profile": profile_name}
 

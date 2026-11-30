@@ -23,7 +23,13 @@ from mindroom.desktop.configuration import (
     desktop_configuration_state,
 )
 from mindroom.desktop.credentials import load_desktop_credentials
-from mindroom.desktop.input import DESKTOP_SCROLL_DIRECTIONS, normalize_key_chord
+from mindroom.desktop.input import (
+    CLICK_MODIFIERS,
+    DESKTOP_SCROLL_DIRECTIONS,
+    PASTE_FORMATS,
+    normalize_click_modifiers,
+    normalize_key_chord,
+)
 from mindroom.desktop.media import DesktopMediaError, download_encrypted_media, download_encrypted_screenshot
 from mindroom.desktop.protocol import (
     BATCH_STEP_ACTIONS,
@@ -87,11 +93,13 @@ _CONTROL_ACTIONS = [
     "set_value",
     "scroll_element",
     "perform_action",
+    "select_text",
     "click",
     "double_click",
     "hover",
     "drag",
     "type_text",
+    "paste",
     "scroll",
     "keypress",
     "batch",
@@ -201,7 +209,9 @@ _DESKTOP_READ_PARAMETERS: dict[str, object] = {
     },
     "required": ["action"],
 }
-_KEY_ENUM = sorted(DESKTOP_SAFE_KEYS | {"command", "ctrl", "shift", "a", "c", "x", "v", "z", "f"})
+_KEY_ENUM = sorted(DESKTOP_SAFE_KEYS | {"command", "cmd", "ctrl", "shift", "a", "c", "x", "v", "z", "f", "s", "l", "k"})
+_MODIFIER_ENUM = sorted(CLICK_MODIFIERS)
+_PASTE_FORMAT_ENUM = sorted(PASTE_FORMATS)
 _BATCH_STEP_SCHEMA: dict[str, object] = {
     "type": "object",
     "additionalProperties": False,
@@ -215,12 +225,21 @@ _BATCH_STEP_SCHEMA: dict[str, object] = {
         "x": {"type": "integer", "minimum": 0, "maximum": 1000},
         "y": {"type": "integer", "minimum": 0, "maximum": 1000},
         "button": {"type": "string", "enum": ["left", "middle", "right"]},
+        "click_count": {"type": "integer", "minimum": 1, "maximum": 3},
+        "modifiers": {
+            "type": "array",
+            "items": {"type": "string", "enum": _MODIFIER_ENUM},
+            "maxItems": 4,
+        },
         "start_x": {"type": "integer", "minimum": 0, "maximum": 1000},
         "start_y": {"type": "integer", "minimum": 0, "maximum": 1000},
         "end_x": {"type": "integer", "minimum": 0, "maximum": 1000},
         "end_y": {"type": "integer", "minimum": 0, "maximum": 1000},
         "duration_ms": {"type": "integer", "minimum": 100, "maximum": 2000},
         "text": {"type": "string", "minLength": 1, "maxLength": 2000},
+        "format": {"type": "string", "enum": _PASTE_FORMAT_ENUM},
+        "start": {"type": "integer", "minimum": 0},
+        "end": {"type": "integer", "minimum": 0},
         "direction": {"type": "string", "enum": sorted(DESKTOP_SCROLL_DIRECTIONS)},
         "pages": {"type": "integer", "minimum": 1, "maximum": 10},
         "keys": {
@@ -235,6 +254,10 @@ _BATCH_STEP_SCHEMA: dict[str, object] = {
             "maximum": MAX_BATCH_STEP_WAIT_MS,
             "description": "Milliseconds to wait (wait step only).",
         },
+        "role": {"type": "string", "minLength": 1, "maxLength": 256},
+        "state": {"type": "string", "enum": ["present", "absent"]},
+        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_BATCH_STEP_WAIT_MS},
+        "window_id": {"type": "integer", "minimum": 1},
     },
     "required": ["action"],
 }
@@ -265,6 +288,19 @@ _DESKTOP_CONTROL_PARAMETERS: dict[str, object] = {
         "x": {"type": "integer", "minimum": 0, "maximum": 1000, "description": "Fallback x in window."},
         "y": {"type": "integer", "minimum": 0, "maximum": 1000, "description": "Fallback y in window."},
         "button": {"type": "string", "enum": ["left", "middle", "right"], "default": "left"},
+        "click_count": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3,
+            "default": 1,
+            "description": "Optional click count (1-3) for click or click_element.",
+        },
+        "modifiers": {
+            "type": "array",
+            "items": {"type": "string", "enum": _MODIFIER_ENUM},
+            "maxItems": 4,
+            "description": "Optional modifier keys (cmd, shift, alt, ctrl) held during click or click_element.",
+        },
         "start_x": {"type": "integer", "minimum": 0, "maximum": 1000},
         "start_y": {"type": "integer", "minimum": 0, "maximum": 1000},
         "end_x": {"type": "integer", "minimum": 0, "maximum": 1000},
@@ -276,8 +312,24 @@ _DESKTOP_CONTROL_PARAMETERS: dict[str, object] = {
             "maxLength": 2000,
             "description": (
                 "Text for type_text (without element_ref/element_index, no newlines/tabs/control chars; "
-                "use keypress for Enter/Tab)."
+                "use keypress for Enter/Tab), paste (supports multiline text/md/html), or select_text substring match."
             ),
+        },
+        "format": {
+            "type": "string",
+            "enum": _PASTE_FORMAT_ENUM,
+            "default": "text",
+            "description": "Paste format: text (default), md (Markdown->HTML), or html.",
+        },
+        "start": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "0-based inclusive start character index for select_text.",
+        },
+        "end": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "0-based exclusive end character index for select_text.",
         },
         "direction": {"type": "string", "enum": sorted(DESKTOP_SCROLL_DIRECTIONS)},
         "pages": {"type": "integer", "minimum": 1, "maximum": 10, "default": 1},
@@ -290,8 +342,8 @@ _DESKTOP_CONTROL_PARAMETERS: dict[str, object] = {
             "minItems": 1,
             "maxItems": 3,
             "description": (
-                "Navigation, shift+nav, command/ctrl+a/c/x/v/z/f, or command/ctrl+shift+z (no global shortcuts; "
-                "optional element_ref/element_index targets a specific focusable element)."
+                "Navigation (including space), shift+nav/return, command/ctrl+a/c/x/v/z/f/s/l/k/enter, "
+                "or command/ctrl+shift+z/f (no OS shortcuts; optional element_ref/element_index targets one element)."
             ),
         },
         "steps": {
@@ -468,14 +520,19 @@ class DesktopTools(Toolkit):
         x: int | None = None,
         y: int | None = None,
         button: str = "left",
+        click_count: int = 1,
+        modifiers: list[str] | None = None,
         start_x: int | None = None,
         start_y: int | None = None,
         end_x: int | None = None,
         end_y: int | None = None,
         duration_ms: int = 500,
         text: str | None = None,
+        format: str = "text",  # noqa: A002 - Matches desktop_control JSON schema parameter name.
+        start: int | None = None,
+        end: int | None = None,
         direction: str | None = None,
-        pages: int = 1,
+        pages: int | None = None,
         keys: list[str] | None = None,
         steps: list[dict[str, object]] | None = None,
         observation: str | None = None,
@@ -497,7 +554,12 @@ class DesktopTools(Toolkit):
                 x=x,
                 y=y,
                 button=button,
+                click_count=click_count,
+                modifiers=modifiers,
                 text=text,
+                paste_format=format,
+                start=start,
+                end=end,
                 direction=direction,
                 pages=pages,
                 keys=keys,
@@ -831,10 +893,15 @@ _LEGACY_FAIL_CLOSED_PARAMETERS: dict[str, frozenset[str]] = {
     "wait_for": frozenset({"window_id"}),
     "screenshot": frozenset({"window_id"}),
     "keypress": frozenset({"element_ref", "element_index"}),
+    "click_element": frozenset({"click_count", "modifiers"}),
+    "click": frozenset({"click_count", "modifiers"}),
+    "scroll": frozenset({"element_ref", "element_index"}),
 }
 _LEGACY_UNSUPPORTED_ACTION_HINTS: dict[str, str] = {
     "batch": "run the steps as separate desktop_control actions",
     "wait_for": "poll with desktop_read(action='get_app_state')",
+    "paste": "use set_value or type_text instead",
+    "select_text": "use keypress with shift+navigation or command+a instead",
 }
 
 
@@ -1162,9 +1229,14 @@ class _AppArguments:
     x: int | None = None
     y: int | None = None
     button: str = "left"
+    click_count: int = 1
+    modifiers: list[str] | None = None
     text: str | None = None
+    paste_format: str = "text"
+    start: int | None = None
+    end: int | None = None
     direction: str | None = None
-    pages: int = 1
+    pages: int | None = None
     keys: list[str] | None = None
     request_id: str | None = None
     start_x: int | None = None
@@ -1194,7 +1266,8 @@ class _AppArguments:
 
 _APP_ARGUMENT_DEFAULTS: dict[str, object] = {
     "button": "left",
-    "pages": 1,
+    "click_count": 1,
+    "paste_format": "text",
     "duration_ms": 500,
     "full_state": False,
     "interactive_only": False,
@@ -1262,16 +1335,29 @@ _BATCH_TOP_LEVEL_ARGUMENTS = frozenset({"app", "state_id", "steps", "settle_ms"}
 
 
 def _reject_unexpected_wait_arguments(action: str, arguments: _AppArguments) -> None:
-    if action == "wait_for":
-        return
-    checks: list[tuple[str, object]] = [
-        ("role", arguments.role),
-        ("state", arguments.state),
-        ("timeout_ms", arguments.timeout_ms),
-    ]
-    if action != "type_text":
-        checks.append(("text", arguments.text))
-    _reject_supplied(action, [name for name, value in checks if value is not None])
+    rejected: list[str] = []
+    if action != "wait_for":
+        checks: list[tuple[str, object]] = [
+            ("role", arguments.role),
+            ("state", arguments.state),
+            ("timeout_ms", arguments.timeout_ms),
+        ]
+        if action not in {"type_text", "paste", "select_text"}:
+            checks.append(("text", arguments.text))
+        rejected.extend(name for name, value in checks if value is not None)
+    if action not in {"click", "click_element"}:
+        if arguments.click_count != 1 or isinstance(arguments.click_count, bool):
+            rejected.append("click_count")
+        if arguments.modifiers is not None:
+            rejected.append("modifiers")
+    if action != "paste" and arguments.paste_format != "text":
+        rejected.append("format")
+    if action != "select_text":
+        if arguments.start is not None:
+            rejected.append("start")
+        if arguments.end is not None:
+            rejected.append("end")
+    _reject_supplied(action, rejected)
 
 
 def _reject_unexpected_app_state_filters(action: str, arguments: _AppArguments) -> None:
@@ -1350,12 +1436,12 @@ def _stateful_action_parameters(action: str, app_id: str, arguments: _AppArgumen
                 arguments.duration_ms,
             ),
         }
-    if action in {"type_text", "keypress"}:
+    if action in {"type_text", "paste", "keypress", "scroll"}:
         if arguments.element_ref is not None:
             common["element_ref"] = _required_argument(arguments.element_ref, name="element_ref")
         if arguments.element_index is not None:
             common["element_index"] = _required_index(arguments.element_index)
-    if action in {"click_element", "set_value", "scroll_element", "perform_action"}:
+    if action in {"click_element", "set_value", "scroll_element", "perform_action", "select_text"}:
         return _semantic_action_parameters(
             action,
             common=common,
@@ -1365,6 +1451,11 @@ def _stateful_action_parameters(action: str, app_id: str, arguments: _AppArgumen
             direction=arguments.direction,
             pages=arguments.pages,
             action_name=arguments.action_name,
+            click_count=arguments.click_count,
+            modifiers=arguments.modifiers,
+            text=arguments.text,
+            start=arguments.start,
+            end=arguments.end,
         )
     return _fallback_action_parameters(
         action,
@@ -1372,7 +1463,10 @@ def _stateful_action_parameters(action: str, app_id: str, arguments: _AppArgumen
         x=arguments.x,
         y=arguments.y,
         button=arguments.button,
+        click_count=arguments.click_count,
+        modifiers=arguments.modifiers,
         text=arguments.text,
+        paste_format=arguments.paste_format,
         direction=arguments.direction,
         pages=arguments.pages,
         keys=arguments.keys,
@@ -1422,8 +1516,9 @@ def _batch_action_parameters(
     if arguments.state_id is not None:
         parameters["state_id"] = _required_argument(arguments.state_id, name="state_id")
     else:
-        non_wait_steps = [step for step in validated_steps if step["action"] != "wait"]
-        if not non_wait_steps or any("state_id" not in step for step in non_wait_steps):
+        stateful_steps = [step for step in validated_steps if step["action"] not in {"wait", "wait_for"}]
+        has_wait_for = any(step["action"] == "wait_for" for step in validated_steps)
+        if (not stateful_steps and not has_wait_for) or any("state_id" not in step for step in stateful_steps):
             msg = "Desktop action requires state_id."
             raise ValueError(msg)
     return parameters
@@ -1455,6 +1550,18 @@ def _app_read_or_launch_parameters(
     return parameters
 
 
+def _validated_click_options(click_count: int, modifiers: list[str] | None) -> dict[str, object]:
+    options: dict[str, object] = {}
+    validated_count = _bounded_integer(click_count, name="click_count", minimum=1, maximum=3)
+    if validated_count != 1:
+        options["click_count"] = validated_count
+    if modifiers is not None:
+        normalized = normalize_click_modifiers(modifiers)
+        if normalized:
+            options["modifiers"] = list(normalized)
+    return options
+
+
 def _semantic_action_parameters(
     action: str,
     *,
@@ -1463,8 +1570,13 @@ def _semantic_action_parameters(
     element_ref: str | None,
     value: str | None,
     direction: str | None,
-    pages: int,
+    pages: int | None,
     action_name: str | None,
+    click_count: int = 1,
+    modifiers: list[str] | None = None,
+    text: str | None = None,
+    start: int | None = None,
+    end: int | None = None,
 ) -> dict[str, object]:
     if element_ref is not None:
         reference: dict[str, object] = {"element_ref": _required_argument(element_ref, name="element_ref")}
@@ -1473,7 +1585,7 @@ def _semantic_action_parameters(
     else:
         reference = {"element_index": _required_index(element_index)}
     if action == "click_element":
-        return {**common, **reference}
+        return {**common, **reference, **_validated_click_options(click_count, modifiers)}
     if action == "set_value":
         return {
             **common,
@@ -1485,8 +1597,21 @@ def _semantic_action_parameters(
             **common,
             **reference,
             "direction": _required_direction(direction),
-            "pages": _validated_pages(pages),
+            "pages": _validated_pages(1 if pages is None else pages),
         }
+    if action == "select_text":
+        has_range = start is not None or end is not None
+        if (text is None) == (not has_range):
+            msg = "select_text requires either text or both start and end."
+            raise ValueError(msg)
+        if text is not None:
+            return {**common, **reference, "text": _required_argument(text, name="text")}
+        if start is None or end is None:
+            msg = "select_text requires both start and end."
+            raise ValueError(msg)
+        validated_start = _bounded_integer(start, name="start", minimum=0)
+        validated_end = _bounded_integer(end, name="end", minimum=validated_start)
+        return {**common, **reference, "start": validated_start, "end": validated_end}
     return {
         **common,
         **reference,
@@ -1501,9 +1626,12 @@ def _fallback_action_parameters(
     x: int | None,
     y: int | None,
     button: str,
+    click_count: int = 1,
+    modifiers: list[str] | None = None,
     text: str | None,
+    paste_format: str = "text",
     direction: str | None,
-    pages: int,
+    pages: int | None,
     keys: list[str] | None,
 ) -> dict[str, object]:
     if action in {"click", "double_click", "hover"}:
@@ -1518,15 +1646,46 @@ def _fallback_action_parameters(
             "x": _normalized_coordinate(x, name="x"),
             "y": _normalized_coordinate(y, name="y"),
             **({"button": button} if action != "hover" else {}),
+            **(_validated_click_options(click_count, modifiers) if action == "click" else {}),
         }
     if action == "type_text":
         return {**common, "text": _required_argument(text, name="text")}
+    if action == "paste":
+        if paste_format not in PASTE_FORMATS:
+            msg = "paste format must be text, md, or html."
+            raise ValueError(msg)
+        return {**common, "text": _required_argument(text, name="text"), "format": paste_format}
     if action == "scroll":
-        return {**common, **_scroll_parameters(direction=direction, pages=pages, x=x, y=y)}
+        return _scroll_fallback_parameters(common=common, direction=direction, pages=pages, x=x, y=y)
     if action == "keypress":
         return {**common, "keys": _validated_keys(keys)}
     msg = f"Unsupported fallback desktop action: {action}."
     raise ValueError(msg)
+
+
+def _scroll_fallback_parameters(
+    *,
+    common: dict[str, object],
+    direction: str | None,
+    pages: int | None,
+    x: int | None,
+    y: int | None,
+) -> dict[str, object]:
+    if "element_ref" in common or "element_index" in common:
+        if x is not None or y is not None:
+            msg = "scroll cannot combine element_ref/element_index with x or y coordinates."
+            raise ValueError(msg)
+        if direction is None:
+            if pages is not None:
+                msg = "scroll pages requires direction."
+                raise ValueError(msg)
+            return common
+        return {
+            **common,
+            "direction": _required_direction(direction),
+            "pages": _validated_pages(1 if pages is None else pages),
+        }
+    return {**common, **_scroll_parameters(direction=direction, pages=1 if pages is None else pages, x=x, y=y)}
 
 
 def _scroll_parameters(
