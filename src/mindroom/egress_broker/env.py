@@ -21,6 +21,7 @@ __all__ = [
     "broker_execution_env",
     "broker_git_config",
     "egress_broker_enabled",
+    "egress_broker_serves_workers",
     "egress_tool_unavailable",
     "personal_page_served",
     "primary_callback_hosts",
@@ -34,6 +35,12 @@ _BASE_NO_PROXY_HOSTS = ("localhost", "127.0.0.1", "::1", ".svc", ".cluster.local
 EGRESS_TOOL_NAME = "egress_credentials"
 
 
+def _enabled_broker_port(runtime_paths: RuntimePaths) -> str | None:
+    """Return the normalized port setting, empty for the default or None when disabled."""
+    port = (runtime_paths.env_value(EGRESS_BROKER_ENV_BY_KEY["port"]) or "").strip().lower()
+    return None if port in {"off", "0"} else port
+
+
 def egress_broker_enabled(runtime_paths: RuntimePaths) -> bool:
     """Return whether this deployment runs the egress broker: unless its port setting is `off` or `0`.
 
@@ -41,8 +48,12 @@ def egress_broker_enabled(runtime_paths: RuntimePaths) -> bool:
     nothing of the feature shows or runs. Unset, the broker serves the primary's shell calls on a loopback port. A set
     but invalid port counts as enabled, so startup refuses it loudly.
     """
-    port = (runtime_paths.env_value(EGRESS_BROKER_ENV_BY_KEY["port"]) or "").strip().lower()
-    return port not in {"off", "0"}
+    return _enabled_broker_port(runtime_paths) is not None
+
+
+def egress_broker_serves_workers(runtime_paths: RuntimePaths) -> bool:
+    """Return whether the broker is configured for workers rather than defaulting to primary-only loopback."""
+    return bool(_enabled_broker_port(runtime_paths))
 
 
 def personal_page_served(runtime_paths: RuntimePaths) -> bool:
