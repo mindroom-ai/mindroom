@@ -17,6 +17,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 DEFAULT_RESTORE_DELAY_SECONDS = 0.15
+_SKIP_RESTORE_PASTEBOARD_TYPES = frozenset(
+    {"org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"},
+)
 _SAFE_LINK_SCHEMES = ("http://", "https://", "mailto:")
 _INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 _LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
@@ -148,12 +151,20 @@ def html_to_plain_text(html_text: str) -> str:
 
 
 def _snapshot_pasteboard(pasteboard: Any) -> list[list[tuple[str, bytes]]]:
-    """Copy every representation of every current ``NSPasteboardItem`` into owned Python bytes."""
+    """Copy non-concealed, non-transient ``NSPasteboardItem`` representations into owned Python bytes."""
+    board_types_getter = getattr(pasteboard, "types", None)
+    if callable(board_types_getter) and any(
+        str(pb_type) in _SKIP_RESTORE_PASTEBOARD_TYPES for pb_type in (board_types_getter() or ())
+    ):
+        return []
     saved_items: list[list[tuple[str, bytes]]] = []
     raw_items = pasteboard.pasteboardItems() or ()
     for item in raw_items:
+        raw_types = list(item.types() or ())
+        if any(str(pb_type) in _SKIP_RESTORE_PASTEBOARD_TYPES for pb_type in raw_types):
+            continue
         entries: list[tuple[str, bytes]] = []
-        for pb_type in item.types() or ():
+        for pb_type in raw_types:
             with suppress(Exception):
                 data = item.dataForType_(pb_type)
                 if data is not None:
@@ -224,7 +235,7 @@ def paste_with_clipboard(
     *,
     text: str,
     fmt: str = "text",
-    before_paste: Callable[[], None],
+    before_paste: Callable[[], None] | None = None,
     send_paste: Callable[[], None],
     restore_delay_seconds: float = DEFAULT_RESTORE_DELAY_SECONDS,
 ) -> None:
@@ -235,12 +246,12 @@ def paste_with_clipboard(
     if not text:
         msg = "paste text must be non-empty."
         raise ValueError(msg)
-    before_paste()
 
     import AppKit  # noqa: PLC0415
 
     pasteboard = AppKit.NSPasteboard.generalPasteboard()  # ty: ignore[missing-attribute]
     saved_items = _snapshot_pasteboard(pasteboard)
+    initial_change_count = int(pasteboard.changeCount())
 
     if fmt == "text":
         plain_text, html_text = text, None
@@ -249,17 +260,21 @@ def paste_with_clipboard(
     else:
         plain_text, html_text = html_to_plain_text(text) or text, text
 
-    _write_paste_payload(AppKit, pasteboard, plain_text=plain_text, html_text=html_text)
-    written_change_count = int(pasteboard.changeCount())
+    written_change_count: int | None = None
     paste_sent = False
     try:
-        before_paste()
+        _write_paste_payload(AppKit, pasteboard, plain_text=plain_text, html_text=html_text)
+        written_change_count = int(pasteboard.changeCount())
+        if before_paste is not None:
+            before_paste()
         send_paste()
         paste_sent = True
     finally:
         if paste_sent and restore_delay_seconds > 0:
             time.sleep(restore_delay_seconds)
-        if int(pasteboard.changeCount()) == written_change_count:
+        current_change_count = int(pasteboard.changeCount())
+        clipboard_modified = current_change_count != initial_change_count
+        if clipboard_modified and (written_change_count is None or current_change_count == written_change_count):
             _restore_pasteboard(AppKit, pasteboard, saved_items)
 
 

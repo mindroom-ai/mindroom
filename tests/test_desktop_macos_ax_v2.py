@@ -15,9 +15,11 @@ from unittest.mock import Mock
 import pytest
 from PIL import Image
 
+from mindroom.custom_tools.desktop import _action_parameters, _AppArguments
 from mindroom.desktop import macos_capture, macos_input, macos_paste
 from mindroom.desktop.accessibility import (
     MAX_ACCESSIBILITY_ELEMENTS,
+    AccessibilityActionOutcomeUnknownError,
     AccessibilityElement,
     AccessibilityError,
     AccessibilityState,
@@ -28,8 +30,7 @@ from mindroom.desktop.bridge import DesktopBridge, DesktopBridgePolicy, DesktopC
 from mindroom.desktop.gui_actions import execute_batch_step, execute_fallback_control, execute_semantic_control
 from mindroom.desktop.input import normalize_click_modifiers, normalize_key_chord
 from mindroom.desktop.macos_ax_activation import AXEnablementTracker
-from mindroom.desktop.macos_ax_helpers import MAX_MENU_BAR_TOP_ITEMS
-from mindroom.desktop.observations import DesktopObservations
+from mindroom.desktop.macos_ax_helpers import read_element_attributes
 from mindroom.desktop.protocol import (
     MAX_BATCH_TOTAL_WAIT_MS,
     DesktopProtocolError,
@@ -65,9 +66,13 @@ class _BatchedMacServices(FakeMacServices):
     kAXNumberOfCharactersAttribute = "AXNumberOfCharacters"
     kAXValueCFRangeType = 4
     kAXValueAXErrorType = 5
+    _AX_VALUE_TYPE_ID = 42
 
     class _AXErrorSentinel:
         pass
+
+    class _NonAXValueCFObject:
+        """Simulates a non-AXValue CF/ObjC object (e.g. NSDate/NSURL/AXUIElementRef) that crashes AXValueGetType."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -80,10 +85,25 @@ class _BatchedMacServices(FakeMacServices):
         self.enable_multi = True
         self.multi_error = 0
 
-    @staticmethod
-    def AXValueGetType(value: object) -> int:
-        if isinstance(value, _BatchedMacServices._AXErrorSentinel):
-            return _BatchedMacServices.kAXValueAXErrorType
+    @classmethod
+    def AXValueGetTypeID(cls) -> int:
+        return cls._AX_VALUE_TYPE_ID
+
+    @classmethod
+    def CFGetTypeID(cls, value: object) -> int:
+        if isinstance(value, cls._AXErrorSentinel):
+            return cls._AX_VALUE_TYPE_ID
+        if isinstance(value, SimpleNamespace) and hasattr(value, "kind"):
+            return cls._AX_VALUE_TYPE_ID
+        return 99
+
+    @classmethod
+    def AXValueGetType(cls, value: object) -> int:
+        if cls.CFGetTypeID(value) != cls._AX_VALUE_TYPE_ID:
+            msg = "AXValueGetType must never be called on non-AXValue CoreFoundation objects!"
+            raise AssertionError(msg)
+        if isinstance(value, cls._AXErrorSentinel):
+            return cls.kAXValueAXErrorType
         return 0
 
     @staticmethod
@@ -322,6 +342,42 @@ def test_bridge_close_resets_provider_ax_enablements(tmp_path: Path) -> None:
     bridge.close()
     assert closed == ["closed"]
 
+    # Even if provider.close() raises, DesktopBridge.close() still closes _journal via try/finally.
+    class _ExplodingCloseProvider(FakeProvider):
+        def close(self) -> None:
+            msg = "AX teardown boom"
+            raise RuntimeError(msg)
+
+    journal_closed = False
+    bridge2 = DesktopBridge(
+        client=SimpleNamespace(),  # type: ignore[arg-type]
+        policy=policy,
+        provider=_ExplodingCloseProvider(),
+        journal_path=tmp_path / "journal-2.sqlite",
+    )
+    orig_journal_close = bridge2._journal.close
+
+    def _track_close() -> None:
+        nonlocal journal_closed
+        journal_closed = True
+        orig_journal_close()
+
+    bridge2._journal.close = _track_close  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="AX teardown boom"):
+        bridge2.close()
+    assert journal_closed is True
+
+    # Tool layer rejects scroll(element_ref=..., pages=2) without direction (matching batch validation).
+    with pytest.raises(ValueError, match="scroll pages requires direction"):
+        _action_parameters(
+            "scroll",
+            _AppArguments(app=APP_ID, state_id="s1", element_ref="abcd1234", pages=2),
+        )
+    assert _action_parameters(
+        "scroll",
+        _AppArguments(app=APP_ID, state_id="s1", element_ref="abcd1234"),
+    ) == {"app": APP_ID, "state_id": "s1", "element_ref": "abcd1234"}
+
 
 # ---------------------------------------------------------------------------
 # 2. Batched Mach IPC & Semantic Condensation
@@ -527,52 +583,37 @@ def test_focus_tree_preserved_under_truncation_and_ignores_foreign_window_focus(
     assert not any(el.name == "Foreign" for el in stored_foreign.public.elements)
 
 
-def test_menu_bar_immediate_items_are_bounded_actionable_and_never_expand_submenus(
+def test_snapshot_never_exposes_pressable_menu_bar_refs_and_guards_ax_value_type_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Immediate AXMenuBarItem entries appear in a compact menu_bar section without touching closed submenus."""
+    """Snapshots never query AXMenuBar or emit pressable menu refs, and CFGetTypeID guards AXValueGetType."""
     monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
     backend, services, _ = _batched_backend()
     services.app_attribute_errors["AXManualAccessibility"] = -25205
-    menu_ids = [f"menu-{i}" for i in range(MAX_MENU_BAR_TOP_ITEMS + 6)]
     services.attributes[("app", 42)] = {"AXMenuBar": "menubar"}
-    services.attributes["menubar"] = {"role": "AXMenuBar", "children": UserList(menu_ids)}
-    for idx, menu_id in enumerate(menu_ids):
-        services.attributes[menu_id] = {
-            "role": "AXMenuBarItem",
-            "title": f"Menu {idx}",
-            "enabled": idx != 1,
-            "children": UserList([f"submenu-{idx}"]),
-        }
-        services.actions[menu_id] = UserList(["AXPress"])
-        services.attributes[f"submenu-{idx}"] = {"role": "AXMenu", "title": f"Sub {idx}"}
+    services.attributes["menubar"] = {"role": "AXMenuBar", "children": UserList(["menu-apple", "menu-edit"])}
+    services.attributes["menu-apple"] = {"role": "AXMenuBarItem", "title": "Apple"}
+    services.attributes["menu-edit"] = {"role": "AXMenuBarItem", "title": "Edit"}
+    # Include a non-AXValue CF object (e.g. NSDate/NSURL/AXUIElementRef) in batched attributes.
+    non_ax_cf = _BatchedMacServices._NonAXValueCFObject()
+    services.attributes["field-cf"] = {
+        "role": "AXTextField",
+        "value": non_ax_cf,
+        "title_ui_element": non_ax_cf,
+    }
+    services.attributes["window-1"]["children"] = UserList(["field-cf"])
 
     state = backend.get_app_state("com.example.Editor")
     payload = state.to_result()
-    menu_bar = payload["menu_bar"]
-    assert isinstance(menu_bar, list)
-    assert len(menu_bar) == MAX_MENU_BAR_TOP_ITEMS
-    assert menu_bar[0]["name"] == "Menu 0"
-    assert len(str(menu_bar[0]["ref"])) == 8
-    assert "enabled" not in menu_bar[0]
-    assert menu_bar[1]["enabled"] is False
-    # Submenus were NEVER queried.
-    queried_refs = {ref for ref, _ in services.multi_calls} | {ref for ref, _ in services.single_attr_calls}
-    assert not any(isinstance(ref, str) and ref.startswith("submenu-") for ref in queried_refs)
+    assert "menu_bar" not in payload
+    queried_attrs = [attr for _, attr in services.single_attr_calls]
+    assert "AXMenuBar" not in queried_attrs
 
-    # Menu bar ref resolves through DesktopObservations and triggers AXPress via click_element.
-    observations = DesktopObservations()
-    cmd = _command("get_app_state", parameters={"app": "com.example.Editor"})
-    observations.remember(state, cmd)
-    click_cmd = _command(
-        "click_element",
-        parameters={"app": "com.example.Editor", "state_id": state.state_id, "element_ref": menu_bar[0]["ref"]},
-    )
-    resolved = observations.resolve(click_cmd)
-    assert (
-        backend.click_element("com.example.Editor", state.state_id, int(resolved.parameters["element_index"])) is None
-    )  # type: ignore[arg-type]
-    assert ("menu-0", "AXPress") in services.performed_actions
+    # Batched read kept non-AXValue CF objects intact without ever invoking AXValueGetType on them.
+    attrs = read_element_attributes(services, "field-cf")
+    assert attrs["value"] is non_ax_cf
+    assert attrs["title_ui_element"] is non_ax_cf
+    assert attrs["placeholder"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -793,7 +834,7 @@ def test_select_text_via_ax_selected_text_range_and_security_guards(
     with pytest.raises(AccessibilityError, match="either text or both start and end"):
         backend.select_text("com.example.Editor", state.state_id, editor.index, text="Hello", start=0, end=5)
 
-    # Non-BMP emoji prefix uses UTF-16 code units for CFRange location/length.
+    # Non-BMP emoji prefix uses UTF-16 code units consistently for both text substring AND start/end indices.
     services.attributes["editor"]["value"] = "👋 hello world"
     services.attributes["editor"]["AXNumberOfCharacters"] = 14
     emoji_state = backend.get_app_state("com.example.Editor")
@@ -804,6 +845,16 @@ def test_select_text_via_ax_selected_text_range_and_security_guards(
         val for ref, attr, val in services.set_attribute_calls if ref == "editor" and attr == "AXSelectedTextRange"
     ]
     assert (emoji_calls[0].value.location, emoji_calls[0].value.length) == (9, 5)  # type: ignore[attr-defined]
+
+    # Python character slices [8:13] ("world") and [0:1] ("👋") convert to UTF-16 ranges (9, 5) and (0, 2).
+    services.set_attribute_calls.clear()
+    backend.select_text("com.example.Editor", emoji_state.state_id, emoji_editor.index, start=8, end=13)
+    backend.select_text("com.example.Editor", emoji_state.state_id, emoji_editor.index, start=0, end=1)
+    range_emoji_calls = [
+        val for ref, attr, val in services.set_attribute_calls if ref == "editor" and attr == "AXSelectedTextRange"
+    ]
+    assert (range_emoji_calls[0].value.location, range_emoji_calls[0].value.length) == (9, 5)  # type: ignore[attr-defined]
+    assert (range_emoji_calls[1].value.location, range_emoji_calls[1].value.length) == (0, 2)  # type: ignore[attr-defined]
 
 
 # ---------------------------------------------------------------------------
@@ -894,7 +945,7 @@ def test_rich_paste_markdown_html_text_and_clipboard_save_restore(
     md_text = "# Title\n\nHello **bold** & <script>alert(1)</script> [docs](https://example.org) [bad](javascript:x)\n\n- item 1\n- `code`"
     macos_paste.paste_with_clipboard(text=md_text, fmt="md", before_paste=guard, send_paste=send_paste)
 
-    assert guard_calls == 2
+    assert guard_calls == 1
     assert sleeps == [macos_paste.DEFAULT_RESTORE_DELAY_SECONDS]
     assert len(seen_during_paste) == 1
     pasted = seen_during_paste[0]
@@ -934,6 +985,60 @@ def test_rich_paste_markdown_html_text_and_clipboard_save_restore(
         send_paste=user_copies_during_paste,
     )
     assert pb.items[0]._data == {"public.utf8-plain-text": b"new user copy"}
+
+
+def test_rich_paste_concealed_items_write_exception_and_single_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Paste skips concealed/transient restores, restores after write failure, and runs the pre-send guard once."""
+    monkeypatch.setattr(macos_paste.time, "sleep", lambda _s: None)
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _s: None)
+
+    # Concealed/transient password-manager clipboard items must NEVER be restored after paste.
+    for marker_type in ("org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"):
+        secret_item = _FakePasteboardItem({"public.utf8-plain-text": b"super-secret-pw", marker_type: b""})
+        secret_pb = _FakePasteboard([secret_item])
+        _install_fake_pasteboard(monkeypatch, secret_pb)
+        macos_paste.paste_with_clipboard(
+            text="hello",
+            fmt="text",
+            before_paste=lambda: None,
+            send_paste=lambda: None,
+        )
+        assert secret_pb.items == []
+
+    # An Objective-C exception during writeObjects_ after clearContents() still restores the prior clipboard.
+    class _FailingWritePasteboard(_FakePasteboard):
+        def writeObjects_(self, objects: list[_FakePasteboardItem]) -> bool:
+            if len(objects) == 1 and objects[0]._data.get("public.utf8-plain-text") == b"boom":
+                msg = "Simulated NSPasteboard write failure"
+                raise RuntimeError(msg)
+            return super().writeObjects_(objects)
+
+    failing_pb = _FailingWritePasteboard([_FakePasteboardItem({"public.utf8-plain-text": b"survive-error"})])
+    _install_fake_pasteboard(monkeypatch, failing_pb)
+    with pytest.raises(RuntimeError, match="Simulated NSPasteboard write failure"):
+        macos_paste.paste_with_clipboard(text="boom", fmt="text", before_paste=lambda: None, send_paste=lambda: None)
+    assert len(failing_pb.items) == 1
+    assert failing_pb.items[0]._data == {"public.utf8-plain-text": b"survive-error"}
+
+    # Pre-send window change via prepare_keyboard raises AccessibilityError (NOT OutcomeUnknown) because guard runs once.
+    backend, services, _ = _batched_backend()
+    services.app_attribute_errors["AXManualAccessibility"] = -25205
+    state = backend.get_app_state("com.example.Editor")
+    target = backend.prepare_keyboard("com.example.Editor", state.state_id)
+    window_pb = _FakePasteboard([_FakePasteboardItem({"public.utf8-plain-text": b"before-change"})])
+    _install_fake_pasteboard(monkeypatch, window_pb)
+    services.attributes["window-1"]["position"] = SimpleNamespace(x=999, y=999)
+    with pytest.raises(AccessibilityError, match="before any input was sent") as exc_info:
+        macos_paste.paste_with_clipboard(
+            text="never-sent",
+            fmt="text",
+            before_paste=target,
+            send_paste=lambda: pytest.fail("send_paste must not run after guard failure"),
+        )
+    assert not isinstance(exc_info.value, AccessibilityActionOutcomeUnknownError)
+    assert window_pb.items[0]._data == {"public.utf8-plain-text": b"before-change"}
 
 
 def test_expanded_safe_shortcuts_and_background_keycodes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1275,6 +1380,16 @@ def test_provider_paste_enforces_focus_guard_and_sends_background_cmd_v(
 
     from mindroom.desktop.accessibility import KeyboardTarget  # noqa: PLC0415
 
+    menu_calls: list[tuple[str, str, tuple[str, ...]]] = []
+    menu_succeeds = [True]
+
+    def fake_menu_shortcut(app_id: str, state_id: str, keys: tuple[str, ...], *, target: KeyboardTarget) -> bool:
+        menu_calls.append((app_id, state_id, tuple(keys)))
+        if menu_succeeds[0]:
+            target()
+            return True
+        return False
+
     fake_ax = SimpleNamespace(
         all_apps=False,
         prepare_typing=lambda _app, _sid, _idx: KeyboardTarget(
@@ -1289,6 +1404,7 @@ def test_provider_paste_enforces_focus_guard_and_sends_background_cmd_v(
             window_id=7,
             window=window,
         ),
+        perform_menu_shortcut=fake_menu_shortcut,
     )
     provider = PyAutoGuiDesktopProvider(
         allowed_app_ids=frozenset({APP_ID}),
@@ -1303,7 +1419,16 @@ def test_provider_paste_enforces_focus_guard_and_sends_background_cmd_v(
         lambda pid, wid, keys: posted_chords.append((pid, wid, tuple(keys))),
     )
 
+    # (a) When Edit -> Paste menu shortcut is available, paste uses perform_menu_shortcut and skips keypress_background.
     provider.paste(app_id=APP_ID, state_id="s1", text="line 1\n**line 2**", fmt="md", element_index=2)
+    assert menu_calls == [(APP_ID, "s1", ("command", "v"))]
+    assert guard_checks == 1
+    assert posted_chords == []
+    assert pb.items[0]._data == {"public.utf8-plain-text": b"keep-me"}
+
+    # (b) When perform_menu_shortcut returns False, paste checks guard once and falls back to keypress_background.
+    menu_succeeds[0] = False
+    provider.paste(app_id=APP_ID, state_id="s1", text="fallback text", fmt="text")
     assert guard_checks == 2
     assert posted_chords == [(42, 7, ("command", "v"))]
     assert pb.items[0]._data == {"public.utf8-plain-text": b"keep-me"}

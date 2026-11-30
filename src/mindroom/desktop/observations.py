@@ -326,7 +326,7 @@ def _resolve_target_parameters(
                 raise DesktopProtocolError(msg)
             element_index = parameters["element_index"]
             if type(element_index) is not int or not any(
-                element.index == element_index for element in observed.state.all_elements()
+                element.index == element_index for element in observed.state.elements
             ):
                 msg = "Desktop element index is unknown in this observation."
                 raise DesktopProtocolError(msg)
@@ -350,7 +350,7 @@ def _resolve_target_parameters(
     reference = parameters["element_ref"]
     refs = observed.state.element_refs()
     index = next(
-        (element.index for element in observed.state.all_elements() if refs.get(element.index) == reference),
+        (element.index for element in observed.state.elements if refs.get(element.index) == reference),
         None,
     )
     if index is None:

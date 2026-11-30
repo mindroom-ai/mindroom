@@ -1,4 +1,4 @@
-"""Batched macOS AX Mach IPC attribute reads, semantic condensation, focus preservation, and menu bar items."""
+"""Batched macOS AX Mach IPC attribute reads, semantic condensation, and focus-tree preservation."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from typing import Any
 # ruff: noqa: ANN401
 
 FLATTENABLE_ANCESTOR_ROLES = frozenset({"AXButton", "AXLink", "AXRow", "AXCell", "AXMenuItem"})
-MAX_MENU_BAR_TOP_ITEMS = 24
 _AX_ERROR_VALUE_TYPE_DEFAULT = 5
 
 _CORE_ATTR_SPECS: tuple[tuple[str, str, str], ...] = (
@@ -43,17 +42,39 @@ def _copy_single_attribute(services: Any, reference: object, attribute: str) -> 
     return False, None
 
 
+def _ax_value_type_checkers(services: Any) -> tuple[Any, Any] | None:
+    ax_value_type_id = getattr(services, "AXValueGetTypeID", None)
+    if not callable(ax_value_type_id):
+        hiservices = getattr(services, "HIServices", None)
+        ax_value_type_id = getattr(hiservices, "AXValueGetTypeID", None) if hiservices is not None else None
+    if not callable(ax_value_type_id):
+        return None
+    cf_get_type_id = getattr(services, "CFGetTypeID", None)
+    if not callable(cf_get_type_id):
+        try:
+            import CoreFoundation  # noqa: PLC0415
+
+            cf_get_type_id = getattr(CoreFoundation, "CFGetTypeID", None)
+        except ImportError:
+            cf_get_type_id = None
+    if not callable(cf_get_type_id):
+        return None
+    return cf_get_type_id, ax_value_type_id
+
+
 def _is_ax_error_sentinel(services: Any, value: object) -> bool:
     if value is None or isinstance(value, (str, int, float, bool, bytes, list, tuple, dict)):
         return False
     if type(value).__name__ == "NSNull":
         return True
+    checkers = _ax_value_type_checkers(services)
     get_type = getattr(services, "AXValueGetType", None)
-    if not callable(get_type):
+    if checkers is None or not callable(get_type):
         return False
+    cf_get_type_id, ax_value_type_id = checkers
     error_type = getattr(services, "kAXValueAXErrorType", _AX_ERROR_VALUE_TYPE_DEFAULT)
     try:
-        return get_type(value) == error_type
+        return cf_get_type_id(value) == ax_value_type_id() and get_type(value) == error_type
     except (TypeError, ValueError):
         return False
 
@@ -282,44 +303,12 @@ def evict_tail_for_focus_path[E, I](
     return new_elements, new_references, new_identities, old_to_new[anchor_index]
 
 
-def read_top_level_menu_bar_items(
-    services: Any,
-    app_element: object,
-    *,
-    max_items: int = MAX_MENU_BAR_TOP_ITEMS,
-) -> list[tuple[object, dict[str, object]]]:
-    """Read immediate top-level ``AXMenuBarItem`` entries without ever expanding closed submenus."""
-    menu_bar_attr = getattr(services, "kAXMenuBarAttribute", "AXMenuBar")
-    ok, menu_bar = _copy_single_attribute(services, app_element, menu_bar_attr)
-    if not ok or menu_bar is None:
-        return []
-    children_attr = getattr(services, "kAXChildrenAttribute", "AXChildren")
-    children_ok, children = _copy_single_attribute(services, menu_bar, children_attr)
-    if not children_ok or not isinstance(children, Sequence) or isinstance(children, str):
-        return []
-    items: list[tuple[object, dict[str, object]]] = []
-    seen: set[object] = {menu_bar}
-    for child in children:
-        if len(items) >= max_items:
-            break
-        if child in seen:
-            continue
-        seen.add(child)
-        attrs = read_element_attributes(services, child)
-        if attrs.get("role") != "AXMenuBarItem":
-            continue
-        items.append((child, attrs))
-    return items
-
-
 __all__ = [
     "FLATTENABLE_ANCESTOR_ROLES",
-    "MAX_MENU_BAR_TOP_ITEMS",
     "collect_focus_ancestor_chain",
     "evict_tail_for_focus_path",
     "merge_flattened_static_text",
     "read_element_attributes",
-    "read_top_level_menu_bar_items",
     "rect_coords_from_ax_values",
     "resolve_title_ui_element_text",
 ]

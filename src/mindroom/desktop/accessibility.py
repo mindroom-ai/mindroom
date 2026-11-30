@@ -29,7 +29,6 @@ from mindroom.desktop.macos_ax_helpers import (
     evict_tail_for_focus_path,
     merge_flattened_static_text,
     read_element_attributes,
-    read_top_level_menu_bar_items,
     rect_coords_from_ax_values,
     resolve_title_ui_element_text,
 )
@@ -314,12 +313,7 @@ class AccessibilityState:
     windows: tuple[DesktopWindowInfo, ...] = ()
     has_attached_sheet: bool = False
     filtered: bool = False
-    menu_bar: tuple[AccessibilityElement, ...] = ()
     _cached_refs: Mapping[int, str] | None = field(default=None, init=False, repr=False, compare=False)
-
-    def all_elements(self) -> tuple[AccessibilityElement, ...]:
-        """Return window elements followed by immediate top-level menu bar items."""
-        return (*self.elements, *self.menu_bar) if self.menu_bar else self.elements
 
     def element_refs(self) -> Mapping[int, str]:
         """Return unique 8-char state-bound opaque references for all elements in this snapshot."""
@@ -327,7 +321,7 @@ class AccessibilityState:
             return self._cached_refs
         refs: dict[int, str] = {}
         used: set[str] = set()
-        for element in self.all_elements():
+        for element in self.elements:
             token = _raw_element_ref(self.state_id, element.index)
             salt = 1
             while token in used:
@@ -346,7 +340,7 @@ class AccessibilityState:
 
     def element_ref(self, index: int) -> str:
         """Return the opaque reference for an element in this exact snapshot."""
-        if self.elements or self.menu_bar:
+        if self.elements:
             refs = self.element_refs()
             if index in refs:
                 return refs[index]
@@ -404,16 +398,6 @@ class AccessibilityState:
                         "ref": refs[element.index],
                     }
                     for element in self.elements
-                ]
-            if self.menu_bar:
-                refs = self.element_refs()
-                result["menu_bar"] = [
-                    {
-                        "name": item.name,
-                        "ref": refs[item.index],
-                        **({"enabled": False} if item.enabled is False else {}),
-                    }
-                    for item in self.menu_bar
                 ]
         result["truncated"] = self.truncated
         result["stability"] = "truncated" if self.truncated else self.stability
@@ -1194,7 +1178,7 @@ class MacAccessibilityBackend:
         """Return one current element after structural revalidation without activating the app."""
         current, current_index = self._current_action_state(app_id, state_id, element_index)
         self._require_element_enabled(current, current_index)
-        element = _state_element(current.public, current_index)
+        element = current.public.elements[current_index]
         if element.bounds is not None and not _element_inside_target_bounds(
             element.bounds,
             current.public.window,
@@ -1232,7 +1216,7 @@ class MacAccessibilityBackend:
         current, current_index = self._current_action_state(app_id, state_id, element_index)
         reference = self._validate_element_index(current, current_index)
         self._require_element_enabled(current, current_index)
-        element = _state_element(current.public, current_index)
+        element = current.public.elements[current_index]
         press_action = self._services.kAXPressAction
         if not require_fallback and press_action in element.actions:
             error = self._services.AXUIElementPerformAction(reference, press_action)
@@ -1270,7 +1254,7 @@ class MacAccessibilityBackend:
             self._states.pop(observed.public.state_id, None)
             msg = "Accessibility target window sheet changed; request get_app_state again before acting."
             raise AccessibilityWindowChangedError(msg)
-        element = _state_element(current.public, current_index)
+        element = current.public.elements[current_index]
         if _is_secure_role(element.role, element.subrole):
             msg = "Secure text fields cannot be clicked through fallback coordinates."
             raise AccessibilityError(msg)
@@ -1300,7 +1284,7 @@ class MacAccessibilityBackend:
         reference: object,
         scroll_action: str,
     ) -> object | None:
-        element = _state_element(current.public, current_index)
+        element = current.public.elements[current_index]
         if scroll_action in element.actions:
             return reference
         for ancestor in reversed(current.identities[current_index].ancestors):
@@ -1343,7 +1327,7 @@ class MacAccessibilityBackend:
                 raise AccessibilityActionOutcomeUnknownError(msg)
             else:
                 return None
-        element = _state_element(current.public, current_index)
+        element = current.public.elements[current_index]
         if "AXScrollToVisible" in element.actions and (
             element.bounds is None
             or not _element_inside_target_bounds(element.bounds, current.public.window, current.attached_sheets)
@@ -1404,6 +1388,14 @@ class MacAccessibilityBackend:
         if type(start) is not int or type(end) is not int or start < 0 or end < start:
             msg = "select_text start and end must be non-negative integers with start <= end."
             raise AccessibilityError(msg)
+        raw_value = self._copy_attribute(reference, self._services.kAXValueAttribute)
+        if isinstance(raw_value, str):
+            if end > len(raw_value):
+                msg = "select_text range exceeds the target element's text length."
+                raise AccessibilityError(msg)
+            utf16_start = len(raw_value[:start].encode("utf-16-le")) // 2
+            utf16_end = len(raw_value[:end].encode("utf-16-le")) // 2
+            return utf16_start, utf16_end - utf16_start
         char_count = self._element_text_length(reference)
         if char_count is not None and end > char_count:
             msg = "select_text range exceeds the target element's text length."
@@ -1424,7 +1416,7 @@ class MacAccessibilityBackend:
         current, current_index = self._current_action_state(app_id, state_id, element_index)
         reference = self._validate_element_index(current, current_index)
         self._require_element_enabled(current, current_index)
-        element = _state_element(current.public, current_index)
+        element = current.public.elements[current_index]
         if _is_secure_role(element.role, element.subrole):
             msg = "Secure text fields cannot be read or changed through the desktop bridge."
             raise AccessibilityError(msg)
@@ -1706,13 +1698,13 @@ class MacAccessibilityBackend:
     def _focusable_keyboard_target(self, stored: _StoredMacState, index: int, *, typing: bool) -> object:
         if typing:
             reference = self._writable_value_target(stored, index)
-            if _state_element(stored.public, index).role not in {"AXTextField", "AXTextArea", "AXComboBox"}:
+            if stored.public.elements[index].role not in {"AXTextField", "AXTextArea", "AXComboBox"}:
                 msg = "Element-targeted typing requires an editable text field."
                 raise AccessibilityError(msg)
         else:
             reference = self._validate_element_index(stored, index)
             self._require_element_enabled(stored, index)
-            element = _state_element(stored.public, index)
+            element = stored.public.elements[index]
             if _is_secure_role(element.role, element.subrole):
                 msg = "Secure text fields cannot be read or changed through the desktop bridge."
                 raise AccessibilityError(msg)
@@ -1749,8 +1741,8 @@ class MacAccessibilityBackend:
             msg = "The focused target element was replaced."
             raise AccessibilityError(msg)
         index = indexes[0]
-        previous = _state_element(observed.public, element_index)
-        target = _state_element(current.public, index)
+        previous = observed.public.elements[element_index]
+        target = current.public.elements[index]
         app_reference = self._services.AXUIElementCreateApplication(application.processIdentifier())
         if (
             self._copy_attribute(app_reference, self._services.kAXFocusedUIElementAttribute) != reference
@@ -1775,7 +1767,7 @@ class MacAccessibilityBackend:
         """Set a writable AXValue after refreshing the element reference without raising the app."""
         current, current_index = self._current_action_state(app_id, state_id, element_index)
         reference = self._writable_value_target(current, current_index)
-        element = _state_element(current.public, current_index)
+        element = current.public.elements[current_index]
         if element.role in _FOCUS_BEFORE_SET_ROLES and self._services.kAXPressAction in element.actions:
             focus_error = self._services.AXUIElementPerformAction(reference, self._services.kAXPressAction)
             if focus_error != self._services.kAXErrorSuccess:
@@ -1867,8 +1859,8 @@ class MacAccessibilityBackend:
         matching_indexes = [index for index, candidate in enumerate(current.references) if candidate == reference]
         if len(matching_indexes) == 1:
             current_index = matching_indexes[0]
-            previous = _state_element(observed.public, element_index)
-            target = _state_element(current.public, current_index)
+            previous = observed.public.elements[element_index]
+            target = current.public.elements[current_index]
             # Enumeration offsets may shift, but the selected object and its ancestry cannot.
             if allow_value_change:
                 same_target = (
@@ -2085,7 +2077,6 @@ class MacAccessibilityBackend:
                 resolved.window_element,
                 app_element=app_element,
             )
-        menu_bar, menu_refs, menu_identities = self._collect_menu_bar_items(app_element, start_index=len(elements))
         state = AccessibilityState(
             state_id=state_id,
             app_id=app_id,
@@ -2097,15 +2088,14 @@ class MacAccessibilityBackend:
             window_title=_bounded_text(raw_window_title),
             windows=resolved.windows,
             has_attached_sheet=resolved.has_attached_sheet,
-            menu_bar=menu_bar,
         )
         return _StoredMacState(
             state,
             state_fingerprint(state),
-            (*references, *menu_refs),
+            references,
             resolved.application,
             resolved.window_element,
-            (*identities, *menu_identities),
+            identities,
             window_id=resolved.window_id,
             raw_window_title=raw_window_title,
             attached_sheets=resolved.attached_sheets,
@@ -2439,58 +2429,6 @@ class MacAccessibilityBackend:
             parent_index = index
         return elements, references, identities
 
-    def _collect_menu_bar_items(
-        self,
-        app_element: object,
-        *,
-        start_index: int,
-    ) -> tuple[tuple[AccessibilityElement, ...], tuple[object, ...], tuple[_MacElementIdentity, ...]]:
-        raw_items = read_top_level_menu_bar_items(self._services, app_element)
-        if not raw_items:
-            return (), (), ()
-        menu_bar = self._copy_attribute(app_element, getattr(self._services, "kAXMenuBarAttribute", "AXMenuBar"))
-        ancestors = (menu_bar,) if menu_bar is not None else ()
-        items: list[AccessibilityElement] = []
-        refs: list[object] = []
-        identities: list[_MacElementIdentity] = []
-        for ref, attrs in raw_items:
-            raw_labels = (attrs.get("title"), attrs.get("description"), attrs.get("help"), attrs.get("identifier"))
-            name = _first_bounded_text(raw_labels)
-            if name is None:
-                continue
-            raw_actions = self._raw_action_names(ref)
-            actions = _public_action_names(raw_actions)
-            enabled_value = attrs.get("enabled")
-            enabled = enabled_value if isinstance(enabled_value, bool) else None
-            rect_coords = rect_coords_from_ax_values(self._services, attrs.get("position"), attrs.get("size"))
-            bounds = DesktopRect(*rect_coords) if rect_coords is not None else None
-            index = start_index + len(items)
-            items.append(
-                AccessibilityElement(
-                    index=index,
-                    depth=0,
-                    parent_index=None,
-                    role="AXMenuBarItem",
-                    subrole=_bounded_text(attrs.get("subrole")),
-                    name=name,
-                    value=None,
-                    enabled=enabled,
-                    settable=False,
-                    bounds=bounds,
-                    actions=actions,
-                    description=_bounded_text(raw_labels[1]),
-                ),
-            )
-            refs.append(ref)
-            identities.append(
-                _MacElementIdentity(
-                    ancestors,
-                    self._element_content_fingerprint(ref, None, raw_labels=raw_labels, raw_actions=raw_actions),
-                    self._element_content_fingerprint(ref, None, raw_labels=raw_labels, raw_actions=raw_actions),
-                ),
-            )
-        return tuple(items), tuple(refs), tuple(identities)
-
     def _element_inclusion(
         self,
         reference: object,
@@ -2784,14 +2722,14 @@ class MacAccessibilityBackend:
     @staticmethod
     def _require_element_enabled(stored: _StoredMacState, element_index: int) -> None:
         MacAccessibilityBackend._validate_element_index(stored, element_index)
-        if _state_element(stored.public, element_index).enabled is False:
+        if stored.public.elements[element_index].enabled is False:
             msg = f"Accessibility element {element_index} is disabled."
             raise AccessibilityError(msg)
 
     def _writable_value_target(self, stored: _StoredMacState, element_index: int) -> object:
         reference = self._validate_element_index(stored, element_index)
         self._require_element_enabled(stored, element_index)
-        element = _state_element(stored.public, element_index)
+        element = stored.public.elements[element_index]
         if _is_secure_role(element.role, element.subrole):
             msg = "Secure text fields cannot be read or changed through the desktop bridge."
             raise AccessibilityError(msg)
@@ -2808,7 +2746,7 @@ class MacAccessibilityBackend:
     ) -> object:
         reference = self._validate_element_index(stored, element_index)
         self._require_element_enabled(stored, element_index)
-        if action not in _state_element(stored.public, element_index).actions:
+        if action not in stored.public.elements[element_index].actions:
             msg = f"Accessibility element {element_index} does not advertise action {action!r}."
             raise AccessibilityError(msg)
         return reference
@@ -3131,16 +3069,6 @@ def _element_matches_query(element: AccessibilityElement, query_lower: str) -> b
     return any(query_lower in candidate.lower() for candidate in candidates)
 
 
-def _state_element(state: AccessibilityState, index: int) -> AccessibilityElement:
-    if 0 <= index < len(state.elements):
-        return state.elements[index]
-    menu_offset = index - len(state.elements)
-    if 0 <= menu_offset < len(state.menu_bar):
-        return state.menu_bar[menu_offset]
-    msg = f"Accessibility element index {index} is outside the current state."
-    raise AccessibilityError(msg)
-
-
 def _subtree_elements(
     elements: tuple[AccessibilityElement, ...],
     root_index: int,
@@ -3180,8 +3108,7 @@ def filter_accessibility_state(
     if query is not None:
         query_lower = query.lower()
         elements = tuple(element for element in elements if _element_matches_query(element, query_lower))
-    menu_bar = () if root_index is not None else state.menu_bar
-    return replace(state, elements=elements, menu_bar=menu_bar, filtered=True)
+    return replace(state, elements=elements, filtered=True)
 
 
 def _is_passive_bounds_node(element: AccessibilityElement) -> bool:

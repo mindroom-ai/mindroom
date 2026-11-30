@@ -816,16 +816,28 @@ class PyAutoGuiDesktopProvider:
             )
 
             def send_paste() -> None:
+                if self._accessibility.perform_menu_shortcut(
+                    app_id,
+                    state_id,
+                    ("command", "v"),
+                    target=target,
+                ):
+                    return
+                target()
                 macos_input.keypress_background(process_id, resolved_window_id, ("command", "v"))
+
+            before_paste: Callable[[], None] | None = None
         else:
 
             def send_paste() -> None:
                 self._pyautogui.hotkey("command", "v")
 
+            before_paste = target
+
         macos_paste.paste_with_clipboard(
             text=text,
             fmt=fmt,
-            before_paste=target,
+            before_paste=before_paste,
             send_paste=send_paste,
         )
 

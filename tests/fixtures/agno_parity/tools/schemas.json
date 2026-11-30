@@ -3956,7 +3956,7 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 2000,
-              "description": "Text for type_text, paste (supports multiline text/md/html), or select_text substring match."
+              "description": "Text for type_text (without element_ref/element_index, no newlines/tabs/control chars; use keypress for Enter/Tab), paste (supports multiline text/md/html), or select_text substring match."
             },
             "format": {
               "type": "string",

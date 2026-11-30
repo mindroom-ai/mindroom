@@ -311,7 +311,8 @@ _DESKTOP_CONTROL_PARAMETERS: dict[str, object] = {
             "minLength": 1,
             "maxLength": 2000,
             "description": (
-                "Text for type_text, paste (supports multiline text/md/html), or select_text substring match."
+                "Text for type_text (without element_ref/element_index, no newlines/tabs/control chars; "
+                "use keypress for Enter/Tab), paste (supports multiline text/md/html), or select_text substring match."
             ),
         },
         "format": {
@@ -531,7 +532,7 @@ class DesktopTools(Toolkit):
         start: int | None = None,
         end: int | None = None,
         direction: str | None = None,
-        pages: int = 1,
+        pages: int | None = None,
         keys: list[str] | None = None,
         steps: list[dict[str, object]] | None = None,
         observation: str | None = None,
@@ -1235,7 +1236,7 @@ class _AppArguments:
     start: int | None = None
     end: int | None = None
     direction: str | None = None
-    pages: int = 1
+    pages: int | None = None
     keys: list[str] | None = None
     request_id: str | None = None
     start_x: int | None = None
@@ -1267,7 +1268,6 @@ _APP_ARGUMENT_DEFAULTS: dict[str, object] = {
     "button": "left",
     "click_count": 1,
     "paste_format": "text",
-    "pages": 1,
     "duration_ms": 500,
     "full_state": False,
     "interactive_only": False,
@@ -1570,7 +1570,7 @@ def _semantic_action_parameters(
     element_ref: str | None,
     value: str | None,
     direction: str | None,
-    pages: int,
+    pages: int | None,
     action_name: str | None,
     click_count: int = 1,
     modifiers: list[str] | None = None,
@@ -1597,7 +1597,7 @@ def _semantic_action_parameters(
             **common,
             **reference,
             "direction": _required_direction(direction),
-            "pages": _validated_pages(pages),
+            "pages": _validated_pages(1 if pages is None else pages),
         }
     if action == "select_text":
         has_range = start is not None or end is not None
@@ -1631,7 +1631,7 @@ def _fallback_action_parameters(
     text: str | None,
     paste_format: str = "text",
     direction: str | None,
-    pages: int,
+    pages: int | None,
     keys: list[str] | None,
 ) -> dict[str, object]:
     if action in {"click", "double_click", "hover"}:
@@ -1667,7 +1667,7 @@ def _scroll_fallback_parameters(
     *,
     common: dict[str, object],
     direction: str | None,
-    pages: int,
+    pages: int | None,
     x: int | None,
     y: int | None,
 ) -> dict[str, object]:
@@ -1676,9 +1676,16 @@ def _scroll_fallback_parameters(
             msg = "scroll cannot combine element_ref/element_index with x or y coordinates."
             raise ValueError(msg)
         if direction is None:
+            if pages is not None:
+                msg = "scroll pages requires direction."
+                raise ValueError(msg)
             return common
-        return {**common, "direction": _required_direction(direction), "pages": _validated_pages(pages)}
-    return {**common, **_scroll_parameters(direction=direction, pages=pages, x=x, y=y)}
+        return {
+            **common,
+            "direction": _required_direction(direction),
+            "pages": _validated_pages(1 if pages is None else pages),
+        }
+    return {**common, **_scroll_parameters(direction=direction, pages=1 if pages is None else pages, x=x, y=y)}
 
 
 def _scroll_parameters(

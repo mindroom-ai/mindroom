@@ -745,17 +745,21 @@ class DesktopBridge:
 
     def close(self) -> None:
         """Close durable command storage, pinned folders, and provider AX enablements after workers stop."""
-        if self.provider is not None:
-            close_provider = getattr(self.provider, "close", None)
-            if callable(close_provider):
-                close_provider()
-            else:
-                reset_ax = getattr(self.provider, "reset_ax_enablements", None)
-                if callable(reset_ax):
-                    reset_ax()
-        self._journal.close()
-        if self.filesystem is not None:
-            self.filesystem.close()
+        try:
+            if self.provider is not None:
+                close_provider = getattr(self.provider, "close", None)
+                if callable(close_provider):
+                    close_provider()
+                else:
+                    reset_ax = getattr(self.provider, "reset_ax_enablements", None)
+                    if callable(reset_ax):
+                        reset_ax()
+        finally:
+            try:
+                self._journal.close()
+            finally:
+                if self.filesystem is not None:
+                    self.filesystem.close()
 
     async def _process(
         self,
