@@ -51,7 +51,9 @@ class IdleCandidateDecision:
     cache_is_cold: bool = True
 
 
-def resolve_idle_compaction_threshold(plan: ResolvedHistoryExecutionPlan, idle_config: IdleCompactionConfig) -> int | None:
+def resolve_idle_compaction_threshold(
+    plan: ResolvedHistoryExecutionPlan, idle_config: IdleCompactionConfig
+) -> int | None:
     """Resolve the idle threshold without exceeding the foreground trigger or usable replay budget."""
     window, trigger, limit = plan.replay_window_tokens, plan.trigger_tokens, plan.limit_tokens
     if window is None or trigger is None or limit is None:
@@ -63,7 +65,9 @@ def resolve_idle_compaction_threshold(plan: ResolvedHistoryExecutionPlan, idle_c
     return min(threshold, trigger, limit)
 
 
-def resolve_idle_prompt_cache_policy(config: Config, model_name: str, idle_config: IdleCompactionConfig) -> PromptCachePolicy:
+def resolve_idle_prompt_cache_policy(
+    config: Config, model_name: str, idle_config: IdleCompactionConfig
+) -> PromptCachePolicy:
     """Get the configured cache bounds without opening a provider, or the quiet window for an uncached route."""
     model_config = config.models.get(model_name)
     policy = configured_prompt_cache_policy(model_config) if model_config is not None else None
@@ -248,7 +252,9 @@ async def compact_idle_scope(
     )
     fork = None
     if not decision.cache_is_cold:
-        fork = await scope_fork_from_warm_frame(context, plan, model=model, config=config, runs=scope_visible_runs(session))
+        fork = await scope_fork_from_warm_frame(
+            context, plan, model=model, config=config, runs=scope_visible_runs(session)
+        )
     return await compact_scope_history(
         storage=storage,
         session=session,
