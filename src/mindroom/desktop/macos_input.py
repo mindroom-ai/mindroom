@@ -19,6 +19,9 @@ _MAX_BACKGROUND_UTF16_UNITS = 16
 _CMD_FLAG_MASK = 0x00100000
 _CTRL_FLAG_MASK = 0x00040000
 _SHIFT_FLAG_MASK = 0x00020000
+_CMD_DEVICE_MASK = 0x00000008
+_CTRL_DEVICE_MASK = 0x00000001
+_SHIFT_DEVICE_MASK = 0x00000002
 
 _MACOS_KEYCODES: dict[str, int] = {
     "a": 0,
@@ -156,9 +159,16 @@ def _post_left_primer(target: _PidTarget) -> None:
         time.sleep(delay)
 
 
-def _post_pid_key(pid: int, keycode: int, *, flags: int = 0, unicode_chunk: str | None = None) -> None:
+def _post_pid_key(
+    pid: int,
+    keycode: int,
+    *,
+    window_id: int | None = None,
+    flags: int = 0,
+    unicode_chunk: str | None = None,
+) -> None:
     api = _quartz()
-    cmd_mask = int(getattr(api, "kCGEventFlagMaskCommand", _CMD_FLAG_MASK))
+    cmd_mask = int(getattr(api, "kCGEventFlagMaskCommand", _CMD_FLAG_MASK)) | _CMD_DEVICE_MASK
     key_down = api.CGEventCreateKeyboardEvent(None, keycode, True)
     key_up = api.CGEventCreateKeyboardEvent(None, keycode, False)
     if key_down is None or key_up is None:
@@ -171,6 +181,8 @@ def _post_pid_key(pid: int, keycode: int, *, flags: int = 0, unicode_chunk: str 
         api.CGEventKeyboardSetUnicodeString(key_down, utf16_length, unicode_chunk)
         api.CGEventKeyboardSetUnicodeString(key_up, utf16_length, unicode_chunk)
     for index, event in enumerate((key_down, key_up)):
+        if window_id is not None:
+            _stamp_window_fields(api, event, pid, window_id)
         if index:
             time.sleep(0.008)
         _deliver_pid_event(api, pid, event, attach_auth_message=True)
@@ -428,16 +440,16 @@ def type_text_background(
         if not activated:
             _activate_window(pid, window_id)
             activated = True
-        _post_pid_key(pid, 0, unicode_chunk=chunk)
+        _post_pid_key(pid, 0, window_id=window_id, unicode_chunk=chunk)
 
 
 def keypress_background(pid: int, window_id: int | None, keys: Sequence[str]) -> None:
     """Post one normalized macOS key chord directly to one background PID."""
     api = _quartz()
     modifier_flags = {
-        "command": int(getattr(api, "kCGEventFlagMaskCommand", _CMD_FLAG_MASK)),
-        "ctrl": int(getattr(api, "kCGEventFlagMaskControl", _CTRL_FLAG_MASK)),
-        "shift": int(getattr(api, "kCGEventFlagMaskShift", _SHIFT_FLAG_MASK)),
+        "command": int(getattr(api, "kCGEventFlagMaskCommand", _CMD_FLAG_MASK)) | _CMD_DEVICE_MASK,
+        "ctrl": int(getattr(api, "kCGEventFlagMaskControl", _CTRL_FLAG_MASK)) | _CTRL_DEVICE_MASK,
+        "shift": int(getattr(api, "kCGEventFlagMaskShift", _SHIFT_FLAG_MASK)) | _SHIFT_DEVICE_MASK,
     }
     if not keys or keys[-1] not in _MACOS_KEYCODES:
         msg = f"Unsupported macOS background key chord: {list(keys)!r}."
@@ -449,7 +461,7 @@ def keypress_background(pid: int, window_id: int | None, keys: Sequence[str]) ->
             raise ValueError(msg)
         flags |= modifier_flags[modifier]
     _activate_window(pid, window_id)
-    _post_pid_key(pid, _MACOS_KEYCODES[keys[-1]], flags=flags)
+    _post_pid_key(pid, _MACOS_KEYCODES[keys[-1]], window_id=window_id, flags=flags)
 
 
 __all__ = [

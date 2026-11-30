@@ -16,6 +16,7 @@ from mindroom.desktop.accessibility import (
     AccessibilityCapture,
     AccessibilityError,
     AccessibilityState,
+    AttachedSheetCapture,
     DesktopApp,
     DesktopRect,
     KeyboardTarget,
@@ -386,7 +387,7 @@ class PyAutoGuiDesktopProvider:
                 target.process_id,
                 region,
                 target.window_id,
-                attached_sheet_rects=target.attached_sheet_rects,
+                attached_sheets=target.attached_sheets,
                 allow_xpc_panel=target.allow_xpc_panel,
             )
         if self._mapped_display(region) != display:
@@ -631,6 +632,13 @@ class PyAutoGuiDesktopProvider:
                 target.window,
                 expected_window_id=target.window_id,
             )
+            if "command" in normalized and self._accessibility.perform_menu_shortcut(
+                app_id,
+                state_id,
+                normalized,
+                target=target,
+            ):
+                return
             macos_input.keypress_background(target.process_id, resolved_window_id, normalized)
         elif len(normalized) == 1:
             self._pyautogui.press(normalized[0])
@@ -933,7 +941,7 @@ def _capture_macos_window(
     region: DesktopRect,
     window_id: int | None = None,
     *,
-    attached_sheet_rects: tuple[DesktopRect, ...] = (),
+    attached_sheets: tuple[AttachedSheetCapture, ...] = (),
     allow_xpc_panel: bool = False,
 ) -> PillowImage:
     """Capture the one Core Graphics window matching the revalidated AX target."""
@@ -954,7 +962,7 @@ def _capture_macos_window(
             resolved_window_id,
             process_id,
             region,
-            attached_sheet_rects=attached_sheet_rects,
+            attached_sheets=attached_sheets,
             allow_xpc_panel=allow_xpc,
         )
     except macos_capture.MacOSCaptureError as exc:

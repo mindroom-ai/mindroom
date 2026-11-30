@@ -137,3 +137,56 @@ def test_unknown_home_directory_still_closes_earlier_descriptors(
         DesktopFilesystem((good, homeless))
     assert isinstance(exc_info.value.__cause__, RuntimeError)
     assert len(closed_descriptors) == 1
+
+
+def test_resolve_upload_source_accepts_symlinked_ancestor_prefix_and_blocks_internal_symlinks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Symlinked OS prefixes outside an allowed root resolve cleanly while internal links stay blocked."""
+    private_var = tmp_path / "private" / "var"
+    real_root = private_var / "allowed"
+    (real_root / "sub").mkdir(parents=True)
+    sample = real_root / "sub" / "sample.txt"
+    sample.write_bytes(b"hello upload")
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret")
+    (real_root / "escape_file.txt").symlink_to(outside)
+    (real_root / "escape_dir").symlink_to(tmp_path, target_is_directory=True)
+    (real_root / "loop_root").symlink_to(real_root, target_is_directory=True)
+
+    alias_var = tmp_path / "var"
+    alias_var.symlink_to(private_var, target_is_directory=True)
+    sub_alias = tmp_path / "sub_alias"
+    sub_alias.symlink_to(real_root / "sub", target_is_directory=True)
+    monkeypatch.setenv("HOME", str(alias_var))
+
+    files = DesktopFilesystem((alias_var / "allowed",))
+    try:
+        for upload_path in (
+            str(alias_var / "allowed" / "sub" / "sample.txt"),
+            str(real_root / "sub" / "sample.txt"),
+            "~/allowed/sub/sample.txt",
+        ):
+            source = files.resolve_upload_source(upload_path)
+            assert source.name == "sample.txt"
+            assert source.display_path == str(sample)
+            with source.open() as handle:
+                assert handle.read() == b"hello upload"
+
+        for rejected in (
+            str(alias_var / "allowed" / "escape_file.txt"),
+            str(alias_var / "allowed" / "escape_dir" / "outside.txt"),
+            str(alias_var / "allowed" / "loop_root" / "sub" / "sample.txt"),
+            str(real_root / "loop_root" / "sub" / "sample.txt"),
+            f"{alias_var}/allowed/../outside.txt",
+            f"{alias_var}/allowed/sub/../sub/sample.txt",
+            str(alias_var / "allowed"),
+            str(sub_alias / "sample.txt"),
+            "sub/sample.txt",
+        ):
+            with pytest.raises(DesktopFilesystemError):
+                files.resolve_upload_source(rejected)
+    finally:
+        files.close()
