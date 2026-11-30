@@ -145,10 +145,9 @@ export interface CompactionConfig {
 
 const DEFAULT_INHERITED_TOOLS = ["scheduler"] as const;
 
-// Every authored compaction field except the model names, which carry their own
-// clear semantics. Keep in sync with CompactionOverrideConfig in the backend:
-// authoring any of these marks the override as authored, which the backend
-// resolves to enabled compaction.
+// Authored required-compaction fields except model names, which have their own
+// clear semantics. Like the backend, ignore idle settings when determining
+// whether required compaction is enabled.
 const COMPACTION_NON_MODEL_FIELDS: readonly (keyof CompactionConfig)[] = [
   "enabled",
   "threshold_tokens",
@@ -472,6 +471,7 @@ function normalizeCompactionConfig(
 
   if (
     normalizedCompaction.enabled === undefined &&
+    !isEmptyCompactionOverride(normalizedCompaction) &&
     !isPureCompactionModelClear(normalizedCompaction)
   ) {
     normalizedCompaction.enabled = true;

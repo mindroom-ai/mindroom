@@ -50,7 +50,7 @@ from mindroom.matrix.sync_continuity import SyncContinuityStore
 from mindroom.matrix.sync_loop import bot_ingestion_config, subscribe_sliding_rooms
 from mindroom.matrix.users import AgentMatrixUser, login_agent_owned_session
 from mindroom.matrix_rtc.call_manager import CallManager, maybe_build_call_manager
-from mindroom.message_target import MessageTarget  # noqa: TC001
+from mindroom.message_target import MessageTarget
 from mindroom.model_catalog_receiver import register_model_catalog_receiver
 from mindroom.orchestration.server_state import publish_server_state, server_state_content
 from mindroom.personal_room_lifecycle import PersonalRoomLifecycle, PersonalRoomTarget
@@ -419,6 +419,12 @@ class AgentBot:
         """
         await self._conversation_reader.hydrator.repair_room_history(room_id)
         return await self._turn_store.redacted_event_ids(room_id, event_ids)
+
+    async def redacted_history_events_for_room(self, room_id: str, event_ids: tuple[str, ...]) -> dict[str, str | None]:
+        """Repair a room's journal and look up redactions, including sources of legacy summaries."""
+        await self._conversation_reader.hydrator.repair_room_history(room_id)
+        target = MessageTarget.resolve(room_id, None, None, room_mode=True)
+        return await self._turn_store.redacted_history_events(target, event_ids)
 
     def _init_runtime_components(self) -> None:
         """Initialize runtime-only helpers that depend on bound instance methods."""
@@ -1058,6 +1064,110 @@ class AgentBot:
     def active_thread_ids_for_room(self, room_id: str) -> frozenset[str | None]:
         """Return the threads of one room in which this bot holds an active reply."""
         return self._response_runner.lifecycle_coordinator.active_thread_ids_for_room(room_id)
+
+    def is_conversation_busy(self, room_id: str, thread_id: str | None) -> bool:
+        """Return whether a turn, approval or locked operation owns the conversation."""
+        return self._response_runner.lifecycle_coordinator.is_conversation_busy(room_id, thread_id)
+
+    def idle_blocker(
+        self,
+        room_id: str,
+        thread_id: str | None,
+    ) -> tuple[Callable[[], bool], Callable[[], Awaitable[bool]]]:
+        """Return lazy checks for idle compaction blockers outside the response lifecycle."""
+
+        def sync_blocked() -> bool:
+            if (
+                not self.running
+                or not self.first_sync_complete
+                or not self.accepting_work
+                or (client := self.client) is None
+                or room_id not in client.rooms
+                or self._coalescing_gate.has_pending_for_conversation(room_id, thread_id)
+                or ((calls := self.call_manager) is not None and calls.live_call(room_id) is not None)
+            ):
+                return True
+            if (runtime := get_background_runtime(self.runtime_paths)) is None:
+                return False
+
+            def matches(recipient: str, room: str | None, thread: str | None) -> bool:
+                return recipient == self.agent_name and room == room_id and (thread_id is None or thread == thread_id)
+
+            return any(
+                matches(job.owner.recipient, job.owner.room_id, job.owner.resolved_thread_id)
+                for job in runtime.live_jobs()
+            ) or any(matches(*key[:3]) for key in runtime.follow_up_candidate_revisions())
+
+        async def async_journal_blocked() -> bool:
+            store = self.journal_principal()
+            return (
+                await store.room_history_recovery(room_id) is not None
+                or await store.has_pending_for_conversation(room_id=room_id, thread_id=thread_id)
+                or any(
+                    reply.room_id == room_id and (thread_id is None or reply.thread_id == thread_id)
+                    for reply in await store.replies.with_pending_work()
+                )
+            )
+
+        return sync_blocked, async_journal_blocked
+
+    async def run_idle_compaction[Result](
+        self,
+        target: MessageTarget,
+        blockers: tuple[Callable[[], bool], Callable[[], Awaitable[bool]]],
+        compact: Callable[
+            [Callable[[Callable[[], Awaitable[bool]]], Awaitable[bool]]],
+            Coroutine[object, object, Result],
+        ],
+        *,
+        before_request: Callable[[], None],
+        activity_error: type[Exception],
+    ) -> Result:
+        """Watch for new activity and keep the final idle checks inside the existing lock admission."""
+        room_id, thread_id = target.room_id, target.resolved_thread_id
+        sync_blocked, journal_blocked = blockers
+        lifecycle = self._response_runner.lifecycle_coordinator
+        active = committing = False
+
+        def is_still_idle() -> bool:
+            before_request()
+            return not active and not sync_blocked()
+
+        async def guard_commit(operation: Callable[[], Awaitable[bool]]) -> bool:
+            async def commit() -> bool:
+                nonlocal committing
+                # Defer activity cancellation until the SQLite write finishes.
+                committing = True
+                try:
+                    return await operation()
+                finally:
+                    committing = False
+                    if active:
+                        task.cancel()
+
+            if await journal_blocked():
+                return False
+            return await lifecycle.run_idle_commit(room_id, thread_id, is_still_idle=is_still_idle, operation=commit)
+
+        def on_active() -> None:
+            nonlocal active
+            active = True
+            if not committing:
+                task.cancel()
+
+        task = asyncio.create_task(compact(guard_commit))
+        with (
+            lifecycle.watch_conversation_activity(room_id, thread_id, on_active),
+            self._coalescing_gate.watch_conversation_activity(room_id, thread_id, on_active),
+        ):
+            try:
+                return await task
+            except asyncio.CancelledError:
+                # A simultaneous service stop takes precedence over an activity-triggered child cancellation.
+                worker = asyncio.current_task()
+                if not active or (worker is not None and worker.cancelling()):
+                    raise
+                raise activity_error from None
 
     async def admit_job_follow_up(
         self,

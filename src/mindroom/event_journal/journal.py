@@ -1264,6 +1264,30 @@ def _pending_rows(
     )
 
 
+def has_pending_for_conversation(
+    transaction: Transaction,
+    principal_id: str,
+    *,
+    room_id: str,
+    thread_id: str | None,
+) -> bool:
+    """Return whether the room (or one exact thread) has unfinished journal work."""
+    if thread_id is None:
+        row = transaction.fetchone(
+            "SELECT 1 FROM journal_events WHERE principal_id = ? AND state = 'pending' AND room_id = ? LIMIT 1",
+            (principal_id, room_id),
+        )
+    else:
+        row = transaction.fetchone(
+            """
+            SELECT 1 FROM journal_events
+            WHERE principal_id = ? AND state = 'pending' AND room_id = ? AND thread_id = ? LIMIT 1
+            """,
+            (principal_id, room_id, encode_thread_id(thread_id)),
+        )
+    return row is not None
+
+
 def pending_thread_events_after(
     transaction: Transaction,
     principal_id: str,

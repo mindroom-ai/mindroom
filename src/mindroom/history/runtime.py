@@ -587,20 +587,7 @@ async def compact_scope_now(
         history_settings=inputs.history_settings,
         model=model,
     )
-    plan = inputs.execution_plan
-    frame = lookup_fork_frame(warm_frame_key(context.storage.path, context.scope, session.session_id))
-    fork = (
-        await _build_scope_fork(
-            request_sizer(model, config, plan.active_model_name),
-            frame[0],
-            frame[1],
-            plan,
-            session,
-            runs,
-        )
-        if frame is not None
-        else None
-    )
+    fork = await scope_fork_from_warm_frame(context, inputs.execution_plan, model=model, config=config, runs=runs)
     await _compact_stored_scope(
         context,
         inputs,
@@ -618,7 +605,42 @@ async def compact_scope_now(
     return False
 
 
+async def scope_fork_from_warm_frame(
+    context: ScopeSessionContext,
+    plan: ResolvedHistoryExecutionPlan,
+    *,
+    model: ModelProvider,
+    config: Config,
+    runs: Sequence[AnyRunRecord],
+) -> SummaryFork | None:
+    """Build the same stored-history fork for manual and idle compaction when a recent frame exists."""
+    session = context.session
+    if session is None:
+        return None
+    frame = lookup_fork_frame(warm_frame_key(context.storage.path, context.scope, session.session_id))
+    if frame is None:
+        return None
+    return await _build_scope_fork(
+        request_sizer(model, config, plan.active_model_name),
+        frame[0],
+        frame[1],
+        plan,
+        session,
+        runs,
+    )
+
+
 def _manual_summary_cap(runs: Sequence[AnyRunRecord], limit: int, identity: ModelIdentity) -> int:
+    return summary_cap_for_runs(runs, limit, identity)
+
+
+def summary_cap_for_runs(runs: Sequence[AnyRunRecord], limit: int, identity: ModelIdentity) -> int:
+    """Bound a stored summary to half the usable window and the budget left by the last static prompt."""
+    return min(limit // 2, max(0, limit - extract_last_static_tokens(runs, identity)))
+
+
+def extract_last_static_tokens(runs: Sequence[AnyRunRecord], identity: ModelIdentity) -> int:
+    """Return the most recent same-model estimate for request tokens outside persisted history."""
     for run in reversed(runs):
         if (run.model, run.model_provider) != (identity.id, identity.provider):
             continue
@@ -627,8 +649,8 @@ def _manual_summary_cap(runs: Sequence[AnyRunRecord], limit: int, identity: Mode
                 "prepared_context": {"tokens": int(total)},
                 "compaction": {"replay_plan": {"estimated_tokens": int(history)}},
             } if type(total) is int and type(history) is int and 0 <= history <= total:
-                return min(limit // 2, max(0, limit - (total - history)))
-    return limit // 2
+                return total - history
+    return 0
 
 
 type _Progress = Callable[[CompactionLifecycleProgress], Awaitable[None]]
