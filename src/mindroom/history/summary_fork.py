@@ -66,7 +66,14 @@ def remember_fork_frame(
         system = tuple(request.messages[:leading])
     else:
         system = tuple(system_messages)
-    clean = replace(request, messages=(), retry_budget=None, on_send=_DEFAULT_ON_SEND, prompt_hold_pin=None)
+    clean = replace(
+        request,
+        messages=(),
+        retry_budget=None,
+        on_send=_DEFAULT_ON_SEND,
+        prompt_hold_pin=None,
+        provider_call_sink=None,
+    )
     with _WARM_FRAMES_LOCK:
         _WARM_FRAMES[key] = (clean, system)
         _WARM_FRAMES.move_to_end(key)

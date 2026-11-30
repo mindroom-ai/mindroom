@@ -63,12 +63,13 @@ class ReactionDispatcher:
         return client
 
     async def _emit_reaction_hooks(self, room_id: str, event: nio.ReactionEvent) -> None:
-        """Emit reaction:received for a reaction no built-in consumer took, with its target's thread when known."""
+        """Emit reaction:received with best-effort context for its target."""
         if not self.deps.hook_context.registry.has_hooks(EVENT_REACTION_RECEIVED):
             return
 
         target_event_id = event.reacts_to.strip()
         thread_id: str | None = None
+        target_run_id: str | None = None
         if target_event_id:
             try:
                 thread_id = await self.deps.resolver.resolve_related_event_thread_id_dispatch_snapshot_best_effort(
@@ -82,6 +83,17 @@ class ReactionDispatcher:
                     target_event_id=target_event_id,
                     error=repr(exc),
                 )
+            try:
+                run_id = await self.deps.resolver.projected_message_run_id(room_id, target_event_id)
+                if isinstance(run_id, str):
+                    target_run_id = run_id
+            except Exception as exc:
+                self.deps.logger.debug(
+                    "Failed to read reaction target run ID for hook context",
+                    room_id=room_id,
+                    target_event_id=target_event_id,
+                    error=repr(exc),
+                )
 
         context = ReactionReceivedContext(
             **self.deps.hook_context.base_kwargs(EVENT_REACTION_RECEIVED, event.event_id),
@@ -91,6 +103,7 @@ class ReactionDispatcher:
             reaction_key=event.key,
             target_event_id=event.reacts_to,
             thread_id=thread_id,
+            target_run_id=target_run_id,
         )
         # The registry live after the lookup: a plugin reload during it replaces the hooks that run.
         await emit(self.deps.hook_context.registry, EVENT_REACTION_RECEIVED, context)

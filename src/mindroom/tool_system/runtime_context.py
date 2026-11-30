@@ -19,16 +19,18 @@ from mindroom.hooks import (
     emit,
     validate_event_name,
 )
+from mindroom.hooks.execution import judgment_observation
+from mindroom.judgment.observation import bind_judgment_observer
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.context_bound_streams import context_bound_async_stream
 from mindroom.tool_system.context_scope import (
     current_budget_monitor,  # noqa: F401
     current_requester_id,  # noqa: F401
-    detached_requester_context,  # noqa: F401
+    detached_requester_context,
     get_detached_requester_context,  # noqa: F401
     get_tool_runtime_context,
-    tool_runtime_context,
 )
+from mindroom.tool_system.context_scope import tool_runtime_context as _bind_tool_runtime_context
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.worker_routing import (
     bind_detached_execution_identity,
@@ -39,6 +41,7 @@ from mindroom.workers.placements import placement_for_session
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
+    from contextlib import AbstractContextManager
     from pathlib import Path
 
     import nio
@@ -138,6 +141,27 @@ class ToolRuntimeContext:
     def current_config(self) -> Config:
         """Return the managed runtime's current config or this detached snapshot."""
         return self.config_provider() if self.config_provider is not None else self.config
+
+    def judgment_observation(
+        self,
+        *,
+        agent_name: str | None = None,
+        target: tuple[str, str | None] | None = None,
+    ) -> AbstractContextManager[None]:
+        """Observe judgments for this tool's agent and room, unless checking a different destination."""
+        room_id, thread_id = target if target is not None else (self.room_id, self.resolved_thread_id)
+        return judgment_observation(
+            self.hooks,
+            self.current_config,
+            self.runtime_paths,
+            owner=self.orchestrator,
+            correlation_id=self.correlation_id,
+            agent_name=agent_name or self.agent_name,
+            room_id=room_id,
+            thread_id=thread_id,
+            turn_id=self.turn_id,
+            parent_turn_id=self.parent_turn_id,
+        )
 
     @property
     def recipient(self) -> str:
@@ -239,7 +263,7 @@ class ToolRuntimeContext:
         """Return the session ID from the canonical target."""
         return self.target.session_id
 
-    def resolve_worker_target(self) -> ResolvedWorkerTarget:
+    def worker_target(self) -> ResolvedWorkerTarget:
         """Resolve the worker target for toolkits built on behalf of this dispatch.
 
         Tools that compose other registered tools at call time (plugins
@@ -274,33 +298,103 @@ class ToolRuntimeContext:
         # A subagent turn's own worker stays with the target, so a plugin that keeps it reaches that worker later.
         return replace(target, placement=placement_for_session(self.session_id))
 
+    # Preserve the established ToolRuntimeContext API for plugins.
+    resolve_worker_target = worker_target
+
     def agent_workspace_root(self, *, create: bool = False) -> Path:
         """Return the workspace of the agent this dispatch runs as, at the primary's path for it.
 
         A private agent's workspace is its requester's. ``create`` makes the workspace, and a private instance's owner
         record, when they do not exist yet.
         """
-        # why-lazy: runtime resolution loads the config and credential modules, which slim tool authoring must not.
-        if create:
-            from mindroom.runtime_resolution import resolve_agent_runtime  # noqa: PLC0415
+        return _agent_workspace_root(self, create=create)
 
-            return resolve_agent_runtime(
-                self.agent_name,
-                self.config,
-                self.runtime_paths,
-                execution_identity=self.execution_identity,
-                create=True,
-            ).workspace.root
 
-        from mindroom.runtime_resolution import resolve_agent_storage  # noqa: PLC0415
+@dataclass(frozen=True, slots=True)
+class DetachedToolRuntime:
+    """Roomless owner of a durable tool call, with no Matrix or delivery authority."""
 
-        storage = resolve_agent_storage(
+    authority: DetachedRequesterContext
+    execution_identity: ToolExecutionIdentity
+    plugins: ConfigPlugins
+    correlation_id: str | None = None
+    hooks: HookBindings = field(default_factory=HookBindings)
+    tool_function_filter: Callable[[ToolFunction], bool] | None = None
+    persona: SubagentPersona | None = None
+
+    @property
+    def config(self) -> Config:
+        """Return the validated invocation config."""
+        return self.authority.config
+
+    @property
+    def current_config(self) -> Config:
+        """Return the invocation config, which is not reloaded by a managed runtime."""
+        return self.config
+
+    @property
+    def runtime_paths(self) -> RuntimePaths:
+        """Return the invocation's runtime paths."""
+        return self.authority.runtime_paths
+
+    @property
+    def agent_name(self) -> str:
+        """Return the agent that owns the call."""
+        return self.execution_identity.agent_name
+
+    @property
+    def requester_id(self) -> str:
+        """Return the authenticated requester."""
+        return self.authority.requester_id
+
+    def agent_workspace_root(self, *, create: bool = False) -> Path:
+        """Return the actual owner workspace, not the tool workdir override."""
+        return _agent_workspace_root(self, create=create)
+
+    def worker_target(self) -> ResolvedWorkerTarget:
+        """Resolve the live tool routing target independently of a durable row."""
+        from mindroom.runtime_resolution import resolve_agent_execution  # noqa: PLC0415
+
+        return resolve_agent_execution(
             self.agent_name,
             self.config,
             self.runtime_paths,
             execution_identity=self.execution_identity,
-        )
-        return storage.workspace(self.config, self.runtime_paths).root
+        ).worker_target
+
+
+type ToolExecutionContext = ToolRuntimeContext | DetachedToolRuntime
+
+
+def tool_execution_scope(context: ToolExecutionContext) -> AbstractContextManager[None]:
+    """Bind the correct tool authority, without inventing a Matrix context for a detached owner."""
+    if isinstance(context, DetachedToolRuntime):
+        return detached_authority_scope(context.authority, context.execution_identity)
+    return tool_runtime_context(context)
+
+
+def _agent_workspace_root(context: ToolExecutionContext, *, create: bool) -> Path:
+    # why-lazy: runtime resolution loads the config and credential modules, which slim tool authoring must not.
+    if create:
+        from mindroom.runtime_resolution import resolve_agent_runtime  # noqa: PLC0415
+
+        return resolve_agent_runtime(
+            context.agent_name,
+            context.config,
+            context.runtime_paths,
+            execution_identity=context.execution_identity,
+            create=True,
+        ).workspace.root
+
+    from mindroom.runtime_resolution import resolve_agent_storage  # noqa: PLC0415
+
+    storage = resolve_agent_storage(
+        context.agent_name,
+        context.config,
+        context.runtime_paths,
+        execution_identity=context.execution_identity,
+    )
+    return storage.workspace(context.config, context.runtime_paths).root
 
 
 @dataclass(frozen=True, slots=True)
@@ -724,10 +818,39 @@ async def emit_custom_event(
     await emit(context.hooks.registry, event_name, hook_context)
 
 
+def detached_judgment_observation(config: Config, runtime_paths: RuntimePaths) -> AbstractContextManager[None]:
+    """Observe a detached judgment through configured plugins, without Matrix bindings or a turn."""
+    hooks = config_plugins(config, runtime_paths).hooks
+    return judgment_observation(HookBindings(registry=hooks), config, runtime_paths)
+
+
+@contextmanager
+def tool_runtime_context(context: ToolRuntimeContext | None) -> Iterator[None]:
+    """Install the tool context; only a full runtime context supplies judgment hooks."""
+    # Check the actual type: a minimal context or a Mock with this spec carries no hook bindings.
+    observation = (
+        context.judgment_observation()
+        if context is not None and issubclass(type(context), ToolRuntimeContext)
+        else bind_judgment_observer(None)
+    )
+    with _bind_tool_runtime_context(context), observation:
+        yield
+
+
 @contextmanager
 def detached_tool_scope(identity: ToolExecutionIdentity | None) -> Iterator[None]:
     """Run as ``identity`` outside any Matrix conversation, clearing the context of one that encloses this scope."""
     with tool_runtime_context(None), bind_detached_execution_identity(identity):
+        yield
+
+
+@contextmanager
+def detached_authority_scope(
+    context: DetachedRequesterContext,
+    execution_identity: ToolExecutionIdentity,
+) -> Iterator[None]:
+    """Rebind a detached requester's authority for its prepared tools without inheriting an enclosing room."""
+    with detached_requester_context(context), detached_tool_scope(execution_identity):
         yield
 
 

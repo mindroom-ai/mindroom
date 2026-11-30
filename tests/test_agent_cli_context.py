@@ -171,8 +171,8 @@ def test_a_catalog_runs_under_its_own_agent_s_runtime_context(tmp_path: Path) ->
     run = RunContext(run_id="run", user_id=runtime.requester_id, session=session)
     storage = RunStorage(None, session, None)
     with pytest.raises(ValueError, match="needs its runtime context, not 'other'"):
-        tool_catalog(build, run=run, runtime=replace(runtime, agent_name="other"), storage=storage)
-    assert tool_catalog(build, run=run, runtime=runtime, storage=storage).runtime_context is runtime
+        tool_catalog(build, run=run, authority=replace(runtime, agent_name="other"), storage=storage)
+    assert tool_catalog(build, run=run, authority=runtime, storage=storage).runtime_context is runtime
 
 
 @pytest.mark.asyncio

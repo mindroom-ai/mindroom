@@ -1,0 +1,154 @@
+"""The typed run summary terminal response hooks receive."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from decimal import Decimal
+from math import isfinite
+from typing import TYPE_CHECKING
+
+from mindroom.ai_run_metadata import prior_usage_by_run, turn_usage
+from mindroom.budgets.pricing import model_prices, run_cost_usd
+from mindroom.constants import LEGACY_COST_ID
+from mindroom.delegation.cost import received_subagent_cost_usd, stored_receipts
+from mindroom.llm.runs import TeamRunRecord, run_tool_executions
+from mindroom.llm.usage import team_run_usage
+from mindroom.logging_config import get_logger
+
+if TYPE_CHECKING:
+    from mindroom.config.main import Config
+    from mindroom.llm.runs import AnyRunRecord
+    from mindroom.llm.usage import ProviderCall, TokenCounts
+    from mindroom.session_storage.store import ConversationStore
+
+logger = get_logger(__name__)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RunTelemetry:
+    """A settled turn's run identity, usage, and provider calls, without its prompts or tool data."""
+
+    run_id: str | None = None
+    parent_run_id: str | None = None
+    workflow_run_id: str | None = None
+    model_name: str | None = None
+    model_id: str | None = None
+    provider: str | None = None
+    fallback_from: str | None = None
+    budget_fallback_from: str | None = None
+    tokens: TokenCounts | None = None
+    time_to_first_token_ms: float | None = None
+    duration_ms: float | None = None
+    cost_usd: Decimal | None = None
+    subagents_cost_usd: Decimal | None = None
+    tool_count: int | None = None
+    tool_error_count: int | None = None
+    provider_calls: tuple[ProviderCall, ...] = ()
+
+
+async def prior_approval_provider_calls(record: AnyRunRecord, store: ConversationStore) -> tuple[ProviderCall, ...]:
+    """Recover a paused turn's spent attempts, not other turns' sends in the session."""
+    if record.parent_run_id is not None or (session_id := record.session_id) is None:
+        return ()
+    try:
+        run_ids = tuple(run_id for run_id in prior_usage_by_run(record.metadata) if run_id != LEGACY_COST_ID)
+        if not run_ids:
+            return ()
+        # Importing hook context types must not load the session storage backend.
+        from mindroom.session_storage.lanes import run_session_storage_operation  # noqa: PLC0415
+
+        return await run_session_storage_operation(
+            lambda: store,
+            lambda opened: opened.run_provider_calls(
+                session_id,
+                run_ids,
+                include_members=isinstance(record, TeamRunRecord),
+            ),
+        )
+    except Exception:
+        logger.exception("approval_prior_provider_calls_unavailable", run_id=record.run_id)
+        return ()
+
+
+def project_run_telemetry(
+    record: AnyRunRecord,
+    config: Config,
+    *,
+    model_name: str | None,
+    budget_fallback_from: str | None,
+    earlier_calls: tuple[ProviderCall, ...] = (),
+    subagents_usd: float | None = None,
+) -> RunTelemetry:
+    """Summarize a root run, including its team's members and any usage carried from spent attempts."""
+    members = record.ended_member_runs if isinstance(record, TeamRunRecord) else ()
+    metrics = turn_usage(
+        tuple(prior_usage_by_run(record.metadata).values()),
+        team_run_usage(record.metrics, (member.metrics for member in members)),
+    )
+    resolved_name = record.model_name or model_name
+    configured = config.models.get(resolved_name) if resolved_name is not None else None
+    model_id = record.model or (configured.id if configured is not None else None)
+    cost = run_cost_usd(metrics, model_provider=record.model_provider, model_id=model_id, prices=model_prices(config))
+    if subagents_usd is None and (receipts := stored_receipts(record.metadata)):
+        subagents_usd = sum(receipts.values())
+    tools = run_tool_executions(record)
+    calls = {call.provider_attempt_id: call for call in earlier_calls}
+    for run in (*members, record):
+        calls.update((call.provider_attempt_id, call) for call in run.provider_calls)
+    workflow_run_id = (record.metadata or {}).get("workflow_run_id")
+    return RunTelemetry(
+        run_id=record.run_id,
+        parent_run_id=record.parent_run_id,
+        workflow_run_id=workflow_run_id if isinstance(workflow_run_id, str) else None,
+        model_name=resolved_name,
+        model_id=model_id,
+        provider=record.model_provider or (configured.provider if configured is not None else None),
+        fallback_from=model_name if resolved_name != model_name else None,
+        budget_fallback_from=budget_fallback_from,
+        tokens=metrics.tokens if metrics is not None and metrics.reported else None,
+        time_to_first_token_ms=_milliseconds(metrics.time_to_first_token) if metrics is not None else None,
+        duration_ms=_milliseconds(metrics.duration) if metrics is not None else None,
+        cost_usd=_usd(cost),
+        subagents_cost_usd=_usd(subagents_usd),
+        tool_count=len(tools),
+        tool_error_count=sum(tool.is_error is True for tool in tools),
+        provider_calls=tuple(calls.values()),
+    )
+
+
+def _milliseconds(seconds: float | None) -> float | None:
+    return seconds * 1000 if seconds is not None and isfinite(seconds * 1000) else None
+
+
+def _usd(amount: float | None) -> Decimal | None:
+    return Decimal(str(amount)) if amount is not None and isfinite(amount) else None
+
+
+@dataclass(slots=True)
+class TurnTelemetry:
+    """Collect content-free terminal facts; the latest root replaces everything except earlier provider calls."""
+
+    config: Config
+    model_name: str | None
+    budget_fallback_from: str | None
+    run: RunTelemetry | None = field(default=None, init=False)
+
+    async def observe_approval_resume(self, record: AnyRunRecord, store: ConversationStore) -> None:
+        """Seed a resumed turn with the earlier attempts and the run that paused."""
+        self.observe(record, earlier_calls=await prior_approval_provider_calls(record, store))
+
+    def observe(self, record: AnyRunRecord, *, earlier_calls: tuple[ProviderCall, ...] = ()) -> None:
+        """Observe a root snapshot, which already owns the team's member records."""
+        if record.parent_run_id is not None:
+            return
+        try:
+            self.run = project_run_telemetry(
+                record,
+                self.config,
+                model_name=self.model_name,
+                budget_fallback_from=self.budget_fallback_from,
+                earlier_calls=self.run.provider_calls if self.run is not None else earlier_calls,
+                subagents_usd=received_subagent_cost_usd(),
+            )
+        except Exception:
+            logger.exception("run_telemetry_projection_failed", run_id=record.run_id)

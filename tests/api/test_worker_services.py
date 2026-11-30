@@ -264,7 +264,7 @@ async def test_a_service_s_port_lies_outside_the_range_the_kernel_numbers_other_
 
 
 def _service_port_listener() -> socket.socket:
-    """Listen on a port of the services' range, taken at random as the runner takes them, so parallel tests rarely meet."""
+    """Listen on an available port from this test worker's service range."""
     ports = worker_services_module._SERVICE_PORTS
     for port in random.sample(ports, len(ports)):
         with suppress(OSError):
@@ -318,15 +318,37 @@ async def test_a_service_s_port_avoids_a_local_port_range_that_reaches_into_the_
 
 
 @pytest.mark.asyncio
-async def test_services_starting_together_each_get_a_port_of_their_own(tmp_path: Path) -> None:
-    """A start probes while another service has not bound its port yet, so the two rarely pick the same one."""
-    async with _runner(tmp_path) as runner:
-        (runner.plugin_root / "other.py").write_text(_HELLO.replace("service.json", "other.json"))
-        states = await asyncio.gather(
-            _call("POST", runner.url(), _body(), _AUTH),
-            _call("POST", runner.url("other"), _body("other.py"), _AUTH),
-        )
-    assert [state["state"] for _, state in states] == ["running", "running"]
+async def test_services_starting_together_each_get_a_port_of_their_own(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second start skips an assigned port even while the first service hasn't bound it yet."""
+    ordered = SimpleNamespace(sample=lambda population, _k: list(population))
+    monkeypatch.setattr(worker_services_module, "random", ordered)
+    serve = """
+import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ThreadingHTTPServer(("127.0.0.1", int(os.environ["MINDROOM_WORKER_SERVICE_PORT"])), BaseHTTPRequestHandler).serve_forever()
+"""
+    delay_bind = """
+import time
+from pathlib import Path
+
+while not Path("bind-first").exists():
+    time.sleep(0.01)
+"""
+    async with _runner(tmp_path) as runner, asyncio.TaskGroup() as tasks:
+        (runner.plugin_root / "first.py").write_text(delay_bind + serve)
+        (runner.plugin_root / "other.py").write_text(serve)
+        services = worker_services(sandbox_runner_app.app)
+        first_call = tasks.create_task(_call("POST", runner.url("first"), _body("first.py"), _AUTH))
+        await _until(lambda: services.instance("demo", "first") is not None)
+        _, other = await _call("POST", runner.url("other"), _body("other.py"), _AUTH)
+        (runner.workspace / "bind-first").touch()
+        _, first = await first_call
+    assert [first["state"], other["state"]] == ["running", "running"]
+    assert first["port"] != other["port"]
 
 
 @pytest.mark.asyncio
@@ -340,6 +362,25 @@ async def test_without_a_free_port_outside_the_kernel_s_range_a_service_gets_one
         _, state = await _call("POST", runner.url(), _body(), _AUTH)
     assert state["state"] == "running"
     assert state["port"] in _kernel_port_range()
+
+
+def test_kernel_assigned_port_skips_a_reserved_port(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The fallback holds a rejected port open so the kernel has to pick a different one."""
+    _local_port_range(monkeypatch, tmp_path, 1024, 65535)
+    with _service_port_listener() as listener:
+        reserved = listener.getsockname()[1]
+
+    bind = socket.socket.bind
+
+    def prefer_reserved(probe: socket.socket, address: tuple[str, int]) -> None:
+        assert address == ("127.0.0.1", 0)
+        with suppress(OSError):
+            bind(probe, ("127.0.0.1", reserved))
+            return
+        bind(probe, address)
+
+    monkeypatch.setattr(socket.socket, "bind", prefer_reserved)
+    assert worker_services_module._free_loopback_port(reserved={reserved}) != reserved
 
 
 @pytest.mark.asyncio
@@ -1111,7 +1152,8 @@ async def _other_server(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[list[o
         writer.close()
 
     async with await asyncio.start_server(answer, "127.0.0.1", 0) as other:
-        monkeypatch.setattr(worker_services_module, "_free_loopback_port", lambda: other.sockets[0].getsockname()[1])
+        port = other.sockets[0].getsockname()[1]
+        monkeypatch.setattr(worker_services_module, "_free_loopback_port", lambda **_kwargs: port)
         yield connections
 
 

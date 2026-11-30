@@ -52,6 +52,7 @@ _READ_ONLY_ACTIONS = frozenset(
         "request_status",
         "list_apps",
         "get_app_state",
+        "wait_for",
         "screenshot",
         "browser_observe",
         "list_folders",
@@ -101,6 +102,7 @@ class DeviceCapabilities:
 
     observation_modes: frozenset[str] | None = None
     max_settle_ms: int | None = None
+    unsupported_parameters: frozenset[str] = frozenset()
     version: str | None = None
     recorded_at: float = 0.0
 
@@ -179,11 +181,13 @@ class DeviceCapabilitiesCache:
         *,
         observation_modes: frozenset[str] | None = None,
         max_settle_ms: int | None = None,
+        unsupported_parameters: frozenset[str] | None = None,
     ) -> DeviceCapabilities:
         """Merge newly discovered optimization limits into ``target``'s cached capabilities."""
         existing = self.get(target)
         prev_modes = existing.observation_modes if existing is not None else None
         prev_settle = existing.max_settle_ms if existing is not None else None
+        prev_unsupported = existing.unsupported_parameters if existing is not None else frozenset()
         return self.set(
             target,
             DeviceCapabilities(
@@ -196,6 +200,9 @@ class DeviceCapabilitiesCache:
                     prev_settle
                     if max_settle_ms is None
                     else (max_settle_ms if prev_settle is None else min(prev_settle, max_settle_ms))
+                ),
+                unsupported_parameters=(
+                    prev_unsupported if unsupported_parameters is None else prev_unsupported | unsupported_parameters
                 ),
                 version=existing.version if existing is not None else None,
             ),

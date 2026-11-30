@@ -1150,7 +1150,7 @@ async def test_a_cli_call_reads_saved_output_from_its_named_worker(
         pass
 
     catalog = await _catalog(tmp_path, [_toolkit("shell", run_shell_command)])
-    catalog.runtime_context = _tool_context(runtime_paths)
+    catalog.authority = _tool_context(runtime_paths)
     owner = live_turn_tools_for_test(
         CliTurnOwner(catalog.runtime_context.execution_identity, _TURN, "run"),
         catalog=catalog,
@@ -1223,7 +1223,7 @@ async def test_cli_catalog_explains_why_named_workers_are_not_offered(
     )
     posts = _route_through(monkeypatch, backend)
     catalog = await _catalog(tmp_path, [replace(adapt_toolkit(shell, key="shell"), name="shell")])
-    catalog.runtime_context = _tool_context(runtime_paths, config=config)
+    catalog.authority = _tool_context(runtime_paths, config=config)
     binding = await catalog.bind(ToolKey("shell", "run_shell_command"))
     assert binding.function.parameters["additionalProperties"] is False
     assert {"worker", "resource_profile"}.isdisjoint(binding.function.parameters["properties"])
@@ -1986,7 +1986,7 @@ async def test_cli_catalog_explains_sandbox_arguments_when_named_workers_hidden(
         worker_target=target,
     )
     catalog = await _catalog(runtime_paths.storage_root, [replace(adapt_toolkit(shell, key="shell"), name="shell")])
-    catalog.runtime_context = _tool_context(runtime_paths, config=disabled)
+    catalog.authority = _tool_context(runtime_paths, config=disabled)
     binding = await catalog.bind(ToolKey("shell", "run_shell_command"))
     reason = _invalid_arguments_reason(binding, {"args": "true", **sandbox_args})
     assert "Named workers are off for this agent" in reason

@@ -553,10 +553,12 @@ def test_capabilities_cache_ttl_lru_status_parsing_and_unsupported_merging() -> 
     assert cache.get(d2) is None
     assert cache.get(d1) is not None
 
-    # Merging unsupported limits narrows capabilities while keeping version.
-    merged = cache.record_unsupported(d3, max_settle_ms=0)
+    # Merging unsupported limits narrows capabilities and unions unsupported parameters while keeping version.
+    merged = cache.record_unsupported(d3, max_settle_ms=0, unsupported_parameters=frozenset({"full_state"}))
+    merged = cache.record_unsupported(d3, unsupported_parameters=frozenset({"include_bounds"}))
     assert merged.observation_modes == frozenset({"both", "tree"})
     assert merged.max_settle_ms == 0
+    assert merged.unsupported_parameters == frozenset({"full_state", "include_bounds"})
     assert merged.version == "2026.11.750"
 
     # TTL expiration clears stale capabilities so upgraded helpers are re-probed.

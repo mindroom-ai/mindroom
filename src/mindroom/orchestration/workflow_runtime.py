@@ -9,7 +9,6 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.constants import runtime_matrix_homeserver
-from mindroom.custom_tools.workflow import workflow_limits
 from mindroom.logging_config import get_logger
 from mindroom.script_runs.models import utc_timestamp
 from mindroom.tool_jobs.runtime import (
@@ -21,6 +20,7 @@ from mindroom.tool_jobs.runtime import (
 from mindroom.workflow_runs.agent_nodes import AgentRuntime
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.recovery import recover_runs
+from mindroom.workflow_runs.start import workflow_limits
 from mindroom.workflow_runs.store import WorkflowRunStore
 from mindroom.workflow_runs.view import RunViews
 

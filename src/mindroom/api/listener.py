@@ -85,23 +85,29 @@ async def serve_listener(
     log_level: str,
     ws: Literal["none", "websockets-sansio"],
     access_log: bool,
-) -> AsyncIterator[None]:
-    """Serve ``app`` on ``port`` beside the primary API server, as the listener ``name``, until the caller leaves."""
+    configure_logging: bool = True,
+) -> AsyncIterator[int]:
+    """Serve ``app`` until the caller leaves, yielding its bound port (assigned by the OS if ``port`` is zero).
+
+    Callers embedding a listener in an existing server can keep their Uvicorn logging with ``configure_logging=False``.
+    """
     server = _ListenerServer(
         uvicorn.Config(
             app,
             lifespan="off",
-            log_level=log_level.lower(),
+            log_level=log_level.lower() if configure_logging else None,
+            log_config=uvicorn.config.LOGGING_CONFIG if configure_logging else None,
             http="auto" if access_log else _UnloggedHTTPProtocol,
             ws=ws,
             timeout_graceful_shutdown=_LISTENER_SHUTDOWN_GRACE_SECONDS,
         ),
     )
     listener = socket.create_server((host, port), family=socket.AF_INET6 if ":" in host else socket.AF_INET)
+    bound_port = int(listener.getsockname()[1])
     serve_task = asyncio.create_task(server.serve(sockets=[listener]), name=name)
-    logger.info(f"{name}_started", host=host, port=port)
+    logger.info(f"{name}_started", host=host, port=bound_port)
     try:
-        yield
+        yield bound_port
     finally:
         server.stop_requested = True
         # Uvicorn's shutdown closes the listener, then cancels requests still open after the grace period,

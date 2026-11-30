@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Literal, cast
 
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.models import utc_timestamp
+from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from mindroom.workflow_runs.answers import MAX_OPTION_BYTES, MAX_OPTIONS, RETRY_SECONDS, show_question
 from mindroom.workflow_runs.graph import node_label
 from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowNode, WorkflowNodeState, WorkflowRun
@@ -33,7 +34,7 @@ _TOO_MANY_OPTIONS = "A question takes at most 20 options of at most 200 bytes ea
 def poster(engine: WorkflowEngine, run: WorkflowRun) -> nio.AsyncClient | None:
     """Return the client of the bot that serves *run*, which posts for it, or None while the run may not act."""
     context = engine.authorize(run)
-    return None if context is None or isinstance(context, str) else context.client
+    return context.client if isinstance(context, ToolRuntimeContext) else None
 
 
 async def asked(engine: WorkflowEngine, run: WorkflowRun, node: WorkflowNode, epoch: int) -> WorkflowNode:

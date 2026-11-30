@@ -74,7 +74,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.reactive_triggers.models import ScriptCheckRuntime
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
 
 _OWNER = "@alice:example.org"
 _ROOM = "!room:example.org"
@@ -145,7 +145,7 @@ class _SimpleResolver:
         self,
         run: ScriptRunRecord,
         *,
-        context: ToolRuntimeContext,
+        context: ToolExecutionContext,
     ) -> ScriptRuntimeWorkerAuthority:
         return ScriptRuntimeWorkerAuthority(
             worker_id=None,

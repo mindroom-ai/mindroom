@@ -140,7 +140,15 @@ def open_regular_file_at(directory_fd: int, name: str, flags: int = os.O_RDONLY,
 
     A file opened for writing must have no other hard link, so writing it never changes another file.
     """
-    descriptor = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, mode, dir_fd=directory_fd)
+    flags |= os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    try:
+        descriptor = os.open(name, flags, mode, dir_fd=directory_fd)
+    except FileNotFoundError:
+        if not flags & os.O_CREAT or flags & os.O_EXCL:
+            raise
+        # macOS can return ENOENT if a concurrent no-follow open just created this entry.
+        # Try the now-existing entry once, under the same descriptor and checks.
+        descriptor = os.open(name, flags & ~os.O_CREAT, mode, dir_fd=directory_fd)
     status = os.fstat(descriptor)
     hard_linked = bool(flags & (os.O_WRONLY | os.O_RDWR)) and status.st_nlink > 1
     if stat.S_ISREG(status.st_mode) and not hard_linked:

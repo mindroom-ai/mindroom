@@ -1,10 +1,12 @@
-"""Room-scoped trigger listing, cross-room watch redaction, owner-only mutations, and re-enable refresh."""
+"""Client and room trigger listings, watch redaction, owner-only mutations, and re-enable refresh."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import json
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
@@ -57,6 +59,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 ROOM_A, ROOM_B, ROOM_C, UNREACHABLE = "!room-a:localhost", "!room-b:localhost", "!room-c:localhost", "!no-bot:localhost"
+CLIENT_TRIGGERS = "/api/client/triggers"
 ALICE, ALICE_BRIDGE, BOB, CAROL, DAVE = (
     "@alice:localhost",
     "@alice_bridge:localhost",
@@ -122,6 +125,7 @@ class _Harness:
         self.wake_reactive = MagicMock()
         self.app = _bound(self.client)
         self.app.include_router(room_triggers.router)
+        self.app.include_router(room_triggers.client_router)
         state = ensure_app_state(self.app)
         state.api_state = _api_state(self.config, self.paths)
         state.external_trigger_runtime = ExternalTriggerRuntime(
@@ -240,6 +244,137 @@ def test_room_triggers_routes_mounted_and_auth_gated(tmp_path: Path) -> None:
     assert h.req("GET", ROOM_A, DAVE).status_code == 403
     ensure_app_state(h.app).room_members = None
     assert h.req("GET", ROOM_A, ALICE).status_code == 503
+
+
+def test_client_triggers_match_joined_room_lists(tmp_path: Path) -> None:
+    """The aggregate repeats sorted, alias-resolved room rows with the same target/watch redaction."""
+    h = _Harness(tmp_path)
+    h.add_webhook("wh_deploy", room_id="lobby")
+    h.add_reactive("tr_same_b", RoomMessageSourceSpec(room_id="#lobby:localhost"), target_room="lobby", created_at=2)
+    h.add_reactive("tr_same_a", RoomMessageSourceSpec(room_id=ROOM_A), target_room="lobby", created_at=2)
+    h.add_reactive(
+        "tr_watch",
+        RoomMessageSourceSpec(room_id="lobby"),
+        target_room=ROOM_B,
+        thread_id="$thread",
+        description="Cross-room triage",
+        created_at=1,
+    )
+
+    for viewer, joined in ((ALICE, (ROOM_A, ROOM_B, ROOM_C)), (BOB, (ROOM_A, ROOM_B, ROOM_C)), (CAROL, (ROOM_A,))):
+        resp = h.http.get(CLIENT_TRIGGERS, headers=_signed_in(h.app, viewer), params={"user_id": ALICE})
+        assert resp.status_code == 200
+        rooms = resp.json()["rooms"]
+        assert set(rooms) == set(joined) - {ROOM_C}
+        for room_id in joined:
+            room_resp = h.req("GET", room_id, viewer)
+            assert room_resp.status_code == 200
+            assert rooms.get(room_id, []) == room_resp.json()["triggers"]
+        assert [(row["trigger_id"], row["relation"]) for row in rooms[ROOM_A]] == [
+            ("tr_same_a", "target"),
+            ("tr_same_b", "target"),
+            ("wh_deploy", "target"),
+            ("tr_watch", "watch"),
+        ]
+        watch = rooms[ROOM_A][-1]
+        if viewer == CAROL:
+            assert (watch["target_room_id"], watch["target_thread_id"], watch["prompt"], watch["description"]) == (
+                None,
+                None,
+                None,
+                "",
+            )
+            assert ROOM_B not in resp.text
+        else:
+            assert watch["target_room_id"] == ROOM_B
+            assert [(row["trigger_id"], row["relation"]) for row in rooms[ROOM_B]] == [("tr_watch", "target")]
+
+
+def test_client_triggers_omit_failed_and_unjoined_memberships(tmp_path: Path) -> None:
+    """Neither a denied nor a failed room lookup discloses that the room contains triggers."""
+    h = _Harness(tmp_path)
+    h.add_webhook("wh_joined")
+    h.add_webhook("wh_unjoined", room_id=ROOM_B)
+    h.add_reactive("tr_watch", RoomMessageSourceSpec(room_id=ROOM_A), target_room=UNREACHABLE)
+
+    resp = h.http.get(CLIENT_TRIGGERS, headers=_signed_in(h.app, CAROL))
+    assert resp.status_code == 200
+    assert resp.json() == {"rooms": {ROOM_A: h.req("GET", ROOM_A, CAROL).json()["triggers"]}}
+    for omitted in (ROOM_B, UNREACHABLE, "wh_unjoined"):
+        assert omitted not in resp.text
+
+
+def test_client_triggers_require_bound_room_membership_even_without_matches(tmp_path: Path) -> None:
+    """A healthy empty listing differs from an unbound membership reader, even with empty stores."""
+    h = _Harness(tmp_path)
+    headers = _signed_in(h.app, ALICE)
+    assert h.http.get(CLIENT_TRIGGERS, headers=headers).json() == {"rooms": {}}
+    ensure_app_state(h.app).room_members = None
+    resp = h.http.get(CLIENT_TRIGGERS, headers=headers)
+    assert resp.status_code == 503
+    assert resp.json() == {"detail": "Room membership is unavailable."}
+
+
+def test_client_triggers_bound_membership_concurrency(tmp_path: Path) -> None:
+    """The list probes each visible room once and caps simultaneous lookups."""
+    h = _Harness(tmp_path)
+    rooms = {f"!room-{idx}:localhost" for idx in range(20)}
+    for idx, room_id in enumerate(sorted(rooms)):
+        h.add_reactive(f"tr_{idx}", RoomMessageSourceSpec(room_id=room_id), target_room=room_id)
+    checks: list[str] = []
+    active = peak = 0
+
+    async def _members(room_id: str) -> dict[str, str | None]:
+        nonlocal active, peak
+        checks.append(room_id)
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+        return {ALICE: None}
+
+    ensure_app_state(h.app).room_members = _members
+    resp = h.http.get(CLIENT_TRIGGERS, headers=_signed_in(h.app, ALICE))
+    assert resp.status_code == 200
+    assert set(resp.json()["rooms"]) == rooms
+    assert sorted(checks) == sorted(rooms)
+    assert 1 < peak <= 16
+
+
+def test_client_triggers_use_client_origin_cors_and_no_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Web and native client origins can read uncached rows; webhooks stay outside client CORS."""
+    h = _Harness(tmp_path)
+    h.add_webhook("wh_joined")
+    origins = ("https://chat.example.org", "capacitor://localhost")
+    paths = replace(
+        h.paths,
+        process_env={**h.paths.process_env, "MINDROOM_COMPUTER_ALLOWED_ORIGINS": json.dumps(origins)},
+    )
+    state = ensure_app_state(main_app)
+    monkeypatch.setattr(state, "api_state", _api_state(h.config, paths))
+    monkeypatch.setattr(state, "room_members", ensure_app_state(h.app).room_members)
+    http = TestClient(main_app)
+    auth = _signed_in(main_app, ALICE)
+
+    for origin in origins:
+        origin_headers = {"Origin": origin}
+        unauth = http.get(CLIENT_TRIGGERS, headers=origin_headers, params={"user_id": ALICE})
+        assert unauth.status_code == 401
+        assert unauth.headers["cache-control"] == "no-store"
+        headers = {**origin_headers, "Access-Control-Request-Headers": "authorization"}
+        preflight = http.options(CLIENT_TRIGGERS, headers={**headers, "Access-Control-Request-Method": "GET"})
+        resp = http.get(CLIENT_TRIGGERS, headers={**origin_headers, **auth})
+        for allowed in (preflight, resp):
+            assert allowed.status_code == 200
+            assert allowed.headers["access-control-allow-origin"] == origin
+            assert "access-control-allow-credentials" not in allowed.headers
+            assert allowed.headers["cache-control"] == "no-store"
+        assert resp.json()["rooms"][ROOM_A][0]["trigger_id"] == "wh_joined"
+        webhook = "/api/triggers/wh_joined"
+        blocked = http.options(webhook, headers={**headers, "Access-Control-Request-Method": "POST"})
+        assert blocked.status_code == 400
+        assert "access-control-allow-origin" not in blocked.headers
+        assert "access-control-allow-origin" not in http.post(webhook, headers=origin_headers).headers
 
 
 def test_list_allowlist_aliases_redaction_and_no_secrets(tmp_path: Path) -> None:
@@ -784,6 +919,114 @@ def _member_event(user_id: str, event_id: str, ts: int = 1_000) -> dict[str, obj
         "origin_server_ts": ts,
         "content": {"membership": "join"},
     }
+
+
+def test_client_triggers_filter_before_membership_and_keep_health_owner_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Private/removed sources never prompt a non-owner probe; public rows do not load or disclose owner health."""
+    events = {ROOM_A: [_member_event(ALICE, "$owner"), _member_event(BOB, "$other")]}
+    h = _Harness(tmp_path, room_state_events=events)
+    registry, emitters = h.use_event_sources(
+        _private_room_source("private"),
+        FakeEventSource("removed"),
+        FakeEventSource("public", delivery_check=owner_only_room_check),
+    )
+    for source_id, room in (("private", ROOM_B), ("removed", ROOM_C), ("public", ROOM_A)):
+        h.add_reactive(
+            f"tr_{source_id}",
+            ExternalEventSourceSpec(source_id=source_id, kind="message", source_origin="registered"),
+            target_room=room,
+        )
+    assert registry.unregister("removed", emitters["removed"].token)
+    script = "def check():\n    return None\n"
+    h.add_reactive(
+        "tr_script",
+        ScriptCheckSourceSpec(
+            agent="assistant",
+            room_id=ROOM_A,
+            source_digest=hashlib.sha256(script.encode()).hexdigest(),
+            poll_interval_seconds=120,
+        ),
+        initial_script_check_checkpoint=ScriptCheckCheckpoint(
+            revision=1,
+            source_utf8=script,
+            identity_json={"channel": "matrix"},
+            next_poll_at=1_764_000_500.0,
+            consecutive_errors=2,
+            last_error_code="timeout",
+            last_run_at=1_764_000_400.0,
+            updated_at=1_764_000_400.0,
+        ),
+    )
+    owner = h.http.get(CLIENT_TRIGGERS, headers=_signed_in(h.app, ALICE))
+    assert owner.status_code == 200
+    assert set(owner.json()["rooms"]) == {ROOM_A, ROOM_B, ROOM_C}
+    owner_rows = {row["trigger_id"]: row for row in owner.json()["rooms"][ROOM_A]}
+    assert owner_rows["tr_public"]["paused_reason"] == "Room has another member"
+    owner_health = owner_rows["tr_script"]["script_check"]
+    assert (owner_health["last_run_at"], owner_health["consecutive_errors"], owner_health["last_error_code"]) == (
+        1_764_000_400_000,
+        2,
+        "timeout",
+    )
+
+    h.client.joined_members.reset_mock()
+    h.client.room_get_state.reset_mock()
+    checkpoint_read = MagicMock(return_value=None)
+    monkeypatch.setattr(ReactiveTriggerStore, "get_script_check_checkpoint", checkpoint_read)
+    member = h.http.get(CLIENT_TRIGGERS, headers=_signed_in(h.app, BOB))
+    assert member.status_code == 200
+    h.client.joined_members.assert_awaited_once_with(ROOM_A)
+    h.client.room_get_state.assert_not_awaited()
+    assert member.json() == {"rooms": {ROOM_A: h.req("GET", ROOM_A, BOB).json()["triggers"]}}
+    member_rows = {row["trigger_id"]: row for row in member.json()["rooms"][ROOM_A]}
+    assert set(member_rows) == {"tr_public", "tr_script"}
+    assert member_rows["tr_public"]["paused_reason"] is None
+    assert member_rows["tr_script"]["script_check"] == {
+        **owner_health,
+        "last_run_at": None,
+        "consecutive_errors": None,
+        "last_error_code": None,
+    }
+    checkpoint_read.assert_not_called()
+
+
+def test_trigger_listings_read_watch_target_state_once_per_room(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Owner pause checks use the watch target's state, independently of the room the watch appears in."""
+    events = {
+        ROOM_A: [_member_event(ALICE, "$owner_a")],
+        ROOM_B: [_member_event(ALICE, "$owner_b"), _member_event(BOB, "$other")],
+    }
+    h = _Harness(tmp_path, room_state_events=events)
+    source = FakeEventSource("room_check", delivery_check=owner_only_room_check)
+    registry, _ = h.use_event_sources(source)
+    # Exercise the pause hook for room-message watches as well as targets. Built-in watches have no registered hook.
+    monkeypatch.setattr(registry, "for_rule", lambda _record: source)
+    for trigger_id, target in (("tr_local", ROOM_A), ("tr_watch_a", ROOM_B), ("tr_watch_b", ROOM_B)):
+        h.add_reactive(trigger_id, RoomMessageSourceSpec(room_id=ROOM_A), target_room=target)
+
+    per_room = h.req("GET", ROOM_A, ALICE)
+    assert per_room.status_code == 200
+    rows = per_room.json()["triggers"]
+    assert {row["trigger_id"]: row["paused_reason"] for row in rows} == {
+        "tr_local": None,
+        "tr_watch_a": "Room has another member",
+        "tr_watch_b": "Room has another member",
+    }
+    assert sorted(args.args[0] for args in h.client.room_get_state.await_args_list) == [ROOM_A, ROOM_B]
+
+    h.client.room_get_state.reset_mock()
+    aggregate = h.http.get(CLIENT_TRIGGERS, headers=_signed_in(h.app, ALICE))
+    assert aggregate.status_code == 200
+    rooms = aggregate.json()["rooms"]
+    assert rooms[ROOM_A] == rows
+    assert [row["paused_reason"] for row in rooms[ROOM_B]] == ["Room has another member"] * 2
+    assert sorted(args.args[0] for args in h.client.room_get_state.await_args_list) == [ROOM_A, ROOM_B]
 
 
 def test_registered_event_source_hides_private_room_triggers_and_reports_owner_paused_reason(

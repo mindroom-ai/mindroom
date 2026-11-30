@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 _CAPTURE_TIMEOUT_SECONDS = 5.0
+XPC_PANEL_SERVICE_BUNDLE_ID = "com.apple.appkit.xpc.openAndSavePanelService"
 
 
 class MacOSCaptureError(RuntimeError):
@@ -79,7 +80,28 @@ def _rect(frame: Any) -> DesktopRect:
     )
 
 
-def _image(framework: Any, content_filter: Any, deadline: float, *, window: bool) -> object:
+def _is_xpc_panel_application(owning_app: Any) -> bool:
+    bundle_id_getter = getattr(owning_app, "bundleIdentifier", None)
+    return callable(bundle_id_getter) and bundle_id_getter() == XPC_PANEL_SERVICE_BUNDLE_ID
+
+
+def _rect_contained(inner: DesktopRect, outer: DesktopRect) -> bool:
+    return (
+        inner.x >= outer.x
+        and inner.y >= outer.y
+        and inner.x + inner.width <= outer.x + outer.width
+        and inner.y + inner.height <= outer.y + outer.height
+    )
+
+
+def _image(
+    framework: Any,
+    content_filter: Any,
+    deadline: float,
+    *,
+    window: bool,
+    include_child_windows: bool = False,
+) -> object:
     import Quartz  # noqa: PLC0415
 
     scale = float(content_filter.pointPixelScale())
@@ -100,7 +122,7 @@ def _image(framework: Any, content_filter: Any, deadline: float, *, window: bool
         # This selector was added in 14.2; earlier single-window captures do
         # not opt into child windows.
         if hasattr(configuration, "setIncludeChildWindows_"):
-            configuration.setIncludeChildWindows_(False)
+            configuration.setIncludeChildWindows_(include_child_windows)
     image = _await_result(
         lambda complete: framework.SCScreenshotManager.captureImageWithFilter_configuration_completionHandler_(
             content_filter,
@@ -151,7 +173,14 @@ def _hw_capture_window(window_id: int, region: DesktopRect) -> object:
     return image
 
 
-def capture_window(window_id: int, process_id: int, region: DesktopRect) -> object:
+def capture_window(
+    window_id: int,
+    process_id: int,
+    region: DesktopRect,
+    *,
+    attached_sheet_rects: tuple[DesktopRect, ...] = (),
+    allow_xpc_panel: bool = False,
+) -> object:
     """Capture only the SCWindow matching the already validated CG window, including occluded or off-Space windows."""
     framework, objc = _frameworks()
     deadline = time.monotonic() + _CAPTURE_TIMEOUT_SECONDS
@@ -162,7 +191,10 @@ def capture_window(window_id: int, process_id: int, region: DesktopRect) -> obje
             for window in content.windows()
             if int(window.windowID()) == window_id
             and window.owningApplication() is not None
-            and int(window.owningApplication().processID()) == process_id
+            and (
+                int(window.owningApplication().processID()) == process_id
+                or (allow_xpc_panel and _is_xpc_panel_application(window.owningApplication()))
+            )
             and _rect(window.frame()) == region
         ]
         if len(matching) != 1:
@@ -176,7 +208,16 @@ def capture_window(window_id: int, process_id: int, region: DesktopRect) -> obje
         ):
             msg = "ScreenCaptureKit window bounds changed; request fresh app state."
             raise MacOSCaptureError(msg)
-        return _image(framework, content_filter, deadline, window=True)
+        include_child_windows = bool(attached_sheet_rects) and all(
+            _rect_contained(sheet_rect, region) for sheet_rect in attached_sheet_rects
+        )
+        return _image(
+            framework,
+            content_filter,
+            deadline,
+            window=True,
+            include_child_windows=include_child_windows,
+        )
 
 
 def capture_display(display_id: int) -> object:

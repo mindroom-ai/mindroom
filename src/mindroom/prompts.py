@@ -25,6 +25,7 @@ __all__ = [
     "DREAMING_PROMPT_TEMPLATE",
     "DREAMING_VERIFY_TEMPLATE",
     "DYNAMIC_TOOLING_INSTRUCTION_TEMPLATE",
+    "EGRESS_CREDENTIALS_PROMPT",
     "EXPLORATION_FIX_EXCEPTION",
     "EXPLORATION_FIX_STEP",
     "EXPLORATION_PROMPT_TEMPLATE",
@@ -55,6 +56,7 @@ __all__ = [
     "ROOM_INSTRUCTIONS_TEMPLATE",
     "ROUTER_AGENT_SELECTION_PROMPT_TEMPLATE",
     "ROUTER_THREAD_CONTEXT_HEADER",
+    "SECRET_TOOLS_PROMPT",
     "SKILLS_TOOL_USAGE_PROMPT",
     "SKILL_REVIEW_PROMPT",
     "SUBAGENT_IDENTITY_CONTEXT_TEMPLATE",
@@ -62,6 +64,7 @@ __all__ = [
     "SUBAGENT_UPDATE_FOLLOW_UP_PROMPT",
     "TEAM_LEADER_IDENTITY_CONTEXT_TEMPLATE",
     "TEAM_MODE_SELECTION_PROMPT_TEMPLATE",
+    "TEMPORARY_SECRETS_PROMPT",
     "THREAD_FORK_CONTEXT_TEMPLATE",
     "THREAD_HISTORY_OMITTED_MARKER_TEMPLATE",
     "THREAD_SUMMARY_CURRENT_TITLE_TEMPLATE",
@@ -157,6 +160,22 @@ HIDDEN_TOOL_CALLS_PROMPT = (
 OUTPUT_REDIRECT_PROMPT = (
     "Tools with `mindroom_output_path` accept an optional workspace-relative file path "
     "to save full supported output and return a receipt."
+)
+
+SECRET_TOOLS_PROMPT = (
+    "Never ask the user to paste secrets in chat: "  # noqa: S105 - Instruction text, not a credential.
+    "shell API calls use Agent Keys (`egress_credentials` inspects services and requests persistent API keys via a "
+    "masked card); use `temporary_secrets` for passwords, codes, or other one-off shell secrets."
+)
+
+EGRESS_CREDENTIALS_PROMPT = (
+    "Never ask the user to paste API keys in chat: shell API calls use Agent Keys—use `egress_credentials` to inspect "
+    "services or request missing/new keys via a masked card."
+)
+
+TEMPORARY_SECRETS_PROMPT = (
+    "Never ask the user to paste secrets in chat: use `temporary_secrets` to request passwords, tokens, or codes via "
+    "a masked card as temporary shell env vars."
 )
 
 DATETIME_CONTEXT_TEMPLATE = "Current date: {date_str} ({timezone_str}, {timezone_abbrev})."

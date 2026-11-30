@@ -49,6 +49,7 @@ from mindroom.delegation.personas import (
 )
 from mindroom.delegation.state import is_delegate_toolkit_function, is_delegation_function
 from mindroom.desktop.credentials import has_ready_self_service_desktop
+from mindroom.egress_broker.env import egress_broker_serves_workers
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
 from mindroom.failure_text import failure_text
@@ -116,6 +117,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.declarations import ApprovalAlias
     from mindroom.tool_system.invocation import ToolCall, ToolMiddleware, ToolNext
+    from mindroom.tool_system.placement import ToolPlacement
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.skills import RefusedWorkspaceSkill, SkillsToolkit
@@ -188,6 +190,16 @@ class _ToolkitEntry:
 
 
 @dataclass(frozen=True)
+class _PromptToolCapabilities:
+    """Which optional instructions match the tool surface the agent can use."""
+
+    output_redirect: bool = False
+    skill_authoring: bool = False
+    egress_credentials: bool = False
+    temporary_secrets: bool = False
+
+
+@dataclass(frozen=True)
 class _AgentToolAssembly:
     """Toolkits and dynamic-tool visibility assembled for one agent instance."""
 
@@ -200,8 +212,7 @@ class _AgentToolAssembly:
     worker_routed_tool_names: tuple[str, ...]
     cli_deferred: tuple[DeferredAgentToolkit, ...]
     named_workers: bool
-    supports_output_redirect: bool
-    supports_workspace_skill_authoring: bool
+    prompt_tools: _PromptToolCapabilities
     # The tool-call policy the loop runs around every call, the hook bridge; a browser's computer announcement is
     # its functions' own.
     tool_middleware: tuple[ToolMiddleware, ...]
@@ -1111,12 +1122,13 @@ def _prompt_tool_capabilities(
     *,
     agent_tools: AgentTools,
     runtime_paths: constants.RuntimePaths,
+    placement: ToolPlacement,
     worker_target: ResolvedWorkerTarget,
     portable_deferred_tools: bool,
     narrowed_tools: tuple[str, ...] | None,
     supports_native_tool_approval: bool,
-) -> tuple[bool, bool]:
-    """Return ``(supports_output_redirect, supports_workspace_skill_authoring)`` for the final offered surface."""
+) -> _PromptToolCapabilities:
+    """Return the optional prompt capabilities of the final offered surface."""
 
     def deferred_entry_offers(entry: EffectiveToolConfig, *, function_name: str | None = None) -> bool:
         """Return whether a CLI-deferred entry offers ``function_name``, or any workspace writer when omitted."""
@@ -1154,9 +1166,8 @@ def _prompt_tool_capabilities(
         )
 
     discoverable = _discoverable_functions(offered, portable_deferred_tools=portable_deferred_tools)
-    has_skill_manage = any(
-        function.registered_toolkit == "skill_manage" and function.name == "skill_manage" for function in discoverable
-    ) or (
+    function_keys = {(function.registered_toolkit, function.name) for function in discoverable}
+    has_skill_manage = ("skill_manage", "skill_manage") in function_keys or (
         (skill_manage_entry := deferred_configs.get("skill_manage")) is not None
         and deferred_entry_offers(skill_manage_entry, function_name="skill_manage")
     )
@@ -1166,7 +1177,18 @@ def _prompt_tool_capabilities(
     supports_output_redirect = any(_function_accepts_output_path(function) for function in discoverable) or any(
         name not in _NO_OUTPUT_REDIRECT_TOOLKITS for name in deferred_configs
     )
-    return supports_output_redirect, not has_skill_manage and has_workspace_skill_writer
+    # The shell toolkit exposes only command functions, which receive both kinds of secrets.
+    has_shell = any(toolkit == "shell" for toolkit, _ in function_keys)
+    return _PromptToolCapabilities(
+        output_redirect=supports_output_redirect,
+        skill_authoring=not has_skill_manage and has_workspace_skill_writer,
+        egress_credentials=(
+            has_shell
+            and ("egress_credentials", "request_secret") in function_keys
+            and (egress_broker_serves_workers(runtime_paths) or not agent_tools.runs_in_worker("shell", placement))
+        ),
+        temporary_secrets=has_shell and ("temporary_secrets", "request_temporary_secret") in function_keys,
+    )
 
 
 def _agent_create_timing(label: str, **event_data: object) -> AbstractContextManager[None]:
@@ -1588,14 +1610,15 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         cli_deferred.append(
             DeferredAgentToolkit(deferred_entry.name, metadata.description if metadata else "", materialize),
         )
-    supports_output_redirect, supports_workspace_skill_authoring = (
-        (False, False)
+    prompt_tools = (
+        _PromptToolCapabilities()
         if sandboxed
         else _prompt_tool_capabilities(
             offered,
             deferred_configs,
             agent_tools=agent_tools,
             runtime_paths=runtime_paths,
+            placement=placement,
             worker_target=agent_runtime.execution.worker_target,
             portable_deferred_tools=portable_deferred_tools,
             narrowed_tools=narrowed_tools,
@@ -1623,8 +1646,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
                 and named_workers_refusal(target.routing_agent_name, config, runtime_paths) is None
             )
         ),
-        supports_output_redirect=supports_output_redirect,
-        supports_workspace_skill_authoring=supports_workspace_skill_authoring,
+        prompt_tools=prompt_tools,
         local_tool_names=tuple(local_tool_names),
         worker_routed_tool_names=tuple(worker_routed_tool_names),
         tool_middleware=(hook_middleware,),
@@ -1801,15 +1823,14 @@ def _build_agent_instructions(
     disable_runtime_capabilities: bool,
     native_deferred_tool_names: tuple[str, ...],
     portable_deferred_toolkits: Sequence[DeferredToolkit],
-    output_redirect: bool,
-    skill_authoring: bool,
+    prompt_tools: _PromptToolCapabilities,
+    allow_skill_authoring: bool,
+    include_secret_cards: bool,
+    agent_mode: AgentMode,
 ) -> list[str]:
     """Accumulate the configured and runtime instruction blocks for one agent instance.
 
-    ``output_redirect`` adds ``OUTPUT_REDIRECT_PROMPT`` when offered or deferred tools accept ``mindroom_output_path``
-    and the prompt is non-empty;
-    ``skill_authoring`` adds ``WORKSPACE_SKILL_AUTHORING_PROMPT`` when workspace writers are offered without
-    ``skill_manage``.
+    ``prompt_tools`` gates the output redirect, workspace skill authoring, and secret-card hints.
     """
     instructions = [*configured_instructions, *skill_instructions]
     if native_deferred_tool_names:
@@ -1830,11 +1851,20 @@ def _build_agent_instructions(
         instructions.extend(
             prompt_text
             for name, enabled in (
-                ("OUTPUT_REDIRECT_PROMPT", output_redirect),
-                ("WORKSPACE_SKILL_AUTHORING_PROMPT", skill_authoring),
+                ("OUTPUT_REDIRECT_PROMPT", prompt_tools.output_redirect),
+                ("WORKSPACE_SKILL_AUTHORING_PROMPT", allow_skill_authoring and prompt_tools.skill_authoring),
             )
             if enabled and (prompt_text := config.get_prompt(name)).strip()
         )
+
+    if agent_mode == "standard" and not disable_runtime_capabilities and include_secret_cards:
+        prompt_name = {
+            (True, True): "SECRET_TOOLS_PROMPT",
+            (True, False): "EGRESS_CREDENTIALS_PROMPT",
+            (False, True): "TEMPORARY_SECRETS_PROMPT",
+        }.get((prompt_tools.egress_credentials, prompt_tools.temporary_secrets))
+        if prompt_name is not None and (prompt_text := config.get_prompt(prompt_name)).strip():
+            instructions.append(prompt_text)
 
     file_mode_knowledge_instruction = (
         None
@@ -2369,8 +2399,10 @@ def create_agent(
         disable_runtime_capabilities=disable_runtime_capabilities,
         native_deferred_tool_names=() if portable_deferred_tools else tool_assembly.deferred_tool_names,
         portable_deferred_toolkits=tool_assembly.deferred_toolkits if portable_deferred_tools else (),
-        output_redirect=tool_assembly.supports_output_redirect,
-        skill_authoring=persona is None and tool_names is None and tool_assembly.supports_workspace_skill_authoring,
+        prompt_tools=tool_assembly.prompt_tools,
+        allow_skill_authoring=persona is None and tool_names is None,
+        include_secret_cards=not outside_matrix and turn_keeps_room_tools(execution_identity),
+        agent_mode=agent_mode,
     )
 
     toolkits = tool_assembly.toolkits
@@ -2432,19 +2464,21 @@ def create_agent(
     )
     if agent_mode == "minimal":
         # The roster names each toolkit by the registered tool the agent CLI reaches it under.
-        # A persona's or narrowed build's roster names the toolkits it actually built, deferred ones it named included.
-        roster = (
-            list(
-                dict.fromkeys(
-                    [
-                        *agent_tools.toolkit_names(agent_tools.candidates()),
-                        *tool_assembly.local_tool_names,
-                        *tool_assembly.worker_routed_tool_names,
-                    ],
-                ),
-            )
-            if persona is None and tool_names is None
-            else [*tool_assembly.local_tool_names, *tool_assembly.worker_routed_tool_names]
+        # Headless and narrowed builds list only the assembled toolkits, not configured room-only tools.
+        roster = list(
+            dict.fromkeys(
+                [
+                    *(
+                        agent_tools.toolkit_names(agent_tools.candidates())
+                        if persona is None
+                        and tool_names is None
+                        and (execution_identity is None or execution_identity.channel != "headless")
+                        else ()
+                    ),
+                    *tool_assembly.local_tool_names,
+                    *tool_assembly.worker_routed_tool_names,
+                ],
+            ),
         )
         if any(entry.is_tool_output_lookup for entry in tool_assembly.entries) and READ_TOOL_OUTPUT_NAME not in roster:
             roster.append(READ_TOOL_OUTPUT_NAME)

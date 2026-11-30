@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
+from mindroom.agent_cli.session import headless_agent_cli_endpoint
 from mindroom.delegation.lifecycle import live_delegation_config
 from mindroom.delegation.personas import (
     caller_knowledge_names,
@@ -28,7 +29,7 @@ from mindroom.delegation.workers import (
 )
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.runtime_context import get_detached_requester_context, get_tool_runtime_context
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -76,12 +77,21 @@ def minimal_mode_refusal(
     execution_identity: ToolExecutionIdentity | None,
     runtime_context: ToolRuntimeContext | None,
 ) -> str | None:
-    """Refuse minimal-mode subagents outside an active Matrix tool runtime context."""
+    """Refuse minimal subagents without a Matrix runtime or a headless CLI endpoint."""
     if agent_mode != "minimal":
         return None
-    if runtime_context is None or (execution_identity is not None and execution_identity.channel != "matrix"):
-        return "Cannot delegate: minimal mode requires an active Matrix conversation context; omit minimal=true."
-    return None
+    if runtime_context is not None and (execution_identity is None or execution_identity.channel == "matrix"):
+        return None
+    if (
+        runtime_context is None
+        and headless_agent_cli_endpoint(execution_identity) is not None
+        and get_detached_requester_context() is not None
+    ):
+        return None
+    return (
+        "Cannot delegate: minimal mode requires an active Matrix conversation context or a headless CLI endpoint; "
+        "omit minimal=true."
+    )
 
 
 async def resolve_delegation_target(
