@@ -15,7 +15,11 @@ from rich.console import Console
 from rich.panel import Panel
 
 from mindroom.constants import PROVIDER_ENV_KEYS, resolve_primary_runtime_paths
-from mindroom.providers.github_copilot.token import COPILOT_GITHUB_TOKEN_ENV, configured_copilot_token
+from mindroom.providers.github_copilot.token import (
+    COPILOT_GITHUB_TOKEN_ENV,
+    COPILOT_GITHUB_TOKEN_FILE_ENV,
+    configured_copilot_token,
+)
 from mindroom.runtime_env_policy import is_unset_env_value
 
 from .config import (
@@ -228,7 +232,7 @@ def _install_service_runtime(manager: ServiceManager) -> None:
 def _shell_service_keys(runtime_paths: RuntimePaths) -> dict[str, str]:
     """Return shell credentials (`NAME` or `NAME_FILE`) that `.env` does not already hold.
 
-    Preserve usable values and an unusable explicit Copilot source, which must block host login in the service too.
+    Preserve a blank Copilot source only when `.env` has no Copilot assignment to block host login.
     A dashboard key that protected terminal runs must also protect the service, which listens on every interface.
     """
     provider_keys = (*PROVIDER_ENV_KEYS.values(), COPILOT_GITHUB_TOKEN_ENV)
@@ -247,10 +251,11 @@ def _shell_service_keys(runtime_paths: RuntimePaths) -> dict[str, str]:
     _, invalid_copilot_source = configured_copilot_token(runtime_paths)
     if (
         invalid_copilot_source is not None
-        and (value := runtime_paths.process_env.get(invalid_copilot_source)) is not None
-        and written_env_values.get(invalid_copilot_source) != value
+        and invalid_copilot_source in runtime_paths.process_env
+        and COPILOT_GITHUB_TOKEN_ENV not in written_env_values
+        and COPILOT_GITHUB_TOKEN_FILE_ENV not in written_env_values
     ):
-        keys[invalid_copilot_source] = value
+        keys[invalid_copilot_source] = runtime_paths.process_env[invalid_copilot_source]
     return keys
 
 

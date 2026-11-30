@@ -3312,21 +3312,30 @@ class TestRunFirstRunSetup:
 
     @pytest.mark.parametrize("name", ["COPILOT_GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN_FILE"])
     @pytest.mark.parametrize("value", ["", "   "], ids=["empty", "whitespace"])
-    @pytest.mark.parametrize("keep_dotenv_token", [False, True], ids=["no-dotenv-token", "valid-dotenv-token"])
-    def test_service_preserves_invalid_copilot_auth_without_overwriting_valid_dotenv_token(
+    @pytest.mark.parametrize(
+        ("env_content", "expected"),
+        [
+            ("", None),
+            ("COPILOT_GITHUB_TOKEN=copilot-dotenv-credential\n", ("copilot-dotenv-credential", None)),
+            ("COPILOT_GITHUB_TOKEN_FILE=copilot.token\n", (None, "COPILOT_GITHUB_TOKEN_FILE")),
+        ],
+        ids=["no-dotenv-token", "valid-dotenv-token", "missing-token-file"],
+    )
+    def test_service_preserves_copilot_auth_without_overwriting_dotenv(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         name: str,
         value: str,
-        keep_dotenv_token: bool,
+        env_content: str,
+        expected: tuple[str | None, str | None] | None,
     ) -> None:
-        """A blank export stays fail-closed on service start unless a valid `.env` token already wins."""
+        """Keep existing Copilot assignments, including a token file reference not yet provisioned."""
         config_path = tmp_path / "config.yaml"
         config_path.write_text("agents: {}\nmodels: {}\nrouter:\n  model: default\n", encoding="utf-8")
-        credential = "copilot-dotenv-credential"
-        if keep_dotenv_token:
-            (tmp_path / ".env").write_text(f"COPILOT_GITHUB_TOKEN={credential}\n", encoding="utf-8")
+        env_path = tmp_path / ".env"
+        if env_content:
+            env_path.write_text(env_content, encoding="utf-8")
         manager = self._service_manager(monkeypatch)
 
         raw, _, started = self._invoke_run(config_path, "", env={name: value}, args=("--service",))
@@ -3336,12 +3345,12 @@ class TestRunFirstRunSetup:
         manager.install_service.assert_called_once_with()
         assert started == []
         service_paths = resolve_runtime_paths(config_path=config_path, process_env={})
-        if keep_dotenv_token:
-            assert configured_copilot_token(service_paths) == (credential, None)
-            assert service_paths.env_file_values == {"COPILOT_GITHUB_TOKEN": credential}
-        else:
+        if expected is None:
             assert configured_copilot_token(service_paths) == (None, name)
             assert service_paths.env_file_values[name] == value
+        else:
+            assert configured_copilot_token(service_paths) == expected
+            assert env_path.read_text(encoding="utf-8") == env_content
 
     @pytest.mark.parametrize(
         "args",

@@ -492,6 +492,13 @@ def _maybe_run_inline_cli_login(
     return detected
 
 
+def _warn_unusable_copilot_token(detected: DetectedProvider | None, *, io: WizardIO) -> None:
+    if detected is not None and not detected.ready and detected.cli_path is None:
+        io.console.print(
+            f"[yellow]{escape(detected.status_detail)}; fix or unset it before starting MindRoom.[/yellow]",
+        )
+
+
 def resolve_interactive_setup(
     runtime_paths: RuntimePaths,
     *,
@@ -507,6 +514,7 @@ def resolve_interactive_setup(
             from mindroom.cli.setup_detection import detect_single_provider  # noqa: PLC0415
 
             detected = detect_single_provider(preset, runtime_paths)
+            _warn_unusable_copilot_token(detected, io=io)
             return default_model_selection(preset, ready=bool(detected and detected.ready)), None
         api_key, key_ready = _prompt_provider_key(
             preset,
@@ -565,10 +573,8 @@ def _finalize_interactive_choice(
 
     if choice in {"codex", "claude_code", "github_copilot"}:
         detected = _maybe_run_inline_cli_login(choice, snapshot.get(choice), runtime_paths, io=io)
-        if choice == "github_copilot" and detected is not None and not detected.ready and detected.cli_path is None:
-            io.console.print(
-                f"[yellow]{escape(detected.status_detail)}; fix or unset it before starting MindRoom.[/yellow]",
-            )
+        if choice == "github_copilot":
+            _warn_unusable_copilot_token(detected, io=io)
         claude_cli_path = detected.cli_path if choice == "claude_code" and detected else None
         return (
             default_model_selection(choice, claude_cli_path=claude_cli_path, ready=bool(detected and detected.ready)),

@@ -175,6 +175,7 @@ class TestProviderDetection:
         ("name", "value"),
         [("COPILOT_GITHUB_TOKEN", ""), ("COPILOT_GITHUB_TOKEN_FILE", ""), ("COPILOT_GITHUB_TOKEN_FILE", "missing.txt")],
     )
+    @pytest.mark.parametrize("interactive", [True, False], ids=["interactive", "non-interactive"])
     def test_copilot_invalid_token_blocks_host_login(
         self,
         tmp_path: Path,
@@ -182,8 +183,9 @@ class TestProviderDetection:
         capsys: pytest.CaptureFixture[str],
         name: str,
         value: str,
+        interactive: bool,
     ) -> None:
-        """An unusable explicit token wins over host login metadata and offers no inline login."""
+        """Both setup modes warn when an explicit token blocks host login, without offering inline login."""
         _write_copilot_config(b'{"last_logged_in_user":{"host":"github.com","login":"octocat"}}')
         bin_dir = tmp_path / "bin"
         _write_fake_cli(bin_dir, "copilot", "raise AssertionError('unexpected login')")
@@ -199,7 +201,7 @@ class TestProviderDetection:
         selection, _ = setup_wizard.resolve_interactive_setup(
             rt,
             explicit_preset="github_copilot",
-            interactive=True,
+            interactive=interactive,
             io=config_cli._wizard_io(),
         )
         assert not selection.ready
