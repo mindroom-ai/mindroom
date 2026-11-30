@@ -62,7 +62,7 @@ class ShellOutputBuffer:
     last_append: int = 0
 
     @property
-    def _capped(self) -> bool:
+    def capped(self) -> bool:
         """Return whether the buffer has dropped output at either hard limit."""
         return self.bytes_capped or self.lines_capped
 
@@ -98,7 +98,7 @@ class ShellOutputBuffer:
 
     def contains_tail(self, tail: int) -> bool:
         """Return whether all requested lines survived rotation, not just a fragment of the first one."""
-        return tail == 0 or not self._capped or len(self) - self.partial_head >= tail
+        return tail == 0 or not self.capped or len(self) - self.partial_head >= tail
 
     def text(self) -> str:
         """Return the retained output text."""
@@ -433,7 +433,7 @@ def _count_capped_read(
     capped_reads: int,
 ) -> tuple[int, int]:
     """Update rotating-stream counters once output is capped without an active capture."""
-    if buf._capped and (capture is None or capture.truncated) and not stream.at_eof():
+    if buf.capped and (capture is None or capture.truncated) and not stream.at_eof():
         capped_bytes += chunk_len
         if chunk_len < _CAPPED_STREAM_SMALL_READ_BYTES or capped_bytes >= _CAPPED_STREAM_BULK_FREE_BYTES:
             capped_reads += 1

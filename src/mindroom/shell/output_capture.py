@@ -163,7 +163,7 @@ class ShellOutputSpill:
 
     def append(self, text: str, *, is_stderr: bool = False) -> None:
         """Receive a decoded chunk before it is appended to its rolling buffer."""
-        if self._closed or self._tail == 0 or not text:
+        if self._closed or not text or (self._tail == 0 and not is_stderr):
             return
         if (spool := self._spool) is None:
             buf = self._stderr_buf if is_stderr else self._stdout_buf
@@ -180,7 +180,8 @@ class ShellOutputSpill:
                 self.close()
                 return
             # Both snapshots still contain their entire output; the triggering chunk is not in either yet.
-            self._append_spooled(spool, self._stdout_buf.text(), is_stderr=False)
+            if self._tail != 0:
+                self._append_spooled(spool, self._stdout_buf.text(), is_stderr=False)
             self._append_spooled(spool, self._stderr_buf.text(), is_stderr=True)
         self._append_spooled(spool, text, is_stderr=is_stderr)
 
@@ -190,7 +191,7 @@ class ShellOutputSpill:
         stream, other = (spool.stderr, spool.stdout) if is_stderr else (spool.stdout, spool.stderr)
         framing = len(_SPILL_STDERR_HEADER) if is_stderr or other.byte_count else 0
         if is_stderr:
-            framing += self._stdout_buf.open_line
+            framing += bool(other.byte_count and self._stdout_buf.open_line)
         elif framing and (
             not text.endswith("\n") or stream.byte_count + other.byte_count + framing + len(text.encode()) > self._cap
         ):
@@ -213,7 +214,7 @@ class ShellOutputSpill:
         timed_out: bool = False,
     ) -> dict[str, object] | None:
         """Publish over-limit output, transferring spool ownership to the thread even on cancellation."""
-        if self._closed or self._tail == 0:
+        if self._closed or (self._tail == 0 and return_code == 0 and not timed_out):
             return None
         out, err = self._stdout_buf, self._stderr_buf
         status = message.partition("\n")[0] if timed_out or return_code else ""
@@ -231,14 +232,14 @@ class ShellOutputSpill:
             stdout, stderr = out.render_parts(tail=self._tail)[1], err.render_parts(tail=stderr_tail)[1]
             # Ignore omitted-line notices; on failure stderr is not tailed.
             selected = format_shell_output(stdout, stderr if err else None, status=status)
-            stderr_fits = err.contains_tail(stderr_tail) if stderr_tail is not None else not err._capped
+            stderr_fits = err.contains_tail(stderr_tail) if stderr_tail is not None else not err.capped
             if (
                 out.contains_tail(self._tail)
                 and stderr_fits
                 and len(selected.encode()) <= self._policy.auto_save_threshold_bytes
             ):
                 return None
-            source = spool or _framed_output(out.text(), err.text())
+            source = spool or _framed_output(out.text() if self._tail else "", err.text())
         self._closed, self._spool = True, None
         preview = _tail_preview(
             self._policy.auto_save_threshold_bytes,

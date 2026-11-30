@@ -83,7 +83,7 @@ async def _launch_failure(
     cwd: str | None,
     exc: Exception,
     capture: ShellOutputCapture | None,
-    spill_policy: ShellSpillPolicy | None,
+    spill_policy: ShellSpillPolicy | None = None,
 ) -> ShellRunResult | None:
     """Return a spawn error of a program that is missing or cannot be executed as Bash reports it, else None."""
     if (failure := classify_launch_failure(argv, env, cwd, exc)) is None:
@@ -218,7 +218,7 @@ class ActiveCommand:
         stdout_sinks: list[Callable[[str], None]] = []
         stderr_sinks: list[Callable[[str], None]] = []
         spill = None
-        if spill_policy is not None and active_spool is None and tail != 0:
+        if spill_policy is not None and active_spool is None:
             # A dynamic sink observes pre-trim text without bypassing capped-read pacing.
             spill = ShellOutputSpill(spill_policy, stdout_buf, stderr_buf, tail)
             stdout_sinks.append(spill.append)

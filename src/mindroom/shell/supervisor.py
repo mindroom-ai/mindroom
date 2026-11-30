@@ -244,8 +244,8 @@ async def _handle_connection(
             return
         frame = json.dumps(asdict(result)).encode()
         if len(frame) >= SUPERVISOR_MAX_LINE_BYTES:
-            msg = "Shell supervisor reply exceeds its wire limit."
-            raise ValueError(msg)  # noqa: TRY301 - Reuse the bounded wire error below.
+            err = ShellRunResult("Error: Shell supervisor reply exceeds its wire limit.", execution_error=True)
+            frame = json.dumps(asdict(err)).encode()
         writer.write(frame + b"\n")
         await writer.drain()
     except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:

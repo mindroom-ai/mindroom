@@ -1083,11 +1083,32 @@ async def test_explicit_tail_spills_only_when_the_requested_lines_do_not_fit(tmp
 
 
 @pytest.mark.asyncio
-async def test_tail_zero_never_opens_a_spool(tmp_path: Path, spill_files: tuple[list[BinaryIO], asyncio.Event]) -> None:
-    """An explicitly empty tail can discard output before capture without touching the workspace."""
+async def test_tail_zero_does_not_spool_stdout(
+    tmp_path: Path,
+    spill_files: tuple[list[BinaryIO], asyncio.Event],
+) -> None:
+    """An explicitly empty tail can discard stdout without touching the workspace."""
     result = await _run_with_spill(tmp_path, tail=0)
     assert not spill_files[0]
     assert result.saved_output is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timed_out", [False, True], ids=["failed", "timed-out"])
+async def test_tail_zero_preserves_oversized_stderr_diagnostics(tmp_path: Path, timed_out: bool) -> None:
+    """Keep the complete stderr diagnostic and no stdout, even once both rolling buffers rotate."""
+    script = "import sys, time; print('x' * 52000); print('start' + 'e' * 52000 + 'end', file=sys.stderr, flush=True); "
+    script += "time.sleep(30)" if timed_out else "sys.exit(7)"
+    result = await _run_with_spill(tmp_path, script, tail=0, timeout_seconds=1 if timed_out else 10)
+    receipt = _receipt(result.saved_output)
+    expected = "Stderr:\nstart" + "e" * 52000 + "end\n"
+    assert (tmp_path / str(receipt["path"])).read_text() == expected
+    assert receipt["bytes"] == len(expected)
+    assert receipt.get("timed_out", False) is timed_out
+    assert receipt["exit_code"] == result.return_code
+    preview = str(receipt["preview"])
+    assert preview.startswith("Stopped after 1s.\n" if timed_out else "Exit code 7\n")
+    assert preview.endswith("end")
 
 
 @pytest.mark.asyncio
@@ -1359,7 +1380,7 @@ async def test_adoption_disables_spill_even_if_not_yet_active(
         assert record is not None
         assert record.monitor_task is not None
         await asyncio.wait_for(asyncio.shield(record.monitor_task), timeout=5)
-        assert record.stdout_buf._capped
+        assert record.stdout_buf.capped
         assert "y" in record.stdout_buf.text()
         assert len(files) == 2 * cap_before_adoption
         assert not (tmp_path / "mindroom_tool_outputs").exists()
