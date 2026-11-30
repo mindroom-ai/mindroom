@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from uuid import uuid4
 
 from mindroom.background_tasks import SupervisedLoop, run_blocking_until_complete
-from mindroom.history.compaction import ConversationChangedError
+from mindroom.history.compaction import ConversationChangedError, SummaryBudgetExceededError
 from mindroom.history.idle_compaction import (
     compact_idle_scope,
     fast_below_idle_threshold,
@@ -150,6 +150,8 @@ class IdleCompactionService:
             await self._attempt(key, candidate)
         except ConversationChangedError:
             logger.debug("Idle compaction no longer eligible", entity=key.entity_name, session_id=key.session_id)
+        except SummaryBudgetExceededError as exc:
+            logger.warning("Idle compaction skipped", entity=key.entity_name, session_id=key.session_id, error=str(exc))
         except Exception:
             logger.warning("Idle compaction failed", entity=key.entity_name, session_id=key.session_id, exc_info=True)
         finally:

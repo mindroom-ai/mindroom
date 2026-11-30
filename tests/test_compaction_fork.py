@@ -112,7 +112,7 @@ from tests.history_helpers import (
 from tests.providers.anthropic_family_support import isolated_provider_environment, provider_for, sse_reply
 from tests.providers.gemini_ollama_support import build_adapter as build_gemini_adapter
 from tests.providers.gemini_ollama_support import runtime_paths_for
-from tests.providers.golden_support import httpx2_transport, pipeline_provider, streamed_reply
+from tests.providers.golden_support import httpx2_transport, pipeline_provider, sse_response, streamed_reply
 from tests.providers.openai_family_support import openai_family_adapter, write_cli_logins
 
 if TYPE_CHECKING:
@@ -833,6 +833,65 @@ async def test_wire_idle_fork_skips_when_model_or_cache_at_dispatch_is_unproven(
     assert chunk is not None
     assert chunk.summary == "Summary"
     assert len(sent) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_id", "cache_details", "idle_sends"),
+    [
+        ("~anthropic/claude-opus-5.5", {"cached_tokens": 0, "cache_write_tokens": 0}, 0),
+        ("anthropic/claude-opus-5.5", {"cached_tokens": 0}, 1),
+        ("anthropic/claude-opus-5.5", {"cached_tokens": 0, "cache_write_tokens": 400}, 1),
+        ("openai/gpt-6.2-sol", {"cached_tokens": 0}, 1),
+        ("openai/gpt-6.2-sol", {"cached_tokens": 0, "cache_write_tokens": 0}, 1),
+    ],
+    ids=["claude-cold", "claude-write-omitted", "claude-warm", "implicit-write-omitted", "implicit-zero"],
+)
+async def test_wire_idle_fork_checks_openrouter_breakpoint_cache_usage(
+    tmp_path: Path,
+    model_id: str,
+    cache_details: dict[str, int],
+    idle_sends: int,
+) -> None:
+    sent = 0
+
+    def respond(_request: SentRequest) -> httpx.Response:
+        nonlocal sent
+        sent += 1
+        base = {"id": "reply", "object": "chat.completion.chunk", "created": 1, "model": model_id}
+        usage = {"prompt_tokens": 500, "completion_tokens": 20, "total_tokens": 520}
+        choice = {"index": 0, "delta": {"content": "Summary"}, "finish_reason": "stop"}
+        chunks = [
+            {**base, "choices": [choice], "usage": {**usage, "prompt_tokens_details": cache_details}},
+            {**base, "choices": [], "usage": {"prompt_tokens": 0, "completion_tokens": 5, "total_tokens": 5}},
+        ]
+        return sse_response([*chunks, "[DONE]"])
+
+    cfg = {"provider": "openrouter", "id": model_id, "extra_kwargs": {"api_key": "test-key"}}
+    model = pipeline_provider(openai_family_adapter(cfg, tmp_path, respond))
+    request = ModelRequest(messages=(*_SYS, _msg("user", "Hi")), tools=(_TOOL,))
+    answer = (await complete(model, request)).message
+    answer.created_at = _TS
+    stamp_request_identity(answer, model, request)
+    answer = Message.from_dict(answer.to_dict())
+    run = _completed_run("run", messages=[request.messages[-1], answer])
+    live = replace(request, messages=(*request.messages, answer))
+    fork = SummaryFork(RequestSizer(model, "openrouter"), live, 100_000, 4_096, False)
+    summarizer = replace(_summarizer(model), clock=lambda: _TS + 50)
+    state = ChunkState(summarizer.model, None, fork=fork, fork_only=True)
+
+    assert answer.metrics.tokens.total_tokens == 525
+    assert answer.metrics.context == (None if idle_sends else TokenCounts(input_tokens=500))
+    assert sent == 1
+    with capture_logs() as logs:
+        chunk = await summarize_chunk(summarizer, None, [run], state=state)
+    assert sent - 1 == idle_sends
+    if idle_sends:
+        assert chunk is not None
+        assert chunk.summary == "Summary"
+    else:
+        assert chunk is None
+        assert any(log.get("fork_skip_reason") == "cache_not_populated" for log in logs)
 
 
 @pytest.mark.asyncio

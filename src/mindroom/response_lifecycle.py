@@ -825,11 +825,8 @@ class ResponseLifecycleCoordinator:
                 notice.release()
             if reservation is not None:
                 await reservation.release()
-                if (
-                    notify_response_finished
-                    and self.on_response_finished is not None
-                    and not self.has_active_response_for_target(target)
-                ):
+                # Different requesters can have separate histories under the same lifecycle key.
+                if notify_response_finished and self.on_response_finished is not None:
                     try:
                         self.on_response_finished(target, response_envelope.requester_id)
                     except Exception:
