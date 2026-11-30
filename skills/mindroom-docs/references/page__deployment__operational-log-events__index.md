@@ -408,7 +408,10 @@ debug:
 
 - `log_llm_requests` (bool, default `false`): write provider requests as JSONL, and record successful tool calls with timing in `<storage>/tracking/tool_calls.jsonl`, where `<storage>` is `MINDROOM_STORAGE_PATH` or the default `mindroom_data` (tool failures are always recorded there).
 - `llm_request_log_dir` (string, default `null`, meaning `<storage>/logs/llm_requests`): directory for the request logs.
-- `llm_request_log_retention_days` (nonnegative integer, default `7`): while request logging is enabled, past days' logs are gzip-compressed in the background and logs older than this many days are deleted. Use `0` to keep compressed past days indefinitely. Today's log stays uncompressed.
+- `llm_request_log_retention_days` (nonnegative integer, default `7`): while request logging is enabled, past days' logs are gzip-compressed and logs older than this many days are deleted. Use `0` to keep compressed past days indefinitely. Today's log stays uncompressed.
+
+Background maintenance checks for closed days on request writes and when a request that spans midnight finishes, and ignores symlinks.
+A retention edit made while idle takes effect on the next logged request.
 
 Request logs hold each request as MindRoom hands it to the provider's client library, with its prompts, messages, tools, and attachments (on Gemini, in google-genai's field names and without the settings under `http_options`), beside the model parameters and requester and source Matrix event metadata.
 Credentials such as tokens, cookies, passwords, API keys, authorization headers, and PEM private keys are redacted, but these files can still contain sensitive prompt, argument, and result data, so leave the flag disabled unless you are actively debugging.

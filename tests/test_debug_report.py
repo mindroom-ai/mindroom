@@ -617,6 +617,7 @@ def test_jsonl_reader_handles_a_log_rotating_between_discovery_and_open(
     assert [item["request_log_id"] for item in result.items] == ["rotating"]
     if not archive_listed:
         assert result.error is None
+        assert result.paths == [str(archive)]
 
 
 @pytest.mark.parametrize("healthy", [True, False])

@@ -6,6 +6,7 @@ import asyncio
 import errno
 import gzip
 import json
+import os
 import stat
 import threading
 from datetime import date, datetime, timedelta
@@ -181,6 +182,53 @@ def test_archive_preserves_source_permissions(tmp_path: Path) -> None:
     assert stat.S_IMODE(log.with_suffix(".jsonl.gz").stat().st_mode) == 0o640
 
 
+@pytest.mark.parametrize("acl_on_temp", [False, True])
+def test_archive_keeps_owner_only_mode_when_an_access_acl_is_present(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    acl_on_temp: bool,
+) -> None:
+    """Do not widen permissions for a source ACL or an ACL inherited by the archive temp file."""
+    path = _log(tmp_path, 1)
+    path.write_bytes(_DATA)
+    path.chmod(0o640)
+    source_inode = path.stat().st_ino
+
+    def listxattr(fd: int) -> list[str]:
+        on_source = os.fstat(fd).st_ino == source_inode
+        return ["system.posix_acl_access"] if on_source != acl_on_temp else []
+
+    monkeypatch.setattr(retention.os, "listxattr", listxattr, raising=False)
+    assert retention.maintain_request_logs(tmp_path, today=_TODAY, retention_days=7)
+    assert stat.S_IMODE(path.with_suffix(".jsonl.gz").stat().st_mode) == 0o600
+
+
+def test_archive_keeps_owner_only_mode_when_the_source_group_cannot_be_preserved(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed fchown must not make the gzip readable by a different group."""
+    source = tmp_path / "source"
+    target = tmp_path / "archive"
+    source.touch(mode=0o640)
+    target.touch(mode=0o600)
+    before = source.stat()
+    other_gid = target.stat().st_gid + 1
+    original = os.stat_result((*before[:5], other_gid, *before[6:]))
+
+    def deny_fchown(fd: int, uid: int, gid: int) -> None:
+        assert os.fstat(fd).st_ino == target.stat().st_ino
+        assert (uid, gid) == (-1, other_gid)
+        raise PermissionError(errno.EPERM, "Cannot preserve the source group")
+
+    monkeypatch.setattr(retention.os, "listxattr", lambda _fd: [], raising=False)
+    monkeypatch.setattr(retention.os, "fchown", deny_fchown, raising=False)
+    with source.open("rb") as data, target.open("rb+") as archive:
+        retention._copy_safe_mode(data.fileno(), archive.fileno(), original)
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+
 def test_release_without_work_does_not_create_a_lock(tmp_path: Path) -> None:
     """An unsuccessful append can leave no closed log to process when its claim is released."""
     path = retention.acquire_active_log_path(_log(tmp_path.resolve(), 1))
@@ -189,14 +237,21 @@ def test_release_without_work_does_not_create_a_lock(tmp_path: Path) -> None:
     assert not (tmp_path / ".maintenance.lock").exists()
 
 
-def _stream(inner: ScriptedModel, log_dir: Path, *, days: int = 7) -> AsyncIterator[StreamEvent]:
-    log = RequestLog(
+def _request_log(log_dir: Path, days: int) -> RequestLog:
+    return RequestLog(
         model_name="default",
         configured_provider="openai",
         debug=DebugConfig(log_llm_requests=True, llm_request_log_dir=str(log_dir), llm_request_log_retention_days=days),
         storage_root=log_dir,
     )
-    return logged_stream(inner, ModelRequest(messages=[Message(role="user", content="hi")]), log=log)
+
+
+def _request() -> ModelRequest:
+    return ModelRequest(messages=[Message(role="user", content="hi")])
+
+
+def _stream(inner: ScriptedModel, log_dir: Path, *, days: int = 7) -> AsyncIterator[StreamEvent]:
+    return logged_stream(inner, _request(), log=_request_log(log_dir, days))
 
 
 def _freeze_today(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -286,6 +341,78 @@ async def test_midnight_release_preserves_logs_under_the_reloaded_policy(
     request, response = (json.loads(line) for line in gzip.decompress(oct_3_archive.read_bytes()).splitlines())
     assert response["record"] == "response"
     assert response["request_log_id"] == request["request_log_id"]
+
+
+@pytest.mark.asyncio
+async def test_old_provider_tool_loop_cannot_reinstate_its_retention_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A's second dispatch on Oct 4 must not delete the Oct 2 archive B elected to keep."""
+    now = datetime(2026, 10, 3, 23, 59).astimezone()
+    monkeypatch.setattr(request_log_stage, "datetime", SimpleNamespace(now=lambda: now))
+    oct_2_archive = tmp_path / "llm-requests-2026-10-02.jsonl.gz"
+    oct_2_archive.write_bytes(gzip.compress(_DATA))
+    older_log = _request_log(tmp_path, 1)
+    provider_a = ScriptedModel([[TextDelta("A, first turn")], [TextDelta("A, second turn")]])
+    events = [event async for event in logged_stream(provider_a, _request(), log=older_log)]
+    assert events == [TextDelta("A, first turn")]
+
+    now += timedelta(minutes=2)
+    provider_b = ScriptedModel([[TextDelta("B, new policy")]])
+    assert [event async for event in _stream(provider_b, tmp_path, days=0)] == [TextDelta("B, new policy")]
+    assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
+    assert oct_2_archive.is_file()
+
+    events = [event async for event in logged_stream(provider_a, _request(), log=older_log)]
+    assert events == [TextDelta("A, second turn")]
+    assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
+    assert gzip.decompress(oct_2_archive.read_bytes()) == _DATA
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reports_usage", [True, False])
+async def test_finishing_request_does_not_block_the_loop_on_a_held_active_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    reports_usage: bool,
+) -> None:
+    """Other asyncio tasks can run while a response or a no-usage release waits for the maintenance lock."""
+    _freeze_today(monkeypatch)
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    held, releasing = asyncio.Event(), asyncio.Event()
+    unlock = threading.Event()
+    release = request_log_stage._release_log_path
+
+    def hold_lock() -> None:
+        with retention._active_lock:
+            loop.call_soon_threadsafe(held.set)
+            assert unlock.wait(10)
+
+    def signal_release(path: Path, log: RequestLog) -> None:
+        loop.call_soon_threadsafe(releasing.set)
+        assert threading.get_ident() != loop_thread
+        release(path, log)
+
+    monkeypatch.setattr(request_log_stage, "_release_log_path", signal_release)
+    event = UsageReported(usage(3, 1)) if reports_usage else TextDelta("no usage")
+    stream = _stream(ScriptedModel([[event]]), tmp_path)
+    async with closing_async_stream(stream):
+        assert await anext(stream) == event
+        holder = asyncio.create_task(asyncio.to_thread(hold_lock))
+        finishing = None
+        try:
+            await asyncio.wait_for(held.wait(), timeout=5)
+            finishing = asyncio.ensure_future(anext(stream, None))
+            await asyncio.wait_for(releasing.wait(), timeout=5)
+            assert not finishing.done()  # This coroutine ran while the writer was still stuck releasing the path.
+        finally:
+            unlock.set()
+            await holder
+            if finishing is not None:
+                assert await finishing is None
 
 
 @pytest.mark.asyncio

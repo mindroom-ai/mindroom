@@ -398,34 +398,32 @@ def _open_jsonl(path: Path) -> TextIO:
     return path.open(encoding="utf-8", errors="replace")
 
 
-def _open_jsonl_with_rotation_fallback(path: Path, existing: set[Path]) -> TextIO:
+def _open_jsonl_with_rotation_fallback(path: Path, existing: set[Path]) -> tuple[Path, TextIO]:
     try:
-        return _open_jsonl(path)
+        return path, _open_jsonl(path)
     except FileNotFoundError:
         if path.suffix == ".jsonl":
             archive = path.with_suffix(".jsonl.gz")
             if archive not in existing and archive.is_file():
-                return _open_jsonl(archive)
+                return archive, _open_jsonl(archive)
         raise
 
 
 def _matching_jsonl_records(
-    path: Path,
+    lines: Iterable[str],
     ids: _DebugReportIds,
     needles: tuple[str, ...],
-    existing: set[Path],
 ) -> Iterator[dict[str, Any]]:
-    with _open_jsonl_with_rotation_fallback(path, existing) as handle:
-        for line in handle:
-            # Cheap prefilter: request logs embed whole prompts, so parse only candidate lines.
-            if not any(needle in line for needle in needles):
-                continue
-            try:
-                record = json.loads(line)
-            except (ValueError, RecursionError):
-                continue
-            if isinstance(record, dict) and _record_matches(record, ids):
-                yield record
+    for line in lines:
+        # Cheap prefilter: request logs embed whole prompts, so parse only candidate lines.
+        if not any(needle in line for needle in needles):
+            continue
+        try:
+            record = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(record, dict) and _record_matches(record, ids):
+            yield record
 
 
 def _read_jsonl_records(paths: Sequence[Path], ids: _DebugReportIds, *, location: Path) -> _SourceResult:
@@ -444,13 +442,16 @@ def _read_jsonl_records(paths: Sequence[Path], ids: _DebugReportIds, *, location
     kept: deque[dict[str, Any]] = deque(maxlen=_MAX_JSONL_RECORDS)
     matches = 0
     known_paths = set(existing)
-    for path in existing:
+    for index, path in enumerate(existing):
         try:
-            for record in _matching_jsonl_records(path, ids, needles, known_paths):
-                matches += 1
-                kept.append(record)
+            opened_path, handle = _open_jsonl_with_rotation_fallback(path, known_paths)
+            with handle:
+                result.paths[index] = str(opened_path)
+                for record in _matching_jsonl_records(handle, ids, needles):
+                    matches += 1
+                    kept.append(record)
         except (OSError, EOFError, zlib.error) as error:
-            failures.append(f"{path}: {_describe_error(error)}")
+            failures.append(f"{result.paths[index]}: {_describe_error(error)}")
     if failures:
         result.error = "; ".join(failures)
         if len(failures) == len(existing):

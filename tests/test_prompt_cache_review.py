@@ -19,17 +19,22 @@ from mindroom.llm.messages import Message
 
 if TYPE_CHECKING:
     from types import ModuleType
+    from typing import TextIO
 
 
-def _load_prompt_cache_review_module() -> ModuleType:
-    script_path = Path(__file__).resolve().parents[1] / "scripts" / "testing" / "prompt_cache_review.py"
-    spec = importlib.util.spec_from_file_location("prompt_cache_review_script", script_path)
+def _load_script(relative_path: str) -> ModuleType:
+    script_path = Path(__file__).resolve().parents[1] / relative_path
+    spec = importlib.util.spec_from_file_location(f"{script_path.stem}_script", script_path)
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def _load_prompt_cache_review_module() -> ModuleType:
+    return _load_script("scripts/testing/prompt_cache_review.py")
 
 
 def test_load_request_rows_handles_concatenated_json_objects(tmp_path: Path) -> None:
@@ -93,6 +98,36 @@ def test_request_log_tools_read_live_and_gzip_logs(tmp_path: Path) -> None:
     assert cache_review.find_latest_jsonl(tmp_path) == newest_archive
     rows, _ = cache_review.load_request_rows(newest_archive, session_id_filter="newest-archive")
     assert [row.request_log_id for row in rows] == ["newest-archive"]
+
+
+def test_live_request_reader_follows_rotation_and_skips_pruned_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A newly listed archive is read once even if its plain sibling disappears during the read."""
+    live_test = _load_script(".claude/skills/live-test/scripts/llm_requests.py")
+    plain_paths = {
+        name: tmp_path / f"llm-requests-2026-04-0{day}.jsonl"
+        for day, name in enumerate(("pruned", "rotated", "paired", "live"), start=1)
+    }
+    for day, (name, path) in enumerate(plain_paths.items(), start=1):
+        payload = {"request_log_id": name, "timestamp": f"2026-04-0{day}T11:00:00Z", "body": {}}
+        path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+    paired = plain_paths["paired"]
+    paired.with_suffix(".jsonl.gz").write_bytes(gzip.compress(paired.read_bytes()))
+    open_jsonl = live_test._open_jsonl
+
+    def change_before_open(path: Path) -> TextIO:
+        if path == plain_paths["rotated"]:
+            path.with_suffix(".jsonl.gz").write_bytes(gzip.compress(path.read_bytes()))
+            path.unlink()
+        elif path in (plain_paths["pruned"], paired):
+            path.unlink()
+        return open_jsonl(path)
+
+    monkeypatch.setattr(live_test, "_open_jsonl", change_before_open)
+    records = live_test.requests(tmp_path)
+    assert [record["request_log_id"] for _, record in records] == ["rotated", "paired", "live"]
 
 
 def _claude_row(second: int, messages: list[dict[str, object]]) -> dict[str, object]:

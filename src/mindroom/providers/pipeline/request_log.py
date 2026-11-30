@@ -25,6 +25,7 @@ from mindroom.model_usage import metrics_context_tokens
 from mindroom.providers.names import ROUTE_PROVIDERS, is_openrouter_gemini_model
 from mindroom.providers.pipeline.request_log_retention import (
     acquire_active_log_path,
+    next_policy_generation,
     release_active_log_path,
     schedule_request_log_maintenance,
 )
@@ -53,15 +54,13 @@ logger = get_logger(__name__)
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RequestLog:
-    """Where and how one model's requests are logged.
-
-    ``model_name`` is the config key and ``configured_provider`` the authored ``provider`` value.
-    """
+    """Log settings for a model config key and its authored provider."""
 
     model_name: str
     configured_provider: str
     debug: DebugConfig
     storage_root: Path
+    policy_generation: int = field(default_factory=next_policy_generation, compare=False, repr=False)
 
 
 def _attribution(context: Mapping[str, Any]) -> dict[str, Any]:
@@ -232,7 +231,7 @@ def _write_line(path: Path, payload: dict[str, Any]) -> None:
 
 
 async def _finish_log_write(write: Coroutine[Any, Any, None]) -> None:
-    """Keep the path active until an accepted thread write exits, even if the model call is cancelled."""
+    """Let an accepted log write or release finish before propagating cancellation."""
     task = asyncio.create_task(write)
     try:
         await asyncio.shield(task)
@@ -317,7 +316,6 @@ class _RequestAttempt:
     started_at: float = 0.0
     started_monotonic: float = 0.0
     time_to_first_token_ms: float | None = None
-    # Set only once the request record is written; a response record joins only a logged request.
     active_log_path: Path | None = None
     reported: ReportedUsage = field(default_factory=ReportedUsage)
     served_provider: str | None = None
@@ -396,6 +394,7 @@ class _RequestAttempt:
                 self.provider_attempt_id,
             )
             if active_log_path is not None and usage is not None:
+                path = active_log_path
                 response: dict[str, Any] = {
                     "timestamp": datetime.now().astimezone().isoformat(),
                     "record": "response",
@@ -410,7 +409,16 @@ class _RequestAttempt:
                         "cache_write_tokens": usage.tokens.cache_write_tokens,
                     },
                 }
-                await _finish_log_write(asyncio.to_thread(_write_line, active_log_path, response))
+
+                def write_and_release() -> None:
+                    nonlocal active_log_path
+                    try:
+                        _write_line(path, response)
+                    finally:
+                        active_log_path = None
+                        _release_log_path(path, log)
+
+                await _finish_log_write(asyncio.to_thread(write_and_release))
         except Exception:
             logger.exception(
                 "Failed to emit LLM response telemetry",
@@ -419,7 +427,7 @@ class _RequestAttempt:
             )
         finally:
             if active_log_path is not None:
-                _release_log_path(active_log_path, log)
+                await _finish_log_write(asyncio.to_thread(_release_log_path, active_log_path, log))
 
 
 async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: RequestLog) -> AsyncIterator[StreamEvent]:
@@ -455,6 +463,7 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
                     canonical_path.parent,
                     today=now.date(),
                     retention_days=log.debug.llm_request_log_retention_days,
+                    policy_generation=log.policy_generation,
                 )
                 _write_request_record(
                     canonical_path,

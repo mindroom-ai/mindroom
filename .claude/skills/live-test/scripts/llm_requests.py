@@ -16,9 +16,13 @@ import argparse
 import gzip
 import json
 import os
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from typing import TextIO
 
 
 def _utc(timestamp: str) -> datetime:
@@ -47,6 +51,23 @@ def _tool_names(body: dict[str, Any]) -> list[str | None]:
     return names
 
 
+def _open_jsonl(path: Path) -> TextIO:
+    if path.suffix == ".gz":
+        return gzip.open(path, "rt", encoding="utf-8", errors="replace")
+    return path.open(encoding="utf-8", errors="replace")
+
+
+def _open_log(path: Path, listed: set[Path]) -> TextIO:
+    try:
+        return _open_jsonl(path)
+    except FileNotFoundError:
+        if path.suffix == ".jsonl":
+            archive = path.with_suffix(".jsonl.gz")
+            if archive not in listed:
+                return _open_jsonl(archive)
+        raise
+
+
 def requests(log_dir: Path) -> list[tuple[datetime, dict[str, Any]]]:
     """Return every logged request with its UTC time, oldest first; response records carry no body and are skipped."""
     found = []
@@ -54,12 +75,10 @@ def requests(log_dir: Path) -> list[tuple[datetime, dict[str, Any]]]:
         [*log_dir.glob("*.jsonl.gz"), *log_dir.glob("*.jsonl")],
         key=lambda path: (path.name.removesuffix(".gz"), path.suffix != ".gz"),
     )
+    listed = set(paths)
     for path in paths:
-        with (
-            gzip.open(path, "rt", encoding="utf-8", errors="replace")
-            if path.suffix == ".gz"
-            else path.open(encoding="utf-8", errors="replace")
-        ) as handle:
+        # Retention may remove files between listing the directory and opening them.
+        with suppress(FileNotFoundError), _open_log(path, listed) as handle:
             for line in handle:
                 record = json.loads(line)
                 if "body" in record:
