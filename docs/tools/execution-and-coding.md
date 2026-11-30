@@ -145,10 +145,11 @@ delete_file("scratch/todo.txt")
 `shell` provides `run_shell_command()`, which accepts a shell command string or a list of argv strings.
 It runs commands only in a worker unless [`defaults.allow_shell_without_worker: true`](../configuration/agents.md#defaults) lets them run in the MindRoom process; otherwise each call there is refused.
 Command strings run through non-login `bash -c`; pass `["bash", "-lc", "command"]` when login-shell startup files are needed, and use a multi-item argv list when exact argument boundaries matter.
-The tool returns the last `tail` lines of stdout (default 100), then the last `tail` lines of any stderr under `Stderr:`, each capped at 50 KiB and 10,000 lines; on a non-zero exit, an `Exit code <code>` line comes first, followed by stdout under `Output:` and all retained stderr under `Stderr:`.
-If either hard cap drops foreground output, the inline result also links to the captured stdout and stderr in `mindroom_tool_outputs/` when a writable workspace is available.
-The two streams share the saved-output byte limit, and the result tells you when only the first part was saved.
-If the result is auto-saved, read the saved file rather than relying on the preview for the last lines.
+The tool returns stdout, then any stderr under `Stderr:`.
+Without `tail`, foreground output above 50 KiB (the default byte threshold) or 2,000 lines combined is saved to `mindroom_tool_outputs/` when a writable workspace is available.
+Set `tail=N` to request the last `N` lines of each stream; earlier lines alone do not trigger a save if the requested tail fits inline.
+An auto-save returns the file path and a bounded tail preview; use `read_file` with `offset` and `limit`, or search the file for what you need.
+Stdout and stderr share the saved-output byte limit, and the receipt reports if only the first part was saved.
 When `tail` or the cap leaves lines out of a successful result, it starts with a notice for each stream that lost lines, such as `[Showing the last 100 of 230 lines. Pass a larger tail, or narrow the command.]` or `[Showing the last 100 of 230 stderr lines. ...]`.
 Blank lines count as lines in a notice and in the tail; output shown whole loses only its trailing newlines, and stderr of only blank lines still gets its `Stderr:` heading.
 A result that leads with a status line keeps it first and puts the notice at the start of the stream it describes: `Exit code <code>` on a failure, `Stopped after <timeout>s.` at the timeout, and `Status: FINISHED` or `Status: RUNNING` when a background command is checked.
@@ -160,9 +161,10 @@ A successful command saves its stdout alone, and when it also printed to stderr,
 By default a shell call waits at most 120 seconds in the foreground.
 A command with `timeout` <= 120 that is still running after `timeout` seconds is stopped together with the processes it started, and the tool returns its output so far after `Stopped after <timeout>s.`.
 When `timeout` is omitted or > 120 and the command is still running after 120 seconds, a call that runs as a [background job](agent-orchestration.md#background-jobs) (with `background_after` unset) returns a job handle while the command continues until completion, its `timeout`, or job cancellation; any other turn-scoped call (including subagent calls, minimal-mode turns, and turns with background jobs off) moves the command to the background, streams ongoing stdout and stderr into a bounded live log file under `.mindroom/shell/` ending with the exit status, returns its PID, log path, and wait/stop commands, and stops the process group automatically when `timeout` (if set) expires or when the turn ends.
-A managed top-level job still saves `mindroom_output_path` when it completes; a command stopped at its timeout or backgrounded in the current turn saves no file.
+A managed top-level job still saves `mindroom_output_path` when it completes; a command stopped at its timeout or backgrounded in the current turn does not save an explicit redirect.
+An inline timeout can still auto-save large output captured before the stop.
 While a job's command runs, `job(action="list")` shows the last lines of its output, and cancelling the job stops the command.
-A command that exits non-zero or stops at its timeout returns an error result, so its job ends `failed`; its summary in `job(action="list")`, the first 500 characters of that result, includes the `Exit code <code>` or `Stopped after <timeout>s.` line (or, with `mindroom_output_path`, the output-file receipt), and `job(action="wait")` / `job(action="collect")` still deliver that full output.
+A command that exits non-zero or stops at its timeout returns an error result, so its job ends `failed`; its summary in `job(action="list")`, the first 500 characters of that result, includes the `Exit code <code>` or `Stopped after <timeout>s.` line (or an output-file receipt), and `job(action="wait")` / `job(action="collect")` still deliver that full output.
 A process started with `nohup cmd > out.log 2>&1 &` keeps running after its command ends on its own, but not after a stop; without `MINDROOM_SHELL_SYSTEMD_SLICE`, only a process started in its own session, such as with `setsid`, survives a stop (with `MINDROOM_SHELL_SYSTEMD_SLICE`, stopping kills the command's entire systemd scope, including `setsid` children).
 For how stopping a response and worker restarts affect running commands, see [Stopping and background commands](../deployment/sandbox-proxy.md#stopping-and-background-commands).
 

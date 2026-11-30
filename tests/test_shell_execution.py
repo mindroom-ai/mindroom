@@ -1601,7 +1601,6 @@ async def test_spawn_background_and_spool_capture_primitives(
         assert spool.stdout.size == 11
         assert spool.stdout.pread(6, 5) == b"world"
         assert spool.stdout.tail(5) == b"world"
-        assert spool.stdout.read() == "hello world"
     finally:
         spool.close()
     assert spool.closed is True

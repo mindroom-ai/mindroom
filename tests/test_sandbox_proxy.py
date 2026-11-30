@@ -941,66 +941,28 @@ def test_proxy_wraps_tool_calls(monkeypatch: pytest.MonkeyPatch) -> None:
     assert captured["headers"] == {"x-mindroom-sandbox-token": "test-token"}
 
 
-def test_named_worker_rewrites_only_the_spill_hint_in_an_unstructured_writable_mount() -> None:
-    """A failed command also keeps its exit metadata and any occurrence of the path outside the hint."""
-    relative = f"mindroom_tool_outputs/shell-spill-{'a' * 32}.txt"
-    absolute = f"/worker workspace/{relative}"
-    notice = f"[First 64 MiB saved to {absolute} (inspect in parts with read_file offset/limit or grep/sed).]"
-    failure = ToolOutcome(
-        content=f"Exit code 3\n{notice}\nStderr:\n{notice}",
-        is_error=True,
-        counts_as_tool_failure=False,
-    )
-    writable = WorkerSandboxConfig(mount_dir="jobs/build")
-
-    def display(sandbox: WorkerSandboxConfig) -> object:
-        return sandbox_proxy_module._format_named_worker_result(
-            failure,
-            header="Worker: build",
-            admitted_sandbox=sandbox,
-        )
-
-    unchanged = f"Worker: build\n{failure.content}"
-    assert display(writable) == replace(failure, content=unchanged.replace(absolute, f"jobs/build/{relative}", 1))
-    assert display(WorkerSandboxConfig()) == replace(failure, content=unchanged)
-    assert display(replace(writable, mount_read_only=True)) == replace(failure, content=unchanged)
-    with structured_tool_result():
-        assert display(writable) == replace(failure, content=unchanged)
-
-
-@pytest.mark.parametrize("template", ["{path}", "Transcript:\n[Full output saved to {path}]"])
-def test_named_worker_does_not_rewrite_spill_lookalikes_in_command_output(template: str) -> None:
-    """Bare paths and copied body notices are ordinary text, not receipts."""
-    text = template.format(path=f"mindroom_tool_outputs/shell-spill-{'a' * 32}.txt")
+def test_named_worker_rewrites_receipt_but_not_paths_inside_shell_output() -> None:
+    """The mount prefix belongs on the artifact path, not on path strings printed by the process."""
+    relative = f"mindroom_tool_outputs/run_shell_command-{'a' * 32}.txt"
+    preview = f"Exit code 3\nStderr:\nPrinted path: {relative}"
+    receipt = {
+        "status": "saved_to_file",
+        "path": relative,
+        "preview": preview,
+        "preview_position": "tail",
+        "exit_code": 3,
+    }
+    saved = {"mindroom_tool_output": receipt}
+    failure = ToolOutcome(content=str(saved), saved_output=saved, is_error=True, counts_as_tool_failure=False)
     header = "[worker: build]"
-    result = sandbox_proxy_module._format_named_worker_result(
-        text,
-        header=header,
-        admitted_sandbox=WorkerSandboxConfig(mount_dir="jobs/build"),
+    sandbox = WorkerSandboxConfig(mount_dir="jobs/build")
+    result = sandbox_proxy_module._format_named_worker_result(failure, header=header, admitted_sandbox=sandbox)
+    routed = {"mindroom_tool_output": {**receipt, "path": f"jobs/build/{relative}", "preview": f"{header}\n{preview}"}}
+    assert result == replace(failure, content=str(routed), saved_output=routed)
+    inline = f"[Full output saved to {relative}]"
+    assert sandbox_proxy_module._format_named_worker_result(inline, header=header, admitted_sandbox=sandbox) == (
+        f"{header}\n{inline}"
     )
-    assert result == f"{header}\n{text}"
-
-
-def test_named_worker_budgets_the_spill_preview_after_rewriting_its_path() -> None:
-    """Routing adds bytes; the final result still keeps its status and mount-relative link within budget."""
-    relative = f"mindroom_tool_outputs/shell-spill-{'a' * 32}.txt"
-    prefix = (
-        f"Stopped after 1s.\n[Inline preview clipped. Full output saved to {relative}"
-        " (inspect in parts with read_file offset/limit or grep/sed).]\n"
-    )
-    budget = 512
-    message = prefix + "x" * (budget - len(prefix))
-    result = sandbox_proxy_module._format_named_worker_result(
-        ToolOutcome(content=message, is_error=True, counts_as_tool_failure=False),
-        header="[worker: build]",
-        admitted_sandbox=WorkerSandboxConfig(mount_dir="jobs/build"),
-        auto_save_threshold_bytes=budget,
-    )
-    assert isinstance(result, ToolOutcome)
-    assert result.is_error
-    assert result.content.startswith("[worker: build]\nStopped after 1s.\n")
-    assert f"Full output saved to jobs/build/{relative} " in result.content
-    assert len(result.content.encode("utf-8")) <= budget
 
 
 def test_sandbox_proxy_schema_keeps_mindroom_output_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

@@ -1424,9 +1424,10 @@ async def test_read_only_workspace_backgrounds_with_temp_log(
             _active_output_request.reset(token)
         if read_only == "log-parent":
             assert isinstance(foreground, ToolOutputFileHandled)
-            assert isinstance(foreground.result, str)
-            (saved,) = (workspace / "mindroom_tool_outputs").glob("shell-spill-*.txt")
-            assert f"Full output saved to {saved.relative_to(workspace)}" in foreground.result
+            assert isinstance(foreground.result, dict)
+            receipt = foreground.result["mindroom_tool_output"]
+            assert receipt["status"] == "saved_to_file"
+            saved = workspace / receipt["path"]
             assert saved.read_text(encoding="utf-8") == "x" * output_size + "\n"
             assert not list(log_parent.iterdir())
         else:
@@ -1697,7 +1698,7 @@ async def test_background_log_sweep_filters_generated_names_and_kill_all_trailer
     unrelated.write_text("keep", encoding="utf-8")
     os.utime(unrelated, (now - 25 * 3600, now - 25 * 3600))
     recent_files = []
-    for idx in range(background_log_module._LOG_MAX_FILES + 2):
+    for idx in range(66):
         recent = log_dir / f"{2000 + idx}-{idx:08x}.log"
         recent.write_text("live", encoding="utf-8")
         recent_files.append(recent)
@@ -1935,7 +1936,7 @@ async def test_read_stream_paces_only_capped_bursts_without_active_capture(tmp_p
         with contextlib.closing(ShellOutputSpill(policy, buffer, ShellOutputBuffer())) as spill:
             await drain_text_stream(make_stream(one_burst), buffer, extra_sinks=[spill.append])
             assert pace_calls == 1
-            assert await spill.publish() is not None
+            assert await spill.publish("") is not None
 
         overflow = SpoolStream(max_bytes=10, directory=str(tmp_path))
         await drain_text_stream(make_stream(one_burst), ShellOutputBuffer(max_bytes=8), overflow)

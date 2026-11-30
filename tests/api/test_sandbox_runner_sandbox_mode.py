@@ -635,21 +635,22 @@ def test_writable_mount_dir_autosaves_and_refuses_explicit_output_path(
         worker_key=worker_key,
         base_dir=base_dir,
         args=["awk 'BEGIN { for (i=0; i<10001; i++) print \"z\" }'"],
-        kwargs={"worker": "rw", "mount_dir": mount_dir, "tail": 1},
+        kwargs={"worker": "rw", "mount_dir": mount_dir},
         sandbox=True,
     )[-1]
     assert spilled["ok"] is True
-    inline = spilled["result"]
-    assert isinstance(inline, str)
-    (file,) = (mounted_dir / "mindroom_tool_outputs").glob("shell-spill-*.txt")
-    relative = file.relative_to(mounted_dir).as_posix()
-    assert f"saved to {relative} " in inline
-    assert _format_named_worker_result(
-        inline,
-        header="Worker: rw",
+    receipt = spilled["result"]["mindroom_tool_output"]
+    assert receipt["preview_position"] == "tail"
+    result = _format_named_worker_result(
+        spilled["result"],
+        header="[worker: rw]",
         admitted_sandbox=WorkerSandboxConfig(mount_dir),
-    ) == ("Worker: rw\n" + inline.replace(f"saved to {relative} ", f"saved to {mount_dir}/{relative} ", 1))
-    assert (agent_workspace / mount_dir / relative).read_bytes() == b"z\n" * 10001
+    )
+    assert isinstance(result, dict)
+    routed = result["mindroom_tool_output"]
+    assert routed["path"] == f"{mount_dir}/{receipt['path']}"
+    assert routed["preview"].startswith("[worker: rw]\n")
+    assert (agent_workspace / routed["path"]).read_bytes() == b"z\n" * 10001
 
     for stream_io in (False, True):
         refused = _post_execute(
