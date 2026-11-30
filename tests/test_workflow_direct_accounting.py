@@ -343,6 +343,19 @@ async def test_received_job_does_not_count_an_attempt_twice_when_final_run_carri
     assert entry["tool_errors"] == 1
 
 
+async def test_count_each_tool_execution_when_a_run_reuses_a_call_id(direct: tuple[_Turn, WorkflowStack]) -> None:
+    """A read with a reused ID does not erase the run's earlier write."""
+    _, stack = direct
+    tools = [
+        ToolExecution(tool_call_id="call_1", tool_name="write", read_only=False),
+        ToolExecution(tool_call_id="call_1", tool_name="read", read_only=True),
+    ]
+    run = RunRecord(run_id="parent", tools=tools)
+    runtime = agent_nodes.AgentRuntime(stack.jobs, stack.context.config, stack.context.runtime_paths)
+    entry = await agent_nodes._spent(run, None, None, runtime, "workflow", evidence={run.run_id: tools})
+    assert (entry["tool_calls"], entry["mutating_tool_calls"], entry["tools"]) == (2, 1, 2)
+
+
 async def test_independent_children_can_reuse_a_tool_call_id(direct: tuple[_Turn, WorkflowStack]) -> None:
     """Reused provider IDs must not collapse calls or hide the failure of a different run."""
     _, stack = direct

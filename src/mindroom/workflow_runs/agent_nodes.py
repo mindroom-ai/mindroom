@@ -697,14 +697,6 @@ async def _received_runs(
     return records
 
 
-def _unique_tools(evidence: ChildToolEvidence) -> list[ToolExecution]:
-    """Tool call IDs only identify a call within its original run."""
-    keyed = {
-        (run_id, tool.tool_call_id or idx): tool for run_id, tools in evidence.items() for idx, tool in enumerate(tools)
-    }
-    return list(keyed.values())
-
-
 async def _spent(
     run: RunRecord,
     used: RunMetrics | None,
@@ -717,7 +709,8 @@ async def _spent(
     """Keep content-free evidence separately from the charges already attributed to the child turns."""
     own_tokens = tokens = used.tokens if used is not None else TokenCounts()
     tool_evidence = evidence.copy()
-    own_tools = _unique_tools(tool_evidence)
+    # Evidence is keyed by run; each execution in a run counts even if its provider reused the call ID.
+    own_tools = [tool for tools in tool_evidence.values() for tool in tools]
     children = []
     try:
         children = await _received_runs(run, runtime, {run.run_id}, tool_evidence)
@@ -733,7 +726,7 @@ async def _spent(
     own_views = {child.run_id: child.metrics for child in children if child.metrics is not None}
     for metrics in merge_usage(*prior_views, own_views).values():
         tokens += metrics.tokens
-    tools = _unique_tools(tool_evidence)
+    tools = [tool for tools in tool_evidence.values() for tool in tools]
     return {
         "input_tokens": own_tokens.input_tokens,
         "output_tokens": own_tokens.output_tokens,
