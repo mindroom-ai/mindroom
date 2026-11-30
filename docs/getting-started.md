@@ -35,7 +35,7 @@ Before you start:
 uvx mindroom run
 ```
 
-When no config exists and MindRoom runs in a terminal, it checks for local logins (`claude`, `codex`, `kimi`), provider API keys in your environment, and running local Ollama chat models, then asks a few setup questions:
+When no config exists and MindRoom runs in a terminal, it checks for local logins (`claude`, `codex`, `copilot`, `kimi`), provider API keys and Copilot tokens in your environment, and running local Ollama chat models, then asks a few setup questions:
 
 1. Choose a Matrix server.
    Press Enter for MindRoom Chat (`mindroom.chat`), or select `Custom Matrix server` to connect to your own homeserver by domain or URL (`.well-known` discovery and local pairing are detected automatically, or you can enter a registration token, shared secret, separate provisioning URL, and owner Matrix user ID).
@@ -46,7 +46,7 @@ When no config exists and MindRoom runs in a terminal, it checks for local login
    - For Anthropic, OpenAI, or OpenRouter, paste the API key (input is hidden).
      MindRoom verifies it with a cheap, non-billable check (unless a custom endpoint variable such as `OPENAI_BASE_URL` is set) and lets you retry or press Enter to skip, then connect later through the [dashboard](dashboard.md#connect-your-ai-provider) or by editing `~/.mindroom/.env` and restarting `mindroom run`.
      MindRoom does not ask when the key is already set in your environment.
-   - For `codex` or `claude_code` when the CLI is installed but signed out, MindRoom offers to run `codex login` or `claude auth login` inline.
+   - If the selected CLI is installed but signed out, MindRoom can run `codex login`, `claude auth login`, or `copilot login` inline.
    - For `ollama` when local chat models are already pulled, pick the default model directly from your pulled models.
    - Other presets print their remaining step instead, such as `ollama pull` or the Azure, Bedrock, or Vertex AI settings to add to `~/.mindroom/.env` before restarting.
 
@@ -105,7 +105,7 @@ uvx mindroom run
 ```
 
 The generated `.env` lists the credentials the chosen preset needs; set them before running.
-See [`config init`](cli.md#config-init) for every option and the extra steps for the `codex`, `kimi`, `claude_code`, `ollama`, and `llama.cpp` presets, and [Model Environment Variables](configuration/models.md#environment-variables) for each provider's credentials.
+See [`config init`](cli.md#config-init) for every option and the extra steps for the `codex`, `kimi`, `claude_code`, `github_copilot`, `ollama`, and `llama.cpp` presets, and [Model Environment Variables](configuration/models.md#environment-variables) for each provider's credentials.
 
 <a id="alternative-full-stack-docker-compose"></a>
 

@@ -50,6 +50,7 @@ ProviderPreset = Literal[
     "azure",
     "claude_code",
     "codex",
+    "github_copilot",
     "kimi",
     "llama_cpp",
     "ollama",
@@ -153,6 +154,12 @@ PROVIDER_PRESETS: dict[ProviderPreset, PresetInfo] = {
         "Claude subscription",
         "Claude sign-in through `claude auth login`",
         setup=_login_hints("`claude auth login`"),
+    ),
+    "github_copilot": PresetInfo(
+        "GitHub Copilot",
+        "GitHub Copilot sign-in through `copilot login`",
+        aliases=("copilot", "github-copilot"),
+        setup=_login_hints("`copilot login`"),
     ),
     "kimi": PresetInfo(
         "Kimi Code",
@@ -544,7 +551,7 @@ def _finalize_interactive_choice(
             None,
         )
 
-    if choice in {"codex", "claude_code"}:
+    if choice in {"codex", "claude_code", "github_copilot"}:
         detected = _maybe_run_inline_cli_login(choice, snapshot.get(choice), runtime_paths, io=io)
         claude_cli_path = detected.cli_path if choice == "claude_code" and detected else None
         return (

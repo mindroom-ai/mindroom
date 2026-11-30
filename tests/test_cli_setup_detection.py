@@ -7,6 +7,7 @@ import json
 import stat
 import sys
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock, patch
 
@@ -35,7 +36,6 @@ from tests.conftest import load_config_yaml
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
-    from pathlib import Path
 
 runner = CliRunner()
 
@@ -88,6 +88,12 @@ def _snapshot(*providers: DetectedProvider) -> DetectionSnapshot:
     return DetectionSnapshot(providers={item.preset: item for item in providers})
 
 
+def _write_copilot_config(content: bytes) -> None:
+    path = Path.home() / ".copilot" / "config.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+
+
 class _FakeOllamaClient:
     """Minimal context-manager stand-in for `httpx.Client` in Ollama probe tests."""
 
@@ -130,12 +136,16 @@ def _mock_ollama_client(
 
 
 @pytest.fixture(autouse=True)
-def _isolate_host_env(monkeypatch: pytest.MonkeyPatch) -> None:
+def _isolate_host_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Prevent the developer's shell environment from leaking into setup detection tests."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     for env_key in (
         *constants_module.PROVIDER_ENV_KEYS.values(),
         constants_module.OWNER_MATRIX_USER_ID_ENV,
         "CODEX_HOME",
+        "COPILOT_GITHUB_TOKEN",
+        "COPILOT_CLI_PATH",
+        "COPILOT_HOME",
         "KIMI_CODE_HOME",
         "OLLAMA_HOST",
         "OPENAI_BASE_URL",
@@ -148,6 +158,86 @@ def _isolate_host_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 class TestProviderDetection:
     """Unit and subprocess tests for local provider detection."""
+
+    @pytest.mark.parametrize("name", ["COPILOT_GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN_FILE"])
+    def test_copilot_token(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+        """A direct token or a file relative to config.yaml works without the Copilot CLI."""
+        monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+        (tmp_path / "token.txt").write_text("test-copilot-token\n", encoding="utf-8")
+        rt = _runtime(tmp_path, env={name: "token.txt" if name.endswith("_FILE") else "test-copilot-token"})
+
+        detected = detect_single_provider("github_copilot", rt)
+
+        assert detected == DetectedProvider("github_copilot", True, "COPILOT_GITHUB_TOKEN set")
+        assert setup_wizard._detected_provider_badge(detected) == "✓ COPILOT_GITHUB_TOKEN set"
+
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [("COPILOT_GITHUB_TOKEN", ""), ("COPILOT_GITHUB_TOKEN_FILE", ""), ("COPILOT_GITHUB_TOKEN_FILE", "missing.txt")],
+    )
+    def test_copilot_invalid_token_blocks_host_login(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        name: str,
+        value: str,
+    ) -> None:
+        """An unusable explicit token wins over host login metadata and offers no inline login."""
+        _write_copilot_config(b'{"last_logged_in_user":{"host":"github.com","login":"octocat"}}')
+        bin_dir = tmp_path / "bin"
+        _write_fake_cli(bin_dir, "copilot", "raise AssertionError('unexpected login')")
+        monkeypatch.setenv("PATH", str(bin_dir))
+        rt = _runtime(tmp_path, env={name: value})
+
+        detail = f"{name} is empty or unreadable"
+        detected = detect_single_provider("github_copilot", rt)
+        assert detected == DetectedProvider("github_copilot", False, detail)
+        assert setup_wizard._detected_provider_badge(detected) == f"○ {detail}"
+        confirm = Mock(side_effect=AssertionError("unexpected inline login prompt"))
+        monkeypatch.setattr(config_cli, "confirm", confirm)
+        selection, _ = setup_wizard.resolve_interactive_setup(
+            rt,
+            explicit_preset="github_copilot",
+            interactive=True,
+            io=config_cli._wizard_io(),
+        )
+        assert not selection.ready
+        confirm.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("content", "signed_in"),
+        [
+            (b'{"last_logged_in_user":{"host":"github.com","login":"octocat"}}', True),
+            (b'{"logged_in_users":[{"login":""},{"host":"github.com","login":"octocat"}]}', True),
+            (b'{"last_logged_in_user":{},"logged_in_users":[]}', False),
+            (b'{"last_logged_in_user":{"host":"github.com","login":3},"logged_in_users":["octocat"]}', False),
+            (b'{"last_logged_in_user":', False),
+            (b"[]", False),
+            (b"\xff", False),
+            (None, False),
+        ],
+    )
+    def test_copilot_login_metadata(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        content: bytes | None,
+        signed_in: bool,
+    ) -> None:
+        """Only valid Copilot metadata is a ready host login, even if `gh` is signed in."""
+        bin_dir = tmp_path / "bin"
+        _write_fake_cli(bin_dir, "gh", "import sys; sys.exit(0)")
+        monkeypatch.setenv("PATH", str(bin_dir))
+        if content is not None:
+            _write_copilot_config(content)
+
+        detected = detect_single_provider("github_copilot", _runtime(tmp_path))
+
+        if signed_in:
+            assert detected == DetectedProvider("github_copilot", True, "signed in")
+            assert setup_wizard._detected_provider_badge(detected) == "✓ signed in"
+        else:
+            assert detected is None
 
     def test_codex_detection_variants(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Codex detects valid/refreshable ChatGPT logins, enforces access_token parity, and detects CLI-only."""
@@ -402,7 +492,7 @@ class TestProviderDetection:
             ),
             encoding="utf-8",
         )
-        rt = _runtime(tmp_path, env={"OPENAI_API_KEY": "sk-test"})
+        rt = _runtime(tmp_path, env={"OPENAI_API_KEY": "sk-test", "COPILOT_GITHUB_TOKEN": "test-copilot-token"})
 
         with patch.object(setup_detection, "_probe_ollama", side_effect=RuntimeError("boom")):
             snapshot = detect_available_providers(rt)
@@ -411,12 +501,14 @@ class TestProviderDetection:
         assert [preset for preset, info in snapshot.providers.items() if info.ready] == [
             "claude_code",
             "codex",
+            "github_copilot",
             "openai",
         ]
         summary = snapshot.summary_line()
         assert summary is not None
         assert "Claude (Claude Pro)" in summary
         assert "Codex (signed in)" in summary
+        assert "GitHub Copilot (COPILOT_GITHUB_TOKEN set)" in summary
         assert "OpenAI (OPENAI_API_KEY set)" in summary
 
 
@@ -665,7 +757,43 @@ class TestCombinedClaudeCodexSetup:
 
 
 class TestInlineCliLogin:
-    """Tests for inline `codex login` / `claude auth login` during interactive setup."""
+    """Tests for provider CLI login during interactive setup."""
+
+    def test_copilot_login_scrubs_overrides_and_reprobes(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """The login child uses the host home and never pins the login CLI as the SDK runtime."""
+        bin_dir = tmp_path / "bin"
+        overrides = ("COPILOT_HOME", "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "COPILOT_DISABLE_KEYTAR")
+        for name in overrides:
+            monkeypatch.setenv(name, "override")
+        monkeypatch.setenv("PATH", str(bin_dir))
+        cli = _write_fake_cli(
+            bin_dir,
+            "copilot",
+            "import os, sys\nfrom pathlib import Path\n"
+            "assert sys.argv[1:] == ['login']\n"
+            f"assert not any(name in os.environ for name in {overrides!r})\n"
+            "path = Path.home() / '.copilot' / 'config.json'\n"
+            "path.parent.mkdir(parents=True)\n"
+            'path.write_text(\'{"last_logged_in_user":{"host":"github.com","login":"octocat"}}\')',
+        )
+        rt = _runtime(tmp_path)
+        detected = detect_single_provider("github_copilot", rt)
+        assert detected == DetectedProvider("github_copilot", False, "CLI installed", cli_path=str(cli))
+        assert setup_wizard._detected_provider_badge(detected) == "○ CLI installed · sign in now"
+
+        monkeypatch.setattr(config_cli, "select", lambda _msg, _choices: "mindroom.chat")
+        confirm = Mock(return_value=True)
+        monkeypatch.setattr(config_cli, "confirm", confirm)
+        config_cli.create_first_run_config(rt, provider="copilot", interactive=True)
+
+        confirm.assert_called_once_with("Not signed in yet. Run `copilot login` now?", default=True)
+        assert "Signed in to GitHub Copilot (signed in)." in capsys.readouterr().out
+        assert "extra_kwargs" not in yaml.safe_load(rt.config_path.read_text(encoding="utf-8"))["models"]["default"]
 
     def test_run_inline_cli_login_scrubs_claude_env_and_forwards_only_codex_home(
         self,
@@ -921,14 +1049,22 @@ class TestInteractiveConfigInit:
         """`config init --force` ignores an API key only in the old `.env` so it prompts instead of wiping silently."""
         target = tmp_path / "config.yaml"
         env_path = tmp_path / ".env"
-        env_path.write_text("OPENAI_API_KEY=sk-old-dotenv-key\n", encoding="utf-8")
+        old_env = "OPENAI_API_KEY=sk-old-dotenv-key\nCOPILOT_GITHUB_TOKEN=old-copilot-token\n"
+        env_path.write_text(old_env, encoding="utf-8")
         monkeypatch.setattr(config_cli, "terminal_is_interactive", lambda: True)
         monkeypatch.delenv("MATRIX_HOMESERVER", raising=False)
+        monkeypatch.setenv("PATH", str(tmp_path / "bin"))
         seen_snapshots: list[DetectionSnapshot] = []
+        assert detect_single_provider("github_copilot", _runtime(tmp_path)) == DetectedProvider(
+            "github_copilot",
+            True,
+            "COPILOT_GITHUB_TOKEN set",
+        )
 
         def detect_using_runtime(rt: constants_module.RuntimePaths, **_kwargs: object) -> DetectionSnapshot:
             # Verify the old `.env` key is NOT visible to detection when overwriting `.env`.
             assert rt.env_value("OPENAI_API_KEY") is None
+            assert detect_single_provider("github_copilot", rt) is None
             snap = DetectionSnapshot()
             seen_snapshots.append(snap)
             return snap
@@ -947,6 +1083,7 @@ class TestInteractiveConfigInit:
         assert len(seen_snapshots) == 1
         assert "OPENAI_API_KEY=sk-fresh-key\n" in env_path.read_text(encoding="utf-8")
         assert "sk-old-dotenv-key" not in env_path.read_text(encoding="utf-8")
+        assert "old-copilot-token" not in env_path.read_text(encoding="utf-8")
 
     def test_piped_self_hosted_prompts_without_detection_and_no_input_defaults_openai(
         self,

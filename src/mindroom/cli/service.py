@@ -15,6 +15,7 @@ from rich.console import Console
 from rich.panel import Panel
 
 from mindroom.constants import PROVIDER_ENV_KEYS, resolve_primary_runtime_paths
+from mindroom.providers.github_copilot.settings import COPILOT_GITHUB_TOKEN_ENV
 from mindroom.runtime_env_policy import is_unset_env_value
 
 from .config import (
@@ -229,8 +230,9 @@ def _shell_service_keys(runtime_paths: RuntimePaths) -> dict[str, str]:
 
     A dashboard key that protected terminal runs must also protect the service, which listens on every interface.
     """
+    provider_keys = (*PROVIDER_ENV_KEYS.values(), COPILOT_GITHUB_TOKEN_ENV)
     candidates = [("MINDROOM_API_KEY", "MINDROOM_API_KEY")] + [
-        (env_key, name) for env_key in PROVIDER_ENV_KEYS.values() for name in (env_key, f"{env_key}_FILE")
+        (env_key, name) for env_key in provider_keys for name in (env_key, f"{env_key}_FILE")
     ]
     # `${NAME}` in `.env` expands from this shell's variables here but not in the service, so compare lines as written.
     written_env_values = dotenv_values(runtime_paths.env_path, interpolate=False, encoding="utf-8-sig")

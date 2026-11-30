@@ -26,6 +26,7 @@ from mindroom.model_defaults import (
     OPENROUTER_BASE_URL_DEFAULT,
 )
 from mindroom.providers.claude_code.launcher import SCRUB_NAMES, SCRUB_PREFIXES
+from mindroom.providers.github_copilot.settings import COPILOT_GITHUB_TOKEN_ENV, configured_copilot_token
 from mindroom.providers.key_checks import PROVIDER_KEY_CHECKS, provider_endpoint_variables
 from mindroom.providers.openai.codex_auth import codex_login_status
 from mindroom.providers.openai.kimi_auth import kimi_login_status
@@ -52,7 +53,7 @@ _CLAUDE_AUTH_STATUS_TIMEOUT_SECONDS = 2.5
 _OLLAMA_PROBE_TIMEOUT_SECONDS = 0.5
 _API_KEY_CHECK_TIMEOUT_SECONDS = 5.0
 _API_KEY_PRESETS = frozenset({"openai", "anthropic", "openrouter"})
-_DETECTION_ORDER = ("claude_code", "codex", "kimi", "openai", "anthropic", "openrouter", "ollama")
+_DETECTION_ORDER = ("claude_code", "codex", "github_copilot", "kimi", "openai", "anthropic", "openrouter", "ollama")
 
 _CLAUDE_SUBSCRIPTIONS = {
     "pro": "Claude Pro",
@@ -75,6 +76,7 @@ _CODEX_PLANS = {
 _SUMMARY_LABELS = {
     "claude_code": "Claude",
     "codex": "Codex",
+    "github_copilot": "GitHub Copilot",
     "kimi": "Kimi Code",
     "openai": "OpenAI",
     "anthropic": "Anthropic",
@@ -84,6 +86,7 @@ _SUMMARY_LABELS = {
 _INLINE_LOGIN_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
     "codex": ("codex login", ("login",)),
     "claude_code": ("claude auth login", ("auth", "login")),
+    "github_copilot": ("copilot login", ("login",)),
 }
 _STOCK_PROVIDER_BASE_URLS: dict[str, str] = {
     "anthropic": ANTHROPIC_BASE_URL_DEFAULT,
@@ -235,17 +238,27 @@ def run_inline_cli_login(preset: str, cli_path: str, *, runtime_paths: RuntimePa
         env = _scrubbed_claude_env()
     elif preset == "codex" and runtime_paths is not None and (codex_home := _resolved_codex_home(runtime_paths)):
         env = {**os.environ, "CODEX_HOME": codex_home}
+    elif preset == "github_copilot":
+        # Use the same home and keychain as the SDK runtime, not a shell-specific login or token override.
+        overrides = {"COPILOT_HOME", COPILOT_GITHUB_TOKEN_ENV, "GH_TOKEN", "GITHUB_TOKEN", "COPILOT_DISABLE_KEYTAR"}
+        env = {k: v for k, v in os.environ.items() if k not in overrides}
     try:
         return subprocess.run([cli_path, *spec[1]], env=env, check=False).returncode == 0
     except OSError:
         return False
 
 
-def _probe_preset(preset: str, runtime_paths: RuntimePaths, timeout_seconds: float) -> DetectedProvider | None:
+def _probe_preset(  # noqa: PLR0911 - one return per provider probe
+    preset: str,
+    runtime_paths: RuntimePaths,
+    timeout_seconds: float,
+) -> DetectedProvider | None:
     if preset == "claude_code":
         return _probe_claude_code(timeout_seconds=timeout_seconds)
     if preset == "codex":
         return _probe_codex(runtime_paths)
+    if preset == "github_copilot":
+        return _probe_github_copilot(runtime_paths)
     if preset == "kimi":
         return _probe_kimi(runtime_paths)
     if preset in _API_KEY_PRESETS:
@@ -315,6 +328,38 @@ def _probe_codex(runtime_paths: RuntimePaths) -> DetectedProvider | None:
     if status.signed_in:
         return DetectedProvider("codex", True, _format_codex_plan(status.plan_type), cli_path=cli_path)
     return DetectedProvider("codex", False, "CLI installed", cli_path=cli_path) if cli_path else None
+
+
+def _is_copilot_login_user(user: object) -> bool:
+    return isinstance(user, dict) and all(
+        isinstance(value := user.get(field), str) and value.strip() for field in ("host", "login")
+    )
+
+
+def _copilot_signed_in() -> bool:
+    # Like the SDK runtime, look in the user's home, not COPILOT_HOME. Inspect only login metadata.
+    try:
+        config = json.loads((Path.home() / ".copilot" / "config.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(config, dict):
+        return False
+    users = config.get("logged_in_users")
+    return _is_copilot_login_user(config.get("last_logged_in_user")) or (
+        isinstance(users, list) and any(_is_copilot_login_user(user) for user in users)
+    )
+
+
+def _probe_github_copilot(runtime_paths: RuntimePaths) -> DetectedProvider | None:
+    cli_path = _resolve_cli_path("copilot")
+    token, invalid_source = configured_copilot_token(runtime_paths)
+    if token:
+        return DetectedProvider("github_copilot", True, f"{COPILOT_GITHUB_TOKEN_ENV} set", cli_path=cli_path)
+    if invalid_source:
+        return DetectedProvider("github_copilot", False, f"{invalid_source} is empty or unreadable")
+    if _copilot_signed_in():
+        return DetectedProvider("github_copilot", True, "signed in", cli_path=cli_path)
+    return DetectedProvider("github_copilot", False, "CLI installed", cli_path=cli_path) if cli_path else None
 
 
 def _probe_claude_code(*, timeout_seconds: float) -> DetectedProvider | None:

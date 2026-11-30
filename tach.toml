@@ -7837,6 +7837,7 @@ depends_on = [
     "mindroom.constants",
     "mindroom.credentials.environment",
     "mindroom.providers.claude_code",
+    "mindroom.providers.github_copilot.settings",
     "mindroom.providers.key_checks",
     "mindroom.providers.openai",
     "mindroom.model_defaults",
@@ -7957,6 +7958,7 @@ depends_on = [
     "mindroom.cli.interactive",
     "mindroom.constants",
     "mindroom.matrix.provisioning_env",
+    "mindroom.providers.github_copilot.settings",
     "mindroom.services.manager",
     "mindroom.runtime_env_policy",
 ]
@@ -12447,7 +12449,12 @@ visibility = ["mindroom.providers.github_copilot.adapter"]
 [[modules]]
 path = "mindroom.providers.github_copilot.settings"
 depends_on = ["mindroom.providers.extra_kwargs"]
-visibility = ["mindroom.providers.github_copilot.builder", "mindroom.providers.registry"]
+visibility = [
+    "mindroom.cli.service",
+    "mindroom.cli.setup_detection",
+    "mindroom.providers.github_copilot.builder",
+    "mindroom.providers.registry",
+]
 
 [[modules]]
 path = "mindroom.providers.github_copilot.tool_naming"

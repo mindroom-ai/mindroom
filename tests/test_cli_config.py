@@ -41,8 +41,10 @@ from mindroom.cli.main import (
 )
 from mindroom.cli.main import main as cli_main
 from mindroom.cli.service import _shell_service_keys
+from mindroom.cli.setup_detection import detect_single_provider
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, RouterConfig
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import OWNER_MATRIX_USER_ID_ENV, OWNER_MATRIX_USER_ID_PLACEHOLDER, resolve_runtime_paths
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
@@ -78,6 +80,8 @@ from tests.providers.golden_support import httpx2_transport, streamed_reply
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from click.testing import Result
 
 pytestmark = pytest.mark.usefixtures("wide_cli_consoles")
 
@@ -1262,6 +1266,31 @@ class TestConfigInit:
         assert "mindroom connect --pair-code" not in output
         assert "link to approve" in output
         assert "codex login" in output
+
+    def test_init_github_copilot_and_print_alias(self, tmp_path: Path) -> None:
+        """Copilot starts with the portable `auto` model and documents its login and token options."""
+        target = tmp_path / "config.yaml"
+        args = ["config", "init", "--path", str(target), "--matrix-server", "mindroom.chat", "--provider"]
+        preview = runner.invoke(app, [*args, "copilot", "--print"])
+        assert preview.exit_code == 0, preview.output
+        assert not target.exists()
+        assert not (tmp_path / ".env").exists()
+
+        result = runner.invoke(app, [*args, "github_copilot", "--no-input"])
+        assert result.exit_code == 0, result.output
+        config = yaml.safe_load(target.read_text(encoding="utf-8"))
+        assert yaml.safe_load(preview.output) == config
+        assert config["models"]["default"] == {
+            "provider": "github_copilot",
+            "id": "auto",
+            "display_name": "GitHub Copilot Auto",
+        }
+        validate_config_with_runtime(config, resolve_runtime_paths(config_path=target, process_env={}))
+        env_content = (tmp_path / ".env").read_text(encoding="utf-8")
+        assert "Run `copilot login` as the user that runs MindRoom" in env_content
+        assert "# COPILOT_GITHUB_TOKEN=\n" in env_content
+        assert "mindroom[github_copilot]" in env_content
+        assert "Run `copilot login` before starting MindRoom" in normalize_console_output(result.output)
 
     def test_init_mindroom_chat_kimi_writes_hosted_kimi_defaults(self, tmp_path: Path) -> None:
         """Hosted Kimi config should use Kimi defaults and hosted Matrix settings."""
@@ -3089,6 +3118,8 @@ class TestRunFirstRunSetup:
             monkeypatch.delenv(env_key, raising=False)
             monkeypatch.delenv(f"{env_key}_FILE", raising=False)
         for name in (
+            "COPILOT_GITHUB_TOKEN",
+            "COPILOT_GITHUB_TOKEN_FILE",
             "MINDROOM_API_KEY",
             "MATRIX_HOMESERVER",
             "MATRIX_REGISTRATION_TOKEN",
@@ -3244,6 +3275,37 @@ class TestRunFirstRunSetup:
             "OPENAI_API_KEY=sk-exported",
         ]
         assert env_path.stat().st_mode & 0o777 == 0o600
+        assert started == []
+
+    @pytest.mark.parametrize("name", ["COPILOT_GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN_FILE"])
+    def test_first_run_saves_copilot_auth_for_the_service(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        name: str,
+    ) -> None:
+        """Service handoff persists the token or the file reference, never the referenced contents."""
+        monkeypatch.setattr("mindroom.cli.setup_detection.detect_single_provider", detect_single_provider)
+        config_path = tmp_path / "config.yaml"
+        manager = self._service_manager(monkeypatch)
+        credential = "test-copilot-token"
+        value = credential
+        if name.endswith("_FILE"):
+            value = "copilot-token"
+            (tmp_path / value).write_text(credential, encoding="utf-8")
+
+        raw, _, started = self._invoke_run(config_path, "\n\n", env={name: value}, args=("--provider", "copilot"))
+        result = cast("Result", raw)
+        assert result.exit_code == 0, result.output
+        output = normalize_console_output(result.output)
+        assert "Setup ready" in output
+        assert f"Saved {name} from your shell" in output
+        assert credential not in output
+        env_content = (tmp_path / ".env").read_text(encoding="utf-8")
+        assert f"\n{name}={value}\n" in env_content
+        if name.endswith("_FILE"):
+            assert credential not in env_content
+        manager.install_service.assert_called_once_with()
         assert started == []
 
     @pytest.mark.parametrize(
@@ -3688,7 +3750,8 @@ class TestRunErrorHandling:
         )
         provider_guidance = (
             "mindroom config init --provider "
-            "{anthropic,azure,bedrock_claude,claude_code,codex,kimi,llama.cpp,ollama,openai,openrouter,vertexai_claude}"
+            "{anthropic,azure,bedrock_claude,claude_code,codex,github_copilot,kimi,llama.cpp,ollama,openai,openrouter,"
+            "vertexai_claude}"
         )
         assert provider_guidance in result.output
         assert "mindroom run --provider" in result.output
