@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import random
 import time
+from contextlib import contextmanager
 from contextvars import Context
 from functools import cached_property, partial
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -142,7 +143,7 @@ from .voice.readiness import VoiceReadiness
 from .voice.visible_voice_echo import VisibleVoiceEchoLifecycle
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine
+    from collections.abc import Awaitable, Callable, Coroutine, Iterator
     from contextlib import AbstractAsyncContextManager
     from datetime import datetime
     from pathlib import Path
@@ -419,6 +420,12 @@ class AgentBot:
         """
         await self._conversation_reader.hydrator.repair_room_history(room_id)
         return await self._turn_store.redacted_event_ids(room_id, event_ids)
+
+    async def redacted_history_events_for_room(self, room_id: str, event_ids: tuple[str, ...]) -> dict[str, str | None]:
+        """Repair a room's journal and look up redactions, including sources of legacy summaries."""
+        await self._conversation_reader.hydrator.repair_room_history(room_id)
+        target = MessageTarget.resolve(room_id, None, None, room_mode=True)
+        return await self._turn_store.redacted_history_events(target, event_ids)
 
     def _init_runtime_components(self) -> None:
         """Initialize runtime-only helpers that depend on bound instance methods."""
@@ -1058,6 +1065,44 @@ class AgentBot:
     def active_thread_ids_for_room(self, room_id: str) -> frozenset[str | None]:
         """Return the threads of one room in which this bot holds an active reply."""
         return self._response_runner.lifecycle_coordinator.active_thread_ids_for_room(room_id)
+
+    def is_conversation_busy(self, room_id: str, thread_id: str | None) -> bool:
+        """Return whether a turn, approval or locked operation owns the conversation."""
+        return self._response_runner.lifecycle_coordinator.is_conversation_busy(room_id, thread_id)
+
+    def has_pending_coalesced_messages(self, room_id: str, thread_id: str | None) -> bool:
+        """Return whether resolving or queued ingress could reach the conversation."""
+        return self._coalescing_gate.has_pending_for_conversation(room_id, thread_id)
+
+    @contextmanager
+    def watch_conversation_activity(
+        self,
+        room_id: str,
+        thread_id: str | None,
+        on_active: Callable[[], None],
+    ) -> Iterator[None]:
+        """Watch for new ingress and foreground lifecycle activity in the conversation."""
+        with (
+            self._response_runner.lifecycle_coordinator.watch_conversation_activity(room_id, thread_id, on_active),
+            self._coalescing_gate.watch_conversation_activity(room_id, thread_id, on_active),
+        ):
+            yield
+
+    async def run_idle_commit(
+        self,
+        room_id: str,
+        thread_id: str | None,
+        *,
+        is_still_idle: Callable[[], bool],
+        operation: Callable[[], Awaitable[bool]],
+    ) -> bool:
+        """Try to commit under the conversation lock without waiting for foreground work."""
+        return await self._response_runner.lifecycle_coordinator.run_idle_commit(
+            room_id,
+            thread_id,
+            is_still_idle=is_still_idle,
+            operation=operation,
+        )
 
     async def admit_job_follow_up(
         self,

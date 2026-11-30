@@ -6,6 +6,7 @@ import asyncio
 import enum
 import time
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import islice
@@ -56,7 +57,7 @@ from .policy import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Mapping
+    from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping
 
     from mindroom.turn_store import TurnClaim
     from mindroom.turns.facts import RunIdentity
@@ -267,6 +268,7 @@ class CoalescingGate:
         self._on_intentionally_ignored_sources = on_intentionally_ignored_sources
         self._gates: dict[CoalescingKey, _GateEntry] = {}
         self._root_dispatches: dict[asyncio.Task[None], tuple[CoalescingKey, _GateEntry]] = {}
+        self._activity_watchers: dict[tuple[str, str | None], list[Callable[[], None]]] = {}
         self._lanes = IngressLanes(
             deliver=self._admit_from_lane,
             on_undelivered_source=self._handle_undelivered_lane_source,
@@ -282,6 +284,45 @@ class CoalescingGate:
     def has_pending_source_event(self, source_event_id: str) -> bool:
         """Return whether a lane or coalescing gate still owns one exact source."""
         return self._lanes.has_pending_source_event(source_event_id) or self._gate_owns_source_event(source_event_id)
+
+    def has_pending_for_conversation(self, room_id: str, thread_id: str | None) -> bool:
+        """Return whether ingress or a prepared dispatch could still reach this conversation."""
+        return (
+            self._lanes.has_pending_for_room(room_id)
+            or any(key.room_id == room_id for key, _ in self._root_dispatches.values())
+            or any(
+                key.room_id == room_id
+                and (thread_id is None or key.thread_id == thread_id)
+                and (gate.queue or gate.claimed_admissions)
+                for key, gate in self._gates.items()
+            )
+        )
+
+    @contextmanager
+    def watch_conversation_activity(
+        self,
+        room_id: str,
+        thread_id: str | None,
+        on_active: Callable[[], None],
+    ) -> Iterator[None]:
+        """Notify synchronously about ingress before it can hand off to the response lifecycle."""
+        key = (room_id, thread_id)
+        watchers = self._activity_watchers.setdefault(key, [])
+        watchers.append(on_active)
+        try:
+            if self.has_pending_for_conversation(room_id, thread_id):
+                on_active()
+            yield
+        finally:
+            watchers.remove(on_active)
+            if not watchers:
+                del self._activity_watchers[key]
+
+    def _notify_activity(self, room_id: str, thread_id: str | None = None, *, room_wide: bool = False) -> None:
+        for (room, thread), watchers in tuple(self._activity_watchers.items()):
+            if room == room_id and (room_wide or thread is None or thread == thread_id):
+                for on_active in tuple(watchers):
+                    on_active()
 
     def apply_pending_edit(
         self,
@@ -359,7 +400,10 @@ class CoalescingGate:
             assert drain_context is not None
             drain_context.result.released_reservation_count += 1
             return IngressLanes.closed_slot(lane_key, receipt_time=receipt_time)
-        return self._lanes.enter(lane_key, receipt_time=receipt_time)
+        slot = self._lanes.enter(lane_key, receipt_time=receipt_time)
+        # The slot does not have a resolved conversation yet.
+        self._notify_activity(lane_key.room_id, room_wide=True)
+        return slot
 
     def submit_lane_slot(
         self,
@@ -386,6 +430,7 @@ class CoalescingGate:
             busy_at_submit=self._conversation_is_busy(key),
             submission_id=submission_id,
         )
+        self._notify_activity(key.room_id, key.thread_id)
 
     def release_lane_slot(self, slot: LaneSlot) -> None:
         """Release one lane slot that will not be admitted."""
@@ -928,6 +973,7 @@ class CoalescingGate:
             path=path,
             flush_outcome="scheduled_drain" if path == "zero_debounce" else None,
         )
+        self._notify_activity(key.room_id, key.thread_id)
 
     async def drain_all(
         self,
