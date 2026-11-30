@@ -201,7 +201,7 @@ def _idle_replay_budget(
     if size.tokens < threshold:
         return None
     if not size.cache.is_warm:
-        reason = "cache_cold"
+        reason = "cache_not_warm"
     else:
         model = fork.sizer.model
         before = estimate_prompt_visible_history_tokens(

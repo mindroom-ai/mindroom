@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from math import isfinite
 from typing import TYPE_CHECKING
 
@@ -49,6 +50,19 @@ def _ollama_prompt_cache(keep_alive: object) -> PromptCachePolicy | None:
     return PromptCachePolicy.fixed(seconds) if seconds > 0 and isfinite(seconds) else ELASTIC_PROMPT_CACHE
 
 
+def _openrouter_requests_gemini(model_id: str, extra: Mapping[str, object]) -> bool:
+    """Match the model precedence used for Gemini tool results on the OpenRouter wire."""
+    request_params = extra.get("request_params") or {}
+    if not isinstance(request_params, Mapping):
+        request_params = {}
+    extra_body = request_params.get("extra_body", extra.get("extra_body"))
+    if isinstance(extra_body, Mapping) and "model" in extra_body:
+        effective_model = extra_body["model"]
+    else:
+        effective_model = request_params.get("model", model_id)
+    return isinstance(effective_model, str) and is_openrouter_gemini_model(effective_model)
+
+
 def configured_prompt_cache_policy(model_config: ModelConfig) -> PromptCachePolicy | None:  # noqa: PLR0911
     """Return the same conservative policy used by the runtime provider for this config."""
     route = provider_route(model_config.provider)
@@ -58,7 +72,7 @@ def configured_prompt_cache_policy(model_config: ModelConfig) -> PromptCachePoli
         return _ollama_prompt_cache(params.get("keep_alive", extra.get("keep_alive")))
     if route in {"claude_code", "github_copilot", "synthetic"} or not extra.get("cache_system_prompt", True):
         return None
-    if route == "google" or (route == "openrouter" and is_openrouter_gemini_model(model_config.id)):
+    if route == "google" or (route == "openrouter" and _openrouter_requests_gemini(model_config.id, extra)):
         return GEMINI_IMPLICIT_PROMPT_CACHE
     if route == "openrouter" and model_config.api == "responses":
         # Responses uses provider-managed caching, not OpenRouter's Chat Completions cache controls.

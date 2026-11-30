@@ -202,3 +202,41 @@ _GEMINI_POLICY = PromptCachePolicy(warm_ttl_seconds=96.0, cold_ttl_seconds=1200.
 def test_configured_model_family_cache_policy(config: ModelConfig, expected: PromptCachePolicy) -> None:
     """Gemini gets its own implicit lifetime even through OpenRouter Responses."""
     assert configured_prompt_cache_policy(config) == expected
+
+
+_OPENROUTER_GEMINI = "google/gemini-4-neon"
+
+
+@pytest.mark.parametrize(
+    ("model_id", "extra", "expected"),
+    [
+        (_OPENROUTER_GEMINI, {"extra_body": {"model": "z-ai/glm-5.3"}}, ELASTIC_PROMPT_CACHE),
+        (_OPENROUTER_GEMINI, {"extra_body": {"model": None}}, ELASTIC_PROMPT_CACHE),
+        ("openai/gpt-5", {"extra_body": {"model": _OPENROUTER_GEMINI}}, _GEMINI_POLICY),
+        ("openai/gpt-5", {"request_params": {"model": _OPENROUTER_GEMINI}}, _GEMINI_POLICY),
+        (
+            "openai/gpt-5",
+            {"request_params": {"model": "openai/gpt-5", "extra_body": {"model": _OPENROUTER_GEMINI}}},
+            _GEMINI_POLICY,
+        ),
+        (
+            _OPENROUTER_GEMINI,
+            {"extra_body": {"model": "z-ai/glm-5.3"}, "request_params": {"extra_body": {}}},
+            _GEMINI_POLICY,
+        ),
+        (
+            _OPENROUTER_GEMINI,
+            {"extra_body": {"model": "z-ai/glm-5.3"}, "request_params": {"extra_body": None}},
+            _GEMINI_POLICY,
+        ),
+    ],
+    ids=["body-away", "body-null", "body-to", "params-to", "params-body-wins", "nested-empty", "nested-null"],
+)
+def test_openrouter_gemini_cache_policy_uses_the_requested_model(
+    model_id: str,
+    extra: dict[str, object],
+    expected: PromptCachePolicy,
+) -> None:
+    """Cache bounds follow the model selected by the authored request, not just the configured ID."""
+    config = ModelConfig(provider="openrouter", id=model_id, extra_kwargs=extra)
+    assert configured_prompt_cache_policy(config) == expected

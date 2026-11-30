@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, Mock
 import nio
 import pytest
 from pydantic import ValidationError
-from structlog.contextvars import get_contextvars
+from structlog.contextvars import get_contextvars, merge_contextvars
 from structlog.testing import capture_logs
 
 from mindroom.bot import AgentBot
@@ -452,29 +452,33 @@ async def test_idle_completion_logs_usage_and_attempt_attribution(idle_compactio
     case.note()
     case.now += 204
 
+    scope_fields = {
+        "agent_id": "agent",
+        "session_id": _SESSION,
+        "room_id": _ROOM,
+        "thread_id": _THREAD,
+        "requester_id": _REQUESTER,
+    }
+    correlation_id: str | None = None
+
     async def check_attribution() -> None:
+        nonlocal correlation_id
         correlation_id = require_tool_runtime_context().turn_id
         assert correlation_id is not None
         assert correlation_id.startswith("idle-compact:")
-        expected = {
-            "agent_id": "agent",
-            "session_id": _SESSION,
-            "room_id": _ROOM,
-            "thread_id": _THREAD,
-            "requester_id": _REQUESTER,
-            "correlation_id": correlation_id,
-            "kind": "idle_compaction",
-        }
+        expected = {**scope_fields, "correlation_id": correlation_id, "kind": "idle_compaction"}
         assert current_llm_request_log_context() == expected
         assert expected.items() <= get_contextvars().items()
         case.now += 5  # Report the cache age at the start, not after model latency.
 
     reply = summary_turn("Short summary", usage=usage(input_tokens=2500, output_tokens=15, cache_read_tokens=2400))
     case.model.turns[:] = [[Await(check_attribution), *summary_steps(reply)]]
-    with capture_logs() as logs:
+    with capture_logs(processors=[merge_contextvars]) as logs:
         await case.due()
     (event,) = [log for log in logs if log["event"] == "Idle compaction completed"]
     assert (event["log_level"], event["kind"]) == ("info", "idle")
+    assert scope_fields.items() <= event.items()
+    assert event["correlation_id"] == correlation_id
     assert event["before_tokens"] > event["after_tokens"] > 0
     assert (event["input_tokens"], event["cache_read_tokens"]) == (2500, 2400)
     assert (event["idle_elapsed_s"], event["cache_age_s"]) == (204.0, 204.0)
@@ -537,7 +541,8 @@ async def test_ineligible_snapshot_never_sends(
     skipped = [log for log in logs if log["event"] == "Idle compaction skipped"]
     if reason in {"wrong-prefix", "expires-at-dispatch"}:
         (event,) = skipped
-        assert (event["log_level"], event["kind"], event["reason"]) == ("info", "idle", "cache_cold")
+        assert (event["log_level"], event["kind"]) == ("info", "idle")
+        assert event["reason"] == ("cache_not_warm" if reason == "wrong-prefix" else "cache_cold")
         if reason == "wrong-prefix":
             assert event["request_tokens"] >= event["threshold_tokens"]
             assert event["cache_reason"] == "prefix_mismatch"
@@ -623,7 +628,11 @@ async def test_fork_failure_never_tries_a_cold_model(
         case.model.turns[:] = [summary_steps(answer)]
     case.note()
     case.now += 204
-    await case.due()
+    with capture_logs() as logs:
+        await case.due()
+    if failure in {"oversized", "output-limit"}:
+        (event,) = [log for log in logs if log["event"] == "Idle compaction skipped"]
+        assert (event["log_level"], event["kind"], event["reason"]) == ("warning", "idle", "summary_budget_exceeded")
     assert len(case.model.requests) == 1
     assert not fallback.requests
     assert not case.xml.requests

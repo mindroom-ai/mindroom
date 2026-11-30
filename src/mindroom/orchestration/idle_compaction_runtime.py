@@ -168,7 +168,13 @@ class IdleCompactionService:
             except ConversationChangedError:
                 logger.debug("Idle compaction no longer eligible", entity=key.entity_name)
             except SummaryBudgetExceededError as exc:
-                logger.warning("Idle compaction skipped", entity=key.entity_name, error=str(exc))
+                logger.warning(
+                    "Idle compaction skipped",
+                    kind="idle",
+                    reason="summary_budget_exceeded",
+                    entity=key.entity_name,
+                    error=str(exc),
+                )
             except Exception:
                 logger.warning("Idle compaction failed", entity=key.entity_name, exc_info=True)
             finally:
