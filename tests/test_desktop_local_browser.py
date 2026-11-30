@@ -5,10 +5,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import os
+import re
 import shutil
 import socket
 import stat
 import sys
+import time
 from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,7 +28,7 @@ from mindroom.browser.fetch_guard import (
     continue_or_abort_browser_websocket,
     validate_browser_websocket_url,
 )
-from mindroom.browser.page_snapshot import friendly_playwright_browser_error_message
+from mindroom.browser.page_snapshot import friendly_playwright_browser_error_message, give_chromium_a_short_tmpdir
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser, build_desktop_browser_provider
 from mindroom.desktop.local_browser_runtime import local_browser_runtime_available, resolve_local_cdp_ws_url
@@ -1313,17 +1316,59 @@ async def test_fetch_guard_permissive_mode_blocks_metadata_and_link_local(
     await permissive_cdp.close()
 
 
-async def _wait_for_tcp_port(port: int, *, attempts: int = 80) -> None:
-    for _ in range(attempts):
-        try:
-            _reader, writer = await asyncio.open_connection("127.0.0.1", port)
-        except OSError:
-            await asyncio.sleep(0.1)
-        else:
-            writer.close()
-            await writer.wait_closed()
-            return
-    pytest.fail(f"Chromium CDP endpoint on port {port} did not become ready")
+async def _wait_for_cdp_port(
+    proc: asyncio.subprocess.Process,
+    profile_dir: Path,
+    stderr_path: Path,
+    *,
+    timeout_seconds: float = 30.0,
+) -> int:
+    started = time.monotonic()
+    deadline = started + timeout_seconds
+    active_port_path = profile_dir / "DevToolsActivePort"
+    while (remaining := deadline - time.monotonic()) > 0:
+        stderr = stderr_path.read_text(encoding="utf-8", errors="replace")
+        if proc.returncode is not None:
+            pytest.fail(f"Chromium exited with code {proc.returncode} before CDP became ready\n{stderr[-2000:]}")
+
+        port = 0
+        with suppress(FileNotFoundError, ValueError):
+            lines = active_port_path.read_text(encoding="utf-8").splitlines()
+            if len(lines) >= 2 and lines[1].startswith("/devtools/"):
+                port = int(lines[0])
+        if not 1 <= port <= 65535:
+            match = re.search(r"DevTools listening on ws://127\.0\.0\.1:(\d+)/", stderr)
+            port = int(match[1]) if match else 0
+        if 1 <= port <= 65535:
+            with suppress(OSError, TimeoutError):
+                _reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection("127.0.0.1", port),
+                    timeout=min(1.0, remaining),
+                )
+                writer.close()
+                await writer.wait_closed()
+                return port
+        await asyncio.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+
+    stderr = stderr_path.read_text(encoding="utf-8", errors="replace")
+    elapsed = time.monotonic() - started
+    pytest.fail(
+        f"Chromium CDP endpoint did not become ready after {elapsed:.1f}s (timeout: {timeout_seconds:.1f}s)\n{stderr[-2000:]}",
+    )
+
+
+async def _stop_cdp_chromium(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    with suppress(ProcessLookupError):
+        proc.terminate()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=5)
+    except TimeoutError:
+        if proc.returncode is None:
+            with suppress(ProcessLookupError):
+                proc.kill()
+        await proc.wait()
 
 
 async def _probe_page_websocket(page: Any, ws_url: str) -> object:  # noqa: ANN401
@@ -1433,7 +1478,8 @@ async def test_cdp_bridge_owned_tab_blocks_loopback_websocket_and_private_dns_in
 ) -> None:
     """Real CDP-attached Chromium enforces strict private-network blocks and permissive metadata/link-local blocks."""
     chromium = (
-        shutil.which("chromium")
+        os.environ.get("MINDROOM_TEST_BROWSER_EXECUTABLE")
+        or shutil.which("chromium")
         or shutil.which("chromium-browser")
         or shutil.which("google-chrome")
         or shutil.which("google-chrome-stable")
@@ -1441,9 +1487,13 @@ async def test_cdp_bridge_owned_tab_blocks_loopback_websocket_and_private_dns_in
     if chromium is None:
         pytest.skip("System Chromium binary required for real CDP WebSocket integration test")
 
+    cdp_profile = tmp_path / "real-cdp-profile"
+    cdp_profile.mkdir()
+    cdp_stderr_path = tmp_path / "chromium-stderr.log"
+    launch_kwargs: dict[str, Any] = {}
+    give_chromium_a_short_tmpdir(launch_kwargs)
+
     server_hits: list[bytes] = []
-    tcp_server = await asyncio.start_server(_make_loopback_http_ws_handler(server_hits), "127.0.0.1", 0)
-    local_port = tcp_server.sockets[0].getsockname()[1]
     dns_queries = _patch_fake_dns(
         monkeypatch,
         {
@@ -1452,42 +1502,48 @@ async def test_cdp_bridge_owned_tab_blocks_loopback_websocket_and_private_dns_in
         },
     )
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        probe.bind(("127.0.0.1", 0))
-        cdp_port = probe.getsockname()[1]
-
-    cdp_profile = tmp_path / "real-cdp-profile"
-    cdp_profile.mkdir()
-    proc = await asyncio.create_subprocess_exec(
-        chromium,
-        "--headless=new",
-        "--no-sandbox",
-        "--disable-gpu",
-        f"--remote-debugging-port={cdp_port}",
-        f"--user-data-dir={cdp_profile}",
-        "about:blank",
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
-    strict_provider = LocalPlaywrightDesktopBrowser(
-        mode="cdp",
-        output_dir=tmp_path / "cdp-real-out",
-        cdp_url=f"http://127.0.0.1:{cdp_port}",
-        allow_private_networks=False,
-    )
-    permissive_provider = LocalPlaywrightDesktopBrowser(
-        mode="cdp",
-        output_dir=tmp_path / "cdp-real-permissive-out",
-        cdp_url=f"http://127.0.0.1:{cdp_port}",
-        allow_private_networks=True,
-    )
+    proc = None
+    strict_provider = permissive_provider = None
     expected_close = {
         "event": "close",
         "code": 1008,
         "reason": "Destination blocked",
     }
+    tcp_server = await asyncio.start_server(_make_loopback_http_ws_handler(server_hits), "127.0.0.1", 0)
     try:
-        await _wait_for_tcp_port(cdp_port)
+        local_port = tcp_server.sockets[0].getsockname()[1]
+        with cdp_stderr_path.open("wb") as stderr_file:
+            proc = await asyncio.create_subprocess_exec(
+                chromium,
+                "--remote-debugging-port=0",
+                "--headless=new",
+                "--no-sandbox",
+                "--disable-gpu",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-background-networking",
+                "--disable-extensions",
+                "--disable-sync",
+                "--disable-dev-shm-usage",
+                f"--user-data-dir={cdp_profile}",
+                "about:blank",
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=stderr_file,
+                env=launch_kwargs.get("env"),
+            )
+        cdp_port = await _wait_for_cdp_port(proc, cdp_profile, cdp_stderr_path)
+        strict_provider = LocalPlaywrightDesktopBrowser(
+            mode="cdp",
+            output_dir=tmp_path / "cdp-real-out",
+            cdp_url=f"http://127.0.0.1:{cdp_port}",
+            allow_private_networks=False,
+        )
+        permissive_provider = LocalPlaywrightDesktopBrowser(
+            mode="cdp",
+            output_dir=tmp_path / "cdp-real-permissive-out",
+            cdp_url=f"http://127.0.0.1:{cdp_port}",
+            allow_private_networks=True,
+        )
 
         # 1. Strict mode blocks loopback WS, private-DNS WS, and private-DNS HTTP with zero loopback hits.
         strict_page = await _open_guarded_cdp_page(strict_provider, "<html><body>guarded-cdp-tab</body></html>")
@@ -1520,16 +1576,15 @@ async def test_cdp_bridge_owned_tab_blocks_loopback_websocket_and_private_dns_in
         )
         assert dns_queries.count("metadata-cdp.example.test") == 2
     finally:
-        await strict_provider.close()
-        await permissive_provider.close()
-        proc.terminate()
         try:
-            await asyncio.wait_for(proc.wait(), timeout=5)
-        except TimeoutError:
-            proc.kill()
-            await proc.wait()
-        tcp_server.close()
-        await tcp_server.wait_closed()
+            for provider in (strict_provider, permissive_provider):
+                if provider is not None:
+                    await provider.close()
+        finally:
+            tcp_server.close()
+            if proc is not None:
+                await _stop_cdp_chromium(proc)
+            await tcp_server.wait_closed()
 
 
 @pytest.mark.asyncio
