@@ -13,6 +13,7 @@ from mindroom.attachments.storage import parse_attachment_ids_from_event_source
 from mindroom.authorization import ReplyMembershipPendingError, addressable_responder_names, is_requester_joined_to_room
 from mindroom.background_tasks import create_background_task
 from mindroom.bot_runtime_view import RunPhase
+from mindroom.commands.parsing import CommandType, room_model_lock_operation
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
     ORIGINAL_SENDER_KEY,
@@ -58,7 +59,13 @@ from mindroom.response_payload_preparation import (
     ResponsePayloadPreparation,
 )
 from mindroom.response_sources import ResponseSources
-from mindroom.room_model_policy import active_lock_policy, resolve_room_model_policy, room_model_policy_scope
+from mindroom.room_model_policy import (
+    active_lock_policy,
+    intersect_policies,
+    resolve_room_model_policy,
+    room_model_policy_scope,
+    room_model_selection_denial,
+)
 from mindroom.router.relay import execute_router_relay
 from mindroom.teams.formation import TeamIntent, select_ad_hoc_team_mode
 from mindroom.teams.spec import TeamMode
@@ -177,26 +184,24 @@ def _apply_root_thread_model(
     turn: PreparedTurn,
     thread_id: str | None,
     thread_history: Sequence[ResolvedVisibleMessage],
-) -> None:
-    """Seed the opening pick before inheriting any remaining fork models."""
+) -> str | None:
+    """Seed an allowed opening pick before inheriting fork models, or return its visible policy denial."""
     choice = turn.thread_model_choice
     if choice is None:
-        return
+        return None
     config, paths = deps.runtime.config, deps.runtime_paths
     entity = entity_identity_registry(config, paths).current_entity_name_for_user_id(choice.runtime_user_id)
     if entity is None:
-        return  # The pick is for another runtime.
+        return None  # The pick is for another runtime.
     client = deps.runtime.orchestrator.running_entity_client(entity)
     reason = None
     if client is None or (client.user_id, client.device_id) != (choice.runtime_user_id, choice.runtime_device_id):
         reason = "other_runtime_device"
     elif turn.command is not None or turn.facts.sender_is_managed or turn.facts.acts_for_requester:
         reason = "not_direct_opening_prompt"
-    elif choice.model not in config.models:
-        reason = "unknown_model"
     if reason is not None or thread_id is None or thread_id not in turn.handled_turn.source_event_ids:
         deps.logger.info("Ignoring root thread model choice", thread_id=thread_id, reason=reason or "not_opening_turn")
-        return
+        return None
     # Use the same sender rule as `!model`, including reply-authorized bridge accounts.
     names = addressable_responder_names(
         turn.facts.run_requester_id,
@@ -207,7 +212,13 @@ def _apply_root_thread_model(
     )
     if not names:
         deps.logger.info("Ignoring root thread model choice", thread_id=thread_id, reason="no_addressable_responder")
-        return
+        return None
+    policy = intersect_policies(active_lock_policy(), resolve_room_model_policy(config, paths, turn.room.room_id))
+    denial = room_model_selection_denial(policy, choice.model)
+    if denial is not None or choice.model not in config.models:
+        if denial is None:
+            deps.logger.info("Ignoring root thread model choice", thread_id=thread_id, reason="unknown_model")
+        return denial
     root = (turn.handled_turn.source_event_metadata or {}).get(thread_id)
     timestamp_ms = turn.event.server_timestamp if turn.event.event_id == thread_id else None
     apply_root_thread_model(
@@ -218,6 +229,7 @@ def _apply_root_thread_model(
         entity_names=names,
         parent_thread_id=_same_room_fork_parent_thread_id(thread_history, thread_id, room_id=turn.room.room_id),
     )
+    return None
 
 
 def _inherit_fork_thread_models(
@@ -309,16 +321,18 @@ def _attachment_parts(prepared: _PreparedTextDispatch) -> tuple[list[str], list[
     return message_attachment_ids, trusted_attachment_ids, extra_content
 
 
-def _respect_room_model_lock(plan: DispatchPlan) -> DispatchPlan:
+def _respect_room_model_lock(plan: DispatchPlan, opening_model_rejection: str | None) -> DispatchPlan:
     """Refuse inference after commands and only for a turn this bot would handle."""
-    policy = active_lock_policy()
-    if plan.kind == "ignore" or policy is None or not policy.is_fail_closed:
+    if plan.kind == "ignore":
         return plan
-    reason = policy.fail_closed_reason or "No models are permitted"
-    return DispatchPlan(
-        kind="respond",
-        response_action=ResponseAction(kind="reject", rejection_message=f"Room model lock: {reason}."),
-    )
+    policy = active_lock_policy()
+    if opening_model_rejection is not None:
+        message = opening_model_rejection
+    elif policy is not None and policy.is_fail_closed:
+        message = f"Room model lock: {policy.fail_closed_reason or 'No models are permitted'}."
+    else:
+        return plan
+    return DispatchPlan(kind="respond", response_action=ResponseAction(kind="reject", rejection_message=message))
 
 
 def _release_notices(notices: Sequence[QueuedHumanNoticeReservation]) -> None:
@@ -506,7 +520,7 @@ class TurnDispatcher:
                 )
                 if dispatch_timing is not None:
                     dispatch_timing.mark("dispatch_plan_ready")
-                plan = _respect_room_model_lock(plan)
+                plan = _respect_room_model_lock(plan, prepared.dispatch.opening_model_rejection)
                 # Only a turn this agent or its team answers; a routed one gets its title from its responder.
                 if plan.response_action is not None and plan.response_action.kind in {"individual", "team"}:
                     self._queue_prompt_summary(prepared)
@@ -1146,11 +1160,18 @@ class TurnDispatcher:
             extract_context_start,
             path=context_path,
         )
+        opening_model_rejection = None
         try:
-            _apply_root_thread_model(self.deps, turn, target.resolved_thread_id, context.thread_history)
+            opening_model_rejection = _apply_root_thread_model(
+                self.deps,
+                turn,
+                target.resolved_thread_id,
+                context.thread_history,
+            )
         except OSError:
             self.deps.logger.warning("Opening model storage failed", thread_id=target.resolved_thread_id, exc_info=True)
-        _inherit_fork_thread_models(self.deps, turn, target.resolved_thread_id, context.thread_history)
+        if opening_model_rejection is None:
+            _inherit_fork_thread_models(self.deps, turn, target.resolved_thread_id, context.thread_history)
         envelope_start = time.monotonic()
         envelope = self.deps.resolver.build_envelope(
             event=event,
@@ -1165,11 +1186,22 @@ class TurnDispatcher:
             envelope_start,
             source_kind=envelope.source_kind,
         )
-        if await self._message_received_hook_settles_turn(
-            room=room,
-            envelope=envelope,
-            handled_turn=handled_turn,
-            routed=bool(facts.routed_event_ids),
+        # Room lock controls must work even when prompt hooks cannot run or would suppress the event.
+        lock_control = (
+            turn.command is not None
+            and turn.command.type is CommandType.ROOM_MODEL
+            and room_model_lock_operation(turn.command.args.get("args_text", ""), self.deps.runtime.config.models)
+            is not None
+        )
+        if (
+            not lock_control
+            and opening_model_rejection is None
+            and await self._message_received_hook_settles_turn(
+                room=room,
+                envelope=envelope,
+                handled_turn=handled_turn,
+                routed=bool(facts.routed_event_ids),
+            )
         ):
             return None
 
@@ -1206,6 +1238,7 @@ class TurnDispatcher:
             source_thread_id=EventInfo.from_event(event.source).thread_id,
             scheduled_history_budget=_scheduled_history_budget_for_dispatch(event, origin.intent),
             scheduled_model=_scheduled_model_for_dispatch(event, origin.intent),
+            opening_model_rejection=opening_model_rejection,
         )
 
     async def _execute_response_action(

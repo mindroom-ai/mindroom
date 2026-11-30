@@ -35,6 +35,7 @@ from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
 from mindroom.providers.openai.responses_wire import _tool_dicts
+from mindroom.room_model_policy import RoomModelPolicy, room_model_policy_scope
 from mindroom.thread_models import (
     _get_thread_model_override,
     _store_path,
@@ -1678,6 +1679,35 @@ async def test_thread_model_tool_can_switch_after_current_tool_call(tmp_path: Pa
     assert payload["when"] == "after-toolcall"
     assert payload["note"] == "The current response will continue with the new model after this tool call."
     assert _stored_model(context.runtime_paths, THREAD_ID) == "large"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["next-turn", "after-toolcall"])
+@pytest.mark.parametrize("deny_with", ["active-origin-lock", "live-room-lock", "fail-closed"])
+async def test_thread_model_tool_denies_before_writing(tmp_path: Path, when: str, deny_with: str) -> None:
+    """Neither timing may persist a denied model, even when the restriction arrived during the run."""
+    context = _make_tool_context(tmp_path)
+    set_thread_model_override(
+        context.runtime_paths,
+        thread_id=THREAD_ID,
+        model_name="default",
+        entity_names=("test_agent",),
+        config=context.config,
+    )
+    policy = None
+    if deny_with == "live-room-lock":
+        context.config.room_allowed_models[ROOM_ID] = ["default"]
+    elif deny_with == "fail-closed":
+        policy = RoomModelPolicy(ROOM_ID, (), "Model lock unverified")
+    else:
+        policy = RoomModelPolicy("!origin:localhost", ("default",))
+
+    with room_model_policy_scope(policy), tool_runtime_context(context):
+        result = await ThreadModelTools().thread_model("switch", "large", when=when)
+
+    assert isinstance(result, str)
+    assert json.loads(result)["status"] == "error"
+    assert _stored_model(context.runtime_paths, THREAD_ID) == "default"
 
 
 @pytest.mark.asyncio

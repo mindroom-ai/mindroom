@@ -29,7 +29,7 @@
 2. **Unlocking a locked room must not backfill private history:** `memory.auto_flush` and `knowledge_graph` scan stored runs, not just live events; advancing the watermark past confirmed-locked turns prevents later unlocking from flushing private history into shared memory (pinned in Task 4 tests).
 3. **Detached `Context()` tasks dropping the lock:** `bot.py`, `response_lifecycle.py`, and `scheduling/runtime.py` spawn tasks with empty `Context()`; enabling strict `require_scoped_outbound_ai` in tests catches any forgotten re-entry (pinned in Task 2 & Task 5 canary tests).
 4. **`matrix_voice_message` silent OpenRouter fallback:** when `allow_in_locked_rooms=True` is set on `matrix_voice_message` without an explicit base URL (or if `TTS_URL` disappears), it must refuse rather than silently routing to OpenRouter (pinned in Task 3 tests).
-5. **Non-admin host redaction & fail-closed repair:** `io.mindroom.models.response` must not leak internal URLs (like `http://192.168.1.5:10301`) to non-admins, and `!room_model status` / `!room_model unlock` / `!room_model lock ...` must still work without inference when a room is fail-closed (pinned in Task 5 tests).
+5. **Non-admin host redaction & fail-closed repair:** `io.mindroom.models.response` must not leak internal URLs (like `http://127.0.0.1:10301`) to non-admins, and `!room_model status` / `!room_model unlock` / `!room_model lock ...` must still work without inference when a room is fail-closed (pinned in Task 5 tests).
 
 ---
 

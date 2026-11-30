@@ -8,6 +8,7 @@ from mindroom.authorization import addressable_responder_names
 from mindroom.config.models import unsupported_level_message
 from mindroom.model_selection import ModelSelectionRequest, model_selection_result, parse_model_selection
 from mindroom.model_selection_scope import ModelPickerScope, validate_model_picker_scope
+from mindroom.room_model_policy import resolve_room_model_policy, room_model_selection_denial
 from mindroom.thread_models import (
     THREAD_MODEL_STORAGE_ERROR,
     clear_thread_model_override,
@@ -47,6 +48,10 @@ def _apply_model_selection(
         if request.operation == "reset":
             text, removed = _clear_thread_model(config, runtime_paths, thread_id, entity_names)
             return text, None, removed
+        assert request.model is not None
+        policy = resolve_room_model_policy(config, runtime_paths, room_id)
+        if denial := room_model_selection_denial(policy, request.model):
+            return f"❌ {denial}", denial, False
         if request.model not in config.models:
             reason = unsupported_level_message(config.models, request.model) or f"Unknown model `{request.model}`"
             error = f"{reason}. Refresh the model picker."
@@ -221,6 +226,9 @@ def handle_model_command(
     if thread_id is None:
         return _THREAD_REQUIRED_MESSAGE, None
     if not named_model and requested.lower() not in _RESET_ARGUMENTS:
+        policy = resolve_room_model_policy(config, runtime_paths, room_id)
+        if denial := room_model_selection_denial(policy, requested):
+            return f"❌ {denial}", None
         reason = unsupported_level_message(config.models, requested) or f"Unknown model `{requested}`"
         return f"❌ {reason}. Available models:\n{available_models_text(config)}", None
     request = ModelSelectionRequest(

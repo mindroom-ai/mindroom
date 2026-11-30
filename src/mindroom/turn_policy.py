@@ -99,6 +99,7 @@ class PreparedDispatch:
     source_thread_id: str | None = None
     scheduled_history_budget: ScheduledHistoryBudget | None = None
     scheduled_model: str | None = None
+    opening_model_rejection: str | None = None
 
     def __post_init__(self) -> None:
         """Require the prepared envelope and dispatch target to describe the same delivery."""

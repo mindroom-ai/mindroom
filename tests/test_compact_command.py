@@ -67,7 +67,11 @@ from mindroom.session_storage.usage_reader import stored_usage
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from tests import response_runner_helpers
 from tests.access_schema_support import refresh_memberships
-from tests.authorization_helpers import isolated_membership_index, make_test_command_handler_context
+from tests.authorization_helpers import (
+    isolated_membership_index,
+    make_test_command_handler_context,
+    serve_unlocked_room_model_state,
+)
 from tests.bot_helpers import make_test_agent_bot
 from tests.conftest import (
     TEST_PASSWORD,
@@ -516,6 +520,7 @@ def _live_bot(runtime: ReadyRuntime, name: str) -> AgentBot:
     )
     bot = make_test_agent_bot(user, rooms=[ROOM], orchestrator=runtime)
     bot.client = make_matrix_client_mock(user_id=user.user_id)
+    serve_unlocked_room_model_state(bot.client, ROOM)
     event_ids = count()
     bot.client.room_send = AsyncMock(side_effect=lambda **_: nio.RoomSendResponse(f"${name}-{next(event_ids)}", ROOM))
     bot.running = True

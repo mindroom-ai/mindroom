@@ -5,10 +5,13 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.constants import VOICE_PREFIX
 from mindroom.logging_config import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Container
 
 logger = get_logger(__name__)
 
@@ -61,8 +64,8 @@ _COMMAND_DOCS = {
     CommandType.DESKTOP: ("/desktop [setup|status|confirm|rotate|disconnect]", "Manage your Desktop target"),
     CommandType.MODEL: ("/model [name|name@level|list|reset]", "Show or switch the model used in the current thread"),
     CommandType.ROOM_MODEL: (
-        "/room_model [name|name@level|list|reset]",
-        "Show the room model default or switch it (set/reset require a room admin)",
+        "/room_model [status|name|name@level|reset|lock [model ...]|unlock]",
+        "Show the room model default and lock (changes require a room admin)",
     ),
     CommandType.THREAD_MODE: (
         "/thread_mode [room|thread|reset|show]",
@@ -155,6 +158,21 @@ class Command:
     type: CommandType
     args: dict[str, Any]
     raw_text: str
+
+
+def room_model_lock_operation(
+    args_text: str,
+    model_names: Container[str],
+) -> Literal["inspect", "lock", "unlock"] | None:
+    """Identify the deterministic room lock commands, not the room default model setters."""
+    requested = args_text.strip()
+    lower = requested.lower()
+    verb = lower.split(maxsplit=1)[0] if lower else ""
+    if verb in ("lock", "unlock"):
+        return verb
+    if lower == "status" or (lower in {"", "list", "show"} and requested not in model_names):
+        return "inspect"
+    return None
 
 
 def _without_leading_mentions(text: str, names: tuple[str, ...]) -> str:
@@ -428,10 +446,13 @@ How it works:
     if topic in {"room_model", "room-model", "roommodel"}:
         return """**Room Model Command**
 
-Usage: `/room_model [name|name@level|list|reset]` - Show or switch the default model used in the current room
+Usage: `/room_model [status|name|name@level|reset|lock [model ...]|unlock]`
 
 **Examples:**
-- `/room_model` or `/room_model list` - Show the current room override and available models
+- `/room_model` or `/room_model status` - Show the room default, model lock, and service permissions
+- `/room_model lock` - Lock to the current default's base model alias
+- `/room_model lock local local-fast` - Allow only these configured base aliases, within any YAML ceiling
+- `/room_model unlock` - Clear the Matrix model lock; a `room_allowed_models` ceiling remains in effect
 - `/room_model opus` - Make `opus` the default for every agent, team, and the router in this room
 - `/room_model sol@high` - Make `sol` at its `high` reasoning level the room default
 - `/room_model reset` - Remove the override so the room default returns to configured room or entity models
@@ -439,9 +460,10 @@ Usage: `/room_model [name|name@level|list|reset]` - Show or switch the default m
 How it works:
 - The override is the room's `model` setting, which a client's room settings can change too
 - It applies from the next model run and survives restarts without changing config.yaml
-- Thread overrides take precedence over this room default
+- Thread overrides take precedence over this room default within the model lock
 - The override takes precedence over `room_models` in config.yaml
-- Only Matrix room admins can set or reset the override with this command"""
+- Only Matrix room admins can change the default or the lock
+- A model lock restricts inference, not external tools' network access"""
 
     if topic in {"encrypt", "e2ee", "encryption"}:
         return """**Encryption Commands**

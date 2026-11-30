@@ -2007,6 +2007,7 @@ depends_on = []
 visibility = [
     "mindroom.credentials.environment",
     "mindroom.credentials.manager",
+    "mindroom.room_model_lock_status",
 ]
 
 [[interfaces]]
@@ -4500,6 +4501,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.thread_model"
 depends_on = [
+    "mindroom.room_model_policy",
     "mindroom.config.models",
     "mindroom.custom_tools.tool_payloads",
     "mindroom.thread_models",
@@ -6676,6 +6678,7 @@ visibility = [
     "mindroom.bot_room_lifecycle",
     "mindroom.commands.encryption_commands",
     "mindroom.commands.room_model_commands",
+    "mindroom.model_catalog_receiver",
     "mindroom.commands.thread_mode_commands",
     "mindroom.commands.reply_mode_commands",
     "mindroom.hooks.matrix_admin",
@@ -7260,7 +7263,6 @@ visibility = [
     "mindroom.api.thread_exports",
     "mindroom.thread_export",
     "mindroom.thread_export.execution",
-    "mindroom.thread_export.policy",
     "mindroom.thread_export.selection",
     "mindroom.thread_export.service",
     "mindroom.thread_export.workspace_sync",
@@ -7449,6 +7451,20 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.room_model_lock_status"
+depends_on = [
+    "mindroom.config.judgment",
+    "mindroom.config.resolution",
+    "mindroom.credentials.service_names",
+    "mindroom.entity_resolution",
+    "mindroom.room_model_policy",
+    "mindroom.tool_system.agent_tools",
+    "mindroom.tool_system.declarations",
+    "mindroom.tool_system.plugins",
+]
+visibility = ["mindroom.commands.room_model_commands", "mindroom.model_catalog_receiver"]
+
+[[modules]]
 path = "mindroom.room_model_policy"
 depends_on = [
     "mindroom.config.judgment",
@@ -7461,6 +7477,8 @@ depends_on = [
 [[interfaces]]
 from = ["mindroom.room_model_policy"]
 expose = [
+    "configured_room_model_ceiling",
+    "room_model_selection_denial",
     "RoomLockState",
     "may_read_room_under_policy",
     "may_send_to_room_under_policy",
@@ -8270,6 +8288,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.commands.model_commands"
 depends_on = [
+    "mindroom.room_model_policy",
     "mindroom.config.models",
     "mindroom.model_selection_scope",
     "mindroom.model_selection",
@@ -8280,6 +8299,10 @@ depends_on = [
 [[modules]]
 path = "mindroom.commands.room_model_commands"
 depends_on = [
+    "mindroom.commands.parsing",
+    "mindroom.entity_resolution",
+    "mindroom.room_model_lock_status",
+    "mindroom.room_model_policy",
     "mindroom.commands.model_commands",
     "mindroom.config.models",
     "mindroom.matrix.client_room_admin",
@@ -9740,6 +9763,7 @@ visibility = ["mindroom.bot"]
 [[modules]]
 path = "mindroom.turns.dispatch"
 depends_on = [
+    "mindroom.commands.parsing",
     "mindroom.teams.spec",
     "mindroom.bot_runtime_view",
     "mindroom.constants",
@@ -13252,11 +13276,15 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.model_catalog"
-depends_on = ["mindroom.matrix.identity", "mindroom.logging_config"]
+depends_on = ["mindroom.matrix.identity", "mindroom.logging_config", "mindroom.providers.names"]
 
 [[modules]]
 path = "mindroom.model_catalog_receiver"
 depends_on = [
+    "mindroom.matrix.client_room_admin",
+    "mindroom.room_model_lock_status",
+    "mindroom.room_model_policy",
+    "mindroom.room_settings",
     "mindroom.config.models",
     "mindroom.matrix.olm_to_device",
     "mindroom.model_catalog",

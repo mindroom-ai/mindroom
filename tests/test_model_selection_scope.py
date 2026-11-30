@@ -59,6 +59,7 @@ def picker_client(config: Config, paths: RuntimePaths, *members: str, account: s
     client.joined_members.return_value = joined_response(router, *members)
     client.room_get_event.return_value = nio.RoomGetEventResponse.from_dict(root_event().source)
     client.room_messages.return_value = nio.RoomMessagesResponse(room_id=ROOM, chunk=[], start="", end=None)
+    client.room_get_state_event.return_value = nio.RoomGetStateEventError("Absent", "M_NOT_FOUND", room_id=ROOM)
     return client
 
 

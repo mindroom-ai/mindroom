@@ -16,12 +16,16 @@ import nio
 
 from mindroom.logging_config import get_logger
 from mindroom.matrix.identity import valid_matrix_server_name
+from mindroom.providers.names import provider_route
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from mindroom.config.main import Config
+    from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
 
-__all__ = ["ModelCatalog", "ModelCatalogEntry"]
+__all__ = ["ModelCatalog", "ModelCatalogEntry", "catalog_revision", "configured_model_hosts"]
 
 _MAX_ICON_BYTES = 1024 * 1024
 _MAX_CACHE_ENTRIES = 256
@@ -37,8 +41,49 @@ class ModelCatalogEntry(TypedDict):
     provider: str
     id: str
     icon_url: NotRequired[str]
+    host: NotRequired[str]
     reasoning_levels: NotRequired[list[str]]
     reasoning_default: NotRequired[str]
+
+
+def _model_host(model: ModelConfig) -> str | None:
+    settings = model.extra_kwargs or {}
+    client_params = settings.get("client_params")
+    params = client_params if isinstance(client_params, dict) else {}
+    route = provider_route(model.provider)
+    # Be conservative: describe only known adapter settings, never defaults or secret-backed endpoints.
+    if route == "ollama":
+        endpoint = params.get("host") or model.host
+    elif route in {"openai", "azure", "llama_cpp"}:
+        # These Chat and Responses adapters consume the base_url options, not ModelConfig.host.
+        endpoint = params.get("base_url") or settings.get("base_url")
+        if route == "azure":
+            endpoint = params.get("azure_endpoint") or settings.get("azure_endpoint") or endpoint
+    else:
+        return None
+    if not isinstance(endpoint, str) or not (endpoint := endpoint.strip()):
+        return None
+    try:
+        uri = urlsplit(endpoint if "://" in endpoint else f"//{endpoint}")
+        if uri.scheme not in {"", "http", "https"} or not uri.hostname:
+            return None
+        host = f"[{uri.hostname}]" if ":" in uri.hostname else uri.hostname
+        port = uri.port
+    except ValueError:
+        return None
+    authority = host if port is None else f"{host}:{port}"
+    return authority if valid_matrix_server_name(authority) else None
+
+
+def configured_model_hosts(config: Config) -> dict[str, str]:
+    """Return only configured hostnames and optional ports; never include credentials or request paths."""
+    return {key: host for key, model in config.models.items() if (host := _model_host(model)) is not None}
+
+
+def catalog_revision(entries: Sequence[ModelCatalogEntry]) -> str:
+    """Hash exactly the model entries visible to this requester, as in the original catalog."""
+    serialized = json.dumps(entries, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(serialized).hexdigest()
 
 
 def _matrix_uri(value: str) -> bool:
@@ -153,5 +198,4 @@ class ModelCatalog:
                 entry["reasoning_levels"] = list(model.reasoning.levels)
                 entry["reasoning_default"] = model.reasoning.default
             entries.append(entry)
-        serialized = json.dumps(entries, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        return entries, hashlib.sha256(serialized).hexdigest()
+        return entries, catalog_revision(entries)

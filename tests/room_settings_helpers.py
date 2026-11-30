@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import nio
 
@@ -30,6 +30,7 @@ class RoomStateHomeserver:
         """Return a client in every room, whose state reads and writes reach this homeserver."""
         client = AsyncMock()
         client.rooms.__contains__.return_value = True
+        client.rooms.get = MagicMock(return_value=None)
 
         async def read(room_id: str, event_type: str, state_key: str = "") -> object:
             content = self.events.get((event_type, state_key))

@@ -28,6 +28,7 @@ class ModelPickerScope:
 
     agent_user_ids: tuple[str, ...]
     entity_user_ids: tuple[tuple[str, str], ...]
+    joined_agent_user_ids: tuple[str, ...]
 
     @property
     def entity_names(self) -> tuple[str, ...]:
@@ -122,4 +123,11 @@ async def validate_model_picker_scope(  # noqa: PLR0911
     )
     agents = tuple(user_id for user_id, name in entities if name in config.agents)
     entity_user_ids = tuple((name, user_id) for user_id, name in entities)
-    return ModelPickerScope(agents, entity_user_ids) if agents else "no_addressable_agent"
+    joined_agents = tuple(
+        sorted(
+            user_id
+            for user_id in after.users
+            if registry.current_entity_name_for_user_id(user_id, include_router=False) in config.agents
+        ),
+    )
+    return ModelPickerScope(agents, entity_user_ids, joined_agents) if agents else "no_addressable_agent"

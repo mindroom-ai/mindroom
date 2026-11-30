@@ -13,11 +13,51 @@ from PIL import Image
 
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.model_catalog import ModelCatalog
+from mindroom.model_catalog import ModelCatalog, configured_model_hosts
 from tests.conftest import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+def test_configured_catalog_hosts_follow_supported_route_settings() -> None:
+    """Do not mistake another route's unused setting for an explicitly configured endpoint."""
+    config = Config(
+        models={
+            "azure": ModelConfig(
+                provider="azure",
+                id="test-model",
+                extra_kwargs={
+                    "azure_endpoint": "https://127.0.0.1:9011/azure",
+                    "client_params": {"azure_endpoint": "https://127.0.0.1:9012/override"},
+                },
+            ),
+            "ollama": ModelConfig(
+                provider="ollama",
+                id="test-model",
+                host="http://127.0.0.1:9013",
+                extra_kwargs={"client_params": {"host": "http://127.0.0.1:9014"}},
+            ),
+            "local": ModelConfig(provider="ollama", id="test-model", host="http://127.0.0.1:9015"),
+            "llama_cpp": ModelConfig(
+                provider="llama_cpp",
+                id="test-model",
+                extra_kwargs={"base_url": "http://127.0.0.1:9018/v1"},
+            ),
+            "openai": ModelConfig(
+                provider="openai",
+                id="test-model",
+                host="http://127.0.0.1:9016",
+                extra_kwargs={"client_params": {"azure_endpoint": "http://127.0.0.1:9017"}},
+            ),
+        },
+    )
+    assert configured_model_hosts(config) == {
+        "azure": "127.0.0.1:9012",
+        "ollama": "127.0.0.1:9014",
+        "local": "127.0.0.1:9015",
+        "llama_cpp": "127.0.0.1:9018",
+    }
 
 
 @pytest.mark.asyncio

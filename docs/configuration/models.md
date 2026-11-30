@@ -896,7 +896,8 @@ Users can change that per thread or per room, and the most specific choice wins:
 Thread and room overrides name models from the `models:` section and survive restarts.
 A Matrix client's model picker lists the configured models and changes the thread override like `!model`.
 The picker works in encrypted and unencrypted rooms when at least one agent you may address is joined; teams alone do not qualify.
-It shows each model's key, display name, provider, model ID, icon, and [reasoning levels](#reasoning-levels), never API keys, hosts, local paths, or `extra_kwargs`.
+It shows each model's key, display name, provider, model ID, icon, and [reasoning levels](#reasoning-levels).
+Only confirmed room admins receive hostnames and optional ports for supported, explicitly configured model endpoints. The picker never receives API keys, local paths, or `extra_kwargs`.
 Catalogs with more than 256 models or over 64 KiB are not offered to the picker; `!model` still works.
 The client protocol is described in [Model Selection Protocol](../architecture/matrix.md#model-selection-protocol).
 
@@ -943,6 +944,51 @@ room_models:
   lobby: haiku
   dev: opus
 ```
+
+### Room model locks
+
+Set a top-level `room_allowed_models` ceiling in `config.yaml` to limit inference in a room to named models. It accepts the same room keys, managed aliases, and Matrix room IDs as `room_models`.
+Unlike `room_models`, which sets a preference, a ceiling restricts which models can run. Use unique base model aliases from `models`, without `@level`.
+
+```yaml
+room_models:
+  research: local
+room_allowed_models:
+  research: [local, local-fast]
+```
+
+A Matrix lock can narrow the YAML ceiling, never widen it. With both present, the room can use only aliases in both lists.
+A malformed lock, a lock containing only removed aliases, or an empty intersection stops inference instead of unlocking the room. If MindRoom cannot verify the Matrix lock state on a cold or expired read, it stops inference too.
+
+- `!room_model status` (or `!room_model`): show the room default, YAML ceiling, Matrix lock, effective models, and service permissions. Room members with access to the command can inspect without inference.
+- `!room_model lock`: lock to the base alias of the raw room default: the active Matrix `model` setting, the authored `room_models` entry, or the `default` model alias, in that order. This does not use an agent or team's model. If the Matrix lock cannot be verified or does not permit that default, name the new alias explicitly.
+- `!room_model lock local local-fast`: write a Matrix lock with those aliases. Setting a new valid list can repair a fail-closed room.
+- `!room_model unlock`: clear only the Matrix lock, including a malformed one. A YAML ceiling still applies.
+
+Only Matrix room admins can change the default or lock. An explicit choice outside the lock, including a thread picker selection, is rejected. Reasoning levels of an allowed model are still selectable.
+Inherited choices outside the lock use the room default if permitted, otherwise the first allowed alias. Provider and budget fallbacks never switch to a disallowed model.
+
+#### Services in locked rooms
+
+No service is trusted by default, even on a loopback address. Set `allow_in_locked_rooms: true` only on services you have verified can process this room's content:
+
+- `memory.embedder` and `reranker`. Knowledge search can still use lexical results without a trusted embedding service.
+- Probability backends in `judgments`. A judgment using an LLM may only use a model allowed by the room; judgments that cannot run abstain instead of substituting another backend.
+- `voice.stt` for voice messages, dictation, and call transcripts; `calls.profiles.<profile>.stt` or `.tts` for cascaded calls.
+- The `matrix_voice_message` tool, with an explicitly configured speech endpoint. It never falls back to OpenRouter for a locked room.
+
+For example, to opt in a trusted local speech service:
+
+```yaml
+voice:
+  enabled: true
+  stt:
+    provider: openai_compatible
+    host: http://127.0.0.1:8080/v1
+    allow_in_locked_rooms: true
+```
+
+A fail-closed lock does not allow these opt-ins to run. See [Rooms & Spaces](../rooms.md#what-a-model-lock-protects) for the boundaries of a model lock.
 
 ### [`thread_model`]
 

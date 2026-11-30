@@ -68,6 +68,17 @@ MindRoom applies this policy to new and existing managed rooms on startup and on
 - `listed: true` requires the MindRoom account to have moderator or admin power in the room.
 - `encrypted: true` turns on encryption in existing rooms, and setting it back to `false` never disables it.
 
+## What a model lock protects
+
+A [model lock](configuration/models.md#room-model-locks) restricts which models may process a room's content. It also limits inference services unless the operator explicitly trusts them for locked rooms. A model lock is not Matrix encryption and does not make a room private.
+
+MindRoom keeps locked-room content out of shared memory, shared knowledge-graph updates, and thread exports. Unlocking does not backfill material that was skipped while the room was locked.
+Cross-room reads are allowed only when the reading turn cannot expose the source room's content to additional models. A turn from a locked room can send only to rooms whose locks permit no additional models. Ordinary Matrix membership and agent access checks still apply.
+
+**External tools are not fenced by the model lock.** A permitted model can still call tools that reach other systems, such as shell, browser, MCP, or Slack. `!room_model status` and lock activation warn when joined agents carry external tools. Remove any tools you do not trust before sharing sensitive content.
+
+Room admins can set or remove the Matrix lock with `!room_model lock [model ...]` and `!room_model unlock`. Members can inspect status even if the lock is fail-closed. `!room_model unlock` preserves any operator-defined `room_allowed_models` ceiling.
+
 ## Room Management
 
 <a id="room-management_1"></a>The MindRoom account, which administers the rooms in `config.yaml` and answers nobody, creates and maintains managed rooms:

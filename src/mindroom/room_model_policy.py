@@ -71,7 +71,8 @@ class RoomModelPolicy:
         return not self.is_fail_closed and split_model_reference(model_ref)[0] in self.allowed_models
 
 
-def _configured_ceiling(config: Config, runtime_paths: RuntimePaths, room_id: str) -> list[str] | None:
+def configured_room_model_ceiling(config: Config, runtime_paths: RuntimePaths, room_id: str) -> list[str] | None:
+    """Return the operator ceiling, resolving the same keys used by policy enforcement."""
     by_room = config.room_allowed_models
     models = resolve_room_scoped_value(by_room, room_id, runtime_paths)
     if models is not None:
@@ -92,7 +93,7 @@ def room_lock_state(
 ) -> RoomLockState:
     """Classify a room for shared storage, deferring rather than discarding history on read errors."""
     state = cached_allowed_models_state(runtime_paths, room_id)
-    if state.malformed or _configured_ceiling(config, runtime_paths, room_id) is not None:
+    if state.malformed or configured_room_model_ceiling(config, runtime_paths, room_id) is not None:
         return RoomLockState.LOCKED
     if state.read_failed_unverified:
         return RoomLockState.UNVERIFIED
@@ -111,7 +112,7 @@ def resolve_room_model_policy(config: Config, runtime_paths: RuntimePaths, room_
     if state.read_failed_unverified:
         return RoomModelPolicy(room_id, (), "Could not verify room model lock state from homeserver")
 
-    ceiling = _configured_ceiling(config, runtime_paths, room_id)
+    ceiling = configured_room_model_ceiling(config, runtime_paths, room_id)
     if state.values is None:
         return None if ceiling is None else RoomModelPolicy(room_id, tuple(ceiling))
 
@@ -127,6 +128,17 @@ def resolve_room_model_policy(config: Config, runtime_paths: RuntimePaths, room_
     if not allowed:
         return RoomModelPolicy(room_id, (), "Room model lock permits no configured models")
     return RoomModelPolicy(room_id, tuple(allowed))
+
+
+def room_model_selection_denial(policy: RoomModelPolicy | None, model_ref: str) -> str | None:
+    """Explain a forbidden explicit selection without echoing any untrusted state or endpoint."""
+    if policy is None or policy.allows_model(model_ref):
+        return None
+    if policy.is_fail_closed:
+        reason = policy.fail_closed_reason or "No models are permitted"
+        return f"Room model lock is fail-closed: {reason}. Permitted models: none."
+    allowed = ", ".join(f"`{alias}`" for alias in policy.allowed_models)
+    return f"That model is not permitted by the room model lock. Permitted models: {allowed}."
 
 
 def intersect_policies(a: RoomModelPolicy | None, b: RoomModelPolicy | None) -> RoomModelPolicy | None:

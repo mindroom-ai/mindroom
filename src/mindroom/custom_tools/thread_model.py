@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Literal
 from mindroom.authorization import addressable_responder_names
 from mindroom.config.models import unsupported_level_message
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
+from mindroom.room_model_policy import RoomModelPolicyViolation, resolve_room_model_policy, room_model_policy_scope
 from mindroom.thread_models import (
     THREAD_MODEL_STORAGE_ERROR,
     clear_thread_model_override,
@@ -173,6 +174,23 @@ class ThreadModelTools(Toolkit):
                 message=f"{reason}." if reason else f"Unknown model '{model_name}'.",
                 available_models=sorted(switchable),
             )
+        # Check the live room lock as well as the turn's inherited scope; validate both the selection and any budget
+        # fallback before writing. Continuation uses the turn's own model config, future replies use the current one.
+        config = context.config if when == "after-toolcall" else current
+        try:
+            with room_model_policy_scope(resolve_room_model_policy(current, context.runtime_paths, context.room_id)):
+                budgeted_model_name = resolve_turn_model(
+                    config,
+                    context.runtime_paths,
+                    ModelScope(entity=context.agent_name, explicit=model_name),
+                    TurnBudget(
+                        monitor=context.budget_monitor,
+                        requester_id=context.requester_id,
+                        log_fallback=when == "after-toolcall",
+                    ),
+                ).model_name
+        except RoomModelPolicyViolation as exc:
+            return self._payload("error", action="switch", message=str(exc))
         entity_names = self._addressable_entities(context)
         try:
             set_thread_model_override(
@@ -184,20 +202,6 @@ class ThreadModelTools(Toolkit):
             )
         except OSError:
             return self._payload("error", action="switch", message=THREAD_MODEL_STORAGE_ERROR)
-        # A switch reads the config it takes effect in: the turn's own for the current response, the current one for
-        # later turns.
-        config = context.config if when == "after-toolcall" else current
-        budgeted_model_name = resolve_turn_model(
-            config,
-            context.runtime_paths,
-            ModelScope(entity=context.agent_name, explicit=model_name),
-            # Only a switch for the current response chooses a reply model now.
-            TurnBudget(
-                monitor=context.budget_monitor,
-                requester_id=context.requester_id,
-                log_fallback=when == "after-toolcall",
-            ),
-        ).model_name
         if when == "after-toolcall":
             fields: dict[str, object] = {
                 "note": "The current response will continue with the new model after this tool call.",

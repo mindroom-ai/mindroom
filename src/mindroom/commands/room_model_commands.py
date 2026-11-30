@@ -1,47 +1,199 @@
-"""Chat-based room model override handling for the `!room_model` command."""
+"""Chat-based room defaults and locks for the `!room_model` command."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
+
+import aiohttp
 
 from mindroom.commands.model_commands import available_models_text
-from mindroom.config.models import unsupported_level_message
-from mindroom.matrix.client_room_admin import room_admin_power_user
-from mindroom.room_settings import MODEL, classify_room_model, refresh_room_setting, write_room_setting
+from mindroom.commands.parsing import room_model_lock_operation
+from mindroom.config.models import split_model_reference, unsupported_level_message
+from mindroom.entity_resolution import resolve_room_scoped_value
+from mindroom.matrix.client_room_admin import get_room_members, room_admin_power_user
+from mindroom.room_model_lock_status import external_tool_agents, public_matrix_lock_aliases, room_lock_service_statuses
+from mindroom.room_model_policy import (
+    configured_room_model_ceiling,
+    resolve_room_model_policy,
+    room_model_selection_denial,
+)
+from mindroom.room_settings import (
+    ALLOWED_MODELS,
+    MODEL,
+    cached_allowed_models_state,
+    classify_room_model,
+    refresh_allowed_models,
+    refresh_room_setting,
+    write_room_setting,
+)
 from mindroom.steward_duties import setting_write_failure_message
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterable
 
     import nio
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.room_model_policy import RoomModelPolicy
+    from mindroom.room_settings import SettingRead
 
 _RESET_ARGUMENTS = frozenset({"reset", "clear"})
-_LIST_ARGUMENTS = frozenset({"list", "show", "status"})
 
 
-def _show_room_model(config: Config, setting: str | None) -> str:
-    state = classify_room_model(setting, config.models)
-    if state.active is not None:
-        model = config.models[state.active]
-        current = f"This room uses the `{state.active}` override ({model.provider} {model.id})."
-    elif state.stale is not None:
-        current = f"Stored room model override `{state.stale}` is unavailable and ignored."
-    else:
-        current = (
-            "No room model override is set; configured room or entity models define the room default. "
-            "Thread model overrides still take precedence."
-        )
+def _aliases(aliases: Iterable[str], *, empty: str = "none") -> str:
+    return ", ".join(f"`{name}`" for name in aliases) or empty
+
+
+def _default_model(config: Config, paths: RuntimePaths, room_id: str, model: str | None) -> str:
     return (
-        f"{current}\n\n**Available models:**\n{available_models_text(config)}\n\n"
-        "Use `/room_model <name>` or `/room_model <name>@<level>` to switch this room, "
-        "or `/room_model reset` to remove the override."
+        classify_room_model(model, config.models).active
+        or resolve_room_scoped_value(config.room_models, room_id, paths)
+        or "default"
     )
 
 
-async def handle_room_model_command(  # noqa: PLR0911 - one answer per outcome
+async def _service_summary(
+    client: nio.AsyncClient,
+    config: Config,
+    paths: RuntimePaths,
+    room_id: str,
+    policy: RoomModelPolicy | None,
+) -> str:
+    status = ", ".join(f"{name}: {value}" for name, value in room_lock_service_statuses(config, policy).items())
+    try:
+        joined = await get_room_members(client, room_id)
+    except (aiohttp.ClientError, OSError):
+        joined = None
+    if joined is None:
+        return f"Services: {status}.\nCould not verify which room agents carry external tools."
+    agents = external_tool_agents(config, paths, joined)
+    warning = (
+        f"\n⚠️ Agents with external tools: {_aliases(agents)}. A model lock does not restrict those tools' egress."
+        if agents
+        else ""
+    )
+    return f"Services: {status}.{warning}"
+
+
+async def _show_room_model(
+    client: nio.AsyncClient,
+    config: Config,
+    paths: RuntimePaths,
+    room_id: str,
+    read: SettingRead[str],
+) -> str:
+    model = classify_room_model(read.value, config.models)
+    if not read.ok:
+        current = "❌ Could not read this room's model setting. Showing the last known or configured default."
+    elif model.active is not None:
+        current = f"This room uses the `{model.active}` override."
+    elif model.stale is not None:
+        label = _aliases(public_matrix_lock_aliases((model.stale,)), empty="")
+        current = f"Stored room model override{' ' + label if label else ''} is unavailable and ignored."
+    else:
+        current = "No room model override is set; configured room or entity models define the room default."
+    state = cached_allowed_models_state(paths, room_id)
+    policy = resolve_room_model_policy(config, paths, room_id)
+    ceiling = configured_room_model_ceiling(config, paths, room_id)
+    matrix = (
+        "malformed"
+        if state.malformed
+        else "unverified"
+        if state.read_failed_unverified
+        else _aliases(public_matrix_lock_aliases(state.values))
+    )
+    effective = "unrestricted" if policy is None else _aliases(policy.allowed_models)
+    reason = (
+        f"\nModel lock is fail-closed: {policy.fail_closed_reason or 'No models are permitted'}."
+        if (policy is not None and policy.is_fail_closed)
+        else ""
+    )
+    return (
+        f"{current} Thread model overrides still take precedence when permitted.\n\n"
+        f"Room default: `{_default_model(config, paths, room_id, read.value)}`\n"
+        f"YAML ceiling: {_aliases(ceiling or ())}\nMatrix lock: {matrix}\nEffective models: {effective}{reason}\n"
+        f"{await _service_summary(client, config, paths, room_id, policy)}\n\n"
+        f"**Available models:**\n{available_models_text(config)}\n\n"
+        "Use `/room_model <name>` to set a default, `/room_model reset` to clear it, "
+        "or `/room_model lock [model ...]` and `/room_model unlock` to change the Matrix model lock."
+    )
+
+
+def _lock_validation(aliases: tuple[str, ...], config: Config, ceiling: list[str] | None) -> str | None:
+    if len(set(aliases)) != len(aliases):
+        return "❌ Model aliases in a room lock must be unique."
+    if any("@" in alias or alias not in config.models for alias in aliases):
+        return "❌ A room lock requires configured base model aliases (without `@level`)."
+    if ceiling is not None and any(alias not in ceiling for alias in aliases):
+        return f"❌ A room lock cannot exceed its YAML ceiling. Permitted models: {_aliases(ceiling)}."
+    return None
+
+
+_IMPLICIT_LOCK_HINT = "Specify model aliases with `/room_model lock <model ...>`."
+
+
+async def _implicit_lock_denial(
+    client: nio.AsyncClient,
+    config: Config,
+    paths: RuntimePaths,
+    room_id: str,
+    alias: str,
+) -> str | None:
+    matrix = await refresh_allowed_models(client, paths, room_id, force=True)
+    if matrix.read_failed_unverified:
+        return f"❌ Could not verify the current Matrix model lock. {_IMPLICIT_LOCK_HINT}"
+    policy = resolve_room_model_policy(config, paths, room_id)
+    if (
+        matrix.values is not None
+        and policy is not None
+        and not policy.is_fail_closed
+        and not policy.allows_model(alias)
+    ):
+        return f"❌ The room default is outside the current Matrix model lock. {_IMPLICIT_LOCK_HINT}"
+    return None
+
+
+async def _change_model_lock(  # noqa: PLR0911 - each validation and write outcome has its own reply
+    operation: Literal["lock", "unlock"],
+    aliases: tuple[str, ...],
+    *,
+    client: nio.AsyncClient,
+    config: Config,
+    paths: RuntimePaths,
+    room_id: str,
+    put_state: Callable[..., Awaitable[nio.RoomPutStateResponse | nio.RoomPutStateError | None]],
+) -> str:
+    ceiling = configured_room_model_ceiling(config, paths, room_id)
+    values = None
+    if operation == "unlock":
+        if aliases:
+            return "❌ Use `/room_model unlock` without model aliases."
+    else:
+        values = aliases
+        if not aliases:
+            read = await refresh_room_setting(MODEL, client, paths, room_id, force=True, put_state=put_state)
+            if not read.ok:
+                return f"❌ Could not read the room default. {_IMPLICIT_LOCK_HINT}"
+            values = (split_model_reference(_default_model(config, paths, room_id, read.value))[0],)
+        if error := _lock_validation(values, config, ceiling):
+            return error if aliases else f"{error} {_IMPLICIT_LOCK_HINT}"
+        if not aliases and (denial := await _implicit_lock_denial(client, config, paths, room_id, values[0])):
+            return denial
+    taken = await write_room_setting(ALLOWED_MODELS, client, paths, room_id, values, put_state=put_state)
+    if not taken:
+        return setting_write_failure_message(taken, "change the room model lock")
+    if values is None:
+        remains = f" The YAML ceiling remains active: {_aliases(ceiling)}." if ceiling is not None else ""
+        return f"✅ Matrix model lock removed.{remains}"
+    policy = resolve_room_model_policy(config, paths, room_id)
+    return (
+        f"✅ Matrix model lock set to {_aliases(values)}.\n"
+        f"{await _service_summary(client, config, paths, room_id, policy)}"
+    )
+
+
+async def handle_room_model_command(  # noqa: PLR0911 - one answer per command outcome
     args_text: str,
     *,
     client: nio.AsyncClient,
@@ -52,23 +204,44 @@ async def handle_room_model_command(  # noqa: PLR0911 - one answer per outcome
     sender_user_id: str,
     put_state: Callable[..., Awaitable[nio.RoomPutStateResponse | nio.RoomPutStateError | None]],
 ) -> str:
-    """Show, set, or clear the room's `model` setting, written through ``put_state``, the room steward's."""
+    """Inspect publicly; write defaults and locks as a room admin through the room steward."""
     requested = args_text.strip()
-    # A command reads the room's state itself, so it never trusts a copy that missed a change.
-    read = await refresh_room_setting(MODEL, client, runtime_paths, room_id, force=True, put_state=put_state)
-    if requested not in config.models:
-        if not requested or requested.lower() in _LIST_ARGUMENTS:
-            if not read.ok:
-                return "❌ Could not read this room's model setting. Try again."
-            return _show_room_model(config, read.value)
-        if requested.lower() not in _RESET_ARGUMENTS:
-            reason = unsupported_level_message(config.models, requested) or f"Unknown model `{requested}`"
-            return f"❌ {reason}. Available models:\n{available_models_text(config)}"
-
-    if await room_admin_power_user(client, room_id, (requester_user_id, sender_user_id)) is None:
+    operation = room_model_lock_operation(requested, config.models)
+    named_model = requested in config.models
+    inspect = operation == "inspect"
+    if operation is None and not named_model and requested.lower() not in _RESET_ARGUMENTS:
+        reason = unsupported_level_message(config.models, requested) or f"Unknown model `{requested}`"
+        return f"❌ {reason}. Available models:\n{available_models_text(config)}"
+    if not inspect and await room_admin_power_user(client, room_id, (requester_user_id, sender_user_id)) is None:
         return "❌ Room admin only."
+    if operation in ("lock", "unlock"):
+        return await _change_model_lock(
+            operation,
+            tuple(requested.split()[1:]),
+            client=client,
+            config=config,
+            paths=runtime_paths,
+            room_id=room_id,
+            put_state=put_state,
+        )
 
-    model_name = requested if requested in config.models else None
+    read = await refresh_room_setting(
+        MODEL,
+        client,
+        runtime_paths,
+        room_id,
+        force=True,
+        put_state=None if inspect else put_state,
+    )
+    await refresh_allowed_models(client, runtime_paths, room_id, force=True)
+    if inspect:
+        return await _show_room_model(client, config, runtime_paths, room_id, read)
+
+    model_name = requested if named_model else None
+    if model_name is not None:
+        policy = resolve_room_model_policy(config, runtime_paths, room_id)
+        if denial := room_model_selection_denial(policy, model_name):
+            return f"❌ {denial}"
     if model_name is None and read.ok and read.value is None:
         return "This room has no model override."
     taken = await write_room_setting(MODEL, client, runtime_paths, room_id, model_name, put_state=put_state)

@@ -66,12 +66,12 @@ memory:
     provider: openai
     allow_in_locked_rooms: true          # default: False (even for sentence_transformers)
     config:
-      host: http://llama.local/v1
+      host: http://127.0.0.1:8080/v1
       model: embeddinggemma-2
 
 reranker:
   provider: cohere
-  url: http://infinity.local/v2/rerank
+  url: http://127.0.0.1:7997/v2/rerank
   model: BAAI/bge-reranker-v2-m3
   allow_in_locked_rooms: true            # default: False
 
@@ -83,7 +83,7 @@ judgments:
 voice:
   stt:
     provider: openai
-    host: http://192.168.1.5:10301
+    host: http://127.0.0.1:10301
     model: whisper-1
     allow_in_locked_rooms: true          # on SpeechServiceConfig; default: False
 ```
@@ -92,7 +92,7 @@ Exact schema placement:
 1. `_MemoryEmbedderConfig` (`src/mindroom/config/memory.py`): `allow_in_locked_rooms: bool = False`.
 2. `KnowledgeRerankerConfig` (`src/mindroom/config/knowledge.py`): `allow_in_locked_rooms: bool = False`.
 3. `_ProbabilityBackendConfig` (`src/mindroom/config/judgment.py`): `allow_in_locked_rooms: bool = False` — inherited automatically by `TypeSafeJudgmentConfig`, `OpenAIDecisionsJudgmentConfig`, `_TypeSafeRerankerConfig`, and `_OpenAIDecisionsRerankerConfig`!
-4. `SpeechServiceConfig` (`src/mindroom/config/voice.py`): `allow_in_locked_rooms: bool = False` — inherited automatically by `VoiceSTTConfig` (`voice.stt`, `calls.transcripts`, room dictation) AND `CascadedCallProfile.{stt,tts}`.
+4. `SpeechServiceConfig` (`src/mindroom/config/voice.py`): `allow_in_locked_rooms: bool = False` — used by `voice.stt` (voice messages, dictation, and call transcripts) and `CascadedCallProfile.{stt,tts}`.
 5. `custom_tools/matrix_voice_message.py` tool config override: `allow_in_locked_rooms: bool = False`, bound strictly to an explicitly configured base URL / endpoint (refuses silent OpenRouter fallback when locked).
 
 ### 2.2 Matrix Room State (`io.mindroom.room_settings`)
@@ -127,6 +127,7 @@ Extend `io.mindroom.models.response` (`src/mindroom/model_catalog_receiver.py`) 
 "room_policy": {
   "locked": true,
   "fail_closed": false,
+  "fail_closed_reason": null,
   "allowed_models": ["local"],
   "config_allowed_models": ["local", "local-fast"],
   "matrix_allowed_models": ["local"],
@@ -137,12 +138,13 @@ Extend `io.mindroom.models.response` (`src/mindroom/model_catalog_receiver.py`) 
     "stt": { "status": "allowed" },
     "judgments_default": { "status": "abstained" }
   },
-  "external_tool_agents": ["mindroom_dev"]
+  "external_tool_agents": ["assistant"]
 }
 ```
 
-- **No host leakage to non-admins:** `services` omits internal URLs (like `http://192.168.1.5:10301`) for non-admin members; the admin lock picker shows each model's `provider` and `host` (already in the catalog entries or admin-only metadata) so admins never confuse aliases.
-- **Definition of `external_tool_agents`:** room agents carrying any non-AI external/network/host tool (`shell`, `browser`, `website`, `serper`, `mcp_*`, `desktop`, `google_*`, `github`, `slack`, `atlassian`, `email_*`, `homeassistant`, `tailnet_ssh`, etc. — defined via a clear set/metadata classification excluding pure Matrix/memory/skill/internal tools).
+- **Source state and errors:** `config_allowed_models` and `matrix_allowed_models` are `null` when the source did not supply an allowlist. Malformed Matrix content is not echoed, and stale aliases are reported only if they match the model alias syntax. `fail_closed_reason` is a fixed safe explanation when fail-closed and `null` otherwise.
+- **No host leakage to non-admins:** `services` never contains endpoints. A proven room admin receives an optional `host` field on each model with a configured endpoint, containing only its hostname and optional port. Omit the field for everyone else. The catalog revision hashes the model entries visible to the requester.
+- **Definition of `external_tool_agents`:** room agents carrying any non-AI external/network/host tool (`shell`, `browser`, `website`, `serper`, `mcp_*`, `desktop`, `google_*`, `github`, `slack`, `atlassian`, `email_*`, `homeassistant`, `tailnet_ssh`, etc.). Exclude Matrix, shared memory, skill, and internal tools; include standalone memory integrations such as `mem0` and `zep` that make external calls.
 - **UI naming:** call the badge **"Model lock"** (e.g. `🔒 Model lock: local`), not "private", and show the external-tools warning beside activation.
 - **Picker filtering:** thread and room model pickers filter selectable entries to `room_policy.allowed_models` when locked.
 

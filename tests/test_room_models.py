@@ -690,6 +690,6 @@ async def test_room_model_command_reads_the_room_before_it_answers(tmp_path: Pat
 
     client.room_get_state_event.side_effect = None
     client.room_get_state_event.return_value = nio.RoomGetStateEventError("unavailable", "M_UNKNOWN")
-    assert await _run_room_model_command(context, "@user:localhost", "") == (
-        "❌ Could not read this room's model setting. Try again."
-    )
+    reply = await _run_room_model_command(context, "@user:localhost", "")
+    assert "Could not read this room's model setting" in reply
+    assert "Room default: `default`" in reply

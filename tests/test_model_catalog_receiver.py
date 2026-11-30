@@ -30,7 +30,7 @@ from mindroom.model_catalog_receiver import (
 from mindroom.room_steward import room_poster
 from mindroom.thread_models import set_thread_model_override
 from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
-from tests.room_settings_helpers import set_room_model_override
+from tests.room_settings_helpers import RoomStateHomeserver, set_room_model_override
 from tests.test_model_selection_scope import ROOM, USER, joined_response, picker_client, picker_setup, root_event
 from tests.test_olm_to_device import olm_transport
 
@@ -118,7 +118,7 @@ async def test_authenticated_catalog_reply_and_live_config(tmp_path: Path, monke
     assert sent.call_args.args[1].device_id == "REQUESTER"
     content = reply["content"]
     assert content["agent_user_ids"] == [agent]
-    assert content["capabilities"] == ["model_selection", "thread_model_on_root"]
+    assert content["capabilities"] == ["model_selection", "thread_model_on_root", "room_model_lock"]
     assert content["selection"] == {
         "override": None,
         "inherited": [{"entity": "helper", "user_id": agent, "model": "default", "source": "agent"}],
@@ -131,6 +131,62 @@ async def test_authenticated_catalog_reply_and_live_config(tmp_path: Path, monke
     assert sent.call_args.kwargs["content"]["models"][0]["display_name"] == "Updated label"
     assert sent.call_args.kwargs["content"]["catalog_revision"] != old_revision
     client.verify_device.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_model_catalog_exposes_sanitized_hosts_only_with_current_room_admin_proof(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Host fields follow proven room power; revisions hash only the caller's visible entries."""
+    callback, client, current, sent, _, _ = receiver_setup(tmp_path, monkeypatch)
+    config = current[0]
+    endpoint = "http://label:secret@127.0.0.1:9011/v1?token=secret"
+    config.models["custom"] = ModelConfig(provider="openai", id="custom-model", extra_kwargs={"base_url": endpoint})
+    config.models["default"].host = "http://127.0.0.1:9099/unused"
+    config.models["nested"] = ModelConfig(
+        provider="openai",
+        id="nested-model",
+        api="responses",
+        extra_kwargs={
+            "base_url": "http://127.0.0.1:9098/overridden",
+            "client_params": {"base_url": "http://[::1]:9012/private"},
+        },
+    )
+    homeserver = RoomStateHomeserver()
+    client.room_get_state_event.side_effect = homeserver.client().room_get_state_event.side_effect
+
+    async def discover(request_id: str) -> dict[str, object]:
+        await callback(request(request_id=request_id))
+        return sent.call_args.kwargs["content"]
+
+    member = await discover("member")
+    assert all("host" not in model for model in member["models"])
+    assert "127.0.0.1" not in str(member)
+    assert "::1" not in str(member)
+
+    power_levels = "m.room.power_levels", ""
+    homeserver.events[power_levels] = {"users": {USER: 100}}
+    admin = await discover("admin")
+    assert {entry["key"]: entry.get("host") for entry in admin["models"]} == {
+        "custom": "127.0.0.1:9011",
+        "default": None,
+        "nested": "[::1]:9012",
+    }
+    assert "host" not in next(entry for entry in admin["models"] if entry["key"] == "default")
+    assert "127.0.0.1:9099" not in str(admin)
+    assert "secret" not in str(admin)
+    assert "/private" not in str(admin)
+    assert admin["catalog_revision"] != member["catalog_revision"]
+    config.models["custom"].extra_kwargs = {"base_url": "http://127.0.0.1:9011/changed-path"}
+    assert (await discover("changed-path"))["catalog_revision"] == admin["catalog_revision"]
+    config.models["custom"].extra_kwargs = {"base_url": "http://127.0.0.1:9013/changed-port"}
+    assert (await discover("changed-port"))["catalog_revision"] != admin["catalog_revision"]
+
+    del homeserver.events[power_levels]  # Without positive proof, send the unchanged member view.
+    unverified = await discover("unverified")
+    assert unverified["models"] == member["models"]
+    assert unverified["catalog_revision"] == member["catalog_revision"]
 
 
 @pytest.mark.parametrize("threaded", [False, True], ids=["room", "thread"])

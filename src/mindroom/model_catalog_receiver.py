@@ -14,14 +14,22 @@ import nio
 
 from mindroom.config.models import split_model_reference
 from mindroom.logging_config import get_logger
+from mindroom.matrix.client_room_admin import room_admin_power_user
 from mindroom.matrix.olm_to_device import (
     PinnedMatrixDevice,
     authenticated_sender_is_current,
     authenticated_sender_matches,
     send_encrypted_to_device,
 )
-from mindroom.model_catalog import ModelCatalog
+from mindroom.model_catalog import ModelCatalog, catalog_revision, configured_model_hosts
 from mindroom.model_selection_scope import model_picker_thread_root_denial, validate_model_picker_scope
+from mindroom.room_model_lock_status import external_tool_agents, public_matrix_lock_aliases, room_lock_service_statuses
+from mindroom.room_model_policy import (
+    configured_room_model_ceiling,
+    redirect_model_for_policy,
+    resolve_room_model_policy,
+)
+from mindroom.room_settings import MODEL, cached_allowed_models_state, refresh_allowed_models, refresh_room_setting
 from mindroom.thread_models import resolve_thread_model_override
 from mindroom.turn_model import resolve_inherited_model
 
@@ -31,6 +39,7 @@ if TYPE_CHECKING:
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.model_catalog import ModelCatalogEntry
     from mindroom.model_selection_scope import ModelPickerScope
 
 __all__ = ["register_model_catalog_receiver"]
@@ -230,6 +239,52 @@ class _Receiver:
             ],
         }
 
+    def _room_policy(self, request: _Request, config: Config, scope: ModelPickerScope) -> dict[str, object]:
+        """Serialize only the public lock contract, never raw state or service/provider configuration."""
+        room_id = request.room_id
+        policy = resolve_room_model_policy(config, self.paths, room_id)
+        fail_closed = policy is not None and policy.is_fail_closed
+        primary = (
+            split_model_reference(redirect_model_for_policy(config, self.paths, room_id, policy))[0]
+            if policy is not None and not fail_closed
+            else None
+        )
+        ceiling = configured_room_model_ceiling(config, self.paths, room_id)
+        matrix = cached_allowed_models_state(self.paths, room_id).values
+        # The resolver returns fixed reasons, never original event content or connection errors.
+        reason = (
+            (policy.fail_closed_reason or "No models are permitted") if policy is not None and fail_closed else None
+        )
+        return {
+            "locked": policy is not None,
+            "fail_closed": fail_closed,
+            "fail_closed_reason": reason,
+            "allowed_models": list(policy.allowed_models) if policy is not None else [],
+            "config_allowed_models": list(ceiling) if ceiling is not None else None,
+            "matrix_allowed_models": public_matrix_lock_aliases(matrix) if matrix is not None else None,
+            "primary_redirect_model": primary,
+            "services": {
+                name: {"status": status} for name, status in room_lock_service_statuses(config, policy).items()
+            },
+            "external_tool_agents": external_tool_agents(config, self.paths, scope.joined_agent_user_ids),
+        }
+
+    async def _add_admin_hosts(
+        self,
+        entries: list[ModelCatalogEntry],
+        config: Config,
+        room_id: str,
+        requester: str,
+    ) -> str | None:
+        """Add sanitized hosts after room admin proof and return the revision of that view."""
+        hosts = configured_model_hosts(config)
+        if not hosts or await room_admin_power_user(self.client, room_id, (requester,)) != requester:
+            return None
+        for entry in entries:
+            if (host := hosts.get(entry["key"])) is not None:
+                entry["host"] = host
+        return catalog_revision(entries)
+
     async def _respond(
         self,
         event: nio.AuthenticatedToDeviceEvent,
@@ -243,16 +298,24 @@ class _Receiver:
         if not authenticated_sender_matches(self.client, event, target):
             raise _DroppedError(reason="sender_device_changed")
         scope = await self._scope(event, request, config)
-        entries, revision = await self.catalog.snapshot(config)
+        (entries, revision), _, _ = await asyncio.gather(
+            self.catalog.snapshot(config),
+            refresh_allowed_models(self.client, self.paths, request.room_id),
+            refresh_room_setting(MODEL, self.client, self.paths, request.room_id, put_state=None),
+        )
+        selection = await asyncio.to_thread(self._selection, request, config, scope)
+        room_policy = await asyncio.to_thread(self._room_policy, request, config, scope)
+        admin_revision = await self._add_admin_hosts(entries, config, request.room_id, event.sender)
         content: dict[str, object] = {
             "version": 1,
             "request_id": request.request_id,
             "room_id": request.room_id,
-            "capabilities": ["model_selection", "thread_model_on_root"],
+            "capabilities": ["model_selection", "thread_model_on_root", "room_model_lock"],
             "agent_user_ids": list(scope.agent_user_ids),
-            "catalog_revision": revision,
+            "catalog_revision": admin_revision or revision,
             "models": entries,
-            "selection": await asyncio.to_thread(self._selection, request, config, scope),
+            "selection": selection,
+            "room_policy": room_policy,
         }
         if request.thread_id is not None:
             content["thread_id"] = request.thread_id
