@@ -310,6 +310,7 @@ def _broker(
     private: bool = False,
     resolved_worker_targets: list[ResolvedWorkerTarget] | None = None,
     run_id: str = "run-1",
+    workflow_run_id: str | None = None,
     authorized: bool = True,
     admission_open: bool = True,
     decline: str | None = None,
@@ -349,6 +350,7 @@ def _broker(
             worker_key=durable_worker_key,
             worker_id=durable_worker_id,
             local_unsafe=resolved_durable_local_unsafe,
+            workflow_run_id=workflow_run_id,
         ),
     )
     broker = ScriptToolBroker(
@@ -1284,6 +1286,39 @@ async def test_script_broker_reports_why_a_call_failed(
     assert receipt.state is ScriptCallState.FAILED
     assert receipt.error == {"kind": kind, "message": text, "retryable": retryable}
     assert lifecycle == (["connect", "close"] if stage == "connect" else ["add"])
+
+
+@pytest.mark.asyncio
+async def test_script_broker_persists_rejection_without_invalid_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rejected workflow call still gets a readable receipt when its metadata is not JSON."""
+
+    class RejectingCalculator(_ConnectedCalculator):
+        def add(self, a: int, b: int) -> int:
+            report_tool_metadata(details=object())
+            return a + b
+
+        def close(self) -> None:
+            msg = "Calculator close rejected."
+            raise ValueError(msg)
+
+    _replace_calculator_toolkit(monkeypatch, RejectingCalculator)
+    broker, _ = _broker(tmp_path, events=[], workflow_run_id="workflow-1")
+    request = _request()
+
+    receipt = await broker.execute_for_workflow(
+        broker.store.get_run(request.run_id),
+        call_id=request.call_id,
+        grant=request.grant,
+        arguments=request.arguments,
+    )
+
+    assert receipt.state is ScriptCallState.FAILED
+    assert receipt.error == {"kind": "call_rejected", "message": "Calculator close rejected.", "retryable": False}
+    assert receipt.metadata is None
+    assert broker.store.get_call(request.run_id, request.call_id) == receipt
 
 
 @pytest.mark.asyncio

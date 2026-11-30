@@ -782,7 +782,6 @@ class ScriptToolBroker:
                     "message": sanitize_failure_text(failure_text(exc)),
                     "retryable": False,
                 },
-                metadata=metadata or None,
             )
         except BaseException as exc:
             if execution_started:

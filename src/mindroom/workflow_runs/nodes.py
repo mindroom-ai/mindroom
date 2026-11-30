@@ -383,7 +383,8 @@ async def _reuse_saved(
     """Adopt a saved node for this attempt (`hit`, `attach`, or `raise_indeterminate`)."""
     extra: _ReuseStamp = {}
     if (
-        (authored_label := meta.get("label"))
+        action != "raise_indeterminate"
+        and (authored_label := meta.get("label"))
         and (label := node_label(saved.kind, saved.request, authored_label))
         and label != saved.label
     ):

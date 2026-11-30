@@ -201,13 +201,23 @@ def graph_meta(
     }
 
 
-def _natural_number(value: object) -> int:
+def _natural_number(value: object) -> int | None:
     """Read a nonnegative integer link or lane suffix without admitting invalid Matrix numbers."""
     if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= _MATRIX_INTEGER_DIGITS:
         number = int(value)
         if number <= MAX_CANONICAL_JSON_INTEGER:
             return number
-    return 0
+    return None
+
+
+def _fallback_branch(lane: str, group: WorkflowNode | None) -> int | None:
+    if group is None or (op := group.request.get("op")) not in ("foreach", "parallel"):
+        return 0
+    if op == "parallel" or group.members is None:
+        _, separator, suffix = lane.rpartition(":p")
+        if separator:
+            return _natural_number(suffix)
+    return None
 
 
 def _compact(row: _Row) -> _Row:
@@ -237,12 +247,11 @@ def graph_rows(
     group_nodes = {node.key: node for node in current if node.kind == "group"}
     member_index = {key: {lane: i for i, lane in enumerate(node.members or ())} for key, node in group_nodes.items()}
 
-    def _sibling_order(node: WorkflowNode, parent: str) -> list[int]:
+    def _sibling_order(node: WorkflowNode, parent: str) -> list[int] | None:
         branch = member_index.get(parent, {}).get(node.lane)
-        if branch is None and parent in group_nodes and group_nodes[parent].request.get("op") == "parallel":
-            _, separator, suffix = node.lane.rpartition(":p")
-            branch = _natural_number(suffix) if separator else 0
-        return [branch or 0, node.idx]
+        if branch is None:
+            branch = _fallback_branch(node.lane, group_nodes.get(parent))
+        return [branch, node.idx] if branch is not None else None
 
     groups: dict[str, _Row] = {}
     for node in group_nodes.values():
@@ -288,7 +297,7 @@ def graph_rows(
         count(parent, _bucket(state))
         used, links = usage_by_node.get(node.key, {}), node.links
         usage = {name: used.get(name) or 0 for name in _USAGE}
-        wait_ms = _natural_number(links.get("worker_wait_ms"))
+        wait_ms = _natural_number(links.get("worker_wait_ms")) or 0
         turns = (
             session_turns[node.key]
             if node.kind == "session"
@@ -310,7 +319,7 @@ def graph_rows(
             "run": links.get("delegation_id"),
             "job": links.get("job_id"),
             "session": ids.get(node.session_key) if node.session_key else None,
-            "turns": turns if turns > 0 else None,
+            "turns": turns if node.kind == "session" or turns > 0 else None,
             "started_at": _epoch(node.started_at),
             "ended_at": _epoch(node.ended_at),
             "cached": node.cached or None,

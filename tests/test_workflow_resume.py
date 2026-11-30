@@ -97,14 +97,15 @@ async def test_tool_that_failed_after_it_was_invoked_is_not_run_again_until_reru
 ) -> None:
     """A tool that raised may have had its effect before it did: its own failure does not make its call safe to repeat."""
     with pytest.raises(NodeFailed) as failed:
-        await stack.result("@0", "tool", tool_args("counter", "fail_once"))
+        await stack.result("@0", "tool", tool_args("counter", "fail_once"), {"label": "Original call"})
     # The script still reads why the tool failed.
     assert (failed.value.kind, str(failed.value).startswith("The counter failed once.")) == ("indeterminate", True)
 
     await _resume(stack)
     with pytest.raises(NodeFailed) as refused:
-        await stack.result("@0", "tool", tool_args("counter", "fail_once"))
+        await stack.result("@0", "tool", _B, {"label": "Replacement call"})
     assert (refused.value.kind, stack.counting_tool.calls) == ("indeterminate", 1)
+    assert _node(stack, "@0").label == "Original call"
 
     await _resume(stack, rerun=[f"n{_node(stack, '@0').seq}"])
     assert (await stack.result("@0", "tool", tool_args("counter", "fail_once")), stack.counting_tool.calls) == ("ok", 2)

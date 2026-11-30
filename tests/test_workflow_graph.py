@@ -224,7 +224,7 @@ def test_meta_has_exactly_the_pinned_fields_and_true_counts() -> None:
 
 def test_rows_have_exactly_the_pinned_fields() -> None:
     """A call's row and a group's row carry the fields the frame contract names, and nothing else."""
-    group = _group(1, "@0", phase="Audit")
+    group = _group(1, "@0", phase="Audit", members=("/0:a",))
     call = _node(
         2,
         "/0:a@0",
@@ -240,7 +240,7 @@ def test_rows_have_exactly_the_pinned_fields() -> None:
 
     assert graph.phases == ["Audit"]
     assert graph.groups == [
-        {"id": "n1", "kind": "foreach", "phase": 0, "order": [0, 0], "total": 1, "done": 0, "failed": 1},
+        {"id": "n1", "kind": "foreach", "phase": 0, "order": [0, 0], "total": 1, "done": 0, "failed": 1, "branches": 1},
     ]
     row = graph.nodes[0]
     assert len(row["error"]) == 200
@@ -277,23 +277,48 @@ def test_sibling_order_survives_an_append_to_another_branch() -> None:
     first = _group(3, "/0:p1@2", label="api_key=sk-inventedinventedinvented1234 " + "x" * 100, members=("/0:p1/2:p9",))
     body = _node(4, "/0:p1/2:p9@1")
     fallback = _node(5, "/0:p2@0")
-    not_parallel = _node(6, "/0:p1/2:p7@1")
+    removed = _node(6, "/0:p1/2:former@1")
     came = _node(7, "/0:p1@1")
-    _, before = _fitted([group, other, first, body, fallback, not_parallel])
-    _, after = _fitted([group, other, first, body, fallback, not_parallel, came])
+    _, before = _fitted([group, other, first, body, fallback, removed])
+    _, after = _fitted([group, other, first, body, fallback, removed, came])
 
     assert [row["order"] for row in before["groups"]] == [[0, 0], [0, 2]]
     outer, inner = before["groups"]
     assert "label" not in outer
     assert "sk-invented" not in inner["label"]
     assert len(inner["label"]) <= 80
-    assert [row["order"] for row in before["nodes"]] == [[1, 4], [0, 1], [2, 0], [0, 1]]
+    assert [row.get("order") for row in before["nodes"]] == [[1, 4], [0, 1], [2, 0], None]
     assert graph_delta(before, after) == {"groups": [after["groups"][0]], "nodes": [after["nodes"][-1]]}
     assert after["nodes"][-1]["order"] == [0, 1]
 
 
+@pytest.mark.parametrize(("op", "unknown_lane"), [("foreach", "/0:item"), ("parallel", "/0:pbad")])
+def test_sibling_order_without_stored_members(op: str, unknown_lane: str) -> None:
+    """Without declared members, a child has order only if its lane encodes a numeric branch."""
+    graph = graph_rows(
+        [
+            _group(1, "@0", op),
+            _group(2, f"{unknown_lane}@0"),
+            _node(3, f"{unknown_lane}@1"),
+            _group(4, "/0:p2@3"),
+            _node(5, "/0:p0@4"),
+        ],
+        {},
+        [],
+        [],
+    )
+
+    root, unknown_group, numbered_group = graph.groups
+    unknown_node, numbered_node = graph.nodes
+    assert root["order"] == [0, 0]
+    assert "order" not in unknown_group
+    assert "order" not in unknown_node
+    assert numbered_group["order"] == [2, 3]
+    assert numbered_node["order"] == [0, 4]
+
+
 def test_compact_rows_keep_only_meaningful_metadata() -> None:
-    """Small tool and session rows omit zero/null data while keeping explicit usage, cache and sandbox waits."""
+    """Compact rows keep explicit session turn counts, usage, cache and sandbox waits."""
     shell, short, invalid, session, agent = graph_rows(
         [
             _node(1, kind="tool", cached=True, links={"sandbox": "true", "worker_wait_ms": "1000"}),
@@ -311,7 +336,8 @@ def test_compact_rows_keep_only_meaningful_metadata() -> None:
     assert not {"usage", "turns", "cached", "sandbox", "worker_wait_ms", "phase", "group"} & short.keys()
     assert "worker_wait_ms" not in invalid
     assert invalid["usage"]["tool_calls"] == 1
-    assert not {"turns", "started_at"} & session.keys()
+    assert session["turns"] == 0
+    assert "started_at" not in session
     assert not any(session["usage"].values())
     assert "turns" not in agent
 

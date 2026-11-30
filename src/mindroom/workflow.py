@@ -14,6 +14,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -547,7 +548,7 @@ def parallel(
 
 
 def _item_label(item: object) -> str | None:
-    candidates = (item.get(field) for field in ("name", "label", "title", "id")) if isinstance(item, dict) else (item,)
+    candidates = (item.get(field) for field in ("name", "label", "title")) if isinstance(item, dict) else (item,)
     for value in candidates:
         if not isinstance(value, (str, int, float)) or isinstance(value, bool):
             continue
@@ -555,11 +556,25 @@ def _item_label(item: object) -> str | None:
             label = str(value).strip()
         except ValueError:  # Python can refuse to render a very large integer.
             continue
-        if isinstance(value, str) and len(label) > _MAX_ITEM_LABEL_CHARS:
+        if len(label) > _MAX_ITEM_LABEL_CHARS or _looks_private_label(label):
             continue
         if label and len(label.splitlines()) == 1:
             return label
     return None
+
+
+def _looks_private_label(label: str) -> bool:
+    if "@" in label or "://" in label or re.search(r"\b(?:www\.\w|tel:\+?\d)", label, re.IGNORECASE):
+        return True
+    if any(char.isspace() for char in label):
+        return re.fullmatch(r"(?:basic|bearer)\s+\S+", label, re.IGNORECASE) is not None
+    if len(label) >= 16 or re.fullmatch(r"(?=.*[A-Z])(?=.*[0-9])(?=.*-)[A-Z0-9-]+", label):
+        return True
+    if re.fullmatch(r"[A-Za-z0-9+/_]{12,}", label):
+        # Plain words also fit the Base64 alphabet; keep them unless they look like hex.
+        plain_word = label.isalpha() and (label.islower() or label.istitle())
+        return not plain_word or re.fullmatch(r"[A-Fa-f]+", label) is not None
+    return len(label) % 4 == 0 and re.fullmatch(r"[A-Za-z0-9+/_-]{2,}={1,2}", label) is not None
 
 
 def _parallel_branch_labels(calls: Sequence[Callable[[], object]]) -> list[str | None]:

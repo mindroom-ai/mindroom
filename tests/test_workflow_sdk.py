@@ -590,7 +590,7 @@ def test_labels_follow_immediate_lanes_in_nested_fan_outs(gateway: FakeWorkflowG
     """Groups and shell get their immediate branch labels, never a label from an outer lane."""
     gateway.respond = lambda _request: completed({"exit_code": 0, "output": "ok"})
     batch = {"name": "two\nlines", "label": False, "title": "  Batch  ", "id": 42}
-    parts = [" Part ", {"id": 7.5}, "", "x" * 61]
+    parts = [" Part ", {"id": 7.5}, 7.5, "", "x" * 61]
 
     def _collect_parts() -> list[object]:
         return sdk.foreach(parts, lambda _: sdk.shell("echo ok"))
@@ -614,8 +614,61 @@ def test_labels_follow_immediate_lanes_in_nested_fan_outs(gateway: FakeWorkflowG
     tools = gateway.nodes_of_kind("tool")
     labels = {node["key"]: cast("dict[str, object]", node["meta"]).get("label") for node in tools}
     assert labels == {f"{outer}@0": None, f"{other}@0": None} | dict(
-        zip((f"{lane}@0" for lane in leaves), ["Part · shell", "7.5 · shell", None, None], strict=True),
+        zip((f"{lane}@0" for lane in leaves), ["Part · shell", None, "7.5 · shell", None, None], strict=True),
     )
+
+
+@pytest.mark.usefixtures("in_main")
+@pytest.mark.parametrize(
+    ("item", "label"),
+    [
+        ("Contact alias@example.test", None),
+        ("Read https://example.test", None),
+        ("Visit www.example.test", None),
+        ("Call tel:+12025550123", None),
+        (123456789012345678, None),
+        ("abcdefghijklmnop", None),
+        ("ABC-123-XYZ", None),
+        ("abcdef012345", None),
+        ("zwqx9K3qJp7V", None),
+        ("c2FtcGxlIQ==", None),
+        ("VGhpcyBpcyBh", None),
+        ("MTIzNA==", None),
+        ("Basic Zml4dHVyZTpub3Rl", None),
+        ("Bearer sample-token-1", None),
+        ({"name": "alias@example.test", "label": " Model A ", "title": "Ignored"}, "Model A"),
+        ({"name": "Haiku", "label": "Ignored", "title": "Ignored"}, "Haiku"),
+        ({"title": "https://example.test", "id": "Internal"}, None),
+        ("Gemini 4 Neon", "Gemini 4 Neon"),
+        ("stage-1", "stage-1"),
+        ("auth.py", "auth.py"),
+        ("us-west-1", "us-west-1"),
+        ("Planning", "Planning"),
+        ({"title": "Documentation"}, "Documentation"),
+        ("deadbeefcafe", None),
+        ("Monthly review notes", "Monthly review notes"),
+        (42, "42"),
+    ],
+)
+def test_foreach_item_labels_only_show_display_values(
+    gateway: FakeWorkflowGateway,
+    sdk: ModuleType,
+    item: object,
+    label: str | None,
+) -> None:
+    """Only display values become labels on nested groups and shell calls."""
+    gateway.respond = lambda _request: completed({"exit_code": 0, "output": "ok"})
+
+    def inspect_item(_item_value: object) -> None:
+        sdk.parallel([])
+        sdk.shell("echo ok")
+
+    sdk.foreach([item], inspect_item)
+
+    root, nested, shell = gateway.nodes
+    assert [node["kind"] for node in (root, nested, shell)] == ["group", "group", "tool"]
+    assert cast("dict[str, object]", nested["meta"]).get("label") == label
+    assert cast("dict[str, object]", shell["meta"]).get("label") == (f"{label} · shell" if label else None)
 
 
 @pytest.mark.usefixtures("in_main")
@@ -641,7 +694,7 @@ def test_renaming_labels_keeps_the_same_arguments_and_digests(
 ) -> None:
     """Changing a display name on replay cannot change any of the three call identities."""
     gateway.respond = lambda _request: completed({"exit_code": 0, "output": "ok"})
-    for name in ("Initial", "Renamed"):
+    for name in ("Initial", "alias@example.test"):
         gateway.args = name
         run_source("""\
 from mindroom.workflow import foreach, parallel, shell
@@ -654,7 +707,7 @@ def main(name):
     assert len(gateway.nodes) == 6
     for original, renamed in zip(gateway.nodes[:3], gateway.nodes[3:], strict=True):
         assert cast("dict[str, object]", original["meta"])["label"] == "Initial"
-        assert cast("dict[str, object]", renamed["meta"])["label"] == "Renamed"
+        assert cast("dict[str, object]", renamed["meta"])["label"] == "alias@example.test"
         assert (original["key"], original["kind"]) == (renamed["key"], renamed["kind"])
         args = cast("dict[str, object]", original["args"])
         renamed_args = cast("dict[str, object]", renamed["args"])
