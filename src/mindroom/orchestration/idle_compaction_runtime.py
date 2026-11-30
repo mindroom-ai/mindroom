@@ -33,7 +33,7 @@ from mindroom.history.session_context import (
     load_scope_session,
     scope_session_database_path,
 )
-from mindroom.history.session_runs import DELEGATION_SESSION_PREFIX, back_off, caught_up, updated_sessions
+from mindroom.history.session_runs import DELEGATION_SESSION_PREFIX, Cursor, back_off, caught_up, updated_sessions
 from mindroom.history.storage import (
     has_queued_force_compaction,
     read_scope_state,
@@ -63,7 +63,6 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.compaction import CompactionCommitGuard
-    from mindroom.history.session_runs import Cursor
     from mindroom.history.types import CompactionOutcome
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.types import ConversationSession
@@ -324,9 +323,7 @@ class _IdleCompactionWorker:
             log.warning("Idle compaction failed", exc_info=True)
             failed = True
 
-        entry: Cursor = (
-            cursor.copy() if cursor is not None else {"updated_at": 0, "failures": 0, "failing_since": 0, "retry_at": 0}
-        )
+        entry = cursor.copy() if cursor else Cursor(updated_at=0, failures=0, failing_since=0, retry_at=0)
         if failed:
             settings, failed_at = _sweep_settings(config), self.clock()
             back_off(
@@ -341,6 +338,8 @@ class _IdleCompactionWorker:
         elif not failed:
             caught_up(entry, updated_at)
         async with self._state_lock:
+            if deadline is not None and config is not self.config_provider():
+                return spent  # A reload may have changed the quiet-time policy while history was loading.
             # Disable retires the record itself, so a rapid re-enable cannot revive an old attempt.
             if self._state["entities"].get(scope.entity_name) is scope.progress:
                 scope.progress["scopes"].setdefault(scope.state_key, {})[session_id] = entry
@@ -530,7 +529,7 @@ class _IdleCompactionWorker:
     def _state_path(self) -> Path:
         return tracking_dir(self.runtime_paths) / "idle_compaction.json"
 
-    async def sync_progress(self, config: Config) -> bool:
+    async def sync_progress(self, config: Config, *, reload: bool = False) -> bool:
         """Publish enablement and retire the old progress before waking a sweep."""
         names, now = (*config.agents, *config.teams), self.clock()
         enabled = {name for name in names if config.resolve_scope(name).history_settings.idle_compaction_enabled}
@@ -540,12 +539,14 @@ class _IdleCompactionWorker:
             previous = self._state["entities"]
             entities = {name: previous.get(name) if name in enabled else None for name in (*names, *previous)}
             for name in enabled:
-                entities[name] = entities[name] or {
-                    "restarted_at": ceil(now) if name in previous else None,
-                    "scopes": {},
-                    "watermarks": {},
-                }
-            if (enabled or previous) and entities != previous:
+                since = ceil(now) if name in previous else None
+                entities[name] = entities[name] or _EntityProgress(restarted_at=since, scopes={}, watermarks={})
+            for progress in entities.values() if reload else ():
+                for sessions in progress["scopes"].values() if progress else ():
+                    for cursor in sessions.values():
+                        if not cursor["failures"]:
+                            cursor["retry_at"] = 0
+            if (enabled or previous) and (reload or entities != previous):
                 await self._persist({**self._state, "entities": entities})
         return bool(enabled)
 
@@ -591,7 +592,7 @@ class IdleCompactionService:
 
     async def sync(self, config: Config) -> None:
         """Start or wake the sweeper only while some configured entity enables it."""
-        if await self._worker.sync_progress(config):
+        if await self._worker.sync_progress(config, reload=True):
             self._loop.start()
             self._wake.set()
         else:

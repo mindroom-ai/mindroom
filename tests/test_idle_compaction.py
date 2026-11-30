@@ -422,11 +422,13 @@ def test_quiet_period_follows_the_route_and_honors_the_override(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reload", [False, True])
 async def test_idle_deadline_prevents_reloading_an_unchanged_warm_session(
     idle_compaction_env: _Environment,
     monkeypatch: pytest.MonkeyPatch,
+    reload: bool,
 ) -> None:
-    """The latest assistant touch and the route's exact cold TTL govern when history is read again."""
+    """A quiet-time deadline delays reads until it expires or the policy is reloaded."""
     case = idle_compaction_env
     assert case.config.defaults.compaction is not None
     assert case.config.defaults.compaction.idle is not None
@@ -455,7 +457,17 @@ async def test_idle_deadline_prevents_reloading_an_unchanged_warm_session(
     assert load.call_count == 1
     assert not case.summary.requests
 
-    case.now = deadline
+    if reload:
+        case.config.defaults.compaction.idle.idle_seconds = 60
+        service = IdleCompactionService(case.paths, lambda: case.config, case.worker.bot_provider, None)
+        service._worker.clock = lambda: case.now
+        case.worker = service._worker
+        try:
+            await service.sync(case.config)
+        finally:
+            await service.stop()
+    else:
+        case.now = deadline
     await case.sweep()
     assert load.call_count == 2
     assert _stored(store).summary is not None
