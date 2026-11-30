@@ -6,7 +6,6 @@ import asyncio
 import errno
 import gzip
 import json
-import os
 import stat
 import threading
 from datetime import date, datetime, timedelta
@@ -67,7 +66,7 @@ def test_prunes_expired_files_before_compressing_closed_days(
         copy(source, target, length)
 
     monkeypatch.setattr(retention.shutil, "copyfileobj", check_pruned)
-    assert retention.maintain_request_logs(tmp_path, today=_TODAY, retention_days=days)
+    retention.maintain_request_logs(tmp_path, today=_TODAY, retention_days=days)
     assert copied == [str(_log(tmp_path, age).resolve()) for age in sorted(kept, reverse=True)]
     for age in kept:
         assert gzip.decompress(_log(tmp_path, age).with_suffix(".jsonl.gz").read_bytes()) == _DATA
@@ -95,7 +94,7 @@ def test_maintenance_skips_unrelated_entries_and_never_overwrites_an_archive(tmp
     dangling.symlink_to(tmp_path / "missing")
     _log(tmp_path, 2).write_bytes(_DATA)
 
-    assert retention.maintain_request_logs(tmp_path, today=_TODAY, retention_days=7)
+    retention.maintain_request_logs(tmp_path, today=_TODAY, retention_days=7)
     assert live.read_bytes() == b"late append\n"
     assert gzip.decompress(archived.read_bytes()) == _DATA
     assert unrelated.read_bytes() == _DATA
@@ -130,7 +129,7 @@ def test_failed_compression_discards_temp_and_continues(
                 handle.write(b"late append\n")
 
     monkeypatch.setattr(retention.shutil, "copyfileobj", interrupt)
-    assert not retention.maintain_request_logs(tmp_path, today=_TODAY, retention_days=7)
+    retention.maintain_request_logs(tmp_path, today=_TODAY, retention_days=7)
     assert first.read_bytes() == _DATA + (b"late append\n" if modified else b"")
     assert not first.with_suffix(".jsonl.gz").exists()
     assert not list(tmp_path.glob(".*.tmp"))
@@ -144,7 +143,6 @@ def test_lock_contention_does_not_retry_on_every_request(tmp_path: Path) -> None
     past = _log(tmp_path, 1)
     past.write_bytes(_DATA)
     with advisory_file_lock(tmp_path / ".maintenance.lock"):
-        assert not retention.maintain_request_logs(tmp_path, today=_TODAY, retention_days=7)
         retention.schedule_request_log_maintenance(tmp_path, today=_TODAY, retention_days=7)
         assert retention.wait_for_request_log_maintenance(tmp_path)
         assert past.is_file()
@@ -156,94 +154,42 @@ def test_lock_contention_does_not_retry_on_every_request(tmp_path: Path) -> None
     assert not past.exists()
 
 
-def test_no_work_creates_no_thread_or_lock_and_caches_the_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A directory of today's/future logs and recent archives needs no maintenance worker."""
+def test_no_work_creates_no_lock_and_caches_the_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Today's and future logs and recent archives need no lock or repeat scans."""
     tmp_path = tmp_path.resolve()
     _log(tmp_path, 0).write_bytes(_DATA)
     _log(tmp_path, -1).write_bytes(_DATA)
     _log(tmp_path, 1).with_suffix(".jsonl.gz").write_bytes(gzip.compress(_DATA))
 
-    def unexpected(*_args: object, **_kwargs: object) -> NoReturn:
-        pytest.fail("unexpected worker or repeat scan")
-
-    monkeypatch.setattr(retention, "threading", SimpleNamespace(Thread=unexpected))
     retention.schedule_request_log_maintenance(tmp_path, today=_TODAY, retention_days=7)
+    assert retention.wait_for_request_log_maintenance(tmp_path)
     assert not (tmp_path / ".maintenance.lock").exists()
+
+    def unexpected(*_args: object, **_kwargs: object) -> NoReturn:
+        pytest.fail("unexpected repeat maintenance scan")
+
     monkeypatch.setattr(retention, "_has_maintenance_work", unexpected)
     retention.schedule_request_log_maintenance(tmp_path, today=_TODAY, retention_days=7)
+    assert retention.wait_for_request_log_maintenance(tmp_path)
 
 
-@pytest.mark.parametrize(("acl_inspection", "mode"), [(True, 0o640), (False, 0o600)])
-def test_archive_mode_requires_acl_inspection(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    acl_inspection: bool,
-    mode: int,
-) -> None:
-    """A group-readable log keeps its mode only if we can rule out access ACLs."""
-    if acl_inspection:
-        monkeypatch.setattr(os, "listxattr", lambda _fd: [], raising=False)
-    else:
-        monkeypatch.delattr(os, "listxattr", raising=False)
+def test_archive_is_owner_only_even_when_source_is_group_readable(tmp_path: Path) -> None:
+    """Gzip archives are private, regardless of the source's mode."""
     log = _log(tmp_path, 1)
     log.write_bytes(_DATA)
     log.chmod(0o640)
-    assert retention.maintain_request_logs(tmp_path, today=_TODAY, retention_days=7)
-    assert stat.S_IMODE(log.with_suffix(".jsonl.gz").stat().st_mode) == mode
-
-
-@pytest.mark.parametrize("acl_on_temp", [False, True])
-def test_archive_keeps_owner_only_mode_when_an_access_acl_is_present(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    acl_on_temp: bool,
-) -> None:
-    """Do not widen permissions for a source ACL or an ACL inherited by the archive temp file."""
-    path = _log(tmp_path, 1)
-    path.write_bytes(_DATA)
-    path.chmod(0o640)
-    source_inode = path.stat().st_ino
-
-    def listxattr(fd: int) -> list[str]:
-        on_source = os.fstat(fd).st_ino == source_inode
-        return ["system.posix_acl_access"] if on_source != acl_on_temp else []
-
-    monkeypatch.setattr(retention.os, "listxattr", listxattr, raising=False)
-    assert retention.maintain_request_logs(tmp_path, today=_TODAY, retention_days=7)
-    assert stat.S_IMODE(path.with_suffix(".jsonl.gz").stat().st_mode) == 0o600
-
-
-def test_archive_keeps_owner_only_mode_when_the_source_group_cannot_be_preserved(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A failed fchown must not make the gzip readable by a different group."""
-    source = tmp_path / "source"
-    target = tmp_path / "archive"
-    source.touch(mode=0o640)
-    target.touch(mode=0o600)
-    before = source.stat()
-    other_gid = target.stat().st_gid + 1
-    original = os.stat_result((*before[:5], other_gid, *before[6:]))
-
-    def deny_fchown(fd: int, uid: int, gid: int) -> None:
-        assert os.fstat(fd).st_ino == target.stat().st_ino
-        assert (uid, gid) == (-1, other_gid)
-        raise PermissionError(errno.EPERM, "Cannot preserve the source group")
-
-    monkeypatch.setattr(retention.os, "listxattr", lambda _fd: [], raising=False)
-    monkeypatch.setattr(retention.os, "fchown", deny_fchown, raising=False)
-    with source.open("rb") as data, target.open("rb+") as archive:
-        retention._copy_safe_mode(data.fileno(), archive.fileno(), original)
-    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    retention.maintain_request_logs(tmp_path, today=_TODAY, retention_days=7)
+    assert stat.S_IMODE(log.with_suffix(".jsonl.gz").stat().st_mode) == 0o600
 
 
 def test_release_without_work_does_not_create_a_lock(tmp_path: Path) -> None:
     """An unsuccessful append can leave no closed log to process when its claim is released."""
-    path = retention.acquire_active_log_path(_log(tmp_path.resolve(), 1))
-    retention.release_active_log_path(path, today=_TODAY, default_retention_days=7)
+    tmp_path = tmp_path.resolve()
+    yesterday = _TODAY - timedelta(days=1)
+    path = retention.acquire_active_log_path(_log(tmp_path, 1))
+    retention.schedule_request_log_maintenance(tmp_path, today=yesterday, retention_days=7)
+    assert retention.wait_for_request_log_maintenance(tmp_path)
+    retention.release_active_log_path(path, today=_TODAY)
     assert retention.wait_for_request_log_maintenance(tmp_path)
     assert not (tmp_path / ".maintenance.lock").exists()
 
@@ -283,13 +229,13 @@ async def test_request_write_schedules_maintenance_and_coalesces_a_config_change
     maintain = retention.maintain_request_logs
     passes: list[int] = []
 
-    def paused(log_dir: Path, *, today: date, retention_days: int) -> bool:
+    def paused(log_dir: Path, *, today: date, retention_days: int) -> None:
         passes.append(retention_days)
         if len(passes) == 1:
             assert threading.current_thread().daemon
             entered.set()
             assert resume.wait(10)
-        return maintain(log_dir, today=today, retention_days=retention_days)
+        maintain(log_dir, today=today, retention_days=retention_days)
 
     monkeypatch.setattr(retention, "maintain_request_logs", paused)
     inner = ScriptedModel([[TextDelta("dispatched")], [TextDelta("dispatched again")]])
@@ -355,20 +301,17 @@ async def test_midnight_release_preserves_logs_under_the_reloaded_policy(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("lazy_fallback", [False, True], ids=["existing-provider", "lazy-fallback"])
-async def test_old_config_cannot_reinstate_its_retention_policy(
+async def test_lazy_fallback_cannot_reinstate_its_retention_policy(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    lazy_fallback: bool,
 ) -> None:
-    """An old provider or a lazily built fallback must not delete the archive B elected to keep."""
+    """A fallback built after reload from an older snapshot cannot delete an archive the newer config keeps."""
     now = datetime(2026, 10, 3, 23, 59).astimezone()
     monkeypatch.setattr(request_log_stage, "datetime", SimpleNamespace(now=lambda: now))
     oct_2_archive = tmp_path / "llm-requests-2026-10-02.jsonl.gz"
     oct_2_archive.write_bytes(gzip.compress(_DATA))
     older_log = _request_log(tmp_path, 1)
-    provider_a = ScriptedModel([[TextDelta("A, first turn")], [TextDelta("A, second turn")]])
+    provider_a = ScriptedModel([[TextDelta("A, first turn")]])
     events = [event async for event in logged_stream(provider_a, _request(), log=older_log)]
     assert events == [TextDelta("A, first turn")]
 
@@ -378,16 +321,16 @@ async def test_old_config_cannot_reinstate_its_retention_policy(
     assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
     assert oct_2_archive.is_file()
 
-    if lazy_fallback:
-        provider_a = ScriptedModel([[TextDelta("A, second turn")]])
-        older_log = RequestLog(
-            model_name="fallback",
-            configured_provider=older_log.configured_provider,
-            debug=older_log.debug,
-            storage_root=tmp_path,
-        )
-    events = [event async for event in logged_stream(provider_a, _request(), log=older_log)]
-    assert events == [TextDelta("A, second turn")]
+    # The provider registry gives a lazily built fallback the original Config's debug snapshot.
+    fallback = ScriptedModel([[TextDelta("A, fallback")]])
+    fallback_log = RequestLog(
+        model_name="fallback",
+        configured_provider=older_log.configured_provider,
+        debug=older_log.debug,
+        storage_root=tmp_path,
+    )
+    events = [event async for event in logged_stream(fallback, _request(), log=fallback_log)]
+    assert events == [TextDelta("A, fallback")]
     assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
     assert gzip.decompress(oct_2_archive.read_bytes()) == _DATA
 
@@ -413,10 +356,10 @@ async def test_finishing_request_does_not_block_the_loop_on_a_held_active_lock(
             loop.call_soon_threadsafe(held.set)
             assert unlock.wait(10)
 
-    def signal_release(path: Path, log: RequestLog) -> None:
+    def signal_release(path: Path) -> None:
         loop.call_soon_threadsafe(releasing.set)
         assert threading.get_ident() != loop_thread
-        release(path, log)
+        release(path)
 
     monkeypatch.setattr(request_log_stage, "_release_log_path", signal_release)
     event = UsageReported(usage(3, 1)) if reports_usage else TextDelta("no usage")

@@ -24,7 +24,7 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from mindroom.config.models import ModelConfig  # noqa: E402
-from mindroom.constants import RuntimePaths, resolve_runtime_paths, runtime_env_path  # noqa: E402
+from mindroom.constants import RuntimePaths, llm_request_log_dir, resolve_runtime_paths, runtime_env_path  # noqa: E402
 from mindroom.llm.messages import Message  # noqa: E402
 from mindroom.llm.provider import ModelRequest, ModelTurn, complete  # noqa: E402
 from mindroom.providers.anthropic.messages import ClaudeProvider, build_provider  # noqa: E402
@@ -319,7 +319,7 @@ def resolve_storage_root(explicit_root: Path | None) -> Path:
 
 def find_latest_jsonl(storage_root: Path) -> Path:
     """Return the newest LLM request JSONL file under the storage root."""
-    log_dir = storage_root / "logs" / "llm_requests"
+    log_dir = llm_request_log_dir(None, storage_root)
     latest = max(
         [*log_dir.glob("*.jsonl.gz"), *log_dir.glob("*.jsonl")],
         key=lambda path: (path.name.removesuffix(".gz"), path.suffix != ".gz"),

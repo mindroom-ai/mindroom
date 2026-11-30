@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import PurePath, PureWindowsPath
 from typing import Any, Literal, Self, cast
 from urllib.parse import urlsplit
@@ -200,16 +201,10 @@ class BackgroundToolJobsConfig(BaseModel):
 _DEBUG_POLICY_GENERATIONS = itertools.count(1)
 
 
-def _next_debug_policy_generation() -> int:
-    return next(_DEBUG_POLICY_GENERATIONS)
-
-
 class DebugConfig(BaseModel):
     """Debug and diagnostic settings."""
 
-    __hash__ = None  # type: ignore[assignment]
     model_config = ConfigDict(extra="forbid")
-    _llm_request_log_policy_generation: int = PrivateAttr(default_factory=_next_debug_policy_generation)
 
     log_llm_requests: bool = Field(
         default=False,
@@ -222,30 +217,21 @@ class DebugConfig(BaseModel):
     llm_request_log_retention_days: int = Field(
         default=7,
         ge=0,
+        strict=True,
         description=(
             "Days of closed daily LLM request logs to keep; past days are gzip-compressed and files older than "
             "this many days are deleted (0 keeps compressed closed days indefinitely)"
         ),
     )
 
-    @field_validator("llm_request_log_retention_days", mode="before")
-    @classmethod
-    def _reject_boolean_retention_days(cls, value: object) -> object:
-        if isinstance(value, bool):
-            msg = "LLM request log retention days must be an integer, not a boolean"
-            raise ValueError(msg)  # noqa: TRY004 - Pydantic requires ValueError for structured validation errors
-        return value
-
-    @property
+    @cached_property
     def llm_request_log_policy_generation(self) -> int:
         """Monotonic generation of this debug config snapshot for request-log retention ordering."""
-        return self._llm_request_log_policy_generation
+        return next(_DEBUG_POLICY_GENERATIONS)
 
-    def __eq__(self, other: object) -> bool:
-        """Compare authored settings, not the private generation that Pydantic would otherwise include."""
-        if not isinstance(other, DebugConfig) or type(self) is not type(other):
-            return NotImplemented
-        return self.model_dump() == other.model_dump()
+    def model_post_init(self, _context: object, /) -> None:
+        """Assign the generation at config construction, even when a provider is built later."""
+        _ = self.llm_request_log_policy_generation
 
 
 def _normalize_tool_entry_overrides(

@@ -9864,6 +9864,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.providers.pipeline"
 depends_on = [
+    "mindroom.background_tasks",
     "mindroom.bounded_bytes",
     "mindroom.constants",
     "mindroom.llm",

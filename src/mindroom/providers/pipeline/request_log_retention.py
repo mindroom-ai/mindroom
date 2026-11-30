@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import errno
 import gzip
 import os
 import re
@@ -66,7 +65,7 @@ def acquire_active_log_path(canonical_path: Path) -> Path:
     return canonical_path
 
 
-def release_active_log_path(canonical_path: Path, *, today: date, default_retention_days: int | None = None) -> None:
+def release_active_log_path(canonical_path: Path, *, today: date) -> None:
     """Release one claim and queue a closed day's recheck without touching the filesystem."""
     with _active_lock:
         count = _active_log_paths.get(canonical_path, 0)
@@ -82,11 +81,10 @@ def release_active_log_path(canonical_path: Path, *, today: date, default_retent
         return
     log_dir = canonical_path.parent
     with _maintenance:
-        state = _states.setdefault(log_dir, _MaintenanceState())
-        days = state.retention_days if state.retention_days is not None else default_retention_days
-        if days is not None:
+        state = _states.get(log_dir)
+        if state is not None and state.retention_days is not None:
             # A straddling write may have been deferred or created after today's scan.
-            _enqueue(log_dir, state, (today, days), rescan=True)
+            _enqueue(log_dir, state, (today, state.retention_days), rescan=True)
 
 
 def _cutoff(today: date, retention_days: int) -> date:
@@ -119,39 +117,16 @@ def _archive_exists(target: Path) -> bool:
     return False
 
 
-def _copy_safe_mode(source_fd: int, tmp_fd: int, before: os.stat_result) -> None:
-    """Widen the temp file's owner-only mode only if it won't grant access to new readers."""
-    if not hasattr(os, "listxattr"):
-        # Keep owner-only mode on platforms such as macOS where we cannot inspect native ACLs.
-        return
-    # A temporary file may also have inherited an access ACL from the log directory.
-    for fd in (source_fd, tmp_fd):
-        try:
-            if "system.posix_acl_access" in os.listxattr(fd):
-                return
-        except OSError as error:
-            if error.errno not in {errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.ENODATA}:
-                return
-    if before.st_gid != os.fstat(tmp_fd).st_gid:
-        if not hasattr(os, "fchown"):
-            return
-        try:
-            os.fchown(tmp_fd, -1, before.st_gid)
-        except (OSError, NotImplementedError):
-            return
-    os.chmod(tmp_fd, stat.S_IMODE(before.st_mode))
-
-
-def _compress(path: Path) -> bool:
+def _compress(path: Path) -> None:
     with _active_lock:
         if path in _active_log_paths:
-            return False
+            return
     target = path.with_suffix(".jsonl.gz")
     if _archive_exists(target):
-        return True
+        return
     before = path.stat(follow_symlinks=False)
     if not stat.S_ISREG(before.st_mode):
-        return False
+        return
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -161,12 +136,13 @@ def _compress(path: Path) -> bool:
             delete=False,
         ) as tmp:
             tmp_path = Path(tmp.name)
-            with path.open("rb") as source:
-                with gzip.GzipFile(filename="", mode="wb", compresslevel=1, fileobj=tmp) as archive:
-                    shutil.copyfileobj(source, archive, length=1024 * 1024)
-                tmp.flush()
-                os.fsync(tmp.fileno())
-                _copy_safe_mode(source.fileno(), tmp.fileno(), before)
+            with (
+                path.open("rb") as source,
+                gzip.GzipFile(filename="", mode="wb", compresslevel=1, fileobj=tmp) as archive,
+            ):
+                shutil.copyfileobj(source, archive, length=1024 * 1024)
+            tmp.flush()
+            os.fsync(tmp.fileno())
         # Check and commit under the same lock that admits in-process writers.
         with _active_lock:
             after = path.stat(follow_symlinks=False)
@@ -176,7 +152,7 @@ def _compress(path: Path) -> bool:
                 after.st_mtime_ns,
                 after.st_ctime_ns,
             ):
-                return False
+                return
             if not _archive_exists(target):
                 tmp_path.replace(target)
                 tmp_path = None
@@ -184,35 +160,29 @@ def _compress(path: Path) -> bool:
     finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
-    return True
 
 
-def maintain_request_logs(log_dir: Path, *, today: date, retention_days: int) -> bool:
-    """Return whether a maintenance pass finished without contention, active files, or I/O failures."""
-    if not log_dir.is_dir():
-        return True
+def maintain_request_logs(log_dir: Path, *, today: date, retention_days: int) -> None:
+    """Prune expired logs and compress closed days without waiting on another maintenance process."""
+    if not log_dir.is_dir() or not _has_maintenance_work(log_dir, today=today, retention_days=retention_days):
+        return
     log_dir = log_dir.resolve()
     lock_path = log_dir / ".maintenance.lock"
     if lock_path.is_symlink() or (lock_file := try_exclusive_file_lock(lock_path)) is None:
-        return False
+        return
     try:
-        completed = True
         candidates = _maintenance_candidates(log_dir, today, retention_days)
         # All deletions first (orphans sort before expired logs), then compression oldest first.
         for path, remove in sorted(candidates, key=lambda item: (not item[1], item[0])):
             try:
                 if remove:
                     with _active_lock:
-                        if path in _active_log_paths:
-                            completed = False
-                        else:
+                        if path not in _active_log_paths:
                             path.unlink(missing_ok=True)
-                elif not _compress(path):
-                    completed = False
+                else:
+                    _compress(path)
             except OSError:
                 logger.warning("Failed to maintain LLM request log file", path=str(path), exc_info=True)
-                completed = False
-        return completed
     finally:
         release_file_lock(lock_file)
 
@@ -221,8 +191,7 @@ def _run_maintenance(log_dir: Path, state: _MaintenanceState, key: tuple[date, i
     while True:
         today, retention_days = key
         try:
-            if _has_maintenance_work(log_dir, today=today, retention_days=retention_days):
-                maintain_request_logs(log_dir, today=today, retention_days=retention_days)
+            maintain_request_logs(log_dir, today=today, retention_days=retention_days)
         except Exception:
             logger.exception("Failed to maintain LLM request logs", directory=str(log_dir))
         with _maintenance:
@@ -272,25 +241,7 @@ def schedule_request_log_maintenance(
             state.retention_days = retention_days
         if state.retention_days is None:
             return
-        retention_days = state.retention_days
-        key = (today, retention_days)
-        if state.running is not None:
-            _enqueue(log_dir, state, key)
-            return
-        if state.last_completed == key:
-            return
-    # Leave the state unlocked so other writers can publish their policy during the disk scan.
-    try:
-        has_work = _has_maintenance_work(log_dir, today=today, retention_days=retention_days)
-    except OSError:
-        logger.warning("Failed to scan LLM request logs", directory=str(log_dir), exc_info=True)
-        has_work = False
-    with _maintenance:
-        if state.retention_days == retention_days:
-            if has_work or state.running is not None:
-                _enqueue(log_dir, state, key)
-            else:
-                state.last_completed = key
+        _enqueue(log_dir, state, (today, state.retention_days))
 
 
 def wait_for_request_log_maintenance(log_dir: Path | None = None, timeout: float = 10.0) -> bool:

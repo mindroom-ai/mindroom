@@ -393,7 +393,7 @@ def _llm_request_log_paths(log_dir: Path) -> list[Path]:
                 for path in log_dir.iterdir()
                 if path.name.startswith("llm-requests-") and path.name.endswith((".jsonl", ".jsonl.gz"))
             ),
-            key=lambda path: (path.name.removesuffix(".gz"), path.suffix != ".gz", path.name),
+            key=lambda path: (path.name.removesuffix(".gz"), path.suffix != ".gz"),
         )
     except (FileNotFoundError, NotADirectoryError):
         if log_dir.exists():

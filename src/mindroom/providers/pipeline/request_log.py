@@ -7,15 +7,14 @@ Requests that never reach dispatch have no id, sink entry, or JSONL records.
 
 from __future__ import annotations
 
-import asyncio
 import json
-from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from time import monotonic, time
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import llm_request_log_dir
 from mindroom.llm.provider import ReasoningDelta, ReportedUsage, TextDelta, ToolCallReady, TurnCompleted, UsageReported
 from mindroom.llm.request_context import REQUEST_ATTRIBUTION_FIELDS, current_llm_request_log_context, json_safe
@@ -32,7 +31,7 @@ from mindroom.redaction import redact_sensitive_data
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Coroutine, Mapping, Sequence
+    from collections.abc import AsyncIterator, Mapping, Sequence
     from pathlib import Path
 
     from mindroom.config.models import DebugConfig
@@ -228,23 +227,8 @@ def _write_line(path: Path, payload: dict[str, Any]) -> None:
         handle.write(json.dumps(redacted) + "\n")
 
 
-async def _finish_log_write(write: Coroutine[Any, Any, None]) -> None:
-    """Let an accepted log write or release finish before propagating cancellation."""
-    task = asyncio.create_task(write)
-    try:
-        await asyncio.shield(task)
-    except asyncio.CancelledError:
-        while not task.done():
-            with suppress(asyncio.CancelledError):
-                await asyncio.wait((task,))
-        if not task.cancelled():
-            task.exception()
-        raise
-
-
-def _release_log_path(path: Path, log: RequestLog) -> None:
-    today = datetime.now().astimezone().date()
-    release_active_log_path(path, today=today, default_retention_days=log.debug.llm_request_log_retention_days)
+def _release_log_path(path: Path) -> None:
+    release_active_log_path(path, today=datetime.now().astimezone().date())
 
 
 def _log_usage(
@@ -389,7 +373,6 @@ class _RequestAttempt:
                 self.provider_attempt_id,
             )
             if active_log_path is not None and usage is not None:
-                path = active_log_path
                 response: dict[str, Any] = {
                     "timestamp": datetime.now().astimezone().isoformat(),
                     "record": "response",
@@ -404,16 +387,7 @@ class _RequestAttempt:
                         "cache_write_tokens": usage.tokens.cache_write_tokens,
                     },
                 }
-
-                def write_and_release() -> None:
-                    nonlocal active_log_path
-                    try:
-                        _write_line(path, response)
-                    finally:
-                        active_log_path = None
-                        _release_log_path(path, log)
-
-                await _finish_log_write(asyncio.to_thread(write_and_release))
+                await run_blocking_until_complete(_write_line, active_log_path, response)
         except Exception:
             logger.exception(
                 "Failed to emit LLM response telemetry",
@@ -423,9 +397,9 @@ class _RequestAttempt:
         finally:
             if active_log_path is not None:
                 try:
-                    await _finish_log_write(asyncio.to_thread(_release_log_path, active_log_path, log))
+                    await run_blocking_until_complete(_release_log_path, active_log_path)
                 except RuntimeError:
-                    _release_log_path(active_log_path, log)  # The executor may have already shut down.
+                    _release_log_path(active_log_path)  # The executor may have already shut down.
 
 
 async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: RequestLog) -> AsyncIterator[StreamEvent]:
@@ -475,12 +449,12 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
                     context=context,
                 )
             except BaseException:
-                _release_log_path(canonical_path, log)
+                _release_log_path(canonical_path)
                 raise
             current_attempt.active_log_path = canonical_path
 
         try:
-            await _finish_log_write(asyncio.to_thread(write))
+            await run_blocking_until_complete(write)
         except Exception:
             logger.exception("Failed to persist LLM request log", model_name=log.model_name, model_id=inner.identity.id)
 

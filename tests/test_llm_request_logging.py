@@ -8,7 +8,7 @@ from enum import StrEnum
 import pytest
 from pydantic import ValidationError
 
-from mindroom.config.main import Config
+from mindroom.config.main import Config, dashboard_config_schema
 from mindroom.config.models import DebugConfig
 from mindroom.constants import MATRIX_SOURCE_EVENT_IDS_METADATA_KEY, MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY
 from mindroom.llm.request_context import RequestAttribution, current_llm_request_log_context, json_safe
@@ -32,7 +32,6 @@ def test_debug_config_parses() -> None:
         llm_request_log_dir="custom-logs",
         llm_request_log_retention_days=14,
     )
-    assert config.debug.llm_request_log_policy_generation < same_settings.llm_request_log_policy_generation
     assert config.debug == same_settings
     assert DebugConfig().llm_request_log_retention_days == 7
     assert DebugConfig(llm_request_log_retention_days=0).llm_request_log_retention_days == 0
@@ -42,9 +41,20 @@ def test_debug_config_parses() -> None:
     )
 
 
-@pytest.mark.parametrize("value", [-1, True, False])
+def test_debug_policy_generation_is_internal_to_the_snapshot() -> None:
+    """Log ordering is assigned eagerly and copied without changing config identity or dashboard fields."""
+    older, newer = DebugConfig(), DebugConfig()
+    assert older == newer
+    assert newer.llm_request_log_policy_generation > older.llm_request_log_policy_generation
+    assert older.model_copy().llm_request_log_policy_generation == older.llm_request_log_policy_generation
+    key = "llm_request_log_policy_generation"
+    assert key not in older.model_dump()
+    assert key not in dashboard_config_schema()["$defs"]["DebugConfig"]["properties"]
+
+
+@pytest.mark.parametrize("value", [-1, True, False, "7", 7.0])
 def test_debug_config_rejects_invalid_retention_days(value: object) -> None:
-    """Negative durations and YAML booleans are not valid retention settings."""
+    """Retention accepts only nonnegative integers, not booleans, strings, or floats."""
     with pytest.raises(ValidationError, match="llm_request_log_retention_days"):
         DebugConfig.model_validate({"llm_request_log_retention_days": value})
 
