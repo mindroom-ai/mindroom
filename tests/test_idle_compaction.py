@@ -496,7 +496,9 @@ async def test_latest_native_checkpoint_sizes_what_replays_not_the_request_it_re
     native = adapter.native_compaction_settings(threshold=9600, history_generation="", allow_authored=True)
     assert native is not None
     record_native_checkpoint(
-        answer, [{"type": "compaction", "id": "cmp", "encrypted_content": "small-checkpoint"}], native
+        answer,
+        [{"type": "compaction", "id": "cmp", "encrypted_content": "small-checkpoint"}],
+        native,
     )
     store = case.seed(run)
     await case.sweep()
