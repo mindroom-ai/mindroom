@@ -605,21 +605,21 @@ def _extra(model: BaseModel | None) -> dict[str, Any]:
     return dict(model.model_extra or {}) if model is not None else {}
 
 
-def _detail(usage: Mapping[str, Any], section: str, name: str) -> int:
+def _detail(usage: Mapping[str, Any], section: str, name: str) -> int | None:
     details = usage.get(section)
     value = details.get(name) if isinstance(details, Mapping) else None
-    return value if isinstance(value, int) else 0
+    return value if isinstance(value, int) else None
 
 
 def _usage_metrics(usage: Mapping[str, Any]) -> MessageMetrics:
     counts = TokenCounts(
         input_tokens=usage.get("prompt_tokens") or 0,
         output_tokens=usage.get("completion_tokens") or 0,
-        cache_read_tokens=_detail(usage, "prompt_tokens_details", "cached_tokens"),
-        cache_write_tokens=_detail(usage, "prompt_tokens_details", "cache_write_tokens"),
-        reasoning_tokens=_detail(usage, "completion_tokens_details", "reasoning_tokens"),
-        audio_input_tokens=_detail(usage, "prompt_tokens_details", "audio_tokens"),
-        audio_output_tokens=_detail(usage, "completion_tokens_details", "audio_tokens"),
+        cache_read_tokens=_detail(usage, "prompt_tokens_details", "cached_tokens") or 0,
+        cache_write_tokens=_detail(usage, "prompt_tokens_details", "cache_write_tokens") or 0,
+        reasoning_tokens=_detail(usage, "completion_tokens_details", "reasoning_tokens") or 0,
+        audio_input_tokens=_detail(usage, "prompt_tokens_details", "audio_tokens") or 0,
+        audio_output_tokens=_detail(usage, "completion_tokens_details", "audio_tokens") or 0,
     ).with_totals()
     # ``with_totals`` derives the audio total; the token total is the one the provider reports.
     return MessageMetrics(tokens=replace(counts, total_tokens=usage.get("total_tokens") or 0))
@@ -679,7 +679,10 @@ class ChatStream:
     """
 
     wire: ChatWire
+    breakpoint_cache: bool = field(default=False, kw_only=True)
     parts: ChatTurnParts = field(default_factory=ChatTurnParts)
+    _cache_read_reported: bool = False
+    _cache_write_reported: bool = False
     _content: list[str] = field(default_factory=list)
     _reasoning: list[str] = field(default_factory=list)
     _calls: dict[int, dict[str, Any]] = field(default_factory=dict)
@@ -767,8 +770,21 @@ class ChatStream:
         if (usage := _chunk_usage(chunk, self.wire)) is None:
             return []
         metrics = _usage_metrics(usage)
-        self.parts.usage = metrics if self.parts.usage is None else self.parts.usage + metrics
-        return [UsageReported(self.parts.usage, final=False)]
+        if self.parts.usage is not None:
+            metrics = self.parts.usage + metrics
+        if self.breakpoint_cache:
+            # Within one request, later usage chunks can omit counters that an earlier chunk reported.
+            self._cache_read_reported |= _detail(usage, "prompt_tokens_details", "cached_tokens") is not None
+            self._cache_write_reported |= _detail(usage, "prompt_tokens_details", "cache_write_tokens") is not None
+            # Billed counters already preserve positive cache usage; only explicit zeros need context.
+            if (
+                self._cache_read_reported
+                and self._cache_write_reported
+                and metrics.tokens.cache_read_tokens == metrics.tokens.cache_write_tokens == 0
+            ):
+                metrics.context = TokenCounts(input_tokens=metrics.tokens.input_tokens)
+        self.parts.usage = metrics
+        return [UsageReported(metrics, final=False)]
 
     def finish(self) -> list[StreamEvent]:
         """End the consumed stream and return the text it held back; ``parts`` then holds the finished turn."""

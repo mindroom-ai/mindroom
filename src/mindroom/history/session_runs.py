@@ -8,19 +8,17 @@ turn once it completes, however long it ran or waited for approval.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, NotRequired, TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
-from pydantic import FiniteFloat, NonNegativeInt, TypeAdapter
-
-from mindroom.history.storage import has_queued_force_compaction
 from mindroom.history.types import HistoryScope
 from mindroom.llm.runs import RunRecord, RunStatus
-from mindroom.session_ids import create_session_id
 from mindroom.session_storage.store import logged_runs
 from mindroom.session_storage.summary_rows import read_redaction_basis
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
+
+    from pydantic import FiniteFloat, NonNegativeInt
 
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.store import ConversationStore, LoggedRun
@@ -49,67 +47,6 @@ class Cursor(TypedDict):
     # When the current failures began, so a reader can give up on turns that keep failing.
     failing_since: FiniteFloat
     retry_at: FiniteFloat
-    quiet_basis: NotRequired[int]  # Session update time for a quiet deadline, absent for failure backoff.
-
-
-class IdleEntityProgress(TypedDict):
-    """Per-entity idle sweep progress, partitioned by storage scope."""
-
-    restarted_at: int | None
-    scopes: dict[str, dict[str, Cursor]]
-    watermarks: dict[str, int]
-
-
-class IdleCompactionState(TypedDict):
-    """Persisted idle sweep progress, including opt-out markers for retired entities."""
-
-    started_at: int
-    entities: dict[str, IdleEntityProgress | None]
-
-
-_IDLE_STATE: TypeAdapter[IdleCompactionState] = TypeAdapter(IdleCompactionState)
-
-
-def parse_idle_compaction_state(payload: bytes) -> IdleCompactionState:
-    """Read the current idle sweep format without coercing malformed progress."""
-    return _IDLE_STATE.validate_json(payload, strict=True, extra="forbid")
-
-
-def reconcile_idle_entities(
-    previous: Mapping[str, IdleEntityProgress | None],
-    enabled: Mapping[str, bool],
-    *,
-    restart_at: int,
-    reset_quiet: bool,
-) -> dict[str, IdleEntityProgress | None]:
-    """Clear active quiet waits on reload and mark retired entities so they start a fresh watch."""
-    entities = {name: previous.get(name) if enabled.get(name) else None for name in (*enabled, *previous)}
-    for name, active in enabled.items():
-        if not active:
-            continue
-        if (progress := entities[name]) is None:
-            since = restart_at if name in previous else None
-            entities[name] = IdleEntityProgress(restarted_at=since, scopes={}, watermarks={})
-        elif reset_quiet:
-            for sessions in progress["scopes"].values():
-                for cursor in sessions.values():
-                    if cursor.pop("quiet_basis", None) is not None or not cursor["failures"]:
-                        cursor["retry_at"] = 0
-    return entities
-
-
-def matrix_location(session_id: str, runs: Sequence[AnyRunRecord]) -> tuple[str, str | None, str | None] | None:
-    """Return the Matrix room, thread and latest requester if the runs agree with the session ID."""
-    for run in reversed(runs):
-        metadata = run.metadata or {}
-        room_id, requester_id = metadata.get("room_id"), metadata.get("requester_id")
-        if not isinstance(room_id, str) or not room_id:
-            continue
-        thread_id = session_id.removeprefix(f"{room_id}:") if session_id.startswith(f"{room_id}:") else None
-        if (thread_id is None or thread_id.startswith("$")) and create_session_id(room_id, thread_id) == session_id:
-            return room_id, thread_id, requester_id if isinstance(requester_id, str) else None
-        break
-    return None
 
 
 @dataclass(frozen=True)
@@ -151,42 +88,6 @@ def updated_sessions(storage: ConversationStore, *, since: int) -> list[tuple[st
         for session_id, updated_at in storage.list_updated_sessions(since=since)
         if _WORKFLOW_SESSION_MARKER not in session_id
     ]
-
-
-def scan_idle_sessions(
-    storage: ConversationStore,
-    cursors: Mapping[str, Cursor],
-    *,
-    watermark: int,
-    now: float,
-    stale_before: int,
-    contact: Callable[[str], bool] | None,
-) -> tuple[int, list[tuple[str, int]]]:
-    """Return the due sessions and a watermark that retires only an expired, caught-up prefix."""
-    due = []
-    floor = stale_before
-    for session_id, updated_at in updated_sessions(storage, since=watermark - 1):
-        if session_id.startswith(DELEGATION_SESSION_PREFIX) or (contact is not None and contact(session_id)):
-            continue
-        cursor = cursors.get(session_id)
-        if cursor is not None and cursor["updated_at"] >= updated_at:
-            continue
-        forced = has_queued_force_compaction(storage, session_id)
-        if forced and updated_at < stale_before:
-            continue  # Foreground compaction still owns it, but it no longer pins idle progress.
-        floor = min(floor, updated_at)
-        if not forced and (
-            cursor is None or cursor["retry_at"] <= now or cursor.get("quiet_basis", updated_at) < updated_at
-        ):
-            due.append((session_id, updated_at))
-    return max(watermark, floor), due
-
-
-def retire_idle_cursors(cursors: dict[str, Cursor], before: int) -> None:
-    """Forget caught-up snapshots below the watermark without dropping backoff or quiet waits."""
-    for session_id, cursor in cursors.copy().items():
-        if cursor["updated_at"] < before and not (cursor["retry_at"] or cursor["failures"]):
-            del cursors[session_id]
 
 
 def matrix_turns(storage: ConversationStore, session_id: str) -> list[LoggedRun]:

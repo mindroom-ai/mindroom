@@ -466,6 +466,7 @@ class ResponseLifecycleCoordinator:
     # The sources of the replies a restart cut short. Their replay resumes an answer that began before any turn of
     # this instance, so it never tells the turn it waits behind, such as a job follow-up, that a newer message arrived.
     continued_sources: frozenset[str] = frozenset()
+    on_response_finished: Callable[[MessageTarget, str | None], None] | None = field(default=None, repr=False)
 
     def follow_approval_holds(self, signals: ApprovalSignals, principal_id: str, freed: Callable[[str], None]) -> None:
         """Hold the conversation of each paused reply of ``principal_id``, from the ones paused now, until it ends.
@@ -770,6 +771,7 @@ class ResponseLifecycleCoordinator:
         mid_turn_gate: MidTurnGate | None = None,
         notices: Sequence[QueuedHumanNoticeReservation] = (),
         mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
+        notify_response_finished: bool = True,
     ) -> _LockedResponseResult:
         """Run one locked response operation with shared queued-message bookkeeping.
 
@@ -823,6 +825,12 @@ class ResponseLifecycleCoordinator:
                 notice.release()
             if reservation is not None:
                 await reservation.release()
+                # Different requesters can have separate histories under the same lifecycle key.
+                if notify_response_finished and self.on_response_finished is not None:
+                    try:
+                        self.on_response_finished(target, response_envelope.requester_id)
+                    except Exception:
+                        logger.exception("Response-finished callback failed", **target.log_context)
 
 
 @dataclass

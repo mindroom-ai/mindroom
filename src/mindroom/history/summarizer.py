@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal, NamedTuple
@@ -21,7 +22,13 @@ from mindroom.history.summary_call import (
 )
 from mindroom.history.summary_fork import prepare_fork_request
 from mindroom.history.summary_input import build_summary_input, minimum_summary_input_tokens, whole_run_input_tokens
-from mindroom.llm.errors import AuthenticationFailed, ContextWindowExceeded, ModelSafeguardRefusal, ProviderError
+from mindroom.llm.errors import (
+    AuthenticationFailed,
+    ContextWindowExceeded,
+    ModelSafeguardRefusal,
+    ProviderError,
+    WarmCacheUnavailableError,
+)
 from mindroom.logging_config import get_logger
 from mindroom.native_compaction import checkpoint_tail, iter_readable_checkpoints, replay_basis
 from mindroom.providers import registry as provider_registry
@@ -76,6 +83,7 @@ class Summarizer:
     scope: HistoryScope
     on_usage: SummaryUsageRecorder | None
     before_request: Callable[[], None] | None = None
+    clock: Callable[[], float] = time.time
 
     def check_request_allowed(self) -> None:
         """Let the caller stop compaction before paying for a summary attempt."""
@@ -92,7 +100,7 @@ class ChunkState:
     fork: SummaryFork | None = None
     shrunk_budget_tokens: int | None = None
     xml_max_attempts: int | None = None
-    terminal_budget_errors: bool = False
+    fork_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -227,12 +235,15 @@ async def _try_fork_summary(
     *,
     max_summary_tokens: int | None,
     model: ModelProvider | None,
+    fork_only: bool = False,
 ) -> SummaryChunk | None:
     fork_request, skip_reason = await asyncio.to_thread(
         prepare_fork_request,
         fork,
         summary_prompt=summarizer.prompt,
         summary_model_identity=state.current_model.model.identity,
+        fork_only=fork_only,
+        clock=summarizer.clock,
     )
     fields: dict[str, object] = {
         "session_id": summarizer.session_id,
@@ -241,8 +252,15 @@ async def _try_fork_summary(
         "mid_turn": fork.mid_turn,
     }
     if fork_request is None:
-        logger.info("Compaction fork skipped", **fields, compaction_strategy="xml", fork_skip_reason=skip_reason)
+        logger.info(
+            "Compaction fork skipped",
+            **fields,
+            compaction_strategy="skipped" if fork_only else "xml",
+            fork_skip_reason=skip_reason,
+        )
         return None
+    # A fork-only call cannot make progress when even the minimum replay wrapper will not fit.
+    await _check_summary_budget("", max_summary_tokens if fork_only else None, model)
 
     reported_usage: list[MessageMetrics] = []
     started = asyncio.get_running_loop().time()
@@ -274,10 +292,14 @@ async def _try_fork_summary(
             reject_tool_calls=True,
         )
         await _check_summary_budget(summary, max_summary_tokens, model)
+    except WarmCacheUnavailableError as exc:
+        log_outcome("Compaction fork skipped", info=True, compaction_strategy="skipped", fork_skip_reason=str(exc))
+        return None
     except (AuthenticationFailed, asyncio.CancelledError):
         raise
     except Exception as exc:
-        if state.terminal_budget_errors and isinstance(exc, SummaryBudgetExceededError):
+        if fork_only:
+            log_outcome("Compaction fork failed", compaction_strategy="fork", error=failure_text(exc))
             raise
         _handle_fork_failure(exc, state, log_outcome)
         return None
@@ -322,23 +344,30 @@ async def summarize_chunk(
     max_summary_tokens: int | None = None,
     model: ModelProvider | None = None,
     xml_budget: Literal["each_chunk", "last_chunk", "none"] = "each_chunk",
+    fork_only: bool = False,
 ) -> SummaryChunk | None:
-    """Try the warm fork once, else summarize an XML prefix and validate its replay fit if required."""
+    """Try the warm fork once, else summarize an XML prefix unless the caller requires a fork."""
     st = state if state is not None else ChunkState(summarizer.model, summarizer.fallback)
-    if st.terminal_budget_errors:
-        # Even the minimum replay wrapper must fit.
-        await _check_summary_budget("", max_summary_tokens, model)
+    fork_only = fork_only or st.fork_only
     if st.fork is not None and runs:
         fork, st.fork = st.fork, None
-        chunk = await _try_fork_summary(summarizer, st, fork, runs, max_summary_tokens=max_summary_tokens, model=model)
+        chunk = await _try_fork_summary(
+            summarizer,
+            st,
+            fork,
+            runs,
+            max_summary_tokens=max_summary_tokens,
+            model=model,
+            fork_only=fork_only,
+        )
         if chunk is not None:
             return chunk
+    if fork_only:
+        return None
     chunk = await _summarize_xml_chunk(summarizer, previous_summary, runs, st)
-    if chunk is None:
-        if st.terminal_budget_errors:
-            msg = "No compactable content fit the summary input budget."
-            raise SummaryBudgetExceededError(msg)
-    elif xml_budget == "each_chunk" or (xml_budget == "last_chunk" and len(chunk.included_runs) == len(runs)):
+    if chunk is not None and (
+        xml_budget == "each_chunk" or (xml_budget == "last_chunk" and len(chunk.included_runs) == len(runs))
+    ):
         await _check_summary_budget(chunk.summary, max_summary_tokens, model)
     return chunk
 
@@ -439,7 +468,6 @@ async def _summarize_xml_chunk(  # noqa: PLR0915
                     input_tokens=input_est,
                     minimum_progress_input_tokens=min_tokens,
                     error=exc,
-                    terminal_budget_errors=st.terminal_budget_errors,
                 )
                 if decision is None:
                     raise

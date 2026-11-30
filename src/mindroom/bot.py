@@ -235,6 +235,8 @@ def create_bot_for_entity(
     entity_name: str,
     agent_user: AgentMatrixUser,
     orchestrator: OrchestratorRuntime,
+    *,
+    on_response_finished: Callable[[MessageTarget, str | None], None] | None = None,
 ) -> AgentBot:
     """Create the bot for one configured entity, the owner account, a team, or an agent, in its configured rooms.
 
@@ -247,7 +249,7 @@ def create_bot_for_entity(
         msg = f"Entity '{entity_name}' not found in configuration."
         raise ValueError(msg)
     rooms = resolve_room_aliases(get_rooms_for_entity(entity_name, config), orchestrator.runtime_paths)
-    return AgentBot(agent_user, rooms=rooms, orchestrator=orchestrator)
+    return AgentBot(agent_user, rooms=rooms, orchestrator=orchestrator, on_response_finished=on_response_finished)
 
 
 class AgentBot:
@@ -314,6 +316,7 @@ class AgentBot:
         *,
         rooms: list[str],
         orchestrator: OrchestratorRuntime,
+        on_response_finished: Callable[[MessageTarget, str | None], None] | None = None,
     ) -> None:
         """Build one bot generation, which reads the config, gate, membership index, and journal its runtime owns."""
         self._approval_runtime_generation = uuid4().hex
@@ -406,7 +409,7 @@ class AgentBot:
                 get_agent_bot=lambda name: self.orchestrator.agent_bots.get(name),
             ),
         )
-        self._init_runtime_components()
+        self._init_runtime_components(on_response_finished=on_response_finished)
 
     def journal_principal(self) -> PrincipalStore:
         """Return this bot's principal-bound projection view, once the journal is open."""
@@ -427,7 +430,11 @@ class AgentBot:
         target = MessageTarget.resolve(room_id, None, None, room_mode=True)
         return await self._turn_store.redacted_history_events(target, event_ids)
 
-    def _init_runtime_components(self) -> None:
+    def _init_runtime_components(
+        self,
+        *,
+        on_response_finished: Callable[[MessageTarget, str | None], None] | None = None,
+    ) -> None:
         """Initialize runtime-only helpers that depend on bound instance methods."""
         if not self.agent_user.user_id:
             msg = f"Missing Matrix ID for {self.agent_name!r} during runtime initialization"
@@ -669,7 +676,7 @@ class AgentBot:
             redacted_history_events=self._turn_store.redacted_history_events,
             replies=self._reply_runtime,
         )
-        self._build_reply_turn_owners(reply_turn_deps)
+        self._build_reply_turn_owners(reply_turn_deps, on_response_finished=on_response_finished)
         self._decryption_diagnostics = DecryptionDiagnostics(
             agent_name=self.agent_name,
             runtime=self._runtime_view,
@@ -1217,14 +1224,19 @@ class AgentBot:
         self._journal_dispatcher.wake()
         return True
 
-    def _build_reply_turn_owners(self, deps: ReplyTurnDeps) -> None:
+    def _build_reply_turn_owners(
+        self,
+        deps: ReplyTurnDeps,
+        *,
+        on_response_finished: Callable[[MessageTarget, str | None], None] | None = None,
+    ) -> None:
         """Build one reply turn's owners so the dependency between them runs one way.
 
         The response runner hands paused turns to the approval runner, and both settle through the locked turns, which
         know neither.
         """
         self._cli_waiters = CliWaiters()
-        lifecycle_coordinator = ResponseLifecycleCoordinator()
+        lifecycle_coordinator = ResponseLifecycleCoordinator(on_response_finished=on_response_finished)
         inbox = InboxResponses(
             logger=self.logger,
             replies=deps.replies,

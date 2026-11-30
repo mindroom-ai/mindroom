@@ -1497,13 +1497,7 @@
             "enabled": true,
             "idle_seconds": null,
             "threshold_tokens": null,
-            "threshold_percent": null,
-            "sweep_interval_seconds": 300,
-            "max_sessions_per_cycle": 5,
-            "max_sessions_per_scope_per_cycle": 2,
-            "retry_cooldown_seconds": 300,
-            "max_retry_cooldown_seconds": 3600,
-            "stale_ttl_seconds": 86400
+            "threshold_percent": null
           },
           "description": "Idle compaction settings; null disables idle compaction by default"
         }
@@ -1892,12 +1886,6 @@
             "idle": {
               "enabled": true,
               "idle_seconds": null,
-              "max_retry_cooldown_seconds": 3600,
-              "max_sessions_per_cycle": 5,
-              "max_sessions_per_scope_per_cycle": 2,
-              "retry_cooldown_seconds": 300,
-              "stale_ttl_seconds": 86400,
-              "sweep_interval_seconds": 300,
               "threshold_percent": null,
               "threshold_tokens": null
             }
@@ -3058,11 +3046,11 @@
     },
     "IdleCompactionConfig": {
       "additionalProperties": false,
-      "description": "Idle compaction defaults and global sweep limits.",
+      "description": "Warm-cache idle compaction settings.",
       "properties": {
         "enabled": {
           "default": true,
-          "description": "Whether to compact large conversations while idle",
+          "description": "Whether to compact large idle conversations while their prompt cache is still warm",
           "title": "Enabled",
           "type": "boolean"
         },
@@ -3077,7 +3065,7 @@
             }
           ],
           "default": null,
-          "description": "Quiet time in seconds; null uses cache lifetime",
+          "description": "Quiet time in seconds; null schedules just before the warm cache expires",
           "title": "Idle Seconds"
         },
         "threshold_tokens": {
@@ -3108,48 +3096,6 @@
           "default": null,
           "description": "Idle threshold as a replay fraction",
           "title": "Threshold Percent"
-        },
-        "sweep_interval_seconds": {
-          "default": 300,
-          "description": "Seconds between sweeps",
-          "minimum": 5,
-          "title": "Sweep Interval Seconds",
-          "type": "integer"
-        },
-        "max_sessions_per_cycle": {
-          "default": 5,
-          "description": "Maximum compaction attempts per sweep",
-          "minimum": 1,
-          "title": "Max Sessions Per Cycle",
-          "type": "integer"
-        },
-        "max_sessions_per_scope_per_cycle": {
-          "default": 2,
-          "description": "Maximum attempts per scope per sweep",
-          "minimum": 1,
-          "title": "Max Sessions Per Scope Per Cycle",
-          "type": "integer"
-        },
-        "retry_cooldown_seconds": {
-          "default": 300,
-          "description": "Initial retry delay in seconds",
-          "minimum": 1,
-          "title": "Retry Cooldown Seconds",
-          "type": "integer"
-        },
-        "max_retry_cooldown_seconds": {
-          "default": 3600,
-          "description": "Maximum retry delay in seconds",
-          "minimum": 1,
-          "title": "Max Retry Cooldown Seconds",
-          "type": "integer"
-        },
-        "stale_ttl_seconds": {
-          "default": 86400,
-          "description": "Seconds to keep retrying a failing session",
-          "minimum": 60,
-          "title": "Stale Ttl Seconds",
-          "type": "integer"
         }
       },
       "title": "IdleCompactionConfig",
@@ -3183,7 +3129,7 @@
             }
           ],
           "default": null,
-          "description": "Quiet time in seconds before idle compaction",
+          "description": "Quiet time in seconds before warm-only idle compaction",
           "title": "Idle Seconds"
         },
         "threshold_tokens": {
@@ -7133,12 +7079,6 @@
           "idle": {
             "enabled": true,
             "idle_seconds": null,
-            "max_retry_cooldown_seconds": 3600,
-            "max_sessions_per_cycle": 5,
-            "max_sessions_per_scope_per_cycle": 2,
-            "retry_cooldown_seconds": 300,
-            "stale_ttl_seconds": 86400,
-            "sweep_interval_seconds": 300,
             "threshold_percent": null,
             "threshold_tokens": null
           },

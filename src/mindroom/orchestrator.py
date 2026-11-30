@@ -171,6 +171,7 @@ if TYPE_CHECKING:
     from mindroom.desktop.identity import DesktopControllerIdentity
     from mindroom.event_journal import ApprovalContinuation, ApprovalDeliveryView
     from mindroom.event_journal.approval_signals import EndedApproval
+    from mindroom.matrix.users import AgentMatrixUser
 
     from .config.main import Config
     from .constants import RuntimePaths
@@ -845,6 +846,14 @@ class _MultiAgentOrchestrator:
         """Validate persisted managed Matrix identities for the live config."""
         validate_entity_accounts(self.config, self.runtime_paths)
 
+    def _create_managed_bot(self, entity_name: str, user: AgentMatrixUser) -> AgentBot:
+        return create_bot_for_entity(
+            entity_name,
+            user,
+            self,
+            on_response_finished=partial(self._idle_compaction.note_turn_finished, entity_name),
+        )
+
     async def _create_bots(self, entity_names: set[str]) -> dict[str, AgentBot]:
         """Prepare Matrix accounts, then build bots for entities the published config configures."""
         entity_users = await prepare_managed_accounts(
@@ -855,7 +864,7 @@ class _MultiAgentOrchestrator:
             update_runtime_state=not self.running,
         )
         return {
-            entity_name: create_bot_for_entity(entity_name, entity_users[entity_name], self)
+            entity_name: self._create_managed_bot(entity_name, entity_users[entity_name])
             for entity_name in sorted(entity_names)
         }
 
@@ -864,7 +873,7 @@ class _MultiAgentOrchestrator:
         if bot.agent_name != ROUTER_AGENT_NAME or (bot.agent_user.password or bot.agent_user.access_token) is not None:
             return bot
         user = await prepare_owner_account(self.config, self.runtime_paths)
-        return create_bot_for_entity(ROUTER_AGENT_NAME, user, self)
+        return self._create_managed_bot(ROUTER_AGENT_NAME, user)
 
     def observe_room_activity(self, room_id: str) -> None:
         """Let thread exports know that a bot admitted a conversation event in one room."""
@@ -1065,7 +1074,7 @@ class _MultiAgentOrchestrator:
         await self._sync_mcp_manager(config)
         self._configure_approval_store_transport()
         for entity_name in entity_names:
-            self.fleet.add(entity_name, create_bot_for_entity(entity_name, entity_users[entity_name], self))
+            self.fleet.add(entity_name, self._create_managed_bot(entity_name, entity_users[entity_name]))
 
         logger.info("Initialized agent bots", count=len(self.agent_bots))
 

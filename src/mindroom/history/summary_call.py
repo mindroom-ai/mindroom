@@ -147,9 +147,8 @@ class SummaryRetryPolicy:
         input_tokens: int,
         minimum_progress_input_tokens: int,
         error: Exception,
-        terminal_budget_errors: bool = False,
     ) -> _SummaryRetryDecision | None:
-        """Return the next retry action, or None when retries end or the caller treats budget errors as terminal.
+        """Return the next retry action, or None when retries end.
 
         The decision kind is authoritative so callers cannot independently
         reclassify the error and apply shrink-only safeguards to a same-budget
@@ -158,7 +157,7 @@ class SummaryRetryPolicy:
         every run; shrink targets clamp there so a granted shrink is issued only
         when it rebuilds to a strictly smaller request with summarizable content.
         """
-        if attempt >= self.max_attempts or (terminal_budget_errors and isinstance(error, SummaryBudgetExceededError)):
+        if attempt >= self.max_attempts:
             return None
         if self.should_shrink(error):
             smaller_budget = min(

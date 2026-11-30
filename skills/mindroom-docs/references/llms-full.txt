@@ -4033,14 +4033,14 @@ The `Compaction summary chunk` events and the `compaction_*` fields of `Dispatch
 
 ### Idle compaction
 
-Automatic text compaction also summarizes large Matrix conversations in the background after their prompt cache goes cold.
-The worker considers only conversations updated since it began watching their scope. It skips busy conversations, scopes with authored replay limits, and conversations that free tool-output pruning would shrink enough.
-Idle compaction skips resolved Matrix threads.
+After a reply, MindRoom can summarize a large Matrix conversation in the background by reusing the reply's warm prompt cache on the same model.
+By default it waits until just before the cache expires (about 3 minutes 24 seconds on a standard Anthropic route, or 50 minutes with its extended cache, if the conversation stays quiet).
+Idle compaction skips cold or uncached conversations, resolved threads, and scopes with authored replay limits. It has no cold-summary fallback.
 Idle compaction sends no Matrix notice. It appears in logs, the usage ledger, and `compaction:before` and `compaction:after` hooks with `kind="idle"`.
 
 Set `defaults.compaction.idle.enabled: false` or `defaults.compaction.idle: null` to turn it off without changing foreground compaction.
 An agent or team can override `compaction.idle` with `enabled`, `idle_seconds`, `threshold_tokens`, or `threshold_percent`, or set it to `null` to opt out.
-The default quiet period is the active model route's cold cache TTL, or 3,600 seconds on an uncached route. Set `idle_seconds` to override it.
+Set `idle_seconds` to a positive whole number, such as `120` for an earlier attempt on an extended cache. An override that leaves too little time before expiry skips idle compaction.
 The default idle threshold is half the foreground trigger. Set either `threshold_tokens` or `threshold_percent` (of the replay window), not both.
 
 ### Manual compaction

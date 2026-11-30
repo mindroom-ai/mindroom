@@ -6283,6 +6283,27 @@ async def test_queued_lifecycle_reservation_preserves_notice_for_older_active_re
 
 
 @pytest.mark.asyncio
+async def test_response_finished_notifies_requester_even_when_another_is_queued() -> None:
+    """A queued requester cannot suppress the previous requester's idle compaction candidate."""
+    finished = Mock()
+    coordinator = ResponseLifecycleCoordinator(on_response_finished=finished)
+    alice = request_envelope(reply_to_event_id="$alice", thread_id="$thread", user_id="@alice:localhost")
+    bob = request_envelope(reply_to_event_id="$bob", thread_id="$thread", user_id="@bob:localhost")
+
+    waiting = await coordinator.run_locked_response(
+        target=alice.target,
+        response_envelope=alice,
+        pipeline_timing=None,
+        locked_operation=lambda: coordinator.reserve_response_lifecycle(bob),
+    )
+    try:
+        assert coordinator.has_waiting_messages_from(bob.target, bob.requester_id)
+        finished.assert_called_once_with(alice.target, alice.requester_id)
+    finally:
+        await waiting.release()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("consumed", [False, True])
 async def test_queued_response_lifecycle_reservation_cancellation_does_not_leak_lock(*, consumed: bool) -> None:
     """Cancelling a queued reservation removes it without stealing the released lock."""
