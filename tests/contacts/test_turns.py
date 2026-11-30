@@ -913,7 +913,12 @@ async def test_acceptance_kickoff_gives_only_its_room_to_the_dispatched_model(
     """The kickoff carries the accepted room to the model, not to the people in the origin room."""
     config, paths = _setup(tmp_path)
     record = _record(requester=BOB_AGENT).model_copy(
-        update={"target": ALICE_AGENT, "origin_room_id": OTHER_ROOM, "origin_thread_id": THREAD_ID},
+        update={
+            "target": ALICE_AGENT,
+            "origin_room_id": OTHER_ROOM,
+            "origin_thread_id": THREAD_ID,
+            "reason": "Coordinate with @mind_alice",
+        },
     )
     _contact(paths, record)
     _contact(paths, record.model_copy(update={"id": "c2", "target": DAVE_PERSON, "room_id": "!unrelated:localhost"}))
@@ -928,6 +933,14 @@ async def test_acceptance_kickoff_gives_only_its_room_to_the_dispatched_model(
 
     [kickoff] = bot.client.room_send.await_args_list
     content = kickoff.kwargs["content"]
+    bob, alice = _agent(paths, "mind_bob"), _agent(paths, "mind_alice")
+    assert content["m.mentions"] == {"user_ids": [bob]}
+    text = "mind_alice accepted your contact request. Continue the task in the contact room: Coordinate with"
+    assert content["body"] == f"{bob} {text} {alice}"
+    assert content["formatted_body"] == (
+        f'<p><a href="https://matrix.to/#/{bob}">@Bob&#x27;s Mind</a> {text} '
+        f'<a href="https://matrix.to/#/{alice}">@Alice&#x27;s Mind</a></p>\n'
+    )
     event = nio.RoomMessageText.from_dict(
         {
             "content": content,
@@ -948,9 +961,6 @@ async def test_acceptance_kickoff_gives_only_its_room_to_the_dispatched_model(
     assert f"Contact room ID: {CONTACT_ROOM}" in prompt
     assert "!unrelated:localhost" not in prompt
     assert CONTACT_ROOM not in json.dumps(content)
-    for visible in (content["body"], content["formatted_body"]):
-        assert "Continue the task in the contact room" in visible
-        assert "contacts_read" not in visible
 
 
 @pytest.mark.asyncio

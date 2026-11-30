@@ -322,6 +322,7 @@ async def test_accept_kicks_off_requesting_agent_as_its_owner(tmp_path: Path) ->
         f"native:contacts:{record.id}",
         {ORIGINAL_SENDER_KEY: OWNER},
         trigger_dispatch=True,
+        mentions=[current_entity_id("mind_alice", paths).full_id],
     )
     for name in ("mind_bob", "mind_carol", "work_bob"):
         runtime.sent(name).assert_not_awaited()
