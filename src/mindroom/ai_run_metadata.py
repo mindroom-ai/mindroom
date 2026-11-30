@@ -7,7 +7,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.budgets.pricing import format_cost_usd, run_cost_usd
-from mindroom.constants import AI_RUN_METADATA_KEY, PRIOR_USAGE_BY_RUN_METADATA_KEY, PRIOR_USAGE_RUN_METADATA_KEY
+from mindroom.constants import (
+    AI_RUN_METADATA_KEY,
+    AI_RUN_METADATA_VERSION,
+    PRIOR_USAGE_BY_RUN_METADATA_KEY,
+    PRIOR_USAGE_RUN_METADATA_KEY,
+)
 from mindroom.delegation.cost import merge_by_key, received_subagent_cost_usd, stored_by_id
 from mindroom.llm.messages import is_own_model_message
 from mindroom.llm.usage import RunMetrics
@@ -31,7 +36,6 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord, RunStatus
     from mindroom.llm.usage import TokenCounts
 
-_AI_RUN_METADATA_VERSION = 1
 # The ``usage`` object lists the counters first, in this order; a counter it omits follows them. It equals the stored
 # order (``llm/usage.py``) today but is its own tuple: the published event and the stored row are separate contracts.
 _PUBLISHED_COUNTERS = (
@@ -148,7 +152,8 @@ def _prepared_history_payload(prepared_history: PreparedHistoryState) -> dict[st
 
 def build_prepared_history_metadata_content(prepared_history: PreparedHistoryState) -> dict[str, Any]:
     """Build Matrix message metadata for prepared-context and compaction diagnostics."""
-    return {AI_RUN_METADATA_KEY: {"version": _AI_RUN_METADATA_VERSION, **_prepared_history_payload(prepared_history)}}
+    payload = _prepared_history_payload(prepared_history)
+    return {AI_RUN_METADATA_KEY: {"version": AI_RUN_METADATA_VERSION, **payload}}
 
 
 def ai_run_extra_content_from_metadata(run_metadata: Mapping[str, Any] | None) -> dict[str, Any] | None:
@@ -369,7 +374,7 @@ def model_payload(
 
 def streaming_ai_run_content(model: Mapping[str, str]) -> dict[str, Any]:
     """Build provisional, status-less ``io.mindroom.ai_run`` metadata for a live reply."""
-    return {AI_RUN_METADATA_KEY: {"version": _AI_RUN_METADATA_VERSION, "model": dict(model)}}
+    return {AI_RUN_METADATA_KEY: {"version": AI_RUN_METADATA_VERSION, "model": dict(model)}}
 
 
 def build_streaming_ai_run_metadata_content(config: Config, model_name: str) -> dict[str, Any]:
@@ -448,7 +453,7 @@ def build_terminal_note_ai_run_metadata_content(
 ) -> dict[str, Any]:
     """Build terminal ``io.mindroom.ai_run`` metadata for a note or finalized reply without full run metrics."""
     payload: dict[str, Any] = {
-        "version": _AI_RUN_METADATA_VERSION,
+        "version": AI_RUN_METADATA_VERSION,
         "status": status,
     }
     provisional_model = provisional.get("model") if provisional is not None else None
@@ -458,6 +463,10 @@ def build_terminal_note_ai_run_metadata_content(
     if resolved_model is not None:
         payload["model"] = dict(resolved_model)
     if provisional is not None:
+        if "workflow_run_id" in provisional:
+            for key in ("run_id", "session_id", "workflow_run_id", "cost_unknown"):
+                if key in provisional:
+                    payload[key] = provisional[key]
         for key in PROVISIONAL_METRIC_KEYS:
             value = provisional.get(key)
             if isinstance(value, Mapping):
@@ -501,7 +510,7 @@ def build_ai_run_metadata_content(
     turn running in this context when this builds: an approval resume makes its builder before its calls run.
     """
     payload: dict[str, Any] = {
-        "version": _AI_RUN_METADATA_VERSION,
+        "version": AI_RUN_METADATA_VERSION,
         "run_id": run_id,
         "session_id": session_id,
         "status": status.value.lower(),

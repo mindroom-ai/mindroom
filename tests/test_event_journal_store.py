@@ -92,7 +92,13 @@ from tests.approval_continuation_helpers import advance_continuation, approval_c
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, postgres_journal_schema_url
 from tests.journal_helpers import PlanRecorder, membership_position, record_room_history_recovery, sqlite_plan_database
 from tests.journal_membership_helpers import admit_room_membership
-from tests.reply_span_helpers import pause_shown_reply, paused_for_approval, reply_shown_for_approval
+from tests.reply_span_helpers import (
+    pause_shown_reply,
+    paused_for_approval,
+    reply_shown_for_approval,
+    reply_span,
+    seed_finished_reply,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -286,6 +292,28 @@ async def _held_edit_bodies(store: EventJournalStore) -> list[str]:
 def alice(journal_store: EventJournalStore) -> PrincipalStore:
     """Return one bound principal view."""
     return journal_store.principal("agent@alice")
+
+
+async def test_reply_delivery_open(journal_store: EventJournalStore, alice: PrincipalStore) -> None:
+    """Only the current, unstopped delivery of the named entity can be reclaimed."""
+    old, new = "$original:example.org", "$edit:example.org"
+    saved = await seed_finished_reply(
+        alice,
+        old,
+        sources=ResponseSources(pending_event_ids=(old,), logical_source_event_ids=(old,)),
+        room_id=ROOM,
+        thread_id=None,
+    )
+    assert not await journal_store.reply_delivery_open("agent", saved.reply_id, old)
+    async with reply_span(alice, source_event_id=new, room_id=ROOM, regenerated_event_id=old) as span:
+        assert span.reply_id == saved.reply_id
+        assert await journal_store.reply_delivery_open("agent", span.reply_id, new)
+        assert not await journal_store.reply_delivery_open("other-agent", span.reply_id, new)
+        assert not await journal_store.reply_delivery_open("agent", span.reply_id, old)
+        stop = await alice.replies.stop(span.reply_id, receipt_order=1, now_ns=time.time_ns())
+        assert stop is not None
+        assert stop.transition.reply.unapplied_stop
+        assert not await journal_store.reply_delivery_open("agent", span.reply_id, new)
 
 
 def text(body: str) -> dict[str, object]:

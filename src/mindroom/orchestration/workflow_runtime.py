@@ -25,6 +25,8 @@ from mindroom.workflow_runs.store import WorkflowRunStore
 from mindroom.workflow_runs.view import RunViews
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     import nio
 
     from mindroom.orchestration.script_runtime import ScriptRuntimeLifecycle
@@ -43,6 +45,7 @@ class WorkflowRuntimeLifecycle:
     script_runtime: ScriptRuntimeLifecycle
     # What shows the runs in their rooms; None shows nothing.
     views: RunViews | None = None
+    reply_open: Callable[[str, str, str], Awaitable[bool]] | None = None
 
     async def start(self) -> None:
         """Follow each pass of the script runtime, which records the attempts that ended, and show the runs."""
@@ -66,7 +69,7 @@ class WorkflowRuntimeLifecycle:
             async with asyncio.timeout(self.script_runtime.pass_timeout_seconds / 2):
                 paths = self.script_runtime.runtime_paths
                 standing, admission = partial(workflow_job_standing, paths), partial(workflow_job_admission, paths)
-                await recover_runs(self.engine, standing, admission)
+                await recover_runs(self.engine, standing, admission, reply_open=self.reply_open)
                 cutoff = datetime.now(UTC) - timedelta(seconds=self.script_runtime.retention_seconds)
                 # A report that a job has not saved as its own end is kept, also while nobody can say which those are.
                 undelivered = undelivered_workflow_jobs(paths)
@@ -128,7 +131,11 @@ class WorkflowRuntimeLifecycle:
         await asyncio.to_thread(self.engine.store.close)
 
 
-def build_workflow_runtime(script_runtime: ScriptRuntimeLifecycle) -> WorkflowRuntimeLifecycle:
+def build_workflow_runtime(
+    script_runtime: ScriptRuntimeLifecycle,
+    *,
+    reply_open: Callable[[str, str, str], Awaitable[bool]] | None = None,
+) -> WorkflowRuntimeLifecycle:
     """Construct the workflow store, beside the script store, and the engine on the script runtime's manager and broker."""
     control_root = script_runtime.store.database_path.parents[1]
     store = WorkflowRunStore(control_root / "workflow_runs" / "workflow_runs.sqlite3")
@@ -145,4 +152,4 @@ def build_workflow_runtime(script_runtime: ScriptRuntimeLifecycle) -> WorkflowRu
 
     homeserver_url = runtime_matrix_homeserver(script_runtime.runtime_paths)
     views = RunViews(engine, client=client, homeserver_url=homeserver_url, live_frames=live_frames)
-    return WorkflowRuntimeLifecycle(engine=engine, script_runtime=script_runtime, views=views)
+    return WorkflowRuntimeLifecycle(engine=engine, script_runtime=script_runtime, views=views, reply_open=reply_open)

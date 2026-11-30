@@ -169,6 +169,7 @@ _EXPORTS = [
     "WorkerService",
     "WorkerServiceError",
     "WorkerServiceState",
+    "WorkflowPlan",
     "atlassian_connection_oauth_provider",
     "automation",
     "automation_threads",
@@ -380,11 +381,12 @@ _SIGNATURES = {
     "Toolkit": "(*, name, tools, instructions)",
     "TranscriptLine": "(role, sender, display_name, text)",
     "TurnLifecycleContext": f"({_HOOK}, envelope, outcome, *, {_HOOK_HELPERS}, run, routing_metadata)",
-    "TurnPlan": "(model_name, agent_mode, routing_metadata)",
+    "TurnPlan": "(model_name, agent_mode, routing_metadata, workflow)",
+    "WorkflowPlan": "(*, name, args, max_cost_usd)",
     "TurnPlanContext": (
         f"({_HOOK}, envelope, agent_name, session_id, prompt, has_media, default_model_name, model_source, "
         "model_locked, default_agent_mode, mode_locked, available_models, available_tools, minimal_mode_available, "
-        f"prompt_cache_idle_estimate, is_regeneration, is_rerun, rerun_of_event_id, *, {_HOOK_HELPERS})"
+        f"prompt_cache_idle_estimate, is_regeneration, is_rerun, rerun_of_event_id, available_workflows, *, {_HOOK_HELPERS})"
     ),
     "TurnPromptCacheEstimate": "(status, reason, idle_seconds)",
     "TurnRerunResult": "(status, agent_name, rerun_id, reason)",
@@ -779,7 +781,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 44), "c664aaa32e5dc46ac3208c18ea7cedc29b068c816eb0b4bc21bc1ba98564c1f3")
+_PINNED_VERSION = ((1, 45), "558807b43a56d5ea59cdabdf70ef0a312bc81fd228c047f6292ead61267133e7")
 
 
 def _is_enum(obj: object) -> bool:

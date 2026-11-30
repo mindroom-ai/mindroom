@@ -268,6 +268,10 @@ class EventJournalStore:
         """Return whether this runtime's claim on the journal still holds and the journal can still be used."""
         return await self.backend.still_usable()
 
+    async def reply_delivery_open(self, entity_name: str, reply_id: str, delivery_id: str) -> bool:
+        """Check whether this reply can still reclaim the named delivery."""
+        return await self.backend.read(lambda t: replies.has_open_delivery(t, entity_name, reply_id, delivery_id))
+
     async def end_entity_replies(self, ends: Callable[[str], bool], *, now_ns: int) -> int:
         """End the open replies of the entities ``ends`` names, settling their runtime sources; return how many ended."""
         return await self.backend.write(
