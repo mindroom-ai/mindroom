@@ -21,6 +21,7 @@ export interface SchemaHint {
   secret?: boolean;
   multiline?: boolean;
   explicit_null?: boolean;
+  explicit_empty?: boolean;
   /** Error-path tag of a union variant whose discriminator has no fixed value. */
   union_tag?: string;
 }

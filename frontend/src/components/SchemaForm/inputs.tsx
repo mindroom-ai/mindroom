@@ -369,9 +369,9 @@ export function ScalarInput({
     );
   }
 
-  // Clearing only restores the default when the default is empty as well;
-  // otherwise an empty string is a real value (for example "no welcome").
+  // An empty string can override an inherited value or a nonempty default.
   const clearedRemovesKey =
+    !node.hint.explicit_empty &&
     !required &&
     (!node.hasDefault || node.defaultValue == null || node.defaultValue === "");
   const isNull = value === null;

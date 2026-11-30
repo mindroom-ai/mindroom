@@ -11,6 +11,7 @@ import { useConfigStore } from "@/store/configStore";
 // Regenerated from the backend models by .github/scripts/generate_config_schema.py.
 import configSchema from "@/test/fixtures/config-schema.json";
 
+import { SchemaField } from "./SchemaField";
 import { SchemaSection } from "./SchemaSection";
 
 vi.mock("@/hooks/useConfigSchema", () => ({ useConfigSchema: vi.fn() }));
@@ -270,6 +271,35 @@ describe("forms rendered from the real configuration schema", () => {
     expect(consoleError).not.toHaveBeenCalled();
   });
 
+  it.each(["ParticipationConfig", "MidTurnConfig"] as const)(
+    "clears %s instructions explicitly and resets them to inheritance",
+    (definition) => {
+      const onChange = vi.fn();
+      const field = (value: string) => (
+        <SchemaField
+          name="instructions"
+          schema={configSchema.$defs[definition].properties.instructions}
+          root={ROOT}
+          value={value}
+          path={["probe", "instructions"]}
+          onChange={onChange}
+        />
+      );
+      const { rerender } = render(field("Agent guidance"));
+
+      fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
+        target: { value: "" },
+      });
+      expect(onChange).toHaveBeenLastCalledWith("");
+
+      rerender(field(""));
+      fireEvent.click(
+        screen.getByRole("button", { name: "Reset Instructions" }),
+      );
+      expect(onChange).toHaveBeenLastCalledWith(undefined);
+    },
+  );
+
   it.each(EDITOR_DEFINITIONS)("renders and expands %s", (definition) => {
     render(<StatefulSection definition={definition} />);
     expandEverything();
@@ -277,7 +307,9 @@ describe("forms rendered from the real configuration schema", () => {
       expect(
         screen.getByRole("spinbutton", { name: "Debounce seconds" }),
       ).toBeInTheDocument();
-      const reaction = screen.getByRole("textbox", { name: "Decline reaction" });
+      const reaction = screen.getByRole("textbox", {
+        name: "Decline reaction",
+      });
       const none = screen.getByLabelText("Set to none", {
         selector: `[id="${reaction.id}-none"]`,
       });

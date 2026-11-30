@@ -763,9 +763,8 @@ async def test_unified_list_disable_delete_and_rotate(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("deleter", ["@owner:example.org", "@admin:example.org"], ids=["owner", "admin"])
-async def test_list_and_delete_unreadable_reactive_trigger(tmp_path: Path, deleter: str) -> None:
-    """Only the owner and administrators can discover and delete an incompatible rule."""
+async def test_owner_can_list_and_delete_unreadable_reactive_trigger(tmp_path: Path) -> None:
+    """The owner can discover and delete an incompatible rule, but another requester cannot."""
     _record_rooms(tmp_path)
     config = _config(admin_users=["@admin:example.org"])
     tool = TriggersTools()
@@ -799,8 +798,7 @@ async def test_list_and_delete_unreadable_reactive_trigger(tmp_path: Path, delet
     with closing(sqlite3.connect(store.db_path)) as conn:
         assert conn.execute("SELECT 1 FROM reactive_triggers WHERE trigger_id = 'old_rule'").fetchone() is not None
 
-    with tool_runtime_context(_context(tmp_path, requester_id=deleter, config=config)):
-        assert _payload(await tool.triggers_read(action="list"))["unreadable_trigger_ids"] == ["old_rule"]
+    with tool_runtime_context(owner):
         assert _payload(await tool.triggers_write(action="delete", trigger_id="old_rule"))["status"] == "ok"
         assert "unreadable_trigger_ids" not in _payload(await tool.triggers_read(action="list"))
     with closing(sqlite3.connect(store.db_path)) as conn:

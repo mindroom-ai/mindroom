@@ -1543,6 +1543,27 @@ async def test_registered_source_admin_visibility_and_unregistered_hiding(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_admin_cannot_discover_or_delete_another_owners_unreadable_watch(tmp_path: Path) -> None:
+    """An unreadable watch must remain hidden from non-owners, even trigger admins."""
+    env = _seam_env(tmp_path, connected_users={_OWNER, _ADMIN})
+    assert (await env.subscribe("owner_priv"))["status"] == "ok"
+    with closing(sqlite3.connect(env.store.db_path)) as conn, conn:
+        conn.execute("UPDATE reactive_triggers SET spec_json = '{' WHERE trigger_id = 'owner_priv'")
+
+    assert (await env.call("list"))["unreadable_trigger_ids"] == ["owner_priv"]
+    listed = await env.admin_call("list")
+    assert listed["status"] == "ok"
+    assert listed["triggers"] == []
+    assert "unreadable_trigger_ids" not in listed
+
+    hidden = await env.admin_call("delete", trigger_id="owner_priv")
+    absent = await env.admin_call("delete", trigger_id="absent_trigger")
+    assert absent["status"] == "error"
+    assert hidden == {**absent, "message": absent["message"].replace("absent_trigger", "owner_priv")}
+    assert env.store.get_trigger_row_identity("owner_priv") is not None
+
+
+@pytest.mark.asyncio
 async def test_registered_source_history_redaction_and_per_event_checks(tmp_path: Path) -> None:
     """check_history_access runs per firing event (caching only room state) and redacts denied firings."""
     env = _seam_env(tmp_path, connected_users={_OWNER, _ADMIN})

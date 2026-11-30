@@ -1250,7 +1250,7 @@ def test_trigger_reads_skip_unreadable_rows(tmp_path: Path, malformed_pr_json: b
     assert store.set_enabled("old_rule", enabled=False) is None
     assert store.get_trigger_row_identity("old_rule") == (old_room.rule_uid, _OWNER)
     assert store.get_trigger_row_identity("missing") is None
-    assert store.list_unreadable_trigger_ids() == unreadable_ids
+    assert store.list_unreadable_trigger_ids(owner_user_ids=[_OWNER]) == unreadable_ids
     assert store.list_unreadable_trigger_ids(owner_user_ids=[_OTHER_OWNER, _OWNER]) == unreadable_ids
     assert store.list_unreadable_trigger_ids(owner_user_ids=[_OTHER_OWNER]) == []
     assert store.list_unreadable_trigger_ids(owner_user_ids=[]) == []

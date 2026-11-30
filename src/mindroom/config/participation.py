@@ -22,7 +22,7 @@ class ParticipationConfig(BaseModel):
     instructions: str = Field(
         default="",
         description="Additional guidance for deciding whether the agent should participate",
-        json_schema_extra=dashboard_hint(multiline=True),
+        json_schema_extra=dashboard_hint(multiline=True, explicit_empty=True),
     )
     decline_reaction: str | None = Field(
         default=None,

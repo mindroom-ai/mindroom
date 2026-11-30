@@ -10,7 +10,7 @@ from pydantic import BaseModel, ValidationError
 from structlog.testing import capture_logs
 
 from mindroom.agent_policy import PRIVATE_KNOWLEDGE_BASE_ID_PREFIX
-from mindroom.config import resolution
+from mindroom.config import judgment_resolution
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.auth import AuthorizationConfig
 from mindroom.config.calls import CascadedCallProfile, LiveCallProfile, LiveCustomVoice, RealtimeCallProfile
@@ -737,7 +737,7 @@ def test_empty_judgment_registry_is_not_authored(judgments: dict[str, object] | 
     """Empty and YAML null registries both resolve no default and disappear when saving."""
     config = Config.model_validate({"judgments": judgments})
     assert config.judgments == {}
-    assert resolution.router_judgment(config) is None
+    assert judgment_resolution.router_judgment(config) is None
     assert "judgments" not in config.authored_model_dump()
 
 
@@ -838,11 +838,11 @@ def test_feature_defaults_merge_authored_values_and_round_trip() -> None:
     authored = Config.model_validate(payload).authored_model_dump()
     assert authored == payload
     config = Config.model_validate(authored)
-    assert resolution.participation(config, "ordinary") == config.defaults.participation
-    assert resolution.mid_turn(config, "ordinary") == config.defaults.mid_turn
-    assert resolution.cold_cache(config, "ordinary") == (config.defaults.cold_cache, "cheap")
+    assert judgment_resolution.participation(config, "ordinary") == config.defaults.participation
+    assert judgment_resolution.mid_turn(config, "ordinary") == config.defaults.mid_turn
+    assert judgment_resolution.cold_cache(config, "ordinary") == (config.defaults.cold_cache, "cheap")
 
-    participation = resolution.participation(config, "tuned")
+    participation = judgment_resolution.participation(config, "tuned")
     assert participation is not None
     assert participation.model_dump() == {
         "enabled": True,
@@ -852,20 +852,20 @@ def test_feature_defaults_merge_authored_values_and_round_trip() -> None:
         "judgment": "named",
         "threshold": 0.7,
     }
-    assert resolution.participation_judgment(config, participation) is config.judgments["named"]
-    mid_turn = resolution.mid_turn(config, "tuned")
+    assert judgment_resolution.participation_judgment(config, participation) is config.judgments["named"]
+    mid_turn = judgment_resolution.mid_turn(config, "tuned")
     assert mid_turn is not None
     assert (mid_turn.defer_reaction, mid_turn.judgment, mid_turn.threshold) == (None, None, 0.91)
-    assert resolution.mid_turn_judgment(config, mid_turn) is config.judgments["default"]
-    cold_cache = resolution.cold_cache(config, "tuned")
+    assert judgment_resolution.mid_turn_judgment(config, mid_turn) is config.judgments["default"]
+    cold_cache = judgment_resolution.cold_cache(config, "tuned")
     assert cold_cache is not None
     cold_settings, cheap = cold_cache
     assert (cold_settings.idle_seconds, cold_settings.threshold, cheap) == (None, 0.9, "cheap")
-    assert resolution.cold_cache_judgment(config, cold_settings, cheap) is config.judgments["named"]
+    assert judgment_resolution.cold_cache_judgment(config, cold_settings, cheap) is config.judgments["named"]
 
-    assert resolution.participation(config, "out") is None
-    assert resolution.mid_turn(config, "out") is None
-    assert resolution.cold_cache(config, "out") is None
+    assert judgment_resolution.participation(config, "out") is None
+    assert judgment_resolution.mid_turn(config, "out") is None
+    assert judgment_resolution.cold_cache(config, "out") is None
 
 
 @pytest.mark.parametrize("feature_defaults", [None, {"enabled": False, "threshold": 0.63}])
@@ -890,12 +890,12 @@ def test_agent_sections_opt_in_when_feature_defaults_are_off(feature_defaults: d
             },
         },
     )
-    assert resolution.participation(config, "ordinary") is None
-    assert resolution.mid_turn(config, "ordinary") is None
-    assert resolution.cold_cache(config, "ordinary") is None
-    participation = resolution.participation(config, "opt_in")
-    mid_turn = resolution.mid_turn(config, "opt_in")
-    cold_cache = resolution.cold_cache(config, "opt_in")
+    assert judgment_resolution.participation(config, "ordinary") is None
+    assert judgment_resolution.mid_turn(config, "ordinary") is None
+    assert judgment_resolution.cold_cache(config, "ordinary") is None
+    participation = judgment_resolution.participation(config, "opt_in")
+    mid_turn = judgment_resolution.mid_turn(config, "opt_in")
+    cold_cache = judgment_resolution.cold_cache(config, "opt_in")
     assert participation is not None
     assert participation.threshold == (0.5 if feature_defaults is None else 0.63)
     assert mid_turn is not None
@@ -919,7 +919,7 @@ def test_inherited_cold_cache_skips_agents_without_a_compatible_cheap_model(tmp_
         },
     }
     config = Config.model_validate(payload)
-    assert all(resolution.cold_cache(config, name) is None for name in config.agents)
+    assert all(judgment_resolution.cold_cache(config, name) is None for name in config.agents)
     with capture_logs() as logs:
         warn_about_config_risks(config, test_runtime_paths(tmp_path))
     skips = {log["agent"]: log["reason"] for log in logs if "inherited defaults.cold_cache" in log["event"]}

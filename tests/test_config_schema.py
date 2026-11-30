@@ -21,7 +21,15 @@ if TYPE_CHECKING:
 
 # The dashboard's configSchema.ts understands exactly this hint vocabulary.
 HINT_KEY = "x-mindroom"
-_HINT_FIELDS = {"reference", "key_reference", "key_placeholder", "secret", "multiline", "explicit_null"}
+_HINT_FIELDS = {
+    "reference",
+    "key_reference",
+    "key_placeholder",
+    "secret",
+    "multiline",
+    "explicit_null",
+    "explicit_empty",
+}
 _REFERENCE_KINDS = {"model", "agent", "personal_room_agent", "room", "tool", "judgment", "judgment_or_disabled"}
 
 
@@ -112,6 +120,7 @@ def test_dashboard_hint_omits_unset_fields() -> None:
     }
     assert dashboard_hint(secret=True) == {HINT_KEY: {"secret": True}}
     assert dashboard_hint(multiline=True) == {HINT_KEY: {"multiline": True}}
+    assert dashboard_hint(explicit_empty=True) == {HINT_KEY: {"explicit_empty": True}}
     assert dashboard_hint(key_placeholder="mind") == {HINT_KEY: {"key_placeholder": "mind"}}
 
 

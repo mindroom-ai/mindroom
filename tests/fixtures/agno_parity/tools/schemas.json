@@ -13494,7 +13494,7 @@
     "functions": [
       {
         "name": "triggers_read",
-        "description": "Inspect triggers, recent firing history, or dry-run a trigger.\nActions (pass only parameters for the chosen action):\n- `list`: list triggers and authorized `event_sources` (optional `include_disabled`, default true).\n- `history`: recent firings (optional `trigger_id`, `limit` 1..100 default 20).\n- `test`: dry-run matching/triage for `trigger_id` with sample `text`, `actor`, `kind`, `sample_data`.",
+        "description": "Inspect triggers, recent firing history, or dry-run a trigger.\nActions (pass only parameters for the chosen action):\n- `list`: list triggers and authorized `event_sources` (optional `include_disabled`, default true).\n  `unreadable_trigger_ids` lists only your own unreadable rules, which can only be deleted.\n- `history`: recent firings (optional `trigger_id`, `limit` 1..100 default 20).\n- `test`: dry-run matching/triage for `trigger_id` with sample `text`, `actor`, `kind`, `sample_data`.",
         "parameters": {
           "type": "object",
           "properties": {

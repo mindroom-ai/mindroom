@@ -4415,6 +4415,7 @@
           "title": "Instructions",
           "type": "string",
           "x-mindroom": {
+            "explicit_empty": true,
             "multiline": true
           }
         },
@@ -4747,6 +4748,7 @@
           "title": "Instructions",
           "type": "string",
           "x-mindroom": {
+            "explicit_empty": true,
             "multiline": true
           }
         },

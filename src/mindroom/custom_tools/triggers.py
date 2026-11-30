@@ -880,8 +880,8 @@ class TriggersTools(Toolkit):
         """Inspect triggers, recent firing history, or dry-run a trigger.
 
         Actions (pass only parameters for the chosen action):
-        - `list`: list triggers and authorized `event_sources` (optional `include_disabled`, default true). Any
-          `unreadable_trigger_ids` are stored rules that cannot run and can only be deleted.
+        - `list`: list triggers and authorized `event_sources` (optional `include_disabled`, default true).
+          `unreadable_trigger_ids` lists only your own unreadable rules, which can only be deleted.
         - `history`: recent firings (optional `trigger_id`, `limit` 1..100 default 20).
         - `test`: dry-run matching/triage for `trigger_id` with sample `text`, `actor`, `kind`, `sample_data`.
         """
@@ -1372,7 +1372,7 @@ class TriggersTools(Toolkit):
                     cp = reactive_store.get_script_check_checkpoint(r.trigger_id)
                     if cp is not None:
                         checkpoints[r.trigger_id] = cp
-            unreadable_ids = reactive_store.list_unreadable_trigger_ids(owner_user_ids=None if is_admin else owner_ids)
+            unreadable_ids = reactive_store.list_unreadable_trigger_ids(owner_user_ids=owner_ids)
             return ext, reactive, checkpoints, unreadable_ids
 
         external_records, reactive_records, checkpoints, unreadable_ids = await run_blocking_until_complete(
@@ -1512,7 +1512,8 @@ class TriggersTools(Toolkit):
         resolved_trigger_id = _require_non_empty_arg(args["trigger_id"], "trigger_id", "delete")
 
         def _authorize_unreadable_owner(owner_user_id: str) -> None:
-            if not self._is_admin(context) and not is_trigger_owner(
+            # Without the spec, we cannot tell whether the trigger is private.
+            if not is_trigger_owner(
                 context.requester_id,
                 owner_user_id,
                 context.config,

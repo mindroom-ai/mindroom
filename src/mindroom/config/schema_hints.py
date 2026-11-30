@@ -37,14 +37,15 @@ def dashboard_hint(
     secret: bool = False,
     multiline: bool = False,
     explicit_null: bool = False,
+    explicit_empty: bool = False,
 ) -> JsonDict:
     """Return a ``json_schema_extra`` mapping for one config field.
 
     ``reference`` names the configured entity a string (or each list item or
     mapping value) refers to, and ``key_reference`` does the same for mapping
     keys. ``key_placeholder`` is an example key the dashboard shows in a
-    mapping's new-key input while that input is empty. ``explicit_null`` keeps
-    None distinct from an omitted field when omission inherits a value.
+    mapping's new-key input while that input is empty. ``explicit_null`` and
+    ``explicit_empty`` keep None and "" distinct from omission when it inherits a value.
     """
     hint: JsonDict = {}
     if reference is not None:
@@ -59,6 +60,8 @@ def dashboard_hint(
         hint["multiline"] = True
     if explicit_null:
         hint["explicit_null"] = True
+    if explicit_empty:
+        hint["explicit_empty"] = True
     return {_HINT_KEY: hint}
 
 

@@ -270,14 +270,13 @@ class ReactiveTriggerStore:
             ).fetchone()
         return (str(row["rule_uid"]), str(row["owner_user_id"])) if row is not None else None
 
-    def list_unreadable_trigger_ids(self, *, owner_user_ids: Collection[str] | None = None) -> list[str]:
-        """Return IDs of rows whose stored specs cannot be read, optionally scoped to owners."""
-        owners = sorted(set(owner_user_ids)) if owner_user_ids is not None else []
-        if owner_user_ids is not None and not owners:
+    def list_unreadable_trigger_ids(self, *, owner_user_ids: Collection[str]) -> list[str]:
+        """Return unreadable trigger IDs only for the specified owners."""
+        if not owner_user_ids:
             return []
+        owners = sorted(set(owner_user_ids))
         placeholders = ", ".join("?" for _ in owners)
-        where = f" WHERE owner_user_id IN ({placeholders})" if owners else ""
-        query = f"SELECT * FROM reactive_triggers{where} ORDER BY trigger_id"  # noqa: S608
+        query = f"SELECT * FROM reactive_triggers WHERE owner_user_id IN ({placeholders}) ORDER BY trigger_id"  # noqa: S608
         with self._read_connection() as conn:
             rows = conn.execute(query, owners).fetchall()
         unreadable: list[str] = []

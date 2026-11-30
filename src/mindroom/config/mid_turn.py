@@ -24,7 +24,7 @@ class MidTurnConfig(BaseModel):
     instructions: str = Field(
         default="",
         description="Extra guidance for the finish-or-wrap-up decision",
-        json_schema_extra=dashboard_hint(multiline=True),
+        json_schema_extra=dashboard_hint(multiline=True, explicit_empty=True),
     )
     defer_reaction: str | None = Field(
         default=None,
