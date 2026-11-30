@@ -16,7 +16,7 @@ from mindroom.config.models import IdleCompactionConfig
 from mindroom.constants import PROMPT_CACHE_IDLE_SECONDS, tracking_dir
 from mindroom.contacts.turns import contact_session_check
 from mindroom.durable_write import write_json_file_durable
-from mindroom.history.compaction import ConversationChangedError
+from mindroom.history.compaction import ConversationChangedError, SummaryBudgetExceededError
 from mindroom.history.idle_compaction import (
     assess_conversation_quietness,
     compact_idle_scope,
@@ -70,6 +70,10 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 _DEFAULT_SWEEP = IdleCompactionConfig()
+
+
+class _IdleCompactionDisabled(RuntimeError):
+    """The latest config no longer permits idle compaction for this scope."""
 
 
 @dataclass(frozen=True)
@@ -148,6 +152,15 @@ class _IdleCompactionWorker:
             with suppress(TimeoutError):
                 await asyncio.wait_for(self.wake_event.wait(), timeout=interval)
 
+    def _require_enabled_config(self, scope: _CompactionScope) -> Config:
+        config = self.config_provider()
+        if config is not None:
+            entities = config.agents if scope.scope.kind == "agent" else config.teams
+            name = scope.entity_name
+            if name in entities and config.resolve_scope(name).history_settings.idle_compaction_enabled:
+                return config
+        raise _IdleCompactionDisabled
+
     def _enumerate_scopes(self, config: Config) -> list[_CompactionScope]:
         enabled = _enabled_entities(config)
         storage_root = self.runtime_paths.storage_root.expanduser().resolve()
@@ -160,7 +173,12 @@ class _IdleCompactionWorker:
                     runtime_paths=self.runtime_paths,
                     requester_id=requester,
                 )
-            key = resolve_agent_storage(name, config, self.runtime_paths, identity).state_root.relative_to(storage_root)
+            try:
+                state_root = resolve_agent_storage(name, config, self.runtime_paths, identity).state_root
+                key = state_root.relative_to(storage_root)
+            except ValueError as exc:
+                logger.warning("Idle compaction skipped invalid agent storage root", entity=name, error=str(exc))
+                continue
             scopes.append(_CompactionScope(HistoryScope("agent", name), identity, key.as_posix(), requester))
         scopes.extend(
             _CompactionScope(HistoryScope("team", name), None, f"teams/{name}")
@@ -196,14 +214,18 @@ class _IdleCompactionWorker:
             if bot is None or not _ready(bot):
                 continue
             try:
-                due = await asyncio.to_thread(self._due, config, scope, state, now, min_quiet)
+                scope_config = self._require_enabled_config(scope)
+                due = await asyncio.to_thread(self._due, scope_config, scope, state, now, min_quiet)
                 limit = min(budget, settings.max_sessions_per_scope_per_cycle)
                 for session_id, updated_at in due:
-                    spent = await self._process_session(config, scope, state, session_id, updated_at, now=now)
+                    attempt_config = self._require_enabled_config(scope)
+                    spent = await self._process_session(attempt_config, scope, state, session_id, updated_at, now=now)
                     budget -= spent
                     limit -= spent
                     if limit <= 0:
                         break
+            except _IdleCompactionDisabled:
+                continue
             except Exception:
                 logger.exception("Idle compaction scope sweep failed", entity=scope.entity_name, scope=scope.state_key)
 
@@ -307,9 +329,13 @@ class _IdleCompactionWorker:
                 failed = True
             else:
                 log.info("Idle compaction completed", runs_before=result.runs_before)
+        except _IdleCompactionDisabled:
+            raise
         except ConversationChangedError:
             log.info("Idle compaction aborted because conversation became active or history changed")
-            return 1
+            failed = True
+        except SummaryBudgetExceededError as exc:
+            log.warning("Idle compaction stopped because the summary exceeded its budget", reason=str(exc))
         except ModelSafeguardRefusal:
             log.warning("Idle compaction refused by model safeguards")
         except Exception:
@@ -382,7 +408,7 @@ class _IdleCompactionWorker:
         history = config.resolve_scope(scope.entity_name).history_settings
         idle = history.compaction_config.idle
         if idle is None or not history.idle_compaction_enabled:
-            return None
+            raise _IdleCompactionDisabled
         policy = resolve_idle_prompt_cache_policy(config, turn_model.model_name)
         quiet, cache_state = assess_conversation_quietness(
             updated_at,
@@ -447,6 +473,9 @@ class _IdleCompactionWorker:
             turn_id=f"idle-compact:{uuid4().hex}",
         )
 
+        def before_request() -> None:
+            self._require_enabled_config(scope)
+
         async def compact(guard: CompactionCommitGuard) -> CompactionOutcome | None:
             with tool_runtime_context(tool_context):
                 return await compact_idle_scope(
@@ -457,35 +486,39 @@ class _IdleCompactionWorker:
                     runtime_paths=self.runtime_paths,
                     decision=decision,
                     guard_commit=guard,
+                    before_request=before_request,
                 )
 
-        return await self._watch_and_compact(bot, target, scope.entity_name, compact)
+        return await self._watch_and_compact(bot, target, scope, compact)
 
     async def _watch_and_compact(
         self,
         bot: AgentBot,
         target: MessageTarget,
-        entity_name: str,
+        scope: _CompactionScope,
         compact: Callable[[CompactionCommitGuard], Coroutine[Any, Any, CompactionOutcome | None]],
     ) -> CompactionOutcome | None:
         room_id, thread_id = target.room_id, target.resolved_thread_id
-        if await self._async_busy(bot, room_id, thread_id) or self._sync_busy(bot, entity_name, room_id, thread_id):
+        if await self._async_busy(bot, room_id, thread_id) or self._sync_busy(bot, scope.entity_name, room_id, thread_id):
             raise ConversationChangedError
         active = asyncio.Event()
         committing = False
 
         def is_still_idle() -> bool:
-            return not active.is_set() and not self._sync_busy(bot, entity_name, room_id, thread_id)
+            self._require_enabled_config(scope)
+            return not active.is_set() and not self._sync_busy(bot, scope.entity_name, room_id, thread_id)
 
         async def guard_commit(operation: Callable[[], Awaitable[bool]]) -> bool:
             async def commit() -> bool:
                 nonlocal committing
-                # Once SQLite has accepted a write, let it finish and report the real outcome.
+                # Defer activity cancellation until the SQLite write finishes.
                 committing = True
                 try:
                     return await operation()
                 finally:
                     committing = False
+                    if active.is_set():
+                        task.cancel()
 
             if await self._async_busy(bot, room_id, thread_id):
                 return False
