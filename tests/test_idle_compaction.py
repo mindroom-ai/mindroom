@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, Mock
 
+import nio
 import pytest
 import pytest_asyncio
 from pydantic import ValidationError
@@ -46,11 +47,13 @@ from mindroom.llm.usage import MessageMetrics
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration import idle_compaction_runtime
 from mindroom.orchestration.idle_compaction_runtime import IdleCompactionService, _IdleCompactionWorker
+from mindroom.providers import registry as provider_registry
 from mindroom.providers.identity import model_identity
 from mindroom.response_lifecycle import ResponseLifecycleCoordinator
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.types import ConversationSession
 from mindroom.thread_models import set_thread_model_override
+from mindroom.thread_tags import RESOLVED_THREAD_TAG, THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_jobs.runtime import BackgroundJob, background_runtime_scope
 from mindroom.tool_system.runtime_context import HookBindings
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
@@ -111,6 +114,7 @@ class _Bot:
 
     def __post_init__(self) -> None:
         self.client.rooms = {_ROOM: object()}
+        self.client.room_get_state_event.return_value = nio.RoomGetStateEventError("Missing", status_code="M_NOT_FOUND")
         self.gate = CoalescingGate(
             dispatch_turn=AsyncMock(),
             debounce_seconds=lambda: 1,
@@ -443,6 +447,7 @@ async def test_idle_deadline_prevents_reloading_an_unchanged_warm_session(
         await case.sweep()
     assert load.call_count == 1
     assert not case.summary.requests
+    case.bot.client.room_get_state_event.assert_not_awaited()
 
     if reload:
         case.config.defaults.compaction.idle.idle_seconds = 60
@@ -610,6 +615,85 @@ async def test_spend_guards_skip_small_low_gain_prunable_and_precompacted_histor
 
     monkeypatch.setattr(idle_compaction_runtime, "load_scope_session", must_not_load)
     await case.sweep()
+
+
+@pytest.mark.asyncio
+async def test_resolved_thread_is_caught_up_until_a_new_turn(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Skip resolved history without building a provider, then compact after reopening with a new turn."""
+    case = idle_compaction_env
+    builds = Mock(wraps=provider_registry.build_model_provider)
+    monkeypatch.setattr(provider_registry, "build_model_provider", builds)
+    read_tag = case.bot.client.room_get_state_event
+    missing = read_tag.return_value
+    state_key = json.dumps([_THREAD, RESOLVED_THREAD_TAG], separators=(",", ":"))
+    read_tag.return_value = nio.RoomGetStateEventResponse(
+        {"set_by": _REQUESTER, "set_at": "2025-10-09T08:53:20Z"},
+        THREAD_TAGS_EVENT_TYPE,
+        state_key,
+        _ROOM,
+    )
+    store = case.seed(_run("original"))
+
+    await case.sweep()
+    assert (entry := case.cursor()) is not None
+    assert entry["updated_at"] == _T0 + 1
+    assert _stored(store).summary is None
+    await case.sweep()
+    read_tag.assert_awaited_once_with(_ROOM, THREAD_TAGS_EVENT_TYPE, state_key)
+    builds.assert_not_called()
+
+    read_tag.return_value = missing
+    store.save_run(_stored(store), _run("reopened", at=case.now), record_usage=False)
+    case.touch(store, _SESSION, case.now)
+    case.now += 10
+    await case.sweep()
+    assert read_tag.await_count == 2
+    assert _stored(store).summary is not None
+
+
+@pytest.mark.asyncio
+async def test_resolved_tag_read_failure_backs_off_before_compaction(idle_compaction_env: _Environment) -> None:
+    """A failed Matrix read is not evidence that the thread is either open or caught up."""
+    case = idle_compaction_env
+    read_tag = case.bot.client.room_get_state_event
+    read_tag.side_effect = [nio.RoomGetStateEventError("Unavailable", status_code="M_UNKNOWN"), read_tag.return_value]
+    store = case.seed(_run("transient"))
+
+    await case.sweep()
+    entry = case.cursor()
+    assert entry is not None
+    assert entry["updated_at"] == 0
+    assert entry["failures"] == 1
+    assert entry["retry_at"] == case.now + 10
+    assert not case.summary.requests
+    case.now = int(entry["retry_at"]) - 1
+    await case.sweep()
+    read_tag.assert_awaited_once()
+
+    case.now += 1
+    await case.sweep()
+    assert read_tag.await_count == 2
+    assert _stored(store).summary is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_id", [_ROOM, _SESSION], ids=["room", "small-thread"])
+async def test_tag_read_is_only_for_large_threads(idle_compaction_env: _Environment, session_id: str) -> None:
+    """A room compacts without a tag read; a below-threshold thread gets neither."""
+    case = idle_compaction_env
+    room_level = session_id == _ROOM
+    run = _run("turn", _LARGE if room_level else "small", session=session_id)
+    if not room_level:
+        identity = model_identity(case.config.models["default"])
+        run.model, run.model_provider = identity.id, identity.provider
+        run.messages[-1].metrics = usage(input_tokens=30, output_tokens=10)
+    store = case.seed(run)
+    await case.sweep()
+    case.bot.client.room_get_state_event.assert_not_awaited()
+    assert (_stored(store, session_id).summary is not None) == room_level
 
 
 @pytest.mark.asyncio
@@ -965,7 +1049,7 @@ async def test_summary_scrubs_redactions_emits_hooks_and_records_usage_without_a
     ]
     assert all(ctx.requester_id == _REQUESTER for ctx in seen)
     assert "REDACTED_PLACEHOLDER" not in str(case.summary.requests[0].messages)
-    assert not case.bot.client.mock_calls
+    assert [call[0] for call in case.bot.client.mock_calls] == ["room_get_state_event"]
     report = collect_admin_usage(config=case.config, runtime_paths=case.paths, include_requests=True)
     assert report.request_breakdown is not None
     assert [(request.kind, request.user_id, request.totals.total_tokens) for request in report.request_breakdown] == [
