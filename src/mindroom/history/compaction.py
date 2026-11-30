@@ -27,6 +27,7 @@ from mindroom.history.storage import (
 from mindroom.history.summarizer import (
     ChunkState,
     Summarizer,
+    SummaryBudgetExceededError,
     SummaryChunk,
     check_summary_budget,
     summarize_chunk,
@@ -262,7 +263,7 @@ async def compact_scope_history(
     ``max_summary_tokens`` is the most history the reply can replay; no chunk whose summary exceeds it, as ``model``'s
     route sizes it, is stored. ``progress`` receives progress after each stored chunk that leaves runs to replay, and
     ``complete`` receives the outcome after the last stored chunk. ``guard_commit`` gates just the storage append,
-    not the model request or hooks.
+    not the model request or hooks. For idle compaction, a summary budget error propagates even after partial progress.
     """
     scope = owner_scope(session)
     history_settings = summarizer.history_settings
@@ -368,6 +369,7 @@ async def compact_scope_history(
             after_persist=after_persist,
             report=report,
             fork=fork,
+            kind=kind,
             require_unmodified_tail=require_unmodified_tail,
             guard_commit=guard_commit,
         )
@@ -390,6 +392,7 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901
     after_persist: Callable[[SummaryChunk, int, Sequence[AnyRunRecord]], Awaitable[None]],
     report: Callable[[SummaryChunk, int], Coroutine[object, object, None]],
     fork: SummaryFork | None = None,
+    kind: CompactionKind = "pre_reply",
     require_unmodified_tail: bool = False,
     guard_commit: CompactionCommitGuard | None = None,
 ) -> None:
@@ -456,6 +459,10 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901
             )
             break
         if (error := await check_summary_budget(chunk, max_summary_tokens, model)) is not None:
+            if kind == "idle":
+                if last_chunk is not None:
+                    await run_coroutine_until_complete(report(last_chunk, compacted_run_count))
+                raise error
             _stop_compaction(error, persisted_session.session_id, scope, compacted_run_count)
             break
         await before_persist(chunk.included_runs)
@@ -613,6 +620,7 @@ __all__ = [
     "CompactionCommitGuard",
     "CompactionKind",
     "ConversationChangedError",
+    "SummaryBudgetExceededError",
     "compact_running_turn",
     "compact_scope_history",
     "compaction_hooks_registered",

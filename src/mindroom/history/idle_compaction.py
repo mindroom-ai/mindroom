@@ -9,10 +9,15 @@ from functools import partial
 from itertools import takewhile
 from typing import TYPE_CHECKING
 
-from mindroom.constants import PROMPT_CACHE_IDLE_SECONDS
+from mindroom.constants import AI_RUN_METADATA_KEY, PROMPT_CACHE_IDLE_SECONDS
 from mindroom.history.compaction import compact_scope_history, scope_usage_recorder
 from mindroom.history.native import configure_native_history, native_history_route, with_native_history
-from mindroom.history.replay import estimate_summary_tokens, prompt_visible_history, scope_visible_runs
+from mindroom.history.replay import (
+    estimate_summary_text_tokens,
+    estimate_summary_tokens,
+    prompt_visible_history,
+    scope_visible_runs,
+)
 from mindroom.history.request_messages import request_layout
 from mindroom.history.runtime import extract_last_static_tokens, scope_fork_from_warm_frame, summary_cap_for_runs
 from mindroom.history.storage import read_scope_state
@@ -32,7 +37,7 @@ from mindroom.providers.identity import model_identity
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from mindroom.config.main import Config
     from mindroom.config.models import IdleCompactionConfig, ModelConfig
@@ -121,6 +126,10 @@ def _latest_usage_anchor(
 ) -> tuple[Message, int] | None:
     if (run.model, run.model_provider) != (identity.id, identity.provider):
         return None
+    # A reply that omitted history cannot anchor a whole-history replay.
+    match (run.metadata or {}).get(AI_RUN_METADATA_KEY):
+        case {"compaction": {"replay_plan": {"mode": "limited" | "disabled"}}}:
+            return None
     last = next((msg for msg in reversed(run.messages) if msg.role == "assistant" and not msg.from_history), None)
     if last is None or answering_identity(last, identity) != identity:
         return None
@@ -270,7 +279,7 @@ def _size_candidate(
         reason = "below_threshold"
     elif uncompacted < min_gain:
         reason = "below_min_gain"
-    elif cap == 0:
+    elif cap is not None and (cap == 0 or estimate_summary_text_tokens("", model, upper_bound=True) > cap):
         reason = "no_summary_budget"
     elif (
         has_cache
@@ -314,8 +323,9 @@ async def compact_idle_scope(
     runtime_paths: RuntimePaths,
     decision: IdleCandidateDecision,
     guard_commit: CompactionCommitGuard,
+    before_request: Callable[[], None] | None = None,
 ) -> CompactionOutcome | None:
-    """Compact the already-sized snapshot without a reply lifecycle, letting provider refusals propagate."""
+    """Compact the sized snapshot, letting ``before_request`` veto each fork or XML summary attempt by raising."""
     storage, session, plan = context.storage, context.session, inputs.execution_plan
     if session is None or not decision.qualifies:
         return None
@@ -343,7 +353,7 @@ async def compact_idle_scope(
         session=session,
         mode="auto",
         kind="idle",
-        summarizer=summarizer,
+        summarizer=replace(summarizer, before_request=before_request),
         available_history_budget=decision.max_summary_tokens,
         max_summary_tokens=decision.max_summary_tokens,
         before_tokens=decision.history_tokens or 0,

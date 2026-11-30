@@ -73,6 +73,12 @@ class Summarizer:
     session_id: str
     scope: HistoryScope
     on_usage: SummaryUsageRecorder | None
+    before_request: Callable[[], None] | None = None
+
+    def check_request_allowed(self) -> None:
+        """Let the caller stop compaction before paying for a summary attempt."""
+        if self.before_request is not None:
+            self.before_request()
 
 
 @dataclass
@@ -94,6 +100,10 @@ class SummaryChunk:
     included_runs: list[AnyRunRecord]
     model: SummaryModel
     from_fork: bool = False
+
+
+class SummaryBudgetExceededError(RuntimeError):
+    """The generated summary cannot fit in the scope's replay budget."""
 
 
 class _SummarySource(NamedTuple):
@@ -170,7 +180,7 @@ async def check_summary_budget(
     chunk: SummaryChunk,
     max_summary_tokens: int | None,
     model: ModelProvider | None,
-) -> RuntimeError | None:
+) -> SummaryBudgetExceededError | None:
     """Return a budget error when a non-fork chunk's summary exceeds ``max_summary_tokens``."""
     if chunk.from_fork or max_summary_tokens is None or model is None:
         return None
@@ -178,7 +188,7 @@ async def check_summary_budget(
     if tokens <= max_summary_tokens:
         return None
     msg = f"The summary exceeds the history budget ({tokens} estimated tokens; {max_summary_tokens} available)."
-    return RuntimeError(msg)
+    return SummaryBudgetExceededError(msg)
 
 
 def _after_native_checkpoint(previous_summary: str | None, runs: Sequence[AnyRunRecord]) -> _SummarySource | None:
@@ -262,6 +272,7 @@ async def _try_fork_summary(
         log = logger.info if info else logger.warning
         log(event, **fields, **toks, duration_ms=_elapsed_ms(started), **extra)
 
+    summarizer.check_request_allowed()
     try:
         summary = await request_compaction_summary(
             model=fork.sizer.model,
@@ -390,6 +401,7 @@ async def _summarize_xml_chunk(  # noqa: PLR0915
             "summary_input_budget_tokens": budget,
             "timeout_seconds": summarizer.timeout_seconds,
         }
+        summarizer.check_request_allowed()
         started = asyncio.get_running_loop().time()
         logger.info("Compaction summary chunk request", **fields)
         try:
@@ -495,6 +507,7 @@ async def summarize_runs(
 __all__ = [
     "ChunkState",
     "Summarizer",
+    "SummaryBudgetExceededError",
     "SummaryChunk",
     "SummaryModel",
     "check_summary_budget",
