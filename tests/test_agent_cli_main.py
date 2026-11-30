@@ -1130,14 +1130,49 @@ def test_python_stdout_is_unlimited_on_a_pipe_by_default_or_with_zero(options) -
     assert result.stderr == ""
 
 
-def test_python_spill_saves_at_most_eight_mib(capsys, monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize("limit", [5, 8 * 1024 * 1024 + 32 * 1024])
+def test_python_partial_spill_ends_on_a_utf8_boundary(limit, capsys, monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("MINDROOM_AGENT_WORKSPACE", str(tmp_path))
-    assert main(["python", "--max-output", "5", "-c", 'print("x" * (8 * 1024 * 1024 + 20))']) == 0
+    assert main(["python", "--max-output", str(limit), "-c", 'print("界" * 3_000_000)']) == 0
     output = capsys.readouterr()
     [spill] = (tmp_path / ".mindroom" / "ptc").iterdir()
-    assert output.out == "xxxxx"
+    assert output.out == "界" * (limit // 3)
     assert f"partial output (8 MiB limit): {str(spill)!a}" in output.err
-    assert spill.stat().st_size == 8 * 1024 * 1024
+    assert spill.read_text(encoding="utf-8") == "界" * ((8 * 1024 * 1024) // 3)
+
+
+@pytest.mark.parametrize("limit", ["0", "32"])
+def test_python_stdout_rejects_a_binary_probe(limit, capsys) -> None:
+    code = """\
+import sys
+try:
+    sys.stdout.write(b"")
+except TypeError:
+    print("text")
+else:
+    raise AssertionError("stdout accepted a binary probe")
+"""
+    assert main(["python", "--max-output", limit, "-c", code]) == 0
+    assert capsys.readouterr() == ("text\n", "")
+
+
+@pytest.mark.parametrize("absent", [False, True])
+def test_python_unavailable_stderr_does_not_leak_notices_or_mask_exit(absent, capsys, monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("MINDROOM_AGENT_WORKSPACE", str(tmp_path))
+    stderr = None if absent else StringIO()
+    if stderr is not None:
+        stderr.close()
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stderr", stderr)
+        assert main(["python", "--max-output", "3", "-c", 'print("abcdef"); raise SystemExit(7)']) == 7
+    assert capsys.readouterr() == ("abc", "")
+
+
+def test_python_runs_with_a_cap_and_no_stdout(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "stdout", None)
+    code = 'import sys\nassert sys.stdout is None\nprint("discarded")\n42'
+    assert main(["python", "--max-output", "3", "-c", code]) == 0
+    assert sys.stdout is None
 
 
 def test_python_leaves_a_scripts_stdout_redirect_in_place(capsys, monkeypatch) -> None:

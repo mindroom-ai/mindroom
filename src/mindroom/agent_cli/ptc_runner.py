@@ -53,6 +53,14 @@ _HELPERS = (
 )
 
 
+def _write_stderr(text: str) -> None:
+    stream = sys.stderr
+    if text and stream is not None:
+        with suppress(OSError, ValueError):
+            stream.write(text)
+            stream.flush()
+
+
 class _Stdout:
     """Track newlines; if capped, stream a prefix and save overflow for later inspection."""
 
@@ -61,7 +69,7 @@ class _Stdout:
         self.needs_newline = False
         self._limit = limit
         self._remaining = limit or None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._prefix = bytearray()
         self._spill: tuple[Path, BinaryIO] | None = None
         self._partial = ""
@@ -69,6 +77,9 @@ class _Stdout:
             self._directory = Path(os.environ.get("MINDROOM_AGENT_WORKSPACE") or ".").absolute() / ".mindroom" / "ptc"
 
     def write(self, text: str) -> int:
+        if not isinstance(text, str):
+            msg = f"write() argument must be str, not {type(text).__name__}"
+            raise TypeError(msg)
         with self._lock:
             if self._remaining is None:
                 self.stream.write(text)
@@ -86,7 +97,8 @@ class _Stdout:
         if remaining > 0:
             self.stream.write(data[:remaining].decode(errors="ignore"))
         if self._remaining >= 0:
-            self._prefix.extend(data[: _MAX_SPILL_BYTES - len(self._prefix)])
+            # Keep one extra byte so the spill writer detects a clipped prefix even with a large stdout cap.
+            self._prefix.extend(data[: _MAX_SPILL_BYTES + 1 - len(self._prefix)])
             return
         if remaining >= 0:
             self.stream.flush()  # The capped prefix may have lost its line-buffering newline.
@@ -104,9 +116,11 @@ class _Stdout:
         file = self._spill[1]
         try:
             room = _MAX_SPILL_BYTES - file.tell()
-            if file.write(data if len(data) <= room else data[:room]) < min(room, len(data)):
+            clipped = len(data) > room
+            chunk = data[:room].decode(errors="ignore").encode() if clipped else data
+            if file.write(chunk) != len(chunk):
                 self._partial = "write failed"
-            elif len(data) > room:
+            elif clipped:
                 self._partial = "8 MiB limit"
         except OSError:
             self._partial = "write failed"
@@ -150,31 +164,34 @@ class _Stdout:
                     self._partial = "write failed"
                 saved = f"partial output ({self._partial})" if self._partial else "full output"
                 notice = f"{saved}: {str(path)!a}"
-        print(f"mindroom-agent python: stdout truncated at {self._limit} bytes; {notice}", file=sys.stderr)
+        _write_stderr(f"mindroom-agent python: stdout truncated at {self._limit} bytes; {notice}\n")
 
 
 @contextmanager
-def _capture_stdout(limit: int) -> Iterator[_Stdout]:
+def _capture_stdout(limit: int) -> Iterator[_Stdout | None]:
     previous = sys.stdout
     line_buffering = None
     if isinstance(previous, TextIOWrapper):
         with suppress(OSError, ValueError):
             line_buffering = previous.line_buffering
             previous.reconfigure(line_buffering=True)
-    output = _Stdout(previous, limit)
-    sys.stdout = output  # type: ignore[invalid-assignment]
+    output = _Stdout(previous, limit) if previous is not None else None
+    if output is not None:
+        sys.stdout = output  # type: ignore[invalid-assignment]
     try:
         yield output
     finally:
-        if sys.stdout is output:
+        if output is not None and sys.stdout is output:
             sys.stdout = previous
-        for stream in (previous, sys.stdout):
-            with suppress(AttributeError, OSError, ValueError):
-                stream.flush()
+        for stream in (previous, sys.stdout, sys.stderr):
+            if stream is not None:
+                with suppress(AttributeError, OSError, ValueError):
+                    stream.flush()
         if line_buffering is not None and isinstance(previous, TextIOWrapper):
             with suppress(OSError, ValueError):
                 previous.reconfigure(line_buffering=line_buffering)
-        output.finish()
+        if output is not None:
+            output.finish()
 
 
 def _shape(value: object, max_depth: int = 3) -> object:
@@ -203,7 +220,7 @@ def _display(value: object, pretty_limit: int) -> None:
     print(text)
 
 
-def _execute_inline(source: str, filename: str, namespace: dict[str, object], output: _Stdout) -> None:
+def _execute_inline(source: str, filename: str, namespace: dict[str, object], output: _Stdout | None) -> None:
     tree = cast("ast.Module", compile(source, filename, "exec", ast.PyCF_ONLY_AST, dont_inherit=True))
     last = tree.body[-1] if tree.body else None
     if not isinstance(last, ast.Expr):
@@ -214,13 +231,16 @@ def _execute_inline(source: str, filename: str, namespace: dict[str, object], ou
     expression = compile(ast.Expression(last.value), filename, "eval", dont_inherit=True)
     exec(prefix, namespace)  # noqa: S102
     value = eval(expression, namespace)  # noqa: S307
-    if value is not None:
-        if sys.stdout is output and output.needs_newline:
-            print()
-        _display(value, output.pretty_limit() if sys.stdout is output else 1024)
+    if value is not None and sys.stdout is not None:
+        pretty_limit = 1024
+        if output is not None and sys.stdout is output:
+            if output.needs_newline:
+                print()
+            pretty_limit = output.pretty_limit()
+        _display(value, pretty_limit)
 
 
-def _execute(source: str | bytes, filename: str, file: Path | None, output: _Stdout) -> None:
+def _execute(source: str | bytes, filename: str, file: Path | None, output: _Stdout | None) -> None:
     from mindroom import workflow  # noqa: PLC0415 - Keep the SDK out of CLI startup and help.
 
     entry = types.ModuleType("__main__")
@@ -254,16 +274,16 @@ def _run(source: str | bytes, filename: str, argv: list[str], limit: int, *, fil
             if exc.code is None or isinstance(exc.code, int):
                 status = int(exc.code or 0)
             else:
-                print(exc.code, file=sys.stderr)
+                _write_stderr(f"{exc.code}\n")
                 status = 1
         except KeyboardInterrupt:
-            recorder.report_failure()
+            _write_stderr(recorder.failure_summary())
             raise
         except Exception as exc:
             tb = exc.__traceback__
             while tb is not None and tb.tb_frame.f_globals is globals():
                 tb = tb.tb_next
-            traceback.print_exception(type(exc), exc, tb)
+            _write_stderr("".join(traceback.format_exception(type(exc), exc, tb)))
             status = 1
         else:
             return 0
@@ -276,12 +296,12 @@ def _run(source: str | bytes, filename: str, argv: list[str], limit: int, *, fil
             else:
                 sys.modules["__main__"] = original_main
         if status:
-            recorder.report_failure()
+            _write_stderr(recorder.failure_summary())
         return status
 
 
 def _input_error(message: str) -> int:
-    print(f"mindroom-agent python: {message}", file=sys.stderr)
+    _write_stderr(f"mindroom-agent python: {message}\n")
     return 2
 
 

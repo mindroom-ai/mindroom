@@ -510,10 +510,7 @@ def test_refused_poll_is_indeterminate_and_names_the_submitted_call(monkeypatch:
     assert call_id in str(caught.value)
 
 
-def test_completed_receipt_is_recorded_even_if_result_fetch_fails(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
+def test_completed_receipt_is_recorded_even_if_result_fetch_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     """Even if the fetch fails, the completed call is neither cancelled nor marked unknown."""
     client = Mock(spec=AgentCliClient)
     client.operation.return_value = {"status": "completed", "result_ref": True}
@@ -523,10 +520,10 @@ def test_completed_receipt_is_recorded_even_if_result_fetch_fails(
         client.call_result.side_effect = AgentCliRefusedError("lost result")
         with pytest.raises(workflow.ToolError, match="lost result") as caught:
             CliBackend(workflow.ToolError).tool("test", "mutate", {})
-        recorder.report_failure()
+        summary = recorder.failure_summary()
     assert (caught.value.kind, caught.value.status) == ("indeterminate", "completed")
     client.cancel.assert_not_called()
-    assert "completed=1 failed=0 cancelled=0 indeterminate=0" in capsys.readouterr().err
+    assert summary == "mindroom-agent python: tool calls: completed=1 failed=0 cancelled=0 indeterminate=0\n"
 
 
 def test_inline_cache_control_is_ignored_but_mapping_can_pass_cached(

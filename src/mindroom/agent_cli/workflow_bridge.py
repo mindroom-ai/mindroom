@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from collections import Counter
 from contextlib import contextmanager
 from threading import Lock
@@ -39,12 +38,12 @@ class CallRecorder:
             name, _ = self._calls[call_id]
             self._calls[call_id] = (name, status)
 
-    def report_failure(self) -> None:
-        """Report the snapshot without touching running calls."""
+    def failure_summary(self) -> str:
+        """Format a snapshot without touching running calls."""
         with self._lock:
             calls = tuple(self._calls.items())
         if not calls:
-            return
+            return ""
         counts: Counter[str] = Counter()
         lines = []
         for call_id, (name, recorded) in calls:
@@ -53,7 +52,7 @@ class CallRecorder:
             if status != "completed":
                 lines.append(f"  {status}: {call_id} {name}")
         totals = " ".join(f"{status}={counts[status]}" for status in _OUTCOMES)
-        print(f"mindroom-agent python: tool calls: {totals}", *lines, sep="\n", file=sys.stderr, flush=True)
+        return "\n".join([f"mindroom-agent python: tool calls: {totals}", *lines, ""])
 
 
 def _effects_note(never_ran: bool) -> str:
