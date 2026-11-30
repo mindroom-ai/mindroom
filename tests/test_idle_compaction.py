@@ -328,6 +328,16 @@ def test_idle_config_inheritance_opt_out_and_threshold_exclusivity() -> None:
         )
 
 
+@pytest.mark.parametrize(("idle_seconds", "enabled"), [(None, False), (60, True)])
+def test_null_idle_override_does_not_enable_idle_compaction(idle_seconds: int | None, enabled: bool) -> None:
+    """Clearing an inherited setting is not opting into idle compaction."""
+    config = _config(enabled=False)
+    config.agents["agent"].compaction = CompactionOverrideConfig(
+        idle=IdleCompactionOverrideConfig(idle_seconds=idle_seconds),
+    )
+    assert config.resolve_scope("agent").history_settings.idle_compaction_enabled is enabled
+
+
 @pytest.mark.parametrize(
     ("parent", "enabled"),
     [(None, True), (CompactionConfig(enabled=False), True), (CompactionConfig(enabled=False, idle=None), False)],
@@ -783,6 +793,78 @@ async def test_watermark_skips_dormant_preexisting_sessions(idle_compaction_env:
 
 
 @pytest.mark.asyncio
+async def test_finished_voice_session_is_not_a_matrix_thread(idle_compaction_env: _Environment) -> None:
+    """A voice session remembers its Matrix room but never replays as a Matrix thread."""
+    case = idle_compaction_env
+    session = f"{_ROOM}:call:560a7c76-6591-4587-8e39-90fcdbfc1e3d"
+    store = case.seed(_run("voice", session=session))
+    await case.sweep()
+    cursor = case.cursor(session)
+    assert cursor is not None
+    assert cursor["updated_at"] == _T0 + 1
+    assert _stored(store, session).summary is None
+    assert not case.summary.requests
+
+
+@pytest.mark.asyncio
+async def test_left_room_is_caught_up_and_not_loaded_again(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once membership is known, history in a room the bot left does not stall retirement."""
+    case = idle_compaction_env
+    case.bot.client.rooms.clear()
+    case.seed(_run("left"))
+    load = Mock(wraps=idle_compaction_runtime.load_scope_session)
+    monkeypatch.setattr(idle_compaction_runtime, "load_scope_session", load)
+    await case.sweep()
+    cursor = case.cursor()
+    assert cursor is not None
+    assert cursor["updated_at"] == _T0 + 1
+    case.now += 60
+    await case.sweep()
+    await case.sweep()
+    assert case.cursor() is None
+    load.assert_called_once()
+    assert not case.summary.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocker", ["approval", "force"])
+async def test_abandoned_blocker_does_not_pin_the_watermark(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+    blocker: str,
+) -> None:
+    """Expire abandoned work, not ordinary old history that is still eligible to summarize."""
+    case = idle_compaction_env
+    run = _run("abandoned")
+    if blocker == "approval":
+        run.status = RunStatus.paused
+    store = case.seed(run)
+    if blocker == "force":
+        set_force_compaction(store, session=_stored(store), forced=True)
+        case.touch(store, _SESSION, _T0 + 1)
+    await case.sweep()
+    assert case.cursor() is None
+    assert not case.summary.requests
+
+    eligible = f"{_ROOM}:$ordinary"
+    case.seed(_run("ordinary", session=eligible), updated=_T0 + 2)
+    load = Mock(wraps=idle_compaction_runtime.load_scope_session)
+    monkeypatch.setattr(idle_compaction_runtime, "load_scope_session", load)
+    case.now += 60
+    await case.sweep()
+    await case.sweep()
+    assert len(case.summary.requests) == 1
+    assert _stored(store, eligible).summary is not None
+    assert case.cursor() is None
+    assert case.cursor(eligible) is None
+    assert _stored(store).summary is None
+    assert load.call_count == (2 if blocker == "approval" else 1)
+
+
+@pytest.mark.asyncio
 async def test_busy_guards_defer_without_advancing_the_cursor(idle_compaction_env: _Environment) -> None:
     """Foreground work and deferred work hold the scope until they settle."""
     case = idle_compaction_env
@@ -1173,6 +1255,58 @@ async def test_failure_backoff_and_safeguard_refusal_do_not_stall_other_scopes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("multi_chunk", [False, True])
+async def test_idle_summary_cannot_outgrow_the_replay_it_replaces(
+    idle_compaction_env: _Environment,
+    multi_chunk: bool,
+) -> None:
+    """The next prompt must not grow, including if compaction ends after the first chunk."""
+    case = idle_compaction_env
+    if multi_chunk:
+        case.config.models["default"].context_window = 32_000
+        case.config.models["summary"].context_window = 9000
+        store = case.seed(_run("first", _LARGE * 2), _run("tail", _LARGE * 2))
+        output = _LARGE * 3  # Fits the whole replay's budget, but exceeds the consumed prefix.
+    else:
+        store = case.seed(_run("only"))
+        output = _LARGE * 2  # Fits the model's budget, but exceeds the old replay.
+    case.summary.turns.append(summary_steps(output))
+    await case.sweep()
+    assert len(case.summary.requests) == 1
+    assert _stored(store).summary is None
+    cursor = case.cursor()
+    assert cursor is not None
+    assert cursor["updated_at"] == _T0 + 1
+    assert cursor["failures"] == 0
+
+
+@pytest.mark.asyncio
+async def test_quiet_deadline_restarts_the_failure_streak_for_a_new_turn(idle_compaction_env: _Environment) -> None:
+    """Failures in an earlier snapshot do not count against an untouched new turn."""
+    case = idle_compaction_env
+    store = case.seed(_run("old"))
+    failure = ProviderUnavailable("Retry later", provider="fake")
+    case.summary.turns.extend(summary_model(failure, failure).turns)
+    await case.sweep()
+    cursor = case.cursor()
+    assert cursor is not None
+    assert cursor["failures"] == 1
+    assert case.config.defaults.compaction is not None
+    assert case.config.defaults.compaction.idle is not None
+    case.config.defaults.compaction.idle.idle_seconds = 60
+    finished_at = case.now + 1
+    store.save_run(_stored(store), _run("new", at=finished_at), record_usage=False)
+    case.touch(store, _SESSION, finished_at)
+    case.now = int(cursor["retry_at"])
+    await case.sweep()
+    cursor = case.cursor()
+    assert cursor is not None
+    assert cursor["retry_at"] == finished_at + 60
+    assert cursor["failures"] == cursor["failing_since"] == 0
+    assert len(case.summary.requests) == 2
+
+
+@pytest.mark.asyncio
 async def test_exhausted_input_limit_does_not_retry_the_same_history(
     idle_compaction_env: _Environment,
     monkeypatch: pytest.MonkeyPatch,
@@ -1240,6 +1374,45 @@ async def test_disable_retires_the_watermark_but_restart_preserves_it(
     assert _stored(store, dormant).summary is None
     assert _stored(store).summary is not None
     assert len(case.summary.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_bounded_history_scope_does_not_keep_the_service_running(idle_compaction_env: _Environment) -> None:
+    """Changing to bounded replay retires old progress and stops the sweeper if no other scope is eligible."""
+    case = idle_compaction_env
+    case.config.agents["agent"].num_history_runs = 1
+    service = IdleCompactionService(case.paths, lambda: case.config, case.worker.bot_provider, None)
+    try:
+        await service.sync(case.config)
+        assert not service._loop.running
+        state = json.loads(case.worker._state_path().read_text())
+        assert state["entities"]["agent"] is None
+    finally:
+        await service.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "damage",
+    [{"started_at": "broken"}, {"entities": []}, {"entities": {"agent": {"scopes": []}}}],
+)
+async def test_invalid_progress_falls_back_to_a_fresh_watermark(
+    idle_compaction_env: _Environment,
+    damage: dict[str, object],
+) -> None:
+    """A malformed state file cannot repeatedly crash startup or revisit the dormant backlog."""
+    case = idle_compaction_env
+    path = case.worker._state_path()
+    state = json.loads(path.read_text())
+    path.write_text(json.dumps({**state, **damage}))
+    service = IdleCompactionService(case.paths, lambda: case.config, case.worker.bot_provider, None)
+    case.worker = service._worker
+    case.worker.clock = lambda: case.now
+    store = case.seed(_run("pre-recovery"))
+    await case.sweep()
+    assert json.loads(path.read_text())["started_at"] == case.now
+    assert _stored(store).summary is None
+    assert not case.summary.requests
 
 
 @pytest.mark.asyncio

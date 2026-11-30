@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NotRequired, TypedDict
 
-from pydantic import FiniteFloat, NonNegativeInt, TypeAdapter  # noqa: TC002 - Pydantic resolves the cursor fields.
+from pydantic import FiniteFloat, NonNegativeInt, TypeAdapter
 
 from mindroom.history.storage import has_queued_force_compaction
 from mindroom.history.types import HistoryScope
@@ -106,7 +106,7 @@ def matrix_location(session_id: str, runs: Sequence[AnyRunRecord]) -> tuple[str,
         if not isinstance(room_id, str) or not room_id:
             continue
         thread_id = session_id.removeprefix(f"{room_id}:") if session_id.startswith(f"{room_id}:") else None
-        if create_session_id(room_id, thread_id) == session_id:
+        if (thread_id is None or thread_id.startswith("$")) and create_session_id(room_id, thread_id) == session_id:
             return room_id, thread_id, requester_id if isinstance(requester_id, str) else None
         break
     return None
@@ -171,10 +171,13 @@ def scan_idle_sessions(
         cursor = cursors.get(session_id)
         if cursor is not None and cursor["updated_at"] >= updated_at:
             continue
+        forced = has_queued_force_compaction(storage, session_id)
+        if forced and updated_at < stale_before:
+            continue  # Foreground compaction still owns it, but it no longer pins idle progress.
         floor = min(floor, updated_at)
-        ready = cursor is None or cursor["retry_at"] <= now or cursor.get("quiet_basis", updated_at) < updated_at
-        # Let the worker catch up to expired blockers; a young force request need not load its run log.
-        if ready and (updated_at < stale_before or not has_queued_force_compaction(storage, session_id)):
+        if not forced and (
+            cursor is None or cursor["retry_at"] <= now or cursor.get("quiet_basis", updated_at) < updated_at
+        ):
             due.append((session_id, updated_at))
     return max(watermark, floor), due
 

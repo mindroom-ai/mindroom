@@ -449,7 +449,13 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901
                 previous_summary,
                 remaining,
                 state=state,
-                max_summary_tokens=max_summary_tokens,
+                max_summary_tokens=(
+                    min(max_summary_tokens, max_replay_tokens)
+                    if max_summary_tokens is not None and max_replay_tokens is not None
+                    else max_summary_tokens
+                    if max_replay_tokens is None
+                    else max_replay_tokens
+                ),
                 model=model,
             )
             remaining_after = remaining[len(chunk.included_runs) :] if chunk is not None else remaining
@@ -471,7 +477,9 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901
                         f"Idle compaction would replay {replay_tokens} tokens with the remaining runs; "
                         f"{max_replay_tokens} available."
                     )
-                    raise SummaryBudgetExceededError(msg)
+                    raise SummaryBudgetExceededError(msg)  # noqa: TRY301 - Use the same refusal path as an oversized summary.
+                # A later chunk must still shrink the replay this partial commit leaves behind.
+                max_replay_tokens = replay_tokens - 1
         except SummaryBudgetExceededError as error:
             if state.terminal_budget_errors:
                 if last_chunk is not None:

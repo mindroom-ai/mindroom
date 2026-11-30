@@ -112,7 +112,10 @@ class _IdleCompactionWorker:
     wake_event: asyncio.Event
     clock: Callable[[], float] = time.time
     _passes: int = field(default=0, init=False)
-    _state: session_runs.IdleCompactionState = field(default_factory=lambda: {"started_at": 0, "entities": {}}, init=False)
+    _state: session_runs.IdleCompactionState = field(
+        default_factory=lambda: {"started_at": 0, "entities": {}},
+        init=False,
+    )
     _state_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
 
     async def run(self) -> None:
@@ -120,10 +123,9 @@ class _IdleCompactionWorker:
         while True:
             self.wake_event.clear()
             config = self.config_provider()
-            interval = _DEFAULT_SWEEP.sweep_interval_seconds
+            interval = (_sweep_settings(config) if config is not None else _DEFAULT_SWEEP).sweep_interval_seconds
             if config is not None:
                 await self._run_cycle(config)
-                interval = _sweep_settings(config).sweep_interval_seconds
             with suppress(TimeoutError):
                 await asyncio.wait_for(self.wake_event.wait(), timeout=interval)
 
@@ -250,7 +252,7 @@ class _IdleCompactionWorker:
         deadline, spent, failed = None, 1, False
         try:
             attempt = await self._attempt(config, scope, session_id, updated_at, now)
-            if attempt.deferred:
+            if attempt.deferred and updated_at >= ceil(now - _sweep_settings(config).stale_ttl_seconds):
                 return 0
             deadline, result = attempt.deadline, attempt.compaction
             if result is None:
@@ -284,7 +286,7 @@ class _IdleCompactionWorker:
             )
             failed = failed_at - entry["failing_since"] < settings.stale_ttl_seconds
         if deadline is not None:
-            entry.update(retry_at=deadline, quiet_basis=updated_at)
+            entry.update(retry_at=deadline, quiet_basis=updated_at, failures=0, failing_since=0)
         elif not failed:
             session_runs.caught_up(entry, updated_at)
         async with self._state_lock:
@@ -317,9 +319,8 @@ class _IdleCompactionWorker:
         session = context.session
         if session is None:
             return _AttemptResult()
-        may_defer = updated_at >= ceil(now - _sweep_settings(config).stale_ttl_seconds)
         if idle_session_blocked(session):
-            return _AttemptResult(deferred=may_defer)
+            return _AttemptResult(deferred=True)
         runs = scope_visible_runs(session)
         location = session_runs.matrix_location(session_id, runs)
         if location is None or ((client := _ready_client(bot)) is not None and location[0] not in client.rooms):
@@ -357,7 +358,7 @@ class _IdleCompactionWorker:
         ):
             runs = scope_visible_runs(session)
             if idle_session_blocked(session):
-                return _AttemptResult(deferred=may_defer)
+                return _AttemptResult(deferred=True)
             if not runs:
                 return _AttemptResult()
         inputs = resolve_history_preparation_inputs(
