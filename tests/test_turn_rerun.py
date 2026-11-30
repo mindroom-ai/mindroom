@@ -567,7 +567,7 @@ async def test_live_cli_rerun_approval_rechecks_the_room_model_lock(
     state_read = cast("AsyncMock", client.room_get_state_event)
     state_read.side_effect = room_state.client().room_get_state_event.side_effect
 
-    async def run_shell_command(_args: str, **_kwargs: object) -> str:
+    async def run_shell_command(args: str, **_kwargs: object) -> str:
         owner = shell_cli_owner(bot.orchestrator.agent_cli_registry)
         call_id = uuid4()
         await owner.operation(
@@ -576,7 +576,7 @@ async def test_live_cli_rerun_approval_rechecks_the_room_model_lock(
                 operation="tools.call",
                 toolkit=_ECHO_TOOL,
                 function="echo",
-                arguments={"text": "hi"},
+                arguments={"text": args},
                 call_id=call_id,
             ),
         )
