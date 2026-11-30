@@ -2518,6 +2518,7 @@ class DeliveryGateway:
             continuation_thread_id=pending.thread_id,
             continuation_reply_to_event_id=pending.edits_event_id,
             allow_defer=False,
+            wait_for_upload_outage=False,
         )
         if isinstance(prepared, MatrixDeliveryFailure):
             if prepared.kind is MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE:
@@ -2525,15 +2526,11 @@ class DeliveryGateway:
             return False
         result = dict(pending.result or {})
         result.pop(_WIRE_PREPARATION_PENDING_KEY, None)
-        reply_row = pending.reply_row
-        if reply_row is not None and prepared.previews:
-            reply_row = replace(reply_row, new_text=str(prepared.content.get("body", "")))
         await self.deps.outbox.update_unattempted_matrix_delivery(
             delivery_id=pending.delivery_id,
             stage=pending.stage,
             payload=prepared.content,
             result=_result_with_segment_payloads(result or None, prepared),
-            reply_row=reply_row,
         )
         return True
 
@@ -2547,6 +2544,7 @@ class DeliveryGateway:
         continuation_thread_id: str | None = None,
         continuation_reply_to_event_id: str | None = None,
         allow_defer: bool = True,
+        wait_for_upload_outage: bool = True,
     ) -> _PreparedWirePayload | MatrixDeliveryFailure:
         """Prepare a payload for the wire, unless a frozen one already exists.
 
@@ -2615,6 +2613,7 @@ class DeliveryGateway:
                 wire_content,
                 room_encrypted=encryption_outcome,
                 prepare_for_encrypted_delivery=True,
+                wait_for_upload_outage=wait_for_upload_outage,
             )
             return _PreparedWirePayload(content=prepared, previews=prepared is not wire_content)
         except MatrixSidecarUploadError as error:

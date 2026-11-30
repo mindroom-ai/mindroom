@@ -241,14 +241,13 @@ def update_unattempted_payload(
     stage: DeliveryStage,
     payload: Mapping[str, object],
     result: Mapping[str, object] | None,
-    reply_row: ReplyRowFacts | None = None,
 ) -> bool:
     """Replace deferred content without changing the identity of a live, unclaimed row."""
     return (
         transaction.fetchone(
             """
         UPDATE matrix_delivery_outbox
-        SET payload_json = ?, result_json = ?, reply_row_json = COALESCE(?, reply_row_json)
+        SET payload_json = ?, result_json = ?
         WHERE principal_id = ? AND delivery_id = ? AND stage = ?
           AND attempted = 0 AND retired = 0 AND acknowledged_event_id IS NULL AND permanent_failure_reason IS NULL
         RETURNING delivery_id
@@ -256,7 +255,6 @@ def update_unattempted_payload(
             (
                 _delivery_payload_json(principal_id, delivery_id, stage, payload),
                 _delivery_result_json(result),
-                None if reply_row is None else _reply_row_json(reply_row),
                 principal_id,
                 delivery_id,
                 stage.value,

@@ -133,7 +133,6 @@ from mindroom.event_journal import (
     turn_rows,
 )
 from mindroom.event_journal import reads as journal_reads
-from mindroom.event_journal.models import ReplyRowFacts
 from mindroom.event_journal.outbox import matrix_delivery_payload
 from mindroom.execution_preparation import _build_unseen_context_messages
 from mindroom.final_delivery import Completed, Failed, FailureCause, FinalDeliveryOutcome, TurnEnding
@@ -1947,7 +1946,6 @@ class FakeOutbox:
         stage: DeliveryStage,
         payload: Mapping[str, object],
         result: Mapping[str, object] | None,
-        reply_row: ReplyRowFacts | None = None,
     ) -> bool:
         """Install a prepared payload only while the delivery is live and unclaimed."""
         key = (delivery_id, stage.value)
@@ -1964,7 +1962,6 @@ class FakeOutbox:
             row,
             payload=matrix_delivery_payload(self.principal_id, delivery_id, stage, payload),
             result=result,
-            reply_row=row.reply_row if reply_row is None else reply_row,
         )
         return True
 
@@ -2260,7 +2257,6 @@ class DiesAfterAcknowledgement:
         stage: DeliveryStage,
         payload: Mapping[str, object],
         result: Mapping[str, object] | None,
-        reply_row: ReplyRowFacts | None = None,
     ) -> bool:
         """Install a prepared payload before the wrapped store claims it."""
         return await self.inner.update_unattempted_matrix_delivery(
@@ -2268,7 +2264,6 @@ class DiesAfterAcknowledgement:
             stage=stage,
             payload=payload,
             result=result,
-            reply_row=reply_row,
         )
 
     async def record_permanent_matrix_delivery_failure(

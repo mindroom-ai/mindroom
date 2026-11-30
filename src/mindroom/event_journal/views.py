@@ -50,7 +50,6 @@ if TYPE_CHECKING:
         PendingPage,
         PermanentDeliveryFailure,
         RefreshRequest,
-        ReplyRowFacts,
         RoomPage,
         SemanticConsumer,
         UnreadableMatrixDelivery,
@@ -642,7 +641,6 @@ class MatrixDeliveryView(_MembershipEpochView):
         stage: DeliveryStage,
         payload: Mapping[str, object],
         result: Mapping[str, object] | None,
-        reply_row: ReplyRowFacts | None = None,
     ) -> bool:
         """Install a prepared payload only while the delivery is live and unclaimed."""
         return await self._write(
@@ -651,7 +649,6 @@ class MatrixDeliveryView(_MembershipEpochView):
             stage=stage,
             payload=payload,
             result=result,
-            reply_row=reply_row,
         )
 
     async def record_permanent_matrix_delivery_failure(

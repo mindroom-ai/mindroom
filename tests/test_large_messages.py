@@ -1,5 +1,6 @@
 """Tests for large message handling."""
 
+import asyncio
 import copy
 import json
 from pathlib import Path
@@ -687,6 +688,36 @@ async def test_sidecar_upload_refused_by_a_stopped_owner_logs_at_warning(
     assert [(log["event"], log["log_level"], "exc_info" in log) for log in logs] == [
         ("Failed to upload text", log_level, log_level == "error"),
     ] * 2
+
+
+@pytest.mark.asyncio
+async def test_nonwaiting_sidecar_preparation_bounds_an_upload_that_does_not_return(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recovery must not inherit nio's unbounded upload request timeout."""
+    client = _UploadClient(nio.UploadResponse("mxc://server/unused"))
+    attempted = False
+
+    async def hang(**_kwargs: object) -> tuple[object, None]:
+        nonlocal attempted
+        attempted = True
+        await asyncio.Future()
+        pytest.fail("The upload should have been cancelled")
+
+    monkeypatch.setattr(nio.AsyncClientConfig, "request_timeout", 0)
+    monkeypatch.setattr(client, "upload", hang)
+    with pytest.raises(MatrixSidecarUploadError) as raised:
+        await prepare_large_message(
+            client,
+            "!room:server",
+            _large_text_content("Sample "),
+            room_encrypted=False,
+            prepare_for_encrypted_delivery=True,
+            wait_for_upload_outage=False,
+        )
+
+    assert attempted
+    assert isinstance(raised.value.__cause__, TimeoutError)
 
 
 @pytest.mark.asyncio
@@ -1416,6 +1447,40 @@ async def test_encrypted_rich_edit_fallback_keeps_all_text_that_fits_on_wire() -
     assert result["m.new_content"]["format"] == "org.matrix.custom.html"
     assert result["m.new_content"]["formatted_body"] == html
     assert "io.mindroom.long_text" not in result["m.new_content"]
+    assert _actual_encrypted_event_size(result, room_id=room_id) <= _MATRIX_EVENT_HARD_LIMIT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_edit", [True, False], ids=["table-edit", "report"])
+async def test_refused_sidecar_prefers_complete_plain_text_over_truncated_html(is_edit: bool) -> None:
+    """When rich text would cut off the answer, keep the whole answer as plain text."""
+    room_id = "!room:server"
+    if is_edit:
+        header = "| A | B | C | D | E | F |\n|---|---|---|---|---|---|\n"
+        body = header + "| **one** | **two** | `test` | **check** | **next** | **end** |\n" * 220
+    else:
+        body = "Sample **check**: `test` is **ready**.\n\n" * 650
+    plain = {"msgtype": "m.text", "body": body}
+    rich = {**plain, "format": "org.matrix.custom.html", "formatted_body": markdown_to_html(body)}
+    if is_edit:
+        wrapper = {
+            "body": f"* {body}",
+            "msgtype": "m.text",
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$target"},
+        }
+        plain = {**wrapper, "m.new_content": plain}
+        rich = {**wrapper, "m.new_content": rich}
+    rich_minimum = {**rich, "body": ""} if is_edit else rich
+    assert _actual_encrypted_event_size(rich_minimum, room_id=room_id) > _MATRIX_EVENT_HARD_LIMIT
+    assert _actual_encrypted_event_size(plain, room_id=room_id) <= _MATRIX_EVENT_HARD_LIMIT
+
+    result = await prepare_large_message(_UploadClient(_bare_upload_error(507)), room_id, rich, room_encrypted=True)
+
+    assert result["body"] == plain["body"]
+    inner = result["m.new_content"] if is_edit else result
+    assert inner["body"] == body
+    assert "format" not in inner
+    assert "formatted_body" not in inner
     assert _actual_encrypted_event_size(result, room_id=room_id) <= _MATRIX_EVENT_HARD_LIMIT
 
 

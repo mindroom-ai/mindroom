@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import nio
 import pytest
 from nio.crypto.attachments import decrypt_attachment
@@ -1999,6 +2000,78 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert row.payload["file"]["url"] == "mxc://localhost/deferred"
         client.room_send.assert_awaited_once()
         assert client.room_send.await_args.kwargs["content"] == row.payload
+
+    @pytest.mark.parametrize("failure", ["rate-limited", "http-503", "connection-lost"])
+    async def test_recovery_moves_on_to_ready_replies_when_a_sidecar_is_unavailable(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+        failure: str,
+    ) -> None:
+        """Recovery tries a deferred upload once, then delivers a ready reply in another room."""
+        gateway = _gateway(tmp_path, alice)
+        client = gateway.deps.runtime.client
+        client.upload.side_effect = nio.LocalProtocolError("local transport detail")
+        body = "Sample preparation.\n\n🔧 `shell` [1]\n\n| Item | Result |\n|---|---|\n| A | **ok** |"
+        trace = ToolTraceEntry(
+            type="tool_call_completed",
+            tool_name="shell",
+            result_preview="Sample detail. " * 3900,
+        )
+        request = replace(self._final_request(body), tool_trace=[trace])
+        assert (await final_in_span(gateway, alice, request)).ending == Owed()
+        pending = await _turn_row(alice, DeliveryStage.FINAL)
+        assert pending.result == {_WIRE_PREPARATION_PENDING_KEY: True}
+
+        other_room = "!other:localhost"
+        client.rooms[other_room] = client.rooms[_ROOM_ID]
+        await alice.enqueue_matrix_delivery(
+            delivery_id="$ready",
+            stage=DeliveryStage.FINAL,
+            room_id=other_room,
+            thread_id=None,
+            payload={"msgtype": "m.text", "body": "Ready answer"},
+        )
+        client.room_send.return_value = nio.RoomSendResponse("$ready-sent", other_room)
+        client.upload.reset_mock(side_effect=True)
+        if failure == "connection-lost":
+            client.upload.side_effect = aiohttp.ClientConnectionError("connection lost")
+        elif failure == "rate-limited":
+            client.upload.return_value = (nio.UploadError("Try later", "M_LIMIT_EXCEEDED"), None)
+        else:
+            error = nio.UploadError("Service unavailable")
+            error.transport_response = MagicMock(spec=aiohttp.ClientResponse, status=503)
+            client.upload.return_value = (error, None)
+
+        sleep = AsyncMock(side_effect=AssertionError("recovery waited for an upload retry"))
+        with patch("mindroom.matrix.media.asyncio.sleep", sleep):
+            outcome = await gateway.recover_deliveries()
+        sleep.assert_not_awaited()
+        client.upload.assert_awaited_once()
+        assert outcome == RecoveryOutcome(recovered=1, failed=1)
+        assert outcome.failed_deliveries == {("$cause", DeliveryStage.FINAL)}
+        assert not pending.attempted
+        assert await _turn_row(alice, DeliveryStage.FINAL) == pending
+        ready = await _turn_row(alice, DeliveryStage.FINAL, "$ready")
+        assert ready.acknowledged_event_id == "$ready-sent"
+
+        client.upload.reset_mock(side_effect=True)
+        uri = "mxc://localhost/recovered-report"
+        client.upload.return_value = (nio.UploadResponse(uri), None)
+        client.room_send.return_value = nio.RoomSendResponse("$report-sent", _ROOM_ID)
+        assert (await gateway.recover_deliveries()).complete
+        recovered = await _turn_row(alice, DeliveryStage.FINAL)
+        assert recovered.acknowledged_event_id == "$report-sent"
+        assert recovered.result is None
+        file = recovered.payload["file"]
+        assert file["url"] == uri
+        assert "<table>" in recovered.payload["formatted_body"]
+        client.upload.assert_awaited_once()
+        uploaded = client.upload.await_args.kwargs["data_provider"](None, None).read()
+        assert (
+            json.loads(decrypt_attachment(uploaded, file["key"]["k"], file["hashes"]["sha256"], file["iv"]))
+            == pending.payload
+        )
 
     async def test_deferred_reply_fits_the_edit_after_its_create_binds(
         self,

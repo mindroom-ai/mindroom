@@ -6,8 +6,10 @@ JSON and send a compact preview event with a pointer to that sidecar.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
+from functools import partial
 from html import unescape as html_unescape
 from time import monotonic
 from typing import TYPE_CHECKING, Any
@@ -116,7 +118,10 @@ class MatrixEventTooLargeError(ValueError):
 
 
 class MatrixSidecarUploadError(RuntimeError):
-    """A local upload failure prevented preparing a durable Matrix sidecar."""
+    """A local or transient failure prevented preparing a durable sidecar."""
+
+    def __init__(self) -> None:
+        super().__init__("Failed to upload Matrix message sidecar")
 
 
 def _is_passthrough_preview_key(key: object) -> bool:
@@ -606,29 +611,13 @@ def _create_preview(
     return _prefix_by_bytes(text, target_bytes) + continuation_indicator
 
 
-async def _build_file_content(
-    client: nio.AsyncClient,
-    room_id: str,
-    full_content: dict[str, Any],
+def _build_file_content(
     preview_text: str,
     size_limit: int,
-    *,
-    room_encrypted: bool,
-    durable: bool,
-) -> tuple[str | None, dict[str, Any] | None, dict[str, Any]]:
-    """Upload full original content JSON and build preview ``m.file`` event."""
-    mxc_uri, file_info = await upload_json_sidecar(
-        client,
-        room_id,
-        full_content,
-        room_encrypted=room_encrypted,
-        durable=durable,
-        **({"raise_on_local_error": True} if durable else {}),
-    )
-
-    available = size_limit - _LARGE_MESSAGE_PREVIEW_OVERHEAD_BYTES
-    preview = _create_preview(preview_text, available)
-
+    file_info: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Build an ``m.file`` preview for a full-content JSON sidecar."""
+    preview = _create_preview(preview_text, size_limit - _LARGE_MESSAGE_PREVIEW_OVERHEAD_BYTES)
     modified_content: dict[str, Any] = {
         "msgtype": "m.file",
         "body": preview,
@@ -636,8 +625,7 @@ async def _build_file_content(
     }
     if file_info is not None:
         modified_content["info"] = file_info
-
-    return mxc_uri, file_info, modified_content
+    return modified_content
 
 
 def _sidecar_upload_has_common_metadata(file_info: dict[str, Any]) -> bool:
@@ -748,6 +736,22 @@ def fit_reasoning_to_ordinary_event(
     return with_text(full_text[:kept], "…") if kept else base
 
 
+def _upload_http_status(response: object) -> int | None:
+    """Read the HTTP status even when nio could not decode a Matrix error body."""
+    status = response_http_status(response)
+    if status is not None:
+        return status
+    status = getattr(getattr(response, "transport_response", None), "status", None)
+    return status if type(status) is int else None
+
+
+def _is_retryable_upload_error(response: object) -> bool:
+    if not isinstance(response, nio.UploadError):
+        return False
+    status = _upload_http_status(response)
+    return response.status_code == "M_LIMIT_EXCEEDED" or status == 429 or is_transient_homeserver_status(status)
+
+
 async def upload_json_sidecar(
     client: nio.AsyncClient,
     room_id: str,
@@ -756,12 +760,15 @@ async def upload_json_sidecar(
     room_encrypted: bool,
     durable: bool = False,
     raise_on_local_error: bool = False,
+    raise_on_transient_error: bool = False,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Upload one JSON payload as an MXC sidecar and return ``(mxc_uri, file_info)``.
 
     ``room_encrypted`` is the authoritative room encryption state and decides whether the upload is encrypted.
-    A ``durable`` caller waits out transient homeserver failures. With ``raise_on_local_error`` it also raises
-    ``MatrixSidecarUploadError`` on local upload exceptions. Otherwise failed uploads return ``(None, None)``.
+    ``durable`` waits out transient homeserver failures. A caller that cannot wait can use
+    ``raise_on_transient_error`` to bound the upload and keep a transient refusal retryable. With
+    ``raise_on_local_error``, local exceptions also raise ``MatrixSidecarUploadError``; otherwise failures
+    return ``(None, None)``.
     """
     text_bytes = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     try:
@@ -776,49 +783,47 @@ async def upload_json_sidecar(
         logger.exception("Failed to encrypt attachment")
         return None, None
 
+    # nio's upload has its own retry loop and uses no total timeout. Bound it too on recovery's single call.
+    timeout = nio.AsyncClientConfig.request_timeout if raise_on_transient_error and not durable else None
     try:
-        # nio.upload returns Tuple[Union[UploadResponse, UploadError], Optional[Dict[str, Any]]]
-        upload_result, _encryption_dict = await upload_media_bytes(
-            client,
-            prepared.data,
-            content_type=prepared.content_type,
-            filename=prepared.filename,
-            durable=durable,
-            room_id=room_id,
-        )
-
-        # Check if upload was successful
-        if not isinstance(upload_result, nio.UploadResponse):
-            http_status = response_http_status(upload_result)
-            # Durable uploads wait out 502/503/504 in upload_media_bytes; non-durable sends fall back to an inline or truncated preview.
-            log = logger.warning if not durable and is_transient_homeserver_status(http_status) else logger.error
-            log(
-                "large_message_sidecar_upload_failed",
+        async with asyncio.timeout(timeout):
+            upload_result, _encryption_dict = await upload_media_bytes(
+                client,
+                prepared.data,
+                content_type=prepared.content_type,
+                filename=prepared.filename,
+                durable=durable,
                 room_id=room_id,
-                error=str(upload_result),
-                http_status=http_status,
             )
-            return None, None
-
-        mxc_uri = upload_content_uri(upload_result)
-        if mxc_uri is None:
-            logger.error("Upload response missing content_uri")
-            return None, None
-
-        file_info["url"] = mxc_uri
-
     except Exception as error:
         shutdown_fenced = (
             durable_session_closed(client) or getattr(client, "process_shutdown_transport_fenced", False) is True
         )
         log = logger.warning if shutdown_fenced else logger.exception
         log("Failed to upload text")
-        if durable and raise_on_local_error:
-            msg = "Failed to upload Matrix message sidecar"
-            raise MatrixSidecarUploadError(msg) from error
+        if raise_on_local_error:
+            raise MatrixSidecarUploadError from error
         return None, None
-    else:
-        return mxc_uri, file_info
+
+    if not isinstance(upload_result, nio.UploadResponse):
+        retryable = _is_retryable_upload_error(upload_result)
+        log = logger.warning if retryable else logger.error
+        log(
+            "large_message_sidecar_upload_failed",
+            room_id=room_id,
+            error=str(upload_result),
+            http_status=_upload_http_status(upload_result),
+        )
+        if raise_on_transient_error and retryable:
+            raise MatrixSidecarUploadError
+        return None, None
+
+    mxc_uri = upload_content_uri(upload_result)
+    if mxc_uri is None:
+        logger.error("Upload response missing content_uri")
+        return None, None
+    file_info["url"] = mxc_uri
+    return mxc_uri, file_info
 
 
 def _build_text_fallback_content(
@@ -931,10 +936,9 @@ def _fit_large_message_text_fallback(
     room_encrypted: bool,
     calculate_event_size: Callable[[dict[str, Any]], int],
 ) -> dict[str, Any]:
-    """Fit the sidecarless envelope, retrying without HTML if metadata leaves no room for it."""
-    fallback_html = fallback_source.get("formatted_body")
-    formatted_body = fallback_html if isinstance(fallback_html, str) else None
-    while True:
+    """Prefer a complete answer to a truncated one; keep HTML when completeness is equal."""
+
+    def fit(formatted_body: str | None) -> dict[str, Any]:
         preview = _build_text_fallback_content(
             source_content,
             fallback_text,
@@ -942,21 +946,32 @@ def _fit_large_message_text_fallback(
             sidecar_required=sidecar_required,
             formatted_body=formatted_body,
         )
-        try:
-            return _fit_large_message_preview(
-                content,
-                source_content,
-                preview,
-                fallback_text,
-                is_edit=is_edit,
-                room_encrypted=room_encrypted,
-                continuation_indicator=_SIDECAR_UPLOAD_FALLBACK_INDICATOR,
-                calculate_event_size=calculate_event_size,
-            )
-        except MatrixEventTooLargeError:
-            if "formatted_body" not in preview:
-                raise
-            formatted_body = None
+        return _fit_large_message_preview(
+            content,
+            source_content,
+            preview,
+            fallback_text,
+            is_edit=is_edit,
+            room_encrypted=room_encrypted,
+            continuation_indicator=_SIDECAR_UPLOAD_FALLBACK_INDICATOR,
+            calculate_event_size=calculate_event_size,
+        )
+
+    def is_complete(fitted: dict[str, Any]) -> bool:
+        visible = fitted["m.new_content"] if is_edit and "m.new_content" in fitted else fitted
+        return visible["body"] == fallback_text
+
+    formatted_body = fallback_source.get("formatted_body")
+    if not isinstance(formatted_body, str):
+        return fit(None)
+    try:
+        rich = fit(formatted_body)
+    except MatrixEventTooLargeError:
+        return fit(None)
+    if is_complete(rich):
+        return rich
+    plain = fit(None)
+    return plain if is_complete(plain) else rich
 
 
 _FINISHED_AI_RUN_STATUSES = frozenset({"completed", "cached"})
@@ -1091,6 +1106,16 @@ def _large_message_preview(
     return preview_source, preview_text, fallback_source, fallback_text
 
 
+def _sidecar_upload_options(*, durable: bool, wait_for_upload_outage: bool) -> dict[str, bool]:
+    """Keep fallback for ephemeral uploads; never treat a local failure as permanent for a durable row."""
+    if not durable:
+        return {"durable": False}
+    options = {"durable": wait_for_upload_outage, "raise_on_local_error": True}
+    if not wait_for_upload_outage:
+        options["raise_on_transient_error"] = True
+    return options
+
+
 async def prepare_large_message(
     client: nio.AsyncClient,
     room_id: str,
@@ -1099,6 +1124,7 @@ async def prepare_large_message(
     room_encrypted: bool,
     prepare_for_encrypted_delivery: bool = False,
     sidecar_required: bool = False,
+    wait_for_upload_outage: bool = True,
 ) -> dict[str, Any]:
     """Check if message is too large and prepare it if needed.
 
@@ -1118,6 +1144,8 @@ async def prepare_large_message(
             rather than freezing a truncated text
         sidecar_required: Raise ``MatrixEventTooLargeError`` instead of falling back to a truncated text without
             the content's sidecar-only keys, for a message that must arrive whole or not at all
+        wait_for_upload_outage: Wait out transient upload outages during durable preparation. Recovery disables
+            this so it can defer the row on a transient failure and proceed to the next room.
 
     Returns:
         The original content object when no preparation is needed, otherwise
@@ -1153,20 +1181,26 @@ async def prepare_large_message(
         room_id=room_id,
         calculate_event_size=calculate_delivery_event_size,
     )
+
+    upload_sidecar = partial(
+        upload_json_sidecar,
+        client,
+        room_id,
+        content,
+        room_encrypted=encrypted_delivery_safe,
+        **_sidecar_upload_options(
+            durable=prepare_for_encrypted_delivery,
+            wait_for_upload_outage=wait_for_upload_outage,
+        ),
+    )
+
     if is_edit and _is_nonterminal_stream_content(source_content):
         logger.info(
             "large_streaming_edit_sidecar_upload_started",
             room_id=room_id,
             original_size_bytes=current_size,
         )
-        mxc_uri, file_info = await upload_json_sidecar(
-            client,
-            room_id,
-            content,
-            room_encrypted=encrypted_delivery_safe,
-            durable=prepare_for_encrypted_delivery,
-            **({"raise_on_local_error": True} if prepare_for_encrypted_delivery else {}),
-        )
+        mxc_uri, file_info = await upload_sidecar()
         if not sidecar_upload_is_usable(
             mxc_uri,
             file_info,
@@ -1212,15 +1246,8 @@ async def prepare_large_message(
         is_edit=is_edit,
     )
 
-    mxc_uri, file_info, modified_content = await _build_file_content(
-        client,
-        room_id,
-        content,
-        preview_text,
-        size_limit,
-        room_encrypted=encrypted_delivery_safe,
-        durable=prepare_for_encrypted_delivery,
-    )
+    mxc_uri, file_info = await upload_sidecar()
+    modified_content = _build_file_content(preview_text, size_limit, file_info)
 
     sidecar_usable = sidecar_upload_is_usable(
         mxc_uri,
