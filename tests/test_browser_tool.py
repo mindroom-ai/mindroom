@@ -518,7 +518,14 @@ def test_browser_function_schema_documents_actions_and_act_request() -> None:
     assert "evaluate" in request_description
     assert "no bare return" in request_description
     assert "browser_read(action='snapshot')" in request_description
-    for field_name in ("profile", "targetId", "timeoutMs"):
+    assert "batch" in request_description
+    assert "observation" in host_control_props
+    assert host_control_props["observation"]["enum"] == ["none", "snapshot"]
+    assert "4 tiers" in (host_control.description or "")
+    assert "BEFORE typing" in (host_control.description or "")
+    assert "CAPTCHAs" in (host_control.description or "")
+    assert "never grants consent" in (host_read.description or "")
+    for field_name in ("profile", "targetId", "timeoutMs", "observation"):
         assert "Host-target" not in host_control_props[field_name]["description"]
         assert "desktop" not in host_control_props[field_name]["description"].lower()
 
@@ -1033,7 +1040,7 @@ async def test_browser_navigate_allows_private_target_url_when_configured(monkey
     raw = await tool.browser_control(action="navigate", targetUrl="http://localhost:5173/")
     payload = json.loads(raw)
 
-    navigate.assert_awaited_once_with("mindroom", "http://localhost:5173/", None)
+    navigate.assert_awaited_once_with("mindroom", "http://localhost:5173/", None, observation=None)
     assert payload["status"] == "ok"
 
 
@@ -5079,4 +5086,113 @@ def test_browser_exclude_browser_control_alone_fails_closed(
             tools=builtin_tool_registry(),
             credentials_manager=manager,
             worker_target=None,
+        )
+
+
+@pytest.mark.asyncio
+async def test_browser_control_observation_and_batch_forwarding(monkeypatch: pytest.MonkeyPatch) -> None:
+    """observation='snapshot' and batch act requests validate and forward cleanly on host and desktop targets."""
+    monkeypatch.setattr("mindroom.custom_tools.browser.validate_server_fetch_url", lambda url, **_kwargs: url)
+
+    host_tool = BrowserTools(TEST_RUNTIME_PATHS)
+    host_nav = AsyncMock(
+        return_value={
+            "action": "navigate",
+            "profile": "mindroom",
+            "status": "ok",
+            "targetId": "tab-1",
+            "title": "Next",
+            "url": "https://example.org/next",
+            "snapshot": "URL: https://example.org/next\nTitle: Next\nElements:\n[e1] button: Go",
+            "refCount": 1,
+        },
+    )
+    host_act = AsyncMock(
+        return_value={
+            "action": "act",
+            "kind": "batch",
+            "profile": "mindroom",
+            "status": "ok",
+            "targetId": "tab-1",
+            "completedSteps": 2,
+            "totalSteps": 2,
+            "snapshot": "URL: https://example.org/next\nTitle: Next\nElements:\n[e1] button: Done",
+            "refCount": 1,
+        },
+    )
+    monkeypatch.setattr(host_tool, "_navigate", host_nav)
+    monkeypatch.setattr(host_tool, "_act", host_act)
+
+    nav_payload = json.loads(
+        await host_tool.browser_control(
+            action="navigate",
+            targetUrl="https://example.org/next",
+            observation="snapshot",
+        ),
+    )
+    host_nav.assert_awaited_once_with("mindroom", "https://example.org/next", None, observation="snapshot")
+    assert nav_payload["refCount"] == 1
+
+    batch_req = {"kind": "batch", "steps": [{"kind": "click", "ref": "e1"}, {"kind": "wait", "timeMs": 10}]}
+    act_payload = json.loads(await host_tool.browser_control(action="act", request=batch_req, observation="snapshot"))
+    host_act.assert_awaited_once_with(
+        profile_name="mindroom",
+        request=batch_req,
+        fallback_target_id=None,
+        observation="snapshot",
+    )
+    assert act_payload["completedSteps"] == 2
+
+    with pytest.raises(ValueError, match="observation is only supported for action=act and action=navigate"):
+        await host_tool.browser_control(action="open", targetUrl="https://example.org", observation="snapshot")
+
+    with pytest.raises(ValueError, match="observation must be 'none' or 'snapshot'"):
+        await host_tool.browser_control(
+            action="act",
+            request={"kind": "press", "key": "Enter"},
+            observation="invalid",  # type: ignore[arg-type]
+        )
+
+    # Desktop stable-targeted forwarding includes observation and batch cleanly.
+    responses = [
+        DesktopResponse(
+            request_id=f"obs-{idx}",
+            session_id="session",
+            ok=True,
+            result={"action": "ok", "mode": "profile", "stable_targeting": True, "status": "ok"},
+        )
+        for idx in range(3)
+    ]
+    desktop_request = AsyncMock(side_effect=responses)
+    desktop_tool = _desktop_browser(monkeypatch, desktop_request)
+    await desktop_tool.browser_read(action="status")
+    await desktop_tool.browser_control(
+        action="navigate",
+        targetId="tab-1",
+        targetUrl="https://example.org/page",
+        observation="snapshot",
+    )
+    await desktop_tool.browser_control(
+        action="act",
+        targetId="tab-1",
+        observation="snapshot",
+        request=batch_req,
+    )
+    cmds = [call.args[1] for call in desktop_request.await_args_list]
+    assert cmds[1].parameters["browser_parameters"] == {
+        "targetId": "tab-1",
+        "targetUrl": "https://example.org/page",
+        "observation": "snapshot",
+    }
+    assert cmds[2].parameters["browser_parameters"] == {
+        "targetId": "tab-1",
+        "observation": "snapshot",
+        "request": batch_req,
+    }
+    with pytest.raises(ValueError, match="Conflicting observation values"):
+        await desktop_tool.browser_control(
+            action="act",
+            targetId="tab-1",
+            observation="snapshot",
+            request={"kind": "batch", "observation": "none", "steps": [{"kind": "wait", "timeMs": 5}]},
         )
