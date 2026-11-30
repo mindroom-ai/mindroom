@@ -22,9 +22,11 @@ from mindroom.external_triggers.store import ExternalTriggerRecord, ExternalTrig
 from mindroom.matrix.state import resolve_room_id
 from mindroom.plugin_http import ClientUser, client_rooms, require_client_user, require_room_member
 from mindroom.reactive_triggers.management import (
+    EXPIRED_TRIGGER_REENABLE_ERROR,
     TriggerRecord,
     can_view_reactive_trigger,
     delete_trigger_sync,
+    effective_trigger_state,
     get_trigger_record,
     is_trigger_owner,
     read_thread_tag_present,
@@ -246,7 +248,7 @@ def _load_trigger_matches(
     for items in matched.values():
         items.sort(
             key=lambda item: (
-                not _effective_enabled_and_reason(item.record, now=now)[0],
+                not effective_trigger_state(item.record, now=now)[0],
                 item.relation != "target",
                 -max(float(item.record.created_at), float(item.record.last_fired_at or 0.0)),
                 item.record.trigger_id,
@@ -279,7 +281,7 @@ async def update_room_trigger(
     matched = await _require_owned_room_trigger(request, runtime_paths, config, room_id, trigger_id, member.user_id)
     record = matched.record
     if body.enabled and record.expires_at is not None and now >= record.expires_at:
-        raise HTTPException(409, "Expired trigger cannot be re-enabled; extend its expiry first.")
+        raise HTTPException(409, EXPIRED_TRIGGER_REENABLE_ERROR)
 
     refreshed_tag_present: bool | None = None
     if isinstance(record, ReactiveTriggerRecord) and body.enabled and not record.enabled:
@@ -473,14 +475,6 @@ async def _owner_paused_reason(
     return await delivery_pause_reason(registered, ctx, record)
 
 
-def _effective_enabled_and_reason(record: TriggerRecord, *, now: float) -> tuple[bool, str | None]:
-    if not record.enabled:
-        return False, "manual" if isinstance(record, ExternalTriggerRecord) else record.disabled_reason
-    if record.expires_at is not None and now >= record.expires_at:
-        return False, "expired"
-    return True, None
-
-
 def _build_trigger_row(
     matched: _MatchedTrigger,
     *,
@@ -496,7 +490,7 @@ def _build_trigger_row(
     thread_mode = _thread_mode(target)
     target_thread_id = target.thread_id if thread_mode == "thread" else None
 
-    enabled, disabled_reason = _effective_enabled_and_reason(record, now=now)
+    enabled, disabled_reason = effective_trigger_state(record, now=now)
     expires_at = None if record.expires_at is None else int(record.expires_at * 1000)
     script_check: ScriptCheckSummary | None = None
     if isinstance(record, ExternalTriggerRecord):

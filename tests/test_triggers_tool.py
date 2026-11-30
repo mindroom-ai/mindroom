@@ -1273,6 +1273,75 @@ async def test_reenabling_thread_tag_trigger_refreshes_checkpoint_from_live_room
 
 
 @pytest.mark.asyncio
+async def test_expired_watch_requires_extending_expiry_to_reenable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An expired watch is inactive, and rejected re-enables leave its checkpoint untouched."""
+    _record_rooms(tmp_path)
+    tool = TriggersTools()
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    trigger_id = "expiring-watch"
+    error = "Expired trigger cannot be re-enabled; extend its expiry first."
+    now = time.time()
+    monkeypatch.setattr("mindroom.custom_tools.triggers.time", SimpleNamespace(time=lambda: now))
+    get_tags = AsyncMock(return_value=None)
+    monkeypatch.setattr("mindroom.reactive_triggers.management.get_thread_tags", get_tags)
+
+    with tool_runtime_context(_context(tmp_path)):
+        created = _payload(
+            await tool.triggers_write(
+                action="watch_thread",
+                trigger_id=trigger_id,
+                prompt="Follow up on review",
+                expires_in_hours=1,
+            ),
+        )
+        assert created["status"] == "ok", created
+        initial = store.get_thread_checkpoint(trigger_id)
+        assert initial is not None
+        get_tags.reset_mock()
+        now = created["trigger"]["expires_at"]
+
+        active = _payload(await tool.triggers_read(action="list", include_disabled=False))
+        assert active["reactive_triggers"] == []
+        listed = _payload(await tool.triggers_read(action="list", include_disabled=True))
+        [watch] = listed["reactive_triggers"]
+        assert (watch["trigger_id"], watch["enabled"], watch["disabled_reason"]) == (trigger_id, False, "expired")
+        dry_run = _payload(
+            await tool.triggers_read(action="test", trigger_id=trigger_id, sample_data={"tag": "resolved"}),
+        )
+        assert dry_run["would_fire"] is False
+        assert "currently expired" in dry_run["note"]
+
+        unchanged = store.get_trigger(trigger_id)
+        denied = _payload(await tool.triggers_write(action="set_enabled", trigger_id=trigger_id, enabled=True))
+        assert (denied["status"], denied["message"]) == ("error", error)
+        assert store.get_trigger(trigger_id) == unchanged
+        disabled = _payload(await tool.triggers_write(action="set_enabled", trigger_id=trigger_id, enabled=False))
+        assert (disabled["status"], disabled["trigger"]["disabled_reason"]) == ("ok", "manual")
+
+        for action in ("set_enabled", "update"):
+            denied = _payload(await tool.triggers_write(action=action, trigger_id=trigger_id, enabled=True))
+            assert (denied["status"], denied["message"]) == ("error", error)
+        get_tags.assert_not_awaited()
+        assert store.get_thread_checkpoint(trigger_id) == initial
+
+        renewed = _payload(
+            await tool.triggers_write(
+                action="update",
+                trigger_id=trigger_id,
+                enabled=True,
+                expires_in_hours=24,
+            ),
+        )
+        assert renewed["status"] == "ok", renewed
+        assert renewed["trigger"]["expires_at"] == now + 86400
+        assert (renewed["trigger"]["enabled"], renewed["trigger"]["disabled_reason"]) == (True, None)
+        get_tags.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_concurrent_cross_store_trigger_id_creation_is_serialized(tmp_path: Path) -> None:
     """Concurrent direct + reactive trigger creation with the same trigger_id allows at most one winner."""
     _record_rooms(tmp_path)

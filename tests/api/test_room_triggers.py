@@ -28,6 +28,7 @@ from mindroom.config.triggers import TriggersConfig
 from mindroom.event_sources import EventSource, EventSourceEmitter, EventSourceRegistry
 from mindroom.external_triggers.store import ExternalTriggerRecord, ExternalTriggerStore, ExternalTriggerTarget
 from mindroom.matrix.state import MatrixState
+from mindroom.reactive_triggers import management
 from mindroom.reactive_triggers.models import (
     ExternalEventSourceSpec,
     GitHubPRCheckpoint,
@@ -332,6 +333,38 @@ def test_trigger_expiry_projection_and_owner_toggle(tmp_path: Path, monkeypatch:
     denied = h.req("PATCH", ROOM_A, ALICE, "tr_expiring", {"enabled": True})
     assert denied.status_code == 409
     assert denied.json()["detail"] == "Expired trigger cannot be re-enabled; extend its expiry first."
+    h.wake_reactive.assert_not_called()
+
+
+def test_reenable_rechecks_expiry_after_reading_thread_tags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A watch expiring during the Matrix read is not re-enabled or refreshed."""
+    h = _Harness(tmp_path)
+    expiry = time.time() + 60
+    now = expiry - 1
+    clock = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr(room_triggers, "time", clock)
+    monkeypatch.setattr(management, "time", clock)
+    checkpoint = ThreadCheckpoint(tag_present=False, state_event_id="$old", updated_at=now)
+    rule = h.add_reactive(
+        "tr_expiring_tag",
+        ThreadTagSourceSpec(room_id=ROOM_A, thread_id="$thread_root", tag="resolved"),
+        enabled=False,
+        disabled_reason="manual",
+        expires_at=expiry,
+        initial_checkpoint=checkpoint,
+    )
+
+    async def expire_during_read(*_args: object) -> bool:
+        nonlocal now
+        now = expiry
+        return True
+
+    monkeypatch.setattr(room_triggers, "read_in_room", expire_during_read)
+    denied = h.req("PATCH", ROOM_A, ALICE, rule.trigger_id, {"enabled": True})
+    assert denied.status_code == 409
+    assert denied.json()["detail"] == "Expired trigger cannot be re-enabled; extend its expiry first."
+    assert h.reactive_store.get_thread_checkpoint(rule.trigger_id) == checkpoint
+    assert h.reactive_store.get_trigger(rule.trigger_id) == rule
     h.wake_reactive.assert_not_called()
 
 
