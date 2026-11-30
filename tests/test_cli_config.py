@@ -67,6 +67,7 @@ from mindroom.model_defaults import (
 )
 from mindroom.providers import credentials as provider_credentials
 from mindroom.providers.credentials import missing_model_api_key_provider
+from mindroom.providers.github_copilot.token import configured_copilot_token
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.ollama.adapter import build_provider as build_ollama_provider
 from mindroom.services.config import InstallResult, ServiceManager, ServiceStatus
@@ -3307,6 +3308,39 @@ class TestRunFirstRunSetup:
             assert credential not in env_content
         manager.install_service.assert_called_once_with()
         assert started == []
+
+    @pytest.mark.parametrize("name", ["COPILOT_GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN_FILE"])
+    @pytest.mark.parametrize("value", ["", "   "], ids=["empty", "whitespace"])
+    @pytest.mark.parametrize("keep_dotenv_token", [False, True], ids=["no-dotenv-token", "valid-dotenv-token"])
+    def test_service_preserves_invalid_copilot_auth_without_overwriting_valid_dotenv_token(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        name: str,
+        value: str,
+        keep_dotenv_token: bool,
+    ) -> None:
+        """A blank export stays fail-closed on service start unless a valid `.env` token already wins."""
+        config_path = tmp_path / "config.yaml"
+        config_path.write_text("agents: {}\nmodels: {}\nrouter:\n  model: default\n", encoding="utf-8")
+        credential = "copilot-dotenv-credential"
+        if keep_dotenv_token:
+            (tmp_path / ".env").write_text(f"COPILOT_GITHUB_TOKEN={credential}\n", encoding="utf-8")
+        manager = self._service_manager(monkeypatch)
+
+        raw, _, started = self._invoke_run(config_path, "", env={name: value}, args=("--service",))
+
+        result = cast("Result", raw)
+        assert result.exit_code == 0, result.output
+        manager.install_service.assert_called_once_with()
+        assert started == []
+        service_paths = resolve_runtime_paths(config_path=config_path, process_env={})
+        if keep_dotenv_token:
+            assert configured_copilot_token(service_paths) == (credential, None)
+            assert service_paths.env_file_values == {"COPILOT_GITHUB_TOKEN": credential}
+        else:
+            assert configured_copilot_token(service_paths) == (None, name)
+            assert service_paths.env_file_values[name] == value
 
     @pytest.mark.parametrize(
         "args",

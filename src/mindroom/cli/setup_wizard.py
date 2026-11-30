@@ -458,7 +458,7 @@ def _maybe_run_inline_cli_login(
     *,
     io: WizardIO,
 ) -> DetectedProvider | None:
-    """Offer to run `codex login` or `claude auth login` inline when the CLI is installed but signed out."""
+    """Offer `codex login`, `claude auth login`, or `copilot login` when the CLI is installed but signed out."""
     from mindroom.cli.setup_detection import (  # noqa: PLC0415
         detect_single_provider,
         inline_cli_login_command,
@@ -553,6 +553,10 @@ def _finalize_interactive_choice(
 
     if choice in {"codex", "claude_code", "github_copilot"}:
         detected = _maybe_run_inline_cli_login(choice, snapshot.get(choice), runtime_paths, io=io)
+        if choice == "github_copilot" and detected is not None and not detected.ready and detected.cli_path is None:
+            io.console.print(
+                f"[yellow]{escape(detected.status_detail)}; fix or unset it before starting MindRoom.[/yellow]",
+            )
         claude_cli_path = detected.cli_path if choice == "claude_code" and detected else None
         return (
             default_model_selection(choice, claude_cli_path=claude_cli_path, ready=bool(detected and detected.ready)),

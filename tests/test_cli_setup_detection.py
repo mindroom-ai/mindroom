@@ -32,7 +32,7 @@ from mindroom.cli.setup_detection import (
     verify_provider_api_key,
 )
 from mindroom.model_defaults import OLLAMA_HOST_DEFAULT, OPENAI_BASE_URL_DEFAULT
-from tests.conftest import load_config_yaml
+from tests.conftest import load_config_yaml, normalize_console_output
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -179,6 +179,7 @@ class TestProviderDetection:
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
         name: str,
         value: str,
     ) -> None:
@@ -203,13 +204,22 @@ class TestProviderDetection:
         )
         assert not selection.ready
         confirm.assert_not_called()
+        output = normalize_console_output(capsys.readouterr().out)
+        assert f"{detail}; fix or unset it before starting MindRoom." in output
 
     @pytest.mark.parametrize(
         ("content", "signed_in"),
         [
             (b'{"last_logged_in_user":{"host":"github.com","login":"octocat"}}', True),
             (b'{"logged_in_users":[{"login":""},{"host":"github.com","login":"octocat"}]}', True),
+            (b'{"lastLoggedInUser":{"host":"github.com","login":"octocat"}}', True),
+            (b'{"loggedInUsers":[{"host":"github.com","login":"octocat"}]}', True),
+            (
+                b'{"lastLoggedInUser":{"host":"github.com"},"loggedInUsers":[],"logged_in_users":[{"host":"github.com","login":"octocat"}]}',
+                True,
+            ),
             (b'{"last_logged_in_user":{},"logged_in_users":[]}', False),
+            (b'{"lastLoggedInUser":{},"loggedInUsers":[]}', False),
             (b'{"last_logged_in_user":{"host":"github.com","login":3},"logged_in_users":["octocat"]}', False),
             (b'{"last_logged_in_user":', False),
             (b"[]", False),
@@ -759,11 +769,13 @@ class TestCombinedClaudeCodexSetup:
 class TestInlineCliLogin:
     """Tests for provider CLI login during interactive setup."""
 
+    @pytest.mark.parametrize("last_user_key", ["lastLoggedInUser", "last_logged_in_user"])
     def test_copilot_login_scrubs_overrides_and_reprobes(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
+        last_user_key: str,
     ) -> None:
         """The login child uses the host home and never pins the login CLI as the SDK runtime."""
         bin_dir = tmp_path / "bin"
@@ -771,6 +783,7 @@ class TestInlineCliLogin:
         for name in overrides:
             monkeypatch.setenv(name, "override")
         monkeypatch.setenv("PATH", str(bin_dir))
+        metadata = json.dumps({last_user_key: {"host": "github.com", "login": "octocat"}})
         cli = _write_fake_cli(
             bin_dir,
             "copilot",
@@ -779,7 +792,7 @@ class TestInlineCliLogin:
             f"assert not any(name in os.environ for name in {overrides!r})\n"
             "path = Path.home() / '.copilot' / 'config.json'\n"
             "path.parent.mkdir(parents=True)\n"
-            'path.write_text(\'{"last_logged_in_user":{"host":"github.com","login":"octocat"}}\')',
+            f"path.write_text({metadata!r})",
         )
         rt = _runtime(tmp_path)
         detected = detect_single_provider("github_copilot", rt)

@@ -10,7 +10,8 @@ from typing import TYPE_CHECKING
 from mindroom.llm.provider import Capabilities
 from mindroom.providers.credentials import own_api_key
 from mindroom.providers.extra_kwargs import settings_from_extra_kwargs
-from mindroom.providers.github_copilot.settings import GitHubCopilotSettings, configured_copilot_token
+from mindroom.providers.github_copilot.settings import GitHubCopilotSettings
+from mindroom.providers.github_copilot.token import configured_copilot_token
 from mindroom.providers.identity import model_identity
 from mindroom.providers.prompt_cache_key import derive_session_routing_key
 from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment

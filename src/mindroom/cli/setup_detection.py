@@ -26,7 +26,7 @@ from mindroom.model_defaults import (
     OPENROUTER_BASE_URL_DEFAULT,
 )
 from mindroom.providers.claude_code.launcher import SCRUB_NAMES, SCRUB_PREFIXES
-from mindroom.providers.github_copilot.settings import COPILOT_GITHUB_TOKEN_ENV, configured_copilot_token
+from mindroom.providers.github_copilot.token import COPILOT_GITHUB_TOKEN_ENV, configured_copilot_token
 from mindroom.providers.key_checks import PROVIDER_KEY_CHECKS, provider_endpoint_variables
 from mindroom.providers.openai.codex_auth import codex_login_status
 from mindroom.providers.openai.kimi_auth import kimi_login_status
@@ -344,9 +344,11 @@ def _copilot_signed_in() -> bool:
         return False
     if not isinstance(config, dict):
         return False
-    users = config.get("logged_in_users")
-    return _is_copilot_login_user(config.get("last_logged_in_user")) or (
-        isinstance(users, list) and any(_is_copilot_login_user(user) for user in users)
+    if any(_is_copilot_login_user(config.get(key)) for key in ("lastLoggedInUser", "last_logged_in_user")):
+        return True
+    return any(
+        isinstance(users := config.get(key), list) and any(_is_copilot_login_user(user) for user in users)
+        for key in ("loggedInUsers", "logged_in_users")
     )
 
 
