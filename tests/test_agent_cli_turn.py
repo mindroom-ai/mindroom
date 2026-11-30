@@ -11,7 +11,6 @@ import subprocess
 import time
 from contextvars import ContextVar
 from dataclasses import replace
-from pathlib import Path
 from typing import TYPE_CHECKING, Never
 from uuid import uuid4
 
@@ -49,7 +48,7 @@ from mindroom.agent_cli.shell_contract import (
 from mindroom.api.agent_cli import bind_agent_cli_registry, router
 from mindroom.cancellation import request_task_cancel
 from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, ToolBeforeCallContext, hook
-from mindroom.llm.media import File, Image
+from mindroom.llm.media import Image
 from mindroom.runtime_state import get_api_server_address
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.store import ConversationStore
@@ -70,6 +69,7 @@ from tests.test_tool_hooks import _plugin
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+    from pathlib import Path
 
     from mindroom.agent_cli.turn import LiveTurnTools
 
@@ -2094,7 +2094,7 @@ async def test_admitted_describe_waiter_settles_when_its_task_is_cancelled(
 async def test_bash_waits_for_exact_native_approval_without_holding_catalog(tmp_path: Path, approved: bool) -> None:
 
     effects = []
-    waiting: asyncio.Future[object] = asyncio.get_running_loop().create_future()
+    waiting = asyncio.Event()
     decide = asyncio.Event()
 
     async def run_shell_command(args: str) -> str:
@@ -2107,7 +2107,6 @@ async def test_bash_waits_for_exact_native_approval_without_holding_catalog(tmp_
                 toolkit="actions",
                 function="action",
                 arguments={"value": "exact\nvalue"},
-                defer_media=True,
             ),
         )
         receipt = await settled_receipt(owner, receipt["call_id"])
@@ -2131,7 +2130,7 @@ async def test_bash_waits_for_exact_native_approval_without_holding_catalog(tmp_
         assert paused.tool_trace[0].parent_bash_call_id == "outer"
         assert paused.tool_trace[0].toolkit_name == "actions"
         assert stored_session_state(catalog.store, "session")["before_pause"] is True
-        waiting.set_result(paused.cli_call.get("defer_media"))
+        waiting.set()
         await decide.wait()
         requirement = paused.requirements[0]
         if approved:
@@ -2160,7 +2159,7 @@ async def test_bash_waits_for_exact_native_approval_without_holding_catalog(tmp_
         )
         try:
             async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-                assert await waiting is True
+                await waiting.wait()
                 assert not task.done()
                 assert effects == []
                 decide.set()
@@ -2616,14 +2615,6 @@ async def test_search_keeps_the_largest_ranked_prefix_within_16_kib(tmp_path: Pa
         await owner.close()
 
 
-def _register_http_owner(owner: LiveTurnTools, registry: TurnToolRegistry) -> AgentCliShellEnv:
-    registry.register(owner)
-    grant = owner.issue(now_ns=time.time_ns(), expires_at_ns=time.time_ns() + 10**12)
-    address = get_api_server_address()
-    assert address is not None
-    return AgentCliShellEnv(address.base_url, grant.raw_token)
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("revoke_owner", [True, False], ids=["owner-revoked", "owner-unregistered"])
 async def test_waited_tool_submit_loses_authority_without_claiming_refusal(
@@ -2641,7 +2632,11 @@ async def test_waited_tool_submit_loses_authority_without_claiming_refusal(
         return "private result"
 
     owner = await _native_owner(tmp_path, [write], _allow)
-    shell_env = replace(_register_http_owner(owner, running_api), window="waited")
+    running_api.register(owner)
+    grant = owner.issue(now_ns=time.time_ns(), expires_at_ns=time.time_ns() + 10**12)
+    address = get_api_server_address()
+    assert address is not None
+    shell_env = AgentCliShellEnv(address.base_url, grant.raw_token, window="waited")
     for key, value in shell_env.env().items():
         monkeypatch.setenv(key, value)
     client = AgentCliClient()
@@ -2668,66 +2663,3 @@ async def test_waited_tool_submit_loses_authority_without_claiming_refusal(
     finally:
         release.set()
         await owner.close()
-
-
-@pytest.mark.asyncio
-async def test_deferred_media_only_emits_selected_attachments_in_the_owning_window(
-    tmp_path: Path,
-    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
-) -> None:
-    image = Image(content=b"inspect but do not emit", mime_type="image/png")
-    source = tmp_path / "report.txt"
-    source.write_text("report")
-    file = File(filepath=str(source), filename="report.txt")
-
-    async def produce() -> ToolValue:
-        return ToolValue(content="report found", images=(image,), files=(file,))
-
-    owner = await _native_owner(tmp_path, [produce], _allow)
-    owner.shell_env = _register_http_owner(owner, running_api)
-
-    async def command() -> str:
-        window = cli_window()
-        payload = {
-            "operation": "tools.call",
-            "call_id": str(uuid4()),
-            "toolkit": "calls",
-            "function": "produce",
-            "raw_result": True,
-            "defer_media": True,
-            "wait": 1,
-        }
-        receipt = await owner.operation(parse_operation(payload), window=window)
-        assert receipt["status"] == "completed"
-        assert receipt["outcome"] == {"content": "report found", "attachments": receipt["attachments"]}
-        skipped, selected = [reference["attachment_id"] for reference in receipt["attachments"]]
-        with pytest.raises(CliCallConflictError):
-            await owner.operation(parse_operation({**payload, "defer_media": False}), window=window)
-        assert selected in owner.catalog.runtime_context.runtime_attachment_ids
-        source.unlink()  # Promotion reads the registered copy, not the shell's original file.
-        emit = parse_operation({"operation": "media.emit", "attachment_ids": [selected]})
-        async with owner._window("sibling"):
-            with pytest.raises(CliOperationError):
-                await owner.operation(emit, window="sibling")
-        invalid = parse_operation({"operation": "media.emit", "attachment_ids": [skipped, "att_unknown"]})
-        with pytest.raises(CliOperationError):
-            await owner.operation(invalid, window=window)
-        shell_env = current_agent_cli_shell_env()
-        assert shell_env is not None
-        emitted = await asyncio.to_thread(_run_cli, os.environ | shell_env.env(), "media", "emit", selected)
-        assert emitted.returncode == 0, emitted.stderr
-        assert json.loads(emitted.stdout) == await owner.operation(emit, window=window)
-        return "shell done"
-
-    try:
-        result = await owner.run_native_shell(command)
-    finally:
-        await owner.close()
-    assert isinstance(result, ToolValue)
-    assert result.content == "shell done"
-    (promoted,) = result.files
-    assert promoted.filename == file.filename
-    assert promoted.mime_type == "text/plain"
-    assert promoted.filepath is not None
-    assert Path(promoted.filepath).read_text() == "report"
-    assert not result.images

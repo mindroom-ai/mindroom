@@ -280,8 +280,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
                                 presentation.complete_tool(event.call, origin=event.origin)
                             await presentation.publish(progress)
                         continue
-                    # The interrupted command cannot select and emit this call's deferred media.
-                    if isinstance(event, AgentToolCallMedia) and not payload.defer_media:
+                    if isinstance(event, AgentToolCallMedia):
                         media_results.append(event.media)
                         register_cli_media(
                             event.media,

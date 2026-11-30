@@ -74,7 +74,6 @@ class ToolCallOperation(_Operation):
     # Return the structured value to the owning command window, by reference if too large for the receipt.
     raw_result: bool = False
     wait: float | None = Field(default=None, ge=0, le=25, allow_inf_nan=False)
-    defer_media: bool = False
 
     @model_validator(mode="after")
     def _validate_result_mode(self) -> ToolCallOperation:
@@ -94,13 +93,6 @@ class CallResultAckOperation(_Operation):
 
     operation: Literal["calls.result.ack"]
     call_id: _WIRE_UUID
-
-
-class MediaEmitOperation(_Operation):
-    """Promote selected deferred media to the owning command's result."""
-
-    operation: Literal["media.emit"]
-    attachment_ids: list[_SELECTOR] = Field(max_length=1024)
 
 
 class ContextListOperation(_Operation):
@@ -143,7 +135,6 @@ AgentCliOperation = Annotated[
     | ToolDescribeOperation
     | ToolCallOperation
     | CallResultAckOperation
-    | MediaEmitOperation
     | ContextListOperation
     | ContextReadOperation,
     Field(discriminator="operation"),

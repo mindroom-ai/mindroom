@@ -113,10 +113,6 @@ class AgentCliClient:
         """Submit an operation; any stale-socket retry sends the identical payload and call ID."""
         return self._request("/api/agent-cli/operations", canonical_json(payload).encode("utf-8"))
 
-    def emit_media(self, attachment_ids: list[str]) -> dict[str, object]:
-        """Attach selected deferred media from this window to the enclosing shell result."""
-        return self.operation({"operation": "media.emit", "attachment_ids": attachment_ids})
-
     def receipt(
         self,
         call_id: str,

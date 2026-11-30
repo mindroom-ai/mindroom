@@ -126,7 +126,6 @@ class _Call:
     arguments_json: str
     receipt: ToolCallReceipt
     raw_result: bool = False
-    defer_media: bool = False
     raw_bytes: bytes | None = None
     raw_size: int = 0
     task: asyncio.Task[None] | None = None
@@ -178,11 +177,7 @@ def _with_media(content: object, media_results: list[ToolValue]) -> ToolValue:
     )
 
 
-def _structured_outcome(
-    event: AgentToolCallStep,
-    metadata: dict[str, object],
-    attachments: list[dict[str, object]] | None = None,
-) -> tuple[str, object]:
+def _structured_outcome(event: AgentToolCallStep, metadata: dict[str, object]) -> tuple[str, object]:
     result = event.structured
     assert result is not None
     code = metadata.get("exit_code")
@@ -194,16 +189,9 @@ def _structured_outcome(
     if not (result.succeeded or shell_exit):
         return "failed", result.failure_text
     if event.saved_output is not None:
-        value = event.saved_output
-    else:
-        value = (
-            result.value.content
-            if attachments and isinstance(result.value, ToolValue)
-            else client_tool_result(result.value)
-        )
-    if attachments:
-        value = {"content": value, "attachments": attachments}
-    return "completed", {"exit_code": code, "output": value} if shell_exit and event.saved_output is None else value
+        return "completed", event.saved_output
+    value = client_tool_result(result.value)
+    return "completed", {"exit_code": code, "output": value} if shell_exit else value
 
 
 class LiveTurnTools(TurnToolBridge):
@@ -243,7 +231,6 @@ class LiveTurnTools(TurnToolBridge):
         self._output_file_policy = output_file_policy
         # Media from admitted calls, kept per owning Bash window until that window's result is built.
         self._media: dict[str, list[ToolValue]] = {}
-        self._deferred_media: dict[str, dict[str, ToolValue | None]] = {}
         self._delegation_depth = delegation_depth
         self._refresh_scheduler = refresh_scheduler
         self._run_child = run_child
@@ -297,7 +284,7 @@ class LiveTurnTools(TurnToolBridge):
         *,
         window: str | None,
     ) -> dict[str, object]:
-        """Dispatch one operation, requiring an open Bash window for new work and deferred media."""
+        """Metadata reads are pure; new describes and calls require the caller's open Bash window."""
         self._check_live()
         if (
             self._binding_retired
@@ -321,8 +308,6 @@ class LiveTurnTools(TurnToolBridge):
         if operation.operation == "calls.result.ack":
             self._ack_result(str(operation.call_id), window)
             return {"acknowledged": True}
-        if operation.operation == "media.emit":
-            return self._emit_media(self._require_bash_window(window), operation.attachment_ids)
         if isinstance(operation, ToolCallOperation):
             async with self._admission:
                 self._check_live()
@@ -359,16 +344,8 @@ class LiveTurnTools(TurnToolBridge):
                 call.receipt.function,
                 call.arguments_json,
                 call.raw_result,
-                call.defer_media,
                 call.stream is not None,
-            ) != (
-                operation.toolkit,
-                operation.function,
-                arguments,
-                operation.raw_result,
-                operation.defer_media,
-                operation.stream,
-            ):
+            ) != (operation.toolkit, operation.function, arguments, operation.raw_result, operation.stream):
                 msg = "Call ID already belongs to a different operation"
                 raise CliCallConflictError(msg)
             return call
@@ -386,7 +363,6 @@ class LiveTurnTools(TurnToolBridge):
                 status="queued",
             ),
             raw_result=operation.raw_result,
-            defer_media=operation.defer_media,
         )
         if operation.stream:
             loop = asyncio.get_running_loop()
@@ -518,18 +494,6 @@ class LiveTurnTools(TurnToolBridge):
             raise CliAuthenticationError(msg)
         self._check_result_window(call, window)
         self._release_raw_result(call)
-
-    def _emit_media(self, window: str, attachment_ids: list[str]) -> dict[str, object]:
-        pool = self._deferred_media.get(window, {})
-        selected = list(dict.fromkeys(attachment_ids))
-        if any(attachment_id not in pool for attachment_id in selected):
-            msg = "Deferred media is unavailable in this shell command"
-            raise CliOperationError(msg)
-        for attachment_id in selected:
-            if (media := pool[attachment_id]) is not None:
-                self._media.setdefault(window, []).append(media)
-                pool[attachment_id] = None  # A repeated emit must not attach it twice.
-        return {"attachment_ids": selected}
 
     async def cancel_call(self, call_id: str, *, window: str | None = None) -> dict[str, object]:
         """Idempotently cancel one owned call without cancelling siblings or needing capacity."""
@@ -702,7 +666,6 @@ class LiveTurnTools(TurnToolBridge):
     def _close_window(self, window: str) -> None:
         """Refuse later operations and drop the window's retained result data immediately."""
         self._windows.pop(window, None)
-        self._deferred_media.pop(window, None)
         for call in self._calls.values():
             if call.raw_result and call.receipt.parent_bash_call_id == window:
                 self._release_raw_result(call)
@@ -956,7 +919,6 @@ class LiveTurnTools(TurnToolBridge):
                 preview_limits=self.catalog.config.defaults.tool_trace_preview.to_limits(),
             )
             presentation.start_tool(waiting.tool_execution.call, origin=ToolCallOrigin(parent, binding.key.toolkit))
-            call = self._calls.get(call_id)
             resolved = await self._approved(
                 call_id,
                 handler,
@@ -978,7 +940,6 @@ class LiveTurnTools(TurnToolBridge):
                         parent_bash_call_id=parent,
                         requirements=(waiting,),
                         delegation_depth=self._delegation_depth,
-                        defer_media=call is not None and call.defer_media,
                     ).to_dict(),
                 ),
             )
@@ -1149,7 +1110,6 @@ class LiveTurnTools(TurnToolBridge):
         status = "failed"
         result: object = "Tool did not return a terminal execution"
         media_results: list[ToolValue] = []
-        structured_result: tuple[AgentToolCallStep, dict[str, object]] | None = None
         try:
             self._check_dispatch()
             await self._authorize(self, key, arguments)
@@ -1195,8 +1155,7 @@ class LiveTurnTools(TurnToolBridge):
                     async for event in events:
                         self._check_control(event)
                         if isinstance(event, AgentToolCallMedia):
-                            if not operation.defer_media:
-                                self._media.setdefault(window, []).append(event.media)
+                            self._media.setdefault(window, []).append(event.media)
                             media_results.append(event.media)
                         elif isinstance(event, AgentToolCallWaiting):
                             call.receipt = call.receipt.model_copy(update={"status": "waiting"})
@@ -1207,10 +1166,7 @@ class LiveTurnTools(TurnToolBridge):
                             status = "failed" if event.call.is_error else "completed"
                             result = event.saved_output if event.saved_output is not None else event.call.result
                             if metadata is not None and event.structured is not None:
-                                if operation.defer_media and media_results:
-                                    structured_result = (event, metadata)
-                                else:
-                                    status, result = _structured_outcome(event, metadata)
+                                status, result = _structured_outcome(event, metadata)
         except _StaleAttemptError as exc:
             status = "cancelled"
             result = str(exc)
@@ -1227,13 +1183,6 @@ class LiveTurnTools(TurnToolBridge):
             raise
         finally:
             try:
-                deferred = (
-                    self._deferred_media.setdefault(window, {})
-                    if operation.defer_media and media_results and window in self._windows
-                    else None
-                )
-                if operation.defer_media and deferred is None:
-                    media_results.clear()  # There is no live window to receive these references.
                 attachments = [
                     reference
                     for media in media_results
@@ -1242,11 +1191,8 @@ class LiveTurnTools(TurnToolBridge):
                         context=self.catalog.runtime_context,
                         policy=self._output_file_policy if allow_output_files else None,
                         call_id=call_id,
-                        deferred=deferred,
                     )
                 ]
-                if structured_result is not None and status != "cancelled":
-                    status, result = _structured_outcome(*structured_result, attachments)
                 data = call.receipt.model_dump() | {
                     "status": status,
                     "error_kind": "named_worker_refusal" if refused and status == "failed" else None,
@@ -1374,7 +1320,6 @@ class LiveTurnTools(TurnToolBridge):
             self._release_raw_result(call)
             call.notify()
         self._calls.clear()
-        self._deferred_media.clear()
         for catalog in (*self._retired_catalogs, self.catalog):
             await catalog.close()
         self._retired_catalogs.clear()

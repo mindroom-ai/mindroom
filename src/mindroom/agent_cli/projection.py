@@ -12,19 +12,19 @@ from uuid import uuid4
 from mindroom.agent_cli.json_io import canonical_json
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.attachments.storage import register_local_attachment
-from mindroom.llm.media import Audio, File, Image, Video, named_by_resource
+from mindroom.llm.media import File
 from mindroom.tool_system.output_files import (
     ToolOutputFileRequest,
     finalize_tool_output_file,
     saved_output_envelope,
     write_bytes_to_output_path,
 )
-from mindroom.tool_system.tool_function import ToolValue, media_reference
+from mindroom.tool_system.tool_function import media_reference
 
 if TYPE_CHECKING:
-    from mindroom.llm.provider import MediaKind
     from mindroom.tool_system.output_files import ToolOutputFilePolicy
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.tool_function import ToolValue
 
 
 # Budget encoded JSON: control characters can expand sixfold on the wire.
@@ -128,88 +128,44 @@ def register_cli_media(
     context: ToolRuntimeContext | None,
     policy: ToolOutputFilePolicy | None,
     call_id: str,
-    deferred: dict[str, ToolValue | None] | None = None,
 ) -> list[dict[str, object]]:
     """Retain scoped local references while leaving the call's media objects intact."""
     references: list[dict[str, object]] = []
     for kind, item in response.media():
-        # Inferred names and types must survive replacing the source with an opaque retained path.
-        medium = (
-            named_by_resource(item, Path(item.filepath).name)
-            if deferred is not None and item.filepath is not None
-            else item
-        )
-        reference = media_reference(kind, medium)
-        retained = None
-        if not medium.url:
-            retained = _register_local_media(
-                reference,
-                medium,
+        reference = media_reference(kind, item)
+        if item.url:
+            references.append(reference)
+            continue
+        filepath = item.filepath
+        content = item.content
+        filename = item.filename if isinstance(item, File) else None
+        path = Path(filepath) if filepath else None
+        if path is None and isinstance(content, bytes) and policy is not None:
+            relative = f"mindroom_tool_outputs/media-{uuid4().hex}"
+            saved = write_bytes_to_output_path(policy, relative, content)
+            if not isinstance(saved, str):
+                path = saved.absolute_path
+                reference["path"] = relative
+        if path is not None and context is not None and context.storage_path is not None:
+            record = register_local_attachment(
+                context.storage_path,
+                path,
                 kind=kind,
-                context=context,
-                policy=policy,
-                call_id=call_id,
+                filename=filename or path.name,
+                mime_type=item.mime_type,
+                room_id=context.room_id,
+                thread_id=context.resolved_thread_id,
+                source_event_id=call_id,
+                sender=context.requester_id,
             )
-        if deferred is not None:
-            # Promotion may happen after the shell has overwritten or removed the original file.
-            if retained is not None and medium.filepath is not None:
-                medium = replace(medium, filepath=str(retained))
-            attachment_id = reference.get("attachment_id")
-            if not isinstance(attachment_id, str):
-                # URL media (or media that cannot be saved) can still be selected for this shell result.
-                attachment_id = f"emit_{uuid4().hex}"
-                reference["attachment_id"] = attachment_id
-                if not medium.url:
-                    reference["error"] = "Only available for media.emit in this shell command"
-            deferred[attachment_id] = ToolValue(
-                content="",
-                images=(medium,) if isinstance(medium, Image) else (),
-                audios=(medium,) if isinstance(medium, Audio) else (),
-                videos=(medium,) if isinstance(medium, Video) else (),
-                files=(medium,) if isinstance(medium, File) else (),
-            )
+            if record is not None:
+                reference["attachment_id"] = record.attachment_id
+                if record.attachment_id not in context.runtime_attachment_ids:
+                    context.runtime_attachment_ids.append(record.attachment_id)
+        if "attachment_id" not in reference:
+            reference["error"] = "Attachment reference unavailable; media retained in Bash result"
         references.append(reference)
     return references
-
-
-def _register_local_media(
-    reference: dict[str, object],
-    item: Image | Audio | Video | File,
-    *,
-    kind: MediaKind,
-    context: ToolRuntimeContext | None,
-    policy: ToolOutputFilePolicy | None,
-    call_id: str,
-) -> Path | None:
-    filepath = item.filepath
-    content = item.content
-    filename = item.filename if isinstance(item, File) else None
-    path = Path(filepath) if filepath else None
-    if path is None and isinstance(content, bytes) and policy is not None:
-        relative = f"mindroom_tool_outputs/media-{uuid4().hex}"
-        saved = write_bytes_to_output_path(policy, relative, content)
-        if not isinstance(saved, str):
-            path = saved.absolute_path
-            reference["path"] = relative
-    if path is not None and context is not None and context.storage_path is not None:
-        record = register_local_attachment(
-            context.storage_path,
-            path,
-            kind=kind,
-            filename=filename or path.name,
-            mime_type=item.mime_type,
-            room_id=context.room_id,
-            thread_id=context.resolved_thread_id,
-            source_event_id=call_id,
-            sender=context.requester_id,
-        )
-        if record is not None:
-            reference["attachment_id"] = record.attachment_id
-            if record.attachment_id not in context.runtime_attachment_ids:
-                context.runtime_attachment_ids.append(record.attachment_id)
-            return record.local_path
-    reference["error"] = "Attachment reference unavailable; media retained in Bash result"
-    return None
 
 
 def schema_context_document(result: dict[str, object]) -> str:

@@ -98,8 +98,7 @@ A referenced result counts against the [live-turn size limit](#limits-approvals-
 
 When tool traces are shown in a streamed reply, each CLI tool call gets its own entry.
 For a tool that returns media, Python receives `{"content": ..., "attachments": [...]}` with attachment references rather than media bytes.
-By default, the media itself attaches to the shell result even if the program prints no summary.
-For deferred media, `mindroom-agent media emit ID [ID ...]` attaches only the selected items from that shell command.
+The media itself attaches to the shell result even if the program prints no summary.
 If a completed call's result cannot be delivered, for example because it exceeded the size limit, `tool()` raises `ToolError` with `kind="indeterminate"` and the call ID in the message.
 Check the original call's effects before retrying, because an unavailable result does not undo what the tool did.
 
@@ -158,7 +157,7 @@ Scheduled `watch_script` checks use pre-bound `tool()` and `state` in `def check
 
 ## Limits, Approvals, And Security
 
-MindRoom retains up to 8 MiB per raw result and 32 MiB across the turn's open shell windows, so split batches that exceed the turn cap across sequential shell commands.
+MindRoom limits raw results to 8 MiB per call and 32 MiB of retained results across the turn's open shell windows.
 Raw results do not survive a MindRoom restart.
 
 The CLI grant gives code the tools available to that agent for that reply and does not bypass [tool approval](../tool-approval.md).

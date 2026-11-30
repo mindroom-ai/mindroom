@@ -1077,10 +1077,11 @@ async def _checkpointed_batch(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
 @pytest.mark.parametrize(
-    ("shell", "missing_shell_function", "nested", "preset", "defer_media"),
-    [(shell, missing, None, False, False) for shell in (False, True) for missing in (None, "run_shell_command")]
-    + [(True, None, nested, False, False) for nested in ("media", "approval", "suspend", "reload", "saved_stop")]
-    + [(True, None, None, True, False), pytest.param(False, None, None, False, True, id="deferred-media")],
+    ("shell", "missing_shell_function", "nested", "preset"),
+    [(shell, missing, None, False) for shell in (False, True) for missing in (None, "run_shell_command")]
+    + [(True, None, "media", False), (True, None, "approval", False), (True, None, "suspend", False)]
+    + [(True, None, "reload", False), (True, None, "saved_stop", False)]
+    + [(True, None, None, True)],
 )
 async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # noqa: C901 - checkpoint through real resumed provider
     tmp_path: Path,
@@ -1089,8 +1090,6 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     missing_shell_function: str | None,
     nested: str | None,
     preset: bool,
-    *,
-    defer_media: bool,
 ) -> None:
     """An approved saved call keeps its exact owner, and its old Bash stays interrupted.
 
@@ -1215,7 +1214,6 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
             "parent_bash_call_id": "old-bash",
             "pending_calls": [requirement.tool_execution.to_dict()],
             "delegation_depth": 2,
-            **({"defer_media": True} if defer_media else {}),
         },
     )
     approvals = []
@@ -1279,12 +1277,7 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
             assert trace[1].parent_bash_call_id == "old-bash"
         if shell:
             assert_fresh_grant_revoked()
-        if defer_media:
-            assert follow_up.media.images == (sibling_image,)
-            assert not follow_up.media.audio
-            assert not runtime.runtime_attachment_ids
-        elif not shell or nested:
-            # Snapshots that predate the defer_media field still auto-attach.
+        if not shell or nested:
             assert follow_up.media.images[-1].content == image.content
             assert follow_up.media.audio[0].content == b"saved-audio"
             assert runtime.runtime_attachment_ids
