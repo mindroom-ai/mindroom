@@ -213,6 +213,12 @@ class TestProviderDetection:
             (b'{"last_logged_in_user":{"host":"github.com","login":"octocat"}}', True),
             (b'{"logged_in_users":[{"login":""},{"host":"github.com","login":"octocat"}]}', True),
             (b'{"lastLoggedInUser":{"host":"github.com","login":"octocat"}}', True),
+            (
+                b"// User settings belong in settings.json.\n"
+                b"// This file is managed automatically.\n"
+                b'{"lastLoggedInUser":{"host":"github.com","login":"octocat"}}',
+                True,
+            ),
             (b'{"loggedInUsers":[{"host":"github.com","login":"octocat"}]}', True),
             (
                 b'{"lastLoggedInUser":{"host":"github.com"},"loggedInUsers":[],"logged_in_users":[{"host":"github.com","login":"octocat"}]}',
@@ -764,6 +770,29 @@ class TestCombinedClaudeCodexSetup:
         assert [c[0] for c in entries[sep_idx + 1 :]] == [
             p for p in setup_wizard.PROVIDER_PRESETS if p not in snapshot.providers
         ]
+
+
+@pytest.mark.parametrize("auth", ["token", "login", "unconfigured"])
+def test_non_interactive_copilot_setup_readiness(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    auth: str,
+) -> None:
+    """Scripted first run detects Copilot auth without prompting or pinning a login CLI."""
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    rt = _runtime(tmp_path, env={"COPILOT_GITHUB_TOKEN": "test-copilot-token"} if auth == "token" else None)
+    if auth == "login":
+        _write_copilot_config(b'{"lastLoggedInUser":{"host":"github.com","login":"octocat"}}')
+
+    config_cli.create_first_run_config(rt, provider="copilot", interactive=False)
+
+    output = normalize_console_output(capsys.readouterr().out)
+    if auth == "unconfigured":
+        assert f"or set `COPILOT_GITHUB_TOKEN` in {rt.env_path} and restart `mindroom run`" in output
+    else:
+        assert "Setup ready" in output
+        assert "your agents can answer once you" not in output
 
 
 class TestInlineCliLogin:

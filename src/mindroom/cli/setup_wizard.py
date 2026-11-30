@@ -159,7 +159,14 @@ PROVIDER_PRESETS: dict[ProviderPreset, PresetInfo] = {
         "GitHub Copilot",
         "GitHub Copilot sign-in through `copilot login`",
         aliases=("copilot", "github-copilot"),
-        setup=_login_hints("`copilot login`"),
+        setup=SetupHints(
+            first_run="Run `copilot login` in another terminal, or set `COPILOT_GITHUB_TOKEN` in {env_path} "
+            "and restart `mindroom run`",
+            hosted="Run `copilot login` or set `COPILOT_GITHUB_TOKEN` before starting MindRoom "
+            "(Matrix homeserver is prefilled)",
+            self_hosted="Set your Matrix homeserver and run `copilot login` or set `COPILOT_GITHUB_TOKEN` "
+            "before starting MindRoom",
+        ),
     ),
     "kimi": PresetInfo(
         "Kimi Code",
@@ -496,6 +503,11 @@ def resolve_interactive_setup(
     """Run provider detection, menu selection, inline login/Ollama pick/key verification, and build starter models."""
     if not interactive:
         preset = explicit_preset or "openai"
+        if preset == "github_copilot":
+            from mindroom.cli.setup_detection import detect_single_provider  # noqa: PLC0415
+
+            detected = detect_single_provider(preset, runtime_paths)
+            return default_model_selection(preset, ready=bool(detected and detected.ready)), None
         api_key, key_ready = _prompt_provider_key(
             preset,
             runtime_paths,

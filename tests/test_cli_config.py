@@ -1291,7 +1291,8 @@ class TestConfigInit:
         assert "Run `copilot login` as the user that runs MindRoom" in env_content
         assert "# COPILOT_GITHUB_TOKEN=\n" in env_content
         assert "mindroom[github_copilot]" in env_content
-        assert "Run `copilot login` before starting MindRoom" in normalize_console_output(result.output)
+        output = normalize_console_output(result.output)
+        assert "Run `copilot login` or set `COPILOT_GITHUB_TOKEN` before starting MindRoom" in output
 
     def test_init_mindroom_chat_kimi_writes_hosted_kimi_defaults(self, tmp_path: Path) -> None:
         """Hosted Kimi config should use Kimi defaults and hosted Matrix settings."""

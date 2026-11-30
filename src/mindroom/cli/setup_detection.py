@@ -337,10 +337,12 @@ def _is_copilot_login_user(user: object) -> bool:
 
 
 def _copilot_signed_in() -> bool:
+    import json5  # noqa: PLC0415 - only needed to read the Copilot CLI's JSONC metadata
+
     # Like the SDK runtime, look in the user's home, not COPILOT_HOME. Inspect only login metadata.
     try:
-        config = json.loads((Path.home() / ".copilot" / "config.json").read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        config = json5.loads((Path.home() / ".copilot" / "config.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
         return False
     if not isinstance(config, dict):
         return False
