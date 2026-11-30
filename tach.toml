@@ -4713,6 +4713,7 @@ path = "mindroom.history.idle_compaction"
 depends_on = [
     "mindroom.constants",
     "mindroom.history.compaction",
+    "mindroom.history.native",
     "mindroom.history.replay",
     "mindroom.history.request_messages",
     "mindroom.history.runtime",
@@ -4787,6 +4788,7 @@ depends_on = [
     "mindroom.native_compaction",
 ]
 visibility = [
+    "mindroom.history.idle_compaction",
     "mindroom.ai",
     "mindroom.approval.resume",
     "mindroom.history.request_size",

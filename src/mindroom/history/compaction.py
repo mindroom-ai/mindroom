@@ -378,7 +378,7 @@ async def compact_scope_history(
 
 
 @timed("system_prompt_assembly.history_prepare.compaction.rewrite_working_session")
-async def _rewrite_working_session_for_compaction(
+async def _rewrite_working_session_for_compaction(  # noqa: C901
     *,
     storage: ConversationStore,
     persisted_session: ConversationSession,

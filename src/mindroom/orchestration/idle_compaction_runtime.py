@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.history.compaction import CompactionCommitGuard
     from mindroom.history.session_runs import Cursor
     from mindroom.history.types import CompactionOutcome
     from mindroom.llm.runs import AnyRunRecord
@@ -414,7 +415,10 @@ class _IdleCompactionWorker:
         if (
             threshold is None
             or not inputs.execution_plan.text_compaction_available
-            or fast_below_idle_threshold(runs, model_config=model_config, idle_threshold=threshold)
+            or (
+                history.replays_whole_history
+                and fast_below_idle_threshold(runs, model_config=model_config, idle_threshold=threshold)
+            )
         ):
             return None
         model = await asyncio.to_thread(
@@ -443,24 +447,26 @@ class _IdleCompactionWorker:
             turn_id=f"idle-compact:{uuid4().hex}",
         )
 
-        compact = partial(
-            compact_idle_scope,
-            context=context,
-            inputs=inputs,
-            model=model,
-            config=config,
-            runtime_paths=self.runtime_paths,
-            decision=decision,
-        )
-        with tool_runtime_context(tool_context):
-            return await self._watch_and_compact(bot, target, scope.entity_name, compact)
+        async def compact(guard: CompactionCommitGuard) -> CompactionOutcome | None:
+            with tool_runtime_context(tool_context):
+                return await compact_idle_scope(
+                    context=context,
+                    inputs=inputs,
+                    model=model,
+                    config=config,
+                    runtime_paths=self.runtime_paths,
+                    decision=decision,
+                    guard_commit=guard,
+                )
+
+        return await self._watch_and_compact(bot, target, scope.entity_name, compact)
 
     async def _watch_and_compact(
         self,
         bot: AgentBot,
         target: MessageTarget,
         entity_name: str,
-        compact: partial[Coroutine[Any, Any, CompactionOutcome | None]],
+        compact: Callable[[CompactionCommitGuard], Coroutine[Any, Any, CompactionOutcome | None]],
     ) -> CompactionOutcome | None:
         room_id, thread_id = target.room_id, target.resolved_thread_id
         if await self._async_busy(bot, room_id, thread_id) or self._sync_busy(bot, entity_name, room_id, thread_id):
@@ -490,7 +496,7 @@ class _IdleCompactionWorker:
             if not committing:
                 task.cancel()
 
-        task = asyncio.create_task(compact(guard_commit=guard_commit))
+        task = asyncio.create_task(compact(guard_commit))
         with bot.watch_conversation_activity(room_id, thread_id, on_active):
             try:
                 return await task

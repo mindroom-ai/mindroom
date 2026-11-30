@@ -30,7 +30,7 @@ from mindroom.history.types import HistoryScope
 from mindroom.hooks import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE, CompactionHookContext, HookRegistry, hook
 from mindroom.llm.errors import ModelSafeguardRefusal, ProviderUnavailable
 from mindroom.llm.messages import Message
-from mindroom.llm.prompt_cache import FIXED_5M_PROMPT_CACHE
+from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE
 from mindroom.llm.provider import Capabilities
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics
@@ -58,6 +58,7 @@ from tests.fakes.scripted_model import Await, ScriptedModel, tool_call, usage
 from tests.fakes.summary_model import summary_model, summary_steps, summary_turn
 from tests.history_helpers import _plugin
 from tests.journal_helpers import record_room_history_recovery
+from tests.providers.openai_family_support import responses_adapter
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
@@ -396,12 +397,18 @@ async def test_spend_guards_skip_small_low_gain_prunable_and_precompacted_histor
 ) -> None:
     """Inexpensive or already small replay never spends on summary generation."""
     case = idle_compaction_env
-    model_config = ModelConfig(provider="ollama", id="test-model", context_window=12_000)
+    model_config = ModelConfig(provider="openai", id="gpt-4o", api="responses", context_window=12_000)
     case.config.models["default"] = model_config
     identity = model_identity(model_config)
-    model = ScriptedModel([], identity=identity, capabilities=Capabilities(prompt_cache=FIXED_5M_PROMPT_CACHE))
+    # This route supports native compaction, but the configured summary model disables native compaction on this scope.
+    model = ScriptedModel(
+        [],
+        identity=identity,
+        capabilities=Capabilities(prompt_cache=ELASTIC_PROMPT_CACHE),
+        native_history_route=responses_adapter(case.paths.storage_root, model_id=identity.id),
+    )
     install_model_providers(monkeypatch, {"default": model})
-    case.now += 360
+    case.now += 3600
     tiny = _run("tiny", "small", session=f"{_ROOM}:$tiny")
     small_delta = _run("static", "small", session=f"{_ROOM}:$static")
     native = _run("native", session=f"{_ROOM}:$native")
@@ -410,8 +417,8 @@ async def test_spend_guards_skip_small_low_gain_prunable_and_precompacted_histor
         run.messages[-1].metrics = usage(input_tokens=prompt_tokens, output_tokens=10)
     prunable = _run("tool", "Look it up", session=f"{_ROOM}:$prune")
     prunable.messages[1:1] = [
-        Message(role="assistant", tool_calls=[tool_call("lookup", "tool-1")]),
-        Message(role="tool", content=_LARGE, tool_call_id="tool-1", tool_name="lookup"),
+        Message(role="assistant", tool_calls=[tool_call("lookup", "tool-1")], created_at=_T0 + 1),
+        Message(role="tool", content=_LARGE, tool_call_id="tool-1", tool_name="lookup", created_at=_T0 + 1),
     ]
     case.seed(tiny)
     case.seed(small_delta)
@@ -447,13 +454,32 @@ async def test_a_long_latest_answer_counts_above_its_small_input(idle_compaction
 
 
 @pytest.mark.asyncio
+async def test_bounded_replay_ignores_usage_including_history_it_no_longer_sends(
+    idle_compaction_env: _Environment,
+) -> None:
+    """Do not pay to compact old history that the authored run limit already excludes from the next prompt."""
+    case = idle_compaction_env
+    case.config.agents["agent"].num_history_runs = 1
+    newest = _run("recent", "New small request")
+    identity = model_identity(case.config.models["default"])
+    newest.model, newest.model_provider = identity.id, identity.provider
+    newest.messages[-1].content = _LARGE[:5000]
+    newest.messages[-1].metrics = usage(input_tokens=2500, output_tokens=1250)
+    case.seed(_run("old"), newest)
+    await case.sweep()
+    assert not case.summary.requests
+    assert (entry := case.cursor()) is not None
+    assert entry["updated_at"] == _T0 + 1
+
+
+@pytest.mark.asyncio
 async def test_uncached_route_does_not_credit_pruning_that_would_not_run(idle_compaction_env: _Environment) -> None:
     """The uncached fallback timer makes a session quiet, but does not enable cold cache pruning."""
     case = idle_compaction_env
     first = _run("tool", "Look it up")
     first.messages[1:1] = [
-        Message(role="assistant", tool_calls=[tool_call("lookup", "tool-1")]),
-        Message(role="tool", content=_LARGE, tool_call_id="tool-1", tool_name="lookup"),
+        Message(role="assistant", tool_calls=[tool_call("lookup", "tool-1")], created_at=_T0 + 1),
+        Message(role="tool", content=_LARGE, tool_call_id="tool-1", tool_name="lookup", created_at=_T0 + 1),
     ]
     store = case.seed(first, _run("next", "Small follow-up"))
     await case.sweep()
