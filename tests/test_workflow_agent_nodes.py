@@ -247,11 +247,43 @@ async def test_job_that_was_never_started_ends_its_call_as_safe_to_run_again(
         WorkflowNodeState.FAILED,
         False,
     )
+    assert "A resume runs it again" in str(stopped.value)
     assert _node_jobs(stack) == []
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
     stack.child_script(answer("second try"))
     assert await stack.result("@0", "agent", _PROMPT) == "second try"
+
+
+@pytest.mark.asyncio
+async def test_unstarted_correction_does_not_offer_automatic_rerun_after_an_earlier_write(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A correction that never starts doesn't make it safe to repeat the earlier turn's write."""
+    start = stack.jobs.start
+    stopped = asyncio.Event()
+
+    async def interrupt_correction(job_id: str, **options: Any) -> object:  # noqa: ANN401 - forwarded job options.
+        if _node(stack).links.get("turn") == 2:
+            stopped.set()
+            raise asyncio.CancelledError
+        return await start(job_id, **options)
+
+    monkeypatch.setattr(stack.jobs, "start", interrupt_correction)
+    stack.child_script(calls(tool_call("append", "c1", line="a")), answer("no JSON here"))
+    request = _PROMPT | {"schema": {"type": "boolean"}}
+    await stack.submit("@0", "agent", request)
+    await asyncio.wait_for(stopped.wait(), 5)
+    await _replayed(stack)
+
+    with pytest.raises(NodeFailed) as failed:
+        await stack.result("@0", "agent", request)
+
+    assert failed.value.kind == "indeterminate"
+    assert "Check its effect" in str(failed.value)
+    assert "A resume runs it again" not in str(failed.value)
+    assert (_node(stack).generation, stack.counting_tool.lines) == (1, ["a"])
 
 
 @pytest.mark.asyncio
@@ -301,11 +333,15 @@ async def test_outcome_that_the_node_could_not_take_is_given_back_to_its_job(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("read", ["fails", "finds nothing"])
+@pytest.mark.parametrize(
+    ("read", "diagnostic"),
+    [("fails", "The session store is locked."), ("finds nothing", "The agent's turn left no record of how it ended.")],
+)
 async def test_agent_whose_record_cannot_be_read_after_it_wrote_is_not_run_again(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
     read: str,
+    diagnostic: str,
 ) -> None:
     """Without the record of the turn nobody knows what it did: the call is indeterminate.
 
@@ -324,6 +360,7 @@ async def test_agent_whose_record_cannot_be_read_after_it_wrote_is_not_run_again
     with pytest.raises(NodeFailed) as unknown:
         await stack.result("@0", "agent", _PROMPT)
 
+    assert diagnostic in str(unknown.value)
     assert (unknown.value.kind, _node(stack).state, _node(stack).result) == (
         "indeterminate",
         WorkflowNodeState.INDETERMINATE,
@@ -354,6 +391,9 @@ async def test_job_that_was_started_and_is_gone_leaves_its_call_indeterminate(
     receipt = await stack.submit("@0", "agent", _PROMPT)
 
     assert (receipt.state, receipt.error and receipt.error["kind"]) == ("failed", "indeterminate")
+    assert receipt.error is not None
+    assert "job record is no longer retained" in str(receipt.error["message"])
+    assert "A resume runs it again" not in str(receipt.error["message"])
     assert (_node(stack).state, _node(stack).generation) == (WorkflowNodeState.INDETERMINATE, 1)
 
 
@@ -448,6 +488,7 @@ async def test_agent_that_failed_after_it_called_a_tool_is_not_run_again_without
     with pytest.raises(NodeFailed) as failed:
         await stack.result("@0", "agent", _PROMPT)
     assert failed.value.kind == ("indeterminate" if wrote else "failed")
+    assert "The request failed." in str(failed.value)
 
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
@@ -456,6 +497,31 @@ async def test_agent_that_failed_after_it_called_a_tool_is_not_run_again_without
         await stack.result("@0", "agent", _PROMPT)
 
     assert (stack.counting_tool.lines, _node(stack).generation) == (lines, 1 if wrote else 2)
+
+
+@pytest.mark.asyncio
+async def test_restart_diagnostic_does_not_offer_continuation_after_a_write(stack: WorkflowStack) -> None:
+    """A job that cannot continue after restart must not offer the delegation's automatic continuation advice."""
+    waiting = asyncio.Event()
+
+    async def wait_after_write() -> None:
+        waiting.set()
+        await asyncio.Event().wait()
+
+    stack.child_script(calls(tool_call("append", "c1", line="a")), [Await(wait_after_write), *answer("done")])
+    await stack.submit("@0", "agent", _PROMPT)
+    await asyncio.wait_for(waiting.wait(), 5)
+    await stack.restart()
+    await stack.continue_agents(joined=False)
+    assert await stack.recover() == [stack.run_id]
+
+    with pytest.raises(NodeFailed) as stopped:
+        await stack.result("@0", "agent", _PROMPT)
+
+    assert stopped.value.kind == "indeterminate"
+    assert "was interrupted by a runtime restart or shutdown" in str(stopped.value)
+    assert "continue it automatically" not in str(stopped.value)
+    assert (_node(stack).generation, stack.counting_tool.lines) == (1, ["a"])
 
 
 @pytest.mark.asyncio
@@ -1182,6 +1248,7 @@ async def test_agent_whose_handle_never_got_its_mark_is_not_run_again_when_its_a
         False,
         ["a"],
     )
+    assert "Tool job is not available in this conversation." in str(blocked.value)
     stack.admission = "allowed"
     await _replayed(stack)
     with pytest.raises(NodeFailed) as still:
@@ -1374,6 +1441,8 @@ async def test_child_stopped_by_a_config_reload_is_not_saved_as_a_result(
     if not tools:
         # What the script reads says what a script can do, not what a caller in a chat could.
         assert str(stopped.value) == "The agent was stopped before it started a tool call. A resume runs it again."
+    else:
+        assert "Stopped for a reload." in str(stopped.value)
     assert stack.counting_tool.lines == (["a"] if tools else [])
 
 
@@ -1541,8 +1610,7 @@ async def test_agent_output_path_redirect_failure_fails_node(
                 await stack.result("@0", "agent", req)
             assert failed.value.kind == expected_kind
             assert "100 byte limit" in (stack.node_job("@0").result or "")
-            if not with_tool:
-                assert "100 byte limit" in str(failed.value)
+            assert "100 byte limit" in str(failed.value)
             assert list(tmp_path.rglob("data.txt")) == []
             if with_tool:
                 await stack.end_attempt(ScriptRunState.FAILED)
@@ -1550,7 +1618,7 @@ async def test_agent_output_path_redirect_failure_fails_node(
                 with pytest.raises(NodeFailed) as repeated:
                     await stack.result("@0", "agent", req)
                 assert repeated.value.kind == "indeterminate"
-                assert stack.counting_tool.lines == ["a"]
+                assert (_node(stack).generation, stack.counting_tool.lines) == (1, ["a"])
         finally:
             await stack.close()
 
