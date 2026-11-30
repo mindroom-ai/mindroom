@@ -12026,7 +12026,7 @@ Use these tools to inspect and edit files, run shell commands or Python, manage 
 
 None of these tools needs credentials or dashboard setup; `docker` needs Docker daemon access in the runtime that runs it.
 `docker`, `file_generation`, and `visualization` depend on the `docker`, `reportlab` and `python-docx`, and `matplotlib` packages, which install on first use unless [automatic dependency installation](https://docs.mindroom.chat/tools/#automatic-dependency-installation) is disabled.
-`code_mode` and `python_sandbox` need `pydantic-monty`, available through the `mindroom[python_sandbox]` extra.
+`code_mode` and `python_sandbox` need `pydantic-monty`. Install the corresponding extra: `mindroom[code_mode]` or `mindroom[python_sandbox]`.
 
 ### Where these tools run
 
@@ -12583,6 +12583,7 @@ second["result"]  # 43
 
 `batch([(toolkit, function, kwargs), ...], max_concurrent=8)` runs independent calls concurrently and returns one result or error per item, in input order.
 A failed `tool()` call raises `RuntimeError` in the script. The tool returns bounded printed output, the final expression's value if not `None`, and a call summary.
+Intermediate results and derived tool arguments stay out of the model context, reply recovery records, and `tool_calls.jsonl` unless the script explicitly returns or prints them. Individual tools may still write to their own application logs.
 The timeout defaults to 30 seconds and can be raised to 120. After the deadline, no more guest calls start; cleanup waits for any synchronous host tool already running to finish safely.
 Each script has a maximum of 64 tool calls, subject to the remaining turn budget.
 

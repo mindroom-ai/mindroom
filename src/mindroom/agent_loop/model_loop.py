@@ -194,7 +194,6 @@ class _Progress:
     """What one loop accumulates across its iterations."""
 
     text_parts: list[str] = field(default_factory=list)
-    calls_so_far: int = 0
     last_request: ModelRequest | None = None
     paused: bool = False
     stopped: bool = False
@@ -246,12 +245,8 @@ async def run_model_loop(  # noqa: C901
         ),
     )
     max_requests = None if max_tool_calls_per_turn is None else max_tool_calls_per_turn + _EXTRA_MODEL_REQUESTS
-    # A resume continues its run, so the calls that run already made count toward its limit; the refusals that never
-    # counted stay out.
-    progress = _Progress(calls_so_far=len(record.tools or ()) - record.uncounted_tool_calls)
+    progress = _Progress()
     if resumed is not None:
-        if tools.code_mode is not None and max_tool_calls_per_turn is not None:
-            tools.code_mode.remaining = max_tool_calls_per_turn - progress.calls_so_far - record.code_mode_tool_calls
         async for event in _answer_resumed(resumed, state, progress, hooks):
             yield event
     while not (progress.stopped or progress.paused):
@@ -431,7 +426,7 @@ def _accept_turn(
         _add_text(message.get_content_string(), state, progress)
 
 
-async def _run_tool_batch(  # noqa: C901
+async def _run_tool_batch(
     message: Message,
     stop_reason: StopReason | None,
     state: LoopState,
@@ -448,7 +443,8 @@ async def _run_tool_batch(  # noqa: C901
     finished.
     """
     assert message.tool_calls
-    calls_so_far = progress.calls_so_far + state.record.code_mode_tool_calls
+    record = state.record
+    calls_so_far = len(record.tools or ()) - record.uncounted_tool_calls + record.code_mode_tool_calls
     answers = None if hooks.answer_tool_calls is None else hooks.answer_tool_calls(state.messages, stop_reason)
     if answers is not None:
         batch = answered_tool_batch(answers)
@@ -460,10 +456,10 @@ async def _run_tool_batch(  # noqa: C901
             state.offered.functions,
             calls_so_far=calls_so_far,
             max_tool_calls_per_turn=max_tool_calls_per_turn,
-            entity=_entity(state.record),
-            failing_tools=state.record.failing_tools,
+            entity=_entity(record),
+            failing_tools=record.failing_tools,
         )
-    _record_batch(state.record, batch)
+    _record_batch(record, batch)
     _notify_usage_updated(hooks, state)
     if hooks.before_dispatch is not None:
         await hooks.before_dispatch(state, batch.planned)
@@ -473,16 +469,12 @@ async def _run_tool_batch(  # noqa: C901
         if isinstance(call, RefusedCall):
             yield ToolCompleted(call.execution.call)
     executed: list[Message] = []
-    charged_refusals = sum(isinstance(call, RefusedCall) and call.counts for call in batch.calls)
-    code_mode = state.offered.code_mode
-    if code_mode is not None:
-        # Reserve the entire native batch before any of its scripts can spend the shared budget.
-        code_mode.remaining = (
-            None
-            if max_tool_calls_per_turn is None
-            else max_tool_calls_per_turn - calls_so_far - charged_refusals - len(batch.planned)
-        )
-    finished = dispatch_tool_calls(batch.planned, run=state.run, middleware=hooks.tool_middleware, code_mode=code_mode)
+    finished = dispatch_tool_calls(
+        batch.planned,
+        run=state.run,
+        middleware=hooks.tool_middleware,
+        code_mode=state.offered.code_mode,
+    )
     async with closing_async_stream(finished):
         async for item in finished:
             if isinstance(item, ToolProgress):
@@ -492,11 +484,10 @@ async def _run_tool_batch(  # noqa: C901
             executed.append(result)
             yield ToolCompleted(call.execution.call)
     # The calls that ran tell whether their tools work, in call order whatever order they finished in.
-    count_tool_failures(state.record.failing_tools, (call.execution for call in batch.planned))
-    count_tool_refusals(state.record.failing_tools, batch)
-    progress.calls_so_far += len(executed) + charged_refusals
+    count_tool_failures(record.failing_tools, (call.execution for call in batch.planned))
+    count_tool_refusals(record.failing_tools, batch)
     # A call of this batch paused, or a tool left a decision on the record (a delegation whose member paused).
-    progress.paused = batch.paused or _waits_for_decision(state.record)
+    progress.paused = batch.paused or _waits_for_decision(record)
     async for event in _settle_batch(batch.answers(executed), state, progress, hooks.after_tool_batch):
         yield event
 
@@ -823,8 +814,8 @@ def _count_request(metrics: RunMetrics, usage: MessageMetrics, identity: ModelId
 def _record_batch(record: AnyRunRecord, batch: ToolBatch) -> None:
     """Add every call's execution to the record in call order, refused and paused ones included.
 
-    Each refusal that does not count toward the tool-call limit is counted in ``uncounted_tool_calls``, so a resume
-    charges the limit only for the calls that count.
+    Recording before dispatch reserves the whole native batch against the shared limit. A resume inherits those
+    charges. Refusals that do not count toward the limit are tallied separately in ``uncounted_tool_calls``.
     """
     if record.tools is None:
         record.tools = []

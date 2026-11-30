@@ -83,19 +83,19 @@ class CodeModeRun:
     record: AnyRunRecord
     toolkits: tuple[AdaptedToolkit, ...]
     middleware: Sequence[ToolMiddleware]
-    remaining: int | None = None
+    max_tool_calls_per_turn: int | None
     prepared: tuple[PreparedAgentToolCatalog, ResolvedWorkerTarget] | None = None
     prepare_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def reserve(self, count: int) -> bool:
-        """Charge a guest batch before it can start any host calls."""
+        """Charge a guest batch against the native calls already recorded and past guest reservations."""
         if count == 0:
             return True
-        if self.remaining is not None:
-            if count > self.remaining:
-                return False
-            self.remaining -= count
-        self.record.code_mode_tool_calls += count
+        record = self.record
+        calls_so_far = len(record.tools or ()) - record.uncounted_tool_calls + record.code_mode_tool_calls
+        if self.max_tool_calls_per_turn is not None and calls_so_far + count > self.max_tool_calls_per_turn:
+            return False
+        record.code_mode_tool_calls += count
         return True
 
 

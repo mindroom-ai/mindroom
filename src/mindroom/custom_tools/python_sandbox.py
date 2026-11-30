@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
 import math
-import os
 import sys
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from itertools import chain
 from typing import TYPE_CHECKING
-from weakref import ReferenceType, WeakKeyDictionary, ref
 
 from pydantic import StrictFloat  # noqa: TC002 - tool validation uses this annotation at runtime.
 
@@ -25,8 +22,6 @@ _MAX_SOURCE_BYTES = 65_536
 _MAX_REPR_BYTES = 65_536
 _MAX_REPR_DEPTH = 12
 _MAX_INT_BITS = int(sys.int_info.default_max_str_digits * math.log2(10))
-_MAX_PARALLEL_RUNS = min(4, os.cpu_count() or 2)
-_LOOP_SLOTS: WeakKeyDictionary[asyncio.AbstractEventLoop, ReferenceType[asyncio.Semaphore]] = WeakKeyDictionary()
 _CONTAINER_DELIMITERS: dict[type[object], tuple[str, str]] = {
     list: ("[", "]"),
     tuple: ("(", ")"),
@@ -34,21 +29,7 @@ _CONTAINER_DELIMITERS: dict[type[object], tuple[str, str]] = {
     frozenset: ("frozenset({", "})"),
 }
 _TRUNCATED = "... (truncated)"
-_TIMEOUT_ERROR = "TimeoutError: Python Sandbox reached its time limit."
 _MISSING_BINARY_ERROR = "Python Sandbox could not find the Monty executable; reinstall the python_sandbox extra."
-_WORKER_ERROR = "Python Sandbox could not run its Monty worker."
-
-
-def sandbox_slots() -> asyncio.Semaphore:
-    """Return the per-event-loop semaphore for disposable Monty workers."""
-    loop = asyncio.get_running_loop()
-    cached = _LOOP_SLOTS.get(loop)
-    if cached is not None and (slots := cached()) is not None:
-        return slots
-    # Once contended, a semaphore holds its loop; weak values avoid retaining that loop.
-    slots = asyncio.Semaphore(_MAX_PARALLEL_RUNS)
-    _LOOP_SLOTS[loop] = ref(slots)
-    return slots
 
 
 def bounded_sandbox_text(parts: Iterable[str], limit: int) -> str:
@@ -221,63 +202,27 @@ class PythonSandboxTools(Toolkit):
             )
 
         collector = monty.CollectString(max_bytes=self.max_output_bytes)
-        counts_as_tool_failure = False
         try:
-            try:
-                binary_path = monty_runtime.resolve_monty_binary()
-            except FileNotFoundError:
-                return self._error(_MISSING_BINARY_ERROR, counts_as_tool_failure=True)
-            async with (
-                asyncio.timeout(effective_timeout + 6.0),
-                sandbox_slots(),
-                monty.AsyncMonty(
-                    binary_path=binary_path,
-                    min_processes=0,
-                    pre_warm=0,
-                    max_processes=1,
-                    max_checkouts_per_worker=1,
-                    execution_clock="cpu" if sys.platform == "linux" else "wall",
-                    request_timeout=effective_timeout + 5.0,
-                    feed_duration_limit_grace=1.0,
-                    turn_duration_limit_grace=1.0,
-                ) as pool,
-                pool.checkout(
-                    limits={
-                        "max_memory": self.max_memory_bytes,
-                        "max_feed_duration_secs": effective_timeout,
-                        "max_turn_duration_secs": effective_timeout,
-                        "max_recursion_depth": 200,
-                        "max_suspensions": 200,
-                        "max_total_sleep_secs": 0.0,
-                    },
-                    os_policy={
-                        "datetime": "system",
-                        "timezone": "utc",
-                        "sleep": "zero",
-                        "process_time": "zero",
-                        "random_start": "system",
-                    },
-                ) as session,
-            ):
+            async with monty_runtime.monty_checkout(
+                "Python Sandbox",
+                effective_timeout,
+                self.max_memory_bytes,
+                timeout_grace=6.0,
+                show_traceback=True,
+                os_policy={
+                    "datetime": "system",
+                    "timezone": "utc",
+                    "sleep": "zero",
+                    "process_time": "zero",
+                    "random_start": "system",
+                },
+            ) as session:
                 value = await session.feed_run(code, print_callback=collector)
-        except (monty.MontySyntaxError, monty.MontyRuntimeError) as exc:
-            # A single feed is the script, but Monty labels it as REPL input regardless of checkout's script_name.
-            error = exc.display(format="traceback").replace(
-                '\n  File "<python-input-0>", line ',
-                '\n  File "main.py", line ',
-            )
-        except monty.MontyCrashedError as exc:
-            error = _TIMEOUT_ERROR if exc.timed_out else _WORKER_ERROR
-            counts_as_tool_failure = not exc.timed_out
-        except TimeoutError:
-            error = _TIMEOUT_ERROR
-        except (monty.MontyError, OSError, RuntimeError, ValueError):
-            # Pool startup and protocol errors may contain host executable or /proc paths.
-            error = _WORKER_ERROR
-            counts_as_tool_failure = True
-        else:
-            return self._output(collector.output, value)
-        return self._error(error, collector.output, counts_as_tool_failure=counts_as_tool_failure)
+        except FileNotFoundError:
+            return self._error(_MISSING_BINARY_ERROR, counts_as_tool_failure=True)
+        except monty_runtime.MontyExecutionError as exc:
+            return self._error(str(exc), collector.output, counts_as_tool_failure=exc.worker_failed)
+        return self._output(collector.output, value)
 
     def _output(self, stdout: str, value: object) -> str:
         if value is None:

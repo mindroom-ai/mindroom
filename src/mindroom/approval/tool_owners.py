@@ -332,27 +332,29 @@ def _prepared_requester_allowed(
 ) -> bool:
     context = catalog.runtime_context
     if context is not None:
-        responder = context.agent_name
-        if (
-            allow_team_member
-            and context.parent_turn_id is None
-            and (original_team := context.config.teams.get(context.recipient)) is not None
-        ):
-            # A configured team authorizes its member turn, not a delegated child using its transport.
-            # A changed roster or lost room
-            # invalidates that prepared authority; do not fall back to the member's independent access.
-            team = config.teams.get(context.recipient)
-            if (
-                team is None
-                or responder not in original_team.agents
-                or responder not in team.agents
-                or not set(original_team.rooms) <= set(team.rooms)
-            ):
-                return False
-            responder = context.recipient
+        actor = context.agent_name
+        responders = {actor}
+        if allow_team_member and context.parent_turn_id is None:
+            recipient = context.recipient
+            original_team = context.config.teams.get(recipient)
+            if original_team is None:
+                # Ad hoc members act through another ordinary agent, whose access is no grant on its own.
+                responders.add(recipient)
+            else:
+                # A configured team grants its actual members. A removed team or lost room invalidates
+                # the prepared authority; never fall back to the member's independent access.
+                team = config.teams.get(recipient)
+                if (
+                    team is None
+                    or actor not in original_team.agents
+                    or actor not in team.agents
+                    or not set(original_team.rooms) <= set(team.rooms)
+                ):
+                    return False
+                responders = {recipient}
         return is_sender_allowed_for_entity_replies_in_room(
             context.requester_id,
-            (responder,),
+            responders,
             config,
             context.room_id,
             context.runtime_paths,
@@ -379,8 +381,8 @@ async def authorize_prepared_tool_call(
 ) -> None:
     """Recheck a prepared dispatch against its original authority.
 
-    Native calls may opt into the configured team's requester policy when its conversation runs a member;
-    CLI callers continue to check the member's own access.
+    Native member calls may opt into the configured team's requester policy or, for an ad hoc team, recheck
+    both the transport and member. CLI callers continue to check the member's own access.
 
     Its toolkits must still be what the current config would give the agent (`check_prepared_catalog_authority`), so
     only live membership, worker routing, and function filters change. Recovery restores configured toolkits through

@@ -13,6 +13,7 @@ from structlog.testing import capture_logs
 
 from mindroom.agent_loop.model_loop import (
     EMPTY_REQUEST,
+    NO_HOOKS,
     EndRun,
     LoopEnded,
     LoopHooks,
@@ -20,13 +21,15 @@ from mindroom.agent_loop.model_loop import (
     SendRequest,
 )
 from mindroom.agent_loop.output_limit import CUT_OFF_TOOL_CALL_RESULT, output_limit_policy
-from mindroom.agent_loop.run import resumed_record, run_agent
+from mindroom.agent_loop.run import resume_agent, resumed_record, run_agent
 from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig
 from mindroom.constants import TOOL_TRACE_CONTENT_KEY, resolve_runtime_paths
 from mindroom.error_handling import describe_reply_error
+from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
+from mindroom.history.request_messages import build_resume_request
 from mindroom.llm.errors import (
     ContextWindowExceeded,
     ModelOutputLimitError,
@@ -47,11 +50,13 @@ from mindroom.tool_system.events import build_tool_trace_content, format_tool_co
 from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT, ToolCall, ToolNext
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
+from mindroom.tool_system.runtime_context import current_code_mode_run
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit
 from tests.agent_loop.helpers import (
     add,
     boom,
+    collect,
     context,
     echo,
     external,
@@ -454,6 +459,62 @@ async def test_the_tool_call_limit_refuses_counted_calls_and_caps_the_requests()
             "model_requests": 3,
         },
     ]
+
+
+async def test_guest_calls_share_the_native_budget_through_an_approval_resume() -> None:
+    async def code_mode() -> str:
+        """Request one guest call."""
+        await asyncio.sleep(0)
+        scope = current_code_mode_run()
+        assert scope is not None
+        return "reserved" if scope.reserve(1) else "refused"
+
+    model = ScriptedModel(
+        [
+            calls(
+                tool_call("code_mode", "guest-1"),
+                tool_call("code_mode", "guest-2"),
+                tool_call("echo", "gated", text="approved"),
+                tool_call("missing", "uncounted"),
+            ),
+            calls(tool_call("echo", "over-limit", text="not approved")),
+            answer("done"),
+        ],
+    )
+    agent = spec(model, toolkit(code_mode, registered_toolkit="code_mode"), gated(echo), max_tool_calls_per_turn=4)
+    _, paused = await collect(run_agent(agent, _prompt(), ctx=context(), persist=None, request_template=EMPTY_REQUEST))
+    assert paused.status is RunStatus.paused
+    # Two native script calls and the pending approval leave one guest slot; the unknown call costs nothing.
+    assert {tool.result for tool in paused.tools or () if tool.tool_name == "code_mode"} == {"reserved", "refused"}
+
+    stored = RunRecord.from_dict(paused.to_dict())
+    approved = ApprovalCall(
+        tool_call_id="gated",
+        tool_name="echo",
+        invoking_agent=agent.id,
+        toolkit_name="gated",
+        arguments_digest=approval_arguments_digest({"text": "approved"}),
+        expires_at_ns=0,
+    )
+    _, finished = await collect(
+        resume_agent(
+            agent,
+            stored,
+            build_resume_request(paused=stored.messages, summary=None, history=[]),
+            approved=[approved],
+            denied={},
+            external_results={},
+            context=context,
+            hooks=NO_HOOKS,
+            persist=None,
+            request_template=EMPTY_REQUEST,
+        ),
+    )
+    assert finished.status is RunStatus.completed
+    assert finished.code_mode_tool_calls == 1
+    answers = {message.tool_call_id: str(message.content) for message in model.requests[-1].messages}
+    assert answers["gated"] == "approved"
+    assert "limit" in answers["over-limit"]
 
 
 def flaky(ok: bool) -> str:

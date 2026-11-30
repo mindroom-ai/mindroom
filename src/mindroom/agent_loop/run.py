@@ -341,7 +341,13 @@ async def drive_run[R: AnyRunRecord](
     closes: list[ToolkitClose] = []
     function = spec.functions.get("code_mode")
     code_mode = (
-        CodeModeRun(run=ctx, record=record, toolkits=spec.toolkits, middleware=hooks.tool_middleware)
+        CodeModeRun(
+            run=ctx,
+            record=record,
+            toolkits=spec.toolkits,
+            middleware=hooks.tool_middleware,
+            max_tool_calls_per_turn=spec.max_tool_calls_per_turn,
+        )
         if function is not None and function.registered_toolkit == "code_mode"
         else None
     )

@@ -357,6 +357,8 @@ async def test_discovery_and_dispatch_share_the_filtered_surface(authority: Deta
     def abort() -> str:
         pytest.fail("a filtered host tool ran")
 
+    dispatchers = [("daytona", "daytona_run"), ("e2b", "e2b_run"), ("scheduler", "run_scheduled_call")]
+    assert all(name in builtin_tool_registry().entries[owner].function_names for owner, name in dispatchers)
     (function,) = toolkit(abort).functions
     blocked = replace(
         toolkit(abort),
@@ -371,6 +373,7 @@ async def test_discovery_and_dispatch_share_the_filtered_surface(authority: Deta
                 ("filesystem", {"registered_toolkit": "filesystem"}),
                 ("python_sandbox", {"registered_toolkit": "python_sandbox"}),
                 ("run_desktop_shell", {"registered_toolkit": "desktop"}),
+                *((name, {"registered_toolkit": owner}) for owner, name in dispatchers),
             ]
         ),
     )
@@ -383,16 +386,21 @@ async def test_discovery_and_dispatch_share_the_filtered_surface(authority: Deta
     def desktop_read() -> str:
         return "read available"
 
+    def e2b_inspect() -> str:
+        return "inspect available"
+
     desktop = adapt_toolkit(Toolkit(name="desktop", tools=[desktop_read]), key="desktop")
+    e2b = adapt_toolkit(Toolkit(name="e2b", tools=[e2b_inspect]), key="e2b")
     _, record = await _run(
         _script(f"""\
 assert len(list_tools(limit=1)) == 1
 assert search_tools('total', toolkit='data')[0]['function'] == 'total'
 assert describe_tool('data', function='total')['parameters']['required'] == ['scores']
 assert len(describe_tool('data')) == 2
-assert len(list_tools()) == 3
+assert len(list_tools()) == 4
 assert tool('desktop.desktop_read') == 'read available'
 assert describe_tool('desktop')[0]['name'] == 'desktop_read'
+assert tool('e2b.e2b_inspect') == 'inspect available'
 for qualified in {keys!r}:
     owner, name = qualified.split('.')
     try:
@@ -411,12 +419,13 @@ for qualified in {keys!r}:
         _data(),
         blocked,
         desktop,
+        e2b,
         adapt_toolkit(JobTools(authority.runtime_paths)),
     )
     result = _result(record)
     assert "Result: filtered" in result
-    assert "11 attempted" in result
-    assert "unresolved failed x10" in result
+    assert f"{len(keys) + 2} attempted" in result
+    assert f"unresolved failed x{len(keys)}" in result
 
 
 @pytest.mark.asyncio
@@ -613,6 +622,71 @@ except RuntimeError:
     _, record = await _run(model, authority, _data(), hooks=LoopHooks(tool_middleware=(place_second_script,)))
     assert "Result: 2" in _result(record, 0)
     assert "Result: refused" in _result(record, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty", "enforce_turn_authorization")
+async def test_ad_hoc_member_loses_guest_access_when_the_transport_loses_its_grant(tmp_path: Path) -> None:
+    """The actor's own grant cannot keep guest discovery or dispatch alive after the transport loses access."""
+    room_id, observer = "!room:example.org", "@mindroom_router:example.org"
+    config = Config.model_validate(
+        {
+            "agents": {
+                "host": {"display_name": "Host", "access": {"current_room_members": True}},
+                "code": {"display_name": "Code", "tools": ["code_mode"], "access": {"users": [_REQUESTER]}},
+            },
+        },
+    )
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        process_env={"MATRIX_HOMESERVER": "https://example.org"},
+    )
+    client = AsyncMock()
+    client.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[room_id])
+    client.joined_members.return_value = joined_members_response(room_id, _REQUESTER)
+    memberships = AgentReplyMembershipIndex()
+    await refresh_memberships(memberships, config, paths, client, observer_user_id=observer)
+    runtime = make_test_tool_runtime_context(
+        agent_name="host",
+        target=MessageTarget.resolve(room_id, None, None),
+        requester_id=_REQUESTER,
+        client=client,
+        config=config,
+        runtime_paths=paths,
+        agent_reply_memberships=memberships,
+        conversation_reader=make_conversation_reader_mock(),
+        relations=make_relation_lookup(),
+    )
+
+    async def leave() -> None:
+        assert memberships.apply_member_event(
+            config,
+            room_id,
+            member_event(_REQUESTER, "leave", previous="join"),
+            control_user_id=observer,
+        )
+        assert is_sender_allowed_for_responder(_REQUESTER, "code", room_id, config, paths, memberships)
+        assert not is_sender_allowed_for_responder(_REQUESTER, "host", room_id, config, paths, memberships)
+
+    data = adapt_toolkit(Toolkit(name="data", tools=[leave]), key="data")
+    with tool_runtime_context(runtime):
+        _, record = await _run(
+            _script("""\
+assert len(list_tools()) == 1
+tool('data.leave')
+assert list_tools() == []
+try:
+    tool('data.leave')
+    raise AssertionError('actor kept access after transport lost its grant')
+except RuntimeError:
+    pass
+'revoked'
+"""),
+            runtime,
+            data,
+            hooks=LoopHooks(tool_middleware=(_as_member("code", "member-model"),)),
+        )
+    assert "Result: revoked" in _result(record)
 
 
 @pytest.mark.asyncio

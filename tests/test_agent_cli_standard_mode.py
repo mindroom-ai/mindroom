@@ -307,6 +307,26 @@ async def test_approval_gated_tools_stay_native_only(
     assert '"function":"calculate"' not in listing, listing
 
 
+@pytest.mark.asyncio
+async def test_code_mode_stays_native_only_in_standard_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """The standard shell's CLI catalog keeps ordinary tools but not native Code Mode."""
+    runtime = _helper_runtime(tmp_path, running_api)
+    runtime.config.agents["helper"].tools.append(ToolConfigEntry(name="code_mode"))
+    provider = ScriptedProvider(steps=[[("run_shell_command", {"args": "mindroom-agent tools list"})], "done"])
+    provider.install(monkeypatch)
+
+    assert "done" in await _respond(runtime)
+
+    assert "code_mode" in offered_tools(provider.requests[0])
+    listing = _tool_output(provider).replace(" ", "")
+    assert '"function":"calculate"' in listing, listing
+    assert '"toolkit":"code_mode"' not in listing, listing
+
+
 def test_the_model_switch_is_not_offered_to_the_cli() -> None:
     """A switch for the current response stops the run, which a call a shell command makes cannot do."""
     assert not _cli_callable(toolkit_offers(ThreadModelTools(), "thread_model"))
