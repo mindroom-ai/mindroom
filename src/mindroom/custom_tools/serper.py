@@ -9,7 +9,12 @@ import httpx
 
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit, tool
-from mindroom.tools.native_helpers import reject_unexpected_args, require_enabled_action, restrict_actions
+from mindroom.tools.native_helpers import (
+    format_http_error,
+    reject_unexpected_args,
+    require_enabled_action,
+    restrict_actions,
+)
 
 if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
@@ -107,9 +112,20 @@ class SerperTools(Toolkit):
             response = httpx.post(url, headers=headers, json=payload, timeout=self.timeout)
             response.raise_for_status()
             response.json()
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code
+            if status_code in {401, 403}:
+                # Credential failures need operator attention, not a traceback.
+                logger.error("Serper API error", endpoint=endpoint, status_code=status_code)  # noqa: TRY400
+            else:
+                logger.warning("Serper API error", endpoint=endpoint, status_code=status_code)
+            return _error_json(format_http_error("Serper", exc, secrets=(self.api_key,)))
+        except httpx.HTTPError as exc:
+            logger.warning("Serper API request failed", endpoint=endpoint, error=type(exc).__name__)
+            return _error_json(format_http_error("Serper", exc, secrets=(self.api_key,)))
         except Exception as exc:
             logger.exception("Serper API error", endpoint=endpoint)
-            return _error_json(str(exc))
+            return _error_json(format_http_error("Serper", exc, secrets=(self.api_key,)))
         return response.text
 
     @tool(read_only=True)
