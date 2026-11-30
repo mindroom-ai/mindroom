@@ -8,7 +8,7 @@ Each per-entity fact has one function here, in dependency order, so the config v
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.agent_policy import PolicyInputs, ResolvedAgentPolicy, resolve_agent_policy
 from mindroom.config.authored_overrides import apply_authored_overrides
@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from mindroom.config.agent import AgentConfig, TeamConfig
     from mindroom.config.main import Config
     from mindroom.config.memory import MemoryBackend, MemorySearchConfig
-    from mindroom.config.models import FileAccess
+    from mindroom.config.models import FileAccess, IdleCompactionConfig
     from mindroom.config.room_activity import RoomActivityConfig
 
 # A deployment's approved-egress switch gives every agent that takes the default tools this tool.
@@ -63,15 +63,16 @@ def authored_compaction_model_fields(
 def _compaction_enabled(override: CompactionOverrideConfig, *, defaults_enabled: bool) -> bool:
     """Return whether an authored override block turns text compaction on.
 
-    An authored ``enabled`` decides; an override that sets nothing or only clears model fields keeps the defaults'
-    choice, and any other override turns compaction on.
+    An authored ``enabled`` decides. Clearing model fields or setting ``idle`` alone keeps the defaults' choice;
+    setting any other field turns compaction on.
     """
     if "enabled" in override.model_fields_set:
         return override.enabled is True
     cleared = {
         name for name, authored in authored_compaction_model_fields(override).items() if authored.kind == "clear"
     }
-    return defaults_enabled if override.model_fields_set <= cleared else True
+    non_enabling = cleared | {"idle"}
+    return defaults_enabled if override.model_fields_set <= non_enabling else True
 
 
 def _history_policy(num_history_runs: int | None, num_history_messages: int | None) -> HistoryPolicy:
@@ -92,23 +93,48 @@ def configured_entity(config: Config, name: str) -> AgentConfig | TeamConfig:
     raise ValueError(msg)
 
 
+def _clear_inherited_compaction_threshold(merged: dict[str, Any], authored: dict[str, Any]) -> None:
+    if authored.get("threshold_tokens") is not None:
+        merged.pop("threshold_percent", None)
+    if authored.get("threshold_percent") is not None:
+        merged.pop("threshold_tokens", None)
+
+
+def _merge_idle_compaction(
+    defaults_idle: IdleCompactionConfig | None,
+    override: CompactionOverrideConfig | None,
+) -> dict[str, Any] | None:
+    if override is None or "idle" not in override.model_fields_set:
+        return defaults_idle.model_dump() if defaults_idle is not None else None
+    if (idle := override.idle) is None:
+        return None
+
+    merged = defaults_idle.model_dump() if defaults_idle is not None else {}
+    authored = idle.model_dump(exclude_unset=True)
+    merged.update(authored)
+    _clear_inherited_compaction_threshold(merged, authored)
+    if "enabled" in idle.model_fields_set:
+        merged["enabled"] = idle.enabled is True
+    else:
+        merged["enabled"] = bool(authored) or (defaults_idle is not None and defaults_idle.enabled)
+    return merged
+
+
 def _compaction_config(
     defaults: CompactionConfig | None,
     override: CompactionOverrideConfig | None,
 ) -> CompactionConfig:
     """Return the effective text compaction config: the defaults with an agent's or team's authored override applied."""
-    merged = defaults.model_dump() if defaults is not None else {}
+    merged = defaults.model_dump(exclude={"idle"}) if defaults is not None else {}
+    merged["idle"] = _merge_idle_compaction(defaults.idle if defaults is not None else None, override)
     if override is not None:
-        authored = override.model_dump(exclude_unset=True)
+        authored = override.model_dump(exclude={"idle"}, exclude_unset=True)
         for field_name, value in authored.items():
             if value is None:
                 merged.pop(field_name, None)
             else:
                 merged[field_name] = value
-        if authored.get("threshold_tokens") is not None:
-            merged.pop("threshold_percent", None)
-        if authored.get("threshold_percent") is not None:
-            merged.pop("threshold_tokens", None)
+        _clear_inherited_compaction_threshold(merged, authored)
         merged["enabled"] = _compaction_enabled(override, defaults_enabled=defaults is not None and defaults.enabled)
     return CompactionConfig.model_validate(merged)
 
