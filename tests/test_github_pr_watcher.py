@@ -34,6 +34,7 @@ from mindroom.reactive_triggers.models import (
     GitHubPRCheckpoint,
     GitHubPRSourceSpec,
     ReactiveTriggerRecord,
+    TriggerEvent,
     TriggerTargetSpec,
 )
 from mindroom.reactive_triggers.service import ReactiveTriggerService
@@ -354,6 +355,7 @@ def _deliver_gh(
         runtime_paths=paths,
         now=now,
     )
+    assert isinstance(ev, TriggerEvent)
     nudged = False
 
     def _on_nudged() -> None:
@@ -491,6 +493,7 @@ async def test_webhook_nudge_end_to_end_concurrent_nudge_and_revocation(
     http = _patch_github(monkeypatch, fake)
 
     src_cfg = _gh_source(["org/owned", "org/other"])
+    src_cfg.allowed_events.append("ping")
     cfg, paths = _config(tmp_path, event_sources={"gh": src_cfg})
     store = ReactiveTriggerStore(paths)
     with tool_runtime_context(_tool_ctx(cfg, paths)):

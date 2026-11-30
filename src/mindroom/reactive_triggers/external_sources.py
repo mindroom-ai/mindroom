@@ -7,7 +7,8 @@ import hmac
 import json
 import time
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import ValidationError
 
@@ -41,21 +42,27 @@ _MAX_GITHUB_DELIVERY_BYTES = 256
 _MAX_TITLE_CHARS = 500
 _MAX_SUMMARY_CHARS = 2000
 
+EventSourceIgnoredReason = Literal["repository_missing", "repository_not_allowed", "event_not_allowed"]
+
+
+@dataclass(frozen=True, slots=True)
+class IgnoredExternalEvent:
+    """Authenticated delivery outside the event source's scope."""
+
+    event_id: str
+    reason: EventSourceIgnoredReason
+
 
 class ExternalSourceAuthError(RuntimeError):
     """Raised when an external event source request fails authentication (HTTP 401)."""
 
 
 class ExternalSourceBadRequestError(RuntimeError):
-    """Raised when an external event source request is malformed or disallowed (HTTP 400 / 422)."""
+    """Raised when an external event source request is malformed (HTTP 400 / 422)."""
 
     def __init__(self, message: str, *, status_code: int = 400) -> None:
         super().__init__(message)
         self.status_code = status_code
-
-
-class ExternalSourceForbiddenError(RuntimeError):
-    """Raised when an authenticated external event violates a source access boundary (HTTP 403)."""
 
 
 class ExternalSourceReplayError(RuntimeError):
@@ -154,8 +161,8 @@ def verify_and_normalize_github_webhook(
     body: bytes,
     runtime_paths: RuntimePaths,
     now: float | None = None,
-) -> TriggerEvent:
-    """Verify a GitHub HMAC-SHA256 webhook and normalize it into a TriggerEvent."""
+) -> TriggerEvent | IgnoredExternalEvent:
+    """Verify a GitHub HMAC-SHA256 webhook and normalize it if in scope."""
     normalized_headers = {name.lower(): value for name, value in headers.items()}
 
     secret = get_secret_from_env(source.secret_env, runtime_paths=runtime_paths)
@@ -179,25 +186,12 @@ def verify_and_normalize_github_webhook(
     _verify_github_signature(normalized_headers, body=body, secret=secret)
 
     payload = _parse_json_object(body)
-    repo = _extract_allowed_github_repo(payload, source)
-    current_time = time.time() if now is None else now
-    actor = _optional_str(_mapping(payload.get("sender")).get("login"))
-
-    if gh_event == "ping":
-        return TriggerEvent(
-            source_type="external_event",
-            source_id=source_id,
-            kind="ping",
-            event_id=delivery_id,
-            timestamp=current_time,
-            actor=actor,
-            data={"repo": repo},
-        )
-
     if gh_event not in source.allowed_events:
-        msg = "GitHub event type is not allowed for this event source"
-        raise ExternalSourceBadRequestError(msg)
+        return IgnoredExternalEvent(event_id=delivery_id, reason="event_not_allowed")
 
+    repo = _extract_allowed_github_repo(payload, source, delivery_id=delivery_id)
+    if isinstance(repo, IgnoredExternalEvent):
+        return repo
     kind, data, title, summary = _normalize_github_payload(gh_event, repo, payload)
 
     return TriggerEvent(
@@ -205,8 +199,8 @@ def verify_and_normalize_github_webhook(
         source_id=source_id,
         kind=kind,
         event_id=delivery_id,
-        timestamp=current_time,
-        actor=actor,
+        timestamp=time.time() if now is None else now,
+        actor=_optional_str(_mapping(payload.get("sender")).get("login")),
         title=title,
         summary=summary,
         data=data,
@@ -223,8 +217,8 @@ def verify_and_normalize_ed25519_event(
     replay_store: DeliveryReplayStore,
     now: float | None = None,
     method: str = "POST",
-) -> TriggerEvent:
-    """Verify an Ed25519-signed event source request, enforce nonce replay, and normalize it."""
+) -> TriggerEvent | IgnoredExternalEvent:
+    """Verify an Ed25519-signed event, claim its nonce, and normalize it if in scope."""
     current_time = time.time() if now is None else now
 
     try:
@@ -269,15 +263,15 @@ def verify_and_normalize_ed25519_event(
         msg = "Invalid event source payload"
         raise ExternalSourceBadRequestError(msg, status_code=422)
 
+    event_id = payload.event_id or signature_headers.nonce
     if source.allowed_kinds and payload.kind not in source.allowed_kinds:
-        msg = "Event kind is not allowed for this event source"
-        raise ExternalSourceBadRequestError(msg, status_code=422)
+        return IgnoredExternalEvent(event_id=event_id, reason="event_not_allowed")
 
     return TriggerEvent(
         source_type="external_event",
         source_id=source_id,
         kind=payload.kind,
-        event_id=payload.event_id or signature_headers.nonce,
+        event_id=event_id,
         timestamp=current_time,
         title=payload.title,
         text=payload.message,
@@ -293,8 +287,8 @@ def verify_and_normalize_hmac_webhook(
     body: bytes,
     runtime_paths: RuntimePaths,
     now: float | None = None,
-) -> TriggerEvent:
-    """Verify a generic HMAC-SHA256 webhook and normalize it into a TriggerEvent."""
+) -> TriggerEvent | IgnoredExternalEvent:
+    """Verify a generic HMAC-SHA256 webhook and normalize it if in scope."""
     normalized_headers = {name.lower(): value for name, value in headers.items()}
 
     secret = get_secret_from_env(source.secret_env, runtime_paths=runtime_paths)
@@ -324,14 +318,12 @@ def verify_and_normalize_hmac_webhook(
             raise ExternalSourceBadRequestError(msg)
         resolved_kind = raw_kind.strip()
 
-    if source.allowed_kinds and resolved_kind not in source.allowed_kinds:
-        msg = "Event kind is not allowed for this event source"
-        raise ExternalSourceBadRequestError(msg)
-
     event_id = _resolve_hmac_event_id(normalized_headers, source=source, payload=payload, body=body)
     if len(event_id.encode("utf-8")) > _MAX_GITHUB_DELIVERY_BYTES:
         msg = "Event ID exceeds maximum length"
         raise ExternalSourceBadRequestError(msg)
+    if source.allowed_kinds and resolved_kind not in source.allowed_kinds:
+        return IgnoredExternalEvent(event_id=event_id, reason="event_not_allowed")
 
     return TriggerEvent(
         source_type="external_event",
@@ -359,8 +351,6 @@ def fan_out_external_event(
     on_github_pr_nudged: Callable[[], None] | None = None,
 ) -> int:
     """Enqueue deduplicated firings for all matching, authorized, unexpired rules subscribed to source_id."""
-    if isinstance(source, GitHubEventSourceConfig) and event.kind == "ping" and "ping" not in source.allowed_events:
-        return 0
     current_time = time.time() if now is None else now
     matched_count = 0
     for rule in store.list_active_external_rules(source_id, current_time, registered=False):
@@ -450,11 +440,21 @@ def _parse_json_object(body: bytes, *, source_label: str = "GitHub webhook") -> 
     return parsed
 
 
-def _extract_allowed_github_repo(payload: Mapping[str, Any], source: GitHubEventSourceConfig) -> str:
-    repository = _mapping(payload.get("repository"))
+def _extract_allowed_github_repo(
+    payload: Mapping[str, Any],
+    source: GitHubEventSourceConfig,
+    *,
+    delivery_id: str,
+) -> str | IgnoredExternalEvent:
+    repository = payload.get("repository")
+    if repository is None:
+        return IgnoredExternalEvent(event_id=delivery_id, reason="repository_missing")
+    if not isinstance(repository, Mapping):
+        msg = "Invalid repository in GitHub webhook payload"
+        raise ExternalSourceBadRequestError(msg)
     repo = _optional_str(repository.get("full_name"))
     if repo is None:
-        msg = "Missing repository.full_name in GitHub webhook payload"
+        msg = "Missing or invalid repository.full_name in GitHub webhook payload"
         raise ExternalSourceBadRequestError(msg)
     repo_lower = repo.lower()
     canonical_repo = next(
@@ -462,8 +462,7 @@ def _extract_allowed_github_repo(payload: Mapping[str, Any], source: GitHubEvent
         None,
     )
     if canonical_repo is None:
-        msg = "Repository is not allowed for this event source"
-        raise ExternalSourceForbiddenError(msg)
+        return IgnoredExternalEvent(event_id=delivery_id, reason="repository_not_allowed")
     return canonical_repo
 
 

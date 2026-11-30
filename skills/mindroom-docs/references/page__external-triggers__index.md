@@ -463,15 +463,18 @@ Senders use the same `MINDROOM-TRIGGER-V1` signature format and JSON payload sha
 
 | Status | Cause |
 | --- | --- |
-| `202` | Event verified, normalized, and fanned out (`matched_rules` may be `0` if no rule matched or all matching rules already saw `event_id`). |
-| `400` | Malformed JSON, missing required webhook headers/fields, disallowed `kind` on `hmac`, or oversized `event_id`. |
+| `202` | In-scope event processed (`matched_rules` may be `0` if no rule matched or all matching rules already saw `event_id`), or authenticated out-of-scope delivery acknowledged with `matched_rules: 0` and `ignored` set to `event_not_allowed`, `repository_missing`, or `repository_not_allowed`. |
+| `400` | Malformed webhook JSON, missing or malformed required headers or fields, or oversized `event_id`. |
 | `401` | Invalid GitHub/`hmac` HMAC-SHA256 signature or invalid/expired Ed25519 signature. |
-| `403` | GitHub event type or repository is not in `allowed_events` / `allowed_repos`. |
 | `404` | Unknown `source_id`, or `triggers.enabled` / `reactive_enabled` is `false`. |
 | `409` | Reused Ed25519 signature nonce. |
 | `413` | Request body exceeds the source's `max_body_bytes`. |
-| `422` | Invalid Ed25519 JSON payload or `kind` not in `allowed_kinds`. |
+| `422` | Invalid Ed25519 payload, including a missing or empty `message`. |
 | `503` | Webhook secret env var missing/empty, configuration unavailable, or replay/reactive trigger store unavailable. |
+
+MindRoom ignores authenticated deliveries outside `allowed_events`, `allowed_repos`, or `allowed_kinds` and GitHub deliveries without a `repository` (such as organization-level events), firing no rules and skipping GitHub event-specific validation.
+Ignored Ed25519 deliveries still consume their nonce, so replays return `409`.
+The `202` acknowledgment avoids failed-delivery alerts on senders such as GitHub organization webhooks, while authentication, replay, size, header, JSON, and applicable payload validation errors (including a malformed `repository` on an allowlisted event) still fail.
 
 ## Signed Trigger Setup Flow
 
@@ -552,7 +555,9 @@ Triggers never create rooms or make agents join rooms.
 Use `triggers_write(action="watch_pr", repo="owner/repo", number=..., events=..., ...)` for native GitHub PR/CI watching on one open pull request (`events` defaults to `["activity", "ci", "merge", "close"]`, `include_bots=False` to ignore bot activity by default, `reopen_on_fire=True`, `auto_disable_on_close=True`, and `expires_in_hours=720`).
 
 - **Delivery modes (`delivery_mode`):**
-  - **`"webhook"`:** Selected automatically at creation when an authorized shared `github` webhook event source covers `repo` **and** its `allowed_events` covers every requested category (`"pull_request"` always; `"issue_comment"`, `"pull_request_review"`, and `"pull_request_review_comment"` when `"activity"` is watched; at least one of `"check_run"` or `"check_suite"` when `"ci"` is watched). Webhook-backed watches do zero idle polling (`next_poll_at=None`) and wake the ETag REST poller immediately whenever a signed webhook arrives for `repo`. Later revocation fails closed without falling back to periodic polling.
+  - **`"webhook"`:** Selected automatically at creation when an authorized shared `github` webhook event source covers `repo` **and** its `allowed_events` covers every requested category (`"pull_request"` always; `"issue_comment"`, `"pull_request_review"`, and `"pull_request_review_comment"` when `"activity"` is watched; at least one of `"check_run"` or `"check_suite"` when `"ci"` is watched).
+    Webhook-backed watches do zero idle polling (`next_poll_at=None`) and wake the ETag REST poller when an in-scope webhook other than `ping` arrives for `repo`.
+    Later revocation fails closed without falling back to periodic polling.
   - **`"poll"`:** Selected at creation when no covering webhook source exists and `triggers.github_pr_polling_enabled` is `true` (interval clamped to `min_github_pr_poll_interval_seconds..86400`, default `300s`).
 - **CI scope (`"ci"`):** Tracks GitHub Check Runs (fail-fast on failed runs and one all-green notification when every Check Run passes); legacy GitHub Commit Statuses are not tracked.
 - **Auth modes (`auth_mode`):** Uses the watch owner's connected GitHub credentials (`"app"` or `"token"`), falling back to `"anonymous"` only when no owner credentials exist. Unreadable owner credential stores fail closed and never downgrade to anonymous requests.

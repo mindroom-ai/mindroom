@@ -31,11 +31,11 @@ from mindroom.reactive_triggers import (
     ExternalEventSourceSpec,
     ExternalSourceAuthError,
     ExternalSourceBadRequestError,
-    ExternalSourceForbiddenError,
     ExternalSourceReplayError,
     ExternalSourceUnavailableError,
     GitHubPRCheckpoint,
     GitHubPRSourceSpec,
+    IgnoredExternalEvent,
     ReactiveTriggerRecord,
     ReactiveTriggerStore,
     TriggerEvent,
@@ -364,50 +364,6 @@ def test_github_webhook_header_and_signature_validation(tmp_path: Path) -> None:
                 runtime_paths=runtime_paths,
             )
 
-    # Missing repository.full_name
-    no_repo_body = json.dumps({"action": "opened"}).encode("utf-8")
-    with pytest.raises(ExternalSourceBadRequestError, match="repository"):
-        verify_and_normalize_github_webhook(
-            source_id="github",
-            source=source,
-            headers={
-                "X-GitHub-Delivery": "deliv-1",
-                "X-GitHub-Event": "push",
-                "X-Hub-Signature-256": _github_signature(no_repo_body),
-            },
-            body=no_repo_body,
-            runtime_paths=runtime_paths,
-        )
-
-    # Disallowed repository -> 403 Forbidden error
-    other_repo_body = json.dumps({"repository": {"full_name": "other-org/secret"}}).encode("utf-8")
-    with pytest.raises(ExternalSourceForbiddenError, match="Repository"):
-        verify_and_normalize_github_webhook(
-            source_id="github",
-            source=source,
-            headers={
-                "X-GitHub-Delivery": "deliv-1",
-                "X-GitHub-Event": "push",
-                "X-Hub-Signature-256": _github_signature(other_repo_body),
-            },
-            body=other_repo_body,
-            runtime_paths=runtime_paths,
-        )
-
-    # Disallowed event type -> BadRequest
-    with pytest.raises(ExternalSourceBadRequestError, match="event type"):
-        verify_and_normalize_github_webhook(
-            source_id="github",
-            source=source,
-            headers={
-                "X-GitHub-Delivery": "deliv-1",
-                "X-GitHub-Event": "star",
-                "X-Hub-Signature-256": sig,
-            },
-            body=body,
-            runtime_paths=runtime_paths,
-        )
-
 
 def test_github_webhook_normalizes_pull_request_merged_and_closed(tmp_path: Path) -> None:
     """PR merged vs closed-unmerged normalize distinctly and isolate title/body from structured data."""
@@ -446,6 +402,7 @@ def test_github_webhook_normalizes_pull_request_merged_and_closed(tmp_path: Path
         now=1700000000.0,
     )
 
+    assert isinstance(event, TriggerEvent)
     assert event.source_type == "external_event"
     assert event.source_id == "github"
     assert event.kind == "pull_request.merged"
@@ -498,6 +455,7 @@ def test_github_webhook_normalizes_pull_request_merged_and_closed(tmp_path: Path
         runtime_paths=runtime_paths,
         now=1700000010.0,
     )
+    assert isinstance(closed_event, TriggerEvent)
     assert closed_event.kind == "pull_request.closed"
     assert closed_event.data["merged"] is False
     assert closed_event.data["sha"] == "headsha456"
@@ -520,7 +478,7 @@ def test_github_webhook_normalizes_other_event_types(tmp_path: Path) -> None:
 
     def _run(gh_event: str, payload: dict[str, object], delivery_id: str) -> TriggerEvent:
         body = json.dumps(payload).encode("utf-8")
-        return verify_and_normalize_github_webhook(
+        event = verify_and_normalize_github_webhook(
             source_id="github",
             source=source,
             headers={
@@ -532,6 +490,8 @@ def test_github_webhook_normalizes_other_event_types(tmp_path: Path) -> None:
             runtime_paths=runtime_paths,
             now=1700000100.0,
         )
+        assert isinstance(event, TriggerEvent)
+        return event
 
     review_ev = _run(
         "pull_request_review",
@@ -719,6 +679,7 @@ def test_ed25519_event_verification_replay_and_kind_allowlist(tmp_path: Path) ->
         replay_store=replay_store,
         now=now,
     )
+    assert isinstance(event, TriggerEvent)
     assert event.source_type == "external_event"
     assert event.source_id == "ci"
     assert event.kind == "deploy.finished"
@@ -761,7 +722,7 @@ def test_ed25519_event_verification_replay_and_kind_allowlist(tmp_path: Path) ->
             now=now,
         )
 
-    # Disallowed kind raises ExternalSourceBadRequestError
+    # Disallowed kind returns a typed ignored outcome
     disallowed_body = json.dumps(
         {"kind": "deploy.started", "message": "Started", "event_id": "evt-99"},
     ).encode("utf-8")
@@ -774,16 +735,16 @@ def test_ed25519_event_verification_replay_and_kind_allowlist(tmp_path: Path) ->
         nonce="nonce-3",
         private_key=private_key,
     )
-    with pytest.raises(ExternalSourceBadRequestError, match="allowed"):
-        verify_and_normalize_ed25519_event(
-            source_id="ci",
-            source=source,
-            path=path,
-            headers=disallowed_headers,
-            body=disallowed_body,
-            replay_store=replay_store,
-            now=now,
-        )
+    ignored = verify_and_normalize_ed25519_event(
+        source_id="ci",
+        source=source,
+        path=path,
+        headers=disallowed_headers,
+        body=disallowed_body,
+        replay_store=replay_store,
+        now=now,
+    )
+    assert ignored == IgnoredExternalEvent(event_id="evt-99", reason="event_not_allowed")
 
 
 @pytest.mark.parametrize(
@@ -910,6 +871,7 @@ def test_fan_out_external_event_enforces_subscribers_expiry_matching_and_dedupe(
         now=2000.0,
     )
 
+    assert isinstance(event, TriggerEvent)
     matched = fan_out_external_event(
         source_id="github",
         source=source,
@@ -983,6 +945,28 @@ def _setup_event_source_api(
     return runtime_paths, config
 
 
+def _github_headers(gh_event: str, body: bytes, delivery_id: str) -> dict[str, str]:
+    return {
+        "X-GitHub-Event": gh_event,
+        "X-GitHub-Delivery": delivery_id,
+        "X-Hub-Signature-256": _github_signature(body),
+    }
+
+
+def _seed_github_pr_watch(store: ReactiveTriggerStore, repo: str, *, number: int = 7) -> None:
+    store.create_trigger(
+        ReactiveTriggerRecord(
+            trigger_id=f"gh_pr_watch_{number}",
+            owner_user_id=_ALICE,
+            source=GitHubPRSourceSpec(repo=repo, number=number, webhook_source_id="github"),
+            target=TriggerTargetSpec(agent="dev", room_id=_ROOM, prompt="Watch PR"),
+            created_at=1000.0,
+            updated_at=1000.0,
+        ),
+        initial_github_pr_checkpoint=GitHubPRCheckpoint(seeded=True, updated_at=1000.0),
+    )
+
+
 def test_event_sources_endpoint_github_fan_out_dedupe_and_wake_callback(tmp_path: Path) -> None:
     """POST /api/event-sources/github verifies HMAC, enqueues matching rules, wakes loop, and dedupes."""
     woke: list[bool] = []
@@ -1028,16 +1012,13 @@ def test_event_sources_endpoint_github_fan_out_dedupe_and_wake_callback(tmp_path
             "pull_request": {"number": 42, "merged": True, "title": "Ready"},
         },
     ).encode("utf-8")
-    headers = {
-        "X-GitHub-Delivery": "delivery-http-42",
-        "X-GitHub-Event": "pull_request",
-        "X-Hub-Signature-256": _github_signature(body),
-    }
+    path = "/api/event-sources/github"
+    headers = _github_headers("pull_request", body, "delivery-http-42")
 
     try:
         with TestClient(api_main.app) as client:
             # First delivery -> 202 with matched_rules=1 and wake callback fired
-            resp = client.post("/api/event-sources/github", content=body, headers=headers)
+            resp = client.post(path, content=body, headers=headers)
             assert resp.status_code == 202
             assert resp.json() == {
                 "accepted": True,
@@ -1049,42 +1030,28 @@ def test_event_sources_endpoint_github_fan_out_dedupe_and_wake_callback(tmp_path
             assert [f.trigger_id for f in store.list_due_firings()] == ["gh_pr_42"]
 
             # Duplicate delivery -> 202 with matched_rules=0 and no wake callback
-            dup = client.post("/api/event-sources/github", content=body, headers=headers)
+            dup = client.post(path, content=body, headers=headers)
             assert dup.status_code == 202
             assert dup.json()["matched_rules"] == 0
             assert len(woke) == 1
 
-            # Wrong signature -> 401
+            # A disallowed event with a wrong signature still fails authentication.
             bad_sig = client.post(
-                "/api/event-sources/github",
+                path,
                 content=body,
-                headers={**headers, "X-Hub-Signature-256": "sha256=deadbeef"},
+                headers={**headers, "X-GitHub-Event": "star", "X-Hub-Signature-256": "sha256=deadbeef"},
             )
             assert bad_sig.status_code == 401
 
             # Nudging a webhook-backed github_pr watch wakes the reactive loop without inflating matched_rules.
-            store.create_trigger(
-                ReactiveTriggerRecord(
-                    trigger_id="gh_pr_watch_7",
-                    owner_user_id="@alice:example.org",
-                    source=GitHubPRSourceSpec(repo="mindroom-ai/mindroom", number=7, webhook_source_id="github"),
-                    target=TriggerTargetSpec(agent="dev", room_id="!room:example.org", prompt="Watch PR"),
-                    created_at=1000.0,
-                    updated_at=1000.0,
-                ),
-                initial_github_pr_checkpoint=GitHubPRCheckpoint(seeded=True, updated_at=1000.0),
-            )
+            _seed_github_pr_watch(store, "mindroom-ai/mindroom")
             ic_body = json.dumps(
                 {"action": "created", "repository": {"full_name": "mindroom-ai/mindroom"}},
             ).encode("utf-8")
             ic_resp = client.post(
-                "/api/event-sources/github",
+                path,
                 content=ic_body,
-                headers={
-                    "X-GitHub-Delivery": "delivery-http-pr-nudge",
-                    "X-GitHub-Event": "issue_comment",
-                    "X-Hub-Signature-256": _github_signature(ic_body),
-                },
+                headers=_github_headers("issue_comment", ic_body, "delivery-http-pr-nudge"),
             )
             assert ic_resp.status_code == 202
             assert ic_resp.json()["matched_rules"] == 0
@@ -1093,7 +1060,7 @@ def test_event_sources_endpoint_github_fan_out_dedupe_and_wake_callback(tmp_path
 
             # Non-ASCII signature -> 401 (never 500 from hmac.compare_digest TypeError)
             non_ascii_sig = client.post(
-                "/api/event-sources/github",
+                path,
                 content=body,
                 headers=[
                     (b"x-github-delivery", b"delivery-http-42"),
@@ -1105,37 +1072,22 @@ def test_event_sources_endpoint_github_fan_out_dedupe_and_wake_callback(tmp_path
 
             # Missing X-GitHub-Delivery -> 400
             no_deliv = client.post(
-                "/api/event-sources/github",
+                path,
                 content=body,
                 headers={
-                    "X-GitHub-Event": "pull_request",
+                    "X-GitHub-Event": "star",
                     "X-Hub-Signature-256": _github_signature(body),
                 },
             )
             assert no_deliv.status_code == 400
 
-            # Disallowed repo -> 403
-            other_repo_body = json.dumps(
-                {
-                    "action": "closed",
-                    "repository": {"full_name": "evil/repo"},
-                    "pull_request": {"number": 42, "merged": True},
-                },
-            ).encode("utf-8")
-            forbidden = client.post(
-                "/api/event-sources/github",
-                content=other_repo_body,
-                headers={
-                    "X-GitHub-Delivery": "delivery-evil",
-                    "X-GitHub-Event": "pull_request",
-                    "X-Hub-Signature-256": _github_signature(other_repo_body),
-                },
-            )
-            assert forbidden.status_code == 403
+            invalid_json = b"not json"
+            invalid = client.post(path, content=invalid_json, headers=_github_headers("star", invalid_json, "bad-json"))
+            assert invalid.status_code == 400
 
             # Oversized body -> 413
             oversized = b"x" * 5000
-            too_large = client.post("/api/event-sources/github", content=oversized, headers=headers)
+            too_large = client.post(path, content=oversized, headers=_github_headers("star", oversized, "oversized"))
             assert too_large.status_code == 413
 
             # Unknown source -> 404
@@ -1173,6 +1125,7 @@ def test_event_sources_endpoint_ed25519_fan_out_and_replay(tmp_path: Path) -> No
             match={"branch": "main"},
         ),
     )
+    store.create_trigger(_make_external_rule(trigger_id="stale-ci-rule", source_id="ci", kind="build.passed"))
 
     body = json.dumps(
         {
@@ -1182,19 +1135,45 @@ def test_event_sources_endpoint_ed25519_fan_out_and_replay(tmp_path: Path) -> No
             "data": {"branch": "main"},
         },
     ).encode("utf-8")
-    headers = sign_trigger_request(
-        method="POST",
-        path="/api/event-sources/ci",
-        body=body,
-        key_id="ci-main",
-        timestamp=str(int(time.time())),
-        nonce="ci-nonce-55",
-        private_key=private_key,
-    )
+    path = "/api/event-sources/ci"
+
+    def _sign(content: bytes, nonce: str) -> dict[str, str]:
+        return sign_trigger_request(
+            method="POST",
+            path=path,
+            body=content,
+            key_id="ci-main",
+            timestamp=str(int(time.time())),
+            nonce=nonce,
+            private_key=private_key,
+        )
 
     try:
         with TestClient(api_main.app) as client:
-            resp = client.post("/api/event-sources/ci", content=body, headers=headers)
+            for nonce, fields in (("ignored-nonce-1", {"event_id": "ignored-id"}), ("ignored-nonce-2", {})):
+                ignored_body = json.dumps({"kind": "build.passed", "message": "ok", **fields}).encode()
+                signed = _sign(ignored_body, nonce)
+                ignored = client.post(path, content=ignored_body, headers=signed)
+                assert ignored.status_code == 202
+                assert ignored.json() == {
+                    "accepted": True,
+                    "source_id": "ci",
+                    "event_id": fields.get("event_id", nonce),
+                    "matched_rules": 0,
+                    "ignored": "event_not_allowed",
+                }
+                assert client.post(path, content=ignored_body, headers=signed).status_code == 409
+            assert store.list_due_firings() == []
+            assert woke == []
+
+            headers = _sign(body, "ci-nonce-55")
+            bad_sig = client.post(path, content=b'{"kind":"build.passed","message":"ok"}', headers=headers)
+            assert bad_sig.status_code == 401
+
+            for i, invalid in enumerate((b'{"kind":"trigger.heartbeat"}', b'{"kind":"build.passed","message":42}')):
+                assert client.post(path, content=invalid, headers=_sign(invalid, f"invalid-{i}")).status_code == 422
+
+            resp = client.post(path, content=body, headers=headers)
             assert resp.status_code == 202
             assert resp.json() == {
                 "accepted": True,
@@ -1206,22 +1185,8 @@ def test_event_sources_endpoint_ed25519_fan_out_and_replay(tmp_path: Path) -> No
             assert [f.trigger_id for f in store.list_due_firings()] == ["ci_build_failed"]
 
             # Replayed nonce -> 409 Conflict
-            replay = client.post("/api/event-sources/ci", content=body, headers=headers)
+            replay = client.post(path, content=body, headers=headers)
             assert replay.status_code == 409
-
-            # Disallowed kind -> 422
-            bad_kind_body = json.dumps({"kind": "build.passed", "message": "ok"}).encode("utf-8")
-            bad_kind_headers = sign_trigger_request(
-                method="POST",
-                path="/api/event-sources/ci",
-                body=bad_kind_body,
-                key_id="ci-main",
-                timestamp=str(int(time.time())),
-                nonce="ci-nonce-56",
-                private_key=private_key,
-            )
-            disallowed = client.post("/api/event-sources/ci", content=bad_kind_body, headers=bad_kind_headers)
-            assert disallowed.status_code == 422
     finally:
         api_main.unbind_external_trigger_runtime(api_main.app)
 
@@ -1380,7 +1345,7 @@ def test_event_sources_endpoint_sqlite_error_returns_503(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """SQLite OperationalError during event-source fan-out maps to HTTP 503 instead of 500."""
+    """A fan-out store error returns 503 but does not prevent acknowledging ignored deliveries."""
     _setup_event_source_api(
         tmp_path,
         event_sources={
@@ -1401,18 +1366,14 @@ def test_event_sources_endpoint_sqlite_error_returns_503(
     monkeypatch.setattr("mindroom.api.external_triggers.fan_out_external_event", _raise_sqlite_error)
 
     body = json.dumps({"repository": {"full_name": "mindroom-ai/mindroom"}}).encode("utf-8")
+    path = "/api/event-sources/github"
     try:
         with TestClient(api_main.app) as client:
-            resp = client.post(
-                "/api/event-sources/github",
-                content=body,
-                headers={
-                    "X-GitHub-Delivery": "d-sqlite-err",
-                    "X-GitHub-Event": "push",
-                    "X-Hub-Signature-256": _github_signature(body),
-                },
-            )
+            resp = client.post(path, content=body, headers=_github_headers("push", body, "d-sqlite-err"))
             assert resp.status_code == 503
+            ignored = client.post(path, content=body, headers=_github_headers("star", body, "d-ignored"))
+            assert ignored.status_code == 202
+            assert ignored.json()["ignored"] == "event_not_allowed"
     finally:
         api_main.unbind_external_trigger_runtime(api_main.app)
 
@@ -1466,6 +1427,7 @@ def test_github_webhook_canonicalizes_repo_casing_for_rule_matching(tmp_path: Pa
         now=1700000000.0,
     )
 
+    assert isinstance(event, TriggerEvent)
     assert event.data["repo"] == "mindroom-ai/mindroom"
 
     matched = fan_out_external_event(
@@ -1541,110 +1503,128 @@ def test_ed25519_event_source_replay_store_isolated_from_direct_trigger_writes(t
         assert replayed.status_code == 409
 
 
-def test_github_webhook_ping_returns_202_after_signature_and_repo_checks(tmp_path: Path) -> None:
-    """X-GitHub-Event: ping passes cleanly with 202 and matched_rules=0 after HMAC + allowed_repos verification."""
-    secret = _GH_SECRET
-    _setup_event_source_api(
+@pytest.mark.parametrize(
+    ("gh_event", "payload", "allow_ping", "ignored"),
+    [
+        pytest.param(
+            "star",
+            {"repository": {"full_name": "other-org/repo"}},
+            False,
+            "event_not_allowed",
+            id="star",
+        ),
+        pytest.param(
+            "ping",
+            {"repository": {"full_name": "mindroom-ai/mindroom"}},
+            False,
+            "event_not_allowed",
+            id="repo-ping",
+        ),
+        pytest.param("ping", {"organization": {"login": "mindroom-ai"}}, False, "event_not_allowed", id="org-ping"),
+        pytest.param("pull_request", {}, False, "repository_missing", id="absent-repository"),
+        pytest.param("pull_request", {"repository": None}, False, "repository_missing", id="null-repository"),
+        pytest.param(
+            "pull_request",
+            {"repository": {"full_name": "other-org/repo"}},
+            False,
+            "repository_not_allowed",
+            id="other-repo",
+        ),
+        pytest.param("ping", {"repository": {"full_name": "mindroom-ai/mindroom"}}, True, None, id="allowed-repo-ping"),
+        pytest.param(
+            "ping",
+            {"organization": {"login": "mindroom-ai"}},
+            True,
+            "repository_missing",
+            id="allowed-org-ping",
+        ),
+    ],
+)
+def test_github_event_source_scope_and_ping(
+    tmp_path: Path,
+    gh_event: str,
+    payload: dict[str, object],
+    ignored: str | None,
+    *,
+    allow_ping: bool,
+) -> None:
+    """Only in-scope deliveries fan out, and even allowlisted pings do not nudge watches."""
+    woke: list[bool] = []
+    source = _github_source()
+    if allow_ping:
+        source.allowed_events.append("ping")
+    runtime_paths, _ = _setup_event_source_api(
         tmp_path,
-        event_sources={
-            "gh": {
-                "kind": "github",
-                "secret_env": "GH_PING_SECRET",
-                "allowed_repos": ["mindroom-ai/mindroom"],
-                "allowed_events": ["pull_request"],
-                "subscribers": [_ALICE],
-            },
-        },
-        env={"GH_PING_SECRET": secret},
+        event_sources={"github": source.model_dump()},
+        env={_GH_SECRET_ENV: _GH_SECRET},
+        on_reactive_event=lambda: woke.append(True),
     )
-
-    payload = json.dumps({"zen": "Design for failure.", "repository": {"full_name": "mindroom-ai/mindroom"}}).encode()
-    headers = {
-        "X-GitHub-Event": "ping",
-        "X-GitHub-Delivery": "deliv-ping-1",
-        "X-Hub-Signature-256": _github_signature(payload, secret),
-        "Content-Type": "application/json",
-    }
-    with TestClient(api_main.app) as client:
-        resp = client.post("/api/event-sources/gh", content=payload, headers=headers)
-        assert resp.status_code == 202
-        assert resp.json() == {
+    store = ReactiveTriggerStore(runtime_paths)
+    # Existing rules can outlive a config change that removes their event or repo from the allowlist.
+    store.create_trigger(_make_external_rule(trigger_id="existing-rule", kind=gh_event))
+    _seed_github_pr_watch(store, "mindroom-ai/mindroom")
+    _seed_github_pr_watch(store, "other-org/repo", number=8)
+    body = json.dumps(payload).encode()
+    try:
+        with TestClient(api_main.app) as client:
+            response = client.post(
+                "/api/event-sources/github",
+                content=body,
+                headers=_github_headers(gh_event, body, "scope-check"),
+            )
+        assert response.status_code == 202
+        expected: dict[str, str | int | bool] = {
             "accepted": True,
-            "source_id": "gh",
-            "event_id": "deliv-ping-1",
-            "matched_rules": 0,
+            "source_id": "github",
+            "event_id": "scope-check",
+            "matched_rules": int(ignored is None),
         }
-
-        # Ping with bad signature still returns 401
-        bad_sig_resp = client.post(
-            "/api/event-sources/gh",
-            content=payload,
-            headers={**headers, "X-Hub-Signature-256": "sha256=deadbeef"},
-        )
-        assert bad_sig_resp.status_code == 401
-
-        # Ping with disallowed repo still returns 403
-        bad_repo_payload = json.dumps({"zen": "nope", "repository": {"full_name": "evil/repo"}}).encode()
-        bad_repo_resp = client.post(
-            "/api/event-sources/gh",
-            content=bad_repo_payload,
-            headers={
-                "X-GitHub-Event": "ping",
-                "X-GitHub-Delivery": "deliv-ping-2",
-                "X-Hub-Signature-256": _github_signature(bad_repo_payload, secret),
-                "Content-Type": "application/json",
-            },
-        )
-        assert bad_repo_resp.status_code == 403
+        if ignored is not None:
+            expected["ignored"] = ignored
+        assert response.json() == expected
+        assert [f.trigger_id for f in store.list_due_firings()] == (["existing-rule"] if ignored is None else [])
+        assert store.list_due_github_pr_triggers() == []
+        assert woke == ([True] if ignored is None else [])
+    finally:
+        api_main.unbind_external_trigger_runtime(api_main.app)
 
 
 @pytest.mark.parametrize(
-    ("gh_event", "missing_key", "bad_value"),
+    ("gh_event", "fields", "error"),
     [
-        ("pull_request", "pull_request", None),
-        ("pull_request", "pull_request", "not-a-dict"),
-        ("pull_request_review", "review", None),
-        ("issues", "issue", ["list"]),
-        ("release", "release", None),
-        ("check_suite", "check_suite", 123),
+        ("pull_request", {}, "'pull_request' object"),
+        ("pull_request", {"pull_request": "not-a-dict"}, "'pull_request' object"),
+        ("pull_request_review", {}, "'review' object"),
+        ("issues", {"issue": ["list"]}, "'issue' object"),
+        ("release", {}, "'release' object"),
+        ("check_suite", {"check_suite": 123}, "'check_suite' object"),
+        ("pull_request", {"repository": "not-a-dict"}, "Invalid repository in"),
+        ("pull_request", {"repository": {}}, "Missing or invalid repository.full_name"),
+        ("pull_request", {"repository": {"full_name": "  "}}, "Missing or invalid repository.full_name"),
+        ("pull_request", {"repository": {"full_name": 42}}, "Missing or invalid repository.full_name"),
     ],
 )
-def test_github_typed_events_reject_missing_or_non_dict_object_key(
+def test_github_allowed_events_reject_malformed_payload_fields(
     tmp_path: Path,
     gh_event: str,
-    missing_key: str,
-    bad_value: object,
+    fields: dict[str, object],
+    error: str,
 ) -> None:
-    """Typed GitHub webhook events reject mismatched/spoofed payloads missing their expected dict key."""
-    secret = _GH_SECRET
+    """Allowlisted GitHub events require valid repository and event-specific objects."""
     _setup_event_source_api(
         tmp_path,
-        event_sources={
-            "gh": {
-                "kind": "github",
-                "secret_env": "GH_TYPED_SECRET",
-                "allowed_repos": ["mindroom-ai/mindroom"],
-                "subscribers": [_ALICE],
-            },
-        },
-        env={"GH_TYPED_SECRET": secret},
+        event_sources={"github": _github_source().model_dump()},
+        env={_GH_SECRET_ENV: _GH_SECRET},
     )
-    body_obj: dict[str, object] = {"repository": {"full_name": "mindroom-ai/mindroom"}, "action": "opened"}
-    if bad_value is not None:
-        body_obj[missing_key] = bad_value
-    payload = json.dumps(body_obj).encode("utf-8")
+    payload = json.dumps({"repository": {"full_name": "mindroom-ai/mindroom"}, **fields}).encode()
     with TestClient(api_main.app) as client:
         resp = client.post(
-            "/api/event-sources/gh",
+            "/api/event-sources/github",
             content=payload,
-            headers={
-                "X-GitHub-Event": gh_event,
-                "X-GitHub-Delivery": f"deliv-bad-{gh_event}",
-                "X-Hub-Signature-256": _github_signature(payload, secret),
-                "Content-Type": "application/json",
-            },
+            headers=_github_headers(gh_event, payload, "bad"),
         )
     assert resp.status_code == 400
+    assert error in resp.json()["detail"]
 
 
 def test_github_check_suite_preserves_id_and_url_for_subscription_matching(tmp_path: Path) -> None:
@@ -1780,6 +1760,7 @@ def test_verify_and_normalize_hmac_webhook_variants_and_errors(tmp_path: Path) -
         runtime_paths=paths,
         now=1234.0,
     )
+    assert isinstance(event, TriggerEvent)
     assert event.source_type == "external_event"
     assert event.source_id == "ops"
     assert event.kind == "deploy.done"
@@ -1792,8 +1773,8 @@ def test_verify_and_normalize_hmac_webhook_variants_and_errors(tmp_path: Path) -
     assert event.text == "Deploy finished"
     assert event.data["env"] == "prod"
 
-    # 400 on bad JSON, non-dict JSON, missing kind, disallowed kind, oversized event_id
-    for bad_body in (b"not-json", b"[1,2]", b"{}", json.dumps({"meta": {"event_type": "disallowed"}}).encode()):
+    # 400 on bad JSON, non-dict JSON, missing kind, or oversized event_id (even for disallowed kinds).
+    for bad_body in (b"not-json", b"[1,2]", b"{}"):
         with pytest.raises(ExternalSourceBadRequestError):
             verify_and_normalize_hmac_webhook(
                 source_id="ops",
@@ -1803,8 +1784,8 @@ def test_verify_and_normalize_hmac_webhook_variants_and_errors(tmp_path: Path) -
                 runtime_paths=paths,
             )
 
-    huge_id_body = json.dumps({"meta": {"event_type": "deploy.done"}, "event_id": "x" * 300}).encode()
-    with pytest.raises(ExternalSourceBadRequestError):
+    huge_id_body = json.dumps({"meta": {"event_type": "disallowed"}, "event_id": "x" * 300}).encode()
+    with pytest.raises(ExternalSourceBadRequestError, match="Event ID exceeds maximum length"):
         verify_and_normalize_hmac_webhook(
             source_id="ops",
             source=src,
@@ -1832,6 +1813,7 @@ def test_verify_and_normalize_hmac_webhook_variants_and_errors(tmp_path: Path) -
         body=no_id_body,
         runtime_paths=paths,
     )
+    assert isinstance(ev_fallback, TriggerEvent)
     assert ev_fallback.kind == "Issue"
     assert ev_fallback.event_id == f"sha256:{hashlib.sha256(no_id_body).hexdigest()[:32]}"
 
@@ -1861,6 +1843,7 @@ def test_verify_and_normalize_hmac_webhook_variants_and_errors(tmp_path: Path) -
 def test_hmac_event_source_api_fanout_dedupe_and_access_recheck(tmp_path: Path) -> None:
     """POST /api/event-sources/{source_id} verifies HMAC webhooks, fans out, deduplicates, and rechecks allowed_kinds."""
     secret = "api-hmac-secret"  # noqa: S105
+    woke: list[bool] = []
     runtime_paths, config = _setup_event_source_api(
         tmp_path,
         event_sources={
@@ -1875,6 +1858,7 @@ def test_hmac_event_source_api_fanout_dedupe_and_access_recheck(tmp_path: Path) 
             },
         },
         env={"ALERT_HMAC_SECRET": secret},
+        on_reactive_event=lambda: woke.append(True),
     )
     source_cfg = config.triggers.event_sources["alerts"]
     validate_subscription_against_source(source_cfg, kind="page.triggered", match={"service": "api"})
@@ -1891,21 +1875,48 @@ def test_hmac_event_source_api_fanout_dedupe_and_access_recheck(tmp_path: Path) 
             match={"service": "api"},
         ),
     )
+    store.create_trigger(_make_external_rule(trigger_id="stale-hmac-rule", source_id="alerts", kind="page.ignored"))
 
     payload = json.dumps({"alert": {"type": "page.triggered"}, "service": "api", "text": "5xx spike"}).encode()
     headers = {"X-Alert-Sig": _hmac_sig(payload, secret), "Content-Type": "application/json"}
-    with TestClient(api_main.app) as client:
-        bad_sig = client.post("/api/event-sources/alerts", content=payload, headers={"X-Alert-Sig": "sha256=bad"})
-        assert bad_sig.status_code == 401
+    path = "/api/event-sources/alerts"
+    ignored_body = b'{"alert":{"type":"page.ignored"},"id":42}'
+    huge_id = json.dumps({"alert": {"type": "page.ignored"}, "event_id": "x" * 300}).encode()
+    try:
+        with TestClient(api_main.app) as client:
+            bad_sig = client.post(path, content=ignored_body, headers={"X-Alert-Sig": "sha256=bad"})
+            assert bad_sig.status_code == 401
 
-        ok = client.post("/api/event-sources/alerts", content=payload, headers=headers)
-        assert ok.status_code == 202
-        assert ok.json()["matched_rules"] == 1
+            ignored = client.post(path, content=ignored_body, headers={"X-Alert-Sig": _hmac_sig(ignored_body, secret)})
+            assert ignored.status_code == 202
+            assert ignored.json() == {
+                "accepted": True,
+                "source_id": "alerts",
+                "event_id": "42",
+                "matched_rules": 0,
+                "ignored": "event_not_allowed",
+            }
+            assert store.list_due_firings() == []
+            assert woke == []
 
-        # Same body hashes to same sha256 dedupe_key -> deduplicated
-        dup = client.post("/api/event-sources/alerts", content=payload, headers=headers)
-        assert dup.status_code == 202
-        assert dup.json()["matched_rules"] == 0
+            for invalid in (b"not json", b"{}", huge_id):
+                assert (
+                    client.post(path, content=invalid, headers={"X-Alert-Sig": _hmac_sig(invalid, secret)}).status_code
+                    == 400
+                )
+
+            ok = client.post(path, content=payload, headers=headers)
+            assert ok.status_code == 202
+            assert ok.json()["matched_rules"] == 1
+            assert "ignored" not in ok.json()
+
+            # Same body hashes to same sha256 dedupe_key -> deduplicated
+            dup = client.post(path, content=payload, headers=headers)
+            assert dup.status_code == 202
+            assert dup.json()["matched_rules"] == 0
+            assert len(woke) == 1
+    finally:
+        api_main.unbind_external_trigger_runtime(api_main.app)
 
     due = store.list_due_firings()
     assert len(due) == 1
