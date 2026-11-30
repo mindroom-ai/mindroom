@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import os
 import re
 import sys
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
 
     from playwright.async_api import ConsoleMessage, Dialog, Page
 
+DEFAULT_SCREENSHOT_MAX_WIDTH = 1568
 DEFAULT_SNAPSHOT_LIMIT = 200
 DEFAULT_AI_SNAPSHOT_MAX_CHARS = 12_000
 DEFAULT_TIMEOUT_MS = 30_000
@@ -418,6 +420,42 @@ async def capture_snapshot(
     return {**payload, "snapshot": snapshot_text}
 
 
+def downscale_screenshot(
+    image_bytes: bytes,
+    *,
+    image_type: str,
+    max_width: int | None = DEFAULT_SCREENSHOT_MAX_WIDTH,
+    full_page: bool = False,
+) -> bytes:
+    """Downscale PNG/JPEG screenshot bytes to cap long edge (or width for full-page) at ``max_width``."""
+    if not image_bytes or max_width is None or max_width <= 0:
+        return image_bytes
+    from PIL import Image as PILImage  # noqa: PLC0415
+    from PIL import UnidentifiedImageError  # noqa: PLC0415
+
+    try:
+        with PILImage.open(io.BytesIO(image_bytes)) as img:
+            width, height = img.size
+            if full_page:
+                if width <= max_width:
+                    return image_bytes
+                target_size = (max_width, max(1, round(height * (max_width / width))))
+                resized = img.resize(target_size, PILImage.Resampling.LANCZOS)
+            else:
+                if max(width, height) <= max_width:
+                    return image_bytes
+                resized = img.copy()
+                resized.thumbnail((max_width, max_width), PILImage.Resampling.LANCZOS)
+            output = io.BytesIO()
+            if image_type == "jpeg":
+                resized.convert("RGB").save(output, format="JPEG", quality=85, optimize=True)
+            else:
+                resized.save(output, format="PNG", optimize=True)
+            return output.getvalue()
+    except (OSError, ValueError, UnidentifiedImageError):
+        return image_bytes
+
+
 async def capture_screenshot(
     tab: BrowserTabState,
     *,
@@ -425,6 +463,7 @@ async def capture_screenshot(
     ref: str | None = None,
     element: str | None = None,
     image_type: str | None = None,
+    max_width: int | None = DEFAULT_SCREENSHOT_MAX_WIDTH,
 ) -> tuple[bytes, str, str | None]:
     """Capture a viewport, full-page, or element screenshot from one bound tab."""
     resolved_type = "jpeg" if image_type == "jpeg" else "png"
@@ -433,6 +472,14 @@ async def capture_screenshot(
         image_bytes = await tab.page.screenshot(type=resolved_type, full_page=full_page)
     else:
         image_bytes = await tab.page.locator(selector).first.screenshot(type=resolved_type)
+    if max_width is not None:
+        image_bytes = await asyncio.to_thread(
+            downscale_screenshot,
+            image_bytes,
+            image_type=resolved_type,
+            max_width=max_width,
+            full_page=full_page,
+        )
     return image_bytes, resolved_type, selector
 
 
@@ -500,6 +547,7 @@ async def attach_staged_upload(
 
 __all__ = [
     "DEFAULT_AI_SNAPSHOT_MAX_CHARS",
+    "DEFAULT_SCREENSHOT_MAX_WIDTH",
     "DEFAULT_SNAPSHOT_LIMIT",
     "DEFAULT_TIMEOUT_MS",
     "MAX_CONSOLE_ENTRIES",
@@ -519,6 +567,7 @@ __all__ = [
     "clean_str",
     "collect_console",
     "copy_within_limit",
+    "downscale_screenshot",
     "friendly_playwright_browser_error_message",
     "give_chromium_a_short_tmpdir",
     "is_playwright_error",

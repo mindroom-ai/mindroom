@@ -18191,15 +18191,61 @@ visibility = [
 ]
 
 [[modules]]
+path = "mindroom.desktop.browser_settle"
+depends_on = []
+visibility = [
+    "mindroom.browser.page_act",
+    "mindroom.browser.page_act_schema",
+    "mindroom.browser.page_controller",
+]
+
+[[modules]]
+path = "mindroom.browser.page_forms"
+depends_on = []
+visibility = [
+    "mindroom.browser.page_act",
+]
+
+[[modules]]
 path = "mindroom.browser.page_snapshot"
 depends_on = []
+visibility = [
+    "mindroom.browser.page_act",
+    "mindroom.browser.page_act_schema",
+    "mindroom.browser.page_controller",
+]
+
+[[modules]]
+path = "mindroom.browser.page_act_schema"
+depends_on = [
+    "mindroom.browser.page_snapshot",
+    "mindroom.desktop.browser_settle",
+]
+visibility = [
+    "mindroom.browser.page_act",
+    "mindroom.browser.page_controller",
+]
+
+[[modules]]
+path = "mindroom.browser.page_act"
+depends_on = [
+    "mindroom.browser.page_act_schema",
+    "mindroom.browser.page_forms",
+    "mindroom.browser.page_snapshot",
+    "mindroom.desktop.browser_settle",
+]
 visibility = [
     "mindroom.browser.page_controller",
 ]
 
 [[modules]]
 path = "mindroom.browser.page_controller"
-depends_on = ["mindroom.browser.page_snapshot"]
+depends_on = [
+    "mindroom.browser.page_act",
+    "mindroom.browser.page_act_schema",
+    "mindroom.browser.page_snapshot",
+    "mindroom.desktop.browser_settle",
+]
 visibility = [
     "mindroom.custom_tools.browser",
     "mindroom.desktop.local_browser",

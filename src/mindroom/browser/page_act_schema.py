@@ -1,0 +1,306 @@
+"""Validation, option resolution, and stale-ref snapshot helpers for browser ``act``."""
+
+from __future__ import annotations
+
+import re
+from contextlib import suppress
+from typing import TYPE_CHECKING, Any, Literal
+
+from mindroom.browser.page_snapshot import (
+    BrowserTabState,
+    capture_snapshot,
+    clean_str,
+    is_playwright_error,
+    resolve_selector,
+    within_seconds,
+)
+from mindroom.desktop.browser_settle import normalize_settle_ms
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+ACT_REQUEST_KINDS = (
+    "click",
+    "type",
+    "press",
+    "hover",
+    "drag",
+    "select",
+    "fill",
+    "resize",
+    "wait",
+    "evaluate",
+    "batch",
+    "close",
+)
+BATCH_STEP_KINDS = ("click", "fill", "type", "press", "select", "wait", "hover")
+MAX_BATCH_STEPS = 10
+_SNAPSHOT_REF_RE = re.compile(r"^e[1-9]\d*$")
+_STALE_REF_SNAPSHOT_TIMEOUT_SECONDS = 3.0
+_STALE_REF_ERROR_MARKERS = (
+    "not attached",
+    "detached",
+    "waiting for locator",
+    "waiting for selector",
+    "resolved to 0 elements",
+    "no element matches selector",
+    "no node found for selector",
+    "failed to find element matching selector",
+    "element is not attached",
+)
+
+
+class BrowserRefError(ValueError):
+    """Ref-based browser action failed on a stale/missing element; carries a fresh snapshot when available."""
+
+    def __init__(self, reason: str, *, snapshot_obs: dict[str, Any] | None = None) -> None:
+        self.reason = reason
+        self.snapshot_obs = snapshot_obs
+        self.snapshot: str | None = (
+            str(snapshot_obs["snapshot"]) if snapshot_obs and "snapshot" in snapshot_obs else None
+        )
+        self.ref_count: int | None = (
+            int(snapshot_obs["refCount"]) if snapshot_obs and "refCount" in snapshot_obs else None
+        )
+        message = (
+            f"{reason}\n\nFresh page snapshot ({self.ref_count} refs):\n{self.snapshot}"
+            if self.snapshot is not None
+            else reason
+        )
+        super().__init__(message)
+
+
+def normalize_observation(value: object) -> Literal["none", "snapshot"]:
+    """Validate an optional post-action observation mode (``'none'`` or ``'snapshot'``)."""
+    if value is None:
+        return "none"
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned == "none":
+            return "none"
+        if cleaned == "snapshot":
+            return "snapshot"
+    msg = "observation must be 'none' or 'snapshot'."
+    raise ValueError(msg)
+
+
+def _extract_request_settle_ms(request: Mapping[str, Any]) -> int | None:
+    vals = [
+        normalize_settle_ms(request[key])
+        for key in ("settle_ms", "settleMs")
+        if key in request and request[key] is not None
+    ]
+    if len(vals) == 2 and vals[0] != vals[1]:
+        msg = "Conflicting settle_ms and settleMs values in act request."
+        raise ValueError(msg)
+    return vals[0] if vals else None
+
+
+def resolve_act_options(
+    request: Mapping[str, Any],
+    *,
+    observation: str | None,
+    settle_ms: int | None,
+) -> tuple[Literal["none", "snapshot"], int]:
+    """Resolve ``observation`` and ``settle_ms`` from outer params and ``request``, rejecting conflicts."""
+    req_obs = request.get("observation")
+    if (
+        observation is not None
+        and req_obs is not None
+        and normalize_observation(observation) != normalize_observation(req_obs)
+    ):
+        msg = "Conflicting observation values in act parameters and request."
+        raise ValueError(msg)
+    resolved_obs = normalize_observation(observation if observation is not None else req_obs)
+    req_settle = _extract_request_settle_ms(request)
+    if settle_ms is not None and req_settle is not None and normalize_settle_ms(settle_ms) != req_settle:
+        msg = "Conflicting settle_ms values in act parameters and request."
+        raise ValueError(msg)
+    return resolved_obs, normalize_settle_ms(settle_ms if settle_ms is not None else req_settle)
+
+
+def is_stale_ref_error(exc: BaseException) -> bool:
+    """Return whether ``exc`` is a Playwright stale, detached, or missing-element error."""
+    if not is_playwright_error(exc):
+        return False
+    lower = str(exc).lower()
+    return any(marker in lower for marker in _STALE_REF_ERROR_MARKERS)
+
+
+async def capture_observation_snapshot(
+    tab: BrowserTabState,
+    *,
+    max_chars: int | None = None,
+    timeout_seconds: float | None = None,
+) -> dict[str, Any] | None:
+    """Capture a compact post-action snapshot dict (``snapshot``, ``refCount``, ``url``, ``title``)."""
+    is_closed = getattr(tab.page, "is_closed", None)
+    if callable(is_closed) and is_closed():
+        return None
+    call = capture_snapshot(tab, max_chars=max_chars)
+    payload = await (within_seconds(timeout_seconds, call) if timeout_seconds is not None else call)
+    return {
+        "snapshot": str(payload.get("snapshot", "")),
+        "refCount": int(payload.get("count", 0)),
+        "url": str(payload.get("url", "")),
+        "title": str(payload.get("title", "")),
+    }
+
+
+async def best_effort_snapshot(tab: BrowserTabState, *, max_chars: int | None = None) -> dict[str, Any] | None:
+    """Capture a fresh snapshot with a short timeout, returning ``None`` if the page cannot respond."""
+    with suppress(Exception):
+        return await capture_observation_snapshot(
+            tab,
+            max_chars=max_chars,
+            timeout_seconds=_STALE_REF_SNAPSHOT_TIMEOUT_SECONDS,
+        )
+    return None
+
+
+def step_raw_refs(request: Mapping[str, Any]) -> list[str]:
+    """Return raw ref strings referenced by one non-batch ``act`` request."""
+    kind = clean_str(request.get("kind"))
+    if kind in {"click", "type", "hover", "select", "evaluate"}:
+        ref = clean_str(request.get("ref"))
+        return [ref] if ref is not None else []
+    if kind == "drag":
+        return [ref for key in ("startRef", "endRef") if (ref := clean_str(request.get(key))) is not None]
+    if kind == "fill" and isinstance(fields := request.get("fields"), list):
+        return [ref for item in fields if isinstance(item, dict) and (ref := clean_str(item.get("ref"))) is not None]
+    return []
+
+
+def first_missing_snapshot_ref(tab: BrowserTabState, request: Mapping[str, Any]) -> str | None:
+    """Return the first ``e<N>`` snapshot ref in ``request`` (or any batch step) absent from ``tab.refs``."""
+    if clean_str(request.get("kind")) == "batch" and isinstance(steps := request.get("steps"), list):
+        for step in steps:
+            if isinstance(step, dict) and (missing := first_missing_snapshot_ref(tab, step)) is not None:
+                return missing
+        return None
+    for ref in step_raw_refs(request):
+        if _SNAPSHOT_REF_RE.fullmatch(ref) and ref not in tab.refs:
+            return ref
+    return None
+
+
+def _validate_batch_steps(tab: BrowserTabState, request: Mapping[str, Any]) -> None:
+    steps = request.get("steps")
+    if not isinstance(steps, list) or not steps:
+        msg = "batch requires a non-empty request.steps list"
+        raise ValueError(msg)
+    if len(steps) > MAX_BATCH_STEPS:
+        msg = f"batch supports at most {MAX_BATCH_STEPS} steps"
+        raise ValueError(msg)
+    for index, step in enumerate(steps):
+        if not isinstance(step, dict):
+            msg = f"batch step {index} must be an object"
+            raise ValueError(msg)  # noqa: TRY004
+        step_kind = clean_str(step.get("kind"))
+        if step_kind not in BATCH_STEP_KINDS:
+            msg = f"batch step {index}: unsupported step kind {step_kind!r}; supported: {', '.join(BATCH_STEP_KINDS)}"
+            raise ValueError(msg)
+        if step.get("observation") is not None or step.get("targetId") is not None:
+            msg = f"batch step {index}: observation and targetId belong on the outer batch request"
+            raise ValueError(msg)
+        try:
+            validate_act_request(tab, step, allow_batch=False)
+        except ValueError as exc:
+            msg = f"batch step {index} ({step_kind}): {exc}"
+            raise ValueError(msg) from exc
+
+
+def _validate_fill_fields(tab: BrowserTabState, fields: object) -> None:
+    if not isinstance(fields, list) or not fields:
+        msg = "fill requires request.fields"
+        raise ValueError(msg)
+    has_valid = any(
+        isinstance(item, dict)
+        and resolve_selector(tab, clean_str(item.get("ref")) or clean_str(item.get("selector"))) is not None
+        for item in fields
+    )
+    if not has_valid:
+        msg = "fill requires at least one field with a valid ref or selector"
+        raise ValueError(msg)
+
+
+def _validate_resize(width: object, height: object) -> None:
+    if (
+        isinstance(width, bool)
+        or isinstance(height, bool)
+        or not isinstance(width, int)
+        or not isinstance(height, int)
+        or width <= 0
+        or height <= 0
+    ):
+        msg = "resize requires positive integer request.width and request.height"
+        raise ValueError(msg)
+
+
+def validate_act_request(  # noqa: C901, PLR0912
+    tab: BrowserTabState,
+    request: Mapping[str, Any],
+    *,
+    allow_batch: bool = True,
+) -> str:
+    """Validate an ``act`` request (including every ``batch`` step) before dispatching any mutation."""
+    if request.get("observation") is not None:
+        normalize_observation(request.get("observation"))
+    _extract_request_settle_ms(request)
+    kind = clean_str(request.get("kind"))
+    if kind is None:
+        msg = "request.kind required"
+        raise ValueError(msg)
+    if kind == "batch":
+        if not allow_batch:
+            msg = "Nested batch steps are not allowed."
+            raise ValueError(msg)
+        _validate_batch_steps(tab, request)
+    elif kind in {"click", "type", "hover"}:
+        if resolve_selector(tab, clean_str(request.get("ref"))) is None:
+            msg = f"{kind} requires request.ref"
+            raise ValueError(msg)
+    elif kind == "press":
+        if clean_str(request.get("key")) is None:
+            msg = "press requires request.key"
+            raise ValueError(msg)
+    elif kind == "drag":
+        if (
+            resolve_selector(tab, clean_str(request.get("startRef"))) is None
+            or resolve_selector(tab, clean_str(request.get("endRef"))) is None
+        ):
+            msg = "drag requires request.startRef and request.endRef"
+            raise ValueError(msg)
+    elif kind == "select":
+        values = request.get("values")
+        if resolve_selector(tab, clean_str(request.get("ref"))) is None or not isinstance(values, list) or not values:
+            msg = "select requires request.ref and request.values"
+            raise ValueError(msg)
+    elif kind == "fill":
+        _validate_fill_fields(tab, request.get("fields"))
+    elif kind == "resize":
+        _validate_resize(request.get("width"), request.get("height"))
+    elif kind == "evaluate":
+        if clean_str(request.get("fn")) is None:
+            msg = "evaluate requires request.fn"
+            raise ValueError(msg)
+    elif kind not in {"wait", "close"}:
+        msg = f"Unsupported act kind: {kind}"
+        raise ValueError(msg)
+    return kind
+
+
+__all__ = [
+    "ACT_REQUEST_KINDS",
+    "BATCH_STEP_KINDS",
+    "MAX_BATCH_STEPS",
+    "BrowserRefError",
+    "best_effort_snapshot",
+    "capture_observation_snapshot",
+    "first_missing_snapshot_ref",
+    "is_stale_ref_error",
+    "normalize_observation",
+    "resolve_act_options",
+    "step_raw_refs",
+    "validate_act_request",
+]
