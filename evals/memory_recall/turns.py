@@ -6,6 +6,7 @@ the first request carrying a given block in a given session.
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import re
@@ -95,24 +96,34 @@ def read_turns(path: Path) -> list[Turn]:
 
 
 def _records(log_paths: Sequence[Path], agents: Collection[str]) -> Iterator[dict[str, Any]]:
-    """Yield the logged requests of `agents`; `grep -F` drops other agents' lines first, as logs reach gigabytes a day."""
+    """Yield matching requests, prefiltering before parsing because logs reach gigabytes a day."""
     if not agents:
         return
-    patterns = [arg for agent in agents for arg in ("-e", f'"agent_id": "{agent}"')]
+    needles = [f'"agent_id": "{agent}"' for agent in agents]
+    patterns = [arg for needle in needles for arg in ("-e", needle)]
     env = {**os.environ, "LC_ALL": "C"}
     for path in log_paths:
+        if path.suffix == ".gz":
+            with gzip.open(path, "rt", encoding="utf-8", errors="replace") as archive:
+                matching = (line for line in archive if any(needle in line for needle in needles))
+                yield from _agent_records(matching, agents)
+            continue
         with subprocess.Popen(["grep", "-F", *patterns, str(path)], stdout=subprocess.PIPE, env=env) as grep:
             assert grep.stdout is not None
-            for line in grep.stdout:
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(record, dict) and record.get("agent_id") in agents:
-                    yield record
+            yield from _agent_records(grep.stdout, agents)
         # grep exits 1 when nothing matched; 2 is an error such as a missing file.
         if grep.returncode > 1:
             raise subprocess.CalledProcessError(grep.returncode, grep.args)
+
+
+def _agent_records(lines: Iterable[str | bytes], agents: Collection[str]) -> Iterator[dict[str, Any]]:
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict) and record.get("agent_id") in agents:
+            yield record
 
 
 def _messages(record: dict[str, Any]) -> list[dict[str, Any]]:

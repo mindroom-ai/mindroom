@@ -339,6 +339,7 @@ The standard-library scripts in `scripts/` run from the repo root as `uv run pyt
 
 The backend log and `mindroom_data/tracking/tool_calls.jsonl`, which records every tool call with its sanitized arguments and result, use UTC with a `Z` suffix.
 The LLM request log `mindroom_data/logs/llm_requests/llm-requests-YYYY-MM-DD.jsonl` uses local time with an offset and names its files by local date, so compare parsed times, not strings; `llm_requests.py` prints UTC.
+Closed past days are gzip-compressed (`.jsonl.gz`); `llm_requests.py` reads both formats.
 Before each scenario, note `date -u +%Y-%m-%dT%H:%M:%S` and the backend log's byte size (`stat -c %s`), so later reads and waits start there.
 
 Gotchas:

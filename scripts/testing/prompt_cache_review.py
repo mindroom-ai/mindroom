@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import gzip
 import json
 import os
 import sys
@@ -319,11 +320,15 @@ def resolve_storage_root(explicit_root: Path | None) -> Path:
 def find_latest_jsonl(storage_root: Path) -> Path:
     """Return the newest LLM request JSONL file under the storage root."""
     log_dir = storage_root / "logs" / "llm_requests"
-    jsonl_paths = sorted(log_dir.glob("*.jsonl"))
-    if not jsonl_paths:
+    latest = max(
+        [*log_dir.glob("*.jsonl.gz"), *log_dir.glob("*.jsonl")],
+        key=lambda path: (path.name.removesuffix(".gz"), path.suffix != ".gz"),
+        default=None,
+    )
+    if latest is None:
         msg = f"No JSONL files found in {log_dir}"
         raise SystemExit(msg)
-    return jsonl_paths[-1]
+    return latest
 
 
 def resolve_probe_config_path(explicit_config: Path | None, storage_root: Path) -> Path:
@@ -352,7 +357,11 @@ def load_request_rows(
     concatenated_document_count = 0
     decode_error_count = 0
 
-    with jsonl_path.open(encoding="utf-8", errors="replace") as handle:
+    with (
+        gzip.open(jsonl_path, "rt", encoding="utf-8", errors="replace")
+        if jsonl_path.suffix == ".gz"
+        else jsonl_path.open(encoding="utf-8", errors="replace")
+    ) as handle:
         for _line_count, raw_line in enumerate(handle, start=1):
             line_count = _line_count
             stripped_line = raw_line.strip()

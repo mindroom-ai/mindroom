@@ -38,15 +38,14 @@ _active_log_paths: dict[Path, int] = {}
 
 @dataclass(slots=True)
 class _MaintenanceState:
+    retention_days: int | None = None
     last_completed: tuple[date, int] | None = None
-    running: bool = False
+    running: tuple[date, int] | None = None
     pending: tuple[date, int] | None = None
 
 
 _maintenance = threading.Condition()
 _states: dict[Path, _MaintenanceState] = {}
-# Remember the supplied paths only for the idle fast path, so it needs no filesystem resolution.
-_aliases: dict[Path, _MaintenanceState] = {}
 
 
 def _log_date(path: Path) -> date | None:
@@ -58,24 +57,34 @@ def _log_date(path: Path) -> date | None:
     return None
 
 
-def acquire_active_log_path(path: Path) -> None:
-    """Prevent maintenance from removing the file while a request can still append to it."""
-    path = path.resolve()
+def acquire_active_log_path(canonical_path: Path) -> Path:
+    """Claim an already resolved path before the request or response can append to it."""
     with _active_lock:
-        _active_log_paths[path] = _active_log_paths.get(path, 0) + 1
+        _active_log_paths[canonical_path] = _active_log_paths.get(canonical_path, 0) + 1
+    return canonical_path
 
 
-def release_active_log_path(path: Path, *, today: date, retention_days: int) -> None:
-    """Release one request's claim and revisit a closed file when its last writer is done."""
-    resolved = path.resolve()
+def release_active_log_path(canonical_path: Path, *, today: date, default_retention_days: int | None = None) -> None:
+    """Release one claim and queue a closed day's recheck without touching the filesystem."""
     with _active_lock:
-        if _active_log_paths[resolved] > 1:
-            _active_log_paths[resolved] -= 1
+        count = _active_log_paths.get(canonical_path, 0)
+        if not count:
+            logger.warning("No active LLM request log claim to release", path=str(canonical_path))
             return
-        del _active_log_paths[resolved]
-    if (day := _log_date(path)) is not None and day < today:
-        # A straddling write may have created the file after today's earlier scan.
-        _schedule(path.parent, today, retention_days, rescan=True)
+        if count > 1:
+            _active_log_paths[canonical_path] = count - 1
+            return
+        del _active_log_paths[canonical_path]
+    day = _log_date(canonical_path)
+    if day is None or day >= today:
+        return
+    log_dir = canonical_path.parent
+    with _maintenance:
+        state = _states.setdefault(log_dir, _MaintenanceState())
+        days = state.retention_days if state.retention_days is not None else default_retention_days
+        if days is not None:
+            # A straddling write may have been deferred or created after today's scan.
+            _enqueue(log_dir, state, (today, days), rescan=True)
 
 
 def _cutoff(today: date, retention_days: int) -> date:
@@ -134,6 +143,7 @@ def _compress(path: Path) -> bool:
                 shutil.copyfileobj(source, archive, length=1024 * 1024)
             tmp.flush()
             os.fsync(tmp.fileno())
+            os.chmod(tmp.fileno(), stat.S_IMODE(before.st_mode))  # noqa: PTH101 - chmod the open descriptor
         # Check and commit under the same lock that admits in-process writers.
         with _active_lock:
             after = path.stat(follow_symlinks=False)
@@ -183,61 +193,69 @@ def maintain_request_logs(log_dir: Path, *, today: date, retention_days: int) ->
         release_file_lock(lock_file)
 
 
-def _run_maintenance(log_dir: Path, state: _MaintenanceState) -> None:
+def _run_maintenance(log_dir: Path, state: _MaintenanceState, key: tuple[date, int]) -> None:
     while True:
-        with _maintenance:
-            key, state.pending = state.pending, None
-        assert key is not None
         today, retention_days = key
         try:
-            completed = maintain_request_logs(log_dir, today=today, retention_days=retention_days)
+            if _has_maintenance_work(log_dir, today=today, retention_days=retention_days):
+                maintain_request_logs(log_dir, today=today, retention_days=retention_days)
         except Exception:
             logger.exception("Failed to maintain LLM request logs", directory=str(log_dir))
-            completed = False
         with _maintenance:
             if state.pending is None:
-                if completed:
-                    state.last_completed = key
-                state.running = False
+                # Do not retry failures on every request; releases explicitly requeue deferred files.
+                state.last_completed = key
+                state.running = None
                 _maintenance.notify_all()
                 return
+            key, state.pending = state.pending, None
+            state.running = key
 
 
-def _schedule(log_dir: Path, today: date, retention_days: int, *, rescan: bool = False) -> None:
-    key = (today, retention_days)
-    try:
-        with _maintenance:
-            supplied = log_dir.absolute()
-            state = _aliases.get(supplied)
-            if not rescan and state is not None and not state.running and state.last_completed == key:
-                return
-            resolved = log_dir.resolve()
-            state = _aliases[supplied] = _states.setdefault(resolved, _MaintenanceState())
-            if state.running:
-                state.pending = key
-                return
-            if not rescan and state.last_completed == key:
-                return
-            if not _has_maintenance_work(resolved, today=today, retention_days=retention_days):
-                state.last_completed = key
-                return
-            state.last_completed = None
+def _enqueue(log_dir: Path, state: _MaintenanceState, key: tuple[date, int], *, rescan: bool = False) -> None:
+    """Queue work under the scheduler lock, without accessing the directory."""
+    if state.running is not None:
+        if rescan or state.running != key or state.pending is not None:
             state.pending = key
-            thread = threading.Thread(
-                target=_run_maintenance,
-                args=(resolved, state),
-                daemon=True,
-                name="llm-request-log-maintenance",
-            )
-            thread.start()
-            state.running = True
-    except (OSError, RuntimeError):
-        logger.warning("Failed to schedule LLM request log maintenance", directory=str(log_dir), exc_info=True)
+        return
+    if not rescan and state.last_completed == key:
+        return
+    try:
+        threading.Thread(
+            target=_run_maintenance,
+            args=(log_dir, state, key),
+            daemon=True,
+            name="llm-request-log-maintenance",
+        ).start()
+    except RuntimeError:
+        logger.warning("Failed to start LLM request log maintenance", directory=str(log_dir), exc_info=True)
+    else:
+        state.running = key
 
 
 def schedule_request_log_maintenance(log_dir: Path, *, today: date, retention_days: int) -> None:
-    """Check the directory once per day and retention setting, offloading any work to a daemon thread."""
-    _schedule(log_dir, today, retention_days)
+    """Record the policy for a resolved directory and schedule its check from the writer thread."""
+    key = (today, retention_days)
+    with _maintenance:
+        state = _states.setdefault(log_dir, _MaintenanceState())
+        state.retention_days = retention_days
+        if state.running is not None:
+            _enqueue(log_dir, state, key)
+            return
+        if state.last_completed == key:
+            return
+    # The loop can release active paths while this initial disk scan runs.
+    try:
+        has_work = _has_maintenance_work(log_dir, today=today, retention_days=retention_days)
+    except OSError:
+        logger.warning("Failed to scan LLM request logs", directory=str(log_dir), exc_info=True)
+        has_work = False
+    with _maintenance:
+        if state.retention_days == retention_days:
+            if has_work or state.running is not None:
+                _enqueue(log_dir, state, key)
+            else:
+                state.last_completed = key
 
 
 def wait_for_request_log_maintenance(log_dir: Path | None = None, timeout: float = 10.0) -> bool:

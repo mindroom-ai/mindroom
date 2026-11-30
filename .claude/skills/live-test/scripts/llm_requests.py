@@ -13,6 +13,7 @@ and reads ``--since`` and ``--until`` without an offset as UTC, the form ``date 
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import os
 from datetime import UTC, datetime
@@ -49,11 +50,20 @@ def _tool_names(body: dict[str, Any]) -> list[str | None]:
 def requests(log_dir: Path) -> list[tuple[datetime, dict[str, Any]]]:
     """Return every logged request with its UTC time, oldest first; response records carry no body and are skipped."""
     found = []
-    for path in sorted(log_dir.glob("*.jsonl")):
-        for line in path.read_text(encoding="utf-8").splitlines():
-            record = json.loads(line)
-            if "body" in record:
-                found.append((_utc(record["timestamp"]), record))
+    paths = sorted(
+        [*log_dir.glob("*.jsonl.gz"), *log_dir.glob("*.jsonl")],
+        key=lambda path: (path.name.removesuffix(".gz"), path.suffix != ".gz"),
+    )
+    for path in paths:
+        with (
+            gzip.open(path, "rt", encoding="utf-8", errors="replace")
+            if path.suffix == ".gz"
+            else path.open(encoding="utf-8", errors="replace")
+        ) as handle:
+            for line in handle:
+                record = json.loads(line)
+                if "body" in record:
+                    found.append((_utc(record["timestamp"]), record))
     return sorted(found, key=lambda item: item[0])
 
 

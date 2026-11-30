@@ -58,6 +58,7 @@ from tests.session_storage.goldens import golden_stores
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from typing import TextIO
 
 ROOM = "!room:example.com"
 
@@ -584,6 +585,38 @@ def test_debug_report_reads_archived_and_live_request_logs_in_order(tmp_path: Pa
     assert source["status"] == "ok"
     assert source["paths"] == [str(path) for path in expected]
     assert [item["request_log_id"] for item in source["items"]] == [path.name for path in expected]
+
+
+@pytest.mark.parametrize("archive_listed", [False, True])
+def test_jsonl_reader_handles_a_log_rotating_between_discovery_and_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    archive_listed: bool,
+) -> None:
+    """Follow a newly published archive, but do not reread an archive already in the source list."""
+    plain = tmp_path / "llm-requests-2026-10-03.jsonl"
+    archive = plain.with_suffix(".jsonl.gz")
+    payload = b'{"request_log_id":"rotating","correlation_id":"$user"}\n'
+    plain.write_bytes(payload)
+    paths = [plain]
+    if archive_listed:
+        archive.write_bytes(gzip.compress(payload))
+        paths.insert(0, archive)
+    open_jsonl = debug_report_module._open_jsonl
+
+    def rotate_before_open(path: Path) -> TextIO:
+        if path == plain:
+            archive.write_bytes(gzip.compress(payload))
+            plain.unlink()
+        return open_jsonl(path)
+
+    monkeypatch.setattr(debug_report_module, "_open_jsonl", rotate_before_open)
+    result = _read_jsonl_records(paths, collect_ids(None, event_ids=["$user"]), location=tmp_path)
+    assert result.status == "ok"
+    assert [item["request_log_id"] for item in result.items] == ["rotating"]
+    if not archive_listed:
+        assert result.error is None
 
 
 @pytest.mark.parametrize("healthy", [True, False])

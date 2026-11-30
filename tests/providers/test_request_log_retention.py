@@ -2,19 +2,34 @@
 
 from __future__ import annotations
 
+import asyncio
+import errno
 import gzip
-from datetime import date, timedelta
+import json
+import stat
+import threading
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, NoReturn
 
 import pytest
 
+from mindroom.config.models import DebugConfig
 from mindroom.file_locks import advisory_file_lock
+from mindroom.llm.messages import Message
+from mindroom.llm.provider import ModelRequest, TextDelta, UsageReported
+from mindroom.providers.pipeline import request_log as request_log_stage
 from mindroom.providers.pipeline import request_log_retention as retention
+from mindroom.providers.pipeline.request_log import RequestLog, logged_stream
+from mindroom.tool_system.context_bound_streams import closing_async_stream
+from tests.fakes.scripted_model import ScriptedModel, usage
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
     from pathlib import Path
     from typing import BinaryIO
+
+    from mindroom.llm.provider import StreamEvent
 
 _TODAY = date(2026, 1, 10)
 _DATA = b'{"request_log_id":"request"}\n'
@@ -122,21 +137,27 @@ def test_failed_compression_discards_temp_and_continues(
     assert gzip.decompress(second.with_suffix(".jsonl.gz").read_bytes()) == _DATA
 
 
-def test_lock_contention_skips_work_and_retries_on_the_next_schedule(tmp_path: Path) -> None:
-    """A held lock does not make the worker wait or mark its pass completed."""
+def test_lock_contention_does_not_retry_on_every_request(tmp_path: Path) -> None:
+    """Busy work is skipped without blocking; the next day's policy check can try again."""
+    tmp_path = tmp_path.resolve()
     past = _log(tmp_path, 1)
     past.write_bytes(_DATA)
     with advisory_file_lock(tmp_path / ".maintenance.lock"):
+        assert not retention.maintain_request_logs(tmp_path, today=_TODAY, retention_days=7)
         retention.schedule_request_log_maintenance(tmp_path, today=_TODAY, retention_days=7)
         assert retention.wait_for_request_log_maintenance(tmp_path)
         assert past.is_file()
     retention.schedule_request_log_maintenance(tmp_path, today=_TODAY, retention_days=7)
+    assert retention.wait_for_request_log_maintenance(tmp_path)
+    assert past.is_file()
+    retention.schedule_request_log_maintenance(tmp_path, today=_TODAY + timedelta(days=1), retention_days=7)
     assert retention.wait_for_request_log_maintenance(tmp_path)
     assert not past.exists()
 
 
 def test_no_work_creates_no_thread_or_lock_and_caches_the_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A directory of today's/future logs and recent archives needs no maintenance worker."""
+    tmp_path = tmp_path.resolve()
     _log(tmp_path, 0).write_bytes(_DATA)
     _log(tmp_path, -1).write_bytes(_DATA)
     _log(tmp_path, 1).with_suffix(".jsonl.gz").write_bytes(gzip.compress(_DATA))
@@ -149,3 +170,205 @@ def test_no_work_creates_no_thread_or_lock_and_caches_the_scan(tmp_path: Path, m
     assert not (tmp_path / ".maintenance.lock").exists()
     monkeypatch.setattr(retention, "_has_maintenance_work", unexpected)
     retention.schedule_request_log_maintenance(tmp_path, today=_TODAY, retention_days=7)
+
+
+def test_archive_preserves_source_permissions(tmp_path: Path) -> None:
+    """A group-readable daily log stays group-readable after compression."""
+    log = _log(tmp_path, 1)
+    log.write_bytes(_DATA)
+    log.chmod(0o640)
+    assert retention.maintain_request_logs(tmp_path, today=_TODAY, retention_days=7)
+    assert stat.S_IMODE(log.with_suffix(".jsonl.gz").stat().st_mode) == 0o640
+
+
+def test_release_without_work_does_not_create_a_lock(tmp_path: Path) -> None:
+    """An unsuccessful append can leave no closed log to process when its claim is released."""
+    path = retention.acquire_active_log_path(_log(tmp_path.resolve(), 1))
+    retention.release_active_log_path(path, today=_TODAY, default_retention_days=7)
+    assert retention.wait_for_request_log_maintenance(tmp_path)
+    assert not (tmp_path / ".maintenance.lock").exists()
+
+
+def _stream(inner: ScriptedModel, log_dir: Path, *, days: int = 7) -> AsyncIterator[StreamEvent]:
+    log = RequestLog(
+        model_name="default",
+        configured_provider="openai",
+        debug=DebugConfig(log_llm_requests=True, llm_request_log_dir=str(log_dir), llm_request_log_retention_days=days),
+        storage_root=log_dir,
+    )
+    return logged_stream(inner, ModelRequest(messages=[Message(role="user", content="hi")]), log=log)
+
+
+def _freeze_today(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = datetime(2026, 1, 10, 12).astimezone()
+    monkeypatch.setattr(request_log_stage, "datetime", SimpleNamespace(now=lambda: now))
+
+
+@pytest.mark.asyncio
+async def test_request_write_schedules_maintenance_and_coalesces_a_config_change(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Provider dispatch does not wait for a running maintenance pass or a queued policy change."""
+    _freeze_today(monkeypatch)
+    closed = _log(tmp_path, 3)
+    closed.write_bytes(_DATA)
+    entered, resume = threading.Event(), threading.Event()
+    maintain = retention.maintain_request_logs
+    passes: list[int] = []
+
+    def paused(log_dir: Path, *, today: date, retention_days: int) -> bool:
+        passes.append(retention_days)
+        if len(passes) == 1:
+            assert threading.current_thread().daemon
+            entered.set()
+            assert resume.wait(10)
+        return maintain(log_dir, today=today, retention_days=retention_days)
+
+    monkeypatch.setattr(retention, "maintain_request_logs", paused)
+    inner = ScriptedModel([[TextDelta("dispatched")], [TextDelta("dispatched again")]])
+    try:
+        assert [event async for event in _stream(inner, tmp_path)] == [TextDelta("dispatched")]
+        assert await asyncio.to_thread(entered.wait, 5)
+        assert [event async for event in _stream(inner, tmp_path, days=1)] == [TextDelta("dispatched again")]
+        assert closed.exists()
+    finally:
+        resume.set()
+        assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
+    assert passes == [7, 1]
+    assert not closed.exists()
+    assert not closed.with_suffix(".jsonl.gz").exists()
+
+
+@pytest.mark.asyncio
+async def test_midnight_release_preserves_logs_under_the_reloaded_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A's Oct 3 response must join its request without reinstating A's stale expiry setting after B runs."""
+    now = datetime(2026, 10, 3, 23, 59).astimezone()
+    monkeypatch.setattr(request_log_stage, "datetime", SimpleNamespace(now=lambda: now))
+    oct_2 = tmp_path / "llm-requests-2026-10-02.jsonl"
+    oct_2.write_bytes(_DATA)
+    oct_2_archive = oct_2.with_suffix(".jsonl.gz")
+    oct_3 = tmp_path / "llm-requests-2026-10-03.jsonl"
+    oct_3_archive = oct_3.with_suffix(".jsonl.gz")
+    loop_thread = threading.get_ident()
+    has_work = retention._has_maintenance_work
+    resolve = type(tmp_path).resolve
+
+    def resolve_off_loop(path: Path, *, strict: bool = False) -> Path:
+        if path.name.startswith("llm-requests-"):
+            assert threading.get_ident() != loop_thread
+        return resolve(path, strict=strict)
+
+    def scan_off_loop(log_dir: Path, *, today: date, retention_days: int) -> bool:
+        assert threading.get_ident() != loop_thread
+        return has_work(log_dir, today=today, retention_days=retention_days)
+
+    monkeypatch.setattr(type(tmp_path), "resolve", resolve_off_loop)
+    monkeypatch.setattr(retention, "_has_maintenance_work", scan_off_loop)
+    inner = ScriptedModel([[UsageReported(usage(3, 1))], [TextDelta("new policy")]])
+    stream = _stream(inner, tmp_path, days=1)
+    async with closing_async_stream(stream):
+        assert isinstance(await anext(stream), UsageReported)
+        assert oct_3.exists()
+        now += timedelta(minutes=2)
+        assert [event async for event in _stream(inner, tmp_path, days=0)] == [TextDelta("new policy")]
+        assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
+        assert oct_2_archive.is_file()
+        assert oct_3.exists()
+        assert not oct_3_archive.exists()
+
+    assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
+    assert gzip.decompress(oct_2_archive.read_bytes()) == _DATA
+    assert not oct_3.exists()
+    request, response = (json.loads(line) for line in gzip.decompress(oct_3_archive.read_bytes()).splitlines())
+    assert response["record"] == "response"
+    assert response["request_log_id"] == request["request_log_id"]
+
+
+@pytest.mark.asyncio
+async def test_full_disk_does_not_stop_expired_log_pruning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first request can reclaim disk space even when its log append fails."""
+    _freeze_today(monkeypatch)
+    past = _log(tmp_path, 8)
+    past.write_bytes(_DATA)
+
+    def disk_full(_path: Path, _record: dict[str, object]) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(request_log_stage, "_write_line", disk_full)
+    assert [event async for event in _stream(ScriptedModel([[TextDelta("response")]]), tmp_path)] == [
+        TextDelta("response"),
+    ]
+    assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
+    assert not past.exists()
+    assert not past.with_suffix(".jsonl.gz").exists()
+
+
+@pytest.mark.asyncio
+async def test_symlinked_daily_file_cannot_redirect_retention(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resolve directory aliases without maintaining a different directory reached through a leaf link."""
+    _freeze_today(monkeypatch)
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    target = _log(tmp_path, 0)
+    target.write_bytes(_DATA)
+    expired = _log(tmp_path, 8)
+    expired.write_bytes(_DATA)
+    _log(log_dir, 0).symlink_to(target)
+
+    assert [event async for event in _stream(ScriptedModel([[TextDelta("response")]]), log_dir)] == [
+        TextDelta("response"),
+    ]
+    assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
+    assert expired.exists()
+    assert target.read_bytes() == _DATA
+
+
+@pytest.mark.asyncio
+async def test_cancelled_request_keeps_its_claim_until_the_thread_write_finishes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancelled on_send waits for its accepted append before releasing the closed log."""
+    tmp_path = tmp_path.resolve()
+    now = datetime(2026, 1, 10, 23, 59).astimezone()
+    monkeypatch.setattr(request_log_stage, "datetime", SimpleNamespace(now=lambda: now))
+    path = _log(tmp_path, 0)
+    resume, started = threading.Event(), asyncio.Event()
+    write = request_log_stage._write_line
+    loop = asyncio.get_running_loop()
+
+    def paused(path: Path, record: dict[str, object]) -> None:
+        write(path, record)
+        loop.call_soon_threadsafe(started.set)
+        assert resume.wait(10)
+
+    async def dispatch() -> None:
+        stream = _stream(ScriptedModel([[TextDelta("response")]]), tmp_path)
+        async with closing_async_stream(stream):
+            await anext(stream)
+
+    monkeypatch.setattr(request_log_stage, "_write_line", paused)
+    task = asyncio.create_task(dispatch())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        now += timedelta(minutes=2)
+        await asyncio.to_thread(
+            retention.schedule_request_log_maintenance,
+            tmp_path,
+            today=now.date(),
+            retention_days=7,
+        )
+        assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
+        assert path.exists()
+    finally:
+        resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
+    assert not path.exists()
+    assert path.with_suffix(".jsonl.gz").is_file()

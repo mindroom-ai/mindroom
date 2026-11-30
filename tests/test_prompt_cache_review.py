@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import gzip
 import importlib.util
+import json
 import os
+import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -11,6 +14,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from evals.memory_recall.turns import extract_turns
 from mindroom.llm.messages import Message
 
 if TYPE_CHECKING:
@@ -44,6 +48,51 @@ def test_load_request_rows_handles_concatenated_json_objects(tmp_path: Path) -> 
     assert stats.document_count == 2
     assert stats.concatenated_document_count == 1
     assert stats.decode_error_count == 0
+
+
+def test_request_log_tools_read_live_and_gzip_logs(tmp_path: Path) -> None:
+    """Live-test, cache review, and recall extraction all read the same mixed-format request logs."""
+    log_dir = tmp_path / "logs" / "llm_requests"
+    log_dir.mkdir(parents=True)
+    paths = []
+    for day, name in [(2, "newest-archive"), (2, "live"), (1, "older-archive")]:
+        archive = name != "live"
+        path = log_dir / (f"llm-requests-2026-04-0{day}.jsonl" + (".gz" if archive else ""))
+        record = {
+            "timestamp": f"2026-04-0{day}T11:00:00Z",
+            "request_log_id": name,
+            "session_id": name,
+            "agent_id": "alpha",
+            "model_id": "model",
+            "body": {"messages": [{"role": "user", "content": "[Automatically extracted memory]\n- A fact"}]},
+        }
+        payload = json.dumps(record).encode() + b"\n"
+        if archive:
+            payload += json.dumps({**record, "agent_id": "beta", "session_id": "ignored"}).encode() + b"\n"
+        path.write_bytes(gzip.compress(payload) if archive else payload)
+        paths.append(path)
+    newest_archive, live, older_archive = paths
+    expected = ["older-archive", "newest-archive", "live"]
+
+    script = Path(__file__).resolve().parents[1] / ".claude/skills/live-test/scripts/llm_requests.py"
+    result = subprocess.run(
+        [sys.executable, str(script), "--log-dir", str(log_dir), "--agent", "alpha"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert [line.rsplit(" id=", 1)[1] for line in result.stdout.splitlines() if " id=" in line] == expected
+    assert [turn.session_id for turn in extract_turns([older_archive, newest_archive, live], {"alpha"})] == expected
+
+    cache_review = _load_prompt_cache_review_module()
+    assert cache_review.find_latest_jsonl(tmp_path) == live
+    rows, _ = cache_review.load_request_rows(live)
+    assert [row.request_log_id for row in rows] == ["live"]
+    live.unlink()
+    assert cache_review.find_latest_jsonl(tmp_path) == newest_archive
+    rows, _ = cache_review.load_request_rows(newest_archive, session_id_filter="newest-archive")
+    assert [row.request_log_id for row in rows] == ["newest-archive"]
 
 
 def _claude_row(second: int, messages: list[dict[str, object]]) -> dict[str, object]:
