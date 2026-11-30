@@ -6,12 +6,7 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from mindroom.config.judgment import (
-    JudgmentConfig,
-    LLMJudgmentConfig,
-    OpenAIDecisionsJudgmentConfig,
-    TypeSafeJudgmentConfig,
-)
+from mindroom.config.judgment import DEFAULT_JUDGMENT
 from mindroom.judgment.evaluator import create_judgment_evaluator
 from mindroom.judgment.state import (
     JudgmentMessage,
@@ -23,9 +18,10 @@ from mindroom.judgment.state import (
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
+    from mindroom.config.judgment import JudgmentConfig
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.reactive_triggers.models import ReactiveTriggerRecord, TriageSpec, TriggerEvent
+    from mindroom.reactive_triggers.models import ReactiveTriggerRecord, TriggerEvent
 
 logger = get_logger(__name__)
 
@@ -35,9 +31,6 @@ _TRIAGE_SYSTEM_INSTRUCTIONS = (
 )
 _WHEN_TRUE = "The event satisfies the trigger condition and the agent should act."
 _WHEN_FALSE = "The event does not satisfy the trigger condition; stay silent and do not act."
-_DEFAULT_LLM_TIMEOUT_SECONDS = 5.0
-_DEFAULT_PROBABILITY_THRESHOLD = 0.8
-_DEFAULT_PROBABILITY_TIMEOUT_SECONDS = 1.5
 _MAX_TRIAGE_FIELD_BYTES = 2_000
 _MAX_TRIAGE_DATA_BYTES = 2_000
 _MAX_TRIAGE_BLOCK_BYTES = 10_000
@@ -61,17 +54,19 @@ async def evaluate_triage(
     runtime_paths: RuntimePaths,
 ) -> TriageOutcome:
     """Evaluate optional tool-less cheap triage for one matched event, failing closed."""
-    if rule.triage is None:
+    triage = rule.triage
+    if triage is None:
         return TriageOutcome(act=True, reason=None, failure=None)
 
-    judgment_cfg, config_failure = _build_judgment_config(rule.triage, config=config)
+    alias = triage.judgment or DEFAULT_JUDGMENT
+    judgment_cfg = config.judgments.get(alias)
     if judgment_cfg is None:
-        return TriageOutcome(act=False, reason=None, failure=config_failure)
+        return TriageOutcome(act=False, reason=None, failure="unknown_judgment")
 
     question_id = f"reactive_trigger:{rule.trigger_id}"
     question = JudgmentQuestion(
         id=question_id,
-        instructions=rule.triage.instructions,
+        instructions=triage.instructions,
         when_true=_WHEN_TRUE,
         when_false=_WHEN_FALSE,
     )
@@ -89,6 +84,7 @@ async def evaluate_triage(
 
     return await _run_triage_evaluator(
         judgment_cfg=judgment_cfg,
+        threshold=triage.threshold,
         request=request,
         trigger_id=rule.trigger_id,
         question_id=question_id,
@@ -100,6 +96,7 @@ async def evaluate_triage(
 async def _run_triage_evaluator(
     *,
     judgment_cfg: JudgmentConfig,
+    threshold: float,
     request: JudgmentRequest,
     trigger_id: str,
     question_id: str,
@@ -114,6 +111,7 @@ async def _run_triage_evaluator(
             runtime_paths,
             owner=question_id,
             question_id=question_id,
+            threshold=threshold,
             summary_question_id="reactive_trigger",
         )
         if evaluator is None:
@@ -135,41 +133,6 @@ async def _run_triage_evaluator(
             failure=None,
         )
     return TriageOutcome(act=False, reason=None, failure=result.failure)
-
-
-def _build_judgment_config(
-    triage: TriageSpec,
-    *,
-    config: Config,
-) -> tuple[JudgmentConfig | None, str | None]:
-    """Build a backend JudgmentConfig from a reactive trigger TriageSpec."""
-    if triage.provider == "llm":
-        if triage.model is None or triage.model not in config.models:
-            return None, "unknown_model"
-        return (
-            LLMJudgmentConfig(
-                provider="llm",
-                model=triage.model,
-                timeout_seconds=(
-                    _DEFAULT_LLM_TIMEOUT_SECONDS if triage.timeout_seconds is None else triage.timeout_seconds
-                ),
-            ),
-            None,
-        )
-
-    threshold = _DEFAULT_PROBABILITY_THRESHOLD if triage.threshold is None else triage.threshold
-    timeout_seconds = _DEFAULT_PROBABILITY_TIMEOUT_SECONDS if triage.timeout_seconds is None else triage.timeout_seconds
-    if triage.provider == "typesafe":
-        return TypeSafeJudgmentConfig(
-            provider="typesafe",
-            threshold=threshold,
-            timeout_seconds=timeout_seconds,
-        ), None
-    return OpenAIDecisionsJudgmentConfig(
-        provider="openai_decisions",
-        threshold=threshold,
-        timeout_seconds=timeout_seconds,
-    ), None
 
 
 def _clip_triage_text(text: str | None, *, max_bytes: int = _MAX_TRIAGE_FIELD_BYTES) -> str | None:

@@ -25,6 +25,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.mid_turn import MidTurnConfig
 from mindroom.config.models import BackgroundToolJobsConfig
+from mindroom.config.resolution import mid_turn, mid_turn_judgment
 from mindroom.constants import ATTACHMENT_IDS_KEY, ORIGINAL_SENDER_KEY
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.custom_tools.job import JobTools
@@ -189,22 +190,25 @@ def test_mid_turn_config_accepts_both_backends_and_validates_model_aliases(backe
     config = Config.model_validate(
         {
             "models": {"default": {"provider": "synthetic", "id": "test"}},
+            "judgments": {"mid-turn": judgment},
             "agents": {
-                "helper": {"display_name": "Helper", "mid_turn": {"judgment": judgment}},
+                "helper": {"display_name": "Helper", "mid_turn": {"judgment": "mid-turn"}},
                 "ordinary": {"display_name": "Ordinary"},
             },
         },
     )
-    assert config.agents["helper"].mid_turn is not None
-    assert config.agents["helper"].mid_turn.judgment.provider == backend
-    assert config.agents["ordinary"].mid_turn is None
-    with pytest.raises(ValidationError, match="Unknown judgment model for agent"):
+    settings = mid_turn(config, "helper")
+    assert settings is not None
+    assert mid_turn_judgment(config, settings).provider == backend
+    assert mid_turn(config, "ordinary") is None
+    with pytest.raises(ValidationError, match="missing"):
         Config.model_validate(
             {
+                "judgments": {"mid-turn": {"provider": "llm", "model": "missing"}},
                 "agents": {
                     "helper": {
                         "display_name": "Helper",
-                        "mid_turn": {"judgment": {"provider": "llm", "model": "missing"}},
+                        "mid_turn": {"judgment": "mid-turn"},
                     },
                 },
             },
@@ -217,8 +221,9 @@ def test_mid_turn_config_accepts_both_backends_and_validates_model_aliases(backe
     "settings",
     [
         None,
-        {"judgment": {"provider": "typesafe"}},
-        {"judgment": {"provider": "llm", "model": "default"}, "defer_reaction": "👀"},
+        {"judgment": "typesafe"},
+        {"judgment": "llm", "defer_reaction": "👀"},
+        {"enabled": False},
     ],
 )
 def test_mid_turn_survives_authored_config_round_trip(settings: dict[str, object] | None) -> None:
@@ -226,6 +231,7 @@ def test_mid_turn_survives_authored_config_round_trip(settings: dict[str, object
     config = Config.model_validate(
         {
             "models": {"default": {"provider": "synthetic", "id": "test"}},
+            "judgments": {"typesafe": {"provider": "typesafe"}, "llm": {"provider": "llm", "model": "default"}},
             "agents": {"helper": {"display_name": "Helper", "mid_turn": settings}},
         },
     )
@@ -242,17 +248,17 @@ def test_retired_room_mid_turn_is_rejected() -> None:
 
 @pytest.mark.parametrize("room", ["!first:localhost", "!adhoc:localhost"])
 @pytest.mark.parametrize("agent", ["helper", "ordinary", "team", "missing"])
-def test_mid_turn_follows_only_the_configured_agent(tmp_path: Path, room: str, agent: str) -> None:
-    """Agent opt-in follows its Matrix user across rooms without recruiting other agents or teams."""
+@pytest.mark.parametrize("inherit", [False, True])
+def test_mid_turn_follows_only_the_configured_agent(tmp_path: Path, room: str, agent: str, *, inherit: bool) -> None:
+    """Inherited mid-turn settings work unless disabled, and never apply to unknown agents or teams."""
     config = Config.model_validate(
         {
             "models": {"default": {"provider": "synthetic", "id": "test"}},
+            "judgments": {"default": {"provider": "llm", "model": "default"}},
+            "defaults": {"mid_turn": {"defer_reaction": "👀"}} if inherit else {},
             "agents": {
-                "helper": {
-                    "display_name": "Helper",
-                    "mid_turn": {"judgment": {"provider": "llm", "model": "default"}, "defer_reaction": "👀"},
-                },
-                "ordinary": {"display_name": "Ordinary"},
+                "helper": {"display_name": "Helper", **({} if inherit else {"mid_turn": {"defer_reaction": "👀"}})},
+                "ordinary": {"display_name": "Ordinary", "mid_turn": {"enabled": False}},
             },
             "teams": {"team": {"display_name": "Team", "role": "Work together", "agents": ["helper"]}},
         },
@@ -315,7 +321,7 @@ def test_queued_snapshot_keeps_text_until_exact_event_is_consumed() -> None:
 def test_defer_reaction_rejects_invalid_keys(reaction: object) -> None:
     """Deferred acknowledgements use bounded, nonblank Matrix reaction keys."""
     with pytest.raises(ValidationError):
-        MidTurnConfig.model_validate({"judgment": {"provider": "typesafe"}, "defer_reaction": reaction})
+        MidTurnConfig.model_validate({"judgment": "typesafe", "defer_reaction": reaction})
 
 
 @pytest.mark.asyncio
@@ -801,7 +807,8 @@ async def test_configured_backends_control_resumed_turns(
     config = Config.model_validate(
         {
             "models": {"cheap": {"provider": "synthetic", "id": "test"}},
-            "agents": {"test_agent": {"display_name": "Test", "mid_turn": {"judgment": settings}}},
+            "judgments": {"test-judge": settings},
+            "agents": {"test_agent": {"display_name": "Test", "mid_turn": {"judgment": "test-judge"}}},
         },
     )
     paths = replace(test_runtime_paths(tmp_path), process_env={"TYPESAFE_API_KEY": "synthetic"})
@@ -1003,14 +1010,8 @@ async def test_interrupt_probability_preserves_continuation_threshold(
     install_judgment_post(monkeypatch, post)
     config = Config.model_validate(
         {
-            "agents": {
-                "test_agent": {
-                    "display_name": "Test",
-                    "mid_turn": {
-                        "judgment": {"provider": provider, "threshold": threshold},
-                    },
-                },
-            },
+            "judgments": {"default": {"provider": provider}},
+            "agents": {"test_agent": {"display_name": "Test", "mid_turn": {"threshold": threshold}}},
         },
     )
     paths = replace(test_runtime_paths(tmp_path), process_env={"TYPESAFE_API_KEY": "synthetic"})
@@ -1928,12 +1929,8 @@ def test_the_gate_knows_the_requester_only_of_a_reply_a_person_asked_for(
     config = Config.model_validate(
         {
             "models": {"default": {"provider": "synthetic", "id": "test"}},
-            "agents": {
-                "test_agent": {
-                    "display_name": "Test",
-                    "mid_turn": {"judgment": {"provider": "llm", "model": "default"}},
-                },
-            },
+            "judgments": {"default": {"provider": "llm", "model": "default"}},
+            "agents": {"test_agent": {"display_name": "Test", "mid_turn": {}}},
         },
     )
     gate = create_mid_turn_gate(
@@ -1952,12 +1949,8 @@ def test_job_follow_up_binds_human_requester_on_gate_without_interactive_prompt_
     config = Config.model_validate(
         {
             "models": {"default": {"provider": "synthetic", "id": "test"}},
-            "agents": {
-                "test_agent": {
-                    "display_name": "Test",
-                    "mid_turn": {"judgment": {"provider": "llm", "model": "default"}},
-                },
-            },
+            "judgments": {"default": {"provider": "llm", "model": "default"}},
+            "agents": {"test_agent": {"display_name": "Test", "mid_turn": {}}},
         },
     )
     key = ConversationKey(

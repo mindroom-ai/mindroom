@@ -93,6 +93,11 @@ def _config(
                 "default": {"provider": "openai", "id": "gpt-6-astra"},
                 "fast": {"provider": "openai", "id": "gpt-6-mini"},
             },
+            "judgments": {
+                "default": {"provider": "llm", "model": "default"},
+                "quick": {"provider": "llm", "model": "fast"},
+                "typesafe": {"provider": "typesafe"},
+            },
             "agents": {
                 "watcher": {
                     "display_name": "Watcher",
@@ -251,7 +256,7 @@ async def test_watch_room_creates_rule_with_origin_default_cursor_and_notify(tmp
                 pattern=r"\bdeploy\b",
                 senders=["@alice:example.org"],
                 triage_instructions="Fire only if a production deploy failed.",
-                triage_model="fast",
+                triage_judgment="quick",
                 description="Prod deploy watch",
             ),
         )
@@ -280,8 +285,11 @@ async def test_watch_room_creates_rule_with_origin_default_cursor_and_notify(tmp
         "reopen_on_fire": False,
         "prompt": "Alert me on urgent deploys.",
     }
-    assert trigger["triage"]["provider"] == "llm"
-    assert trigger["triage"]["model"] == "fast"
+    assert trigger["triage"] == {
+        "instructions": "Fire only if a production deploy failed.",
+        "judgment": "quick",
+        "threshold": 0.8,
+    }
     assert trigger["once"] is False
 
     store = ReactiveTriggerStore(_runtime_paths(tmp_path))
@@ -355,18 +363,18 @@ async def test_watch_room_rejects_unauthorized_or_unjoined_other_room(tmp_path: 
 
 @pytest.mark.asyncio
 async def test_watch_room_validation_triage_caps_expiry_and_quota(tmp_path: Path) -> None:
-    """watch_room validates triage model aliases, policy caps, expiry bounds, thread conflicts, and quotas."""
+    """watch_room validates triage judgment aliases, policy caps, expiry bounds, thread conflicts, and quotas."""
     _record_rooms(tmp_path)
     config = _config(max_fires_per_hour=10, max_reactive_triggers_per_owner=1)
     tool = TriggersTools()
 
     with tool_runtime_context(_context(tmp_path, config=config)):
-        unknown_model = _payload(
+        unknown_judgment = _payload(
             await tool.triggers_write(
                 action="watch_room",
                 prompt="Watch",
                 triage_instructions="Check urgency",
-                triage_model="nonexistent",
+                triage_judgment="fast",
             ),
         )
         over_cap = _payload(await tool.triggers_write(action="watch_room", prompt="Watch", max_fires_per_hour=11))
@@ -386,8 +394,10 @@ async def test_watch_room_validation_triage_caps_expiry_and_quota(tmp_path: Path
         )
         over_quota = _payload(await tool.triggers_write(action="watch_room", prompt="Watch second"))
 
-    assert unknown_model["status"] == "error"
-    assert "fast" in unknown_model["message"]
+    assert unknown_judgment["status"] == "error"
+    assert unknown_judgment["message"] == (
+        "Unknown triage_judgment 'fast'. Available judgment aliases: default, quick, typesafe"
+    )
     assert over_cap["status"] == "error"
     assert "10" in over_cap["message"]
     assert bad_expiry["status"] == "error"
@@ -399,6 +409,72 @@ async def test_watch_room_validation_triage_caps_expiry_and_quota(tmp_path: Path
     assert ok["trigger"]["expires_at"] > time.time() + 23 * 3600
     assert over_quota["status"] == "error"
     assert "limit" in over_quota["message"].lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", [None, ""])
+async def test_watch_room_triage_uses_dynamic_default(tmp_path: Path, alias: str | None) -> None:
+    """Omitting the alias or supplying an empty string stores an unpinned default."""
+    _record_rooms(tmp_path)
+    tool = TriggersTools()
+    with tool_runtime_context(_context(tmp_path)):
+        result = _payload(
+            await tool.triggers_write(
+                action="watch_room",
+                prompt="Watch",
+                triage_instructions="  Check urgency  ",
+                triage_judgment=alias,
+            ),
+        )
+    assert result["status"] == "ok", result
+    assert result["trigger"]["triage"] == {"instructions": "Check urgency", "judgment": None, "threshold": 0.8}
+
+
+@pytest.mark.asyncio
+async def test_watch_room_triage_requires_a_configured_default_when_omitting_alias(tmp_path: Path) -> None:
+    """A model alias named default is not a judgment; point users at the judgment registry."""
+    _record_rooms(tmp_path)
+    config = _config()
+    del config.judgments["default"]
+    tool = TriggersTools()
+    with tool_runtime_context(_context(tmp_path, config=config)):
+        omitted = _payload(
+            await tool.triggers_write(action="watch_room", prompt="Watch", triage_instructions="Check urgency"),
+        )
+        named = _payload(
+            await tool.triggers_write(
+                action="watch_room",
+                prompt="Watch",
+                triage_instructions="Check urgency",
+                triage_judgment="default",
+            ),
+        )
+    assert omitted["status"] == named["status"] == "error"
+    assert omitted["message"] == (
+        "No triage_judgment specified and judgments.default is not configured. "
+        "Available judgment aliases: quick, typesafe"
+    )
+    assert named["message"] == "Unknown triage_judgment 'default'. Available judgment aliases: quick, typesafe"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", ["   ", "  disabled  "])
+async def test_watch_room_rejects_invalid_triage_alias(tmp_path: Path, alias: str) -> None:
+    """A blank alias other than the empty reset sentinel, and disabled, are invalid."""
+    _record_rooms(tmp_path)
+    tool = TriggersTools()
+    with tool_runtime_context(_context(tmp_path)):
+        result = _payload(
+            await tool.triggers_write(
+                action="watch_room",
+                prompt="Watch",
+                triage_instructions="Check urgency",
+                triage_judgment=alias,
+            ),
+        )
+    assert result["status"] == "error"
+    assert "judgment" in result["message"]
+    assert "Unknown triage_judgment" not in result["message"]
 
 
 @pytest.mark.asyncio
@@ -565,7 +641,7 @@ async def test_subscribe_event_authorization_and_validation(tmp_path: Path) -> N
                 prompt="Summarize merged PR",
                 match={"repo": "org/app", "number": 42},
                 triage_instructions="Only if breaking change",
-                triage_provider="typesafe",
+                triage_judgment="typesafe",
                 triage_threshold=0.9,
             ),
         )
@@ -584,7 +660,7 @@ async def test_subscribe_event_authorization_and_validation(tmp_path: Path) -> N
         "kind": "pull_request.merged",
         "match": {"repo": "org/app", "number": 42},
     }
-    assert ok["trigger"]["triage"]["provider"] == "typesafe"
+    assert ok["trigger"]["triage"]["judgment"] == "typesafe"
     assert ok["trigger"]["triage"]["threshold"] == 0.9
     assert ok["trigger"]["once"] is True
 
@@ -1157,7 +1233,8 @@ async def test_unified_triggers_schema_size_and_required_arg_validation(tmp_path
     )
     assert len(by_name["triggers_read"].parameters["properties"]) == 8
     write = by_name["triggers_write"]
-    assert len(write.parameters["properties"]) == 43
+    assert len(write.parameters["properties"]) == 42
+    assert write.parameters["properties"]["triage_judgment"] == {"type": "string"}
     assert write.parameters["properties"]["heartbeat_interval_seconds"] == {"type": "integer"}
     assert write.description is not None
     for line in (
@@ -1222,13 +1299,13 @@ async def test_triggers_rejects_unsupported_parameters_per_action(tmp_path: Path
             await tool.triggers_write(
                 action="watch_thread",
                 prompt="Notify me",
-                triage_provider="typesafe",
+                triage_judgment="typesafe",
                 triage_instructions="Only prod",
             ),
         )
         assert watch_thread_res["status"] == "error"
         assert "triage_instructions" in watch_thread_res["message"]
-        assert "triage_provider" in watch_thread_res["message"]
+        assert "triage_judgment" in watch_thread_res["message"]
         assert ReactiveTriggerStore(_runtime_paths(tmp_path)).list_triggers() == []
 
         list_res = _payload(await tool.triggers_read(action="list", trigger_id="x", limit=5))
@@ -1344,7 +1421,7 @@ async def test_update_modifies_reactive_rule_in_place_preserving_state_and_clear
                 senders=["@alice:example.org"],
                 include_bots=True,
                 triage_instructions="Only prod",
-                triage_model="fast",
+                triage_judgment="quick",
                 new_thread=True,
                 thread_key="alerts",
             ),
@@ -1421,6 +1498,66 @@ async def test_update_modifies_reactive_rule_in_place_preserving_state_and_clear
     assert (persisted.rule_uid, persisted.fire_count) == (before.rule_uid, 1)
     assert store.get_room_cursor("edit-room") == saved_cursor
     assert store.get_thread_key_binding("edit-room", "alerts") == "$root_alert"
+
+
+@pytest.mark.asyncio
+async def test_update_triage_preserves_deleted_alias_until_explicit_reset(tmp_path: Path) -> None:
+    """Rule edits and disabling work with a deleted alias; touching triage requires a usable alias."""
+    _record_rooms(tmp_path)
+    config = _config()
+    tool = TriggersTools()
+    with tool_runtime_context(_context(tmp_path, config=config)):
+        created = _payload(
+            await tool.triggers_write(
+                action="watch_room",
+                trigger_id="edit-triage",
+                prompt="Watch",
+                triage_instructions="Check urgency",
+                triage_judgment="  quick  ",
+                triage_threshold=0.0,
+            ),
+        )
+        assert created["status"] == "ok", created
+        triage = {"instructions": "Check urgency", "judgment": "quick", "threshold": 0.0}
+        assert created["trigger"]["triage"] == triage
+        del config.judgments["quick"]
+
+        untouched = _payload(
+            await tool.triggers_write(action="update", trigger_id="edit-triage", enabled=False, prompt="New prompt"),
+        )
+        assert untouched["status"] == "ok", untouched
+        assert untouched["trigger"]["enabled"] is False
+        assert untouched["trigger"]["target"]["prompt"] == "New prompt"
+        assert untouched["trigger"]["triage"] == triage
+
+        missing = _payload(
+            await tool.triggers_write(action="update", trigger_id="edit-triage", triage_threshold=0.9),
+        )
+        assert missing["status"] == "error"
+        assert missing["message"] == "Unknown triage_judgment 'quick'. Available judgment aliases: default, typesafe"
+
+        reset = _payload(await tool.triggers_write(action="update", trigger_id="edit-triage", triage_judgment=""))
+        assert reset["status"] == "ok", reset
+        assert reset["trigger"]["triage"] == {**triage, "judgment": None}
+
+        for alias, threshold in [("", None), ("typesafe", None), (None, 0.0)]:
+            blocked = _payload(
+                await tool.triggers_write(
+                    action="update",
+                    trigger_id="edit-triage",
+                    triage_instructions="",
+                    triage_judgment=alias,
+                    triage_threshold=threshold,
+                ),
+            )
+            assert blocked["status"] == "error"
+            assert "while clearing triage_instructions" in blocked["message"]
+
+        cleared = _payload(
+            await tool.triggers_write(action="update", trigger_id="edit-triage", triage_instructions=""),
+        )
+        assert cleared["status"] == "ok", cleared
+        assert cleared["trigger"]["triage"] is None
 
 
 @pytest.mark.asyncio
@@ -1633,7 +1770,7 @@ async def test_dry_run_matches_and_runs_triage_without_side_effects(tmp_path: Pa
             prompt="Wake on deploy",
             pattern=r"\bdeploy\b",
             triage_instructions="Only prod failures",
-            triage_model="fast",
+            triage_judgment="quick",
             once=True,
         )
         await tool.triggers_write(
@@ -2185,7 +2322,7 @@ async def test_dry_run_skips_target_self_and_non_human_bots_without_invoking_tri
             pattern=r"deploy",
             include_bots=False,
             triage_instructions="Only prod",
-            triage_model="fast",
+            triage_judgment="quick",
         )
         await tool.triggers_write(
             action="watch_room",
@@ -2194,7 +2331,7 @@ async def test_dry_run_skips_target_self_and_non_human_bots_without_invoking_tri
             pattern=r"deploy",
             include_bots=True,
             triage_instructions="Only prod",
-            triage_model="fast",
+            triage_judgment="quick",
         )
         await tool.triggers_write(
             action="watch_room",
@@ -2204,7 +2341,7 @@ async def test_dry_run_skips_target_self_and_non_human_bots_without_invoking_tri
             include_bots=True,
             target_agent="ops_team",
             triage_instructions="Only prod",
-            triage_model="fast",
+            triage_judgment="quick",
         )
 
     watcher_id = f"@mindroom_watcher:{domain}"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -170,6 +171,19 @@ def test_listing_shows_only_the_viewers_contacts_and_their_side(portal: dict[str
     (agent,) = page["agents"]
     assert agent["agent_name"] == "mind_alice"
     assert (agent["configured_rules"], agent["judged"]) == (["Never share keys."], False)
+
+
+@pytest.mark.parametrize(("alias", "judged"), [(None, True), ("contact-review", True), ("disabled", False)])
+def test_listing_reports_resolved_contact_judgment(portal: dict[str, Any], alias: str | None, *, judged: bool) -> None:
+    """The flag includes an inherited default backend and excludes an explicit disable."""
+    payload = deepcopy(PAYLOAD)
+    payload["judgments"] = {name: {"provider": "typesafe"} for name in ("default", "contact-review")}
+    payload["personal_agents"]["mind"]["agent"]["contacts"]["judgment"] = alias
+    publish_api_payload(main.app, payload)
+
+    [agent] = _get(portal, "alice")["agents"]
+    assert agent["agent_name"] == "mind_alice"
+    assert agent["judged"] is judged
 
 
 def test_a_bridge_alias_sees_its_canonical_owners_contacts(portal: dict[str, Any]) -> None:

@@ -3162,7 +3162,6 @@ async def test_prior_notice_survives_actual_next_provider_request_and_tool_round
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pending_media", [False, True])
 @pytest.mark.parametrize("selection", [False, True])
-@pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("reaction", [None, "👀"])
 async def test_response_runner_binds_agent_mid_turn_judge(  # noqa: PLR0915
     tmp_path: Path,
@@ -3170,21 +3169,15 @@ async def test_response_runner_binds_agent_mid_turn_judge(  # noqa: PLR0915
     *,
     pending_media: bool,
     selection: bool,
-    enabled: bool,
     reaction: str | None,
 ) -> None:
-    """Agent opt-in reaches the real tool loop while unprepared media keeps wrap-up."""
+    """Inherited mid-turn judgment reaches the real tool loop while unprepared media keeps wrap-up."""
     bot = _bot(tmp_path)
     bot.client.room_send.return_value = nio.RoomSendResponse.from_dict({"event_id": "$reaction"}, "!room:localhost")
     runner = unwrap_extracted_collaborator(bot._response_runner)
-    runner.deps.runtime.config.agents[bot.agent_name].mid_turn = (
-        MidTurnConfig(
-            judgment=LLMJudgmentConfig(provider="llm", model="default"),
-            defer_reaction=reaction,
-        )
-        if enabled
-        else None
-    )
+    config = runner.deps.runtime.config
+    config.judgments["default"] = LLMJudgmentConfig(provider="llm", model="default")
+    config.defaults.mid_turn = MidTurnConfig(defer_reaction=reaction)
     judge = ScriptedModel([answer('{"decision": false}')])
     install_model_providers(monkeypatch, {"default": judge})
     envelope = _envelope(target=MessageTarget.resolve("!room:localhost", "$thread", "$event"))
@@ -3217,9 +3210,8 @@ async def test_response_runner_binds_agent_mid_turn_judge(  # noqa: PLR0915
 
     def note_progress(text: str) -> None:
         progress = runner.lifecycle_coordinator.visible_progress_callback(envelope.target)
-        assert (progress is not None) is enabled
-        if progress is not None:
-            progress(text, ())
+        assert progress is not None
+        progress(text, ())
 
     def queue_followup() -> str:
         """Queue a follow-up while the turn works."""
@@ -3266,15 +3258,13 @@ async def test_response_runner_binds_agent_mid_turn_judge(  # noqa: PLR0915
         ]
         assert reactions == (
             [{"m.relates_to": {"rel_type": "m.annotation", "event_id": "$queued", "key": "👀"}}]
-            if enabled and not pending_media and reaction
+            if not pending_media and reaction
             else []
         )
-        assert any(message.content == "WRAP UP NOW" for message in model.requests[-1].messages) is (
-            pending_media or not enabled
-        )
-        assert len(judge.requests) == (1 if enabled and not pending_media else 0)
+        assert any(message.content == "WRAP UP NOW" for message in model.requests[-1].messages) is pending_media
+        assert len(judge.requests) == (1 if not pending_media else 0)
         assert runner.lifecycle_coordinator.visible_progress_callback(envelope.target) is None
-        if enabled and not pending_media:
+        if not pending_media:
             evidence = "\n".join(str(message.content) for message in judge.requests[0].messages)
             assert "I have located the requested file" in evidence
             assert "Later text" not in evidence

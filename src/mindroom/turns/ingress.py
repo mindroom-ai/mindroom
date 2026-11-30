@@ -19,6 +19,7 @@ from mindroom.coalescing.batch import (
 from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
 from mindroom.coalescing.ingress_ticket import IngressTicket
 from mindroom.commands.parsing import CommandType
+from mindroom.config.resolution import participation as agent_participation
 from mindroom.constants import ROUTE_REVISION_KEY, ROUTE_TEAM_OWNER_KEY
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_handoff import (
@@ -585,8 +586,7 @@ class TurnIngress:
         key: CoalescingKey,
     ) -> float:
         """Resolve adaptive eligibility before queue admission without delaying ordinary text."""
-        agent = self.deps.runtime.config.agents.get(self.deps.agent_name)
-        participation = agent.participation if agent is not None else None
+        participation = agent_participation(self.deps.runtime.config, self.deps.agent_name)
         if (
             participation is None
             or participation.debounce_seconds <= 0

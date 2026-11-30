@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import math
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
@@ -292,30 +293,42 @@ def test_source_spec_validations() -> None:
     assert roundtripped.match["merged"] is True
 
 
-def test_triage_spec_validations() -> None:
-    """TriageSpec enforces provider-specific model and threshold rules."""
-    llm_triage = TriageSpec(instructions="Act if urgent", provider="llm", model="haiku")
-    assert llm_triage.model == "haiku"
-    assert llm_triage.threshold is None
+def test_triage_spec_normalizes_fields_and_defaults() -> None:
+    """Triage stores a trimmed alias or a dynamic default, with a consumer-owned threshold."""
+    default = TriageSpec(instructions="  Act if urgent  ")
+    assert default.instructions == "Act if urgent"
+    assert default.judgment is None
+    assert default.threshold == pytest.approx(0.8)
 
-    with pytest.raises(ValidationError):
-        TriageSpec(instructions="Act if urgent", provider="llm", model=None)
+    named = TriageSpec(instructions="Check", judgment="  urgent  ", threshold=0.0)
+    assert named.judgment == "urgent"
+    assert named.threshold == 0.0
+    assert TriageSpec(instructions="Check", threshold=1.0).threshold == 1.0
 
-    with pytest.raises(ValidationError):
-        TriageSpec(instructions="Act if urgent", provider="llm", model="haiku", threshold=0.8)
 
-    typesafe_triage = TriageSpec(instructions="Act if urgent", provider="typesafe")
-    assert typesafe_triage.model is None
-    assert typesafe_triage.threshold == pytest.approx(0.8)
-
-    decisions_triage = TriageSpec(instructions="Act if urgent", provider="openai_decisions", threshold=0.95)
-    assert decisions_triage.threshold == pytest.approx(0.95)
-
-    with pytest.raises(ValidationError):
-        TriageSpec(instructions="Act if urgent", provider="typesafe", model="haiku")
-
-    with pytest.raises(ValidationError):
-        TriageSpec(instructions="Act if urgent", provider="llm", model="haiku", timeout_seconds=31.0)
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("instructions", ""),
+        ("instructions", "  "),
+        ("judgment", ""),
+        ("judgment", "  "),
+        ("judgment", "  disabled  "),
+        ("threshold", -0.1),
+        ("threshold", 1.1),
+        ("threshold", math.nan),
+        ("threshold", math.inf),
+        ("threshold", None),
+        ("provider", "llm"),
+        ("model", "cheap"),
+        ("timeout_seconds", 1.0),
+    ],
+)
+def test_triage_spec_rejects_invalid_fields(field: str, value: object) -> None:
+    """Triage rejects blank fields, disabled, invalid thresholds, and legacy backend options."""
+    with pytest.raises(ValidationError) as exc_info:
+        TriageSpec.model_validate({"instructions": "Check", field: value})
+    assert exc_info.value.errors()[0]["loc"] == (field,)
 
 
 def test_target_and_record_origin_validations() -> None:

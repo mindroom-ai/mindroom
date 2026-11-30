@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from mindroom.config.agent import AgentConfig
 from mindroom.config.contacts import CONTACT_CONTROL_TOOLS, ContactsConfig
 from mindroom.config.main import Config
+from mindroom.config.resolution import contacts_judgment
 
 
 def test_contacts_are_off_by_default() -> None:
@@ -30,32 +31,20 @@ def test_contacts_config_accepts_ordinary_tools_and_rejects_unknown_fields() -> 
         ContactsConfig.model_validate({"rule": ["Be brief."]})
 
 
-def test_judge_model_must_exist() -> None:
-    """A misspelled contacts.judgment model alias fails configuration like participation.judgment does."""
-    with pytest.raises(ValidationError, match="Unknown judgment model for agent 'helper': 'missing'"):
-        Config.model_validate(
-            {
-                "agents": {
-                    "helper": {
-                        "display_name": "Helper",
-                        "contacts": {"judgment": {"provider": "llm", "model": "missing"}},
-                    },
-                },
-            },
-        )
-    config = Config.model_validate(
-        {
-            "agents": {
-                "helper": {
-                    "display_name": "Helper",
-                    "contacts": {"judgment": {"provider": "llm", "model": "fast"}},
-                },
-            },
-            "models": {"fast": {"provider": "openai", "id": "fast-model"}},
-        },
-    )
-    assert config.agents["helper"].contacts is not None
-    assert config.agents["helper"].contacts.judgment is not None
+def test_contacts_judgment_alias_must_exist() -> None:
+    """Contacts refer to a configured backend, not directly to its LLM model."""
+    payload = {
+        "agents": {"helper": {"display_name": "Helper", "contacts": {"judgment": "review"}}},
+        "models": {"fast": {"provider": "openai", "id": "fast-model"}},
+    }
+    with pytest.raises(
+        ValidationError,
+        match=r"agents\.helper\.contacts\.judgment references unknown judgment 'review'",
+    ):
+        Config.model_validate(payload)
+
+    config = Config.model_validate({**payload, "judgments": {"review": {"provider": "llm", "model": "fast"}}})
+    assert contacts_judgment(config, "helper") is config.judgments["review"]
 
 
 def test_remote_agents_default_to_none_and_refuse_duplicates() -> None:

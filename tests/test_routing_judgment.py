@@ -16,6 +16,7 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import RouterConfig
+from mindroom.config.resolution import router_judgment
 from mindroom.constants import ROUTER_AGENT_NAME, SOURCE_KIND_KEY, TEAM_MEMBERS_CONTENT_KEY, THREAD_SUMMARY_CONTENT_KEY
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
@@ -40,7 +41,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelRequest, StreamEvent
 
 
-def _config(judgment: dict | None = None) -> Config:
+def _config(judgment: dict | None = None, *, threshold: float = 0.8) -> Config:
     return Config.model_validate(
         {
             "models": {"default": {"provider": "openai", "id": "test"}},
@@ -50,7 +51,8 @@ def _config(judgment: dict | None = None) -> Config:
                 "hidden": {"display_name": "hidden", "role": "Private unrelated agent"},
             },
             "teams": {"crew": {"display_name": "crew", "agents": ["code", "research"], "role": "Combined work"}},
-            "router": {"judgment": judgment or {"provider": "typesafe"}},
+            "judgments": {"default": judgment or {"provider": "typesafe"}},
+            "router": {"threshold": threshold},
         },
     )
 
@@ -80,7 +82,13 @@ def _paths(tmp_path: Path) -> RuntimePaths:
     return replace(test_runtime_paths(tmp_path), process_env={"TYPESAFE_API_KEY": "synthetic"})
 
 
-def _choice_provider(monkeypatch: pytest.MonkeyPatch, choice: str | None) -> list[dict]:
+def _choice_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    choice: str | None,
+    *,
+    confidence: float = 1.0,
+    question_id: str = "responder_selection",
+) -> list[dict]:
     posted = []
 
     async def post(_self: JudgmentClient, body: bytes) -> bytes:
@@ -90,12 +98,12 @@ def _choice_provider(monkeypatch: pytest.MonkeyPatch, choice: str | None) -> lis
             {
                 "model": _PINNED_MODEL,
                 "answers": {
-                    "responder_selection": {
+                    question_id: {
                         "type": "choice",
                         "choice": choice,
-                        "confidence": 1,
+                        "confidence": confidence,
                         "probabilities": {
-                            key: int(key == choice) for key in payload["questions"]["responder_selection"]["criteria"]
+                            key: int(key == choice) for key in payload["questions"][question_id]["criteria"]
                         },
                     },
                 },
@@ -105,6 +113,49 @@ def _choice_provider(monkeypatch: pytest.MonkeyPatch, choice: str | None) -> lis
 
     install_judgment_post(monkeypatch, post)
     return posted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("threshold", "expected"), [(0.7, "code"), (0.71, "research")])
+async def test_router_responder_uses_the_site_threshold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    threshold: float,
+    expected: str,
+) -> None:
+    """The registered backend's choice is accepted at the router threshold, or falls back to ordinary routing."""
+    legacy = _providers(monkeypatch)
+    posted = _choice_provider(monkeypatch, "candidate_0", confidence=0.7)
+
+    result = await routing.suggest_responder(
+        "Help",
+        ["code", "research"],
+        _config(threshold=threshold),
+        _paths(tmp_path),
+    )
+
+    assert result == ResponderSelection(expected)
+    assert len(posted) == 1
+    assert bool(legacy) is (expected == "research")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("threshold", "expected"), [(0.7, "code"), (0.71, "research")])
+async def test_thread_responder_uses_the_site_threshold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    threshold: float,
+    expected: str,
+) -> None:
+    """A low-confidence judgment in a thread keeps its last responder."""
+    posted = _choice_provider(monkeypatch, "candidate_0", confidence=0.7, question_id="thread_responder")
+
+    paths = _paths(tmp_path)
+    config = bind_runtime_paths(_config(threshold=threshold), paths)
+    selection = await judge_thread_responder("Help", ["code", "research"], "research", config, paths, ())
+
+    assert selection == ResponderSelection(expected)
+    assert len(posted) == 1
 
 
 @pytest.mark.asyncio
@@ -287,8 +338,8 @@ async def test_disabled_judgment_keeps_existing_router(tmp_path: Path, monkeypat
     legacy = _providers(monkeypatch)
     posted = _choice_provider(monkeypatch, "candidate_0")
     config = _config()
-    config.router.judgment = None
-    result = await routing.suggest_responder("Help", ["code", "research"], config, test_runtime_paths(tmp_path))
+    config.router.judgment = "disabled"
+    result = await routing.suggest_responder("Help", ["code", "research"], config, _paths(tmp_path))
     assert result is not None
     assert result.entity_name == "research"
     assert len(legacy) == 1
@@ -297,11 +348,11 @@ async def test_disabled_judgment_keeps_existing_router(tmp_path: Path, monkeypat
 
 def test_router_validates_llm_judgment_model() -> None:
     """Router choice judgment accepts a configured model alias and points out missing aliases."""
-    assert _config({"provider": "llm", "model": "default"}).router.judgment == LLMJudgmentConfig(
+    assert router_judgment(_config({"provider": "llm", "model": "default"})) == LLMJudgmentConfig(
         provider="llm",
         model="default",
     )
-    with pytest.raises(ValidationError, match=r"Unknown router\.judgment\.model.*missing"):
+    with pytest.raises(ValidationError, match="missing"):
         _config({"provider": "llm", "model": "missing"})
 
 
@@ -350,7 +401,7 @@ async def test_typesafe_routing_uses_shared_client_and_fallback(
         _paths(tmp_path),
         process_env={"TYPESAFE_API_KEY": "" if scenario == "missing_key" else "synthetic"},
     )
-    config = _config({"provider": "typesafe", "threshold": 0.0 if scenario == "tie" else 0.8})
+    config = _config(threshold=0.0 if scenario == "tie" else 0.8)
     result = await routing.suggest_responder("Help with Python", ["code", "research"], config, paths)
     assert result is not None
     assert result.entity_name == ("code" if scenario == "select" else "research")
@@ -378,7 +429,7 @@ async def test_default_and_jev_fallback_use_same_llm_router(tmp_path: Path, monk
     config.router.model = "cheap_router"
     paths = replace(test_runtime_paths(tmp_path), process_env={"TYPESAFE_API_KEY": ""})
     fallback = await routing.suggest_responder("Help", ["code", "research"], config, paths)
-    config.router.judgment = None
+    config.router.judgment = "disabled"
     ordinary = await routing.suggest_responder("Help", ["code", "research"], config, paths)
     assert fallback == ordinary == routing.ResponderSelection("research")
     assert len(prompts) == 2
@@ -391,7 +442,7 @@ async def test_llm_router_context_drops_tool_markers(tmp_path: Path, monkeypatch
     """The LLM router reads an agent reply's text without its display markers."""
     prompts = _providers(monkeypatch)
     config = _config()
-    config.router.judgment = None
+    config.router.judgment = "disabled"
     trace = [ToolTraceEntry(type="tool_call_completed", tool_name="shell", args_preview="cmd=ls")]
     history = [
         ResolvedVisibleMessage.synthetic(
@@ -459,6 +510,7 @@ async def test_thread_choice_uses_variant_e_and_preserves_prior_on_failure(
     if "hidden" in candidates:
         config.agents["hidden"].private = AgentPrivateConfig(per="user")
     config.models["steering"] = config.models["default"]
+    config.judgments.clear()
     config.router = RouterConfig(model="steering")
     bind_runtime_paths(config, paths)
     model = ScriptedModel([answer(output)])
@@ -528,7 +580,7 @@ async def test_thread_judge_can_choose_the_last_team_separately_from_all_partici
     """A joint reply by two agents need not bring in the third agent who replied earlier."""
     paths = test_runtime_paths(tmp_path)
     config = bind_runtime_paths(_config(), paths)
-    config.router.judgment = None
+    config.router.judgment = "disabled"
     candidates = ["hidden", "code", "research"]
     ids = entity_identity_registry(config, paths).current_ids
     history = [
@@ -562,7 +614,7 @@ async def test_thread_judge_keeps_private_delegators_only_as_solo_candidates(
     """Shared agents that delegate to private agents can reply alone but not on inferred teams."""
     paths = test_runtime_paths(tmp_path)
     config = _config()
-    config.router.judgment = None
+    config.router.judgment = "disabled"
     config.agents["hidden"].private = AgentPrivateConfig(per="user")
     config.agents["delegate"] = AgentConfig(display_name="delegate", delegate_to=["hidden"])
     config = bind_runtime_paths(config, paths)
@@ -600,9 +652,8 @@ async def test_implicit_thread_judge_uses_effective_router_model(
     paths = test_runtime_paths(tmp_path)
     config = bind_runtime_paths(_config(), paths)
     config.models.update(dict.fromkeys(("room", "thread", "explicit"), config.models["default"]))
-    config.router.judgment = (
-        LLMJudgmentConfig(provider="llm", model="explicit") if expected_model == "explicit" else None
-    )
+    config.judgments["explicit"] = LLMJudgmentConfig(provider="llm", model="explicit")
+    config.router.judgment = "explicit" if expected_model == "explicit" else "disabled"
     room_id, thread_id = "!room:localhost", "$thread:localhost"
     set_room_model_override(paths, room_id=room_id, model_name="room")
     if expected_model != "room":

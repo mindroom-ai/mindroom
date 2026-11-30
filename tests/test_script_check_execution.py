@@ -531,7 +531,7 @@ async def test_live_subprocess_ticks_state_ergonomics_triage_dispatch_and_guards
                 h,
                 "sc_live",
                 src,
-                triage=TriageSpec(instructions="Approve", model="default"),
+                triage=TriageSpec(instructions="Approve"),
                 reopen_on_fire=True,
             )
             with (

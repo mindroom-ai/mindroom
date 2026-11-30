@@ -14,6 +14,7 @@ from mindroom.api import config_lifecycle
 from mindroom.api.auth import require_connections_user
 from mindroom.api.connection_agents import CONNECTIONS_HEADERS, EmptyMutation, require_connections_same_origin
 from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.config.resolution import contacts_judgment
 from mindroom.contacts import flow
 from mindroom.contacts.parties import agent_party, owner_contact_agents, party_name
 from mindroom.contacts.store import (
@@ -185,7 +186,7 @@ def _agent_view(config: Config, runtime_paths: RuntimePaths, agent_name: str, co
     return ContactAgent(
         agent_name=agent_name,
         configured_rules=list(contacts.rules),
-        judged=contacts.judgment is not None,
+        judged=contacts_judgment(config, agent_name) is not None,
         tool_choices=choices,
     )
 

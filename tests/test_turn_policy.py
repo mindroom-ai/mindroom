@@ -1218,8 +1218,8 @@ async def test_participation_follows_only_opted_in_agent(
     selected = policy.adaptive_participation(context=context, room=room, requester_user_id=_SENDER)
     if agent_name == "general":
         assert plan.kind == "respond"
-        assert plan.response_action.participation is config.agents["general"].participation
-        assert selected is config.agents["general"].participation
+        assert plan.response_action.participation == config.agents["general"].participation
+        assert selected == config.agents["general"].participation
     else:
         assert plan.kind == "ignore"
         assert selected is None

@@ -12,13 +12,16 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator,
 
 from mindroom.config.access import InviteAcceptancePolicy, ResponderAccessConfig  # noqa: TC001
 from mindroom.config.automations import AutomationList  # noqa: TC001
-from mindroom.config.judgment import JudgmentConfig  # noqa: TC001
+from mindroom.config.cold_cache import ColdCacheConfig  # noqa: TC001
+from mindroom.config.judgment import JudgmentAlias, JudgmentThreshold  # noqa: TC001
 from mindroom.config.legacy_fields import (
     RETIRED_DEFAULTS_FIELDS,
     drop_retired_fields,
     reject_legacy_defaults_fields,
     strip_legacy_dynamic_workflow_overrides,
 )
+from mindroom.config.mid_turn import MidTurnConfig  # noqa: TC001
+from mindroom.config.participation import ParticipationConfig  # noqa: TC001
 from mindroom.config.room_activity import RoomActivityConfig
 from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.tool_aliases import ToolNames, canonical_tool_name
@@ -624,6 +627,18 @@ class DefaultsConfig(BaseModel):
     )
     knowledge_graph: bool = Field(default=False, description="Default knowledge graph setting")
     knowledge_graph_edits: bool = Field(default=True, description="Default knowledge graph edits setting")
+    participation: ParticipationConfig | None = Field(
+        default=None,
+        description="Default adaptive participation settings for all agents",
+    )
+    mid_turn: MidTurnConfig | None = Field(
+        default=None,
+        description="Default judgments for messages queued during any agent response",
+    )
+    cold_cache: ColdCacheConfig | None = Field(
+        default=None,
+        description="Default cold-cache switches for agents with a compatible cheap model",
+    )
     cheap_model: str | None = Field(
         default=None,
         description="Cheaper model key for agents without their own cheap_model, used by cold_cache",
@@ -1232,9 +1247,14 @@ class RouterConfig(BaseModel):
         description="Model to use for routing decisions",
         json_schema_extra=dashboard_hint(reference="model"),
     )
-    judgment: JudgmentConfig | None = Field(
+    judgment: JudgmentAlias | None = Field(
         default=None,
-        description="Optional System One, OpenAI Decisions, or tool-free LLM judgment for responder and team-mode selection",
+        description="Judgment alias for responder and team-mode selection; unset inherits judgments.default",
+        json_schema_extra=dashboard_hint(reference="judgment_or_disabled"),
+    )
+    threshold: JudgmentThreshold = Field(
+        default=0.65,
+        description="Minimum probability to accept the routing judgment (ignored by LLM judgments)",
     )
     # LEGACY_COMPAT: `router.accept_invites` in a config file.
     # Legacy format: `accept_invites: true|false|[patterns]` under `router:`, which chose the invites the router took.

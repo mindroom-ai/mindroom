@@ -6,6 +6,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.config.judgment import LLMJudgmentConfig
+from mindroom.config.resolution import mid_turn, mid_turn_judgment
 from mindroom.judgment.evaluator import create_judgment_evaluator
 from mindroom.logging_config import get_logger
 from mindroom.mid_turn import MID_TURN_QUESTION, MidTurnGate, message_text_for_judgment
@@ -32,20 +33,23 @@ def create_mid_turn_gate(
     on_defer: Callable[[str, str], Awaitable[None]] | None = None,
 ) -> MidTurnGate | None:
     """Bind one response's decision owner without performing inference."""
-    agent = config.agents.get(envelope.agent_name)
-    settings = agent.mid_turn if agent is not None else None
+    settings = mid_turn(config, envelope.agent_name)
     if settings is None:
         return None
+    backend = mid_turn_judgment(config, settings)
+    if backend is None:
+        return None
     evaluate = create_judgment_evaluator(
-        settings.judgment,
+        backend,
         config,
         runtime_paths,
         owner=f"{runtime_paths.storage_root}:{envelope.agent_name}",
         question_id=MID_TURN_QUESTION.id,
+        threshold=settings.threshold,
     )
     if evaluate is None:
         return None
-    threshold = None if isinstance(settings.judgment, LLMJudgmentConfig) else settings.judgment.threshold
+    threshold = None if isinstance(backend, LLMJudgmentConfig) else settings.threshold
 
     async def may_finish(request: JudgmentRequest) -> bool | None:
         result = await evaluate(request)

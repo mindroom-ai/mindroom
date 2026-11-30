@@ -7,6 +7,19 @@ from pydantic import BaseModel, ConfigDict, Field
 from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.validation import CredentialServiceName
 
+DEFAULT_JUDGMENT = "default"
+DISABLED_JUDGMENT = "disabled"
+
+JudgmentAlias = Annotated[str, Field(min_length=1, pattern=r"\S")]
+JudgmentThreshold = Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)]
+
+
+def reject_disabled_judgment(alias: str | None, *, message: str) -> str | None:
+    """Reject the opt-out sentinel at a site that requires a judgment."""
+    if alias == DISABLED_JUDGMENT:
+        raise ValueError(message)
+    return alias
+
 
 class LLMJudgmentConfig(BaseModel):
     """Use a configured model alias for a structured judgment."""
@@ -29,17 +42,10 @@ class LLMJudgmentConfig(BaseModel):
 
 
 class _ProbabilityBackendConfig(BaseModel):
-    """Accept a decision API's answer only at a task-specific probability."""
+    """Connection settings shared by probability backends."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    threshold: float = Field(
-        default=0.8,
-        ge=0.0,
-        le=1.0,
-        allow_inf_nan=False,
-        description="Minimum probability required to accept an answer",
-    )
     timeout_seconds: float = Field(
         default=1.5,
         gt=0.0,

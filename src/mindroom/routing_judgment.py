@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.agent_descriptions import describe_agent
 from mindroom.config.judgment import LLMJudgmentConfig
+from mindroom.config.resolution import router_judgment
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.judgment.conversation import message_judgment_text
@@ -41,7 +42,7 @@ async def judge_responder(
     thread_context: Sequence[ResolvedVisibleMessage] | None,
 ) -> ResponderSelection | None:
     """Return None to use ordinary routing, or an accepted candidate/no-fit choice."""
-    settings = config.router.judgment
+    settings = router_judgment(config)
     if settings is None or not 2 <= len(candidates) <= 253:
         return None
     choices = {f"candidate_{index}": name for index, name in enumerate(candidates)}
@@ -82,6 +83,7 @@ async def judge_responder(
         runtime_paths,
         owner=f"{runtime_paths.storage_root}:router",
         question_id=question.id,
+        threshold=config.router.threshold,
     )
     if evaluate is None:
         return None
@@ -184,7 +186,7 @@ async def judge_thread_responder(
     )
     if request is None:
         return fallback
-    settings = config.router.judgment or LLMJudgmentConfig(
+    settings = router_judgment(config) or LLMJudgmentConfig(
         provider="llm",
         model=resolve_turn_model(
             config,
@@ -200,6 +202,7 @@ async def judge_thread_responder(
         runtime_paths,
         owner=f"{runtime_paths.storage_root}:router",
         question_id=question.id,
+        threshold=config.router.threshold,
     )
     if evaluate is None:
         return fallback

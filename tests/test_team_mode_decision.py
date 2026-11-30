@@ -8,6 +8,7 @@ mode selection runs separately at execution time via ``select_ad_hoc_team_mode``
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -19,6 +20,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig, RouterConfig
+from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.llm.errors import ProviderError
 from mindroom.matrix.identity import MatrixID
 from mindroom.teams.formation import (
@@ -33,8 +35,10 @@ from mindroom.usage.stats import collect_admin_usage
 from tests.conftest import bind_runtime_paths, install_model_providers, runtime_paths_for, test_runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, usage
 from tests.identity_helpers import actual_entity_usernames, entity_ids, entity_name_for_id, persist_entity_accounts
+from tests.judgment_helpers import install_judgment_post
 
 if TYPE_CHECKING:
+    from mindroom.judgment.client import JudgmentClient
     from mindroom.llm.usage import MessageMetrics
 
 
@@ -351,7 +355,8 @@ async def test_team_mode_uses_choice_judgment_or_keeps_provisional_mode(
     """The dedicated judge can refine the team mode; abstention keeps the action's mode."""
     config = Config(
         models={"default": ModelConfig(provider="openai", id="routing")},
-        router=RouterConfig(judgment=LLMJudgmentConfig(provider="llm", model="default")),
+        judgments={"team-mode": LLMJudgmentConfig(provider="llm", model="default")},
+        router=RouterConfig(judgment="team-mode"),
     )
     model = ScriptedModel([answer(json.dumps({"choice": choice}))])
     install_model_providers(monkeypatch, {"default": model})
@@ -368,6 +373,45 @@ async def test_team_mode_uses_choice_judgment_or_keeps_provisional_mode(
     body = json.loads(model.requests[0].messages[-1].get_content_string())
     assert body["question"]["id"] == "team_mode"
     assert set(body["question"]["criteria"]) == {"coordinate", "collaborate"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("threshold", "expected"), [(0.7, TeamMode.COLLABORATE), (0.71, TeamMode.COORDINATE)])
+async def test_team_mode_uses_the_router_threshold(tmp_path, monkeypatch, threshold: float, expected: TeamMode) -> None:
+    """A low-confidence judgment keeps the provisional mode; accepted choices can change it."""
+    config = Config.model_validate(
+        {"judgments": {"default": {"provider": "typesafe"}}, "router": {"threshold": threshold}},
+    )
+    paths = replace(test_runtime_paths(tmp_path), process_env={"TYPESAFE_API_KEY": "synthetic"})
+
+    async def post(_self: JudgmentClient, body: bytes) -> bytes:
+        assert tuple(json.loads(body)["questions"]) == ("team_mode",)
+        return json.dumps(
+            {
+                "model": _PINNED_MODEL,
+                "answers": {
+                    "team_mode": {
+                        "type": "choice",
+                        "choice": "collaborate",
+                        "confidence": 0.7,
+                        "probabilities": {"collaborate": 0.9, "coordinate": 0.1},
+                    },
+                },
+                "usage": {"input_tokens": 20, "output_tokens": 1},
+            },
+        ).encode()
+
+    install_judgment_post(monkeypatch, post)
+    assert (
+        await select_ad_hoc_team_mode(
+            "Compare the two sketches",
+            ["maya", "fin"],
+            config,
+            paths,
+            fallback_mode=TeamMode.COORDINATE,
+        )
+        is expected
+    )
 
 
 @pytest.mark.asyncio

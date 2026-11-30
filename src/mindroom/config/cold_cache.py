@@ -2,7 +2,8 @@
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from mindroom.config.judgment import JudgmentConfig, LLMJudgmentConfig
+from mindroom.config.judgment import JudgmentAlias, JudgmentThreshold
+from mindroom.config.schema_hints import dashboard_hint
 
 
 class ColdCacheConfig(BaseModel):
@@ -10,16 +11,21 @@ class ColdCacheConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    enabled: bool = Field(default=True, description="Whether to consider switching cold threads to the cheap model")
     idle_seconds: int | None = Field(
         default=None,
         ge=1,
         description="Idle seconds before a thread counts as cold; unset uses the route's cache lifetime, or 3600 without one",
     )
-    judgment: JudgmentConfig | None = Field(
+    judgment: JudgmentAlias | None = Field(
         default=None,
-        description="LLM model alias, TypeSafe, or OpenAI Decisions backend; unset asks the cheap model itself",
+        description=(
+            "Judgment alias; unset inherits judgments.default. If there is no default, or judgment is disabled, "
+            "ask the cheap model itself"
+        ),
+        json_schema_extra=dashboard_hint(reference="judgment_or_disabled"),
     )
-
-    def effective_judgment(self, cheap_model: str) -> JudgmentConfig:
-        """Return the configured backend, defaulting to the cheap model as an LLM judge."""
-        return self.judgment or LLMJudgmentConfig(provider="llm", model=cheap_model)
+    threshold: JudgmentThreshold = Field(
+        default=0.8,
+        description="Minimum probability to switch to the cheap model (ignored by LLM judgments)",
+    )

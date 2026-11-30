@@ -3037,7 +3037,8 @@ class TestAutoRouting:
         stream: bool,
     ) -> None:
         """An accepted no-fit returns an error before invoking any response agent."""
-        test_config.router.judgment = TypeSafeJudgmentConfig(provider="typesafe")
+        test_config.judgments["router"] = TypeSafeJudgmentConfig(provider="typesafe")
+        test_config.router.judgment = "router"
         runtime_paths = replace(
             test_runtime_paths(tmp_path),
             process_env={"OPENAI_COMPAT_ALLOW_UNAUTHENTICATED": "true", "TYPESAFE_API_KEY": "synthetic"},

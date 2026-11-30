@@ -28,6 +28,7 @@ from mindroom.api.config_lifecycle import ApiSnapshot, ApiState
 from mindroom.api.plugin_routes import mount_plugin_routes
 from mindroom.config.agent import AgentConfig
 from mindroom.config.auth import AuthorizationConfig
+from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.config.plugin import PluginEntryConfig
@@ -702,7 +703,7 @@ async def test_service_emit_event_fanout_aliases_audience_thread_binding_and_acc
         _personal_rule(
             "alias_rule",
             owner_user_id=_OWNER_ALIAS,
-            triage=TriageSpec(instructions="check", provider="llm", model="cheap"),
+            triage=TriageSpec(instructions="check", judgment="cheap"),
         ),
         _personal_rule("bound_mention", kind="mention"),
         _personal_rule("disabled_rule", enabled=False),
@@ -1242,6 +1243,7 @@ def _seam_env(tmp_path: Path, *, connected_users: set[str] | None = None) -> _Se
             },
             rooms={"priv": {"display_name": "Private"}, "shared": {"display_name": "Shared"}},
             models={"default": ModelConfig(provider="openai", id="gpt-test")},
+            judgments={"default": LLMJudgmentConfig(provider="llm", model="default")},
             triggers=TriggersConfig(
                 enabled=True,
                 reactive_enabled=True,
@@ -1763,7 +1765,6 @@ async def test_dry_run_test_unavailable_registered_source_errors_without_yaml_fa
         kind="alert",
         match={"severity": "high"},
         triage_instructions="Only wake for urgent alerts.",
-        triage_model="default",
         prompt="Handle alert",
     )
     assert created["status"] == "ok", created

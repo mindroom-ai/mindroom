@@ -712,7 +712,7 @@ async def test_room_message_poll_end_to_end_triage_once_and_cursor_persistence(t
         _room_message_rule(
             "tr_watch",
             once=True,
-            triage=TriageSpec(instructions="Act only on outages", provider="llm", model="cheap"),
+            triage=TriageSpec(instructions="Act only on outages", judgment="cheap"),
         ),
         initial_cursor=RoomCursor(created_ts=10_000, logical_event_id="$start"),
     )
@@ -1059,7 +1059,7 @@ async def test_drain_retry_reuses_claimed_triage_and_delivers_on_retry(tmp_path:
     store.create_trigger(
         _external_event_rule(
             "tr_retry",
-            triage=TriageSpec(instructions="Act on merge", provider="llm", model="cheap"),
+            triage=TriageSpec(instructions="Act on merge", judgment="cheap"),
         ),
     )
     store.enqueue_firing("tr_retry", "deliv-1", _external_event("deliv-1"))
@@ -1117,14 +1117,14 @@ async def test_drain_skips_disabled_and_expired_rules_without_triage(tmp_path: P
         _external_event_rule(
             "tr_dis",
             enabled=False,
-            triage=TriageSpec(instructions="Act", provider="llm", model="cheap"),
+            triage=TriageSpec(instructions="Act", judgment="cheap"),
         ),
     )
     store.create_trigger(
         _external_event_rule(
             "tr_exp",
             expires_at=time.time() - 5.0,
-            triage=TriageSpec(instructions="Act", provider="llm", model="cheap"),
+            triage=TriageSpec(instructions="Act", judgment="cheap"),
         ),
     )
     store.enqueue_firing("tr_dis", "d1", _external_event("d1"))
@@ -1664,7 +1664,7 @@ async def test_source_access_rechecked_before_triage_and_delivery_for_room_messa
         "tr_leave_room",
         room_id=_ROOM_A,
         target_room_id=_ROOM_B,
-        triage=TriageSpec(instructions="Is this urgent?", provider="llm", model="cheap"),
+        triage=TriageSpec(instructions="Is this urgent?", judgment="cheap"),
     )
     store.create_trigger(rule)
     store.enqueue_firing(
@@ -1999,7 +1999,7 @@ async def test_pre_triage_target_bot_check_and_policy_rate_limit_avoid_wasting_t
         _external_event_rule(
             "tr_once_wait",
             once=True,
-            triage=TriageSpec(instructions="Important?", provider="llm", model="cheap"),
+            triage=TriageSpec(instructions="Important?", judgment="cheap"),
         ),
     )
     store.enqueue_firing("tr_once_wait", "deliv-w1", _external_event("deliv-w1"))
@@ -2047,7 +2047,7 @@ async def test_pre_triage_target_bot_check_and_policy_rate_limit_avoid_wasting_t
     rule_hi = _external_event_rule(
         "tr_policy_cap",
         once=False,
-        triage=TriageSpec(instructions="Check", provider="llm", model="cheap"),
+        triage=TriageSpec(instructions="Check", judgment="cheap"),
     ).model_copy(update={"max_fires_per_hour": 60})
     store.create_trigger(rule_hi)
     store.enqueue_firing("tr_policy_cap", "deliv-p1", _external_event("deliv-p1"))
@@ -2141,7 +2141,7 @@ async def test_target_access_checked_before_triage_and_claim_preserves_once_rule
         _external_event_rule(
             "tr_once_triaged_left",
             once=True,
-            triage=TriageSpec(instructions="Important?", provider="llm", model="cheap"),
+            triage=TriageSpec(instructions="Important?", judgment="cheap"),
         ),
     )
     store.create_trigger(_external_event_rule("tr_once_plain_left", once=True))
@@ -2232,7 +2232,7 @@ async def test_drain_refreshes_config_per_firing_and_after_triage(tmp_path: Path
         _external_event_rule(
             "tr_mid_triage",
             once=True,
-            triage=TriageSpec(instructions="Check", provider="llm", model="cheap"),
+            triage=TriageSpec(instructions="Check", judgment="cheap"),
         ),
     )
     store.enqueue_firing("tr_mid_triage", "deliv-mt1", _external_event("deliv-mt1"))
@@ -2344,13 +2344,13 @@ async def test_cross_room_source_responder_auth_revocation_skips_room_message_an
         "tr_cross_msg_revoked",
         room_id=_ROOM_A,
         target_room_id=_ROOM_B,
-        triage=TriageSpec(instructions="Only urgent", model="cheap", provider="llm"),
+        triage=TriageSpec(instructions="Only urgent", judgment="cheap"),
     )
     tag_rule = _thread_tag_rule(
         "tr_cross_tag_revoked",
         room_id=_ROOM_A,
         thread_id=_THREAD_A,
-    ).model_copy(update={"triage": TriageSpec(instructions="Only urgent", model="cheap", provider="llm")})
+    ).model_copy(update={"triage": TriageSpec(instructions="Only urgent", judgment="cheap")})
     store.create_trigger(msg_rule)
     store.create_trigger(
         tag_rule,

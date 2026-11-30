@@ -7541,7 +7541,7 @@ async def test_adaptive_text_admission_delays_then_passes_participation(
     """Agent participation delays ad hoc room text and follows it through response admission."""
     config.agents["general"].rooms = []
     config.rooms = {}
-    config.agents["general"].participation = ParticipationConfig(
+    config.defaults.participation = ParticipationConfig(
         debounce_seconds=30.0 if mention else 0.1,
         decline_reaction="👍",
     )
@@ -7569,7 +7569,7 @@ async def test_adaptive_text_admission_delays_then_passes_participation(
         assert harness.runner.requests[0].participation is None
         assert "my thought" in harness.runner.requests[0].prompt
     else:
-        assert harness.runner.requests[0].participation is config.agents["general"].participation
+        assert harness.runner.requests[0].participation == config.defaults.participation
         assert harness.runner.requests[0].participation.decline_reaction == "👍"
     await harness.gate.drain_all()
 
@@ -9851,7 +9851,8 @@ async def test_ordinary_explicit_team_keeps_coordinate_fallback_despite_route_ow
 ) -> None:
     """An ordinary message cannot opt in to the routed team's collaboration fallback."""
     config = _two_agent_config(tmp_path)
-    config.router.judgment = LLMJudgmentConfig(provider="llm", model="default")
+    config.judgments["router"] = LLMJudgmentConfig(provider="llm", model="default")
+    config.router.judgment = "router"
     install_model_providers(monkeypatch, {"default": ScriptedModel([answer('{"choice":null}')])})
     harness = _build_harness(config, tmp_path)
     room = _room_with_members(config, "general", "research")

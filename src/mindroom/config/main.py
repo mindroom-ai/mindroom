@@ -40,7 +40,7 @@ from mindroom.config.budgets import BudgetsConfig  # noqa: TC001
 from mindroom.config.calls import CallsConfig, CascadedCallProfile, LiveCallProfile
 from mindroom.config.egress_broker import EgressBrokerConfig
 from mindroom.config.email_invites import EmailInvitesConfig
-from mindroom.config.judgment import LLMJudgmentConfig
+from mindroom.config.judgment import DEFAULT_JUDGMENT, DISABLED_JUDGMENT, JudgmentConfig, LLMJudgmentConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig, RerankerConfig
 from mindroom.config.knowledge_graph import KnowledgeGraphConfig
 from mindroom.config.legacy_access import AccessMigrationError, migrate_access_config_data
@@ -81,8 +81,11 @@ from mindroom.config.resolution import (
     authored_compaction_model_fields,
     authored_tool_entries,
     automation_block_reason,
+    cold_cache_cheap_model_issue,
     configured_entity,
     memory_backend,
+    mid_turn,
+    mid_turn_judgment,
     resolve_agent,
     resolve_scope,
     uses_knowledge_graph,
@@ -139,7 +142,7 @@ if TYPE_CHECKING:
     from mindroom.agent_policy import AgentPolicySeed, ResolvedAgentPolicy
     from mindroom.config.agent import RoomReplyMode
     from mindroom.config.generated_agents import GeneratedAgentInfo
-    from mindroom.config.judgment import JudgmentConfig
+    from mindroom.config.mid_turn import MidTurnConfig
     from mindroom.config.personal_agents import PersonalAgentInstance
     from mindroom.room_settings import RoomThreadMode, SettingRead
     from mindroom.tool_system.worker_routing import WorkerScope
@@ -174,6 +177,7 @@ _OPTIONAL_SECTION_NAMES = (
     "room_models",
     "room_thread_summary_models",
     "knowledge_bases",
+    "judgments",
     "mcp_servers",
     "prompts",
     "matrix_space",
@@ -421,6 +425,11 @@ class Config(BaseModel):
     email_invites: EmailInvitesConfig = Field(
         default_factory=EmailInvitesConfig,
         description="Invites to a room by email through the email_invite tool",
+    )
+    judgments: dict[str, JudgmentConfig] = Field(
+        default_factory=dict,
+        description="Named judgment backends (optional 'default' is inherited by active judgment sites)",
+        json_schema_extra=dashboard_hint(key_placeholder="default"),
     )
     router: RouterConfig = Field(default_factory=RouterConfig, description="Router configuration")
     personal_agents: dict[str, PersonalAgentTemplateConfig] = Field(
@@ -1581,32 +1590,73 @@ class Config(BaseModel):
         room = resolve_room_scoped_value(self.rooms, room_id, runtime_paths)
         return "auto" if room is None else room.reply_mode
 
-    def _validate_judgment_model(self, judgment: JudgmentConfig | None, label: str) -> None:
-        if isinstance(judgment, LLMJudgmentConfig) and judgment.model not in self.models:
-            msg = self._unknown_model_message(label, judgment.model)
+    def _validate_judgment_reference(self, alias: str | None, site: str) -> None:
+        if alias not in (None, DISABLED_JUDGMENT) and alias not in self.judgments:
+            msg = f"{site}.judgment references unknown judgment {alias!r}; define it in judgments"
+            raise ValueError(msg)
+
+    def _validate_judgment_registry(self) -> None:
+        for alias, backend in self.judgments.items():
+            if not alias.strip() or alias == DISABLED_JUDGMENT:
+                msg = f"Invalid judgments key {alias!r}: keys must not be blank or {DISABLED_JUDGMENT!r}"
+                raise ValueError(msg)
+            if isinstance(backend, LLMJudgmentConfig) and backend.model not in self.models:
+                msg = self._unknown_model_message(f"judgments.{alias}.model", backend.model)
+                raise ValueError(msg)
+
+    def _require_mid_turn_backend(self, settings: MidTurnConfig | None, site: str) -> None:
+        if settings is not None and settings.enabled and mid_turn_judgment(self, settings) is None:
+            msg = f"{site} needs mid_turn.judgment or judgments.{DEFAULT_JUDGMENT}"
             raise ValueError(msg)
 
     @model_validator(mode="after")
+    def validate_judgments(self) -> Config:
+        """Validate every configured judgment backend and authored reference."""
+        self._validate_judgment_registry()
+        self._validate_judgment_reference(self.router.judgment, "router")
+        for feature, settings in (
+            ("participation", self.defaults.participation),
+            ("mid_turn", self.defaults.mid_turn),
+            ("cold_cache", self.defaults.cold_cache),
+        ):
+            if settings is not None:
+                self._validate_judgment_reference(settings.judgment, f"defaults.{feature}")
+        for base, agent in (
+            *((f"agents.{name}", agent) for name, agent in self.agents.items()),
+            *((f"personal_agents.{name}.agent", template.agent) for name, template in self.personal_agents.items()),
+        ):
+            for feature, settings in (
+                ("participation", agent.participation),
+                ("mid_turn", agent.mid_turn),
+                ("cold_cache", agent.cold_cache),
+                ("contacts", agent.contacts),
+            ):
+                if settings is not None:
+                    self._validate_judgment_reference(settings.judgment, f"{base}.{feature}")
+
+        self._require_mid_turn_backend(self.defaults.mid_turn, "defaults.mid_turn")
+        for agent_name in self.agents:
+            self._require_mid_turn_backend(mid_turn(self, agent_name), f"agents.{agent_name}.mid_turn")
+        return self
+
+    @model_validator(mode="after")
     def validate_agent_helper_models(self) -> Config:
-        """Validate dedicated judgment and skill-review model aliases."""
-        self._validate_judgment_model(self.router.judgment, "router.judgment.model")
+        """Validate explicit cheap models and dedicated listen and skill-review model aliases."""
         if self.defaults.cheap_model is not None and self.defaults.cheap_model not in self.models:
             msg = self._unknown_model_message("defaults.cheap_model", self.defaults.cheap_model)
             raise ValueError(msg)
         for agent_name, agent in self.agents.items():
-            for settings in (agent.participation, agent.mid_turn, agent.cold_cache, agent.contacts):
-                if settings is not None:
-                    self._validate_judgment_model(settings.judgment, f"judgment model for agent {agent_name!r}")
-            cheap_model = agent_cheap_model(self, agent_name)
-            # An inherited default is checked only where an agent uses it.
-            if cheap_model is not None and (agent.cheap_model is not None or agent.cold_cache is not None):
-                self._validate_cheap_model(agent_name, agent.model, cheap_model)
-            elif agent.cold_cache is not None:
-                msg = (
-                    f"cold_cache needs a cheap_model for agent {agent_name!r}; "
-                    "set agents.<name>.cheap_model or defaults.cheap_model"
-                )
-                raise ValueError(msg)
+            if agent.cold_cache is not None and agent.cold_cache.enabled:
+                cheap_model = agent_cheap_model(self, agent_name)
+                if cheap_model is None:
+                    msg = (
+                        f"cold_cache needs a cheap_model for agent {agent_name!r}; "
+                        "set agents.<name>.cheap_model or defaults.cheap_model"
+                    )
+                    raise ValueError(msg)
+                self._validate_cheap_model(agent_name, cheap_model)
+            elif agent.cheap_model is not None:
+                self._validate_cheap_model(agent_name, agent.cheap_model)
             if agent.listen is not None and agent.listen.model is not None and agent.listen.model not in self.models:
                 msg = self._unknown_model_message(f"listen model for agent {agent_name!r}", agent.listen.model)
                 raise ValueError(msg)
@@ -1616,25 +1666,9 @@ class Config(BaseModel):
                 raise ValueError(msg)
         return self
 
-    def _validate_cheap_model(self, agent_name: str, agent_model: str, cheap_model: str) -> None:
-        """Keep a cheap-model turn from compacting history the agent model still needs."""
-        if cheap_model not in self.models:
-            msg = self._unknown_model_message(f"cheap_model for agent {agent_name!r}", cheap_model)
-            raise ValueError(msg)
-        if cheap_model == agent_model:
-            msg = f"cheap_model must differ from the model of agent {agent_name!r}"
-            raise ValueError(msg)
-        cheap_window = self.get_model_context_window(cheap_model)
-        agent_window = self.get_model_context_window(agent_model)
-        # Without a window on both sides, compaction cannot keep the cheap model's turns in bounds.
-        if (cheap_window is None) != (agent_window is None) or (
-            cheap_window is not None and agent_window is not None and cheap_window < agent_window
-        ):
-            msg = (
-                f"cheap_model {cheap_model!r} for agent {agent_name!r} needs a context window "
-                f"at least as large as {agent_model!r}, and both or neither must set one"
-            )
-            raise ValueError(msg)
+    def _validate_cheap_model(self, agent_name: str, cheap_model: str) -> None:
+        if issue := cold_cache_cheap_model_issue(self, agent_name, cheap_model):
+            raise ValueError(issue)
 
     @model_validator(mode="after")
     def validate_knowledge_chunk_context_models(self) -> Config:

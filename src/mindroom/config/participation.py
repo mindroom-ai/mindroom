@@ -2,7 +2,7 @@
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from mindroom.config.judgment import JudgmentConfig
+from mindroom.config.judgment import JudgmentAlias, JudgmentThreshold
 from mindroom.config.schema_hints import dashboard_hint
 
 
@@ -11,6 +11,7 @@ class ParticipationConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    enabled: bool = Field(default=True, description="Whether to decide when to join existing multi-human threads")
     debounce_seconds: float = Field(
         default=3.0,
         ge=0.0,
@@ -30,7 +31,15 @@ class ParticipationConfig(BaseModel):
         pattern=r"\S",
         description="Reaction such as 👍 added to a deliberately declined message; unset keeps declines invisible",
     )
-    judgment: JudgmentConfig | None = Field(
+    judgment: JudgmentAlias | None = Field(
         default=None,
-        description="Separate judgment backend for the decision; unset uses the agent's reply model",
+        description=(
+            "Judgment alias; unset inherits judgments.default. If there is no default, or judgment is disabled, "
+            "use the agent's reply model"
+        ),
+        json_schema_extra=dashboard_hint(reference="judgment_or_disabled"),
+    )
+    threshold: JudgmentThreshold = Field(
+        default=0.5,
+        description="Minimum probability to participate (probability backends only; ignored by LLM judgments)",
     )

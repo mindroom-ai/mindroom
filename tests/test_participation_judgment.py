@@ -75,23 +75,31 @@ def _response(probability: object = 0.9, *, model: str = _PINNED_MODEL) -> bytes
 def _gate(
     tmp_path: Path,
     *,
-    threshold: float = 0.8,
+    threshold: float | None = None,
     key: str = "test-secret",
     timeout: float = 1.5,
     backend: str = "typesafe",
 ) -> ParticipationGate:
     paths = replace(test_runtime_paths(tmp_path), process_env={"TYPESAFE_API_KEY": key})
-    config = Config(
-        agents={"helper": {"display_name": "Helper"}},
-        models={"cheap": {"provider": "openai", "id": "cheap"}},
+    config = Config.model_validate(
+        {
+            "agents": {"helper": {"display_name": "Helper"}},
+            "models": {"cheap": {"provider": "openai", "id": "cheap"}},
+            "judgments": {}
+            if backend == "missing"
+            else {
+                "default": {"provider": "llm", "model": "cheap", "timeout_seconds": timeout}
+                if backend == "llm"
+                else {"provider": "typesafe", "timeout_seconds": timeout},
+            },
+        },
     )
     persist_entity_accounts(config, paths)
     participation = ParticipationConfig.model_validate(
         {
             "instructions": "Offer technical help.",
-            "judgment": {"provider": "typesafe", "threshold": threshold, "timeout_seconds": timeout}
-            if backend == "typesafe"
-            else {"provider": "llm", "model": "cheap", "timeout_seconds": timeout},
+            **({"threshold": threshold} if threshold is not None else {}),
+            **({"judgment": "disabled"} if backend == "disabled" else {}),
         },
     )
     return ParticipationGate(
@@ -127,11 +135,15 @@ async def _reply(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("score", "approved"), [(0.8, True), (0.79, False)])
+@pytest.mark.parametrize(
+    ("score", "threshold", "approved"),
+    [(0.5, None, True), (0.49, None, False), (0.8, 0.8, True), (0.79, 0.8, False)],
+)
 async def test_typesafe_controls_real_gate_without_model_check(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     score: float,
+    threshold: float | None,
     approved: bool,
 ) -> None:
     """Threshold mistakes or a redundant in-model check change the delivered answer."""
@@ -144,7 +156,7 @@ async def test_typesafe_controls_real_gate_without_model_check(
 
     install_judgment_post(monkeypatch, post)
     model = ScriptedModel([answer("Useful answer"), answer("Useful answer")])
-    gate = _gate(tmp_path, key=" \ttest-secret\n")
+    gate = _gate(tmp_path, key=" \ttest-secret\n", threshold=threshold)
     messages = [
         Message(role="system", content="Private workspace instructions"),
         Message(
@@ -163,6 +175,7 @@ async def test_typesafe_controls_real_gate_without_model_check(
 
     [summary] = observed
     assert (summary.question_id, summary.decision) == ("participation", approved)
+    assert summary.threshold == (threshold if threshold is not None else 0.5)
     assert gate.approved is approved
     assert len(posted) == 1
     assert posted[0]["questions"]["participation"]["type"] == "noul"
@@ -327,8 +340,11 @@ async def test_dedicated_llm_uses_same_gate_without_calling_reply_model_for_deci
     gate = _gate(tmp_path, backend="llm", key="")
     messages = [Message(role="system", content="Private system prompt"), Message(role="user", content="Any ideas?")]
 
-    record = await _reply(reply, gate, messages)
+    with capture_logs() as logs:
+        record = await _reply(reply, gate, messages)
 
+    [evaluated] = [entry for entry in logs if entry["event"] == "Judgment evaluated"]
+    assert evaluated["threshold"] is None
     assert (record.content or "") == ("Useful answer" if approved else "")
     assert gate.approved is approved
     assert selected == ["cheap"]
@@ -407,7 +423,13 @@ def _decisions(
     """Return a gate judged by OpenAI Decisions, the agents' Matrix IDs, and the request bodies it posts."""
     paths = test_runtime_paths(tmp_path)
     get_runtime_shared_credentials_manager(paths).save_credentials("openai", {"api_key": "test-openai-key"})
-    config = Config(agents=_AGENTS, models={"default": {"provider": "openai", "id": "reply"}})
+    config = Config.model_validate(
+        {
+            "agents": _AGENTS,
+            "models": {"default": {"provider": "openai", "id": "reply"}},
+            "judgments": {"decisions": {"provider": "openai_decisions"}},
+        },
+    )
     ids = {name: matrix_id.full_id for name, matrix_id in entity_ids(config, paths).items()}
     posted: list[dict[str, Any]] = []
 
@@ -417,7 +439,7 @@ def _decisions(
 
     install_judgment_post(monkeypatch, post)
     participation = ParticipationConfig.model_validate(
-        {"instructions": "Offer technical help.", "judgment": {"provider": "openai_decisions"}},
+        {"instructions": "Offer technical help.", "judgment": "decisions"},
     )
     decider = create_participation_decider(participation, config, paths, agent_name="helper")
     return ParticipationGate(instructions=participation.instructions, decider=decider), ids, posted
@@ -752,13 +774,15 @@ async def test_credential_like_content_falls_back_to_the_reply_model(
 
 
 @pytest.mark.asyncio
-async def test_without_a_judgment_backend_the_reply_model_judges(tmp_path: Path) -> None:
+@pytest.mark.parametrize("backend", ["missing", "disabled"])
+async def test_without_a_judgment_backend_the_reply_model_judges(tmp_path: Path, backend: str) -> None:
     """No backend keeps the reply model's decision and logs it."""
-    del tmp_path
+    gate = _gate(tmp_path, backend=backend)
+    assert gate.decider is None
     model = ScriptedModel([answer(_RESPOND), answer("Useful answer")])
 
     with capture_logs() as logs:
-        record = await _reply(model, ParticipationGate(), [Message(role="user", content="Any ideas?")])
+        record = await _reply(model, gate, [Message(role="user", content="Any ideas?")])
 
     assert record.content == "Useful answer"
     judged = [entry for entry in logs if entry["event"] == "Participation judged"]

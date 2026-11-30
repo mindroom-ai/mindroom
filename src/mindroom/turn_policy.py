@@ -16,6 +16,7 @@ from mindroom.authorization import (
 )
 from mindroom.commands.desktop_commands import desktop_room_agent
 from mindroom.commands.parsing import CommandType
+from mindroom.config.resolution import participation as agent_participation
 from mindroom.constants import ROUTER_AGENT_NAME, RuntimePaths
 from mindroom.contacts.turns import contact_room, unmentioned_message_answerer
 from mindroom.dispatch_source import ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND, ScheduledHistoryBudget
@@ -180,8 +181,7 @@ class TurnPolicy:
         room_id: str,
     ) -> ParticipationConfig | None:
         """Resolve this agent's participation for proven untagged multi-human context."""
-        agent = self.deps.runtime.config.agents.get(self.deps.agent_name)
-        participation = agent.participation if agent is not None else None
+        participation = agent_participation(self.deps.runtime.config, self.deps.agent_name)
         if (
             participation is not None
             and context.is_thread
