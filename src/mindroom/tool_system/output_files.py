@@ -310,7 +310,7 @@ def _validate_raw_output_path(raw_path: object) -> tuple[str, Path] | str:
     return error if error is not None else (raw_path, relative_path)
 
 
-def _validate_output_path(
+def _validate_output_path(  # noqa: PLR0911 - Keep each invalid path diagnostic distinct.
     policy: ToolOutputFilePolicy,
     raw_path: object,
     *,
@@ -473,17 +473,21 @@ def _write_atomic(
     try:
         # Open the workspace as spelled so a workspace replaced by a link is refused, not followed.
         with open_directory_within_root(
-            policy.workspace_root.expanduser(), relative_path.parent, create=True
+            policy.workspace_root.expanduser(),
+            relative_path.parent,
+            create=True,
         ) as dir_fd:
             name = relative_path.name
             with atomic_write_file_at(dir_fd, name, file_mode=file_mode, replace=not auto_save) as target:
                 write(target)
                 byte_count = target.tell()
                 if byte_count > policy.max_bytes:
-                    raise _OutputTooLarge(_output_size_error(byte_count, policy.max_bytes, auto_save=auto_save))
+                    raise _OutputTooLargeError(  # noqa: TRY301 - Abort the enclosing atomic transaction.
+                        _output_size_error(byte_count, policy.max_bytes, auto_save=auto_save),
+                    )
             if auto_save:
                 sweep_generated_output(dir_fd, name_pattern=_AUTO_SAVE_NAME, active_names={name})
-    except _OutputTooLarge as exc:
+    except _OutputTooLargeError as exc:
         return str(exc)
     except OSError as exc:
         logger.warning("tool_output_redirect_write_failed", error_type=type(exc).__name__)
@@ -491,7 +495,7 @@ def _write_atomic(
     return byte_count
 
 
-class _OutputTooLarge(ValueError):
+class _OutputTooLargeError(ValueError):
     """Abort an atomic write before it can publish an oversized output."""
 
 

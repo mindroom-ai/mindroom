@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Literal
 
 from mindroom.llm.runs import RunStatus
 from mindroom.logging_config import get_logger
-from mindroom.shell.spill_receipt import SHELL_RESULT_HEADER, ShellSpillReceipt, extract_shell_spill_receipt
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -46,9 +45,23 @@ TOOL_OUTPUT_PRUNE_MIN_BYTES = 2_048
 _SAVED_OUTPUT_KEY = "mindroom_tool_output"
 _PROTECTED_TOOL_NAMES = frozenset({"tool_search"})
 _PLACEHOLDER = "[Earlier tool output omitted from replay ("
-_RENDERED = re.compile(rf"{SHELL_RESULT_HEADER}{re.escape(_PLACEHOLDER)}")
+_SHELL_RESULT_HEADER = (
+    r"(?:\[worker: [^\n]*\]\n)?(?:(?:Timed out\.|Stopped after [0-9.e+-]+s\.)\n)?(?:Exit code -?[0-9]+\n)?"
+)
+# LEGACY_COMPAT: Plain-text shell spill receipts (introduced in v2026.11.716).
+# Legacy format: a generated spill name in the leading shell receipt line, after optional worker/status headers.
+# Last legacy release: v2026.11.734; unified spills use the canonical saved_to_file envelope instead.
+# Handling: retain the original status and saved path in v1/v2 pruning, without reading the file.
+# Coverage: tests/test_tool_pruning.py::test_shell_parser_and_projection_preserve_status_and_the_spill_reference
+_LEGACY_SPILL = re.compile(
+    rf"(?P<header>{_SHELL_RESULT_HEADER})"
+    r"\[(?:Inline preview clipped\. )?(?P<saved_clause>(?:Full output|First [0-9]+ (?:MiB|bytes)) saved to "
+    r"(?:[^\n]*/)?mindroom_tool_outputs/shell-spill-[0-9a-f]{32}\.txt)"
+    r"(?: \(inspect in parts with read_file offset/limit or grep/sed\)\.)?\](?=\n|\Z)",
+)
+_RENDERED = re.compile(rf"{_SHELL_RESULT_HEADER}{re.escape(_PLACEHOLDER)}")
 _AUTO_BACKGROUND = re.compile(
-    rf"{SHELL_RESULT_HEADER}Still running after [0-9]+(?:\.[0-9]+)?(?:e[+-][0-9]+)?s; "
+    rf"{_SHELL_RESULT_HEADER}Still running after [0-9]+(?:\.[0-9]+)?(?:e[+-][0-9]+)?s; "
     r"moved to the background \(PID [0-9]+\)\.\nLog: ",
 )
 
@@ -118,7 +131,7 @@ def is_inline_prunable_tool_output(message: Message) -> bool:
     return text is not None and _tool_output_source(text) == "inline"
 
 
-def _saved_output(text: str) -> tuple[str, int] | None:
+def _saved_output(text: str) -> tuple[str, int, str] | None:
     text = text.lstrip()
     if not text.startswith("{"):
         return None
@@ -140,14 +153,18 @@ def _saved_output(text: str) -> tuple[str, int] | None:
     if isinstance(envelope, dict) and envelope.get("status") == "saved_to_file":
         path, size = envelope.get("path"), envelope.get("bytes")
         if isinstance(path, str) and path.strip() and type(size) is int and size >= 0:
-            return path, size
+            code = envelope.get("exit_code")
+            status = "Timed out.\n" if envelope.get("timed_out") is True else ""
+            if type(code) is int and code:
+                status += f"Exit code {code}\n"
+            return path, size, status
     return None
 
 
-def _tool_output_source(text: str) -> tuple[str, int] | ShellSpillReceipt | Literal["inline", "verbatim"]:
+def _tool_output_source(text: str) -> tuple[str, int, str] | re.Match[str] | Literal["inline", "verbatim"]:
     if saved := _saved_output(text):
         return saved
-    if spill := extract_shell_spill_receipt(text):
+    if spill := _LEGACY_SPILL.match(text):
         return spill
     return "verbatim" if _AUTO_BACKGROUND.match(text) is not None or _looks_like_saved_output(text) else "inline"
 
@@ -165,11 +182,11 @@ def render_pruned_tool_output(
     text = message.content
     source = _tool_output_source(text)
     if isinstance(source, tuple):
-        path, size = source
-        return f"{_PLACEHOLDER}saved to {path}, {size:,} bytes); inspect in parts with read_file if needed.]"
-    if isinstance(source, ShellSpillReceipt):
+        path, size, status = source
+        return f"{status}{_PLACEHOLDER}saved to {path}, {size:,} bytes); inspect in parts with read_file if needed.]"
+    if isinstance(source, re.Match):
         return (
-            f"{source.header}{_PLACEHOLDER}{_byte_size(text):,} bytes). {source.saved_clause}"
+            f"{source['header']}{_PLACEHOLDER}{_byte_size(text):,} bytes). {source['saved_clause']}"
             " — inspect in parts with read_file if needed.]"
         )
     if source == "verbatim":

@@ -48,7 +48,7 @@ def minimal_bash_toolkit(
     async def bash(
         command: str,
         timeout: int | None = None,  # noqa: ASYNC109
-        tail: int = 100,
+        tail: int | None = None,
     ) -> str | ToolValue:
         """Run a Bash command and return its output.
 
@@ -57,13 +57,15 @@ def minimal_bash_toolkit(
             timeout: Seconds after which the command and every process it started are stopped. Values <= 120 stop
                 the command inline and return the output so far; null or > 120 moves it to the background after 120
                 seconds and stops it after ``timeout`` (if set) or when the turn ends.
-            tail: The number of output lines to return.
+            tail: Last lines of each stream to return, or null for the default inline limits.
 
         """
         if not command.strip():
             msg = "Bash requires a command"
             raise ValueError(msg)
-        arguments: dict[str, object] = {"args": command, "tail": tail}
+        arguments: dict[str, object] = {"args": command}
+        if tail is not None:
+            arguments["tail"] = tail
         if timeout is not None:
             arguments["timeout"] = timeout
         call = current_tool_call()

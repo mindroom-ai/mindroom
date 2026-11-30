@@ -117,11 +117,15 @@ def _parse_launch_payload(payload: dict[str, object]) -> tuple[dict[str, Any], s
     argv = [str(item) for item in argv_payload]
     if handle is not None and background_script_supervision_supported():
         argv = [sys.executable, "-P", "-s", "-m", "mindroom.shell.parent_death_exec", str(os.getpid()), *argv]
+    tail = payload.get("tail")
+    if tail is not None and type(tail) is not int:
+        msg = "run request 'tail' must be an integer or null"
+        raise TypeError(msg)
     common: dict[str, Any] = {
         "argv": argv,
         "env": {str(k): str(v) for k, v in env_payload.items()},
         "cwd": str(payload["cwd"]) if payload.get("cwd") is not None else None,
-        "tail": int(payload["tail"]),  # ty: ignore[invalid-argument-type]
+        "tail": tail,
         "output_destination": ShellOutputDestination.from_payload(payload.get("output_destination")),
         "spill_policy": ShellSpillPolicy.from_payload(payload.get("spill_policy")),
         "launch_failure_exits": payload.get("launch_failure_exits") is True,
@@ -338,7 +342,7 @@ async def run_command_via_supervisor(
     argv: list[str],
     env: dict[str, str],
     cwd: str | None,
-    tail: int,
+    tail: int | None = None,
     timeout: float | None,  # noqa: ASYNC109
     on_timeout: Literal["background", "kill"] = "background",
     on_progress: Callable[[str], None] | None = None,
@@ -390,7 +394,7 @@ async def spawn_background_via_supervisor(
     argv: list[str],
     env: dict[str, str],
     cwd: str | None,
-    tail: int = 100,
+    tail: int | None = None,
     handle: str | None = None,
     max_runtime_seconds: float | None = None,
     background_log: BackgroundLogPolicy | None = None,
@@ -493,6 +497,7 @@ def _parse_supervisor_response(line: bytes, *, output_file_handled_on_error: boo
     rc = payload.get("return_code")
     timed_out = payload.get("timed_out", False)
     bg_rejected = payload.get("background_rejected", False)
+    saved = payload.get("saved_output")
     if (
         not isinstance(message, str)
         or (handle is not None and not isinstance(handle, str))
@@ -500,10 +505,11 @@ def _parse_supervisor_response(line: bytes, *, output_file_handled_on_error: boo
         or not isinstance(exec_err, bool)
         or not isinstance(timed_out, bool)
         or not isinstance(bg_rejected, bool)
+        or (saved is not None and not isinstance(saved, dict))
         or (rc is not None and (isinstance(rc, bool) or not isinstance(rc, int)))
     ):
         return error("Error: Invalid shell supervisor response: invalid result fields.")
-    return ShellRunResult(message, handle, handled, exec_err, rc, timed_out, bg_rejected)
+    return ShellRunResult(message, handle, handled, exec_err, rc, timed_out, bg_rejected, saved_output=saved)
 
 
 def _wire_error_message(message: object, fallback: str) -> str:

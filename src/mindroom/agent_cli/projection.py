@@ -5,13 +5,11 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.llm.media import File
-from mindroom.shell.output_capture import bound_shell_spill_preview
 from mindroom.tool_system.output_files import (
     ToolOutputFileRequest,
     finalize_tool_output_file,
@@ -59,10 +57,6 @@ def project_cli_result(
         return result
     # ToolExecution already separated media. Don't save an existing receipt as another output file.
     threshold = min(policy.auto_save_threshold_bytes, _INLINE_BUDGET)
-    if tool_name == SHELL_FUNCTION and isinstance(result, str):
-        spill_preview = bound_shell_spill_preview(result, max_bytes=threshold, measure=_encoded_size)
-        if spill_preview is not None:
-            return spill_preview
     if isinstance(result, str) and _encoded_size(result) > _INLINE_BUDGET:
         threshold = 0
     bounded = replace(policy, auto_save_threshold_bytes=threshold)
@@ -70,18 +64,30 @@ def project_cli_result(
         ToolOutputFileRequest(bounded, tool_name, None),
         result,
     )
-    if isinstance(projected, dict):
-        output = cast("dict[str, object]", projected).get("mindroom_tool_output")
-        if isinstance(output, dict):
-            receipt = cast("dict[str, object]", output)
-            preview = receipt.get("preview")
-            if isinstance(preview, str):
-                # The writer's raw 8 KiB preview can also expand. Shorten only this
-                # display copy; the artifact already contains the exact full output.
-                while preview and _encoded_size(projected) > _INLINE_BUDGET:
-                    preview = preview[: len(preview) // 2]
-                    receipt["preview"] = f"{preview}\n[Preview shortened for CLI. Full tool output was saved to file.]"
-    return projected
+    return _bound_saved_preview(projected)
+
+
+def _bound_saved_preview(result: object) -> object:
+    if not isinstance(result, dict) or not isinstance(receipt := result.get("mindroom_tool_output"), dict):
+        return result
+    preview = receipt.get("preview")
+    if not isinstance(preview, str) or _encoded_size(result) <= _INLINE_BUDGET:
+        return result
+    tail = receipt.get("preview_position") == "tail"
+    header = ""
+    if tail:
+        for prefix in ("[worker: ", ("Exit code ", "Stopped after ")):
+            if preview.startswith(prefix):
+                line, sep, preview = preview.partition("\n")
+                header += line + sep
+    notice = "[Preview shortened for CLI. Full tool output was saved to file.]"
+    while _encoded_size(result) > _INLINE_BUDGET:
+        half = len(preview) // 2
+        preview = preview[len(preview) - half :] if tail else preview[:half]
+        receipt["preview"] = f"{header}{notice}\n{preview}" if tail else f"{preview}\n{notice}"
+        if not preview:
+            break
+    return result
 
 
 def register_cli_media(

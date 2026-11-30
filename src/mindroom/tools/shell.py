@@ -440,7 +440,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             if self._local_sandbox_active:
                 description = (
                     f"Run a command using the local sandbox ({self._local_sandbox}; network: {self._local_sandbox_network}). "
-                    "Returns the last `tail` lines. Commands stay in the foreground of the tool call, "
+                    "Returns output (or the last `tail` lines if set). Commands stay in the foreground of the tool call, "
                     "even in a managed job. Set `timeout` for long commands; don't detach them."
                 )
                 if not job_owns_execution():
@@ -626,7 +626,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
         async def run_shell_command(
             self,
             args: str | list[str],
-            tail: int = 100,
+            tail: int | None = None,
             timeout: int | None = None,  # noqa: ASYNC109
             worker: str | None = None,
             resource_profile: ScriptResourceProfileName | None = None,
@@ -637,7 +637,8 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
         ) -> str | ToolOutcome | ToolOutputFileHandled:
             """Run a command via non-login Bash (prepared env; pass ``["bash", "-lc", cmd]`` only if login startup is needed).
 
-            Returns last ``tail`` lines of stdout then stderr (all stderr on non-zero exit). Waits up to 120s in foreground:
+            Returns stdout then stderr, or the last ``tail`` lines of each if set. Large output is saved to a file with
+            a tail preview. Waits up to 120s in foreground:
             ``timeout`` <= 120 stops the process group inline and returns output so far; if still running at 120s, calls
             with ``background_after`` (unset) return a job handle (runs until done, ``timeout``, or cancel), while other
             calls (including subagents) background with PID/log/wait/stop commands and stop at ``timeout`` or turn end.
@@ -648,7 +649,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
 
             Args:
                 args: Shell command string (preferred; cd, &&, pipes, redirects), or argv list (no shell syntax).
-                tail: Output lines to return.
+                tail: Last lines of each stream to return, or null for the default inline limits.
                 timeout: Stop command + process group after N seconds (<= 120 inline; null/> 120 backgrounds at 120s).
                 worker: Named worker (1-32 lowercase letters/digits/hyphens); null uses normal worker.
                 resource_profile: Named worker size (small/standard/large; set on first call; null = default).
@@ -722,7 +723,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             self,
             args: str | list[str],
             justification: str,
-            tail: int = 100,
+            tail: int | None = None,
             timeout: int | None = None,  # noqa: ASYNC109
             workdir: str | None = None,
         ) -> str | ToolOutcome | ToolOutputFileHandled:
@@ -731,7 +732,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             Args:
                 args: Shell command string or argv list.
                 justification: Why this exact command needs host access outside the sandbox.
-                tail: Output lines to return.
+                tail: Last lines of each stream to return, or null for the default inline limits.
                 timeout: Stop after this many seconds, bounded by the foreground limit.
                 workdir: Existing directory for this call.
 
@@ -762,7 +763,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
         async def _run_command(
             self,
             args: str | list[str],
-            tail: int,
+            tail: int | None,
             timeout: int | None,  # noqa: ASYNC109
             workdir: str | None,
             subprocess_env: dict[str, str],
@@ -835,15 +836,21 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 report_tool_metadata(exit_code=result.return_code)
             if named_worker and result.execution_error:
                 raise ValueError(result.message)
-            value: str | ToolOutcome = (
+            saved = result.saved_output
+            if not result.failed and saved is not None:
+                return ToolOutputFileHandled(saved)
+            value = (
                 ToolOutcome(
-                    content=result.message,
+                    content=str(saved) if saved is not None else result.message,
                     is_error=True,
                     counts_as_tool_failure=result.execution_error or result.background_rejected,
+                    saved_output=saved,
                 )
                 if result.failed
                 else result.message
             )
-            return ToolOutputFileHandled(value) if result.output_file_handled else value
+            if saved is not None or result.output_file_handled or spill_policy is not None:
+                return ToolOutputFileHandled(value)
+            return value
 
     return MindRoomShellTools

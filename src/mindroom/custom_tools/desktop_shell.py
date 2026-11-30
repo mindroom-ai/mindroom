@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import time
 import weakref
@@ -185,7 +186,7 @@ class _DesktopShellRunner:
         self.timed_out = False
         self.exit_code: int | None = None
         self.warning: str | None = None
-        self.buffers = (ShellOutputBuffer(), ShellOutputBuffer())
+        self.buffers = (ShellOutputBuffer(max_lines=10_000), ShellOutputBuffer(max_lines=10_000))
         self.offsets = [0, 0]
 
     async def _raw(self, action: DesktopAction, params: _Params, wait: float) -> DesktopResponse:
@@ -394,7 +395,7 @@ class _DesktopShellRunner:
             return message
         self.capture.incomplete = True
         self.capture.interruption = message
-        return ToolOutputFileHandled(self.capture.publish(exit_code))
+        return ToolOutputFileHandled(json.dumps(self.capture.publish(exit_code)))
 
     def _format_timeout_result(self, *, tail: int, timeout_seconds: float, confirmed: bool) -> _Result:
         finished = self.state != "running"
@@ -423,7 +424,7 @@ class _DesktopShellRunner:
             if self.truncated or has_more:
                 fallback = "Desktop shell output was truncated before full delivery; no complete output file was saved."
                 return self._interrupt_or_return(self.warning or fallback, exit_code)
-            return ToolOutputFileHandled(self.capture.publish(exit_code))
+            return ToolOutputFileHandled(json.dumps(self.capture.publish(exit_code)))
         if exit_code is None:
             return "Error: Desktop shell command ended without an exit code."
         if exit_code != 0:

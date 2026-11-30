@@ -63,7 +63,7 @@ class BackgroundProcess:
     stdout_buf: ShellOutputBuffer = field(default_factory=ShellOutputBuffer)
     stderr_buf: ShellOutputBuffer = field(default_factory=ShellOutputBuffer)
     started_at: float = field(default_factory=time.monotonic)
-    tail: int = 100
+    tail: int | None = None
     finished: bool = False
     finished_at: float | None = None
     return_code: int | None = None
@@ -183,7 +183,7 @@ class ProcessRegistry:
         argv: list[str],
         env: dict[str, str],
         cwd: str | None,
-        tail: int = 100,
+        tail: int | None = None,
         kill_group_after_exit: bool = True,
         **options: Unpack[_LaunchOptions],
     ) -> ShellRunResult:
@@ -197,7 +197,7 @@ class ProcessRegistry:
         argv: list[str],
         env: dict[str, str],
         cwd: str | None,
-        tail: int,
+        tail: int | None = None,
         timeout: float | None,  # noqa: ASYNC109
         on_progress: Callable[[str], None] | None = None,
         kill_group_after_exit: bool = False,
@@ -223,7 +223,7 @@ class ProcessRegistry:
         argv: list[str],
         env: dict[str, str],
         cwd: str | None,
-        tail: int,
+        tail: int | None,
         kill_group_after_exit: bool,
         options: _LaunchOptions,
         *,
@@ -288,7 +288,7 @@ class ProcessRegistry:
         if record.finished:
             failed = record.return_code != 0
             output = record.stdout_buf.render(tail=record.tail)
-            errors = record.stderr_buf.render(tail=None if failed else record.tail)
+            errors = record.stderr_buf.render(tail=record.tail)
             result = f"Status: FINISHED (exit code {record.return_code}, ran for {elapsed:.1f}s)\n"
             if failed and record.stderr_buf:
                 result += f"Stderr:\n{errors}\n"
