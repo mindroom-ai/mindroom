@@ -33,7 +33,7 @@ from mindroom.logging_config import get_logger
 from mindroom.shell.background_log import BackgroundLogPolicy
 from mindroom.shell.output_capture import ShellOutputDestination, ShellSpillPolicy
 from mindroom.shell.registry import ProcessRegistry, ProcessStatus, SignalResult
-from mindroom.shell.runner import ShellRunResult, run_foreground
+from mindroom.shell.runner import SUPERVISOR_MAX_LINE_BYTES, ShellRunResult, run_foreground
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
@@ -42,7 +42,6 @@ logger = get_logger(__name__)
 
 SHELL_SUPERVISOR_SOCKET_ENV = "MINDROOM_SANDBOX_SHELL_SUPERVISOR_SOCKET"
 
-_REQUEST_LIMIT_BYTES = 4 * 1024 * 1024
 _PARENT_POLL_INTERVAL_SECONDS = 1.0
 _READY_PROBE_INTERVAL_SECONDS = 0.05
 _STARTUP_TIMEOUT_SECONDS = 30.0
@@ -117,11 +116,15 @@ def _parse_launch_payload(payload: dict[str, object]) -> tuple[dict[str, Any], s
     argv = [str(item) for item in argv_payload]
     if handle is not None and background_script_supervision_supported():
         argv = [sys.executable, "-P", "-s", "-m", "mindroom.shell.parent_death_exec", str(os.getpid()), *argv]
+    tail = payload.get("tail")
+    if tail is not None and type(tail) is not int:
+        msg = "run request 'tail' must be an integer or null"
+        raise TypeError(msg)
     common: dict[str, Any] = {
         "argv": argv,
         "env": {str(k): str(v) for k, v in env_payload.items()},
         "cwd": str(payload["cwd"]) if payload.get("cwd") is not None else None,
-        "tail": int(payload["tail"]),  # ty: ignore[invalid-argument-type]
+        "tail": tail,
         "output_destination": ShellOutputDestination.from_payload(payload.get("output_destination")),
         "spill_policy": ShellSpillPolicy.from_payload(payload.get("spill_policy")),
         "launch_failure_exits": payload.get("launch_failure_exits") is True,
@@ -155,7 +158,10 @@ async def _handle_launch(
         coro = registry.spawn_background(**bg_kwargs)
     else:
         timeout_payload = payload["timeout"]
-        response_timeout = None if timeout_payload is None else float(timeout_payload)  # ty: ignore[invalid-argument-type]
+        if timeout_payload is not None and not isinstance(timeout_payload, (int, float, str)):
+            msg = "run request 'timeout' must be a number or null"
+            raise TypeError(msg)
+        response_timeout = None if timeout_payload is None else float(timeout_payload)
         if max_runtime_seconds is not None:
             response_timeout = (
                 max_runtime_seconds if response_timeout is None else min(response_timeout, max_runtime_seconds)
@@ -236,11 +242,15 @@ async def _handle_connection(
         result = await _dispatch_request(registry, json.loads(line), reader, writer)
         if result is None:
             return
-        writer.write(json.dumps(asdict(result)).encode("utf-8") + b"\n")
+        frame = json.dumps(asdict(result)).encode()
+        if len(frame) >= SUPERVISOR_MAX_LINE_BYTES:
+            err = ShellRunResult("Error: Shell supervisor reply exceeds its wire limit.", execution_error=True)
+            frame = json.dumps(asdict(err)).encode()
+        writer.write(frame + b"\n")
         await writer.drain()
     except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
         with suppress(OSError):
-            err = ShellRunResult(f"Error: Invalid shell supervisor request: {exc}", execution_error=True)
+            err = ShellRunResult(f"Error: Invalid shell supervisor request: {str(exc)[:4096]}", execution_error=True)
             writer.write(json.dumps(asdict(err)).encode() + b"\n")
             await writer.drain()
     except OSError:
@@ -259,7 +269,7 @@ async def _serve(socket_path: str) -> int:
     server = await asyncio.start_unix_server(
         partial(_handle_connection, registry),
         path=socket_path,
-        limit=_REQUEST_LIMIT_BYTES,
+        limit=SUPERVISOR_MAX_LINE_BYTES,
     )
     orphaned = False
     async with server:
@@ -294,7 +304,7 @@ async def _send_async_request(
     post_send_output_handled: bool = False,
 ) -> ShellRunResult:
     try:
-        reader, writer = await asyncio.open_unix_connection(socket_path, limit=_REQUEST_LIMIT_BYTES)
+        reader, writer = await asyncio.open_unix_connection(socket_path, limit=SUPERVISOR_MAX_LINE_BYTES)
     except OSError as exc:
         return ShellRunResult(message=f"Error: Shell supervisor is unavailable: {exc}", execution_error=True)
     loop = asyncio.get_running_loop()
@@ -338,7 +348,7 @@ async def run_command_via_supervisor(
     argv: list[str],
     env: dict[str, str],
     cwd: str | None,
-    tail: int,
+    tail: int | None = None,
     timeout: float | None,  # noqa: ASYNC109
     on_timeout: Literal["background", "kill"] = "background",
     on_progress: Callable[[str], None] | None = None,
@@ -390,7 +400,7 @@ async def spawn_background_via_supervisor(
     argv: list[str],
     env: dict[str, str],
     cwd: str | None,
-    tail: int = 100,
+    tail: int | None = None,
     handle: str | None = None,
     max_runtime_seconds: float | None = None,
     background_log: BackgroundLogPolicy | None = None,
@@ -459,7 +469,7 @@ def _sync_supervisor_exchange(socket_path: str, request: dict[str, object]) -> b
         conn.connect(socket_path)
         conn.sendall(json.dumps(request).encode("utf-8") + b"\n")
         buffer = bytearray()
-        while b"\n" not in buffer and len(buffer) < _REQUEST_LIMIT_BYTES:
+        while b"\n" not in buffer and len(buffer) < SUPERVISOR_MAX_LINE_BYTES:
             if not (chunk := conn.recv(65536)):
                 break
             buffer.extend(chunk)
@@ -493,6 +503,7 @@ def _parse_supervisor_response(line: bytes, *, output_file_handled_on_error: boo
     rc = payload.get("return_code")
     timed_out = payload.get("timed_out", False)
     bg_rejected = payload.get("background_rejected", False)
+    saved = payload.get("saved_output")
     if (
         not isinstance(message, str)
         or (handle is not None and not isinstance(handle, str))
@@ -500,10 +511,11 @@ def _parse_supervisor_response(line: bytes, *, output_file_handled_on_error: boo
         or not isinstance(exec_err, bool)
         or not isinstance(timed_out, bool)
         or not isinstance(bg_rejected, bool)
+        or (saved is not None and not isinstance(saved, dict))
         or (rc is not None and (isinstance(rc, bool) or not isinstance(rc, int)))
     ):
         return error("Error: Invalid shell supervisor response: invalid result fields.")
-    return ShellRunResult(message, handle, handled, exec_err, rc, timed_out, bg_rejected)
+    return ShellRunResult(message, handle, handled, exec_err, rc, timed_out, bg_rejected, saved_output=saved)
 
 
 def _wire_error_message(message: object, fallback: str) -> str:
@@ -519,7 +531,8 @@ def _parse_status_response(line: bytes) -> ProcessStatus:
         isinstance(exit_code, int) and not isinstance(exit_code, bool) if state == "exited" else exit_code is None
     )
     if isinstance(state, str) and state in _VALID_STATUS_STATES and isinstance(message, str) and valid_exit:
-        return ProcessStatus(cast('Literal["running", "exited", "unknown", "error"]', state), exit_code, message)
+        kind = cast('Literal["running", "exited", "unknown", "error"]', state)
+        return ProcessStatus(kind, cast("int | None", exit_code), message)
     return ProcessStatus(
         "error",
         message=_wire_error_message(message, "Error: Invalid shell supervisor response: invalid status fields."),

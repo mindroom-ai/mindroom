@@ -517,7 +517,7 @@ async def test_shell_redirect_receipt_names_the_saved_file(
     storage = tmp_path / "storage"
     await run_turn(_config(), agent="coder", prompt="go", storage=storage, workdir=workdir)
 
-    receipt = json.loads(_last_tool_result(provider.requests[1]))["mindroom_tool_output"]
+    receipt = ast.literal_eval(_last_tool_result(provider.requests[1]))["mindroom_tool_output"]
     saved = storage / "agents" / "coder" / "workspace" / "mindroom_tool_outputs" / "out.txt"
     assert receipt["path"] == str(saved.resolve())
     assert saved.read_text().endswith("1\n2\n3\n")

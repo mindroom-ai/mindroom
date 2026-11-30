@@ -590,7 +590,6 @@ Matrix sync callback
 | `workers/backends/dedicated_launch.py` | The runner environment and startup manifest every dedicated Docker or Kubernetes worker starts with, from its backend's container layout |
 | `shell/process.py` | Managed OS process lifecycle, Linux idle/systemd slice launch wrapping, and Bash 126/127 launch classification (with `shell/_process_target.py` for verified cgroup v2 scope/session targeting and `shell/parent_death_exec.py` for parent-death supervision) |
 | `shell/output.py` | Pure shell output primitives: rolling tail buffers, bounded temp spools (`SpoolCapture`), stream draining, and completion/timeout formatters |
-| `shell/spill_receipt.py` | SDK- and filesystem-free recognition of shell output spill receipts |
 | `shell/output_capture.py` | Workspace output-file destination policy, completion validation, and atomic publication composing `SpoolCapture` |
 | `shell/background_log.py` | Bounded live log files, rotation/sweeping, and status trailers for auto-backgrounded shell runs |
 | `shell/environment.py` | Child environment and Bash startup handling for shell tool launches |

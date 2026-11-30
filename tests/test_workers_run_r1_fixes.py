@@ -310,6 +310,7 @@ async def test_r4_program_with_a_trailing_slash_keeps_it_and_is_never_opened(
 _FOUND = "{found}"
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("program", "on_path", "error", "expected"),
     [
@@ -333,7 +334,7 @@ _FOUND = "{found}"
         ("./name-xyz/", True, None, None),
     ],
 )
-def test_r4_launch_failure_is_classified_by_errno_and_the_given_name_alone(
+async def test_r4_launch_failure_is_classified_by_errno_and_the_given_name_alone(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     program: str,
@@ -351,7 +352,7 @@ def test_r4_launch_failure_is_classified_by_errno_and_the_given_name_alone(
     with monkeypatch.context() as patched:
         for owner, name in ((io, "open"), (os, "open"), (builtins, "open")):
             patched.setattr(owner, name, opened)
-        result = _launch_failure(
+        result = await _launch_failure(
             [program],
             {"PATH": str(tmp_path)},
             str(tmp_path),

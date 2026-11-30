@@ -63,7 +63,7 @@ class BackgroundProcess:
     stdout_buf: ShellOutputBuffer = field(default_factory=ShellOutputBuffer)
     stderr_buf: ShellOutputBuffer = field(default_factory=ShellOutputBuffer)
     started_at: float = field(default_factory=time.monotonic)
-    tail: int = 100
+    tail: int | None = None
     finished: bool = False
     finished_at: float | None = None
     return_code: int | None = None
@@ -138,7 +138,7 @@ def _adopted_message(
 
 def _kill_record(record: BackgroundProcess, *, stop_reason: StopReason | None = None) -> None:
     if record.output_capture is not None:
-        record.output_capture.close()
+        record.output_capture.spool.close()
     was_running = not record.finished
     if was_running:
         record.stop_reason = record.stop_reason or stop_reason
@@ -183,7 +183,7 @@ class ProcessRegistry:
         argv: list[str],
         env: dict[str, str],
         cwd: str | None,
-        tail: int = 100,
+        tail: int | None = None,
         kill_group_after_exit: bool = True,
         **options: Unpack[_LaunchOptions],
     ) -> ShellRunResult:
@@ -197,7 +197,7 @@ class ProcessRegistry:
         argv: list[str],
         env: dict[str, str],
         cwd: str | None,
-        tail: int,
+        tail: int | None = None,
         timeout: float | None,  # noqa: ASYNC109
         on_progress: Callable[[str], None] | None = None,
         kill_group_after_exit: bool = False,
@@ -223,7 +223,7 @@ class ProcessRegistry:
         argv: list[str],
         env: dict[str, str],
         cwd: str | None,
-        tail: int,
+        tail: int | None,
         kill_group_after_exit: bool,
         options: _LaunchOptions,
         *,
@@ -435,7 +435,7 @@ class ProcessRegistry:
             else:
                 if active.output_capture is not None:
                     output_path_notice = active.output_capture.destination.path
-                    active.output_capture.close()
+                    active.output_capture.spool.close()
                 record_capture = None
         if rejection is not None:
             await active.discard_unregistered()
@@ -547,11 +547,11 @@ class ProcessRegistry:
                 if (live := self._records.get(handle)) is not None:
                     if (spool := live._active_spool) is not None and not spool.closed:
                         spool.incomplete |= stdout_reader.cancelled() or stderr_reader.cancelled()
-                    if (capture := live.output_capture) is not None and not capture.closed:
+                    if (capture := live.output_capture) is not None and not capture.spool.closed:
                         try:
                             capture.publish(managed.returncode)
                         finally:
-                            capture.close()
+                            capture.spool.close()
                 record.finished = True
                 record.finished_at = time.monotonic()
                 record.return_code = managed.returncode

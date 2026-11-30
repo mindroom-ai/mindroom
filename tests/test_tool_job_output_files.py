@@ -763,5 +763,7 @@ async def test_failed_auto_saved_shell_job_wait_redirect_writes_json_receipt(
         assert saved_receipt["status"] == "saved_to_file"
         assert saved_receipt["auto_saved"] is True
         original_log = (case.workspace / saved_receipt["path"]).read_text(encoding="utf-8")
-        assert original_log == "Exit code 7\nOutput:\n" + "x" * 30_000 + "\nStderr:\n" + "y" * 30_000 + "\nbuild-fail"
+        assert saved_receipt["exit_code"] == 7
+        assert saved_receipt["preview_position"] == "tail"
+        assert original_log == "x" * 30_000 + "\nStderr:\n" + "y" * 30_000 + "\nbuild-fail\n"
         assert (await lookup(case.runtime, job_id, owner=case.owner, depth=0)).consumed

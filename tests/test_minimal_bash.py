@@ -25,8 +25,9 @@ def _provider_call(call_id: str | None) -> ToolCallContext:
 @pytest.mark.parametrize(
     ("kwargs", "name", "arguments"),
     [
-        ({"command": "echo hi"}, "run_shell_command", {"args": "echo hi", "tail": 100}),
-        ({"command": "echo hi", "timeout": 5}, "run_shell_command", {"args": "echo hi", "tail": 100, "timeout": 5}),
+        ({"command": "echo hi"}, "run_shell_command", {"args": "echo hi"}),
+        ({"command": "echo hi", "timeout": 5}, "run_shell_command", {"args": "echo hi", "timeout": 5}),
+        ({"command": "echo hi", "tail": 0}, "run_shell_command", {"args": "echo hi", "tail": 0}),
     ],
 )
 async def test_facade_passes_effective_canonical_binding(

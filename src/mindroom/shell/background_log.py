@@ -6,13 +6,11 @@ import contextlib
 import os
 import re
 import signal
-import stat
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Literal
 
-from mindroom.path_confinement import open_directory_within_root, open_regular_file_at
+from mindroom.path_confinement import open_directory_within_root, open_regular_file_at, sweep_generated_output
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -20,9 +18,6 @@ if TYPE_CHECKING:
     from mindroom.shell.output import ShellOutputBuffer
 
 _LOG_MAX_BYTES = 4 * 1024 * 1024
-_LOG_MAX_AGE_SECONDS = 24 * 3600
-_LOG_MAX_FILES = 64
-_LOG_RECENT_PROTECT_SECONDS = 5 * 60
 _BACKGROUND_LOG_NAME_RE = re.compile(r"^\d+-(?:[0-9a-f]{8}|[0-9a-f]{32})\.log$")
 
 StopReason = Literal["timeout", "scope_ended", "stopped"]
@@ -133,44 +128,6 @@ def _open_log_dir(log_dir: Path) -> Iterator[int]:
             yield dir_fd
     finally:
         os.close(root_fd)
-
-
-def sweep_generated_output(dir_fd: int, *, name_pattern: re.Pattern[str], active_names: set[str]) -> None:
-    """Expire or evict generated regular files, protecting active and recently written entries."""
-    now = time.time()
-    age_cutoff = now - _LOG_MAX_AGE_SECONDS
-    recent_cutoff = now - _LOG_RECENT_PROTECT_SECONDS
-    evictable: list[tuple[float, str]] = []
-    protected_count = 0
-    try:
-        names = os.listdir(dir_fd)
-    except OSError:
-        return
-    for name in names:
-        if not name_pattern.fullmatch(name):
-            continue
-        try:
-            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-        except OSError:
-            continue
-        if not stat.S_ISREG(st.st_mode):
-            continue
-        if name in active_names:
-            protected_count += 1
-            continue
-        mtime = st.st_mtime
-        if mtime < age_cutoff:
-            with contextlib.suppress(OSError):
-                os.unlink(name, dir_fd=dir_fd)
-        elif mtime >= recent_cutoff:
-            # Protect recently written files from another concurrent scope in the same workspace.
-            protected_count += 1
-        else:
-            evictable.append((mtime, name))
-    evictable.sort(key=lambda item: item[0], reverse=True)
-    for _, old_name in evictable[max(0, _LOG_MAX_FILES - protected_count) :]:
-        with contextlib.suppress(OSError):
-            os.unlink(old_name, dir_fd=dir_fd)
 
 
 def open_background_log(

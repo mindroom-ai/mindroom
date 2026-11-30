@@ -8768,13 +8768,13 @@ def test_shell_direct_supervised_dispatch_resolves_off_loop_and_expands_worker_h
 
 
 @pytest.mark.parametrize("execution_mode", ["subprocess", "forkserver"])
-def test_shell_direct_supervised_dispatch_output_files_run_off_loop(
+def test_shell_direct_supervised_dispatch_publishes_in_supervisor(
     runner_client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     execution_mode: str,
 ) -> None:
-    """Direct supervised shell dispatch runs large-output auto-save and explicit path prep off the event loop."""
+    """The supervisor publishes both kinds of shell output; the request validates explicit paths off-loop."""
     workspace = tmp_path / "ws"
     workspace.mkdir()
 
@@ -8787,7 +8787,6 @@ def test_shell_direct_supervised_dispatch_output_files_run_off_loop(
 
     invoke_threads: list[int] = []
     prepare_threads: list[int] = []
-    write_threads: list[int] = []
     atomic_threads: list[int] = []
     orig_invoke = sandbox_runner_module._invoke_resolved_entrypoint
 
@@ -8803,16 +8802,11 @@ def test_shell_direct_supervised_dispatch_output_files_run_off_loop(
     )
     monkeypatch.setattr(
         output_files_module,
-        "_write_auto_saved_result",
-        track_thread(output_files_module._write_auto_saved_result, write_threads),
-    )
-    monkeypatch.setattr(
-        output_files_module,
         "_write_atomic",
         track_thread(output_files_module._write_atomic, atomic_threads),
     )
 
-    # Cross the generic auto-save threshold without triggering either stream's hard cap.
+    # Cross the combined threshold without triggering either stream's hard cap.
     stream_size = output_files_module.DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES // 2 + 512
     with _direct_shell_env(runner_client, monkeypatch, execution_mode) as post_shell:
         auto_saved = post_shell(
@@ -8831,6 +8825,7 @@ def test_shell_direct_supervised_dispatch_output_files_run_off_loop(
     assert isinstance(receipt, dict)
     assert receipt["status"] == "saved_to_file"
     assert receipt["auto_saved"] is True
+    assert receipt["preview_position"] == "tail"
     saved_text = (workspace / cast("str", receipt["path"])).read_text(encoding="utf-8")
     assert saved_text == "x" * stream_size + "\nStderr:\n" + "y" * stream_size
 
@@ -8838,9 +8833,6 @@ def test_shell_direct_supervised_dispatch_output_files_run_off_loop(
     assert (workspace / "explicit.txt").read_text(encoding="utf-8") == "explicit-shell-output"
 
     assert invoke_threads
-    assert write_threads
-    assert atomic_threads
+    assert not atomic_threads
     assert prepare_threads
-    assert set(write_threads).isdisjoint(invoke_threads)
-    assert set(atomic_threads).isdisjoint(invoke_threads)
     assert set(prepare_threads).isdisjoint(invoke_threads)

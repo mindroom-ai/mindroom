@@ -25,13 +25,13 @@ from mindroom.api import sandbox_runner
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_MAX_BYTES, resolve_runtime_paths
 from mindroom.custom_tools.filesystem import FilesystemTools
 from mindroom.shell import output_capture
+from mindroom.shell.background_log import BackgroundLogPolicy
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.shell.output import ShellOutputBuffer, SpoolCapture
 from mindroom.shell.output_capture import (
     ShellOutputDestination,
     ShellOutputSpill,
     ShellSpillPolicy,
-    format_named_shell_spill,
 )
 from mindroom.shell.registry import ProcessRegistry
 from mindroom.shell.runner import ActiveCommand, run_foreground
@@ -41,10 +41,12 @@ from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.progress import structured_tool_result
 from mindroom.tool_system.registry import builtin_tool_registry
+from mindroom.tool_system.sandbox_proxy import _format_named_worker_result
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.toolkits import configure_toolkit_functions, toolkit_function
 from mindroom.tools import shell as shell_module
 from mindroom.tools.shell import shell_tools
+from mindroom.workers.models import WorkerSandboxConfig
 from tests.api.sandbox_runner_support import execute_call
 
 if TYPE_CHECKING:
@@ -71,6 +73,16 @@ async def _run(toolkit: Toolkit, arguments: dict[str, object]) -> _Executed:
         return _Executed("success", await function.entrypoint(**arguments))
     except Exception as error:
         return _Executed("failure", error)
+
+
+def _receipt(result: object) -> dict[str, object]:
+    if isinstance(result, ToolOutcome):
+        result = result.saved_output
+    assert isinstance(result, dict)
+    inner = result["mindroom_tool_output"]
+    assert isinstance(inner, dict)
+    assert inner["status"] == "saved_to_file"
+    return inner
 
 
 @pytest.fixture(params=[False, True], ids=["local", "supervisor"])
@@ -156,6 +168,7 @@ async def test_redirect_saves_complete_shell_output(
     result = await _run(shell_toolkit, {"args": command, "tail": 2, "mindroom_output_path": "captured.txt"})
 
     assert result.status == "success"
+    assert _receipt(result.result)["path"] == "captured.txt"
     saved = (tmp_path / "captured.txt").read_text()
     assert saved.count("01234567890123456789") == lines
     assert "truncated" not in saved
@@ -194,11 +207,11 @@ async def test_a_saved_success_keeps_stdout_in_the_file_and_names_its_stderr_in_
     """The file holds stdout exactly, and the receipt says how much stderr there was and nothing else of it."""
     result = await _run(shell_toolkit, {"args": "echo out; echo warn >&2", "mindroom_output_path": "out.txt"})
 
-    receipt = json.loads(str(result.result))["mindroom_tool_output"]
+    receipt = _receipt(result.result)
     assert (tmp_path / "out.txt").read_text() == "out\n"
     assert {key: value for key, value in receipt.items() if key.startswith("stderr")} == {"stderr_bytes": 5}
     quiet = await _run(shell_toolkit, {"args": "echo out", "mindroom_output_path": "quiet.txt"})
-    assert "stderr_bytes" not in json.loads(str(quiet.result))["mindroom_tool_output"]
+    assert "stderr_bytes" not in _receipt(quiet.result)
 
 
 @pytest.mark.asyncio
@@ -219,7 +232,7 @@ async def test_a_saved_success_counts_all_its_stderr_past_the_capture_cap(tmp_pa
         {"args": "echo out; head -c 30005 /dev/zero | tr '\\0' x >&2", "mindroom_output_path": "out.txt"},
     )
 
-    receipt = json.loads(str(result.result))["mindroom_tool_output"]
+    receipt = _receipt(result.result)
     assert (receipt["status"], receipt["stderr_bytes"]) == ("saved_to_file", 30005)
     assert (tmp_path / "out.txt").read_text() == "out\n"
 
@@ -238,7 +251,7 @@ async def test_redirect_preserves_stdout_receipt_on_nonzero_exit(shell_toolkit: 
     assert result.status == "success"
     assert isinstance(result.result, ToolOutcome)
     assert (result.result.is_error, result.result.counts_as_tool_failure) == (True, False)
-    assert json.loads(result.result.content)["mindroom_tool_output"]["exit_code"] == 3
+    assert _receipt(result.result)["exit_code"] == 3
     assert (tmp_path / "receipt.txt").read_text() == ('Exit code 3\nOutput:\n{"status":"queued","call_id":"call-1"}')
 
 
@@ -500,7 +513,7 @@ def test_worker_subprocess_saves_supervised_capture(tmp_path: Path) -> None:
     config = sandbox_runner._runtime_config_or_empty(runtime_paths)
     workspace = tmp_path / "storage/agents/probe/workspace"
 
-    def execute(function_name: str, kwargs: dict[str, object]) -> str:
+    def execute(function_name: str, kwargs: dict[str, object]) -> object:
         response = sandbox_runner._execute_request_subprocess_sync(
             execute_call(
                 runtime_paths,
@@ -513,7 +526,6 @@ def test_worker_subprocess_saves_supervised_capture(tmp_path: Path) -> None:
             ),
         )
         assert response.ok, response.error
-        assert isinstance(response.result, str)
         return response.result
 
     status = execute(
@@ -524,7 +536,7 @@ def test_worker_subprocess_saves_supervised_capture(tmp_path: Path) -> None:
             "mindroom_output_path": "worker.txt",
         },
     )
-    assert "saved_to_file" in status
+    assert _receipt(status)["path"] == "worker.txt"
     assert (workspace / "worker.txt").read_bytes() == b"0123456789012345678\n" * 125000
 
 
@@ -813,32 +825,42 @@ async def test_failed_shell_auto_save_preserves_is_error_and_saved_output(
     assert isinstance(receipt, dict)
     assert (receipt["status"], receipt["auto_saved"]) == ("saved_to_file", True)
     assert literal_eval(outcome.content) == client_tool_result(outcome) == outcome.saved_output
-    assert (tmp_path / str(receipt["path"])).read_text().startswith("Exit code 2\nOutput:\n" + "x" * 200)
+    assert receipt["exit_code"] == 2
+    assert str(receipt["preview"]).startswith("Exit code 2\n")
+    assert (tmp_path / str(receipt["path"])).read_text() == "x" * 200 + "\n"
 
 
-@pytest.mark.parametrize(
-    ("chunks", "max_lines", "max_bytes"),
-    [
-        (["a\nb", "c\n", "", "d"], 2, 32),
-        (["a\nb\n", "\n"], 2, 32),
-        (["é", "🙂", "界"], 4, 6),
-        (["a", "🙂"], 4, 2),
-        (["\ud800", "é", "界"], 4, 3),
-    ],
-)
-def test_would_cap_matches_first_buffer_loss(chunks: list[str], max_lines: int, max_bytes: int) -> None:
-    """Crossing a hard limit is predicted without mutating the buffer; equality is still complete."""
-    buffer = ShellOutputBuffer(max_lines=max_lines, max_bytes=max_bytes)
-    for chunk in chunks[:-1]:
-        assert not buffer.would_cap(chunk)
-        buffer.append(chunk)
-        assert not buffer._capped
-    before = buffer.text()
-    assert buffer.would_cap(chunks[-1])
-    assert not buffer._capped
-    assert buffer.text() == before
-    buffer.append(chunks[-1])
-    assert buffer._capped
+@pytest.mark.asyncio
+async def test_large_background_handoff_auto_saves_with_live_controls(
+    shell_toolkit: Toolkit,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An adopted command leaves its oversized handoff to the tool output wrapper."""
+    configure_toolkit_functions(
+        shell_toolkit,
+        output_files=ToolOutputFilePolicy(tmp_path, auto_save_threshold_bytes=1024),
+    )
+    monkeypatch.setattr("mindroom.shell.policy._DEFAULT_RUN_TIMEOUT_SECONDS", 1)
+    script = (
+        "import sys, time; print('out-' + 'x' * 480, flush=True); "
+        "print('err-' + 'y' * 480, file=sys.stderr, flush=True); time.sleep(30)"
+    )
+    async with shell_background_scope() as scope:
+        result = await _run(shell_toolkit, {"args": [sys.executable, "-c", script]})
+        assert scope.had_backgrounded
+        receipt = _receipt(result.result)
+        assert receipt["auto_saved"] is True
+        assert receipt["threshold_bytes"] == 1024
+        preview = str(receipt["preview"])
+        assert len(preview.encode()) > 1024
+        assert re.search(r"moved to the background \(PID [0-9]+\)\.", preview)
+        assert "\nLog: .mindroom/shell/" in preview
+        assert "\nWait: " in preview
+        assert "\nStop: kill -- -" in preview
+        assert "out-" + "x" * 480 in preview
+        assert "err-" + "y" * 480 in preview
+        assert (tmp_path / str(receipt["path"])).read_text() == preview
 
 
 @pytest.mark.asyncio
@@ -871,7 +893,6 @@ async def test_wrapped_shell_spills_both_streams_once(
             shell_toolkit,
             {
                 "args": [sys.executable, "-c", script],
-                "tail": 10_000 if stdout_cap else 1,
                 "timeout": None if stderr_cap else 10,
             },
         )
@@ -880,20 +901,22 @@ async def test_wrapped_shell_spills_both_streams_once(
         assert isinstance(value, ToolOutcome)
         assert value.is_error
         assert not value.counts_as_tool_failure
-        assert value.saved_output is None
-        value = value.content
-        assert value.startswith(f"Exit code {exit_code}\n")
-    assert isinstance(value, str)
+    receipt = _receipt(value)
+    assert receipt.get("exit_code") == (exit_code or None)
+    assert receipt["preview_position"] == "tail"
+    preview = str(receipt["preview"])
+    if exit_code:
+        assert preview.startswith(f"Exit code {exit_code}\n")
+    assert "Stderr:\n" in preview
+    assert preview.endswith("err-end")
     output_dir = tmp_path / "mindroom_tool_outputs"
     (saved,) = output_dir.iterdir()
-    assert re.fullmatch(r"shell-spill-[0-9a-f]{32}\.txt", saved.name)
+    assert re.fullmatch(r"run_shell_command-auto-[0-9a-f]{32}\.txt", saved.name)
     assert stat.S_IMODE(saved.stat().st_mode) == 0o600
     shown_path = saved if stderr_cap else saved.relative_to(tmp_path)
-    hint = f"Full output saved to {shown_path} (inspect in parts with read_file offset/limit or grep/sed)."
-    assert hint in value.split("\n", 2)[bool(exit_code)]
-    assert value.count(hint) == 1
-    assert "Redirect command output" not in value
-    assert len(value.encode("utf-8")) <= budget
+    assert receipt["path"] == str(shown_path)
+    assert "read_file offset/limit" in str(receipt["hint"])
+    assert len(preview.encode("utf-8")) <= min(8192, budget)
     assert (
         saved.read_text()
         == "out-start\n" + "o\n" * out_count + "out-end\nStderr:\n" + "err-start\n" + "e\n" * err_count + "err-end"
@@ -917,33 +940,15 @@ async def test_two_hard_capped_lines_share_one_bounded_inline_preview(
         assert isinstance(value, ToolOutcome)
         assert value.is_error
         assert not value.counts_as_tool_failure
-        assert value.saved_output is None
-        value = value.content
-        assert value.startswith(f"Exit code {exit_code}\n")
-    assert isinstance(value, str)
+    receipt = _receipt(value)
+    preview = str(receipt["preview"])
+    if exit_code:
+        assert preview.startswith(f"Exit code {exit_code}\nStderr:\n")
     (saved,) = (tmp_path / "mindroom_tool_outputs").iterdir()
-    assert value.count(f"Full output saved to {saved.relative_to(tmp_path)}") == 1
-    assert len(value.encode("utf-8")) <= budget
-    assert value.endswith("雪" * 40)
+    assert receipt["path"] == str(saved.relative_to(tmp_path))
+    assert len(preview.encode("utf-8")) <= budget
+    assert preview.endswith("雪" * 40)
     assert saved.read_text() == "é" * 31000 + "\nStderr:\n" + "雪" * 21000 + "\n"
-
-
-def test_tiny_spill_receipt_keeps_its_label_and_can_still_be_routed() -> None:
-    """When only the mandatory receipt fits, retain the label so a worker can translate the path."""
-    path = Path(f"mindroom_tool_outputs/shell-spill-{'a' * 32}.txt")
-    status = "Exit code 7"
-    spill = output_capture._PublishedShellSpill(path, threshold=1, truncated_at="64 MiB")
-    receipt = spill.render_preview(f"{status}\n{'x' * 500}", status=status)
-    assert receipt == f"{status}\n[First 64 MiB saved to {path}]"
-    assert (
-        format_named_shell_spill(
-            receipt,
-            worker_header="[worker: build]",
-            mount_dir="jobs/build",
-            auto_save_threshold_bytes=1,
-        )
-        == f"[worker: build]\n{status}\n[First 64 MiB saved to jobs/build/{path}]"
-    )
 
 
 @pytest.mark.asyncio
@@ -958,33 +963,68 @@ async def test_cli_shortens_a_published_shell_spill_without_saving_another_file(
     root = tmp_path / mount if named else tmp_path
     root.mkdir(parents=True, exist_ok=True)
     configure_toolkit_functions(shell_toolkit, output_files=ToolOutputFilePolicy(root))
-    script = "import sys; print((chr(1) + 'é') * 20000); sys.exit(7)"
+    text = "HEAD" + "\x01é" * 20000 + "END"
+    script = "import sys; print('HEAD' + (chr(1) + 'é') * 20000 + 'END'); sys.exit(7)"
     value = (await _run(shell_toolkit, {"args": [sys.executable, "-c", script], "timeout": 10})).result
     assert isinstance(value, ToolOutcome)
     prefix = "Exit code 7\n"
-    text = value.content
     if named:
-        routed = format_named_shell_spill(
-            text,
-            worker_header="[worker: build]",
-            mount_dir=mount,
-            auto_save_threshold_bytes=40_000,
+        value = _format_named_worker_result(
+            value,
+            header="[worker: build]",
+            admitted_sandbox=WorkerSandboxConfig(mount_dir=mount),
         )
-        assert routed is not None
-        text = routed
+        assert isinstance(value, ToolOutcome)
         prefix = "[worker: build]\n" + prefix
-    assert len(json.dumps(text, ensure_ascii=False).encode()) > _INLINE_BUDGET
+    receipt = value.saved_output
+    assert len(json.dumps(receipt, ensure_ascii=False).encode()) > _INLINE_BUDGET
 
-    result = project_cli_result(text, ToolOutputFilePolicy(tmp_path), "run_shell_command")
+    result = project_cli_result(receipt, ToolOutputFilePolicy(tmp_path), "run_shell_command")
 
-    assert isinstance(result, str)
-    assert result.startswith(prefix)
+    projected = _receipt(result)
+    preview = str(projected["preview"])
+    assert preview.startswith(prefix)
     assert len(json.dumps(result, ensure_ascii=False).encode()) <= _INLINE_BUDGET
-    assert "\x01é" in result
+    assert preview.endswith("\x01éEND")
     [directory] = tmp_path.rglob("mindroom_tool_outputs")
     [saved] = directory.iterdir()
-    assert f"Full output saved to {saved.relative_to(tmp_path)}" in result
-    assert saved.read_text() == "\x01é" * 20000 + "\n"
+    assert projected["path"] == str(saved.relative_to(tmp_path))
+    assert saved.read_text() == text + "\n"
+
+
+def test_cli_shortens_shell_preview_text_that_only_resembles_a_status(tmp_path: Path) -> None:
+    """A long line beginning with status-like words is still output and must fit the JSON budget."""
+    result = project_cli_result(
+        {
+            "mindroom_tool_output": {
+                "status": "saved_to_file",
+                "path": "out.txt",
+                "preview_position": "tail",
+                "preview": "Exit code " + "\x01" * 8192 + "last",
+                "truncated_at_bytes": 64 << 20,
+            },
+        },
+        ToolOutputFilePolicy(tmp_path),
+        "run_shell_command",
+    )
+    assert len(json.dumps(result, ensure_ascii=False).encode()) <= _INLINE_BUDGET
+    receipt = _receipt(result)
+    preview = str(receipt["preview"])
+    assert preview.endswith("\x01last")
+    assert "Saved output file is unchanged." in preview
+    assert "Full tool output" not in preview
+    assert receipt["truncated_at_bytes"] == 64 << 20
+
+
+def test_cli_projects_large_inline_shell_output_as_a_tail(tmp_path: Path) -> None:
+    """The smaller CLI budget should not turn a shell tail into a generic head preview."""
+    text = "Exit code 7\nOutput:\nhead\n" + "x" * 20_000 + "\nlast"
+    result = project_cli_result(text, ToolOutputFilePolicy(tmp_path), "run_shell_command")
+    receipt = _receipt(result)
+    assert receipt["preview_position"] == "tail"
+    assert str(receipt["preview"]).startswith("Exit code 7\n")
+    assert str(receipt["preview"]).endswith("\nlast")
+    assert (tmp_path / str(receipt["path"])).read_text() == text
 
 
 def test_cli_auto_saves_unspilled_output_with_a_spill_notice_in_its_body(tmp_path: Path) -> None:
@@ -1005,29 +1045,154 @@ _LARGE_OUTPUT = "print('x' * 52000, flush=True)"
 _SLEEP_AFTER_OUTPUT = f"import time; {_LARGE_OUTPUT}; time.sleep(60)"
 
 
-async def _run_with_spill(root: Path, script: str = _LARGE_OUTPUT, *, timeout_seconds: float = 10) -> ShellRunResult:
+async def _run_with_spill(
+    root: Path,
+    script: str = _LARGE_OUTPUT,
+    *,
+    timeout_seconds: float = 10,
+    tail: int | None = None,
+    threshold: int = 512,
+) -> ShellRunResult:
     return await run_foreground(
         argv=[sys.executable, "-c", script],
         env={},
         cwd=None,
-        tail=1,
+        tail=tail,
         timeout=timeout_seconds,
-        spill_policy=ShellSpillPolicy(str(root), 100_000, auto_save_threshold_bytes=512),
+        spill_policy=ShellSpillPolicy(str(root), 100_000, auto_save_threshold_bytes=threshold),
     )
 
 
 @pytest.mark.asyncio
-async def test_tail_only_does_not_allocate_a_spill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A child can fill the hard line limit exactly without a spool, even when the response shows only one line."""
+async def test_combined_bytes_and_lines_trigger_before_either_buffer_rotates(
+    tmp_path: Path,
+    spill_files: tuple[list[BinaryIO], asyncio.Event],
+) -> None:
+    """The combined stream budget includes the stderr label, even if neither buffer is full."""
+    bytes_result = await _run_with_spill(
+        tmp_path,
+        "import sys; print('o' * 253); print('e' * 253, file=sys.stderr)",
+    )
+    byte_receipt = _receipt(bytes_result.saved_output)
+    assert byte_receipt["bytes"] == 516  # Neither stream nor their sum without the stderr label exceeds 512.
+    line_result = await _run_with_spill(
+        tmp_path,
+        "import sys; print('o\\n' * 1000, end=''); print('e\\n' * 1000, end='', file=sys.stderr)",
+        threshold=51_200,
+    )
+    line_receipt = _receipt(line_result.saved_output)
+    assert line_receipt["bytes"] == 4008
+    assert "line range" in str(line_receipt["hint"])
+    assert not spill_files[0]
+
+
+@pytest.mark.asyncio
+async def test_foreground_line_limit_does_not_trim_background_log_seed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same short lines spill on foreground exit but survive intact in the background log seed."""
+    script = "for line in range(1, 3001): print(f'line-{line:04d}')"
+    transcript = "".join(f"line-{line:04d}\n" for line in range(1, 3001))
+    result = await _run_with_spill(tmp_path, script, threshold=50 * 1024)
+    assert (tmp_path / str(_receipt(result.saved_output)["path"])).read_text() == transcript
+
+    async def adopt(active: ActiveCommand, **_kwargs: object) -> bool:
+        await asyncio.wait_for(asyncio.shield(active.stdout_reader), timeout=5)
+        return True
+
+    monkeypatch.setattr(ActiveCommand, "wait_or_timeout", adopt)
+    script = f"import os, sys, time\n{script}\nsys.stdout.flush(); os.close(1); time.sleep(30)"
+    log_dir = tmp_path / ".mindroom" / "shell"
+    registry = ProcessRegistry()
+    try:
+        result = await registry.run_or_background(
+            namespace="line-retention",
+            argv=[sys.executable, "-c", script],
+            env={},
+            cwd=str(tmp_path),
+            timeout=1,
+            spill_policy=ShellSpillPolicy(str(tmp_path), 100_000, 50 * 1024),
+            background_log=BackgroundLogPolicy(log_dir=str(log_dir)),
+        )
+        assert result.handle is not None
+        [log] = log_dir.glob("*.log")
+        assert log.read_text() == transcript
+    finally:
+        registry.kill_all()
+
+
+@pytest.mark.asyncio
+async def test_status_crosses_threshold_without_a_spool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exit status alone can push a small payload over the inline byte budget."""
 
     def unexpected_spool(**_kwargs: object) -> BinaryIO:
-        pytest.fail("An uncapped buffer allocated a tempfile")
+        message = "An uncapped buffer allocated a tempfile"
+        raise AssertionError(message)
 
     monkeypatch.setattr("mindroom.shell.output.tempfile.TemporaryFile", unexpected_spool)
-    result = await _run_with_spill(tmp_path, "print('a\\n' * 9999 + 'last')")
-    assert result.message == "[Showing the last 1 of 10000 lines. Pass a larger tail, or narrow the command.]\nlast"
-    assert not result.output_file_handled
-    assert not (tmp_path / "mindroom_tool_outputs").exists()
+    result = await _run_with_spill(tmp_path, "import sys; print('X' * 500); sys.exit(8)")
+    receipt = _receipt(result.saved_output)
+    assert receipt["preview_position"] == "tail"
+    assert receipt["exit_code"] == 8
+    assert str(receipt["preview"]).startswith("Exit code 8\n")
+    assert (tmp_path / str(receipt["path"])).read_text() == "X" * 500 + "\n"
+
+
+@pytest.mark.asyncio
+async def test_explicit_tail_spills_only_when_the_requested_lines_do_not_fit(tmp_path: Path) -> None:
+    """Dropping an earlier line does not justify a receipt, but losing part of a requested line does."""
+    short_tail = await _run_with_spill(tmp_path, "print('x' * 52000); print('last')", tail=1, threshold=64)
+    assert not short_tail.output_file_handled
+    assert short_tail.message.splitlines()[-1] == "last"
+    long_line = await _run_with_spill(tmp_path, tail=1)
+    assert _receipt(long_line.saved_output)["bytes"] == 52001
+    tail_zero = await _run_with_spill(tmp_path, "print('not shown')", tail=0)
+    assert tail_zero.saved_output is None
+    assert "not shown" not in tail_zero.message
+
+
+@pytest.mark.asyncio
+async def test_tail_zero_does_not_spool_stdout(
+    tmp_path: Path,
+    spill_files: tuple[list[BinaryIO], asyncio.Event],
+) -> None:
+    """An explicitly empty tail can discard stdout without touching the workspace."""
+    result = await _run_with_spill(tmp_path, tail=0)
+    assert not spill_files[0]
+    assert result.saved_output is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timed_out", [False, True], ids=["failed", "timed-out"])
+async def test_tail_zero_preserves_oversized_stderr_diagnostics(tmp_path: Path, timed_out: bool) -> None:
+    """Keep the complete stderr diagnostic and no stdout, even once both rolling buffers rotate."""
+    script = "import sys, time; print('x' * 52000); print('start' + 'e' * 52000 + 'end', file=sys.stderr, flush=True); "
+    script += "time.sleep(30)" if timed_out else "sys.exit(7)"
+    result = await _run_with_spill(tmp_path, script, tail=0, timeout_seconds=1 if timed_out else 10)
+    receipt = _receipt(result.saved_output)
+    expected = "Stderr:\nstart" + "e" * 52000 + "end\n"
+    assert (tmp_path / str(receipt["path"])).read_text() == expected
+    assert receipt["bytes"] == len(expected)
+    assert receipt.get("timed_out", False) is timed_out
+    assert receipt["exit_code"] == result.return_code
+    preview = str(receipt["preview"])
+    assert preview.startswith("Stopped after 1s.\n" if timed_out else "Exit code 7\n")
+    assert preview.endswith("end")
+
+
+@pytest.mark.asyncio
+async def test_large_tail_and_custom_threshold_can_stay_inline(tmp_path: Path) -> None:
+    """Both caps honor the requested tail and configured byte budget instead of fixed defaults."""
+    result = await _run_with_spill(
+        tmp_path,
+        "print('x' * 60000); print('line\\n' * 2800, end='')",
+        tail=3000,
+        threshold=100_000,
+    )
+    assert result.saved_output is None
+    assert len(result.message.splitlines()) == 2801
+    assert len(result.message.splitlines()[0]) == 60000
 
 
 @pytest.mark.asyncio
@@ -1050,10 +1215,11 @@ async def test_spill_cap_is_combined_and_does_not_split_utf8(tmp_path: Path) -> 
         for is_stderr, chunk in [(False, "é\n"), (True, "err"), (False, "x🙂"), (True, "!"), (False, "!")]:
             spill.append(chunk, is_stderr=is_stderr)
             (stderr if is_stderr else stdout).append(chunk)
-        receipt = await spill.publish()
+        result = await spill.publish("")
         (saved,) = (tmp_path / "mindroom_tool_outputs").iterdir()
-        assert receipt is not None
-        assert receipt.render_preview("tail").startswith(f"[First 18 bytes saved to mindroom_tool_outputs/{saved.name}")
+        receipt = _receipt(result)
+        assert receipt["truncated_at_bytes"] == 18
+        assert receipt["bytes"] == saved.stat().st_size
         assert saved.read_text() == "é\nx\nStderr:\nerr"
     finally:
         spill.close()
@@ -1070,13 +1236,14 @@ async def test_spill_at_file_size_limit_can_be_read_by_workspace_tool(tmp_path: 
     try:
         for _ in range(cap // len(chunk) + 1):
             spill.append(chunk, is_stderr=True)
-        receipt = await spill.publish()
+        result = await spill.publish("")
     finally:
         spill.close()
-    assert receipt is not None
-    assert receipt.truncated_at is not None
-    assert 0 < (tmp_path / receipt.path).stat().st_size <= cap
-    page = FilesystemTools(base_dir=str(tmp_path)).read_file(str(receipt.path), offset=1, limit=1)
+    receipt = _receipt(result)
+    path = str(receipt["path"])
+    assert receipt["truncated_at_bytes"] == cap
+    assert 0 < (tmp_path / path).stat().st_size <= cap
+    page = FilesystemTools(base_dir=str(tmp_path)).read_file(path, offset=1, limit=1)
     assert page.startswith("1| first page\n")
     assert "Use offset=2 to continue" in page
 
@@ -1144,12 +1311,12 @@ async def test_spill_errors_fall_back_without_writing_outside_workspace(
     assert not result.output_file_handled
     assert "Redirect command output" in result.message
     assert not list(outside.iterdir())
-    assert not list((root / "mindroom_tool_outputs").glob("shell-spill-*.txt"))
+    assert not list((root / "mindroom_tool_outputs").glob("*.txt"))
 
 
 @pytest.mark.asyncio
 async def test_spill_sweep_limits_only_generated_regular_files(tmp_path: Path) -> None:
-    """Expire old spills, keep at most 64 otherwise, and protect new files and unrelated entries."""
+    """Expire old spills, keep at most 128 otherwise, and protect new files and unrelated entries."""
     output_dir = tmp_path / "mindroom_tool_outputs"
     output_dir.mkdir()
     now = time.time()
@@ -1161,21 +1328,28 @@ async def test_spill_sweep_limits_only_generated_regular_files(tmp_path: Path) -
         return path
 
     expired = make(f"shell-spill-{0:032x}.txt", 25 * 3600)
+    expired_json = make(f"web_api-auto-{0:032x}.json", 25 * 3600)
+    attachment = make(f"media-{0:032x}", 25 * 3600)
+    directory = output_dir / f"shell-spill-{134:032x}.txt"
+    directory.mkdir()
     oldest = make(f"shell-spill-{1:032x}.txt", 3600)
-    for index in range(2, 66):
+    for index in range(2, 130):
         make(f"shell-spill-{index:032x}.txt", 600)
-    recent = make(f"shell-spill-{66:032x}.txt", 30)
-    custom = make(f"shell-spill-{67:032x}.txt.backup", 25 * 3600)
-    linked = output_dir / f"shell-spill-{68:032x}.txt"
+    recent = make(f"shell-spill-{130:032x}.txt", 30)
+    custom = make(f"shell-spill-{131:032x}.txt.backup", 25 * 3600)
+    linked = output_dir / f"shell-spill-{132:032x}.txt"
     linked.symlink_to(custom)
 
     result = await _run_with_spill(tmp_path)
     assert result.output_file_handled
     assert not expired.exists()
+    assert not expired_json.exists()
+    assert attachment.is_file()
+    assert directory.is_dir()
     assert not oldest.exists()
     assert recent.read_text() == custom.read_text() == "previous"
     assert linked.is_symlink()
-    assert len([path for path in output_dir.glob("shell-spill-*.txt") if not path.is_symlink()]) == 64
+    assert len([path for path in output_dir.glob("*.txt") if not path.is_symlink() and path.is_file()]) == 128
 
 
 @pytest.mark.asyncio
@@ -1184,10 +1358,14 @@ async def test_inline_timeout_publishes_capped_partial_spill(tmp_path: Path) -> 
     result = await _run_with_spill(tmp_path, _SLEEP_AFTER_OUTPUT, timeout_seconds=1)
     assert result.timed_out
     assert result.output_file_handled
-    assert result.message.startswith("Stopped after 1s.")
+    receipt = _receipt(result.saved_output)
+    preview = str(receipt["preview"])
+    assert receipt["timed_out"] is True
+    assert receipt["exit_code"] == result.return_code
+    assert preview.startswith("Stopped after 1s.\n")
     (saved,) = (tmp_path / "mindroom_tool_outputs").iterdir()
-    assert str(saved.relative_to(tmp_path)) in result.message.split("\n", 2)[1]
-    assert len(result.message.encode("utf-8")) <= 512
+    assert receipt["path"] == str(saved.relative_to(tmp_path))
+    assert len(preview.encode("utf-8")) <= 512
     assert saved.read_bytes() == b"x" * 52000 + b"\n"
 
 
@@ -1272,7 +1450,7 @@ async def test_adoption_disables_spill_even_if_not_yet_active(
         assert record is not None
         assert record.monitor_task is not None
         await asyncio.wait_for(asyncio.shield(record.monitor_task), timeout=5)
-        assert record.stdout_buf._capped
+        assert record.stdout_buf.capped
         assert "y" in record.stdout_buf.text()
         assert len(files) == 2 * cap_before_adoption
         assert not (tmp_path / "mindroom_tool_outputs").exists()

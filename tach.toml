@@ -372,7 +372,6 @@ depends_on = [
 path = "mindroom.agent_cli.projection"
 depends_on = [
     "mindroom.agent_cli.shell_contract",
-    "mindroom.shell.output_capture",
     "mindroom.tool_system.output_files",
     "mindroom.tool_system.tool_function",
     "mindroom.llm",
@@ -4622,7 +4621,7 @@ visibility = ["mindroom.agent_cli.cli_approval_recovery", "mindroom.ai", "mindro
 
 [[modules]]
 path = "mindroom.history.tool_pruning"
-depends_on = ["mindroom.llm", "mindroom.logging_config", "mindroom.shell.spill_receipt"]
+depends_on = ["mindroom.llm", "mindroom.logging_config"]
 visibility = [
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.native",
@@ -8967,7 +8966,6 @@ depends_on = [
     "mindroom.egress_broker",
     "mindroom.workers.backend_kinds",
     "mindroom.shell.background_scope",
-    "mindroom.shell.output_capture",
     "mindroom.shell.policy",
     "mindroom.workers.models",
     "mindroom.workers.placements",
@@ -15527,33 +15525,23 @@ visibility = [
 path = "mindroom.shell.background_log"
 depends_on = ["mindroom.path_confinement"]
 visibility = [
-    "mindroom.shell.output_capture",
     "mindroom.shell.registry",
     "mindroom.shell.supervisor",
     "mindroom.tools.shell",
 ]
 
 [[modules]]
-path = "mindroom.shell.spill_receipt"
-depends_on = []
-visibility = ["mindroom.history.tool_pruning", "mindroom.shell.output_capture"]
-
-[[modules]]
 path = "mindroom.shell.output_capture"
 depends_on = [
-    "mindroom.shell.spill_receipt",
     "mindroom.agent_cli.shell_contract",
     "mindroom.path_confinement",
-    "mindroom.shell.background_log",
     "mindroom.shell.output",
     "mindroom.tool_system.output_files",
 ]
 visibility = [
-    "mindroom.agent_cli.projection",
     "mindroom.custom_tools.desktop_shell",
     "mindroom.shell.runner",
     "mindroom.shell.supervisor",
-    "mindroom.tool_system.sandbox_proxy",
     "mindroom.tools.shell",
 ]
 

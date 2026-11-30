@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import threading
 import time
 from contextvars import copy_context
@@ -1066,6 +1065,24 @@ async def test_a_shell_call_runs_in_the_worker_it_names(
     assert await _retired(backend) == [named_spec.worker_key]
 
 
+@pytest.mark.asyncio
+async def test_named_explicit_redirect_reports_worker_start_without_a_preview(
+    runtime_paths: RuntimePaths,
+    backend: _FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicit receipt still reports that the named worker started on the first call."""
+    saved: dict[str, object] = {"status": "saved_to_file", "path": "out.txt", "bytes": 3, "format": "text"}
+    _route_through(monkeypatch, backend, responder=lambda *_: {"ok": True, "result": {"mindroom_tool_output": saved}})
+    shell, _ = _shell(runtime_paths)
+    with tool_runtime_context(_tool_context(runtime_paths)):
+        async with execution_resources(response=True):
+            first = await shell("echo hi", worker="build", mindroom_output_path="out.txt")
+            again = await shell("echo hi", worker="build", mindroom_output_path="out.txt")
+    assert first == {"mindroom_tool_output": {**saved, "worker": "[worker: build, started]"}}
+    assert again == {"mindroom_tool_output": {**saved, "worker": "[worker: build]"}}
+
+
 _MISSING = "/missing-program-xyz"
 _LONG_MISSING = "/" + "/".join(["d" * 200] * 15)
 _NEVER_SAVED = 1_000_000
@@ -1086,7 +1103,7 @@ _NEVER_SAVED = 1_000_000
         (["/etc/passwd"], 126, 32, "Stderr:\n/etc/passwd: Permission denied\n"),
     ],
 )
-async def test_a_cli_call_reads_saved_output_from_its_named_worker(
+async def test_a_cli_call_reads_saved_output_from_its_named_worker(  # noqa: PLR0915 - Capture through worker and CLI.
     runtime_paths: RuntimePaths,
     backend: _FakeBackend,
     tmp_path: Path,
@@ -1178,11 +1195,20 @@ async def test_a_cli_call_reads_saved_output_from_its_named_worker(
     if saved_path is not None:
         saved_to = outcome["mindroom_tool_output"]
         assert saved_to["path"] == saved_path
+        assert saved_to.get("exit_code") == (exit_code or None)
+        assert saved_to["preview_position"] == "tail"
         outcome = saved_to["preview"]
     header, _, body = outcome.partition("\n")
     assert header == "[worker: shard, started]"
-    assert body.startswith(f"Exit code {exit_code}\n") is bool(exit_code)
-    assert printed.strip() in body
+    exit_header = f"Exit code {exit_code}\n"
+    if saved_path is None:
+        assert body.startswith(exit_header) is bool(exit_code)
+        assert printed.strip() in body
+    else:
+        assert len(body.encode()) <= threshold
+        if exit_code and len(exit_header) <= threshold:
+            assert body.startswith(exit_header)
+        assert printed.rstrip().endswith(body.rsplit("\n", 1)[-1].lstrip())
 
 
 @pytest.mark.asyncio
@@ -1584,12 +1610,14 @@ async def test_a_named_launch_failure_saves_to_an_output_path_as_a_failed_comman
     launch_outcome = await call([_MISSING], worker="build", mindroom_output_path="launch.txt")
     assert isinstance(launch_outcome, ToolOutcome)
     assert launch_outcome.is_error
-    launch = json.loads(launch_outcome.content)
+    launch = launch_outcome.saved_output
+    assert launch is not None
     command = ["bash", "-c", f"echo '{said}' >&2; exit 127"]
     failed_outcome = await call(command, worker="build", mindroom_output_path="failed.txt")
     assert isinstance(failed_outcome, ToolOutcome)
     assert failed_outcome.is_error
-    failed = json.loads(failed_outcome.content)
+    failed = failed_outcome.saved_output
+    assert failed is not None
 
     assert launch["mindroom_tool_output"] == {**failed["mindroom_tool_output"], "path": "launch.txt"}
     assert launch["mindroom_tool_output"]["exit_code"] == 127
@@ -2145,6 +2173,7 @@ async def test_sandboxed_writable_mount_dir_rewrites_saved_output_receipt_paths(
             "path": "scratch/job1/mindroom_tool_outputs/2026-11-23/followup.txt",
             "bytes": 128,
             "format": "text",
+            "worker": "[worker: sbx-rw]",
         },
     }
     assert nested_saved == {
@@ -2153,6 +2182,7 @@ async def test_sandboxed_writable_mount_dir_rewrites_saved_output_receipt_paths(
             "path": "mindroom_tool_outputs/mindroom_tool_outputs/2026-11-23/nested.txt",
             "bytes": 64,
             "format": "text",
+            "worker": "[worker: sbx-nested, started]",
         },
     }
     assert (agent_workspace / auto_saved["mindroom_tool_output"]["path"]).read_text(

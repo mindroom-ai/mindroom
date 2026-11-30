@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import time
 from dataclasses import dataclass
 from functools import partial
@@ -20,7 +21,7 @@ from mindroom.shell.output import (
     format_shell_success,
     format_shell_timeout,
 )
-from mindroom.shell.output_capture import ShellOutputCapture, ShellOutputSpill
+from mindroom.shell.output_capture import ShellOutputCapture, ShellOutputSpill, publish_launch_failure
 from mindroom.shell.process import ManagedProcess, classify_launch_failure
 
 if TYPE_CHECKING:
@@ -30,6 +31,9 @@ if TYPE_CHECKING:
     from mindroom.shell.output_capture import ShellOutputDestination, ShellSpillPolicy
 
 POST_EXIT_READER_GRACE_SECONDS = 0.5
+SUPERVISOR_MAX_LINE_BYTES = 4 * 1024 * 1024
+# Two buffers can appear in one JSON frame, with up to six encoded bytes per raw byte.
+_MAX_BUFFER_BYTES = SUPERVISOR_MAX_LINE_BYTES // 16
 
 
 @dataclass(frozen=True)
@@ -50,6 +54,7 @@ class ShellRunResult:
     timed_out: bool = False
     background_rejected: bool = False
     not_started: bool = False
+    saved_output: dict[str, object] | None = None
 
     @property
     def failed(self) -> bool:
@@ -72,22 +77,44 @@ async def cancel_pending_tasks(*tasks: asyncio.Task[None]) -> None:
             await task
 
 
-def _launch_failure(
+async def _launch_failure(
     argv: list[str],
     env: dict[str, str],
     cwd: str | None,
     exc: Exception,
     capture: ShellOutputCapture | None,
+    spill_policy: ShellSpillPolicy | None = None,
 ) -> ShellRunResult | None:
     """Return a spawn error of a program that is missing or cannot be executed as Bash reports it, else None."""
     if (failure := classify_launch_failure(argv, env, cwd, exc)) is None:
         return None
     return_code, said = failure
     if capture is None:
-        return ShellRunResult(format_shell_completion("", said, return_code=return_code), return_code=return_code)
+        message = format_shell_completion("", said, return_code=return_code)
+        saved = await publish_launch_failure(spill_policy, message, return_code) if spill_policy else None
+        return _result_with_output(message, return_code, saved)
     capture.stderr.append(f"{said}\n")
     capture.stdout.reached_eof = capture.stderr.reached_eof = True
-    return ShellRunResult(capture.publish(return_code), output_file_handled=True, return_code=return_code)
+    return _redirected_result(capture, return_code)
+
+
+def _redirected_result(
+    capture: ShellOutputCapture,
+    return_code: int | None,
+    *,
+    timed_out: bool = False,
+) -> ShellRunResult:
+    receipt = capture.publish(return_code)
+    inner = receipt["mindroom_tool_output"]
+    assert isinstance(inner, dict)
+    saved = inner.get("status") == "saved_to_file"
+    return ShellRunResult(
+        "" if saved else json.dumps(receipt),
+        output_file_handled=True,
+        return_code=return_code,
+        timed_out=timed_out,
+        saved_output=receipt if saved else None,
+    )
 
 
 @dataclass(slots=True)
@@ -102,7 +129,7 @@ class ActiveCommand:
     output_capture: ShellOutputCapture | None
     spool: SpoolCapture | None
     started_at: float
-    tail: int
+    tail: int | None
     kill_group_after_exit: bool
     _extra_sinks: tuple[list[Callable[[str], None]], list[Callable[[str], None]]]
     sandbox_cleanup: Callable[[], None] | None
@@ -115,7 +142,7 @@ class ActiveCommand:
         argv: list[str],
         env: dict[str, str],
         cwd: str | None,
-        tail: int,
+        tail: int | None = None,
         output_destination: ShellOutputDestination | None = None,
         spill_policy: ShellSpillPolicy | None = None,
         spool: SpoolCapture | None = None,
@@ -154,7 +181,7 @@ class ActiveCommand:
             if prepared is not None:
                 prepared.cleanup()
             if capture is not None:
-                capture.close()
+                capture.spool.close()
             return ShellRunResult(f"Error: {exc}", execution_error=True, not_started=prepared is not None)
 
         try:
@@ -163,7 +190,7 @@ class ActiveCommand:
             try:
                 if isinstance(exc, Exception):
                     exited = (
-                        _launch_failure(argv, env, cwd, exc, capture)
+                        await _launch_failure(argv, env, cwd, exc, capture, spill_policy)
                         if launch_failure_exits and prepared is None
                         else None
                     )
@@ -179,16 +206,20 @@ class ActiveCommand:
                 if prepared is not None:
                     prepared.cleanup()
                 if capture is not None:
-                    capture.close()
+                    capture.spool.close()
 
         active_spool = capture.spool if capture is not None else spool
-        stdout_buf, stderr_buf = ShellOutputBuffer(), ShellOutputBuffer()
+        buffer_bytes = ShellOutputBuffer.max_bytes
+        if spill_policy is not None:
+            # Progress redaction needs the context above its visible tail, independent of the save threshold.
+            buffer_bytes = max(buffer_bytes, min(spill_policy.auto_save_threshold_bytes, _MAX_BUFFER_BYTES))
+        stdout_buf, stderr_buf = (ShellOutputBuffer(max_bytes=buffer_bytes) for _ in range(2))
         stdout_sinks: list[Callable[[str], None]] = []
         stderr_sinks: list[Callable[[str], None]] = []
         spill = None
         if spill_policy is not None and active_spool is None:
             # A dynamic sink observes pre-trim text without bypassing capped-read pacing.
-            spill = ShellOutputSpill(spill_policy, stdout_buf, stderr_buf)
+            spill = ShellOutputSpill(spill_policy, stdout_buf, stderr_buf, tail)
             stdout_sinks.append(spill.append)
             stderr_sinks.append(partial(spill.append, is_stderr=True))
         stdout_reader = asyncio.create_task(
@@ -257,13 +288,13 @@ class ActiveCommand:
                 return True
             if self.kill_group_after_exit or (self.managed.returncode is not None and self.managed.returncode < 0):
                 try:
-                    if self.output_capture is not None and not self.output_capture.closed:
+                    if self.output_capture is not None and not self.output_capture.spool.closed:
                         # Group cleanup can create EOF by killing a writer; decide completeness first.
                         _, pending = await asyncio.wait(
                             [self.stdout_reader, self.stderr_reader],
                             timeout=POST_EXIT_READER_GRACE_SECONDS,
                         )
-                        self.output_capture.incomplete |= bool(pending)
+                        self.output_capture.spool.incomplete |= bool(pending)
                 finally:
                     self.managed.kill_tree()
             await self._drain_readers()
@@ -272,10 +303,10 @@ class ActiveCommand:
             raise
         return False
 
-    def _render_partial(self, spill_hint: str | None) -> tuple[str, str | None]:
+    def _render_partial(self) -> tuple[str, str | None]:
         return (
-            self.stdout_buf.render(tail=self.tail, spill_hint=spill_hint),
-            self.stderr_buf.render(spill_hint=spill_hint) if self.stderr_buf else None,
+            self.stdout_buf.render(tail=self.tail),
+            self.stderr_buf.render() if self.stderr_buf else None,
         )
 
     async def _stop_timed_out(self, *, timeout: float) -> ShellRunResult:  # noqa: ASYNC109
@@ -284,30 +315,19 @@ class ActiveCommand:
         await self._drain_readers()
         if self.spool is not None:
             self.spool.incomplete = True
-        saved = await self.spill.publish() if self.spill is not None else None
         message = format_shell_timeout(
-            *self._render_partial("" if saved else None),
+            *self._render_partial(),
             timeout=timeout,
             no_output_file=self.output_capture is not None,
         )
         if self.output_capture is None:
-            return ShellRunResult(
-                saved.render_preview(message, status=f"Stopped after {timeout:g}s.") if saved else message,
-                output_file_handled=saved is not None,
-                return_code=self.managed.returncode,
-                timed_out=True,
-            )
-        self.output_capture.incomplete = True
+            return await _inline_result(message, self.spill, self.managed.returncode, timed_out=True)
+        self.output_capture.spool.incomplete = True
         self.output_capture.interruption = message
         try:
-            return ShellRunResult(
-                self.output_capture.publish(self.managed.returncode),
-                output_file_handled=True,
-                return_code=self.managed.returncode,
-                timed_out=True,
-            )
+            return _redirected_result(self.output_capture, self.managed.returncode, timed_out=True)
         finally:
-            self.output_capture.close()
+            self.output_capture.spool.close()
 
     async def cancel_and_cleanup(self) -> None:
         """Stop an unfinished command on cancellation and clean up reader tasks and engine-owned captures."""
@@ -338,7 +358,7 @@ class ActiveCommand:
             self.sandbox_cleanup()
             self.sandbox_cleanup = None
         if self.output_capture is not None:
-            self.output_capture.close()
+            self.output_capture.spool.close()
 
     async def finish_result(self) -> ShellRunResult:
         """Format or publish the result of a command that finished in the foreground."""
@@ -360,25 +380,44 @@ class ActiveCommand:
         if self.spool is not None:
             self.spool.incomplete |= readers_cancelled
         if self.output_capture is not None:
-            self.output_capture.incomplete |= readers_cancelled
+            self.output_capture.spool.incomplete |= readers_cancelled
             try:
-                return ShellRunResult(
-                    self.output_capture.publish(return_code),
-                    output_file_handled=True,
-                    return_code=return_code,
-                )
+                return _redirected_result(self.output_capture, return_code)
             finally:
-                self.output_capture.close()
-        saved = await self.spill.publish() if self.spill is not None and not readers_cancelled else None
-        hint = "" if saved else None
-        if return_code:
-            # A failure keeps its whole stderr, which explains it.
-            message = format_shell_completion(*self._render_partial(hint), return_code=return_code)
-        else:
-            message = format_shell_success(self.stdout_buf, self.stderr_buf, self.tail, spill_hint=hint)
-        if saved:
-            message = saved.render_preview(message, status=f"Exit code {return_code}" if return_code else "")
-        return ShellRunResult(message, output_file_handled=saved is not None, return_code=return_code)
+                self.output_capture.spool.close()
+        message = (
+            format_shell_completion(*self._render_partial(), return_code=return_code)
+            if return_code
+            else format_shell_success(self.stdout_buf, self.stderr_buf, self.tail)
+        )
+        return await _inline_result(message, self.spill if not readers_cancelled else None, return_code)
+
+
+async def _inline_result(
+    message: str,
+    spill: ShellOutputSpill | None,
+    code: int | None,
+    *,
+    timed_out: bool = False,
+) -> ShellRunResult:
+    saved = await spill.publish(message, return_code=code, timed_out=timed_out) if spill else None
+    return _result_with_output(message, code, saved, timed_out=timed_out)
+
+
+def _result_with_output(
+    message: str,
+    code: int | None,
+    saved: dict[str, object] | None,
+    *,
+    timed_out: bool = False,
+) -> ShellRunResult:
+    return ShellRunResult(
+        "" if saved else message,
+        return_code=code,
+        timed_out=timed_out,
+        output_file_handled=saved is not None,
+        saved_output=saved,
+    )
 
 
 async def run_foreground(
@@ -386,7 +425,7 @@ async def run_foreground(
     argv: list[str],
     env: dict[str, str],
     cwd: str | None,
-    tail: int,
+    tail: int | None = None,
     timeout: float | None,  # noqa: ASYNC109
     on_progress: Callable[[str], None] | None = None,
     output_destination: ShellOutputDestination | None = None,

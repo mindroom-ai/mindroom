@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import stat
+import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -22,10 +23,53 @@ from mindroom.atomic_file import atomic_write_bytes_at
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from re import Pattern
 
 MAX_READ_BYTES = 64 << 20
 # Directories a walk only passes through need search permission, not read permission.
 _WALK_ONLY = getattr(os, "O_PATH", 0)
+
+
+def sweep_generated_output(
+    dir_fd: int,
+    *,
+    name_pattern: Pattern[str],
+    active_names: set[str],
+    max_age_seconds: int = 24 * 3600,
+    max_files: int = 64,
+    recent_protect_seconds: int = 5 * 60,
+) -> None:
+    """Expire or evict generated regular files, protecting active and recently written entries."""
+    now = time.time()
+    age_cutoff = now - max_age_seconds
+    recent_cutoff = now - recent_protect_seconds
+    evictable: list[tuple[float, str]] = []
+    protected_count = 0
+    try:
+        names = os.listdir(dir_fd)
+    except OSError:
+        return
+    for name in names:
+        if not name_pattern.fullmatch(name):
+            continue
+        try:
+            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        mtime = st.st_mtime
+        if name in active_names or mtime >= recent_cutoff:
+            protected_count += 1
+        elif mtime < age_cutoff:
+            with suppress(OSError):
+                os.unlink(name, dir_fd=dir_fd)
+        else:
+            evictable.append((mtime, name))
+    evictable.sort(reverse=True)
+    for _, old_name in evictable[max(0, max_files - protected_count) :]:
+        with suppress(OSError):
+            os.unlink(old_name, dir_fd=dir_fd)
 
 
 def is_git_metadata_path(path: Path) -> bool:
