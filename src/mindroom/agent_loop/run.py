@@ -339,18 +339,17 @@ async def drive_run[R: AnyRunRecord](
     started = time.monotonic() - (carried or 0.0)
     paused = False
     closes: list[ToolkitClose] = []
-    function = spec.functions.get("code_mode")
-    code_mode = (
-        CodeModeRun(
+    functions = spec.functions
+    code_mode = None
+    if (function := functions.get("code_mode")) is not None and function.registered_toolkit == "code_mode":
+        code_mode = CodeModeRun(
             run=ctx,
             record=record,
             toolkits=spec.toolkits,
             middleware=hooks.tool_middleware,
             max_tool_calls_per_turn=spec.max_tool_calls_per_turn,
         )
-        if function is not None and function.registered_toolkit == "code_mode"
-        else None
-    )
+        functions = {**functions, function.name: replace(function, middleware=(*function.middleware, code_mode.bind))}
     try:
         await connect_toolkits(spec.toolkits, closes)
         if entry is not None:
@@ -358,7 +357,7 @@ async def drive_run[R: AnyRunRecord](
         loop = run_model_loop(
             spec.model,
             messages,
-            PreparedTools(functions=spec.functions, code_mode=code_mode),
+            PreparedTools(functions=functions),
             record=record,
             run=ctx,
             hooks=hooks,

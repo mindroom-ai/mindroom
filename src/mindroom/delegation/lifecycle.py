@@ -15,6 +15,7 @@ from mindroom.agent_cli.session import CONFIG_RELOAD_CALL
 from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.ai_run_metadata import model_payload, prior_usage_by_run, prompt_input_tokens, turn_usage
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
+from mindroom.authorization import accessed_entities as accessed_entities  # noqa: PLC0414
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.budgets.pricing import model_prices, run_cost_usd
 from mindroom.config.models import unsupported_level_message
@@ -741,18 +742,6 @@ def workflow_runs_agent(caller_name: str, agent_name: str, config: Config, joine
 
 class DelegationPendingError(Exception):
     """Whether a workflow run may run an agent cannot be told yet: the question is to be asked again."""
-
-
-def accessed_entities(config: Config, recipient: str, actor: str) -> set[str]:
-    """Return the entities the requester must still reach: a configured team's access grants its exact members.
-
-    *recipient* is the bot that answers, and *actor* the agent that acts through it. An ordinary agent's bot is
-    no grant for another agent, so both are asked for.
-    """
-    team = config.teams.get(recipient)
-    if team is not None and actor in team.agents:
-        return {recipient}
-    return {recipient, actor}
 
 
 def bot_in_room(bot: AgentBot | None, room_id: str | None) -> bool | None:

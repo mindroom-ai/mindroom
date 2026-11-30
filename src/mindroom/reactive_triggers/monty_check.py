@@ -6,7 +6,7 @@ import asyncio
 import json
 from typing import TYPE_CHECKING
 
-from mindroom.monty_runtime import resolve_monty_binary
+from mindroom.monty_runtime import drive_monty, resolve_monty_binary
 from mindroom.reactive_triggers.script_check import (
     MAX_SCRIPT_CHECK_RESULT_BYTES,
     MAX_SCRIPT_CHECK_STATE_BYTES,
@@ -77,28 +77,17 @@ async def _call_tool(snapshot: monty.AsyncFunctionSnapshot, call: _ToolCall) -> 
 
 
 async def _drive_feed(snapshot: monty.AsyncSnapshot, call: _ToolCall | None = None) -> object:
-    import pydantic_monty as monty  # noqa: PLC0415 - optional extra
+    async def reply(request: monty.AsyncFunctionSnapshot) -> monty.ExternalResult:
+        if request.function_name == "_host_tool":
+            if call is None:
+                return {"exception": RuntimeError(SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR)}
+            return await _call_tool(request, call)
+        if request.function_name == "agent":
+            return {"exception": RuntimeError(SCRIPT_CHECK_AGENT_ERROR)}
+        return {"exception": NameError(f"Unknown name: {request.function_name}")}
 
-    while not isinstance(snapshot, monty.MontyComplete):
-        if isinstance(snapshot, monty.AsyncNameLookupSnapshot):
-            snapshot = await snapshot.resume()  # No host values are exposed.
-        elif not isinstance(snapshot, monty.AsyncFunctionSnapshot):
-            msg = "Unsupported suspension in script_check."
-            raise MontyScriptCheckError(msg)
-        elif snapshot.is_os_function:
-            snapshot = await snapshot.resume_not_handled()
-        elif snapshot.function_name == "_host_tool":
-            reply = (
-                {"exception": RuntimeError(SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR)}
-                if call is None
-                else await _call_tool(snapshot, call)
-            )
-            snapshot = await snapshot.resume(reply)
-        elif snapshot.function_name == "agent":
-            snapshot = await snapshot.resume({"exception": RuntimeError(SCRIPT_CHECK_AGENT_ERROR)})
-        else:
-            snapshot = await snapshot.resume({"exception": NameError(f"Unknown name: {snapshot.function_name}")})
-    return snapshot.output
+    unsupported = MontyScriptCheckError("Unsupported suspension in script_check.")
+    return await drive_monty(snapshot, reply, unsupported=unsupported)
 
 
 async def _run_monty(

@@ -22,7 +22,6 @@ from mindroom.tool_system.invocation import (
     parse_tool_arguments,
 )
 from mindroom.tool_system.progress import shown_progress, tool_progress_reporter, track_tool_output_writes
-from mindroom.tool_system.runtime_context import code_mode_dispatch_scope
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
@@ -30,7 +29,6 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.spec import RunContext
     from mindroom.llm.provider import ToolSpec
     from mindroom.tool_system.invocation import ToolMiddleware
-    from mindroom.tool_system.runtime_context import CodeModeRun
     from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolValue
 
 logger = get_logger(__name__)
@@ -69,7 +67,6 @@ class PreparedTools:
     """The tools one run offers: its functions by name in offer order."""
 
     functions: Mapping[str, ToolFunction]
-    code_mode: CodeModeRun | None = None
 
     def specs(self) -> tuple[ToolSpec, ...]:
         """Return the model-facing definitions in the order a request sends them (``sorted_specs``)."""
@@ -327,7 +324,6 @@ async def dispatch_tool_calls(
     *,
     run: RunContext,
     middleware: Sequence[ToolMiddleware],
-    code_mode: CodeModeRun | None = None,
 ) -> AsyncIterator[ToolProgress | tuple[PlannedCall, Message]]:
     """Run the batch's unpaused calls concurrently and yield each with its result message as soon as it finishes.
 
@@ -343,7 +339,7 @@ async def dispatch_tool_calls(
 
     async def run_batch(emit: Callable[[object], None]) -> None:
         async with asyncio.TaskGroup() as group:
-            tasks = [group.create_task(_run_call(call, run, middleware, emit, code_mode)) for call in runnable]
+            tasks = [group.create_task(_run_call(call, run, middleware, emit)) for call in runnable]
         for task in tasks:
             task.result()  # A call cancelled on its own cancels the batch once its siblings finished.
 
@@ -361,7 +357,6 @@ async def _run_call(
     run: RunContext,
     middleware: Sequence[ToolMiddleware],
     emit: Callable[[object], None],
-    code_mode: CodeModeRun | None,
 ) -> None:
     """Run one call, hand over its progress while it runs, record its outcome, and hand it over with its result."""
     execution = call.execution
@@ -399,13 +394,8 @@ async def _run_call(
         loop.call_soon_threadsafe(schedule_flush)
 
     read_only = call.function.is_read_only_call(execution.tool_args)
-    scope = code_mode if call.function.registered_toolkit == "code_mode" else None
     try:
-        with (
-            code_mode_dispatch_scope(scope),
-            tool_progress_reporter(report),
-            track_tool_output_writes(enabled=read_only) as output_writes,
-        ):
+        with tool_progress_reporter(report), track_tool_output_writes(enabled=read_only) as output_writes:
             outcome = await execute_tool_call(call.function, execution.tool_args, context, middleware=middleware)
     finally:
         with lock:

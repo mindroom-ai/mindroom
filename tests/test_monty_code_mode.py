@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import replace
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
@@ -18,7 +17,6 @@ from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.config.main import Config
-from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.job import JobTools
 from mindroom.delegation.lifecycle import child_run_context, child_tool_runtime_context, start_child_turn
@@ -54,6 +52,7 @@ from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_work
 from tests.access_schema_support import joined_members_response, member_event, refresh_memberships
 from tests.agent_loop.helpers import collect, context, spec, toolkit
 from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.bot_helpers import _hook_plugin
 from tests.conftest import make_conversation_reader_mock, make_relation_lookup
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 
@@ -67,6 +66,17 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import AdaptedToolkit, ToolkitClose
 
 _REQUESTER = "@alice:example.org"
+_ROOM_ID = "!room:example.org"
+_OBSERVER = "@mindroom_router:example.org"
+
+_REFUSAL = """\
+def refusal(thunk, msg):
+    try:
+        thunk()
+    except RuntimeError as error:
+        return str(error)
+    raise AssertionError(msg)
+"""
 
 
 def test_registration() -> None:
@@ -91,7 +101,7 @@ def monty() -> None:
 
 
 @pytest.fixture
-def authority(tmp_path: Path) -> Iterator[DetachedRequesterContext]:
+def authority(tmp_path: Path, monty: None) -> Iterator[DetachedRequesterContext]:  # noqa: ARG001 - skip without Monty
     """Bind an authenticated headless requester and stored run identity, without Matrix."""
     config = Config.model_validate(
         {
@@ -192,8 +202,19 @@ def _result(record: RunRecord, index: int = 0, *, error: bool = False) -> str:
     return execution.result
 
 
+async def _script_result(
+    code: str,
+    authority: DetachedRequesterContext | ToolRuntimeContext,
+    *other: AdaptedToolkit,
+    hooks: LoopHooks = NO_HOOKS,
+    script_timeout: float | None = None,
+    error: bool = False,
+) -> str:
+    _, record = await _run(_script(code, timeout=script_timeout), authority, *other, hooks=hooks)
+    return _result(record, error=error)
+
+
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("monty")
 async def test_registered_native_composition_hides_intermediates(authority: DetachedRequesterContext) -> None:
     """Structured results stay in the guest; the inner dispatch uses native run identity, middleware, and connection."""
     opened = False
@@ -247,7 +268,6 @@ tool('data.total', scores=record['scores'])
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("monty")
 @pytest.mark.parametrize("stopped", [False, True], ids=["records-status", "keeps-stop-check"])
 async def test_guest_recorder_keeps_status_and_stop_without_payloads(
     authority: DetachedRequesterContext,
@@ -306,7 +326,6 @@ except RuntimeError:
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("monty")
 async def test_guest_tracking_is_summary_only_without_a_reply_recorder(authority: DetachedRequesterContext) -> None:
     """Debug tracking keeps all call statuses but no guest arguments, results, or exception previews."""
     authority.config.debug.log_llm_requests = True
@@ -330,8 +349,8 @@ assert all(not row['ok'] for row in results)
     policy = build_tool_hook_middleware(HookBindings(), authority.config, authority.runtime_paths)
     data = adapt_toolkit(Toolkit(name="data", tools=[read, reject, explode]), key="data")
     with recording_tool_calls(None):
-        _, record = await _run(_script(source), authority, data, hooks=LoopHooks(tool_middleware=(policy,)))
-    assert "Result: guest done" in _result(record)
+        result = await _script_result(source, authority, data, hooks=LoopHooks(tool_middleware=(policy,)))
+    assert "Result: guest done" in result
     log = (authority.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl").read_text(encoding="utf-8")
     assert "private guest tracking value" not in log
     assert "private rejection" not in log
@@ -350,7 +369,6 @@ assert all(not row['ok'] for row in results)
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("monty")
 async def test_discovery_and_dispatch_share_the_filtered_surface(authority: DetachedRequesterContext) -> None:
     """Gate, delegation, job, run control, dynamic proxy, shell, filesystem, and recursion are excluded everywhere."""
 
@@ -391,8 +409,8 @@ async def test_discovery_and_dispatch_share_the_filtered_surface(authority: Deta
 
     desktop = adapt_toolkit(Toolkit(name="desktop", tools=[desktop_read]), key="desktop")
     e2b = adapt_toolkit(Toolkit(name="e2b", tools=[e2b_inspect]), key="e2b")
-    _, record = await _run(
-        _script(f"""\
+    result = await _script_result(
+        f"""{_REFUSAL}
 assert len(list_tools(limit=1)) == 1
 assert search_tools('total', toolkit='data')[0]['function'] == 'total'
 assert describe_tool('data', function='total')['parameters']['required'] == ['scores']
@@ -403,18 +421,10 @@ assert describe_tool('desktop')[0]['name'] == 'desktop_read'
 assert tool('e2b.e2b_inspect') == 'inspect available'
 for qualified in {keys!r}:
     owner, name = qualified.split('.')
-    try:
-        describe_tool(owner, name)
-        raise AssertionError('describe offered a hidden tool')
-    except RuntimeError:
-        pass
-    try:
-        tool(qualified)
-        raise AssertionError('a hidden tool ran')
-    except RuntimeError:
-        pass
+    refusal(lambda: describe_tool(owner, name), 'describe offered a hidden tool')
+    refusal(lambda: tool(qualified), 'a hidden tool ran')
 'filtered'
-"""),
+""",
         authority,
         _data(),
         blocked,
@@ -422,14 +432,12 @@ for qualified in {keys!r}:
         e2b,
         adapt_toolkit(JobTools(authority.runtime_paths)),
     )
-    result = _result(record)
     assert "Result: filtered" in result
     assert f"{len(keys) + 2} attempted" in result
     assert f"unresolved failed x{len(keys)}" in result
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("monty")
 async def test_guest_schemas_omit_reserved_arguments_without_changing_native_schema(
     authority: DetachedRequesterContext,
 ) -> None:
@@ -443,35 +451,30 @@ async def test_guest_schemas_omit_reserved_arguments_without_changing_native_sch
     }
     parameters = {**total.parameters, "properties": properties, "required": ["scores", "mindroom_output_path"]}
     data = replace(data, functions=(replace(total, parameters=parameters),))
-    _, record = await _run(
-        _script("""\
+    result = await _script_result(
+        f"""{_REFUSAL}
 schema = describe_tool('data', 'total')['parameters']
 assert schema == describe_tool('data')[0]['parameters']
 assert list(schema['properties']) == ['scores']
 assert schema['required'] == ['scores']
-try:
-    tool('data.total', scores=[1], mindroom_output_path='unused')
-    raise AssertionError('output path accepted')
-except RuntimeError as error:
-    assert 'save their result to a file' in str(error)
-try:
-    tool('data.total', scores=[1], background_after=0)
-    raise AssertionError('backgrounding accepted')
-except RuntimeError as error:
-    assert 'run in the background' in str(error)
+assert 'save their result to a file' in refusal(
+    lambda: tool('data.total', scores=[1], mindroom_output_path='unused'), 'output path accepted',
+)
+assert 'run in the background' in refusal(
+    lambda: tool('data.total', scores=[1], background_after=0), 'backgrounding accepted',
+)
 'projected'
-"""),
+""",
         authority,
         data,
     )
-    assert "Result: projected" in _result(record)
+    assert "Result: projected" in result
     assert "mindroom_output_path" in parameters["properties"]
     assert "background_after" in parameters["properties"]
     assert parameters["required"] == ["scores", "mindroom_output_path"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("monty")
 async def test_batch_is_concurrent_ordered_and_reports_partial_failure(authority: DetachedRequesterContext) -> None:
     """Both admitted calls can run concurrently; an upstream error's private payload is not returned."""
     entered: list[int] = []
@@ -490,19 +493,16 @@ async def test_batch_is_concurrent_ordered_and_reports_partial_failure(authority
     def opaque() -> object:
         return object()
 
-    _, record = await _run(
-        _script(
-            """\
+    result = await _script_result(
+        """\
 rows = batch([('data','fetch',{'value': 2}), ('data','fetch',{'value': 1}), ('invalid',), ('data', 'opaque', {})])
 print(rows[3]['error'])
 (rows[0]['result'], rows[1]['ok'], rows[2]['ok'], rows[3]['ok'])
 """,
-            timeout=5,
-        ),
         authority,
         adapt_toolkit(Toolkit(name="data", tools=[fetch, opaque]), key="data"),
+        script_timeout=5,
     )
-    result = _result(record)
     assert entered == [2, 1]
     assert "Result: (2, False, False, False)" in result
     assert "data.fetch failed" in result
@@ -511,7 +511,6 @@ print(rows[3]['error'])
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("monty")
 async def test_tool_errors_keep_bounded_redacted_user_messages(authority: DetachedRequesterContext) -> None:
     """Deliberate tool errors and argument refusals are catchable; credentials never reach the guest."""
 
@@ -521,23 +520,14 @@ async def test_tool_errors_keep_bounded_redacted_user_messages(authority: Detach
             is_error=True,
         )
 
-    _, record = await _run(
-        _script("""\
-try:
-    tool('data.fail', query='missing')
-    raise AssertionError('tool error did not raise')
-except RuntimeError as error:
-    print(str(error))
-try:
-    tool('data.fail')
-    raise AssertionError('invalid arguments did not raise')
-except RuntimeError as error:
-    print(str(error))
-"""),
+    result = await _script_result(
+        f"""{_REFUSAL}
+print(refusal(lambda: tool('data.fail', query='missing'), 'tool error did not raise'))
+print(refusal(lambda: tool('data.fail'), 'invalid arguments did not raise'))
+""",
         authority,
         adapt_toolkit(Toolkit(name="data", tools=[fail]), key="data"),
     )
-    result = _result(record)
     assert "Try a different query: missing" in result
     assert "Authorization: Bearer" in result
     assert "hunter" not in result
@@ -546,7 +536,6 @@ except RuntimeError as error:
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("monty")
 async def test_calls_and_discovery_recheck_authority(authority: DetachedRequesterContext) -> None:
     """A tool can change current config; the next lookup and dispatch fail closed without starting a host call."""
     current = authority.config
@@ -564,28 +553,23 @@ async def test_calls_and_discovery_recheck_authority(authority: DetachedRequeste
     detached = replace(authority, config_provider=lambda: current)
     data = adapt_toolkit(Toolkit(name="data", tools=[reload_config, should_not_run]), key="data")
     with detached_authority_scope(detached, identity):
-        _, record = await _run(
-            _script("""\
+        result = await _script_result(
+            f"""{_REFUSAL}
 assert len(list_tools()) == 2
 assert tool('data.reload_config')
 assert list_tools() == []
 assert search_tools('reload') == []
 assert describe_tool('data') == []
-try:
-    tool('data.should_not_run')
-    raise AssertionError('dispatch used stale authority')
-except RuntimeError:
-    pass
+refusal(lambda: tool('data.should_not_run'), 'dispatch used stale authority')
 'revoked'
-"""),
+""",
             detached,
             data,
         )
-    assert "Result: revoked" in _result(record)
+    assert "Result: revoked" in result
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("monty")
 async def test_changed_sandbox_placement_hides_prepared_tools(authority: DetachedRequesterContext) -> None:
     """A later script cannot discover or run calls prepared for a different worker placement."""
 
@@ -596,26 +580,17 @@ async def test_changed_sandbox_placement_hides_prepared_tools(authority: Detache
                 return await next_call(call.arguments)
         return await next_call(call.arguments)
 
-    model = ScriptedModel(
-        [
-            calls(tool_call("code_mode", "first", code="len(list_tools())")),
-            calls(
-                tool_call(
-                    "code_mode",
-                    "second",
-                    code="""\
+    second = f"""{_REFUSAL}
 assert list_tools() == []
 assert search_tools('total') == []
 assert describe_tool('data') == []
-try:
-    tool('data.total', scores=[42])
-    raise AssertionError('tool ran with stale placement')
-except RuntimeError:
-    pass
+refusal(lambda: tool('data.total', scores=[42]), 'tool ran with stale placement')
 'refused'
-""",
-                ),
-            ),
+"""
+    model = ScriptedModel(
+        [
+            calls(tool_call("code_mode", "first", code="len(list_tools())")),
+            calls(tool_call("code_mode", "second", code=second)),
             answer("done"),
         ],
     )
@@ -624,31 +599,19 @@ except RuntimeError:
     assert "Result: refused" in _result(record, 1)
 
 
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("monty", "enforce_turn_authorization")
-async def test_ad_hoc_member_loses_guest_access_when_the_transport_loses_its_grant(tmp_path: Path) -> None:
-    """The actor's own grant cannot keep guest discovery or dispatch alive after the transport loses access."""
-    room_id, observer = "!room:example.org", "@mindroom_router:example.org"
-    config = Config.model_validate(
-        {
-            "agents": {
-                "host": {"display_name": "Host", "access": {"current_room_members": True}},
-                "code": {"display_name": "Code", "tools": ["code_mode"], "access": {"users": [_REQUESTER]}},
-            },
-        },
-    )
+async def _matrix_runtime(tmp_path: Path, config: Config, agent_name: str) -> ToolRuntimeContext:
     paths = resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",
         process_env={"MATRIX_HOMESERVER": "https://example.org"},
     )
     client = AsyncMock()
-    client.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[room_id])
-    client.joined_members.return_value = joined_members_response(room_id, _REQUESTER)
+    client.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[_ROOM_ID])
+    client.joined_members.return_value = joined_members_response(_ROOM_ID, _REQUESTER)
     memberships = AgentReplyMembershipIndex()
-    await refresh_memberships(memberships, config, paths, client, observer_user_id=observer)
-    runtime = make_test_tool_runtime_context(
-        agent_name="host",
-        target=MessageTarget.resolve(room_id, None, None),
+    await refresh_memberships(memberships, config, paths, client, observer_user_id=_OBSERVER)
+    return make_test_tool_runtime_context(
+        agent_name=agent_name,
+        target=MessageTarget.resolve(_ROOM_ID, None, None),
         requester_id=_REQUESTER,
         client=client,
         config=config,
@@ -658,42 +621,57 @@ async def test_ad_hoc_member_loses_guest_access_when_the_transport_loses_its_gra
         relations=make_relation_lookup(),
     )
 
+
+def _requester_leaves(runtime: ToolRuntimeContext) -> None:
+    assert runtime.require_agent_reply_memberships().apply_member_event(
+        runtime.config,
+        runtime.room_id,
+        member_event(runtime.requester_id, "leave", previous="join"),
+        control_user_id=_OBSERVER,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty", "enforce_turn_authorization")
+async def test_ad_hoc_member_loses_guest_access_when_the_transport_loses_its_grant(tmp_path: Path) -> None:
+    """The actor's own grant cannot keep guest discovery or dispatch alive after the transport loses access."""
+    config = Config.model_validate(
+        {
+            "agents": {
+                "host": {"display_name": "Host", "access": {"current_room_members": True}},
+                "code": {"display_name": "Code", "tools": ["code_mode"], "access": {"users": [_REQUESTER]}},
+            },
+        },
+    )
+    runtime = await _matrix_runtime(tmp_path, config, "host")
+    paths, memberships = runtime.runtime_paths, runtime.require_agent_reply_memberships()
+
     async def leave() -> None:
-        assert memberships.apply_member_event(
-            config,
-            room_id,
-            member_event(_REQUESTER, "leave", previous="join"),
-            control_user_id=observer,
-        )
-        assert is_sender_allowed_for_responder(_REQUESTER, "code", room_id, config, paths, memberships)
-        assert not is_sender_allowed_for_responder(_REQUESTER, "host", room_id, config, paths, memberships)
+        _requester_leaves(runtime)
+        assert is_sender_allowed_for_responder(_REQUESTER, "code", _ROOM_ID, config, paths, memberships)
+        assert not is_sender_allowed_for_responder(_REQUESTER, "host", _ROOM_ID, config, paths, memberships)
 
     data = adapt_toolkit(Toolkit(name="data", tools=[leave]), key="data")
     with tool_runtime_context(runtime):
-        _, record = await _run(
-            _script("""\
+        result = await _script_result(
+            f"""{_REFUSAL}
 assert len(list_tools()) == 1
 tool('data.leave')
 assert list_tools() == []
-try:
-    tool('data.leave')
-    raise AssertionError('actor kept access after transport lost its grant')
-except RuntimeError:
-    pass
+refusal(lambda: tool('data.leave'), 'actor kept access after transport lost its grant')
 'revoked'
-"""),
+""",
             runtime,
             data,
             hooks=LoopHooks(tool_middleware=(_as_member("code", "member-model"),)),
         )
-    assert "Result: revoked" in _result(record)
+    assert "Result: revoked" in result
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("monty", "enforce_turn_authorization")
 async def test_matrix_team_membership_authorizes_hidden_guest_calls_until_revoked(tmp_path: Path) -> None:
     """The team, not its member, admits the non-admin; guests' hooks cannot preview their arguments."""
-    room_id, observer = "!room:example.org", "@mindroom_router:example.org"
     config = Config.model_validate(
         {
             "agents": {
@@ -705,53 +683,27 @@ async def test_matrix_team_membership_authorizes_hidden_guest_calls_until_revoke
                     "display_name": "Crew",
                     "role": "Test team",
                     "agents": ["code"],
-                    "rooms": [room_id],
+                    "rooms": [_ROOM_ID],
                     "access": {"current_room_members": True, "members_of_rooms": [], "users": []},
                 },
             },
         },
     )
-    runtime_paths = resolve_runtime_paths(
-        config_path=tmp_path / "config.yaml",
-        process_env={"MATRIX_HOMESERVER": "https://example.org"},
-    )
-    client = AsyncMock()
-    client.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[room_id])
-    client.joined_members.return_value = joined_members_response(room_id, _REQUESTER)
-    memberships = AgentReplyMembershipIndex()
-    await refresh_memberships(memberships, config, runtime_paths, client, observer_user_id=observer)
+    runtime = await _matrix_runtime(tmp_path, config, "crew")
+    runtime_paths, memberships = runtime.runtime_paths, runtime.require_agent_reply_memberships()
     assert _REQUESTER not in config.administrators
-    assert memberships.is_current_room_member(_REQUESTER, room_id, config, runtime_paths)
-    assert is_sender_allowed_for_responder(_REQUESTER, "crew", room_id, config, runtime_paths, memberships)
-    assert not is_sender_allowed_for_responder(_REQUESTER, "code", room_id, config, runtime_paths, memberships)
+    assert memberships.is_current_room_member(_REQUESTER, _ROOM_ID, config, runtime_paths)
+    assert is_sender_allowed_for_responder(_REQUESTER, "crew", _ROOM_ID, config, runtime_paths, memberships)
+    assert not is_sender_allowed_for_responder(_REQUESTER, "code", _ROOM_ID, config, runtime_paths, memberships)
     observed: list[tuple[str, bool, str | None]] = []
 
     @hook(EVENT_TOOL_BEFORE_CALL)
     async def observe(ctx: ToolBeforeCallContext) -> None:
         observed.append((ctx.tool_name, ctx.shown, ctx.chat_preview()))
 
-    registry = HookRegistry.from_plugins(
-        [
-            SimpleNamespace(
-                name="inspect",
-                entry_config=PluginEntryConfig(path="./plugins/inspect"),
-                plugin_order=0,
-                discovered_hooks=(observe,),
-                discovered_automations=(),
-            ),
-        ],
-    )
-    hooks = HookBindings(registry=registry)
-    runtime = make_test_tool_runtime_context(
-        agent_name="crew",
-        target=MessageTarget.resolve(room_id, None, None),
-        requester_id=_REQUESTER,
-        client=client,
-        config=config,
-        runtime_paths=runtime_paths,
-        conversation_reader=make_conversation_reader_mock(),
-        relations=make_relation_lookup(),
-        agent_reply_memberships=memberships,
+    hooks = HookBindings(registry=HookRegistry.from_plugins([_hook_plugin("inspect", [observe])]))
+    runtime = replace(
+        runtime,
         hooks=hooks,
         tool_calls_shown=True,
         tool_function_filter=lambda function: function.name != "filtered",
@@ -765,24 +717,15 @@ async def test_matrix_team_membership_authorizes_hidden_guest_calls_until_revoke
 
     async def revoke(value: str) -> bool:
         assert value == "generated private intermediate"
-        assert memberships.apply_member_event(
-            config,
-            room_id,
-            member_event(_REQUESTER, "leave", previous="join"),
-            control_user_id=observer,
-        )
-        assert not memberships.is_current_room_member(_REQUESTER, room_id, config, runtime_paths)
-        assert not is_sender_allowed_for_responder(_REQUESTER, "crew", room_id, config, runtime_paths, memberships)
+        _requester_leaves(runtime)
+        assert not memberships.is_current_room_member(_REQUESTER, _ROOM_ID, config, runtime_paths)
+        assert not is_sender_allowed_for_responder(_REQUESTER, "crew", _ROOM_ID, config, runtime_paths, memberships)
         return True
 
     data = adapt_toolkit(Toolkit(name="data", tools=[filtered, read, revoke]), key="data")
-    child_source = """\
+    child_source = f"""{_REFUSAL}
 assert list_tools() == []
-try:
-    tool('data.read')
-    raise AssertionError('child inherited team access')
-except RuntimeError:
-    pass
+refusal(lambda: tool('data.read'), 'child inherited team access')
 'child refused'
 """
     # A real team grant is present, but a delegated child carries only its transport, not that grant.
@@ -828,32 +771,21 @@ except RuntimeError:
         assert "Result: child refused" in _result(child_record)
 
     with tool_runtime_context(runtime):
-        _, record = await _run(
-            _script("""\
+        result = await _script_result(
+            f"""{_REFUSAL}
 assert list_tools(limit=1)[0]['function'] == 'read'
 assert search_tools('data', limit=1)[0]['function'] == 'read'
 assert len(describe_tool('data')) == 2
-try:
-    describe_tool('data', 'filtered')
-    raise AssertionError('runtime-filtered schema exposed')
-except RuntimeError:
-    pass
+refusal(lambda: describe_tool('data', 'filtered'), 'runtime-filtered schema exposed')
 revoked = tool('data.revoke', value=tool('data.read'))
 assert revoked
 assert list_tools() == []
 assert search_tools('read') == []
 assert describe_tool('data') == []
-for operation in ['describe', 'execute']:
-    try:
-        if operation == 'describe':
-            describe_tool('data', 'read')
-        else:
-            tool('data.read')
-        raise AssertionError('revoked membership still allowed')
-    except RuntimeError:
-        pass
+refusal(lambda: describe_tool('data', 'read'), 'revoked membership still allowed')
+refusal(lambda: tool('data.read'), 'revoked membership still allowed')
 'revoked'
-"""),
+""",
             runtime,
             data,
             hooks=LoopHooks(
@@ -863,33 +795,31 @@ for operation in ['describe', 'execute']:
                 ),
             ),
         )
-    assert "Result: revoked" in _result(record)
+    assert "Result: revoked" in result
     assert observed[0][:2] == ("code_mode", True)
     assert observed[0][2] is not None
     assert observed[1:] == [("read", False, None), ("revoke", False, None)]
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("monty")
 async def test_os_suspension_is_denied_with_partial_prints(authority: DetachedRequesterContext) -> None:
     """A real filesystem operation cannot reach the host even when it needs no toolkit call."""
     path = authority.runtime_paths.config_path.with_name("code-mode-must-not-exist.txt")
-    _, record = await _run(
-        _script(f"""\
+    result = await _script_result(
+        f"""\
 from pathlib import Path
 print('before OS call')
 Path({str(path)!r}).write_text('should not reach the host')
-"""),
+""",
         authority,
+        error=True,
     )
-    result = _result(record, error=True)
     assert "before OS call" in result
     assert "Tool calls: 0 attempted" in result
     assert not path.exists()
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("monty")
 async def test_timeout_cancels_running_tool_and_keeps_partial_output(authority: DetachedRequesterContext) -> None:
     """Timeout includes asynchronous host work and joins it, retaining prints emitted before suspension."""
     cancelled = asyncio.Event()
@@ -900,12 +830,13 @@ async def test_timeout_cancels_running_tool_and_keeps_partial_output(authority: 
         finally:
             cancelled.set()
 
-    _, record = await _run(
-        _script("print('waiting')\ntool('data.wait')", timeout=3),
+    result = await _script_result(
+        "print('waiting')\ntool('data.wait')",
         authority,
         adapt_toolkit(Toolkit(name="data", tools=[wait]), key="data"),
+        script_timeout=3,
+        error=True,
     )
-    result = _result(record, error=True)
     assert "TimeoutError" in result
     assert "waiting" in result
     assert "data.wait" in result
@@ -914,7 +845,6 @@ async def test_timeout_cancels_running_tool_and_keeps_partial_output(authority: 
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("monty")
 async def test_script_reserves_whole_batch_before_dispatch(authority: DetachedRequesterContext) -> None:
     """A batch larger than the remaining per-script cap starts nothing, even after the guest catches the error."""
     n = 0
@@ -924,26 +854,21 @@ async def test_script_reserves_whole_batch_before_dispatch(authority: DetachedRe
         n += 1
         return n
 
-    _, record = await _run(
-        _script("""\
+    result = await _script_result(
+        f"""{_REFUSAL}
 assert tool('data.ping') == 1
-try:
-    batch([('data', 'ping', {})] * 64)
-    raise AssertionError('oversized batch accepted')
-except RuntimeError:
-    pass
+refusal(lambda: batch([('data', 'ping', {{}})] * 64), 'oversized batch accepted')
 assert tool('data.ping') == 2
 'ok'
-"""),
+""",
         authority,
         adapt_toolkit(Toolkit(name="data", tools=[ping]), key="data"),
     )
     assert n == 2
-    assert "66 attempted, 64 refused" in _result(record)
+    assert "66 attempted, 64 refused" in result
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("monty")
 async def test_native_batch_and_later_scripts_share_one_turn_limit(authority: DetachedRequesterContext) -> None:
     """The current native batch is reserved, and earlier scripts' calls remain charged on later provider requests."""
     model = ScriptedModel(
@@ -971,7 +896,6 @@ async def test_native_batch_and_later_scripts_share_one_turn_limit(authority: De
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("monty")
 async def test_guest_cannot_bypass_native_failure_breaker(authority: DetachedRequesterContext) -> None:
     """A tool that repeatedly failed in native dispatch stays unavailable inside a script."""
     ran = 0
@@ -981,24 +905,15 @@ async def test_guest_cannot_bypass_native_failure_breaker(authority: DetachedReq
         ran += 1
         return ToolOutcome(content="failed", is_error=True)
 
+    source = f"""{_REFUSAL}
+assert list_tools() == []
+refusal(lambda: tool('data.fail'), 'guest bypassed failure breaker')
+'breaker enforced'
+"""
     model = ScriptedModel(
         [
             *(calls(tool_call("fail", f"failed-{n}")) for n in range(MAX_CONSECUTIVE_TOOL_FAILURES)),
-            calls(
-                tool_call(
-                    "code_mode",
-                    "script",
-                    code="""\
-assert list_tools() == []
-try:
-    tool('data.fail')
-    raise AssertionError('guest bypassed failure breaker')
-except RuntimeError:
-    pass
-'breaker enforced'
-""",
-                ),
-            ),
+            calls(tool_call("code_mode", "script", code=source)),
             answer("done"),
         ],
     )
@@ -1009,11 +924,9 @@ except RuntimeError:
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("monty")
 async def test_large_output_keeps_summary_within_byte_budget(authority: DetachedRequesterContext) -> None:
     """Explicit print and value share one UTF-8 cap, and truncation never removes the call summary."""
-    _, record = await _run(_script("print('å' * 70000)\n'ø' * 70000"), authority)
-    result = _result(record)
+    result = await _script_result("print('å' * 70000)\n'ø' * 70000", authority)
     assert len(result.encode("utf-8")) <= 65_536
     assert result.startswith("å")
     assert result.endswith("Tool calls: 0 attempted, 0 refused by the call limit.")

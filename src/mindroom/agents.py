@@ -48,7 +48,7 @@ from mindroom.delegation.personas import (
     persona_tool_policy,
     require_built_persona_tools,
 )
-from mindroom.delegation.state import is_delegate_toolkit_function, is_delegation_function
+from mindroom.delegation.state import is_delegation_function
 from mindroom.desktop.credentials import has_ready_self_service_desktop
 from mindroom.egress_broker.env import egress_broker_serves_workers
 from mindroom.entity_resolution import entity_identity_registry
@@ -68,7 +68,7 @@ from mindroom.runtime_resolution import (
     resolve_agent_runtime,
     resolve_agent_storage,
 )
-from mindroom.scheduling.scheduled_tool_calls import bind_live_tools
+from mindroom.scheduling.scheduled_tool_calls import bind_live_tools, unschedulable_reason
 from mindroom.shared_directories.paths import describe_agent_pending_invitations, describe_agent_shared_directories
 from mindroom.system_prompt import render_session_context
 from mindroom.timing import timed, timed_block
@@ -1056,12 +1056,10 @@ _SCHEDULED_CALL_FUNCTIONS = frozenset({"schedule_tool_call", "run_scheduled_call
 
 def _is_schedulable_gated_function(function: ToolFunction) -> bool:
     """Return whether ``function`` is a non-scheduler approval-gated function that can be scheduled."""
+    # A scheduler function offered through a preset cannot make its own helpers visible.
     return (
-        function.toolkit not in {None, "scheduler"}
-        and function.registered_toolkit not in {"scheduler", "code_mode"}
-        and not is_delegate_toolkit_function(function)
-        and not function.controls_run
-        and not function.require_explicit_approval
+        function.registered_toolkit != "scheduler"
+        and unschedulable_reason(function.name, function) is None
         and function.gate is not None
     )
 
@@ -1081,7 +1079,7 @@ def _deferred_entry_has_schedulable_gated_function(
     agent_name = agent_tools.agent_name
     if (
         not supports_native_tool_approval
-        or entry.name in {"scheduler", "delegate", "code_mode"}
+        or entry.name in {"scheduler", "delegate"}
         or config.is_tool_preset(entry.name)
         or agent_tools.tools.get(entry.name) is None
     ):

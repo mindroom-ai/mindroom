@@ -292,14 +292,7 @@ async def run_model_loop(  # noqa: C901
             if not any(hook(state, can_request) for hook in hooks.continue_after_text):
                 break
             continue
-        batch_events = _run_tool_batch(
-            message,
-            turn.stop_reason,
-            state,
-            progress,
-            hooks,
-            max_tool_calls_per_turn=max_tool_calls_per_turn,
-        )
+        batch_events = _run_tool_batch(message, turn.stop_reason, state, progress, hooks, max_tool_calls_per_turn)
         # A batch yields while some of its calls still run, so a consumer that closes the run closes the batch too,
         # which stops those calls before the run stores its record.
         async with closing_async_stream(batch_events):
@@ -432,7 +425,6 @@ async def _run_tool_batch(
     state: LoopState,
     progress: _Progress,
     hooks: LoopHooks,
-    *,
     max_tool_calls_per_turn: int | None,
 ) -> AsyncIterator[ToolStarted | ToolProgress | ToolCompleted | TextDelta]:
     """Answer one assistant message's tool calls with what ``answer_tool_calls`` gives, else plan and run them.
@@ -444,7 +436,7 @@ async def _run_tool_batch(
     """
     assert message.tool_calls
     record = state.record
-    calls_so_far = len(record.tools or ()) - record.uncounted_tool_calls + record.code_mode_tool_calls
+    calls_so_far = record.counted_tool_calls
     answers = None if hooks.answer_tool_calls is None else hooks.answer_tool_calls(state.messages, stop_reason)
     if answers is not None:
         batch = answered_tool_batch(answers)
@@ -469,12 +461,7 @@ async def _run_tool_batch(
         if isinstance(call, RefusedCall):
             yield ToolCompleted(call.execution.call)
     executed: list[Message] = []
-    finished = dispatch_tool_calls(
-        batch.planned,
-        run=state.run,
-        middleware=hooks.tool_middleware,
-        code_mode=state.offered.code_mode,
-    )
+    finished = dispatch_tool_calls(batch.planned, run=state.run, middleware=hooks.tool_middleware)
     async with closing_async_stream(finished):
         async for item in finished:
             if isinstance(item, ToolProgress):
@@ -540,12 +527,7 @@ async def _answer_resumed(
                 # results of those before it.
                 await hooks.before_dispatch(state, [planned])
             yield ToolStarted(execution.call)
-            finished = dispatch_tool_calls(
-                [planned],
-                run=state.run,
-                middleware=hooks.tool_middleware,
-                code_mode=state.offered.code_mode,
-            )
+            finished = dispatch_tool_calls([planned], run=state.run, middleware=hooks.tool_middleware)
             async with closing_async_stream(finished):
                 async for item in finished:
                     if isinstance(item, ToolProgress):

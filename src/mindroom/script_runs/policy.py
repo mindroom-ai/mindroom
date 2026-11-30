@@ -29,31 +29,24 @@ __all__ = [
 ]
 
 
-_SCRIPT_RESTRICTED_TOOLKITS = frozenset(
+# These act on the calling turn's context, loaded tools, or tool ceiling. Slack's write guard reads the turn's
+# hook source, which the rebuilt tool context does not carry.
+_WORKFLOW_RESTRICTED_TOOLKITS = frozenset({"code_mode", "compact_context", "dynamic_tools", "script", "slack"})
+
+_SCRIPT_RESTRICTED_TOOLKITS = _WORKFLOW_RESTRICTED_TOOLKITS | frozenset(
     {
         "browser",
-        "script",
         "agent_manager",
         "claude_agent",
-        "code_mode",
-        "compact_context",
         "contacts",
         "delegate",
-        "dynamic_tools",
         "memory",
         "self_config",
         "skill_manage",
-        # A script's calls rebuild the tool context without the turn's hook source, which Slack's write guard reads.
-        "slack",
         # A run is started by a turn, whose tool ceiling it keeps, or inside a run: a plain script is neither.
         "workflow",
     },
 )
-
-
-# A workflow's calls may use the owner's other tools; these act on the calling turn (its context, its loaded tools, its
-# hook source, or its tool ceiling when launching a plain script), and a script has none.
-_WORKFLOW_RESTRICTED_TOOLKITS = frozenset({"code_mode", "compact_context", "dynamic_tools", "script", "slack"})
 
 _SCRIPT_CHECK_RESTRICTED_TOOLKITS = _SCRIPT_RESTRICTED_TOOLKITS | frozenset(
     {

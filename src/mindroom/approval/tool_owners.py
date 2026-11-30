@@ -8,7 +8,11 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.approval.tool_approval import approval_policy_names, effective_tool_approval_policy
-from mindroom.authorization import is_sender_allowed_for_entity_replies_in_room, is_sender_allowed_for_responder
+from mindroom.authorization import (
+    accessed_entities,
+    is_sender_allowed_for_entity_replies_in_room,
+    is_sender_allowed_for_responder,
+)
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.desktop.credentials import has_ready_self_service_desktop
 from mindroom.mcp.toolkit import require_mcp_server_manager
@@ -337,10 +341,7 @@ def _prepared_requester_allowed(
         if allow_team_member and context.parent_turn_id is None:
             recipient = context.recipient
             original_team = context.config.teams.get(recipient)
-            if original_team is None:
-                # Ad hoc members act through another ordinary agent, whose access is no grant on its own.
-                responders.add(recipient)
-            else:
+            if original_team is not None:
                 # A configured team grants its actual members. A removed team or lost room invalidates
                 # the prepared authority; never fall back to the member's independent access.
                 team = config.teams.get(recipient)
@@ -351,7 +352,8 @@ def _prepared_requester_allowed(
                     or not set(original_team.rooms) <= set(team.rooms)
                 ):
                     return False
-                responders = {recipient}
+            # Use the original relationship: a newly configured team cannot grant access to a prepared call.
+            responders = accessed_entities(context.config, recipient, actor)
         return is_sender_allowed_for_entity_replies_in_room(
             context.requester_id,
             responders,

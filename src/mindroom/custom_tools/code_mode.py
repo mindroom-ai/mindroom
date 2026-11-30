@@ -6,7 +6,6 @@ import asyncio
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import replace
-from itertools import chain
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -24,7 +23,7 @@ from mindroom.custom_tools.python_sandbox import (
 )
 from mindroom.delegation.lifecycle import running_child_id
 from mindroom.delegation.state import is_delegate_toolkit_function
-from mindroom.monty_runtime import MontyExecutionError, monty_checkout
+from mindroom.monty_runtime import MontyExecutionError, drive_monty, monty_checkout
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.agent_tool_calls import (
     AgentToolCallStep,
@@ -46,10 +45,10 @@ from mindroom.tool_system.runtime_context import (
     get_tool_runtime_context,
 )
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, search_tool_metadata, tool_definition
-from mindroom.tool_system.tool_function import ToolOutcome
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolOutcome
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterator
 
     import pydantic_monty as monty
 
@@ -69,7 +68,7 @@ _BLOCKED_FUNCTIONS = {
     ("e2b", "e2b_run"),
     ("scheduler", "run_scheduled_call"),
 }
-_REJECTED_ARGUMENTS = {"background_after", "mindroom_output_path"}
+_REJECTED_ARGUMENTS = {"background_after", OUTPUT_PATH_ARGUMENT}
 
 
 def _callable(function: ToolFunction, blocked: set[str]) -> bool:
@@ -131,6 +130,16 @@ def _limit(value: object, maximum: int) -> int:
     return value
 
 
+def _tool_arguments(arguments: object) -> dict[str, object]:
+    if not isinstance(arguments, dict) or any(not isinstance(item, str) for item in arguments):
+        msg = "Tool arguments must be a dict with string keys."
+        raise RuntimeError(msg)
+    if not _REJECTED_ARGUMENTS.isdisjoint(arguments):
+        msg = "Code Mode tool calls cannot run in the background or save their result to a file."
+        raise RuntimeError(msg)
+    return arguments
+
+
 def _plain_data(value: object, depth: int = 0) -> bool:
     """Do not pass opaque Python objects or callable capabilities to Monty's host-object bridge."""
     if value is None or type(value) in (str, int, float, bool, bytes):
@@ -142,16 +151,6 @@ def _plain_data(value: object, depth: int = 0) -> bool:
     if type(value) is list or type(value) is tuple:
         return all(_plain_data(item, depth + 1) for item in value)
     return False
-
-
-def _reported_failure(event: AgentToolCallStep, fallback: str) -> str:
-    if event.structured is not None and event.structured.succeeded:
-        return f"Tool {event.key.toolkit}.{event.key.function} returned data Code Mode cannot use. Call it directly instead."
-    # The structured trace bounds text, but model_tool_outcome does not redact it. Only forward deliberate
-    # user-facing failure outcomes and catalog refusals, never the text of a host exception.
-    if event.call.is_error and event.call.result and (event.structured is None or event.structured.error is None):
-        return redact_sensitive_text(event.call.result, max_length=500)
-    return fallback
 
 
 def _guest_definition(binding: PreparedAgentToolBinding) -> dict[str, object]:
@@ -217,20 +216,12 @@ class _ScriptCalls:
         self.calls[index] = "unresolved", "failed"
         try:
             key = ToolKey(_name(toolkit), _name(function))
-            if not isinstance(arguments, dict) or any(not isinstance(item, str) for item in arguments):
-                msg = "Tool arguments must be a dict with string keys."
-                raise RuntimeError(msg)
-            if not _REJECTED_ARGUMENTS.isdisjoint(arguments):
-                msg = "Code Mode tool calls cannot run in the background or save their result to a file."
-                raise RuntimeError(msg)
+            kwargs = _tool_arguments(arguments)
             binding = await self.catalog.bind(key)
             name = f"{key.toolkit}.{key.function}"
             self.calls[index] = name, "failed"
 
-            async def authorize() -> None:
-                await self._authorize(binding)
-
-            events = execute_agent_tool_call(binding, uuid4().hex, arguments, authorize=authorize)
+            events = execute_agent_tool_call(binding, uuid4().hex, kwargs, authorize=lambda: self._authorize(binding))
             failure = f"Tool {name} failed or rejected its arguments; check the tool's schema and availability."
             try:
                 with (
@@ -241,16 +232,21 @@ class _ScriptCalls:
                 ):
                     async with closing_async_stream(events):
                         async for event in events:
-                            if isinstance(event, AgentToolCallStep) and event.kind == "completed":
-                                if (
-                                    event.structured is not None
-                                    and event.structured.succeeded
-                                    and _plain_data(result := client_tool_result(event.structured.value))
-                                ):
+                            if not isinstance(event, AgentToolCallStep) or event.kind != "completed":
+                                continue
+                            outcome = event.structured
+                            if outcome is not None and outcome.succeeded:
+                                result = client_tool_result(outcome.value)
+                                if _plain_data(result):
                                     self.calls[index] = name, "ok"
                                     return result
-                                failure = _reported_failure(event, failure)
-                                break
+                                failure = f"Tool {name} returned data Code Mode cannot use. Call it directly instead."
+                            elif (
+                                event.call.is_error and event.call.result and (outcome is None or outcome.error is None)
+                            ):
+                                # Forward only redacted, deliberate tool failures and catalog refusals, not exceptions.
+                                failure = redact_sensitive_text(event.call.result, max_length=500)
+                            break
             except PermissionError:
                 raise
             except Exception:
@@ -294,26 +290,25 @@ class _ScriptCalls:
             tasks = [group.create_task(item(index, call)) for index, call in enumerate(calls, first)]
         return [task.result() for task in tasks]
 
-    async def _list(self, query: str, toolkit: str | None, limit: int) -> list[dict[str, object]]:
+    async def list_tools(self, limit: int = 100) -> list[dict[str, object]]:
+        return await self.search_tools("", limit=limit)
+
+    async def search_tools(self, query: str, toolkit: str | None = None, limit: int = 20) -> list[dict[str, object]]:
+        if not isinstance(query, str) or len(query) > 256:
+            msg = "Expected a search query of at most 256 characters."
+            raise RuntimeError(msg)
+        toolkit = None if toolkit is None else _name(toolkit)
+        limit = _limit(limit, 100)
         # Match text before doing live authorization, and stop as soon as enough visible results are found.
         rows = [row for row in self.catalog.metadata() if toolkit is None or row["toolkit"] == toolkit]
         visible = []
-        for row in search_tool_metadata(rows, query, len(rows)) if query else rows:
+        for row in search_tool_metadata(rows, query, len(rows)):
             binding = await self.catalog.bind(ToolKey(str(row["toolkit"]), str(row["function"])))
             if await self._available(binding):
                 visible.append(row)
                 if len(visible) == limit:
                     break
         return visible
-
-    async def list_tools(self, limit: int = 100) -> list[dict[str, object]]:
-        return await self._list("", None, _limit(limit, 100))
-
-    async def search_tools(self, query: str, toolkit: str | None = None, limit: int = 20) -> list[dict[str, object]]:
-        if not isinstance(query, str) or len(query) > 256:
-            msg = "Expected a search query of at most 256 characters."
-            raise RuntimeError(msg)
-        return await self._list(query, None if toolkit is None else _name(toolkit), _limit(limit, 100))
 
     async def describe_tool(self, toolkit: str, function: str | None = None) -> object:
         toolkit = _name(toolkit)
@@ -337,52 +332,48 @@ class _ScriptCalls:
         )
 
 
-async def _helper_reply(
-    snapshot: monty.AsyncFunctionSnapshot,
-    helper: Callable[..., Awaitable[object]],
-) -> monty.ExternalResult:
-    try:
-        return {"return_value": await helper(*snapshot.args, **snapshot.kwargs)}
-    except RuntimeError as exc:
-        return {"exception": RuntimeError(str(exc))}
-    except (PermissionError, UnknownToolError, TypeError):
-        return {"exception": RuntimeError(f"Invalid arguments or unavailable tool for {snapshot.function_name}().")}
-
-
 async def _drive(snapshot: monty.AsyncSnapshot, calls: _ScriptCalls) -> object:
-    import pydantic_monty as monty  # noqa: PLC0415 - optional extra
-
-    helpers = {
+    helpers: dict[str, Callable[..., Awaitable[object]]] = {
         "tool": calls.tool,
         "batch": calls.batch,
         "list_tools": calls.list_tools,
         "search_tools": calls.search_tools,
         "describe_tool": calls.describe_tool,
     }
-    while not isinstance(snapshot, monty.MontyComplete):
-        if isinstance(snapshot, monty.AsyncNameLookupSnapshot):
-            snapshot = await snapshot.resume()  # Do not supply host values.
-        elif not isinstance(snapshot, monty.AsyncFunctionSnapshot):
-            msg = "Code Mode cannot handle this script suspension."
-            raise RuntimeError(msg)  # noqa: TRY004 - unsupported worker state
-        elif snapshot.is_os_function:
-            snapshot = await snapshot.resume_not_handled()
-        elif snapshot.object_id is not None or (helper := helpers.get(str(snapshot.function_name))) is None:
-            snapshot = await snapshot.resume({"exception": NameError("Unknown Code Mode function.")})
+
+    async def reply(request: monty.AsyncFunctionSnapshot) -> monty.ExternalResult:
+        if request.object_id is not None or (helper := helpers.get(str(request.function_name))) is None:
+            return {"exception": NameError("Unknown Code Mode function.")}
+        try:
+            return {"return_value": await helper(*request.args, **request.kwargs)}
+        except RuntimeError as exc:
+            return {"exception": RuntimeError(str(exc))}
+        except (PermissionError, UnknownToolError, TypeError):
+            return {"exception": RuntimeError(f"Invalid arguments or unavailable tool for {request.function_name}().")}
+
+    unsupported = RuntimeError("Code Mode cannot handle this script suspension.")
+    return await drive_monty(snapshot, reply, unsupported=unsupported)
+
+
+def _body_parts(error: str, stdout: bytearray, value: object) -> Iterator[str]:
+    if error:
+        yield f"{error}\n\n"
+    yield stdout.decode("utf-8", errors="ignore")
+    if value is not None:
+        yield "\nResult: "
+        if isinstance(value, str):
+            yield value
         else:
-            snapshot = await snapshot.resume(await _helper_reply(snapshot, helper))
-    return snapshot.output
+            yield from sandbox_repr_parts(value)
 
 
 class CodeModeTools(Toolkit):
     """Compose the native agent's tools in a disposable, in-memory Monty interpreter."""
 
+    name = "code_mode"
     offer_background_after = False
     offer_output_path = False
     allow_output_files = False
-
-    def __init__(self) -> None:
-        super().__init__(name="code_mode", tools=(self.code_mode,))
 
     @tool
     async def code_mode(self, code: str, timeout: StrictFloat | None = None) -> ToolOutcome:  # noqa: ASYNC109
@@ -395,8 +386,8 @@ class CodeModeTools(Toolkit):
         {"ok": True, "result": ...} or {"ok": False, "error": ...} per item in input order. Failures don't undo other calls.
         No direct OS access, shell, or approval-gated tools. Timeout is in seconds (default 30, maximum 120).
         """
-        if error := sandbox_input_error(code, timeout):
-            return ToolOutcome(content=error.replace("Python Sandbox", "Code Mode"), is_error=True)
+        if error := sandbox_input_error(code, timeout, label="Code Mode"):
+            return ToolOutcome(content=error, is_error=True)
         if timeout is not None and timeout > 120:
             return ToolOutcome(content="Code Mode timeout must be at most 120 seconds.", is_error=True)
         scope = current_code_mode_run()
@@ -419,16 +410,8 @@ class CodeModeTools(Toolkit):
         except MontyExecutionError as exc:
             error, worker_failed = bounded_sandbox_text((str(exc),), 2048), exc.worker_failed
         summary = bounded_sandbox_text((calls.summary(),), 4096)
-        final = (value,) if isinstance(value, str) else () if value is None else sandbox_repr_parts(value)
         body = bounded_sandbox_text(
-            chain(
-                (
-                    f"{error}\n\n" if error else "",
-                    calls.stdout.decode("utf-8", errors="ignore"),
-                    "\nResult: " if value is not None else "",
-                ),
-                final,
-            ),
+            _body_parts(error, calls.stdout, value),
             _MAX_OUTPUT_BYTES - len(summary.encode("utf-8")) - 2,
         )
         return ToolOutcome(

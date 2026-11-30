@@ -310,6 +310,11 @@ class _RunRecordCommon:
     carried_content: str | None = field(default=None, compare=False, repr=False)
 
     @property
+    def counted_tool_calls(self) -> int:
+        """Return the tool calls charged to the turn, including Code Mode guest calls."""
+        return len(self.tools or ()) - self.uncounted_tool_calls + self.code_mode_tool_calls
+
+    @property
     def requirements(self) -> list[RunRequirement]:
         """Return what the run waits on: a requirement for each of its paused tool entries, in call order."""
         return [RunRequirement(tool) for tool in self.tools or () if tool.is_paused]

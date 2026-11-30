@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 from weakref import ReferenceType, WeakKeyDictionary, ref
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 
     import pydantic_monty as monty
 
@@ -90,9 +90,14 @@ async def monty_checkout(
     """Check out one disposable sandbox, translating worker errors but not a missing installation."""
     import pydantic_monty as monty  # noqa: PLC0415 - optional extra
 
-    binary_path = resolve_monty_binary()
     timeout = f"TimeoutError: {label} reached its time limit."
     worker_error = f"{label} could not run its Monty worker."
+    try:
+        binary_path = resolve_monty_binary()
+    except FileNotFoundError:
+        raise
+    except OSError:
+        raise MontyExecutionError(worker_error, worker_failed=True) from None
     try:
         async with (
             asyncio.timeout(seconds + timeout_grace),
@@ -139,3 +144,24 @@ async def monty_checkout(
     except (monty.MontyError, OSError, RuntimeError, ValueError):
         # Pool startup and protocol errors may contain host executable or /proc paths.
         raise MontyExecutionError(worker_error, worker_failed=True) from None
+
+
+async def drive_monty(
+    snapshot: monty.AsyncSnapshot,
+    async_reply: Callable[[monty.AsyncFunctionSnapshot], Awaitable[monty.ExternalResult]],
+    *,
+    unsupported: Exception,
+) -> object:
+    """Resume a feed without supplying host values or serving OS requests."""
+    import pydantic_monty as monty  # noqa: PLC0415 - optional extra
+
+    while not isinstance(snapshot, monty.MontyComplete):
+        if isinstance(snapshot, monty.AsyncNameLookupSnapshot):
+            snapshot = await snapshot.resume()
+        elif not isinstance(snapshot, monty.AsyncFunctionSnapshot):
+            raise unsupported
+        elif snapshot.is_os_function:
+            snapshot = await snapshot.resume_not_handled()
+        else:
+            snapshot = await snapshot.resume(await async_reply(snapshot))
+    return snapshot.output

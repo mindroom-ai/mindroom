@@ -133,19 +133,19 @@ def sandbox_repr_parts(value: object, depth: int = 0) -> Iterator[str]:
         yield from _leaf_repr_parts(value, depth)
 
 
-def sandbox_input_error(code: str, timeout: float | None) -> str | None:
+def sandbox_input_error(code: str, timeout: float | None, *, label: str) -> str | None:
     """Validate guest source and an optional timeout before starting a Monty worker."""
     try:
         if len(code) > _MAX_SOURCE_BYTES or len(code.encode("utf-8")) > _MAX_SOURCE_BYTES:
-            return f"Python Sandbox code must be at most {_MAX_SOURCE_BYTES} UTF-8 bytes."
+            return f"{label} code must be at most {_MAX_SOURCE_BYTES} UTF-8 bytes."
     except UnicodeEncodeError:
-        return "Python Sandbox code must be valid UTF-8."
+        return f"{label} code must be valid UTF-8."
     if not code.strip():
-        return "Python Sandbox code must not be empty."
+        return f"{label} code must not be empty."
     if "\x00" in code:
-        return "Python Sandbox code must not contain NUL characters."
+        return f"{label} code must not contain NUL characters."
     if timeout is not None and (isinstance(timeout, bool) or not 0 < timeout < math.inf):
-        return "Python Sandbox timeout must be a positive, finite number of seconds."
+        return f"{label} timeout must be a positive, finite number of seconds."
     return None
 
 
@@ -177,7 +177,7 @@ class PythonSandboxTools(Toolkit):
         self.max_memory_bytes = int(max_memory_mb * 1024**2)
         self.timeout_seconds = timeout_seconds
         self.max_output_bytes = int(max_output_bytes)
-        super().__init__(name=self.name, tools=(self.python_sandbox,))
+        super().__init__(tools=(self.python_sandbox,))
 
     @tool(read_only=True)
     async def python_sandbox(self, code: str, timeout: StrictFloat | None = None) -> str | ToolOutcome:  # noqa: ASYNC109
@@ -190,7 +190,7 @@ class PythonSandboxTools(Toolkit):
         re, datetime, time, collections, itertools, functools, bisect, base64, hashlib, unicodedata,
         random, dataclasses, and asyncio. The optional timeout is in seconds and cannot exceed the configured limit.
         """
-        if (error := sandbox_input_error(code, timeout)) is not None:
+        if (error := sandbox_input_error(code, timeout, label="Python Sandbox")) is not None:
             return self._error(error)
         effective_timeout = self.timeout_seconds if timeout is None else min(timeout, self.timeout_seconds)
         try:

@@ -51,7 +51,7 @@ from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT, ToolCall, T
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import current_code_mode_run
-from mindroom.tool_system.tool_function import ToolValue
+from mindroom.tool_system.tool_function import ToolGate, ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit
 from tests.agent_loop.helpers import (
     add,
@@ -461,13 +461,20 @@ async def test_the_tool_call_limit_refuses_counted_calls_and_caps_the_requests()
     ]
 
 
-async def test_guest_calls_share_the_native_budget_through_an_approval_resume() -> None:
+@pytest.mark.parametrize("gate", [None, ToolGate.POLICY], ids=["immediate", "approved"])
+async def test_guest_calls_share_the_native_budget_through_an_approval_resume(gate: ToolGate | None) -> None:
     async def code_mode() -> str:
         """Request one guest call."""
         await asyncio.sleep(0)
         scope = current_code_mode_run()
         assert scope is not None
         return "reserved" if scope.reserve(1) else "refused"
+
+    async def wrap_script(call: ToolCall, call_next: ToolNext) -> object:
+        assert current_code_mode_run() is None
+        result = await call_next(call.arguments)
+        assert current_code_mode_run() is None
+        return f"wrapped: {result}"
 
     model = ScriptedModel(
         [
@@ -481,27 +488,32 @@ async def test_guest_calls_share_the_native_budget_through_an_approval_resume() 
             answer("done"),
         ],
     )
-    agent = spec(model, toolkit(code_mode, registered_toolkit="code_mode"), gated(echo), max_tool_calls_per_turn=4)
+    scripts = toolkit(code_mode, registered_toolkit="code_mode", gate=gate, middleware=(wrap_script,))
+    agent = spec(model, scripts, gated(echo), max_tool_calls_per_turn=4)
     _, paused = await collect(run_agent(agent, _prompt(), ctx=context(), persist=None, request_template=EMPTY_REQUEST))
     assert paused.status is RunStatus.paused
-    # Two native script calls and the pending approval leave one guest slot; the unknown call costs nothing.
-    assert {tool.result for tool in paused.tools or () if tool.tool_name == "code_mode"} == {"reserved", "refused"}
+    assert paused.code_mode_tool_calls == (1 if gate is None else 0)
 
     stored = RunRecord.from_dict(paused.to_dict())
-    approved = ApprovalCall(
-        tool_call_id="gated",
-        tool_name="echo",
-        invoking_agent=agent.id,
-        toolkit_name="gated",
-        arguments_digest=approval_arguments_digest({"text": "approved"}),
-        expires_at_ns=0,
-    )
+    waiting = [requirement.tool_execution for requirement in stored.requirements]
+    assert [call.tool_call_id for call in waiting] == (["gated"] if gate is None else ["guest-1", "guest-2", "gated"])
+    approved = [
+        ApprovalCall(
+            tool_call_id=call.tool_call_id,
+            tool_name=call.tool_name,
+            invoking_agent=agent.id,
+            toolkit_name="code_mode" if call.tool_name == "code_mode" else "gated",
+            arguments_digest=approval_arguments_digest(call.tool_args),
+            expires_at_ns=0,
+        )
+        for call in waiting
+    ]
     _, finished = await collect(
         resume_agent(
             agent,
             stored,
             build_resume_request(paused=stored.messages, summary=None, history=[]),
-            approved=[approved],
+            approved=approved,
             denied={},
             external_results={},
             context=context,
@@ -512,6 +524,11 @@ async def test_guest_calls_share_the_native_budget_through_an_approval_resume() 
     )
     assert finished.status is RunStatus.completed
     assert finished.code_mode_tool_calls == 1
+    # Two native script calls and the gated echo leave one guest slot; the unknown call costs nothing.
+    assert {tool.result for tool in finished.tools or () if tool.tool_name == "code_mode"} == {
+        "wrapped: reserved",
+        "wrapped: refused",
+    }
     answers = {message.tool_call_id: str(message.content) for message in model.requests[-1].messages}
     assert answers["gated"] == "approved"
     assert "limit" in answers["over-limit"]

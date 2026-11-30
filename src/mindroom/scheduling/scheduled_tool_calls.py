@@ -42,6 +42,7 @@ __all__ = [
     "bind_live_tools",
     "prepare_scheduled_call",
     "run_scheduled_call",
+    "unschedulable_reason",
 ]
 
 # The scheduler's own functions are never a scheduled call; its runner spends approvals itself.
@@ -142,6 +143,24 @@ def _parse_arguments(text: str) -> dict[str, object] | str:
     return arguments
 
 
+def unschedulable_reason(
+    tool_name: str,
+    function: ToolFunction | None,
+    *,
+    stored_toolkit: str | None = None,
+) -> str | None:
+    """Return why a live function cannot run in a scheduled call, or None if it can."""
+    if function is None or function.toolkit in {None, _SCHEDULER_TOOLKIT}:
+        return f"`{tool_name}` is not one of this agent's tools in this conversation"
+    if stored_toolkit is not None and function.toolkit != stored_toolkit:
+        return f"`{tool_name}` now comes from another toolkit than the one the call was stored for"
+    if function.registered_toolkit == "code_mode" or is_delegate_toolkit_function(function) or function.controls_run:
+        return f"`{tool_name}` needs live input or conversation control, so it cannot run as a scheduled call"
+    if function.require_explicit_approval:
+        return f"`{tool_name}` requires explicit in-turn approval, so it cannot run as a scheduled call"
+    return None
+
+
 def _resolve_live_function(
     live: _LiveTools | None,
     tool_name: str,
@@ -149,14 +168,9 @@ def _resolve_live_function(
 ) -> LiveFunction | str:
     """Find the function a scheduled call can run, the one the run offers by that name, or return why it cannot."""
     function = None if live is None else live.functions.get(tool_name)
-    if function is None or function.toolkit in {None, _SCHEDULER_TOOLKIT}:
-        return f"`{tool_name}` is not one of this agent's tools in this conversation"
-    if toolkit_name is not None and function.toolkit != toolkit_name:
-        return f"`{tool_name}` now comes from another toolkit than the one the call was stored for"
-    if function.registered_toolkit == "code_mode" or is_delegate_toolkit_function(function) or function.controls_run:
-        return f"`{tool_name}` needs live input or conversation control, so it cannot run as a scheduled call"
-    if function.require_explicit_approval:
-        return f"`{tool_name}` requires explicit in-turn approval, so it cannot run as a scheduled call"
+    if (reason := unschedulable_reason(tool_name, function, stored_toolkit=toolkit_name)) is not None:
+        return reason
+    assert function is not None
     return LiveFunction(
         function=function,
         authored_confirmation=function.gate is ToolGate.CONFIRM,

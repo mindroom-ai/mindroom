@@ -65,7 +65,7 @@ if TYPE_CHECKING:
     from mindroom.response_turn import PausedAttempt
     from mindroom.runtime_protocols import OrchestratorRuntime
     from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
-    from mindroom.tool_system.invocation import ToolMiddleware
+    from mindroom.tool_system.invocation import ToolCall, ToolMiddleware, ToolNext
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
@@ -87,13 +87,18 @@ class CodeModeRun:
     prepared: tuple[PreparedAgentToolCatalog, ResolvedWorkerTarget] | None = None
     prepare_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
+    async def bind(self, call: ToolCall, call_next: ToolNext) -> object:
+        """Expose this run to the native Code Mode entrypoint."""
+        with code_mode_dispatch_scope(self):
+            return await call_next(call.arguments)
+
     def reserve(self, count: int) -> bool:
         """Charge a guest batch against the native calls already recorded and past guest reservations."""
         if count == 0:
             return True
         record = self.record
-        calls_so_far = len(record.tools or ()) - record.uncounted_tool_calls + record.code_mode_tool_calls
-        if self.max_tool_calls_per_turn is not None and calls_so_far + count > self.max_tool_calls_per_turn:
+        limit = self.max_tool_calls_per_turn
+        if limit is not None and record.counted_tool_calls + count > limit:
             return False
         record.code_mode_tool_calls += count
         return True
@@ -109,7 +114,7 @@ def current_code_mode_run() -> CodeModeRun | None:
 
 @contextmanager
 def code_mode_dispatch_scope(run: CodeModeRun | None) -> Iterator[None]:
-    """Make the run's scope available only while awaiting its native tool dispatch."""
+    """Set the run for its native Code Mode entrypoint, or mask it during a guest call."""
     token = _CODE_MODE_RUN.set(run)
     try:
         yield
