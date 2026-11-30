@@ -105,6 +105,9 @@ class _ConfiguredEmbedder(EmbedderPolicy):
     policy_config: Config = field(repr=False)
     delegate: Embedder
 
+    def __getattr__(self, name: str) -> object:
+        return getattr(object.__getattribute__(self, "delegate"), name)
+
     @property
     def sends_batches(self) -> bool:
         return self.delegate.sends_batches

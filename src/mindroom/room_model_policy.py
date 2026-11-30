@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -21,7 +22,7 @@ from mindroom.room_settings import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Iterator, Sequence
+    from collections.abc import Awaitable, Callable, Iterator, Sequence
     from pathlib import Path
 
     import nio
@@ -206,7 +207,8 @@ async def refresh_joined_room_model_lock(
     from the homeserver in place of its local sync cache. Without a joined observer, callers may
     opt into using a recent observation. A failed live read never takes that fallback.
     """
-    if client is None or room_id not in (client.rooms if joined_rooms is None else joined_rooms):
+    rooms = getattr(client, "rooms", None) if joined_rooms is None else joined_rooms
+    if client is None or not isinstance(rooms, Collection) or room_id not in rooms:
         return allowed_models_state_recent(runtime_paths, room_id) if allow_cached else None
     read = await refresh_room_setting(ALLOWED_MODELS, client, runtime_paths, room_id, force=force, put_state=None)
     return read.ok and allowed_models_state_recent(runtime_paths, room_id)
@@ -217,13 +219,16 @@ async def refresh_room_model_policy(
     runtime_paths: RuntimePaths,
     room_id: str,
     client: nio.AsyncClient | None = None,
+    *,
+    joined_rooms: Collection[str] | None = None,
 ) -> RoomModelPolicy | None:
-    """Resolve the cached policy; a supplied client must prove the lock or defer to a recent observation."""
+    """Resolve the lock, using live joins when supplied or allowing recent observations from sync."""
     if client is not None and not await refresh_joined_room_model_lock(
         runtime_paths,
         room_id,
         client,
-        allow_cached=True,
+        joined_rooms=joined_rooms,
+        allow_cached=joined_rooms is None,
     ):
         return RoomModelPolicy(room_id, (), "Could not verify room model lock state from homeserver")
     return resolve_room_model_policy(config, runtime_paths, room_id)

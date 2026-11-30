@@ -37,10 +37,11 @@ from mindroom.matrix.media import resolve_image_mime_type
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.media_delivery import MAX_SOURCE_BYTES, image_result, media_error, view_agent_image
 from mindroom.path_confinement import open_regular_file_within_root
-from mindroom.room_model_policy import may_read_room_under_policy
+from mindroom.room_model_policy import active_lock_policy, may_read_room_under_policy
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.media_attachments import finalize_tool_media
 from mindroom.tool_system.output_files import (
+    LOCKED_ROOM_OUTPUT_PATH_ERROR,
     ToolOutputFilePolicy,
     ToolOutputFileRequest,
     current_tool_workdir,
@@ -709,6 +710,8 @@ class AttachmentTools(Toolkit):
                 "error",
                 message="Tool runtime context is unavailable in this runtime path.",
             )
+        if parsed.mindroom_output_path is not None and active_lock_policy() is not None:
+            return _attachment_tool_payload("error", message=LOCKED_ROOM_OUTPUT_PATH_ERROR)
         owns_output = action == "get" and (parsed.mindroom_output_path is not None or view)
         prepared = None if owns_output else self._prepare_output_request(context, parsed.mindroom_output_path)
         if isinstance(prepared, (dict, str)):

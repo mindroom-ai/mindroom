@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.contacts.turns import contact_room
+from mindroom.custom_tools.matrix_user_reads import joined_owner_rooms
 from mindroom.matrix.client_room_admin import get_room_members, resolve_room_reference
 from mindroom.matrix.projected_thread_membership import resolve_thread_root_event_id
 from mindroom.requester_identity import (
@@ -15,13 +16,10 @@ from mindroom.requester_identity import (
     resolve_human_requester_alias,
 )
 from mindroom.room_model_policy import (
-    RoomModelPolicy,
-    current_room_model_policy,
+    effective_room_policy,
     may_read_room_under_policy,
     may_send_to_room_under_policy,
     refresh_room_model_policy,
-    resolve_room_model_policy,
-    room_model_policy_scope,
 )
 from mindroom.tool_system.room_policy import tool_room_lock_observer
 
@@ -111,19 +109,31 @@ async def room_model_access_allowed(
 ) -> bool:
     """Check the model lock independently of requester access, refreshing foreign rooms before use."""
     config, paths = context.current_config, context.runtime_paths
-    # Ingress refreshes the conversation room; still compare its latest cached policy against the active scope.
     target = None
     if room_id is not None and room_id != context.room_id:
-        observer = tool_room_lock_observer(context, room_id) or client or context.client
-        target = await refresh_room_model_policy(config, paths, room_id, observer)
+        observer = tool_room_lock_observer(context, room_id)
+        # Only the owner's HTTP-only write fallback needs an explicit membership proof.
+        if write and client is not None and observer is None:
+            if effective_room_policy(config, paths, context.room_id) is None:
+                return True
+            joins = await joined_owner_rooms(client)
+        else:
+            joins = None
+        target = await refresh_room_model_policy(
+            config,
+            paths,
+            room_id,
+            observer or client or context.client,
+            joined_rooms=joins,
+        )
     target_unusable = target is not None and target.is_fail_closed
     if not write:
         return room_id is not None and not target_unusable and may_read_room_under_policy(config, paths, room_id)
-    # A lock established during the turn must also constrain outgoing data. A new room is not locked.
-    with room_model_policy_scope(resolve_room_model_policy(config, paths, context.room_id)):
-        if room_id is None or target_unusable:
-            return not isinstance(current_room_model_policy(), RoomModelPolicy)
-        return may_send_to_room_under_policy(config, paths, room_id)
+    # A source lock established during the turn must also constrain outgoing data.
+    source = effective_room_policy(config, paths, context.room_id)
+    if room_id is None or target_unusable:
+        return source is None
+    return may_send_to_room_under_policy(config, paths, room_id, current_policy=source)
 
 
 async def resolve_requested_room_id(

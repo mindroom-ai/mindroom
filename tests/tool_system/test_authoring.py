@@ -6,6 +6,7 @@ import functools
 import inspect
 from collections.abc import AsyncIterator  # noqa: TC003 - A tool's annotations resolve when its toolkit adapts.
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock
 
@@ -388,7 +389,7 @@ async def test_current_call_names_the_call_a_function_runs_for() -> None:
     adapted = adapt_toolkit(RecorderTools(), key="recorder")
     state = {"visits": 1}
     scope = HistoryScope(kind="team", scope_id="crew")
-    runtime = Mock(spec=ToolRuntimeContext)
+    runtime = Mock(spec=ToolRuntimeContext, plugins=SimpleNamespace(tools=builtin_tool_registry()))
     context = replace(_CONTEXT, call_id="call-1", session_state=state, history_scope=scope)
     with tool_runtime_context(runtime):
         outcomes = [await execute_tool_call(function, {}, context, middleware=()) for function in adapted.functions]

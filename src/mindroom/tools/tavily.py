@@ -6,6 +6,7 @@ import json
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.logging_config import get_logger
+from mindroom.room_model_policy import active_lock_policy
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import (
     ConfigField,
@@ -129,6 +130,8 @@ class _TavilyTools(Toolkit):
             params.update(self.search_params)
         params = {key: value for key, value in params.items() if value is not None}
 
+        if params.get("include_answer") and active_lock_policy() is not None:
+            return "Tavily AI-generated answers are not permitted by the room model lock."
         response = self.client.search(**params)
 
         clean_response: dict[str, Any] = {"query": query}

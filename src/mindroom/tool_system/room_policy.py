@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Container
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING
@@ -54,18 +55,13 @@ async def live_tool_room_policy(
     async def refresh(room: str) -> str | None:
         client = tool_room_lock_observer(context, room)
         verified = await refresh_joined_room_model_lock(paths, room, client, force=force_refresh)
-        return None if verified else room
+        # A detached attempt without an observer can use a recent observation from this primary's sync.
+        if verified is True or (verified is None and not require_verified and allowed_models_state_recent(paths, room)):
+            return None
+        return room
 
     unrefreshed = await asyncio.gather(*(refresh(room) for room in origins))
-    # Without verified reads, a detached attempt can use a recent observation from this primary's sync.
-    unread = next(
-        (
-            room
-            for room in unrefreshed
-            if room is not None and (require_verified or not allowed_models_state_recent(paths, room))
-        ),
-        None,
-    )
+    unread = next((room for room in unrefreshed if room is not None), None)
     policy = (
         RoomModelPolicy(unread, (), "Could not verify origin room model lock state")
         if unread is not None
@@ -83,10 +79,14 @@ def tool_room_lock_observer(context: ToolRuntimeContext | None, room_id: str) ->
     """Find a joined MindRoom observer in the tool's context, if any."""
     if context is None:
         return None
-    if room_id in context.client.rooms:
+    rooms = getattr(context.client, "rooms", None)
+    if isinstance(rooms, Container) and room_id in rooms:
         return context.client
-    steward = context.orchestrator.room_steward(room_id) if context.orchestrator is not None else None
-    return steward.client if steward is not None else None
+    room_steward = getattr(context.orchestrator, "room_steward", None)
+    steward = room_steward(room_id) if room_steward is not None else None
+    client = getattr(steward, "client", None)
+    rooms = getattr(client, "rooms", None)
+    return client if isinstance(rooms, Container) and room_id in rooms else None
 
 
 def tool_context_room_policy(

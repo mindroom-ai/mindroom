@@ -6,15 +6,19 @@ import json
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 
 from mindroom.config.main import Config
 from mindroom.constants import RuntimePaths
 from mindroom.custom_tools.script import ScriptTools
+from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.message_target import MessageTarget
-from mindroom.script_runs.manager import ScriptRunLimits, ScriptRunStatus
+from mindroom.room_settings import observe_room_settings_event
+from mindroom.script_runs.manager import ScriptRunLimits, ScriptRunManager, ScriptRunStatus
 from mindroom.script_runs.models import ScriptRunRecord, ScriptRunState
+from mindroom.script_runs.store import ScriptRunStore
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import make_conversation_reader_mock, make_relation_lookup
@@ -158,7 +162,7 @@ def test_script_tool_discards_blank_allowed_tool_names() -> None:
     assert toolkit.limits.allowed_tools == ("calculator", "matrix_message")
 
 
-def _serving(context: ToolRuntimeContext, manager: _Manager | None) -> ToolRuntimeContext:
+def _serving(context: ToolRuntimeContext, manager: _Manager | ScriptRunManager | None) -> ToolRuntimeContext:
     """Return the context of a primary whose script runtime serves tools through *manager*, or not yet."""
     return replace(context, orchestrator=SimpleNamespace(script_runtime=SimpleNamespace(tool_manager=manager)))
 
@@ -299,6 +303,51 @@ async def test_script_tool_keeps_worker_mode_after_terminal_cleanup(
         payload = json.loads(await ScriptTools().script_read(action="get", run_id=terminal.run_id))
 
     assert payload["run"]["execution_mode"] == "worker"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True], ids=["recorded-origins", "legacy-identity"])
+async def test_script_reads_check_all_origin_rooms(script_context: ToolRuntimeContext, *, legacy: bool) -> None:
+    """A matching owner can read another unlocked room's script, but not a locked origin's."""
+    paths = script_context.runtime_paths
+    public, private = "!open:example.test", "!private:example.test"
+    for room, content in ((public, {}), (private, {"value": ["default"]})):
+        observe_room_settings_event(
+            paths,
+            room,
+            {
+                "type": ROOM_SETTINGS_EVENT_TYPE,
+                "state_key": "allowed_models",
+                "content": content,
+            },
+        )
+    store = ScriptRunStore(paths)
+    for run_id, origins, identity_room, text in (
+        ("public", (public,), public, "ordinary stdout"),
+        ("private", () if legacy else (public, private), private if legacy else public, "private stdout"),
+    ):
+        store.create_run(
+            replace(
+                _run(state=ScriptRunState.STARTING),
+                run_id=run_id,
+                room_id=identity_room,
+                execution_identity={"room_id": identity_room},
+                origin_room_ids=origins,
+                output=text,
+            ),
+        )
+        store.transition_run(run_id, state=ScriptRunState.FAILED, error=text)
+    manager = ScriptRunManager(store, Mock(), Mock(), None, "unused")
+    toolkit = ScriptTools()
+    with tool_runtime_context(_serving(script_context, manager)):
+        visible = json.loads(await toolkit.script_read(action="get", run_id="public"))
+        hidden = await toolkit.script_read(action="get", run_id="private")
+        listed = json.loads(await toolkit.script_read(action="list"))
+
+    assert visible["output"] == "ordinary stdout"
+    assert json.loads(hidden)["status"] == "error"
+    assert "private stdout" not in hidden
+    assert [run["run_id"] for run in listed["runs"]] == ["public"]
 
 
 @pytest.mark.asyncio

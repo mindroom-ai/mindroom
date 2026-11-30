@@ -42,6 +42,7 @@ from tests.matrix_user_helpers import (
     Answer,
     FakeHomeserver,
     error_result,
+    invited_room,
     joined_room,
     ok_result,
     owner_config,
@@ -120,6 +121,30 @@ async def test_the_owner_reads_their_rooms(config: Config, paths: RuntimePaths, 
     assert request.query["user_id"] == [OWNER]
     assert request.headers["Authorization"] == f"Bearer {TOKEN}"
     assert homeserver.closed
+
+
+@pytest.mark.asyncio
+async def test_rooms_lists_pending_invites_without_joined_lock_proof(config: Config, paths: RuntimePaths) -> None:
+    """An owner's stripped invitation preview is visible even when no observer has joined that room."""
+    invite = "!invited:example.com"
+    homeserver = FakeHomeserver(
+        {
+            SYNC_PATH: sync_answer(
+                join={ROOM: joined_room("Planning", unread=2)},
+                invite={invite: invited_room(OWNER, STRANGER, "Board games")},
+            ),
+            JOINED_ROOMS_PATH: {"joined_rooms": [ROOM]},
+        },
+    )
+    with owner_turn(config, paths), homeserver.serving_the_toolkit():
+        result = await owner_toolkit(config, paths).matrix_user_read(action="rooms")
+
+    assert json.loads(result) == ok_result(
+        "rooms",
+        rooms=[f"{ROOM} | Planning | unread 2", f"{invite} | Board games | invited by {STRANGER}"],
+        left_out=0,
+    )
+    assert not any(invite in request.path for request in homeserver.requests)
 
 
 @pytest.mark.asyncio

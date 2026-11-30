@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import nullcontext
 from functools import partial
 from types import SimpleNamespace
@@ -71,6 +72,8 @@ def serve_unlocked_room_model_state(client: Any, owning_room_id: str) -> None:  
         return DEFAULT
 
     client.room_get_state_event = AsyncMock(side_effect=get_state)
+    if not isinstance(getattr(client, "rooms", None), Mapping):
+        client.rooms = {owning_room_id: nio.MatrixRoom(owning_room_id, "@agent:example.test")}
 
 
 def make_test_tool_runtime_context(*args: Any, **kwargs: Any) -> ToolRuntimeContext:  # noqa: ANN401

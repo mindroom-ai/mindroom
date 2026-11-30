@@ -342,7 +342,11 @@ class DelegationState:
 
     def to_dict(self) -> dict[str, Any]:
         """Return an independent JSON-compatible snapshot."""
-        return asdict(self)
+        snapshot = asdict(self)
+        children = [*snapshot["children"], *(source["child"] for source in snapshot["pending_tool_sources"].values())]
+        for child in children:
+            child["origin_room_ids"] = list(child["origin_room_ids"])
+        return snapshot
 
     @classmethod
     def from_metadata(cls, metadata: dict[str, Any] | None) -> DelegationState:

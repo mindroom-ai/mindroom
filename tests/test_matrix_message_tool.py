@@ -45,6 +45,7 @@ from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 from mindroom.message_target import MessageTarget
+from mindroom.room_model_policy import RoomModelPolicy, room_model_policy_scope
 from mindroom.session_ids import create_session_id
 from mindroom.teams.members import _as_member
 from mindroom.thread_summary import automatic as thread_summary_automatic
@@ -185,6 +186,49 @@ def test_matrix_message_tool_registered_and_instantiates() -> None:
         ),
         MatrixMessageTools,
     )
+
+
+@pytest.mark.asyncio
+async def test_locked_matrix_and_attachment_results_stay_out_of_workspace(tmp_path: Path) -> None:
+    """Registered tools refuse explicit redirects and keep large Matrix reads inline under lock."""
+    memory = tmp_path / "MEMORY.md"
+    memory.write_text("original memory", encoding="utf-8")
+    source = tmp_path / "private.txt"
+    source.write_text("private attachment", encoding="utf-8")
+    room = "!locked:localhost"
+    record = register_local_attachment(tmp_path, source, kind="file", room_id=room)
+    assert record is not None
+    ctx = _make_context(room_id=room, thread_id=None, storage_path=tmp_path, attachment_ids=(record.attachment_id,))
+    matrix, attachment = (
+        get_tool_by_name(
+            name,
+            ctx.runtime_paths,
+            worker_target=None,
+            tools=builtin_tool_registry(),
+            tool_output_workspace_root=tmp_path,
+            tool_output_auto_save_threshold_bytes=1,
+        )
+        for name in ("matrix_message", "attachments")
+    )
+    assert matrix is not None
+    assert attachment is not None
+    read = toolkit_offers(matrix, "matrix_message").entrypoint
+    get = toolkit_offers(attachment, "attachment").entrypoint
+    ctx.client.room_messages.return_value = nio.RoomMessagesResponse(room_id=room, chunk=[], start="", end=None)
+    with tool_runtime_context(ctx), room_model_policy_scope(RoomModelPolicy(room, ("default",))):
+        matrix_error = await read(action="read", mindroom_output_path="MEMORY.md")
+        ctx.client.room_messages.assert_not_awaited()
+        attachment_error = json.loads(
+            await get(action="get", attachment_id=record.attachment_id, mindroom_output_path="MEMORY.md"),
+        )
+        inline = json.loads(await read(action="read"))
+
+    assert matrix_error["mindroom_tool_output"]["status"] == attachment_error["status"] == "error"
+    assert "model lock" in matrix_error["mindroom_tool_output"]["error"]
+    assert "model lock" in attachment_error["message"]
+    assert inline["status"] == "ok"
+    assert memory.read_text(encoding="utf-8") == "original memory"
+    assert not (tmp_path / "mindroom_tool_outputs").exists()
 
 
 @pytest.mark.asyncio

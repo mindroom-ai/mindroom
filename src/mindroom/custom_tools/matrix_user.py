@@ -17,7 +17,7 @@ from mindroom.custom_tools.matrix_user_reads import (
     REQUEST_FAILURES,
     MatrixRequestError,
     download_file,
-    matrix_json,
+    joined_owner_rooms,
     read_messages,
     read_people,
     read_room,
@@ -96,15 +96,6 @@ def _read_problem(  # noqa: PLR0911 - one guard per action group
         return None
     # Without query: people, or the only action left, search.
     return _PEOPLE_QUERY_NEEDED if action == "people" else _SEARCH_QUERY_NEEDED
-
-
-async def _joined_owner_rooms(client: nio.AsyncClient) -> set[str]:
-    """Read the HTTP-only owner's current room joins, without trusting historical room state."""
-    try:
-        rooms = (await matrix_json(client, "GET", "/joined_rooms")).get("joined_rooms")
-    except REQUEST_FAILURES:
-        return set()
-    return {room for room in rooms if isinstance(room, str)} if isinstance(rooms, list) else set()
 
 
 class MatrixUserTools(Toolkit):
@@ -226,7 +217,7 @@ class MatrixUserTools(Toolkit):
             joins = None
             if (bot := tool_room_lock_observer(context, room)) is None:
                 # Concurrent queries share the owner's proof for this call, only if no bot can observe.
-                owner_rooms = owner_rooms or asyncio.create_task(_joined_owner_rooms(client))
+                owner_rooms = owner_rooms or asyncio.create_task(joined_owner_rooms(client))
                 joins = await owner_rooms
             return await refresh_joined_room_model_lock(paths, room, bot or client, joined_rooms=joins, force=True)
 
@@ -297,7 +288,7 @@ class MatrixUserTools(Toolkit):
         """Read Matrix as your owner: their own rooms and DMs, including those you are not in.
 
         Actions (room_id: ID, #alias, or configured room name):
-        - rooms: Rooms and invitations with verified room policy, unread first (limit: default 20). query matches names.
+        - rooms: Their rooms and invitations, unread first (limit: default 20). query keeps rooms whose name contains it.
         - messages: room_id's newest messages (limit: default 30); page_token continues into older ones.
           With thread_id: that thread's root and newest replies. With event_id: that message and those around it.
         - search: Messages containing query, in all their rooms or in room_id; page_token continues.

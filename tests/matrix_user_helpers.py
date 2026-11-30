@@ -399,7 +399,7 @@ def owner_turn(
         agent_name=agent_name,
         target=MessageTarget.resolve(room_id, None, "$event"),
         requester_id=requester_id,
-        client=MagicMock(),
+        client=MagicMock(rooms={}),
         config=config,
         runtime_paths=paths,
         relations=make_relation_lookup(),

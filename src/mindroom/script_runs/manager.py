@@ -28,6 +28,7 @@ from mindroom.path_confinement import (
     resolve_path_within_root,
     write_file_within_root,
 )
+from mindroom.room_model_policy import effective_room_policy, may_read_room_under_policy, refresh_joined_room_model_lock
 from mindroom.script_runs import launch_contract
 from mindroom.script_runs.models import (
     TERMINAL_SCRIPT_RUN_STATES,
@@ -70,7 +71,8 @@ from mindroom.shell.supervisor import (
     ensure_shell_supervisor,
 )
 from mindroom.tool_system.placement import sandbox_proxy_config
-from mindroom.tool_system.room_policy import tool_context_room_policy, tool_origin_room_ids
+from mindroom.tool_system.room_policy import tool_context_room_policy, tool_origin_room_ids, tool_room_lock_observer
+from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from mindroom.tool_system.sandbox_proxy import runner_config_snapshot
 from mindroom.tool_system.worker_routing import (
     build_agent_toolkit_worker_target,
@@ -250,6 +252,26 @@ class ScriptRunStatus:
 
     run: ScriptRunRecord
     output: str = ""
+
+
+async def _may_read_run(context: ToolExecutionContext, run: ScriptRunRecord) -> bool:
+    legacy_room = run.execution_identity.get("room_id", run.room_id)
+    origins = run.origin_room_ids or ((legacy_room,) if isinstance(legacy_room, str) else ())
+    config, paths = context.current_config, context.runtime_paths
+    current_room = context.execution_identity.room_id
+    policy = effective_room_policy(config, paths, current_room)
+    turn = context if isinstance(context, ToolRuntimeContext) else None
+    for room in origins:
+        if room != current_room and not await refresh_joined_room_model_lock(
+            paths,
+            room,
+            tool_room_lock_observer(turn, room),
+            allow_cached=True,
+        ):
+            return False
+        if not may_read_room_under_policy(config, paths, room, current_policy=policy):
+            return False
+    return True
 
 
 def _utc_now() -> datetime:
@@ -721,7 +743,7 @@ class ScriptRunManager:
             owner_user_id=context.requester_id,
             include_finished=include_finished,
         )
-        return [run for run in runs if run.run_kind == "script"]
+        return [run for run in runs if run.run_kind == "script" and await _may_read_run(context, run)]
 
     async def reconcile_durable(
         self,
@@ -930,7 +952,7 @@ class ScriptRunManager:
             raise ScriptRunManagerError(not_found) from None
         mine = run.agent_name == context.agent_name and run.owner_user_id == context.requester_id
         # A workflow's attempt is no script of its owner's: only its run starts and stops it.
-        if not mine or run.run_kind != "script":
+        if not mine or run.run_kind != "script" or not await _may_read_run(context, run):
             raise ScriptRunManagerError(not_found)
         return run
 

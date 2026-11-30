@@ -51,6 +51,7 @@ __all__ = [
     "REQUEST_FAILURES",
     "MatrixRequestError",
     "download_file",
+    "joined_owner_rooms",
     "json_objects",
     "matrix_json",
     "optional_json",
@@ -416,6 +417,15 @@ async def _readable_rooms(
     return {room for room, allowed in zip(rooms, readable, strict=True) if allowed}
 
 
+async def joined_owner_rooms(client: nio.AsyncClient) -> set[str]:
+    """Read the HTTP-only owner's current room joins, without trusting historical room state."""
+    try:
+        rooms = (await matrix_json(client, "GET", "/joined_rooms")).get("joined_rooms")
+    except REQUEST_FAILURES:
+        return set()
+    return {room for room in rooms if isinstance(room, str)} if isinstance(rooms, list) else set()
+
+
 async def read_rooms(
     client: nio.AsyncClient,
     *,
@@ -445,8 +455,11 @@ async def read_rooms(
     ]
     if query and (needle := query.strip().casefold()):
         listed = [room for room in listed if room.name is not None and needle in room.name.casefold()]
-    readable = await _readable_rooms((room.room_id for room in listed), can_read)
-    listed = [room for room in listed if room.room_id in readable]
+    # Pending invitations expose only stripped invite state, not joined-room metadata or history.
+    readable = await _readable_rooms((room.room_id for room in listed if room.group != _INVITED), can_read)
+    listed = [
+        room for room in listed if room.room_id.startswith("!") and (room.group == _INVITED or room.room_id in readable)
+    ]
     listed.sort(key=_ListedRoom.order)
     shown = listed[: _clamped(limit, _ROOMS_LIMIT, _MAX_ROOMS_LIMIT)]
     return {"rooms": [room.line() for room in shown], "left_out": len(listed) - len(shown)}

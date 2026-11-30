@@ -23,6 +23,7 @@ from mindroom.atomic_file import atomic_write_file_at
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES, DEFAULT_TOOL_OUTPUT_MAX_BYTES
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import is_git_metadata_path, open_directory_within_root, sweep_generated_output
+from mindroom.room_model_policy import active_lock_policy
 from mindroom.tool_system.progress import note_tool_output_write, structured_result_requested
 from mindroom.tool_system.tool_function import (
     OUTPUT_PATH_ARGUMENT,
@@ -39,6 +40,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
 
 logger = get_logger(__name__)
+
+LOCKED_ROOM_OUTPUT_PATH_ERROR = "mindroom_output_path is not available in a room with a model lock."
 
 # Beside a workdir, the path is below the saved outputs, which tools working in the workdir open by absolute path.
 _WORKDIR_OUTPUT_PATH_ARGUMENT_DESCRIPTION = "Optional path under saved tool outputs dir: save full supported output and return a receipt with its absolute path."
@@ -179,7 +182,8 @@ def current_tool_workdir() -> Path | None:
 
 def active_tool_output_file_request() -> ToolOutputFileRequest | None:
     """Return the active output-file request for this call, whether explicit redirect or auto-save."""
-    return _active_output_request.get()
+    request = _active_output_request.get()
+    return None if request is not None and active_lock_policy() is not None else request
 
 
 def current_tool_output_file_request() -> ToolOutputFileRequest | None:
@@ -530,6 +534,8 @@ def publish_output_stream(
     metadata: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Atomically publish bytes or stream chunks to an explicit or generated path and return the receipt."""
+    if active_lock_policy() is not None:
+        return output_error_receipt(LOCKED_ROOM_OUTPUT_PATH_ERROR, metadata)
     auto_save = output_path is None
     destination: _ValidatedOutputPath | str
     try:
@@ -561,7 +567,8 @@ def publish_output_stream(
 
 def _auto_save_payload(result: object, policy: ToolOutputFilePolicy) -> _SerializedToolOutput | None:
     if (
-        structured_result_requested()
+        active_lock_policy() is not None
+        or structured_result_requested()
         or saved_output_envelope(result) is not None
         or (isinstance(result, ToolOutcome) and result.saved_output is not None and not any(result.media()))
     ):
@@ -608,6 +615,8 @@ def prepare_tool_output_file(
 ) -> ToolOutputFileRequest | dict[str, object]:
     """Validate before tool execution, without creating files or directories."""
     normalized = normalize_output_path_argument(output_path)
+    if normalized is not None and active_lock_policy() is not None:
+        return output_error_receipt(LOCKED_ROOM_OUTPUT_PATH_ERROR)
     validated = _validate_output_path(policy, normalized) if normalized is not None else None
     if isinstance(validated, str):
         return output_error_receipt(validated)

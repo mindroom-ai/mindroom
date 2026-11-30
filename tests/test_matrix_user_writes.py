@@ -22,6 +22,7 @@ from mindroom.custom_tools import matrix_user_writes
 from mindroom.custom_tools.matrix_user_reads import MatrixRequestError
 from mindroom.custom_tools.matrix_user_writes import mark_read
 from mindroom.entity_resolution import current_entity_id
+from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.matrix.user_masquerade import create_user_masquerade_client
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, ResponsePausedForApproval
@@ -694,17 +695,37 @@ async def test_send_to_a_person_uses_their_newest_dm(config: Config, paths: Runt
 
 
 @pytest.mark.asyncio
-async def test_locked_turn_cannot_send_to_owner_dm(config: Config, paths: RuntimePaths) -> None:
-    """Resolve the recipient's DM before deciding whether it may receive the locked turn's text."""
+@pytest.mark.parametrize("locked_destination", [False, True], ids=["unlocked-dm", "equally-locked-dm"])
+async def test_locked_turn_checks_owner_dm_on_cold_cache(
+    config: Config,
+    paths: RuntimePaths,
+    *,
+    locked_destination: bool,
+) -> None:
+    """A joined owner's HTTP-only client verifies the DM's lock before sending."""
     dm = "!dm:example.com"
+    config.models["local"] = config.models["default"]
+    lock_path = f"{CLIENT}/rooms/{dm}/state/{ROOM_SETTINGS_EVENT_TYPE}/allowed_models"
     homeserver = FakeHomeserver(
-        {DIRECT_PATH: {BOB: [dm]}, _members_path(dm): _members(alice="join", bob="join")},
+        {
+            DIRECT_PATH: {BOB: [dm]},
+            _members_path(dm): _members(alice="join", bob="join"),
+            JOINED_ROOMS_PATH: {"joined_rooms": [ROOM, dm]},
+            lock_path: {"value": ["local"]} if locked_destination else {},
+            f"{_send_path(dm)}*": Answer({"event_id": "$dm"}),
+        },
     )
-    with room_model_policy_scope(RoomModelPolicy(ROOM, ("default",))):
+    with room_model_policy_scope(RoomModelPolicy(ROOM, ("local",))):
         result = await _write(config, paths, homeserver, action="send", user_id=BOB, message="Private text")
-    assert result == error_result("send", "Room model lock denies writing to the target room.")
-    assert homeserver.requests_to(_members_path(dm))
-    assert not _changes(homeserver)
+
+    assert homeserver.requests_to(JOINED_ROOMS_PATH)
+    assert homeserver.requests_to(lock_path)
+    if locked_destination:
+        assert result == ok_result("send", room_id=dm, event_id="$dm")
+        assert [content["body"] for content in _sent(homeserver, dm)] == ["Private text"]
+    else:
+        assert result == error_result("send", "Room model lock denies writing to the target room.")
+        assert not _changes(homeserver)
 
 
 @pytest.mark.asyncio

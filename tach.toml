@@ -4220,6 +4220,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.attachment_helpers"
 depends_on = [
+    "mindroom.custom_tools.matrix_user_reads",
     "mindroom.contacts.turns",
     "mindroom.matrix.client_room_admin",
     "mindroom.matrix.projected_thread_membership",
@@ -4309,7 +4310,7 @@ depends_on = [
     "mindroom.attachments.storage",
     "mindroom.background_tasks",
 ]
-visibility = ["mindroom.custom_tools.matrix_user", "mindroom.custom_tools.matrix_user_writes"]
+visibility = ["mindroom.custom_tools.attachment_helpers", "mindroom.custom_tools.matrix_user", "mindroom.custom_tools.matrix_user_writes"]
 
 [[modules]]
 path = "mindroom.custom_tools.matrix_user_writes"
@@ -8844,6 +8845,7 @@ depends_on = ["mindroom.file_locks", "mindroom.vendor_telemetry"]
 [[modules]]
 path = "mindroom.tool_system.output_files"
 depends_on = [
+    "mindroom.room_model_policy",
     "mindroom.path_confinement",
     "mindroom.atomic_file",
     "mindroom.constants",
@@ -17007,6 +17009,7 @@ visibility = ["mindroom.tools.custom_api", "mindroom.tools.daytona"]
 [[modules]]
 path = "mindroom.tools.tavily"
 depends_on = [
+    "mindroom.room_model_policy",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
@@ -18796,6 +18799,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.script_runs.manager"
 depends_on = [
+    "mindroom.tool_system.runtime_context",
+    "mindroom.room_model_policy",
     "mindroom.background_tasks",
     "mindroom.config.resolution",
     "mindroom.config.tool_aliases",

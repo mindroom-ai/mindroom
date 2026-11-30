@@ -231,13 +231,17 @@ def test_effective_policy_retains_active_order_and_intersects_other_rooms(paths:
 
 
 @pytest.mark.asyncio
-async def test_room_policy_does_not_observe_through_a_departed_client(paths: RuntimePaths) -> None:
-    """A historical response cannot establish an unlocked policy in the shared cache."""
+@pytest.mark.parametrize("has_room_cache", [False, True], ids=["missing-cache", "departed"])
+async def test_room_policy_does_not_observe_without_joined_room(paths: RuntimePaths, *, has_room_cache: bool) -> None:
+    """A client without known membership cannot establish an unlocked policy in the shared cache."""
     config = _config(paths)
     homeserver = RoomStateHomeserver()
     homeserver.events[STATE] = {}
     client = homeserver.client()
-    client.rooms = {}
+    if has_room_cache:
+        client.rooms = {}
+    else:
+        del client.rooms
     authorize = AsyncMock(return_value=True)
 
     lock = await policy.refresh_room_model_policy(config, paths, ROOM, client)
