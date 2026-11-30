@@ -7897,6 +7897,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.cli.config"
 depends_on = [
+    "mindroom.ai_policy_audit",
     "mindroom.cli.local_model_config",
     "mindroom.atomic_file",
     "mindroom.automations.registry",
@@ -7909,6 +7910,7 @@ depends_on = [
     "mindroom.cli.setup_matrix",
     "mindroom.cli.setup_wizard",
     "mindroom.config.main",
+    "mindroom.config.personal_agents",
     "mindroom.config.runtime",
     "mindroom.config.yaml_includes",
     "mindroom.constants",
@@ -12042,6 +12044,23 @@ depends_on = ["mindroom.config.tool_aliases"]
 [[modules]]
 path = "mindroom.ai_policy"
 depends_on = ["mindroom.config.ai_policy", "mindroom.logging_config"]
+
+[[modules]]
+path = "mindroom.ai_policy_audit"
+depends_on = [
+    "mindroom.ai_policy",
+    "mindroom.config.ai_policy",
+    "mindroom.config.calls",
+    "mindroom.config.judgment",
+    "mindroom.config.judgment_resolution",
+    "mindroom.config.knowledge",
+    "mindroom.config.models",
+    "mindroom.config.resolution",
+    "mindroom.embeddings.embedder_health",
+    "mindroom.tool_system.declarations",
+    "mindroom.tool_system.registry",
+]
+visibility = ["mindroom.cli.config", "mindroom.orchestration.config_warnings"]
 
 [[modules]]
 path = "mindroom.config.tool_aliases"
@@ -18006,6 +18025,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.orchestration.config_warnings"
 depends_on = [
+    "mindroom.ai_policy_audit",
     "mindroom.config.judgment",
     "mindroom.config.judgment_resolution",
     "mindroom.orchestration.rooms",
