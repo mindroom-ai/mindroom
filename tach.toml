@@ -6846,6 +6846,7 @@ depends_on = [
     "mindroom.desktop.filesystem",
     "mindroom.desktop.login_environment",
     "mindroom.desktop.native_config",
+    "mindroom.desktop.os_safety",
     "mindroom.desktop.local_browser",
     "mindroom.desktop.provider",
     "mindroom.desktop.session",
@@ -7005,7 +7006,12 @@ visibility = ["mindroom.desktop.accessibility"]
 
 [[modules]]
 path = "mindroom.desktop.accessibility"
-depends_on = ["mindroom.desktop.input", "mindroom.desktop.macos_skylight", "mindroom.desktop.state_diff"]
+depends_on = [
+    "mindroom.desktop.input",
+    "mindroom.desktop.macos_skylight",
+    "mindroom.desktop.os_safety",
+    "mindroom.desktop.state_diff",
+]
 
 [[modules]]
 path = "mindroom.desktop.provider"
@@ -7016,6 +7022,7 @@ depends_on = [
     "mindroom.desktop.macos_input",
     "mindroom.desktop.macos_capture",
     "mindroom.desktop.native_config",
+    "mindroom.desktop.os_safety",
 ]
 
 [[modules]]
@@ -7146,6 +7153,7 @@ visibility = ["mindroom.desktop.bridge"]
 path = "mindroom.desktop.bridge"
 depends_on = [
     "mindroom.desktop.observations",
+    "mindroom.desktop.os_safety",
     "mindroom.desktop.accessibility",
     "mindroom.desktop.command_journal",
     "mindroom.desktop.command_parameters",
@@ -13220,8 +13228,12 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.desktop.os_safety"
+depends_on = ["mindroom.logging_config"]
+
+[[modules]]
 path = "mindroom.desktop.observations"
-depends_on = ["mindroom.desktop.accessibility", "mindroom.desktop.protocol"]
+depends_on = ["mindroom.desktop.accessibility", "mindroom.desktop.os_safety", "mindroom.desktop.protocol"]
 
 [[modules]]
 path = "mindroom.desktop.transport"
@@ -13241,7 +13253,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.desktop.macos_input"
-depends_on = ["mindroom.desktop.macos_skylight"]
+depends_on = ["mindroom.desktop.macos_skylight", "mindroom.desktop.os_safety"]
 
 [[modules]]
 path = "mindroom.desktop.macos_capture"

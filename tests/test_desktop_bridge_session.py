@@ -710,3 +710,28 @@ asyncio.run(main())
         timeout=30,
     )
     assert result.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
+
+
+@pytest.mark.asyncio
+async def test_start_session_filters_protected_security_apps_from_provider_and_policy(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Protected macOS security bundle IDs are stripped before constructing GUI provider and bridge policy."""
+    gui_provider = Mock(return_value=FakeProvider())
+    monkeypatch.setattr("mindroom.desktop.bridge_session.PyAutoGuiDesktopProvider", gui_provider)
+    monkeypatch.setattr("mindroom.desktop.bridge_session.DesktopBridge", ManualBridge)
+    owner = FakeMatrixOwner()
+    config = _config(apps=("com.apple.TextEdit", "com.apple.keychainaccess", "com.apple.SecurityAgent"))
+    session = await start_desktop_bridge_session(
+        config,
+        SAVED_SESSION,
+        runtime_paths=runtime_paths(tmp_path),
+        http_headers=None,
+        deps=offline_session_deps(owner),
+    )
+    try:
+        assert gui_provider.call_args.kwargs["allowed_app_ids"] == frozenset({"com.apple.TextEdit"})
+        assert session.bridge.policy.allowed_app_ids == frozenset({"com.apple.TextEdit"})
+    finally:
+        await session.close()

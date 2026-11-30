@@ -26,6 +26,7 @@ from mindroom.desktop.accessibility import (
 from mindroom.desktop.displays import DisplayGeometry, DisplayMappingError, display_for_region, macos_displays
 from mindroom.desktop.input import DESKTOP_SCROLL_DIRECTIONS, normalize_key_chord
 from mindroom.desktop.native_config import MAX_JPEG_QUALITY, MIN_JPEG_QUALITY
+from mindroom.desktop.os_safety import tag_macos_synthetic_event
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1065,6 +1066,8 @@ def _type_macos_unicode(text: str, *, before_chunk: Callable[[], None]) -> None:
         if key_down is None or key_up is None:
             msg = "macOS could not create a Unicode keyboard event."
             raise DesktopProviderError(msg)
+        tag_macos_synthetic_event(Quartz, key_down)
+        tag_macos_synthetic_event(Quartz, key_up)
         Quartz.CGEventKeyboardSetUnicodeString(key_down, utf16_length, chunk)  # ty: ignore[missing-attribute]
         Quartz.CGEventKeyboardSetUnicodeString(key_up, utf16_length, chunk)  # ty: ignore[missing-attribute]
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, key_down)  # ty: ignore[missing-attribute]
