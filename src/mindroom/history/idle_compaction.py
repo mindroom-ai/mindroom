@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.constants import PROMPT_CACHE_IDLE_SECONDS
 from mindroom.history.compaction import compact_scope_history, scope_usage_recorder
+from mindroom.history.native import configure_native_history, native_history_route
 from mindroom.history.replay import estimate_summary_tokens, prompt_visible_history, scope_visible_runs
 from mindroom.history.request_messages import request_layout
 from mindroom.history.runtime import extract_last_static_tokens, scope_fork_from_warm_frame, summary_cap_for_runs
@@ -137,7 +138,7 @@ def fast_below_idle_threshold(
     model_config: ModelConfig | None,
     idle_threshold: int,
 ) -> bool:
-    """Reject only when usage plus a cheap upper bound on its replay suffix stays below the threshold."""
+    """Reject a whole-history scope when usage plus a cheap replay suffix bound stays below the threshold."""
     if not visible_runs or model_config is None:
         return False
     run = visible_runs[-1]
@@ -221,17 +222,24 @@ def _size_candidate(
     threshold: int,
     cache_state: PromptCacheState,
 ) -> IdleCandidateDecision:
-    settings, limit, identity = inputs.history_settings, inputs.execution_plan.limit_tokens, model.identity
+    settings, plan = inputs.history_settings, inputs.execution_plan
+    limit, identity = plan.limit_tokens, model.identity
     replay = partial(prompt_visible_history, session, settings)
     layout = partial(request_layout, summary=session.summary)
     request = ModelRequest(messages=layout(history=replay()))
     empty_tokens = model.request_tokens(ModelRequest(messages=()))
     history = model.request_tokens(request) - empty_tokens
     uncompacted = max(0, history - estimate_summary_tokens(session, model))
-    effective = _estimated_context_from_usage(runs[-1], model, configured_provider, request, history)
+    static_tokens = extract_last_static_tokens(runs, identity)
+    # Reported input can count turns or tool calls that bounded replay has since dropped.
+    effective = (
+        _estimated_context_from_usage(runs[-1], model, configured_provider, request, history)
+        if settings.replays_whole_history
+        else None
+    )
     if effective is None:
         # A saved pre-flight estimate may predate the entire tool loop; reuse only its non-history share.
-        effective = extract_last_static_tokens(runs, identity) + history
+        effective = static_tokens + history
     cap = summary_cap_for_runs(runs, limit, identity) if limit is not None else None
     min_gain = tier1_min_headroom(threshold)
     has_cache = model.capabilities.prompt_cache is not None
@@ -246,11 +254,19 @@ def _size_candidate(
         has_cache
         and cache_state.is_cold
         and settings.replays_whole_history
-        and model.native_history_route is None
         and can_prune_tool_outputs(model, request, session.runs, allowed=True)
     ):
+        native = configure_native_history(
+            model,
+            plan=plan,
+            history_settings=settings,
+            session=session,
+            allowed=True,
+            runs=runs,
+            static_tokens=static_tokens,
+        )
         pruned = read_scope_state(session).pruned_tool_output_map()
-        if ids := select_cold_turn_prune_ids(runs, already_pruned=pruned):
+        if native_history_route(native) is None and (ids := select_cold_turn_prune_ids(runs, already_pruned=pruned)):
             marks = {**dict.fromkeys(ids, PRUNED_TOOL_OUTPUT_VERSION), **pruned}
             projected = replace(request, messages=layout(history=replay(pruned_tool_outputs=marks)))
             projected_tokens = model.request_tokens(projected) - empty_tokens
