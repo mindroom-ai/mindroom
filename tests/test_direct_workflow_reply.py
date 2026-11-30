@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING
@@ -11,7 +10,6 @@ from typing import TYPE_CHECKING
 import pytest
 import pytest_asyncio
 
-from mindroom.agent_modes import set_agent_mode
 from mindroom.budgets.pricing import model_prices
 from mindroom.budgets.spend import collect_monthly_spend
 from mindroom.cancellation import request_task_cancel
@@ -22,47 +20,47 @@ from mindroom.delegation.background import delegation_child
 from mindroom.delegation.cost import RECEIVED_DELEGATIONS_KEY
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.state import DelegationState
+from mindroom.history.run_visibility import replays_in_scope
+from mindroom.history.storage import remove_history_of_redacted_events
 from mindroom.hooks import (
     EVENT_MESSAGE_BEFORE_RESPONSE,
     EVENT_REACTION_RECEIVED,
+    EVENT_TOOL_AFTER_CALL,
     EVENT_TOOL_BEFORE_CALL,
     EVENT_TURN_ENDED,
     EVENT_TURN_PAUSED,
     EVENT_TURN_RESOLVE_PLAN,
-    HookRegistry,
+    ToolAfterCallContext,
+    ToolBeforeCallContext,
     TurnOutcome,
     TurnPlan,
     WorkflowPlan,
-    emit_turn_plan,
     hook,
 )
 from mindroom.llm.errors import ProviderError
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.matrix.visible_body import visible_content_from_content
-from mindroom.participation import ParticipationGate
 from mindroom.reply_lifecycle import ReplyState
-from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.script_runs import manager
 from mindroom.script_runs.store import ScriptRunStore
 from mindroom.tool_jobs.instances import tool_job_instance
-from mindroom.turn_model import TurnModel
-from mindroom.turn_plan import resolve_turn_plan
+from mindroom.workflow_runs import start as workflow_start
 from mindroom.workflow_runs.answers import answer_question
 from mindroom.workflow_runs.models import WorkflowRunState
 from mindroom.workflow_runs.recovery import recover_runs
 from mindroom.workflow_runs.saved import save_source
+from mindroom.workflow_runs.store import WorkflowRunStoreError
 from mindroom.workflow_runs.view import RunViews
-from tests.bot_helpers import _hook_plugin
 from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.delegation_helpers import ScriptedAgents
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _plain_request, _target
 from tests.scripted_agent_helpers import raising
-from tests.test_reply_endings_characterization import _silent_schedule, _stop, _turn
+from tests.streaming_metadata_helpers import assert_no_json_floats
+from tests.test_reply_endings_characterization import _stop, _turn
 from tests.test_turn_lifecycle_events import _publish_hooks
 from tests.test_turn_rerun import _emit, _original
-from tests.test_turn_resolve_plan import _context
 from tests.test_workflow_local_integration import local_stack  # noqa: F401 - pytest fixture
 from tests.test_workflow_nested import _nested, _report, _settled
 from tests.usage_helpers import usage_rows
@@ -73,13 +71,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Any
 
-    from mindroom.hooks import (
-        BeforeResponseContext,
-        ReactionReceivedContext,
-        ToolBeforeCallContext,
-        TurnLifecycleContext,
-        TurnPlanContext,
-    )
+    from mindroom.hooks import BeforeResponseContext, ReactionReceivedContext, TurnLifecycleContext, TurnPlanContext
     from mindroom.response_sources import SourceFate
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from tests.test_reply_endings_characterization import _Turn
@@ -132,11 +124,14 @@ def _planner(
         return TurnPlan(workflow=WorkflowPlan(name="report", args={"text": "Saved answer"}, max_cost_usd=cap))
 
     @hook(EVENT_TURN_ENDED)
-    @hook(EVENT_TURN_PAUSED)
-    async def observe(ctx: TurnLifecycleContext) -> None:
+    async def ended(ctx: TurnLifecycleContext) -> None:
         terminal.append(ctx)
 
-    _publish_hooks(turn.bot, [plan, observe, *extra])
+    @hook(EVENT_TURN_PAUSED)
+    async def paused(ctx: TurnLifecycleContext) -> None:
+        terminal.append(ctx)
+
+    _publish_hooks(turn.bot, [plan, ended, paused, *extra])
     return plans, terminal
 
 
@@ -154,7 +149,45 @@ async def _start(turn: _Turn, stack: WorkflowStack) -> asyncio.Task[SourceFate]:
 
 
 def _payload(turn: _Turn) -> dict[str, Any]:
-    return visible_content_from_content(turn.homeserver.writes[-1])[AI_RUN_METADATA_KEY]
+    payload = next(
+        content[AI_RUN_METADATA_KEY]
+        for write in reversed(turn.homeserver.writes)
+        if AI_RUN_METADATA_KEY in (content := visible_content_from_content(write))
+    )
+    assert_no_json_floats(payload)
+    if "usage" in payload:
+        usage = payload["usage"]
+        assert isinstance(usage["duration"], str)
+        assert Decimal(usage["duration"]) >= 0
+        assert "duration_ms" not in usage
+        assert 0 not in usage.values()
+    return payload
+
+
+def _tool_hooks(events: list[ToolBeforeCallContext | ToolAfterCallContext], *, veto: str = "") -> tuple[object, object]:
+    @hook(EVENT_TOOL_BEFORE_CALL)
+    async def before(ctx: ToolBeforeCallContext) -> None:
+        if ctx.tool_name == "workflow_write":
+            events.append(ctx)
+            if veto:
+                ctx.decline(veto)
+
+    @hook(EVENT_TOOL_AFTER_CALL)
+    async def after(ctx: ToolAfterCallContext) -> None:
+        if ctx.tool_name == "workflow_write":
+            events.append(ctx)
+
+    return before, after
+
+
+def _after_start(events: list[ToolBeforeCallContext | ToolAfterCallContext]) -> ToolAfterCallContext:
+    before, after = events
+    assert isinstance(before, ToolBeforeCallContext)
+    assert isinstance(after, ToolAfterCallContext)
+    assert before.arguments == after.arguments
+    assert after.arguments["action"] == "start"
+    assert after.duration_ms >= 0
+    return after
 
 
 @pytest.mark.skipif(
@@ -171,7 +204,9 @@ async def test_saved_workflow_creates_one_reply_and_an_independent_graph_card(
     local_stack.script_store = ScriptRunStore(turn.bot.runtime_paths)
     local_stack.scripts.store = local_stack.broker.store = local_stack.script_store
     context = _wire(turn, local_stack)
-    plans, ended = _planner(turn)
+    events: list[ToolBeforeCallContext | ToolAfterCallContext] = []
+    plans, ended = _planner(turn, *_tool_hooks(events))
+    request = _plain_request(_target())
     views = RunViews(
         local_stack.engine,
         client=lambda _: turn.bot.client,
@@ -180,7 +215,7 @@ async def test_saved_workflow_creates_one_reply_and_an_independent_graph_card(
     )
     views.start()
     try:
-        await turn.runner.generate_response(_plain_request(_target()))
+        await turn.runner.generate_response(request)
         (run,) = local_stack.store.list_runs()
         assert run.state == WorkflowRunState.COMPLETED, (run.state, run.error)
         await views.show(run.run_id)
@@ -197,12 +232,27 @@ async def test_saved_workflow_creates_one_reply_and_an_independent_graph_card(
     assert record.metadata is not None
     assert record.metadata["workflow_run_id"] == run.run_id
     assert record.metadata[MATRIX_RESPONSE_EVENT_ID_METADATA_KEY] == (await turn.reply()).event_id
-    assert [m.role for m in record.messages] == ["user", "assistant"]
-    assert record.content == "Saved answer"
+    assert [(m.role, m.content) for m in record.messages] == [("user", request.prompt), ("assistant", "Saved answer")]
+    after = _after_start(events)
+    assert (after.result, after.error, after.blocked) == ("Saved answer", None, False)
+    payload = _payload(turn)
+    assert payload["status"] == "completed"
+    assert payload["usage"].keys() == {"duration"}
     assert ended[-1].run is not None
     assert ended[-1].run.provider_calls == ()
     storage = turn.runner.deps.state_writer.create_storage(context.execution_identity)
     assert usage_rows(storage, record.run_id) == []
+    scope = turn.runner.deps.state_writer.history_scope()
+    session = storage.load_session(context.session_id)
+    assert session is not None
+    assert [run.run_id for run in session.runs if replays_in_scope(run, scope)] == [record.run_id]
+
+    async def redacted(event_ids: tuple[str, ...]) -> dict[str, str | None]:
+        assert "$event" in event_ids
+        return {"$event": None}
+
+    assert await remove_history_of_redacted_events(storage, session, redacted) == ["$event"]
+    assert storage.get_run(record.run_id) is None
 
 
 @pytest.mark.parametrize("refusal", ["approval", "veto", "jobs", "tool"])
@@ -227,13 +277,9 @@ async def test_start_boundary_never_runs_a_refused_workflow(direct: tuple[_Turn,
         assert instance is not None
         instance.settings.enabled = False
 
-    @hook(EVENT_TOOL_BEFORE_CALL)
-    async def veto(ctx: ToolBeforeCallContext) -> None:
-        if refusal == "veto":
-            assert ctx.arguments["action"] == "start"
-            ctx.decline("Denied by policy.")
-
-    plans, ended = _planner(turn, veto)
+    events: list[ToolBeforeCallContext | ToolAfterCallContext] = []
+    reason = "Denied by policy." if refusal == "veto" else ""
+    plans, ended = _planner(turn, *_tool_hooks(events, veto=reason))
     if refusal in ("jobs", "tool"):
         turn.models["default"].turns.append(answer("Normal reply"))
     await turn.runner.generate_response(_plain_request(_target()))
@@ -246,33 +292,14 @@ async def test_start_boundary_never_runs_a_refused_workflow(direct: tuple[_Turn,
         assert turn.models["default"].requests == []
         assert _payload(turn)["status"] == "error"
         assert "model" not in _payload(turn)
-
-
-@pytest.mark.parametrize("bad", ["model", "mode", "unknown", "nan", "large", "cost"])
-async def test_entire_invalid_proposal_falls_through_and_args_are_snapshotted(tmp_path: Path, bad: str) -> None:
-    """The next planner owns every field; its accepted JSON is detached from the original containers."""
-    plans = {
-        "model": TurnPlan(model_name="default", workflow=WorkflowPlan(name="good")),
-        "mode": TurnPlan(agent_mode="standard", workflow=WorkflowPlan(name="good")),
-        "unknown": TurnPlan(workflow=WorkflowPlan(name="unknown")),
-        "nan": TurnPlan(workflow=WorkflowPlan(name="good", args={"n": float("nan")})),
-        "large": TurnPlan(workflow=WorkflowPlan(name="good", args={"s": "é" * 65536})),
-        "cost": TurnPlan(workflow=WorkflowPlan(name="good", max_cost_usd=0)),
-    }
-    args = {"nested": [1]}
-
-    @hook(EVENT_TURN_RESOLVE_PLAN, priority=1)
-    async def first(_ctx: TurnPlanContext) -> TurnPlan:
-        return plans[bad]
-
-    @hook(EVENT_TURN_RESOLVE_PLAN, priority=2)
-    async def second(_ctx: TurnPlanContext) -> TurnPlan:
-        return TurnPlan(workflow=WorkflowPlan(name="good", args=args))
-
-    registry = HookRegistry.from_plugins([_hook_plugin("plans", [first, second])])
-    accepted = await emit_turn_plan(registry, replace(_context(tmp_path), available_workflows=("good",)))
-    args["nested"].append(2)
-    assert accepted == (TurnPlan(workflow=WorkflowPlan(name="good", args={"nested": [1]})), "plans")
+    if refusal == "veto":
+        after = _after_start(events)
+        assert after.blocked
+        assert after.error is None
+        assert isinstance(after.result, str)
+        assert reason in after.result
+    else:
+        assert events == []
 
 
 async def test_waiting_question_stays_inside_the_cancellable_reply(direct: tuple[_Turn, WorkflowStack]) -> None:
@@ -325,7 +352,8 @@ async def test_workflow_partial_spend_survives_stop_or_cost_failure(
     """The last waiter reconciles children on Stop; the cost cap is instead a failed reply with known child spend."""
     turn, stack = direct
     needs_stop = stop == "user"
-    _, ended = _planner(turn, cap=None if needs_stop else 0.00001)
+    events: list[ToolBeforeCallContext | ToolAfterCallContext] = []
+    _, ended = _planner(turn, *_tool_hooks(events), cap=None if needs_stop else 0.00001)
     turn.bot.config.models["default"].pricing = ModelPricing(input=1, output=2)
     child = stack.child_script(answer("Child.", usage(11, 3)), [Await(asyncio.Event().wait)], agent="general")
     stack.script_agents(monkeypatch)
@@ -345,7 +373,14 @@ async def test_workflow_partial_spend_survives_stop_or_cost_failure(
     assert summary is not None
     assert summary.subagents_cost_usd == Decimal("0.000017")
     assert len(summary.provider_calls) == (2 if needs_stop else 1)
-    assert "model" not in _payload(turn)
+    payload = _payload(turn)
+    assert payload["status"] == ("cancelled" if needs_stop else "error")
+    assert payload["usage"]["input_tokens"] == 11
+    assert "model" not in payload
+    after = _after_start(events)
+    assert after.result is None
+    assert not after.blocked
+    assert isinstance(after.error, asyncio.CancelledError if needs_stop else WorkflowRunStoreError)
     assert stack.store.get_run(stack.run_id).state is not WorkflowRunState.RUNNING
     if needs_stop:
         assert stack.node_job("@1").status == "cancelled"
@@ -389,58 +424,6 @@ async def test_orphan_reply_reservation_never_starts_in_recovery(direct: tuple[_
     assert await recover_runs(stack.engine, lambda _: "absent", lambda _: asyncio.Lock()) == []
     assert stack.store.get_run(orphan.run_id).state is WorkflowRunState.INTERRUPTED
     assert stack.scripts.launched == []
-
-
-@pytest.mark.parametrize("gate", ["model", "mode", "media", "edit", "rerun", "contact", "quiet", "participation"])
-async def test_ineligible_turn_does_not_discover_or_accept_workflow(
-    direct: tuple[_Turn, WorkflowStack],
-    gate: str,
-) -> None:
-    """Workflow plans never bypass explicit pins, lose media, or replay side effects on an edit or rerun."""
-    turn, stack = direct
-    plan_contexts: list[TurnPlanContext] = []
-
-    @hook(EVENT_TURN_RESOLVE_PLAN, priority=100)
-    async def first(ctx: TurnPlanContext) -> TurnPlan:
-        plan_contexts.append(ctx)
-        return TurnPlan(workflow=WorkflowPlan(name="report"))
-
-    @hook(EVENT_TURN_RESOLVE_PLAN, priority=200)
-    async def second(_ctx: TurnPlanContext) -> TurnPlan:
-        return TurnPlan(model_name="default", routing_metadata={"normal": True})
-
-    _publish_hooks(turn.bot, [first, second])
-    runtime = turn.runner.deps.tool_runtime
-    request = _plain_request(_target())
-    identity = stack.context.execution_identity
-    config, paths = stack.context.config, stack.context.runtime_paths
-    if gate == "mode":
-        storage = resolve_agent_storage("general", config, paths, identity)
-        set_agent_mode(paths, storage.state_root, "general", request.response_envelope.target.session_id, "standard")
-    elif gate == "media":
-        request = replace(request, attachment_ids=["attachment"])
-    elif gate == "edit":
-        request = replace(request, edit_regeneration=True)
-    elif gate == "rerun":
-        request = replace(request, rerun_of_event_id="$earlier")
-    elif gate == "contact":
-        request = replace(request, contact=(object(), "general"))  # type: ignore[arg-type]
-    elif gate == "quiet":
-        request = _silent_schedule(request)
-    participation = ParticipationGate(instructions="Decide.") if gate == "participation" else None
-    _, _, metadata, workflow = await resolve_turn_plan(
-        runtime,
-        request,
-        TurnModel("default", "default", None, gate == "model"),
-        identity,
-        allow_workflows=participation is None or participation.approved,
-    )
-    assert workflow is None
-    if gate == "contact":
-        assert plan_contexts == []
-    else:
-        assert metadata == {"turn-events": {"normal": True}}
-        assert [ctx.available_workflows for ctx in plan_contexts] == [()]
 
 
 async def test_rerun_of_workflow_reply_uses_only_the_requested_model(direct: tuple[_Turn, WorkflowStack]) -> None:
@@ -563,3 +546,34 @@ async def test_unpriced_received_grandchild_attempt_is_reported_without_granting
     }
     projected = next(call for call in report.provider_calls if call.provider_attempt_id == failed.provider_attempt_id)
     assert projected.workflow_run_id == stack.run_id
+
+
+async def test_observation_failures_do_not_mask_stop(
+    direct: tuple[_Turn, WorkflowStack],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failure reading the terminal snapshot or dispatching the after observer cannot turn Stop into a reply."""
+    turn, stack = direct
+    _, ended = _planner(turn)
+    observed = []
+    dispatch = workflow_start.dispatch_external_tool_hooks
+
+    async def failed_after(*, before: bool, **kwargs: Any) -> str | None:  # noqa: ANN401 - dispatcher arguments
+        if before:
+            return await dispatch(before=True, **kwargs)
+        observed.append(kwargs["error"])
+        msg = "After-call dispatch unavailable"
+        raise RuntimeError(msg)
+
+    def failed_summary(*_args: object) -> None:
+        msg = "Usage storage unavailable"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(workflow_start, "dispatch_external_tool_hooks", failed_after)
+    monkeypatch.setattr("mindroom.reply_turn.workflow.workflow_reply_summary", failed_summary)
+    task = await _start(turn, stack)
+    assert await _stop(turn)
+    await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
+    assert ended[-1].outcome is TurnOutcome.CANCELLED
+    (error,) = observed
+    assert isinstance(error, asyncio.CancelledError)

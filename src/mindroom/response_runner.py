@@ -2823,6 +2823,7 @@ class ResponseRunner:
                 origin=origin,
                 run_id=run_id,
                 selection=workflow_selection,
+                history_scope=history_scope,
                 storage=partial(self.deps.state_writer.create_storage, execution_identity, scope=history_scope),
                 matrix_metadata=_turn_run_metadata(request),
             ),

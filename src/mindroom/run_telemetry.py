@@ -8,7 +8,7 @@ from decimal import Decimal
 from math import isfinite
 from typing import TYPE_CHECKING, Any
 
-from mindroom.ai_run_metadata import prior_usage_by_run, turn_usage
+from mindroom.ai_run_metadata import ReplyUsage, prior_usage_by_run, turn_usage
 from mindroom.budgets.pricing import format_cost_usd, model_prices, run_cost_usd
 from mindroom.constants import LEGACY_COST_ID
 from mindroom.delegation.cost import received_subagent_cost_usd, stored_receipts
@@ -136,9 +136,9 @@ def workflow_reply_summary(
     costs = [entry["cost_usd"] for entry in entries if entry.get("cost_usd") is not None]
     spend = sum(costs) if costs else None
     end = datetime.fromisoformat(run.finished_at) if run.finished_at else datetime.now(UTC)
-    duration_ms = max(0.0, (end - datetime.fromisoformat(run.created_at)).total_seconds() * 1000)
+    duration = max(0.0, (end - datetime.fromisoformat(run.created_at)).total_seconds())
     tool_count = sum(entry.get("tools", 0) for entry in entries)
-    usage = {**tokens.to_dict(), "duration_ms": duration_ms}
+    usage = ReplyUsage(tokens, None, duration, None).to_wire()
     payload.update(workflow_run_id=run.run_id, usage=usage, tools={"count": tool_count})
     if spend is not None:
         payload["cost"] = {"subagents_usd": format_cost_usd(spend)}
@@ -148,7 +148,7 @@ def workflow_reply_summary(
         run_id=run_id,
         workflow_run_id=run.run_id,
         tokens=tokens,
-        duration_ms=duration_ms,
+        duration_ms=duration * 1000,
         subagents_cost_usd=_usd(spend),
         tool_count=tool_count,
         tool_error_count=sum(entry.get("tool_errors", 0) for entry in entries),

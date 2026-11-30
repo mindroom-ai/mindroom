@@ -26,7 +26,7 @@ from mindroom.workflow_runs.nodes import resolve_source
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Awaitable, Callable, Mapping
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -39,8 +39,11 @@ def workflow_jobs_enabled(config: Config, paths: RuntimePaths) -> bool:
     return background_tool_jobs_enabled(config, paths) and not toolkit_is_background_excluded("workflow", config, paths)
 
 
-async def authorize_direct_start(context: ToolRuntimeContext, arguments: dict[str, Any]) -> None:
-    """Apply the tool boundary to a reply that starts a workflow without a model's tool call."""
+async def authorize_direct_start(
+    context: ToolRuntimeContext,
+    arguments: dict[str, Any],
+) -> Callable[..., Awaitable[str | None]]:
+    """Apply the tool boundary for a direct start and return its terminal observer."""
     config, paths, agent = context.current_config, context.runtime_paths, context.agent_name
     ceiling(context)  # A run cannot retain a turn's function filter.
     kept = context.persona.tools if context.persona is not None else None
@@ -55,16 +58,19 @@ async def authorize_direct_start(context: ToolRuntimeContext, arguments: dict[st
     if tool_may_require_approval(config, "workflow_write", agent_name=agent, fixed_arguments=call):
         msg = "Starting this workflow requires tool approval."
         raise WorkflowRunStoreError(msg)
-    if declined := await dispatch_external_tool_hooks(
+    hooks = partial(
+        dispatch_external_tool_hooks,
         execution_identity=context.execution_identity,
         config=config,
         runtime_paths=paths,
         tool_name="workflow_write",
         arguments=call,
-        before=True,
-        registered_toolkit="workflow",
-    ):
+    )
+    after = partial(hooks, before=False)
+    if (declined := await hooks(before=True, registered_toolkit="workflow")) is not None:
+        await after(result=declined, blocked=True)
         raise WorkflowRunStoreError(declined)
+    return after
 
 
 async def reserve_workflow(

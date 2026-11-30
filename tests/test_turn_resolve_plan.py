@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from mindroom.agent_modes import resolve_agent_mode_override
+from mindroom.agent_modes import resolve_agent_mode_override, set_agent_mode
 from mindroom.commands.mode_commands import handle_mode_command
 from mindroom.config.models import ModelConfig, ReasoningConfig
 from mindroom.constants import ROUTER_AGENT_NAME
@@ -20,19 +20,23 @@ from mindroom.hooks import (
     TurnPlan,
     TurnPlanContext,
     TurnPromptCacheEstimate,
+    WorkflowPlan,
     emit_turn_plan,
     hook,
 )
 from mindroom.llm.prompt_cache import PromptCacheStatus
+from mindroom.participation import ParticipationGate
 from mindroom.runtime_resolution import resolve_agent_storage
+from mindroom.script_runs import manager
 from mindroom.thread_models import resolve_thread_model_override
 from mindroom.turn_model import TurnModel
 from mindroom.turn_plan import resolve_turn_plan
+from mindroom.workflow_runs.saved import save_source
 from tests.bot_helpers import _hook_plugin
 from tests.conftest import test_runtime_paths
 from tests.fakes.scripted_model import answer
 from tests.response_runner_helpers import _config, _envelope, _plain_request, _target, streamed_answer
-from tests.test_reply_endings_characterization import _turn
+from tests.test_reply_endings_characterization import _silent_schedule, _turn
 from tests.test_turn_lifecycle_events import _publish_hooks
 
 if TYPE_CHECKING:
@@ -367,3 +371,90 @@ async def test_planner_context_failures_do_not_fail_the_response(
     with patch(f"mindroom.turn_plan.{preflight}", side_effect=ValueError("missing prerequisite")):
         await turn.runner.generate_response(_plain_request(_target()))
     assert "Vanilla reply." in turn.homeserver.bodies
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["model", "mode", "unknown", "nan", "large", "cost"])
+async def test_entire_invalid_proposal_falls_through_and_args_are_snapshotted(tmp_path: Path, bad: str) -> None:
+    """The next planner owns every field; its accepted JSON is detached from the original containers."""
+    plans = {
+        "model": TurnPlan(model_name="default", workflow=WorkflowPlan(name="good")),
+        "mode": TurnPlan(agent_mode="standard", workflow=WorkflowPlan(name="good")),
+        "unknown": TurnPlan(workflow=WorkflowPlan(name="unknown")),
+        "nan": TurnPlan(workflow=WorkflowPlan(name="good", args={"n": float("nan")})),
+        "large": TurnPlan(workflow=WorkflowPlan(name="good", args={"s": "é" * 65536})),
+        "cost": TurnPlan(workflow=WorkflowPlan(name="good", max_cost_usd=0)),
+    }
+    args = {"nested": [1]}
+
+    @hook(EVENT_TURN_RESOLVE_PLAN, priority=1)
+    async def first(_ctx: TurnPlanContext) -> TurnPlan:
+        return plans[bad]
+
+    @hook(EVENT_TURN_RESOLVE_PLAN, priority=2)
+    async def second(_ctx: TurnPlanContext) -> TurnPlan:
+        return TurnPlan(workflow=WorkflowPlan(name="good", args=args))
+
+    registry = HookRegistry.from_plugins([_hook_plugin("plans", [first, second])])
+    accepted = await emit_turn_plan(registry, replace(_context(tmp_path), available_workflows=("good",)))
+    args["nested"].append(2)
+    assert accepted == (TurnPlan(workflow=WorkflowPlan(name="good", args={"nested": [1]})), "plans")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gate", ["model", "mode", "media", "edit", "rerun", "contact", "quiet", "participation"])
+async def test_ineligible_turn_does_not_discover_or_accept_workflow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    gate: str,
+) -> None:
+    """Workflow plans never bypass explicit pins, lose media, or replay side effects on an edit or rerun."""
+    monkeypatch.setattr(manager, "background_script_supervision_supported", lambda: True)
+    turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={}, tools=("workflow",))
+    turn.bot.config.defaults.allow_shell_without_worker = True
+    turn.bot.config.background_tool_jobs.enabled = True
+    plan_contexts: list[TurnPlanContext] = []
+
+    @hook(EVENT_TURN_RESOLVE_PLAN, priority=100)
+    async def first(ctx: TurnPlanContext) -> TurnPlan:
+        plan_contexts.append(ctx)
+        return TurnPlan(workflow=WorkflowPlan(name="report"))
+
+    @hook(EVENT_TURN_RESOLVE_PLAN, priority=200)
+    async def second(_ctx: TurnPlanContext) -> TurnPlan:
+        return TurnPlan(model_name="default", routing_metadata={"normal": True})
+
+    _publish_hooks(turn.bot, [first, second])
+    runtime = turn.runner.deps.tool_runtime
+    request = _plain_request(_target())
+    target = request.response_envelope.target
+    identity = runtime.build_execution_identity(target=target, user_id=request.user_id)
+    config, paths = turn.bot.config, turn.bot.runtime_paths
+    storage = resolve_agent_storage("general", config, paths, identity)
+    save_source(storage.workspace(config, paths, create=True).root, "report", "def main(args): return 'done'")
+    if gate == "mode":
+        set_agent_mode(paths, storage.state_root, "general", request.response_envelope.target.session_id, "standard")
+    elif gate == "media":
+        request = replace(request, attachment_ids=["attachment"])
+    elif gate == "edit":
+        request = replace(request, edit_regeneration=True)
+    elif gate == "rerun":
+        request = replace(request, rerun_of_event_id="$earlier")
+    elif gate == "contact":
+        request = replace(request, contact=(object(), "general"))  # type: ignore[arg-type]
+    elif gate == "quiet":
+        request = _silent_schedule(request)
+    participation = ParticipationGate(instructions="Decide.") if gate == "participation" else None
+    _, _, metadata, workflow = await resolve_turn_plan(
+        runtime,
+        request,
+        TurnModel("default", "default", None, gate == "model"),
+        identity,
+        allow_workflows=participation is None or participation.approved,
+    )
+    assert workflow is None
+    if gate == "contact":
+        assert plan_contexts == []
+    else:
+        assert metadata == {"turn-events": {"normal": True}}
+        assert [ctx.available_workflows for ctx in plan_contexts] == [()]
