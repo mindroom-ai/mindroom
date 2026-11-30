@@ -507,3 +507,89 @@ def test_native_config_accepts_full_jpeg_quality_range() -> None:
             _payload(capture={"max_screenshot_width": 1568, "jpeg_quality": quality}),
         )
         assert cfg.capture.jpeg_quality == quality
+
+
+def test_browser_modes_profile_and_cdp_round_trip(tmp_path: Path) -> None:
+    profile_dir = tmp_path / "managed-profile"
+    profile_cfg = NativeDesktopConfig.from_payload(
+        _payload(
+            browser={
+                "enabled": True,
+                "executable_path": None,
+                "user_data_dir": None,
+                "timeout_seconds": 60,
+                "mode": "profile",
+                "profile_dir": str(profile_dir),
+                "allow_private_networks": True,
+            },
+        ),
+    )
+    assert profile_cfg.browser.mode == "profile"
+    assert profile_cfg.browser.profile_dir == profile_dir
+    assert profile_cfg.browser.allow_private_networks is True
+    path = native_config_path(tmp_path)
+    saved_profile = save_native_config(path, profile_cfg, expected_revision=0)
+    assert load_native_config(path) == saved_profile
+
+    cdp_cfg = NativeDesktopConfig.from_payload(
+        _payload(
+            revision=saved_profile.revision,
+            browser={
+                "enabled": True,
+                "executable_path": None,
+                "user_data_dir": None,
+                "timeout_seconds": 90,
+                "mode": "cdp",
+                "cdp_url": "http://127.0.0.1:9222",
+            },
+        ),
+    )
+    assert cdp_cfg.browser.mode == "cdp"
+    assert cdp_cfg.browser.cdp_url == "http://127.0.0.1:9222"
+    saved_cdp = save_native_config(path, cdp_cfg, expected_revision=saved_profile.revision)
+    assert load_native_config(path) == saved_cdp
+
+
+@pytest.mark.parametrize(
+    "browser_updates",
+    [
+        {"mode": "invalid"},
+        {"enabled": True, "mode": "cdp", "cdp_url": None},
+        {"enabled": True, "mode": "cdp", "cdp_url": "http://example.com:9222"},
+        {"enabled": True, "mode": "cdp", "cdp_url": "http://user:pass@127.0.0.1:9222"},
+        {"enabled": True, "mode": "cdp", "cdp_url": "ftp://127.0.0.1:9222"},
+        {"mode": "profile", "profile_dir": "relative/profile"},
+        {"mode": "profile", "profile_dir": "/selected/a/../b"},
+        {"allow_private_networks": "yes"},
+    ],
+)
+def test_browser_mode_validation_rejects_invalid_settings(browser_updates: dict[str, object]) -> None:
+    base_browser = {
+        "enabled": False,
+        "executable_path": None,
+        "user_data_dir": None,
+        "timeout_seconds": 90,
+        **browser_updates,
+    }
+    with pytest.raises(NativeConfigError) as caught:
+        NativeDesktopConfig.from_payload(_payload(browser=base_browser))
+    assert caught.value.code == "invalid_request"
+
+
+def test_browser_profile_dir_rejects_existing_regular_file(tmp_path: Path) -> None:
+    regular_file = tmp_path / "not-a-dir"
+    regular_file.write_text("file", encoding="utf-8")
+    with pytest.raises(NativeConfigError, match="profile_dir must be a directory") as caught:
+        NativeDesktopConfig.from_payload(
+            _payload(
+                browser={
+                    "enabled": True,
+                    "executable_path": None,
+                    "user_data_dir": None,
+                    "timeout_seconds": 90,
+                    "mode": "profile",
+                    "profile_dir": str(regular_file),
+                },
+            ),
+        )
+    assert caught.value.code == "invalid_request"

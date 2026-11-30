@@ -22,16 +22,17 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from structlog.testing import capture_logs
 
+from mindroom.browser import destination_proxy as browser_proxy
+from mindroom.browser.destination_proxy import _UpstreamProxy
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.custom_tools.browser import BrowserTools
 from mindroom.custom_tools.browser_mcp import BrowserMCPTools
-from mindroom.worker_computer import browser_proxy, mcp_provider
+from mindroom.worker_computer import mcp_provider
 from mindroom.worker_computer.browser_bundle import COMPUTER_BROWSER_MCP_CONFIG
 from mindroom.worker_computer.browser_proxy import (
     PROXIED_WEBRTC_ONLY_ARG,
     BrowserDestinationProxy,
     BrowserEgress,
-    _UpstreamProxy,
     browser_egress,
 )
 from tests.browser_egress_helpers import SQUID_DEFAULT_CONNECT_PORTS, SquidLikeUpstream, socks5_connect

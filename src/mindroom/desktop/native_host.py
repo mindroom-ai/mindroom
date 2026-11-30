@@ -51,7 +51,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.desktop.bridge import DesktopBridge
     from mindroom.desktop.bridge_session import DesktopBridgeSession, DesktopBridgeSessionDeps
-    from mindroom.desktop.playwright_mcp import PlaywrightMCPBrowserProvider
+    from mindroom.desktop.playwright_mcp import BrowserProvider
     from mindroom.matrix.device_identity import PinnedMatrixDevice
 
 
@@ -262,11 +262,16 @@ class NativeDesktopHost:
             "shell": shell_status_payload,
             "browser": {
                 "configured": browser_configured,
+                "mode": config.browser.mode if config else "extension",
+                "stable_targeting": bool(config and config.browser.mode in {"profile", "cdp"}),
+                "cdp_url": config.browser.cdp_url if config else None,
+                "profile_dir": str(config.browser.profile_dir) if config and config.browser.profile_dir else None,
+                "allow_private_networks": config.browser.allow_private_networks if config else False,
                 "executable_path": str(config.browser.executable_path)
                 if config and config.browser.executable_path
                 else None,
                 "user_data_dir": str(config.browser.user_data_dir) if config and config.browser.user_data_dir else None,
-                "runtime": "available" if shutil.which("npx") else "missing",
+                "runtime": "available" if _browser_runtime_available(config) else "missing",
                 "extension": (
                     "connected"
                     if runtime_status.get("browser_connected")
@@ -338,33 +343,7 @@ class NativeDesktopHost:
                 elif action == "set_local_access":
                     config = self._require_config().with_local_access(parameters.get("files"), parameters.get("shell"))
                 elif action == "set_browser_config":
-                    current = self._require_config()
-                    browser_raw = parameters.get("browser")
-                    if not isinstance(browser_raw, dict):
-                        raise NativeProtocolError("invalid_request", "Native desktop browser must be a JSON object.")
-                    browser = cast("dict[str, object]", browser_raw)
-                    _expect_keys(browser, {"enabled", "executable_path", "user_data_dir"})
-                    payload = current.to_payload()
-                    payload["browser"] = {**browser, "timeout_seconds": current.browser.timeout_seconds}
-                    config = NativeDesktopConfig.from_payload(payload, validate_browser_paths=False)
-                    if (
-                        config.browser.executable_path != current.browser.executable_path
-                        and config.browser.executable_path is not None
-                        and not config.browser.executable_path.is_file()
-                    ):
-                        raise NativeProtocolError(
-                            "invalid_request",
-                            "Native desktop browser executable_path must be a file.",
-                        )
-                    if (
-                        config.browser.user_data_dir != current.browser.user_data_dir
-                        and config.browser.user_data_dir is not None
-                        and not config.browser.user_data_dir.is_dir()
-                    ):
-                        raise NativeProtocolError(
-                            "invalid_request",
-                            "Native desktop browser user_data_dir must be a directory.",
-                        )
+                    config = _updated_browser_config(self._require_config(), parameters.get("browser"))
                 elif action == "finish_setup":
                     config = replace(self._require_config(), enabled=True)
                 else:
@@ -768,11 +747,17 @@ class NativeDesktopHost:
                     "Browser integration is disabled.",
                     recovery="Enable browser integration in Desktop Control.",
                 )
-            if shutil.which("npx") is None:
+            if not _browser_runtime_available(config):
+                recovery = (
+                    "Install Node.js, then reopen Desktop Control."
+                    if config.browser.mode == "extension"
+                    else "Install Playwright (`uv pip install playwright && uv run playwright install chromium`) "
+                    "or configure a Chromium executable path."
+                )
                 raise NativeProtocolError(
                     "browser_unavailable",
                     "The browser automation runtime is missing.",
-                    recovery="Install Node.js, then reopen Desktop Control.",
+                    recovery=recovery,
                 )
             runtime = self._require_runtime()
             try:
@@ -883,7 +868,7 @@ class NativeBridgeRuntime:
             browser = session.browser
             return {
                 **session.bridge.local_status(),
-                "browser_connected": browser is not None and browser.running,
+                "browser_connected": bool(browser is not None and getattr(browser, "running", False)),
                 "session": self._opened_session,
             }
         if self._fault is not None:
@@ -1002,7 +987,7 @@ class NativeBridgeRuntime:
     def _required_bridge(self) -> DesktopBridge:
         return self._required_session().bridge
 
-    def _required_browser(self) -> PlaywrightMCPBrowserProvider:
+    def _required_browser(self) -> BrowserProvider:
         session = self._live_session()
         if session is None or session.browser is None:
             raise ValueError("Browser integration is not configured.")
@@ -1432,6 +1417,80 @@ def _request_permission(permission: str) -> None:
         import Quartz
 
         Quartz.CGRequestScreenCaptureAccess()  # ty: ignore[missing-attribute]
+
+
+def _browser_runtime_available(config: NativeDesktopConfig | None) -> bool:
+    if config is None or config.browser.mode == "extension":
+        return shutil.which("npx") is not None
+    from mindroom.desktop.local_browser_runtime import local_browser_runtime_available
+
+    return local_browser_runtime_available(config.browser)
+
+
+_SET_BROWSER_CONFIG_ALLOWED_KEYS = frozenset(
+    {
+        "enabled",
+        "executable_path",
+        "user_data_dir",
+        "mode",
+        "cdp_url",
+        "profile_dir",
+        "allow_private_networks",
+    },
+)
+
+
+def _updated_browser_config(current: NativeDesktopConfig, browser_raw: object) -> NativeDesktopConfig:
+    if not isinstance(browser_raw, dict):
+        raise NativeProtocolError("invalid_request", "Native desktop browser must be a JSON object.")
+    browser = cast("dict[str, object]", browser_raw)
+    if "enabled" not in browser or not set(browser) <= _SET_BROWSER_CONFIG_ALLOWED_KEYS:
+        raise NativeProtocolError("invalid_request", "Native desktop browser has unsupported fields.")
+    same_mode = "mode" not in browser or browser["mode"] == current.browser.mode
+    merged_browser: dict[str, object] = {
+        "enabled": browser["enabled"],
+        "executable_path": (
+            browser["executable_path"]
+            if "executable_path" in browser
+            else (str(current.browser.executable_path) if current.browser.executable_path else None)
+        ),
+        "user_data_dir": (
+            browser["user_data_dir"]
+            if "user_data_dir" in browser
+            else (str(current.browser.user_data_dir) if current.browser.user_data_dir else None)
+        ),
+        "timeout_seconds": current.browser.timeout_seconds,
+        "mode": browser.get("mode", current.browser.mode),
+        "cdp_url": browser.get("cdp_url", current.browser.cdp_url if same_mode else None),
+        "profile_dir": browser.get(
+            "profile_dir",
+            str(current.browser.profile_dir) if same_mode and current.browser.profile_dir else None,
+        ),
+        "allow_private_networks": browser.get("allow_private_networks", current.browser.allow_private_networks),
+    }
+    payload = current.to_payload()
+    payload["browser"] = merged_browser
+    config = NativeDesktopConfig.from_payload(payload, validate_browser_paths=False)
+    if (
+        config.browser.executable_path != current.browser.executable_path
+        and config.browser.executable_path is not None
+        and not config.browser.executable_path.is_file()
+    ):
+        raise NativeProtocolError("invalid_request", "Native desktop browser executable_path must be a file.")
+    if (
+        config.browser.user_data_dir != current.browser.user_data_dir
+        and config.browser.user_data_dir is not None
+        and not config.browser.user_data_dir.is_dir()
+    ):
+        raise NativeProtocolError("invalid_request", "Native desktop browser user_data_dir must be a directory.")
+    if (
+        config.browser.profile_dir != current.browser.profile_dir
+        and config.browser.profile_dir is not None
+        and config.browser.profile_dir.exists()
+        and not config.browser.profile_dir.is_dir()
+    ):
+        raise NativeProtocolError("invalid_request", "Native desktop browser profile_dir must be a directory.")
+    return config
 
 
 def _expect_keys(parameters: dict[str, object], allowed: set[str]) -> None:

@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
@@ -53,10 +53,6 @@ from tests.desktop_helpers import (
 )
 from tests.desktop_helpers import empty_selected_root as empty_selected_root  # noqa: PLC0414
 from tests.desktop_helpers import login_environment as login_environment  # noqa: PLC0414
-
-if TYPE_CHECKING:
-    from pathlib import Path
-
 
 _CONTROLLER = PinnedMatrixDevice("@controller:example.org", "CLOUD", "fingerprint")
 
@@ -106,7 +102,7 @@ class _RecordingBrowser:
 
 
 def _patch_browser(monkeypatch: pytest.MonkeyPatch, browser: object) -> None:
-    monkeypatch.setattr("mindroom.desktop.bridge_session.PlaywrightMCPBrowserProvider", lambda **_kwargs: browser)
+    monkeypatch.setattr("mindroom.desktop.local_browser.PlaywrightMCPBrowserProvider", lambda **_kwargs: browser)
 
 
 @pytest.mark.asyncio
@@ -138,7 +134,7 @@ async def test_failed_construction_closes_every_built_provider_and_the_matrix_ow
     with pytest.raises(DesktopCommandJournalError):
         await _start(tmp_path, _config(empty_selected_root, browser=True), offline_session_deps(owner))
 
-    assert lifecycle == ["open", "shell_close", "filesystem_close", "browser_close", "owner_close"]
+    assert lifecycle == ["open", "shell_close", "browser_close", "filesystem_close", "owner_close"]
     assert owner.client.to_device_callbacks == []
 
 
@@ -636,3 +632,81 @@ async def test_start_verifies_all_configured_controllers_before_publishing_keys(
         assert calls[-1] == ("prepare", None)
     finally:
         await session.close()
+
+
+@pytest.mark.parametrize("browser_enabled", [False, True])
+def test_bridge_session_imports_and_starts_without_playwright_installed(
+    tmp_path: Path,
+    empty_selected_root: Path,
+    browser_enabled: bool,
+) -> None:
+    """Extension-mode and browser-disabled desktop bridges start cleanly in a fresh Python process without playwright."""
+    import os  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+
+    script = f"""
+import asyncio, sys
+from pathlib import Path
+
+sys.modules["playwright"] = None
+sys.modules["playwright.async_api"] = None
+
+from mindroom.constants import resolve_primary_runtime_paths
+from mindroom.desktop.bridge_session import start_desktop_bridge_session
+from mindroom.desktop.native_config import (
+    NativeBrowserConfig,
+    NativeCaptureConfig,
+    NativeDesktopConfig,
+    NativeFilesConfig,
+    NativeShellConfig,
+)
+from mindroom.desktop.session import DesktopMatrixSession
+from mindroom.matrix.device_identity import PinnedMatrixDevice
+from tests.desktop_helpers import FakeMatrixOwner, offline_session_deps
+
+
+async def main() -> None:
+    config = NativeDesktopConfig(
+        revision=3,
+        enabled=True,
+        controller=PinnedMatrixDevice("@controller:example.org", "CTRL1234", "ed25519-key"),
+        allowed_requester_ids=("@person:example.org",),
+        allowed_agent_names=("mind",),
+        allowed_app_ids=(),
+        capture=NativeCaptureConfig(),
+        browser=NativeBrowserConfig(enabled={browser_enabled!r}),
+        files=NativeFilesConfig((Path({str(empty_selected_root)!r}),)),
+        shell=NativeShellConfig(enabled=True),
+    )
+    session = await start_desktop_bridge_session(
+        config,
+        DesktopMatrixSession("https://matrix.example.org", "@me:example.org", "LOCAL", "secret"),
+        runtime_paths=resolve_primary_runtime_paths(
+            config_path=Path({str(tmp_path / "config.yaml")!r}),
+            storage_path=Path({str(tmp_path)!r}),
+        ),
+        http_headers=None,
+        deps=offline_session_deps(FakeMatrixOwner()),
+    )
+    try:
+        assert session.live is True
+        assert (session.browser is not None) is {browser_enabled!r}
+        assert sys.modules["playwright"] is None
+    finally:
+        await session.close()
+
+
+asyncio.run(main())
+"""
+    repo_root = Path(__file__).resolve().parents[1]
+    proc_env = {**os.environ, "PYTHONPATH": f"{repo_root / 'src'}{os.pathsep}{repo_root}"}
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=proc_env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"

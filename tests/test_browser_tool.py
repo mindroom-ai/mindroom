@@ -28,7 +28,10 @@ from playwright.async_api import Error as PlaywrightError
 from pydantic import ValidationError
 from structlog.testing import capture_logs
 
+from mindroom.browser import destination_proxy as browser_proxy
 from mindroom.browser import fetch_guard as browser_fetch_guard
+from mindroom.browser import page_controller as pc
+from mindroom.browser.destination_proxy import _UpstreamProxy
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager, scoped_credentials_path
@@ -60,8 +63,7 @@ from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.tool_schema import closed_parameters
 from mindroom.tool_system.toolkit_builder import build_agent_toolkit
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
-from mindroom.worker_computer import browser_proxy
-from mindroom.worker_computer.browser_proxy import BrowserEgress, _UpstreamProxy
+from mindroom.worker_computer.browser_proxy import BrowserEgress
 from mindroom.worker_computer.protocol import BrowserSession
 from mindroom.worker_computer.runtime import WorkerComputerRuntime
 from mindroom.worker_computer.worker_browser import WorkerBrowserRuntime
@@ -322,10 +324,10 @@ async def test_host_act_requires_request() -> None:
 
 def test_resolve_max_chars_behavior() -> None:
     """Snapshot max char resolution handles explicit, efficient, and defaults."""
-    assert BrowserTools._resolve_max_chars(max_chars=128, mode=None) == 128
-    assert BrowserTools._resolve_max_chars(max_chars=0, mode=None) is None
-    assert BrowserTools._resolve_max_chars(max_chars=None, mode="efficient") is None
-    assert BrowserTools._resolve_max_chars(max_chars=None, mode=None) == _DEFAULT_AI_SNAPSHOT_MAX_CHARS
+    assert pc.resolve_snapshot_max_chars(max_chars=128, mode=None) == 128
+    assert pc.resolve_snapshot_max_chars(max_chars=0, mode=None) is None
+    assert pc.resolve_snapshot_max_chars(max_chars=None, mode="efficient") is None
+    assert pc.resolve_snapshot_max_chars(max_chars=None, mode=None) == _DEFAULT_AI_SNAPSHOT_MAX_CHARS
 
 
 def test_resolve_output_dir_defaults_to_runtime_storage_root(tmp_path: Path) -> None:
@@ -457,10 +459,8 @@ async def test_browser_discovery_distinguishes_host_and_desktop_semantics() -> N
     payload = json.loads(await tool.browser_read(action="help", target="desktop"))
     descriptions = {entry["action"]: entry["description"] for entry in payload["actionTable"]}
 
-    assert "Host target only" in descriptions["focus"]
-    for action in ("close", "navigate", "upload", "dialog", "act", "pdf"):
-        assert "Host target only" in descriptions[action]
-    assert "stable targeting" in descriptions["act"]
+    for action in ("focus", "close", "navigate", "upload", "dialog", "act", "pdf"):
+        assert "stable targeting" in descriptions[action]
     assert "desktop removes its transient scratch file" in descriptions["screenshot"]
 
 
@@ -548,8 +548,8 @@ def test_browser_desktop_schema_documents_desktop_fields_and_host_examples() -> 
     assert control_desktop_only <= set(desktop_control_props)
     assert desktop_read_props["target"]["enum"] == ["host", "desktop"]
     assert desktop_control_props["target"]["enum"] == ["host", "desktop"]
-    assert "desktop observes active tab only" in desktop_read_props["targetId"]["description"]
-    assert "on host, omit for active tab or all-tab console" in desktop_read_props["targetId"]["description"]
+    assert "desktop requires stable targeting" in desktop_read_props["targetId"]["description"]
+    assert "omit for all-tab console" in desktop_read_props["targetId"]["description"]
     assert (
         desktop_read_props["maxChars"]["description"]
         == "Snapshot text char limit (0: unlimited on host; desktop keeps its cap)."
@@ -563,10 +563,9 @@ def test_browser_desktop_schema_documents_desktop_fields_and_host_examples() -> 
     assert "relative links don't resolve" in desktop_control_props["paths"]["description"]
     assert "start, stop, open" in desktop_control_props["target"]["description"]
     assert "stable targeting" in desktop_control_props["target"]["description"]
-    assert "reconnecting does not enable it" in desktop_control_props["target"]["description"]
     assert desktop_control_props["request"]["description"] == host_control_props["request"]["description"]
     for field_name in ("compact", "interactive", "limit", "snapshotFormat"):
-        assert "Host-target" in desktop_read_props[field_name]["description"]
+        assert "desktop requires stable targeting" in desktop_read_props[field_name]["description"]
 
 
 def test_browser_offered_schema_follows_desktop_pairing_and_worker_binding(tmp_path: Path) -> None:
@@ -1153,47 +1152,205 @@ async def test_desktop_target_routes_snapshot_and_control_over_matrix(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_desktop_target_dispatches_full_stable_targeting_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Desktop target forwards targetId and all page-control actions cleanly when the bridge supports stable targeting."""
+    monkeypatch.setattr("mindroom.custom_tools.browser.validate_server_fetch_url", lambda url, **_kwargs: url)
+    responses = [
+        DesktopResponse(
+            request_id=f"req-{idx}",
+            session_id="session",
+            ok=True,
+            result={"action": "ok", "mode": "profile", "stable_targeting": True, "status": "ok"},
+        )
+        for idx in range(9)
+    ]
+    request = AsyncMock(side_effect=responses)
+    tool = _desktop_browser(monkeypatch, request)
+
+    await tool.browser_read(action="status")
+    await tool.browser_read(
+        action="snapshot",
+        targetId="tab-1",
+        snapshotFormat="aria",
+        limit=50,
+        interactive=False,
+        compact=True,
+    )
+    await tool.browser_control(action="focus", targetId="tab-1")
+    await tool.browser_control(action="navigate", targetId="tab-1", targetUrl="https://example.org/app")
+    await tool.browser_control(
+        action="act",
+        targetId="tab-1",
+        request={"kind": "click", "ref": "e1"},
+    )
+    await tool.browser_control(action="dialog", targetId="tab-1", accept=True, promptText="ok", timeoutMs=5000)
+    await tool.browser_control(action="pdf", targetId="tab-1")
+    await tool.browser_control(
+        action="upload",
+        targetId="tab-1",
+        paths=["/allowed/invoice.pdf"],
+        ref="e2",
+        timeoutMs=5000,
+    )
+    await tool.browser_control(action="close", targetId="tab-1")
+
+    commands = [call.args[1] for call in request.await_args_list]
+    assert [(cmd.action, cmd.parameters["browser_action"]) for cmd in commands] == [
+        ("browser_observe", "status"),
+        ("browser_observe", "snapshot"),
+        ("browser_control", "focus"),
+        ("browser_control", "navigate"),
+        ("browser_control", "act"),
+        ("browser_control", "dialog"),
+        ("browser_control", "pdf"),
+        ("browser_control", "upload"),
+        ("browser_control", "close"),
+    ]
+    assert commands[1].parameters["browser_parameters"] == {
+        "targetId": "tab-1",
+        "limit": 50,
+        "snapshotFormat": "aria",
+        "interactive": False,
+        "compact": True,
+    }
+    assert commands[2].parameters["browser_parameters"] == {"targetId": "tab-1"}
+    assert commands[3].parameters["browser_parameters"] == {
+        "targetId": "tab-1",
+        "targetUrl": "https://example.org/app",
+    }
+    assert commands[4].parameters["browser_parameters"] == {
+        "targetId": "tab-1",
+        "request": {"kind": "click", "ref": "e1"},
+    }
+    assert commands[5].parameters["browser_parameters"] == {
+        "accept": True,
+        "promptText": "ok",
+        "targetId": "tab-1",
+        "timeoutMs": 5000,
+    }
+    assert commands[7].parameters["browser_parameters"] == {
+        "paths": ["/allowed/invoice.pdf"],
+        "ref": "e2",
+        "targetId": "tab-1",
+        "timeoutMs": 5000,
+    }
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("action", "arguments"),
     [
-        ("navigate", {"targetUrl": "file:///etc/passwd"}),
+        ("navigate", {"targetUrl": "https://example.org"}),
         ("focus", {"targetId": "1"}),
         ("close", {}),
         ("pdf", {}),
-        ("upload", {"paths": ["invoice.pdf"]}),
+        ("upload", {"paths": ["invoice.pdf"], "ref": "e1"}),
         ("dialog", {"accept": True}),
         ("act", {"request": {"kind": "click", "ref": "e1"}}),
     ],
 )
-async def test_desktop_target_rejects_page_control_before_any_round_trip(
+async def test_desktop_target_extension_bridge_fails_closed_within_ttl(
     monkeypatch: pytest.MonkeyPatch,
     action: str,
     arguments: dict[str, object],
 ) -> None:
-    """Page control the extension cannot bind to a stable page fails before URL checks or a Matrix send."""
-    request = AsyncMock()
+    """Once status reports stable_targeting=False, unbound page control fails locally within the TTL with zero extra round trips."""
+    monkeypatch.setattr("mindroom.custom_tools.browser.validate_server_fetch_url", lambda url, **_kwargs: url)
+    status_resp = DesktopResponse(
+        request_id="status",
+        session_id="session",
+        ok=True,
+        result={"action": "status", "provider": "playwright_mcp_extension", "stable_targeting": False},
+    )
+    request = AsyncMock(return_value=status_resp)
     tool = _desktop_browser(monkeypatch, request)
+    await tool.browser_read(action="status")
+    request.reset_mock()
 
     with pytest.raises(ValueError, match=f"does not support action={action}") as exc_info:
         await tool.browser_control(action=action, **arguments)
 
-    assert (
-        "Supported desktop actions: console, open, profiles, screenshot, snapshot, start, status, stop, tabs."
-        in str(exc_info.value)
-    )
+    assert "stable targeting" in str(exc_info.value)
     request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_desktop_target_first_call_probes_status_and_respects_false_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """First-call stable-targeting requests probe status once, cache False for the TTL, and refresh after TTL expiry."""
+    now = [100.0]
+    monkeypatch.setattr("mindroom.custom_tools.browser.time.monotonic", lambda: now[0])
+    request = AsyncMock(
+        side_effect=[
+            DesktopResponse(
+                request_id="probe-1",
+                session_id="session",
+                ok=True,
+                result={"action": "status", "provider": "playwright_mcp_extension", "stable_targeting": False},
+            ),
+            DesktopResponse(
+                request_id="probe-2",
+                session_id="session",
+                ok=True,
+                result={"action": "status", "mode": "profile", "stable_targeting": True},
+            ),
+            DesktopResponse(
+                request_id="act-1",
+                session_id="session",
+                ok=True,
+                result={
+                    "action": "act",
+                    "kind": "click",
+                    "targetId": "tab-1",
+                    "stable_targeting": True,
+                    "status": "ok",
+                },
+            ),
+        ],
+    )
+    tool = _desktop_browser(monkeypatch, request)
+
+    # First call probes status once and reports explicit stable-targeting error without dispatching act.
+    with pytest.raises(ValueError, match="does not support action=act"):
+        await tool.browser_control(action="act", request={"kind": "click", "ref": "e1"})
+    assert request.await_count == 1
+    assert request.await_args.args[1].action == "browser_observe"
+
+    # Immediate second call within 30s TTL fails closed locally with zero extra round trips.
+    now[0] = 110.0
+    with pytest.raises(ValueError, match="does not support targetId in extension mode"):
+        await tool.browser_read(action="snapshot", targetId="tab-1")
+    assert request.await_count == 1
+
+    # After 30s TTL expires and bridge switches to profile mode, next act re-probes and succeeds immediately.
+    now[0] = 135.0
+    clicked = json.loads(
+        await tool.browser_control(action="act", targetId="tab-1", request={"kind": "click", "ref": "e1"}),
+    )
+    assert clicked["kind"] == "click"
+    assert clicked["targetId"] == "tab-1"
+    commands = [call.args[1] for call in request.await_args_list]
+    assert [(cmd.action, cmd.parameters["browser_action"]) for cmd in commands] == [
+        ("browser_observe", "status"),
+        ("browser_observe", "status"),
+        ("browser_control", "act"),
+    ]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("method", "action", "arguments", "expected"),
     [
-        ("browser_read", "snapshot", {"targetId": "1"}, "does not support targetId"),
-        ("browser_read", "snapshot", {"snapshotFormat": "aria"}, "does not support: snapshotFormat"),
         ("browser_read", "status", {"profile": "chrome"}, "does not support: profile"),
         ("browser_read", "tabs", {"frame": "main"}, "does not support: frame"),
+        ("browser_read", "tabs", {"targetId": "1"}, "does not support targetId for action=tabs"),
         ("browser_control", "open", {"timeoutMs": 1000}, "does not support: timeoutMs"),
         ("browser_control", "open", {}, "targetUrl required for action=open"),
+        ("browser_control", "navigate", {"targetUrl": "file:///etc/passwd"}, "URL|scheme|http"),
+        ("browser_control", "focus", {}, "targetId required for action=focus"),
+        ("browser_control", "upload", {"paths": ["invoice.pdf"]}, "upload requires ref"),
+        ("browser_control", "act", {}, "request required for action=act"),
     ],
 )
 async def test_desktop_target_rejects_unsupported_host_arguments(
@@ -1203,7 +1360,7 @@ async def test_desktop_target_rejects_unsupported_host_arguments(
     arguments: dict[str, object],
     expected: str,
 ) -> None:
-    """Desktop routing fails closed, before a Matrix send, on arguments it cannot honor."""
+    """Desktop routing fails closed, before a Matrix send, on invalid arguments or blocked URLs."""
     request = AsyncMock()
     tool = _desktop_browser(monkeypatch, request)
 
@@ -1245,6 +1402,88 @@ async def test_desktop_snapshot_forwards_only_what_the_extension_honors(
     command = request.await_args.args[1]
     assert command.action == "browser_observe"
     assert command.parameters == {"browser_action": "snapshot", "browser_parameters": expected}
+
+
+@pytest.mark.asyncio
+async def test_desktop_first_snapshot_interactive_false_probes_and_respects_capability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """First-call snapshot(interactive=False) probes capability, forwards it when stable, and degrades cleanly otherwise."""
+    # 1. Fresh BrowserTools against a stable-targeting (profile/cdp) desktop backend forwards interactive=False.
+    stable_request = AsyncMock(
+        side_effect=[
+            DesktopResponse(
+                request_id="probe-stable",
+                session_id="session",
+                ok=True,
+                result={"action": "status", "mode": "cdp", "stable_targeting": True},
+            ),
+            DesktopResponse(
+                request_id="snap-1",
+                session_id="session",
+                ok=True,
+                result={"action": "snapshot", "interactive": False, "stable_targeting": True},
+            ),
+            DesktopResponse(
+                request_id="snap-2",
+                session_id="session",
+                ok=True,
+                result={"action": "snapshot", "interactive": False, "stable_targeting": True},
+            ),
+        ],
+    )
+    stable_tool = _desktop_browser(monkeypatch, stable_request)
+
+    first = json.loads(await stable_tool.browser_read(action="snapshot", target="desktop", interactive=False))
+    second = json.loads(await stable_tool.browser_read(action="snapshot", target="desktop", interactive=False))
+    assert first["interactive"] is False
+    assert second["interactive"] is False
+    stable_commands = [call.args[1] for call in stable_request.await_args_list]
+    assert [
+        (cmd.action, cmd.parameters["browser_action"], cmd.parameters["browser_parameters"]) for cmd in stable_commands
+    ] == [
+        ("browser_observe", "status", {}),
+        ("browser_observe", "snapshot", {"interactive": False}),
+        ("browser_observe", "snapshot", {"interactive": False}),
+    ]
+
+    # 2. Fresh BrowserTools against an extension-mode backend degrades cleanly without forwarding interactive=False.
+    ext_request = AsyncMock(
+        side_effect=[
+            DesktopResponse(
+                request_id="probe-ext",
+                session_id="session",
+                ok=True,
+                result={"action": "status", "provider": "playwright_mcp_extension", "stable_targeting": False},
+            ),
+            DesktopResponse(
+                request_id="ext-snap-1",
+                session_id="session",
+                ok=True,
+                result={"action": "snapshot", "provider": "playwright_mcp_extension"},
+            ),
+            DesktopResponse(
+                request_id="ext-snap-2",
+                session_id="session",
+                ok=True,
+                result={"action": "snapshot", "provider": "playwright_mcp_extension"},
+            ),
+        ],
+    )
+    ext_tool = _desktop_browser(monkeypatch, ext_request)
+
+    ext_first = json.loads(await ext_tool.browser_read(action="snapshot", target="desktop", interactive=False))
+    ext_second = json.loads(await ext_tool.browser_read(action="snapshot", target="desktop", interactive=False))
+    assert ext_first == {"action": "snapshot", "provider": "playwright_mcp_extension"}
+    assert ext_second == {"action": "snapshot", "provider": "playwright_mcp_extension"}
+    ext_commands = [call.args[1] for call in ext_request.await_args_list]
+    assert [
+        (cmd.action, cmd.parameters["browser_action"], cmd.parameters["browser_parameters"]) for cmd in ext_commands
+    ] == [
+        ("browser_observe", "status", {}),
+        ("browser_observe", "snapshot", {}),
+        ("browser_observe", "snapshot", {}),
+    ]
 
 
 @pytest.mark.asyncio
@@ -1427,8 +1666,8 @@ async def test_dialog_action_answers_only_the_next_dialog(monkeypatch: pytest.Mo
     }
     first: Any = SimpleNamespace(accept=AsyncMock(), dismiss=AsyncMock())
     later: Any = SimpleNamespace(accept=AsyncMock(), dismiss=AsyncMock())
-    await BrowserTools._handle_dialog(tab, first)
-    await BrowserTools._handle_dialog(tab, later)
+    await pc.handle_dialog(tab, first)
+    await pc.handle_dialog(tab, later)
     if accept:
         first.accept.assert_awaited_once_with("yes")
         first.dismiss.assert_not_awaited()

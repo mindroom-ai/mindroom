@@ -2992,3 +2992,121 @@ def test_cli_desktop_run_holding_host_lock_blocks_native_remove_controller(
     # Once `mindroom desktop run` exits, native host remove_controller succeeds.
     removed = asyncio.run(host.handle(_request("remove_controller", expected_revision=2, controller_key=key_2)))
     assert len(removed["status"]["config"]["controllers"]) == 1
+
+
+def test_set_browser_config_supports_profile_and_cdp_modes_and_connects_without_npx(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Native host saves profile/cdp browser modes, advertises stable_targeting, and connects without npx."""
+
+    class _BrowserFakeRuntime(FakeRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.browser_connected = False
+
+        async def connect_browser(self) -> None:
+            self.browser_connected = True
+
+        async def disconnect_browser(self) -> None:
+            self.browser_connected = False
+
+        def status(self) -> dict[str, object]:
+            return {**super().status(), "browser_connected": self.browser_connected}
+
+    runtime = _BrowserFakeRuntime()
+    host = _host(tmp_path, runtime)
+    asyncio.run(host.handle(_request("configure", expected_revision=0, config=_config_payload())))
+    profile_dir = tmp_path / "managed-profile"
+
+    # Switch to profile mode.
+    saved_profile = asyncio.run(
+        host.handle(
+            _request(
+                "set_browser_config",
+                expected_revision=1,
+                browser={
+                    "enabled": True,
+                    "mode": "profile",
+                    "profile_dir": str(profile_dir),
+                    "allow_private_networks": True,
+                },
+            ),
+        ),
+    )
+    browser_status = cast("dict[str, object]", saved_profile["status"]["browser"])
+    assert browser_status["configured"] is True
+    assert browser_status["mode"] == "profile"
+    assert browser_status["stable_targeting"] is True
+    assert browser_status["profile_dir"] == str(profile_dir)
+    assert browser_status["allow_private_networks"] is True
+
+    # Profile mode reports runtime="missing" when Playwright is absent, and fails browser_connect cleanly.
+    import sys  # noqa: PLC0415
+
+    executable = tmp_path / "fake-chromium"
+    executable.touch()
+    asyncio.run(
+        host.handle(
+            _request(
+                "set_browser_config",
+                expected_revision=2,
+                browser={
+                    "enabled": True,
+                    "mode": "profile",
+                    "profile_dir": str(profile_dir),
+                    "executable_path": str(executable),
+                    "allow_private_networks": True,
+                },
+            ),
+        ),
+    )
+    with monkeypatch.context() as no_pw:
+        no_pw.setitem(sys.modules, "playwright", None)
+        no_pw.setitem(sys.modules, "playwright.async_api", None)
+        assert host.status()["browser"]["runtime"] == "missing"
+        asyncio.run(host.handle(_request("start")))
+        with pytest.raises(NativeProtocolError) as missing_pw_err:
+            asyncio.run(host.handle(_request("browser_connect")))
+        assert missing_pw_err.value.code == "browser_unavailable"
+        asyncio.run(host.handle(_request("stop")))
+
+    # With Playwright + executable present, profile mode does NOT require npx to report runtime available or connect.
+    monkeypatch.setattr("mindroom.desktop.native_host.shutil.which", lambda _cmd: None)
+    assert host.status()["browser"]["runtime"] == "available"
+    asyncio.run(host.handle(_request("start")))
+    connected = asyncio.run(host.handle(_request("browser_connect")))
+    assert connected["status"]["browser"]["extension"] == "connected"
+    asyncio.run(host.handle(_request("stop")))
+
+    # Switch to CDP mode and validate local-only cdp_url.
+    with pytest.raises(NativeProtocolError) as bad_cdp:
+        asyncio.run(
+            host.handle(
+                _request(
+                    "set_browser_config",
+                    expected_revision=3,
+                    browser={"enabled": True, "mode": "cdp", "cdp_url": "http://remote.example:9222"},
+                ),
+            ),
+        )
+    assert bad_cdp.value.code == "invalid_request"
+
+    saved_cdp = asyncio.run(
+        host.handle(
+            _request(
+                "set_browser_config",
+                expected_revision=3,
+                browser={"enabled": True, "mode": "cdp", "cdp_url": "http://127.0.0.1:9222"},
+            ),
+        ),
+    )
+    cdp_status = cast("dict[str, object]", saved_cdp["status"]["browser"])
+    assert cdp_status["mode"] == "cdp"
+    assert cdp_status["stable_targeting"] is True
+    assert cdp_status["cdp_url"] == "http://127.0.0.1:9222"
+    assert cdp_status["profile_dir"] is None
+
+    loaded = load_native_config(native_config_path(tmp_path))
+    assert loaded.browser.mode == "cdp"
+    assert loaded.browser.cdp_url == "http://127.0.0.1:9222"

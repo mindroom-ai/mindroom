@@ -16,7 +16,7 @@ import pytest
 from mcp.types import CallToolResult, ImageContent, TextContent
 
 from mindroom.desktop.playwright_mcp import (
-    _MAX_RESULT_JSON_BYTES,
+    MAX_RESULT_JSON_BYTES,
     PLAYWRIGHT_MCP_PACKAGE,
     PlaywrightActionOutcomeUnknownError,
     PlaywrightBrowserError,
@@ -134,7 +134,7 @@ def test_provider_result_respects_encrypted_matrix_json_budget() -> None:
     text = provider_result.payload["result"]
 
     assert isinstance(text, str)
-    assert len(json.dumps(text, separators=(",", ":")).encode()) <= _MAX_RESULT_JSON_BYTES
+    assert len(json.dumps(text, separators=(",", ":")).encode()) <= MAX_RESULT_JSON_BYTES
     assert text.endswith("\n…")
 
 
@@ -579,3 +579,18 @@ async def test_same_url_and_title_after_replacement_cannot_authorize_a_click(
     with pytest.raises(PlaywrightBrowserError, match="stable page identity"):
         await provider.execute("act", {"request": {"kind": "click", "ref": "e3"}})
     assert [call.args[0] for call in call_tool.await_args_list] == ["browser_tabs", "browser_tabs"]
+
+
+def test_extension_provider_advertises_non_stable_capabilities(tmp_path: Path) -> None:
+    """Extension mode reports stable_targeting=False and extension mode for bridge status."""
+    from mindroom.desktop.playwright_mcp import browser_provider_capabilities  # noqa: PLC0415
+
+    provider = PlaywrightMCPBrowserProvider(output_dir=tmp_path)
+    assert provider.mode == "extension"
+    assert provider.stable_targeting is False
+    assert browser_provider_capabilities(provider) == {
+        "mode": "extension",
+        "stable_targeting": False,
+        "supported_control_actions": ["start", "stop", "open"],
+        "running": False,
+    }

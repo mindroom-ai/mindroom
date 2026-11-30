@@ -68,7 +68,7 @@ _DEADLINE_EPSILON_SECONDS = 1e-6
 _VALUE_VERIFICATION_ATTEMPTS = 4
 _LAUNCH_ATTEMPTS = 100
 _FOCUS_BEFORE_SET_ROLES = frozenset({"AXComboBox", "AXSearchField", "AXTextField"})
-_CHROMIUM_APP_IDS = frozenset(
+CHROMIUM_APP_IDS = frozenset(
     {
         "com.google.Chrome",
         "com.google.Chrome.canary",
@@ -1487,7 +1487,7 @@ class MacAccessibilityBackend:
         error = self._services.AXUIElementSetAttributeValue(app_element, "AXManualAccessibility", True)
         should_cache = error == success
         if error == unsupported:
-            if app_id in _CHROMIUM_APP_IDS or app_id.startswith("com.electron."):
+            if app_id in CHROMIUM_APP_IDS or app_id.startswith("com.electron."):
                 fallback_error = self._services.AXUIElementSetAttributeValue(
                     app_element,
                     "AXEnhancedUserInterface",
@@ -2541,6 +2541,7 @@ def _unique_window_candidates(raw_windows: object, focused: object | None) -> li
 
 
 __all__ = [
+    "CHROMIUM_APP_IDS",
     "MAX_ACCESSIBILITY_ELEMENTS",
     "MAX_RETAINED_STATES",
     "PRIMARY_SCREEN_APP_ID",

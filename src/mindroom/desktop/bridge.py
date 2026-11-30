@@ -16,6 +16,7 @@ from importlib.metadata import version as package_version
 from typing import TYPE_CHECKING, cast
 
 from mindroom.desktop.accessibility import (
+    CHROMIUM_APP_IDS,
     PRIMARY_SCREEN_APP_ID,
     AccessibilityActionOutcomeUnknownError,
     AccessibilityError,
@@ -43,6 +44,7 @@ from mindroom.desktop.playwright_mcp import (
     PlaywrightActionOutcomeUnknownError,
     PlaywrightBrowserError,
     browser_action_requires_control,
+    browser_provider_capabilities,
 )
 from mindroom.desktop.protocol import (
     DESKTOP_APP_ACTIONS,
@@ -120,6 +122,11 @@ _READ_STATE_PARAMETERS: dict[str, frozenset[str]] = {
     "screenshot": frozenset({"app", "window_id"}),
 }
 _OMITTED_STATE_WARNING = "Desktop state exceeded the inline reply size limit and was omitted."
+_CHROMIUM_BROWSER_HINT = (
+    "Stable-targeted desktop browser control is enabled on this bridge; prefer "
+    "browser_read/browser_control(target='desktop') for web pages, forms, and navigation, "
+    "and reserve desktop AX actions for OS native dialogs."
+)
 _DEFAULT_FOLLOW_UP_WAIT_BUDGET_MS = 450
 _TREE_REPLY_HEADROOM_SECONDS = 0.5
 _SCREENSHOT_REPLY_HEADROOM_SECONDS = 1.0
@@ -1566,7 +1573,7 @@ class DesktopBridge:
             finally:
                 self._observations.invalidate_fingerprints(app_id)
         return _Execution(
-            {"action": command.action, "action_completed": True},
+            self._with_chromium_browser_hint({"action": command.action, "action_completed": True}, app_id),
             follow_up_app=app_id,
             pinned_window_id=prepared.pinned_window_id,
             previous_fingerprint=prepared.previous_fingerprint,
@@ -1590,7 +1597,7 @@ class DesktopBridge:
             deadline_monotonic=self._poll_deadline_monotonic(command, mode=prepared.mode),
         )
         return _Execution(
-            {"action": command.action},
+            self._with_chromium_browser_hint({"action": command.action}, state.app_id),
             observed_state=state,
             capture_app=state.app_id,
             capture_state_id=state.state_id,
@@ -1612,7 +1619,7 @@ class DesktopBridge:
             self._observations.invalidate_diff_bases(app_id)
             self._observations.invalidate_fingerprints(app_id)
         return _Execution(
-            {"action": command.action, "action_completed": True},
+            self._with_chromium_browser_hint({"action": command.action, "action_completed": True}, app_id),
             follow_up_app=app_id,
         )
 
@@ -1711,12 +1718,15 @@ class DesktopBridge:
                     mutated_window_ids.add(step.window_id)
                     follow_up_pinned_window_id = step.pinned_window_id
         return _Execution(
-            {
-                "action": command.action,
-                "action_completed": True,
-                "completed_steps": completed_steps,
-                "total_steps": total_steps,
-            },
+            self._with_chromium_browser_hint(
+                {
+                    "action": command.action,
+                    "action_completed": True,
+                    "completed_steps": completed_steps,
+                    "total_steps": total_steps,
+                },
+                app_id,
+            ),
             follow_up_app=app_id,
             pinned_window_id=follow_up_pinned_window_id,
             previous_fingerprint=previous_fingerprint,
@@ -1877,7 +1887,7 @@ class DesktopBridge:
         if not matched and absent and last_state.truncated:
             result["warning"] = "Accessibility tree was truncated; absence could not be confirmed."
         return _Execution(
-            result,
+            self._with_chromium_browser_hint(result, last_state.app_id),
             observed_state=last_state,
             capture_app=last_state.app_id,
             capture_state_id=last_state.state_id,
@@ -2005,9 +2015,26 @@ class DesktopBridge:
             expires_at_ms = grant.expires_at_ms if grant is not None else None
         else:
             _, expires_at_ms = self._top_level_lease_summary()
+        if self.policy.browser_enabled and self.browser_provider is not None:
+            browser_caps = browser_provider_capabilities(self.browser_provider)
+            if browser_caps.get("stable_targeting") is True:
+                browser_caps["hint"] = _CHROMIUM_BROWSER_HINT
+            status["browser"] = browser_caps
         if expires_at_ms is not None:
             status["control_lease_expires_at_ms"] = expires_at_ms
         return status
+
+    def _stable_browser_enabled(self) -> bool:
+        return bool(
+            self.policy.browser_enabled
+            and self.browser_provider is not None
+            and browser_provider_capabilities(self.browser_provider).get("stable_targeting") is True,
+        )
+
+    def _with_chromium_browser_hint(self, result: dict[str, object], app_id: str) -> dict[str, object]:
+        if self._stable_browser_enabled() and app_id in CHROMIUM_APP_IDS:
+            return {**result, "browser_hint": _CHROMIUM_BROWSER_HINT}
+        return result
 
     def _controller_local_status(self, controller_key: str) -> dict[str, object]:
         grant = self._control_grants.get(controller_key)
