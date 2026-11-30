@@ -41,7 +41,7 @@ from mindroom.config.calls import CallsConfig, CascadedCallProfile, LiveCallProf
 from mindroom.config.egress_broker import EgressBrokerConfig
 from mindroom.config.email_invites import EmailInvitesConfig
 from mindroom.config.judgment import DEFAULT_JUDGMENT, DISABLED_JUDGMENT, JudgmentConfig, LLMJudgmentConfig
-from mindroom.config.judgment_resolution import cold_cache_cheap_model_issue, mid_turn, mid_turn_judgment
+from mindroom.config.judgment_resolution import cold_cache_cheap_model_issue, mid_turn, resolve_judgment
 from mindroom.config.knowledge import KnowledgeBaseConfig, RerankerConfig
 from mindroom.config.knowledge_graph import KnowledgeGraphConfig
 from mindroom.config.legacy_access import AccessMigrationError, migrate_access_config_data
@@ -1664,7 +1664,7 @@ class Config(BaseModel):
                 raise ValueError(msg)
 
     def _require_mid_turn_backend(self, settings: MidTurnConfig | None, site: str) -> None:
-        if settings is not None and settings.enabled and mid_turn_judgment(self, settings) is None:
+        if settings is not None and settings.enabled and resolve_judgment(self, settings.judgment) is None:
             msg = f"{site} needs mid_turn.judgment or judgments.{DEFAULT_JUDGMENT}"
             raise ValueError(msg)
 

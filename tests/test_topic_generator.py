@@ -43,11 +43,14 @@ async def test_topic_generation_rechecks_remote_state_before_writing(
         room_id,
     )
 
-    async def read(_room: str, _event_type: str, _state_key: str = "") -> object:
+    async def read(_room: str, event_type: str, _state_key: str = "") -> object:
+        if event_type != "m.room.topic":
+            return nio.RoomGetStateEventError("State event absent", "M_NOT_FOUND", room_id=room_id)
         return current
 
-    async def generate(*_args: object) -> str:
+    async def generate(*_args: object, room_id: str) -> str:
         nonlocal current
+        assert room_id == "!lobby:example.com"
         if final_state in {"human_topic", "empty"}:
             current = nio.RoomGetStateEventResponse(
                 {"topic": "Human topic" if final_state == "human_topic" else ""},

@@ -25,6 +25,7 @@ from mindroom.logging_config import get_logger
 from mindroom.native_compaction import checkpoint_tail, iter_readable_checkpoints, replay_basis
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.names import provider_route
+from mindroom.room_model_policy import active_lock_policy
 from mindroom.timing import timed
 from mindroom.token_counting.counts import count
 
@@ -294,6 +295,9 @@ async def _try_fork_summary(
 
 def _safeguard_fallback(exc: Exception, fb: SummaryModel | None, attempt: int, limit: int) -> SummaryModel | None:
     if fb is None or attempt >= limit or not isinstance(exc, ModelSafeguardRefusal):
+        return None
+    policy = active_lock_policy()
+    if policy is not None and not policy.allows_model(fb.name):
         return None
     fb_id = (provider_route(fb.model.identity.provider), fb.model.identity.id)
     return None if exc.model_id is not None and (provider_route(exc.provider), exc.model_id) == fb_id else fb

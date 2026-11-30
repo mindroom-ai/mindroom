@@ -15,6 +15,13 @@ from mindroom.matrix import state as matrix_state
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot, read_state_event
 from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.providers import registry as provider_registry
+from mindroom.room_model_policy import (
+    active_lock_policy,
+    redirect_model_for_policy,
+    resolve_origin_rooms_policy,
+    room_model_policy_scope,
+)
+from mindroom.room_settings import refresh_allowed_models
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
@@ -53,6 +60,8 @@ async def generate_room_topic_ai(
     room_name: str,
     config: Config,
     runtime_paths: RuntimePaths,
+    *,
+    room_id: str | None = None,
 ) -> str | None:
     """Generate a contextual topic for a room from its key, name, and configured agents and teams, or None on failure."""
     configured_entity_list = ", ".join(
@@ -92,17 +101,27 @@ Examples:
 
 Generate the topic:"""
 
-    provider = provider_registry.build_model_provider(config, runtime_paths, "default")
-    try:
-        response = await complete_prompt(
-            provider,
-            prompt,
-            instructions=["Generate contextual room topics"],
-            schema=_RoomTopic,
-        )
-    except Exception:
-        logger.exception("room_topic_generation_failed", room_key=room_key)
-        return None
+    room_id = room_id or matrix_state.get_room_id(room_key, runtime_paths) or room_key
+    with room_model_policy_scope(
+        resolve_origin_rooms_policy(config, runtime_paths, tuple(dict.fromkeys((room_id, room_key)))),
+    ):
+        policy = active_lock_policy()
+        if policy is not None and policy.is_fail_closed:
+            return None
+        model_name = "default"
+        if policy is not None and not policy.allows_model(model_name):
+            model_name = redirect_model_for_policy(config, runtime_paths, room_id, policy)
+        provider = provider_registry.build_model_provider(config, runtime_paths, model_name)
+        try:
+            response = await complete_prompt(
+                provider,
+                prompt,
+                instructions=["Generate contextual room topics"],
+                schema=_RoomTopic,
+            )
+        except Exception:
+            logger.exception("room_topic_generation_failed", room_key=room_key)
+            return None
     await record_system_usage(response.usage, runtime_paths=runtime_paths, kind="room_topic")
     content = response.content
     if not isinstance(content, _RoomTopic):
@@ -143,7 +162,8 @@ async def ensure_room_has_topic(
     topic = configured_room_topic(room_key, config)
     if topic is None:
         logger.info("generate_room_topic", room_id=room_id, room_key=room_key, room_name=room_name)
-        topic = await generate_room_topic_ai(room_key, room_name, config, runtime_paths)
+        await refresh_allowed_models(client, runtime_paths, room_id)
+        topic = await generate_room_topic_ai(room_key, room_name, config, runtime_paths, room_id=room_id)
         if topic is None:
             logger.warning("generate_room_topic_failed", room_id=room_id, room_key=room_key)
             return False

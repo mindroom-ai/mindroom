@@ -58,6 +58,7 @@ from mindroom.response_payload_preparation import (
     ResponsePayloadPreparation,
 )
 from mindroom.response_sources import ResponseSources
+from mindroom.room_model_policy import active_lock_policy, resolve_room_model_policy, room_model_policy_scope
 from mindroom.router.relay import execute_router_relay
 from mindroom.teams.formation import TeamIntent, select_ad_hoc_team_mode
 from mindroom.teams.spec import TeamMode
@@ -82,7 +83,7 @@ from mindroom.timing import (
 )
 from mindroom.timing import timing_scope as timing_scope_context
 from mindroom.turn_origin import TurnIntent
-from mindroom.turn_policy import PreparedDispatch, ResponseAction
+from mindroom.turn_policy import DispatchPlan, PreparedDispatch, ResponseAction
 from mindroom.turn_record import TurnRecord, canonicalize_turn_record
 
 if TYPE_CHECKING:
@@ -106,7 +107,7 @@ if TYPE_CHECKING:
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
     from mindroom.response_runner import ResponseRunner
     from mindroom.response_sources import SourceFate
-    from mindroom.turn_policy import DispatchPlan, TurnPolicy
+    from mindroom.turn_policy import TurnPolicy
     from mindroom.turn_store import TurnClaim, TurnStore
     from mindroom.turns.facts import RunIdentity
     from mindroom.turns.interactive_selection import InteractiveSelections
@@ -308,6 +309,18 @@ def _attachment_parts(prepared: _PreparedTextDispatch) -> tuple[list[str], list[
     return message_attachment_ids, trusted_attachment_ids, extra_content
 
 
+def _respect_room_model_lock(plan: DispatchPlan) -> DispatchPlan:
+    """Refuse inference after commands and only for a turn this bot would handle."""
+    policy = active_lock_policy()
+    if plan.kind == "ignore" or policy is None or not policy.is_fail_closed:
+        return plan
+    reason = policy.fail_closed_reason or "No models are permitted"
+    return DispatchPlan(
+        kind="respond",
+        response_action=ResponseAction(kind="reject", rejection_message=f"Room model lock: {reason}."),
+    )
+
+
 def _release_notices(notices: Sequence[QueuedHumanNoticeReservation]) -> None:
     for notice in notices:
         notice.release()
@@ -438,7 +451,9 @@ class TurnDispatcher:
             claim = await self.deps.turn_store.merge_claims(turn.claims, turn.handled_turn)
             if claim is None:
                 return False
-            await self._dispatch_claimed_text_turn(turn, claim, detach_notices=detach_notices)
+            policy = resolve_room_model_policy(self.deps.runtime.config, self.deps.runtime_paths, turn.room.room_id)
+            with room_model_policy_scope(policy):
+                await self._dispatch_claimed_text_turn(turn, claim, detach_notices=detach_notices)
             return True
         finally:
             if not detached:
@@ -491,6 +506,7 @@ class TurnDispatcher:
                 )
                 if dispatch_timing is not None:
                     dispatch_timing.mark("dispatch_plan_ready")
+                plan = _respect_room_model_lock(plan)
                 # Only a turn this agent or its team answers; a routed one gets its title from its responder.
                 if plan.response_action is not None and plan.response_action.kind in {"individual", "team"}:
                     self._queue_prompt_summary(prepared)
@@ -1280,6 +1296,7 @@ class TurnDispatcher:
                             action.form_team.eligible_member_names,
                             self.deps.runtime.config,
                             self.deps.runtime_paths,
+                            room_id=room.room_id,
                             fallback_mode=TeamMode.COLLABORATE if dispatch.routed_team else action.form_team.mode,
                         )
             payload_preparation = ResponsePayloadPreparation(

@@ -10,6 +10,7 @@ from mindroom.config.mid_turn import MidTurnConfig
 from mindroom.config.models import unsupported_level_message
 from mindroom.config.participation import ParticipationConfig
 from mindroom.config.resolution import cheap_model
+from mindroom.room_model_policy import active_lock_policy, policy_allows_judgment
 
 if TYPE_CHECKING:
     from mindroom.config.judgment import JudgmentConfig
@@ -38,9 +39,13 @@ def resolve_judgment(config: Config, alias: str | None) -> JudgmentConfig | None
     return config.judgments.get(DEFAULT_JUDGMENT if alias is None else alias)
 
 
+def _allowed(settings: JudgmentConfig | None) -> JudgmentConfig | None:
+    return settings if settings is not None and policy_allows_judgment(settings, active_lock_policy()) else None
+
+
 def router_judgment(config: Config) -> JudgmentConfig | None:
     """Return the router's judgment backend, if any."""
-    return resolve_judgment(config, config.router.judgment)
+    return _allowed(resolve_judgment(config, config.router.judgment))
 
 
 def participation(config: Config, agent_name: str) -> ParticipationConfig | None:
@@ -53,7 +58,7 @@ def participation(config: Config, agent_name: str) -> ParticipationConfig | None
 
 def participation_judgment(config: Config, settings: ParticipationConfig) -> JudgmentConfig | None:
     """Return the separate participation backend, if any."""
-    return resolve_judgment(config, settings.judgment)
+    return _allowed(resolve_judgment(config, settings.judgment))
 
 
 def mid_turn(config: Config, agent_name: str) -> MidTurnConfig | None:
@@ -66,7 +71,7 @@ def mid_turn(config: Config, agent_name: str) -> MidTurnConfig | None:
 
 def mid_turn_judgment(config: Config, settings: MidTurnConfig) -> JudgmentConfig | None:
     """Return the mid-turn judgment backend."""
-    return resolve_judgment(config, settings.judgment)
+    return _allowed(resolve_judgment(config, settings.judgment))
 
 
 def cold_cache_cheap_model_issue(config: Config, agent_name: str, cheap_model_name: str) -> str | None:
@@ -103,15 +108,16 @@ def cold_cache(config: Config, agent_name: str) -> tuple[ColdCacheConfig, str] |
     cheap = cheap_model(config, agent_name)
     if cheap is None or cold_cache_cheap_model_issue(config, agent_name, cheap) is not None:
         return None
+    policy = active_lock_policy()
+    if policy is not None and (not policy.allows_model(cheap) or cold_cache_judgment(config, effective, cheap) is None):
+        return None
     return effective, cheap
 
 
-def cold_cache_judgment(config: Config, settings: ColdCacheConfig, cheap_model_name: str) -> JudgmentConfig:
+def cold_cache_judgment(config: Config, settings: ColdCacheConfig, cheap_model_name: str) -> JudgmentConfig | None:
     """Return the separate cold-cache backend, or ask the cheap model itself."""
-    return resolve_judgment(config, settings.judgment) or LLMJudgmentConfig(
-        provider="llm",
-        model=cheap_model_name,
-    )
+    backend = resolve_judgment(config, settings.judgment) or LLMJudgmentConfig(provider="llm", model=cheap_model_name)
+    return _allowed(backend)
 
 
 def contacts_judgment(config: Config, agent_name: str) -> JudgmentConfig | None:
@@ -119,4 +125,4 @@ def contacts_judgment(config: Config, agent_name: str) -> JudgmentConfig | None:
     agent = config.agents.get(agent_name)
     if agent is None or agent.contacts is None:
         return None
-    return resolve_judgment(config, agent.contacts.judgment)
+    return _allowed(resolve_judgment(config, agent.contacts.judgment))

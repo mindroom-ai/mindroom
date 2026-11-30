@@ -55,6 +55,7 @@ from mindroom.message_target import ResponseLifecycleKey
 from mindroom.mid_turn import MidTurnMode, MidTurnOutcome, QueuedMessage, message_text_for_judgment
 from mindroom.post_response_effects import apply_post_response_effects
 from mindroom.response_admission import ResponseAdmissionRefusedError
+from mindroom.room_model_policy import resolve_origin_rooms_policy, room_model_policy_scope
 from mindroom.scheduling.scheduled_run_records import record_silent_schedule_result_if_needed
 from mindroom.streaming import strip_matching_visible_tool_markers
 from mindroom.tool_jobs.control import ReplyToolCalls, pending_human_messages_context
@@ -829,6 +830,16 @@ class ResponseHookService:
             raise asyncio.CancelledError
         return draft
 
+    async def _run_reply_mirror(self, mirror: Coroutine[Any, Any, None], room_id: str) -> None:
+        """A detached mirror uses the originating room's policy at execution time."""
+        policy = resolve_origin_rooms_policy(
+            self.hook_context.runtime.config,
+            self.hook_context.runtime_paths,
+            (room_id,),
+        )
+        with room_model_policy_scope(policy):
+            await mirror
+
     async def _emit_after_response(
         self,
         *,
@@ -842,13 +853,15 @@ class ResponseHookService:
             try:
                 mirror = self.reply_mirror(identity.response_envelope, response_text)
                 if mirror is not None:
-                    create_background_task(
-                        mirror,
+                    task = create_background_task(
+                        self._run_reply_mirror(mirror, identity.response_envelope.room_id),
                         name="reply_mirror",
                         owner=self.hook_context.runtime,
                         # Outside the reply's span and context: the mirror is no part of the reply.
                         context=Context(),
                     )
+                    # Shutdown can cancel the wrapper before it starts and takes ownership of the coroutine.
+                    task.add_done_callback(lambda _task: mirror.close(), context=Context())
             except Exception:
                 logger.exception(
                     "Reply mirror failed",

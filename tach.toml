@@ -4614,6 +4614,7 @@ depends_on = [
     "mindroom.session_storage.lanes",
     "mindroom.turn_model",
     "mindroom.logging_config",
+    "mindroom.room_model_policy",
 ]
 
 [[modules]]
@@ -4681,6 +4682,7 @@ depends_on = [
     "mindroom.providers.registry",
     "mindroom.token_counting.counts",
     "mindroom.logging_config",
+    "mindroom.room_model_policy",
     "mindroom.timing",
 ]
 visibility = [
@@ -4753,6 +4755,7 @@ depends_on = [
 path = "mindroom.history.policy"
 depends_on = [
     "mindroom.history.types",
+    "mindroom.room_model_policy",
 ]
 
 [[modules]]
@@ -5622,6 +5625,7 @@ depends_on = [
     "mindroom.turn_origin",
     "mindroom.hooks.execution",
     "mindroom.run_telemetry",
+    "mindroom.room_model_policy",
 ]
 
 [[modules]]
@@ -5678,6 +5682,7 @@ depends_on = [
     "mindroom.final_delivery",
     "mindroom.logging_config",
     "mindroom.message_target",
+    "mindroom.room_model_policy",
 ]
 visibility = [
     "mindroom.bot",
@@ -5726,6 +5731,7 @@ depends_on = [
     "mindroom.turn_model",
     "mindroom.tool_system.plugins",
     "mindroom.logging_config",
+    "mindroom.room_model_policy",
 ]
 
 [[modules]]
@@ -5822,6 +5828,7 @@ depends_on = [
     "mindroom.providers.registry",
     "mindroom.teams.spec",
     "mindroom.logging_config",
+    "mindroom.room_model_policy",
 ]
 visibility = [
     "mindroom.router.relay",
@@ -6329,6 +6336,8 @@ depends_on = [
     "mindroom.agent_loop.helper",
     "mindroom.matrix.state_failures",
     "mindroom.logging_config",
+    "mindroom.room_model_policy",
+    "mindroom.room_settings",
 ]
 
 [[modules]]
@@ -7850,6 +7859,7 @@ depends_on = [
     "mindroom.response_shutdown_diagnostics",
     "mindroom.runtime_shutdown",
     "mindroom.steward_duties",
+    "mindroom.room_model_policy",
 ]
 
 [[modules]]
@@ -8413,6 +8423,8 @@ depends_on = [
     "mindroom.message_target",
     "mindroom.requester_identity",
     "mindroom.runtime_shutdown",
+    "mindroom.room_model_policy",
+    "mindroom.room_settings",
 ]
 
 [[modules]]
@@ -9178,6 +9190,8 @@ depends_on = [
     "mindroom.thread_models",
     "mindroom.config.resolution",
     "mindroom.budgets.monitor",
+    "mindroom.room_model_policy",
+    "mindroom.logging_config",
 ]
 
 [[modules]]
@@ -9193,6 +9207,7 @@ depends_on = [
     "mindroom.config.models",
     "mindroom.config.participation",
     "mindroom.config.resolution",
+    "mindroom.room_model_policy",
 ]
 
 [[modules]]
@@ -9284,6 +9299,7 @@ depends_on = [
     "mindroom.tool_system.events",
     "mindroom.logging_config",
     "mindroom.timing",
+    "mindroom.room_model_policy",
 ]
 visibility = ["mindroom.thread_summary.automatic"]
 
@@ -9302,6 +9318,7 @@ depends_on = [
     "mindroom.thread_tags",
     "mindroom.logging_config",
     "mindroom.requester_identity",
+    "mindroom.room_model_policy",
 ]
 visibility = ["mindroom.post_response_effects", "mindroom.turns.dispatch"]
 
@@ -9700,6 +9717,7 @@ depends_on = [
     "mindroom.timing",
     "mindroom.turn_origin",
     "mindroom.hooks.execution",
+    "mindroom.room_model_policy",
 ]
 visibility = [
     "mindroom.bot",
@@ -9820,6 +9838,7 @@ depends_on = [
     "mindroom.providers.model_http_client",
     "mindroom.redaction",
     "mindroom.yaml_io",
+    "mindroom.room_model_policy",
 ]
 
 [[modules]]
@@ -12414,6 +12433,7 @@ depends_on = [
     "mindroom.budgets.monitor",
     "mindroom.logging_config",
     "mindroom.providers.reasoning",
+    "mindroom.room_model_policy",
 ]
 
 [[modules]]
@@ -14356,6 +14376,7 @@ depends_on = [
     "mindroom.judgment.observation",
     "mindroom.judgment.answers",
     "mindroom.judgment._provider_calls",
+    "mindroom.room_model_policy",
 ]
 
 [[modules]]
@@ -15232,6 +15253,7 @@ depends_on = [
     "mindroom.matrix.conversation_reads",
     "mindroom.tool_system.runtime_context",
     "mindroom.matrix.guarded_rooms",
+    "mindroom.room_model_policy",
 ]
 
 [[modules]]
@@ -18266,6 +18288,7 @@ depends_on = [
     "mindroom.providers.names",
     "mindroom.redaction",
     "mindroom.tool_system.runtime_context",
+    "mindroom.room_model_policy",
 ]
 
 [[modules]]

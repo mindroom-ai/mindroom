@@ -8,15 +8,29 @@ from typing import TYPE_CHECKING, Literal
 from mindroom.budgets.monitor import budget_model
 from mindroom.config.resolution import entity_model_name
 from mindroom.entity_resolution import resolve_room_scoped_value
+from mindroom.logging_config import get_logger
+from mindroom.room_model_policy import (
+    RoomModelPolicy,
+    RoomModelPolicyViolation,
+    active_lock_policy,
+    current_room_model_policy,
+    intersect_policies,
+    redirect_model_for_policy,
+    resolve_room_model_policy,
+)
 from mindroom.room_settings import resolve_room_model_override
 from mindroom.thread_models import resolve_thread_model_override
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from pathlib import Path
 
     from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+
+logger = get_logger(__name__)
+_stale_thread_models_logged: set[tuple[Path, str, str, str]] = set()
 
 _AD_HOC_MODEL_NAME = "default"
 
@@ -102,9 +116,47 @@ def _requested_choice(config: Config, runtime_paths: RuntimePaths, scope: ModelS
     return (room_model, "room_config") if room_model else (authored, "agent")
 
 
-def _requested_model(config: Config, runtime_paths: RuntimePaths, scope: ModelScope) -> tuple[str, bool]:
-    requested, source = _requested_choice(config, runtime_paths, scope)
-    return requested, source in ("explicit", "thread", "room")
+def _room_policy(config: Config, runtime_paths: RuntimePaths, room_id: str) -> RoomModelPolicy | None:
+    # Also used for read-only model displays before an outbound scope exists.
+    current = current_room_model_policy()
+    return intersect_policies(
+        current if isinstance(current, RoomModelPolicy) else None,
+        resolve_room_model_policy(config, runtime_paths, room_id),
+    )
+
+
+def _turn_policy(config: Config, runtime_paths: RuntimePaths, scope: ModelScope) -> RoomModelPolicy | None:
+    policy = _room_policy(config, runtime_paths, scope.room_id) if scope.room_id is not None else active_lock_policy()
+    if policy is not None and policy.is_fail_closed:
+        raise RoomModelPolicyViolation(policy.fail_closed_reason or "Room model lock permits no models")
+    return policy
+
+
+def _allowed_choice(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    scope: ModelScope,
+    requested: str,
+    source: _ModelSource,
+    policy: RoomModelPolicy | None,
+) -> str:
+    if policy is None or policy.allows_model(requested):
+        return requested
+    if source == "explicit":
+        msg = f"Model {requested!r} is not permitted by the room model lock"
+        raise RoomModelPolicyViolation(msg)
+    redirected = redirect_model_for_policy(config, runtime_paths, scope.room_id, policy)
+    if source == "thread" and scope.thread_id is not None:
+        key = (runtime_paths.storage_root, policy.room_id, scope.thread_id, requested)
+        if key not in _stale_thread_models_logged:
+            _stale_thread_models_logged.add(key)
+            logger.warning(
+                "room_model_lock_redirected_thread",
+                thread_id=scope.thread_id,
+                model=requested,
+                redirected=redirected,
+            )
+    return redirected
 
 
 def resolve_inherited_model(
@@ -120,13 +172,22 @@ def resolve_inherited_model(
     model_name, source = _requested_choice(config, runtime_paths, ModelScope(entity=entity, room_id=room_id))
     # A scope without a thread or an explicit choice never names either.
     assert source not in ("explicit", "thread")
+    policy = _room_policy(config, runtime_paths, room_id)
+    if policy is not None and not policy.is_fail_closed and not policy.allows_model(model_name):
+        model_name = redirect_model_for_policy(config, runtime_paths, room_id, policy)
     return model_name, source
 
 
-def _budgeted(config: Config, runtime_paths: RuntimePaths, model_name: str, budget: TurnBudget | None) -> str:
+def _budgeted(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    model_name: str,
+    budget: TurnBudget | None,
+    policy: RoomModelPolicy | None,
+) -> str:
     if budget is None:
         return model_name
-    return budget_model(
+    budgeted = budget_model(
         config,
         runtime_paths,
         budget.monitor,
@@ -134,6 +195,10 @@ def _budgeted(config: Config, runtime_paths: RuntimePaths, model_name: str, budg
         model_name,
         log_fallback=budget.log_fallback,
     )
+    if budgeted != model_name and policy is not None and not policy.allows_model(budgeted):
+        msg = f"Budget fallback model {budgeted!r} is not permitted by the room model lock"
+        raise RoomModelPolicyViolation(msg)
+    return budgeted
 
 
 def resolve_turn_model(
@@ -148,18 +213,20 @@ def resolve_turn_model(
     `room_models` entry, then the entity's authored model; the requester's budget may then swap in its fallback.
     ``budget`` None skips the budget, for a turn that runs a model already budgeted or no requester's turn.
     """
-    requested, overridden = _requested_model(config, runtime_paths, scope)
-    model_name = _budgeted(config, runtime_paths, requested, budget)
+    policy = _turn_policy(config, runtime_paths, scope)
+    chosen, source = _requested_choice(config, runtime_paths, scope)
+    requested = _allowed_choice(config, runtime_paths, scope, chosen, source, policy)
+    model_name = _budgeted(config, runtime_paths, requested, budget, policy)
     context_window = (
         scope.explicit_context_window
-        if scope.explicit_context_window is not None and model_name == requested
+        if scope.explicit_context_window is not None and model_name == chosen
         else config.get_model_context_window(model_name)
     )
     return TurnModel(
         model_name=model_name,
         requested_model_name=requested,
         context_window=context_window,
-        overridden=overridden,
+        overridden=source in ("explicit", "thread", "room"),
     )
 
 
@@ -175,24 +242,23 @@ def resolve_team_turn_models(
     An explicit choice, or a configured team's own thread choice, governs every member, because a configured team's
     access reaches its members. Otherwise the team resolves its own model and each member resolves its own.
     """
-    explicit = scope.explicit
-    if explicit is None and scope.entity in config.teams:
-        explicit = _thread_model(config, runtime_paths, scope)
-    if explicit is not None:
-        team_requested = explicit
-        member_requested = dict.fromkeys(member_names, explicit)
+    policy = _turn_policy(config, runtime_paths, scope)
+
+    def requested(model_scope: ModelScope) -> tuple[str, _ModelSource]:
+        name, source = _requested_choice(config, runtime_paths, model_scope)
+        return _allowed_choice(config, runtime_paths, model_scope, name, source, policy), source
+
+    team_requested, source = requested(scope)
+    if source == "explicit" or (source == "thread" and scope.entity in config.teams):
+        member_requested = dict.fromkeys(member_names, team_requested)
     else:
-        team_requested, _ = _requested_model(config, runtime_paths, scope)
         member_requested = {
-            member: _requested_model(
-                config,
-                runtime_paths,
-                ModelScope(entity=member, room_id=scope.room_id, thread_id=scope.thread_id),
-            )[0]
+            member: requested(ModelScope(entity=member, room_id=scope.room_id, thread_id=scope.thread_id))[0]
             for member in member_names
         }
     budgeted = {
-        name: _budgeted(config, runtime_paths, name, budget) for name in {team_requested, *member_requested.values()}
+        name: _budgeted(config, runtime_paths, name, budget, policy)
+        for name in {team_requested, *member_requested.values()}
     }
     team_model_name = budgeted[team_requested]
     return TeamTurnModelSelection(

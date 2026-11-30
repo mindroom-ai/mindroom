@@ -25,6 +25,7 @@ from mindroom.logging_config import get_logger
 from mindroom.origins import configured_public_url
 from mindroom.providers.names import ROUTE_PROVIDERS, provider_route
 from mindroom.redaction import REDACTED, redact_sensitive_text
+from mindroom.room_model_policy import RoomModelPolicyViolation
 from mindroom.tool_system.runtime_context import current_execution_identity
 
 if TYPE_CHECKING:
@@ -370,6 +371,10 @@ def describe_reply_error(
             resolved_model=resolved_model,
             resolved_provider=resolved_provider,
         )
+    elif isinstance(error, RoomModelPolicyViolation):
+        kind = "runtime_error"
+        title = "Blocked by room model lock"
+        summary = f"Room model lock: {safe_summary}"
     elif isinstance(error, TimeoutError):
         kind = "timeout"
         title = "Request timed out"

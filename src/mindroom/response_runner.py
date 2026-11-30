@@ -131,6 +131,7 @@ from mindroom.response_turn import (
     collect_streamed_response_content,
 )
 from mindroom.room_activity.note import with_room_activity_note
+from mindroom.room_model_policy import RoomModelPolicyViolation, resolve_room_model_policy, room_model_policy_scope
 from mindroom.room_tree.note import with_room_tree
 from mindroom.run_telemetry import TurnTelemetry
 from mindroom.runtime_resolution import resolve_agent_storage
@@ -197,6 +198,7 @@ if TYPE_CHECKING:
     from mindroom.mid_turn import MidTurnGate
     from mindroom.post_response_effects import PostResponseEffectsDeps
     from mindroom.reply_turn.inbox import InboxResponses
+    from mindroom.room_model_policy import RoomModelPolicy
     from mindroom.streaming import StreamInputChunk
     from mindroom.tool_jobs.conversation import ConversationKey
     from mindroom.tool_system.events import ToolTraceEntry
@@ -418,7 +420,12 @@ def _reraise_post_placeholder_error(error: Exception, *, has_placeholder: bool) 
     """Wrap post-placeholder preparation errors so the claimed reply shows and settles them."""
     if not has_placeholder or isinstance(
         error,
-        (ReplyMembershipPendingError, RevisionSnapshotChangedError, _PostLockRequestPreparationError),
+        (
+            ReplyMembershipPendingError,
+            RevisionSnapshotChangedError,
+            RoomModelPolicyViolation,
+            _PostLockRequestPreparationError,
+        ),
     ):
         raise error
     raise _PostLockRequestPreparationError from error
@@ -647,6 +654,7 @@ class ResponseRunner:
             try:
                 # A contact turn reaches its contact room only through sends its message policy approved.
                 with (
+                    room_model_policy_scope(self._room_model_policy(request.room_id)),
                     bot_judgment_observation(
                         self.deps.tool_runtime.hook_context,
                         correlation_id=correlation_id_for_request(request),
@@ -688,6 +696,9 @@ class ResponseRunner:
                 gate.response_identities.remove(identity)
                 self._in_flight_response_count -= 1
 
+    def _room_model_policy(self, room_id: str) -> RoomModelPolicy | None:
+        return resolve_room_model_policy(self.deps.runtime.config, self.deps.runtime_paths, room_id)
+
     async def _run_locked_ending_span(
         self,
         request: ResponseRequest,
@@ -700,11 +711,16 @@ class ResponseRunner:
         """
         target = request.response_envelope.target
         try:
-            return await self._run_owned_or_locked_response(request, locked_operation=locked_operation)
+            with room_model_policy_scope(self._room_model_policy(request.room_id)):
+                return await self._run_owned_or_locked_response(request, locked_operation=locked_operation)
         except BaseException as error:
             handle = current_span()
             await self._exit_unended_span(handle, error, target=target, contact_turn=request.contact is not None)
-            if isinstance(error, _PostLockRequestPreparationError) and handle is not None and handle.exited:
+            if (
+                isinstance(error, (RoomModelPolicyViolation, _PostLockRequestPreparationError))
+                and handle is not None
+                and handle.exited
+            ):
                 return Owned()
             raise
 
@@ -768,8 +784,12 @@ class ResponseRunner:
         if isinstance(error, (ReplyMembershipPendingError, RevisionSnapshotChangedError)):
             await gateway.end_reply_span(handle, release_decision(handle, outcome=rl.SpanOutcome.SUPERSEDED))
             return
-        if isinstance(error, _PostLockRequestPreparationError):
-            cause = error.__cause__ if isinstance(error.__cause__, Exception) else error
+        if isinstance(error, (_PostLockRequestPreparationError, RoomModelPolicyViolation)):
+            cause = (
+                error.__cause__
+                if isinstance(error, _PostLockRequestPreparationError) and isinstance(error.__cause__, Exception)
+                else error
+            )
             if contact_turn:
                 # A contact turn shows nothing in its contact room, not even its failure.
                 self.deps.logger.warning("contact_turn_preparation_failed", error=str(cause), **target.log_context)
@@ -933,7 +953,8 @@ class ResponseRunner:
         target = MessageTarget.resolve(event.room_id, event.thread_id, origin)
         try:
             fold = partial(self._fold_compaction, target, requester, origin, event.event_id)
-            notice = await self.lifecycle_coordinator.run_locked(target, self.deps.runtime, fold)
+            with room_model_policy_scope(self._room_model_policy(event.room_id)):
+                notice = await self.lifecycle_coordinator.run_locked(target, self.deps.runtime, fold)
         except ResponseAdmissionRefusedError:
             raise  # Replacement must replay the pending source.
         except Exception as error:
@@ -1768,7 +1789,12 @@ class ResponseRunner:
                     participation=participation,
                     activate_run=activate_run,
                 )
-            except (ReplyMembershipPendingError, RevisionSnapshotChangedError, ResponseAdmissionRefusedError):
+            except (
+                ReplyMembershipPendingError,
+                RevisionSnapshotChangedError,
+                ResponseAdmissionRefusedError,
+                RoomModelPolicyViolation,
+            ):
                 raise
             except Exception as error:
                 if (

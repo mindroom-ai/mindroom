@@ -29,7 +29,7 @@ from mindroom.history.compaction import (
 )
 from mindroom.history.conversation_text import is_own_thread_message
 from mindroom.history.message_content import has_in_turn_fallback
-from mindroom.history.policy import resolve_history_preparation_inputs
+from mindroom.history.policy import locked_history_settings, resolve_history_preparation_inputs
 from mindroom.history.replay import HistorySummaryBudgetError, scope_visible_runs
 from mindroom.history.request_size import request_sizer
 from mindroom.history.runtime import run_scope_compaction_with_lifecycle
@@ -177,7 +177,7 @@ def mid_turn_compaction_hook(
     """
     resolved = inputs or resolve_history_preparation_inputs(
         config=config,
-        history_settings=history_settings,
+        history_settings=locked_history_settings(config, runtime_paths, history_settings, model_name),
         active_model_name=model_name,
     )
     plan = resolved.execution_plan

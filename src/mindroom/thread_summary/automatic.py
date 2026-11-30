@@ -20,6 +20,7 @@ from mindroom.matrix.thread_forks import (
     thread_fork_reference,
 )
 from mindroom.requester_identity import is_managed_entity_id
+from mindroom.room_model_policy import RoomModelPolicyViolation, resolve_room_model_policy, room_model_policy_scope
 from mindroom.thread_summary import schedule
 from mindroom.thread_summary.generation import (
     GeneratedSummary,
@@ -185,33 +186,46 @@ async def _provisional_title(
     parent_summary: Callable[[], Awaitable[SummaryState | None]],
     config: Config,
     runtime_paths: RuntimePaths,
-    model_name: str,
+    room_id: str,
+    entity_name: str | None,
     room_settings: Callable[[], Awaitable[tuple[str | None, str | None]]],
 ) -> tuple[str, str] | None:
     """Return a new thread's first title and its model: a fork's parent's short title, else its prompt's, if any.
 
     A parent's title is copied without a model or a read of ``room_settings``, the room's title model and rules; a
-    prompt's is written by the room's model, else ``model_name``.
+    prompt's is written by the room's title model, subject to its model lock.
     """
     parent_state = await parent_summary()
     # A parent title over the short-title limits, such as a long pin, is not copied: the fork titles its prompt.
     title = None if parent_state is None else _keepable_title(parent_state.summary, retitle=False)
+    room_model, room_instructions = None, None
     if title is None:
         if prompt_message is None:
             return None
         room_model, room_instructions = await room_settings()
-        model_name = room_model or model_name
-        generated = await generate_summary(
-            [prompt_message],
+    with room_model_policy_scope(resolve_room_model_policy(config, runtime_paths, room_id)):
+        model_name = resolve_thread_summary_model_name(
             config,
             runtime_paths,
-            model_name=model_name,
-            tag_vocabulary=None,
-            room_instructions=room_instructions,
+            room_id,
+            entity_name=entity_name,
+            room_model=room_model,
         )
-        if generated is None:
+        if model_name is None:
             return None
-        title = generated.summary
+        if title is None:
+            assert prompt_message is not None
+            generated = await generate_summary(
+                [prompt_message],
+                config,
+                runtime_paths,
+                model_name=model_name,
+                tag_vocabulary=None,
+                room_instructions=room_instructions,
+            )
+            if generated is None:
+                return None
+            title = generated.summary
     title = _publishable_title(title, history, thread_id)
     return (title, model_name) if title else None
 
@@ -538,7 +552,7 @@ async def _untitled_prompt(
     return prompt_message
 
 
-async def maybe_generate_prompt_summary(  # noqa: PLR0911
+async def maybe_generate_prompt_summary(  # noqa: C901, PLR0911
     client: nio.AsyncClient,
     room_id: str,
     thread_id: str,
@@ -626,7 +640,8 @@ async def maybe_generate_prompt_summary(  # noqa: PLR0911
                 ),
                 config=config,
                 runtime_paths=runtime_paths,
-                model_name=resolve_thread_summary_model_name(config, runtime_paths, room_id, entity_name=entity_name),
+                room_id=room_id,
+                entity_name=entity_name,
                 room_settings=partial(room_title_settings, client, config, runtime_paths, room_id),
             )
             if titled is None:
@@ -659,6 +674,8 @@ async def maybe_generate_prompt_summary(  # noqa: PLR0911
                 model_name,
                 conversation_reader,
             )
+    except RoomModelPolicyViolation:
+        return
     except Exception:
         logger.exception("Prompt thread summary failed", room_id=room_id, thread_id=thread_id)
 
@@ -672,7 +689,7 @@ def _record_generation_failure(room_id: str, thread_id: str, state: SummaryState
         baselines.record(room_id, thread_id, state.message_count)
 
 
-async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
+async def maybe_generate_thread_summary(  # noqa: C901, PLR0911, PLR0912, PLR0915 - linear summary lifecycle
     client: nio.AsyncClient,
     room_id: str,
     thread_id: str,
@@ -769,22 +786,28 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
         current_title = _keepable_title(state.summary, retitle=retitle) if state.last_summary_count > 0 else None
         try:
             room_model, room_instructions = await room_title_settings(client, config, runtime_paths, room_id)
-            model_name = room_model or resolve_thread_summary_model_name(
-                config,
-                runtime_paths,
-                room_id,
-                entity_name=entity_name,
-            )
-            generated = await generate_summary(
-                state.ordinary_messages,
-                config,
-                runtime_paths,
-                model_name=model_name,
-                tag_vocabulary=tag_vocabulary,
-                room_instructions=room_instructions,
-                current_title=current_title,
-                allow_fallback=state.summary is None,
-            )
+            with room_model_policy_scope(resolve_room_model_policy(config, runtime_paths, room_id)):
+                model_name = resolve_thread_summary_model_name(
+                    config,
+                    runtime_paths,
+                    room_id,
+                    entity_name=entity_name,
+                    room_model=room_model,
+                )
+                if model_name is None:
+                    return
+                generated = await generate_summary(
+                    state.ordinary_messages,
+                    config,
+                    runtime_paths,
+                    model_name=model_name,
+                    tag_vocabulary=tag_vocabulary,
+                    room_instructions=room_instructions,
+                    current_title=current_title,
+                    allow_fallback=state.summary is None,
+                )
+        except RoomModelPolicyViolation:
+            return
         except Exception:
             logger.exception("Thread summary generation failed", room_id=room_id, thread_id=thread_id)
             _record_generation_failure(room_id, thread_id, state)

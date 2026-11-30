@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -13,10 +14,37 @@ from mindroom.history.types import (
     ResolvedHistoryExecutionPlan,
     ResolvedHistorySettings,
 )
+from mindroom.room_model_policy import RoomModelPolicy, current_room_model_policy, redirect_model_for_policy
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.config.models import CompactionConfig
+    from mindroom.constants import RuntimePaths
+
+
+def locked_history_settings(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    settings: ResolvedHistorySettings,
+    active_model_name: str,
+    room_id: str | None = None,
+) -> ResolvedHistorySettings:
+    """Keep compaction's primary and safeguard retry within the current room's lock."""
+    policy = current_room_model_policy()
+    if not isinstance(policy, RoomModelPolicy):
+        return settings
+    compaction = settings.compaction_config
+    model, fallback = compaction.model, compaction.fallback_model
+    if not policy.allows_model(model or active_model_name):
+        model = redirect_model_for_policy(config, runtime_paths, room_id or policy.room_id, policy)
+    if fallback is not None and (not policy.allows_model(fallback) or fallback == (model or active_model_name)):
+        fallback = None
+    if model == compaction.model and fallback == compaction.fallback_model:
+        return settings
+    return replace(
+        settings,
+        compaction_config=compaction.model_copy(update={"model": model, "fallback_model": fallback}),
+    )
 
 
 def _compaction_input_budget(

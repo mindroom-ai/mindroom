@@ -35,7 +35,7 @@ from mindroom.constants import (
 from mindroom.dispatch_source import hook_source_from_content
 from mindroom.entity_resolution import current_internal_sender_ids, entity_identity_registry
 from mindroom.history.conversation_text import own_thread_message, thread_context_note
-from mindroom.history.policy import resolve_history_preparation_inputs
+from mindroom.history.policy import locked_history_settings, resolve_history_preparation_inputs
 from mindroom.history.request_messages import TurnMessages, with_media
 from mindroom.history.request_size import RequestFrame, request_sizer
 from mindroom.history.runtime import (
@@ -1041,7 +1041,13 @@ async def prepare_agent_execution_context(
         timezone=entity_timezone(config, agent_name),
         resolved_inputs=resolve_history_preparation_inputs(
             config=config,
-            history_settings=build.history_settings,
+            history_settings=locked_history_settings(
+                config,
+                runtime_paths,
+                build.history_settings,
+                resolved_runtime_model.model_name,
+                ctx.room_id,
+            ),
             active_model_name=resolved_runtime_model.model_name,
             active_context_window=resolved_runtime_model.context_window,
         ),
@@ -1109,7 +1115,13 @@ async def prepare_bound_team_run_context(
         timezone=timezone,
         resolved_inputs=resolve_history_preparation_inputs(
             config=config,
-            history_settings=history_settings,
+            history_settings=locked_history_settings(
+                config,
+                runtime_paths,
+                history_settings,
+                active_model_name,
+                ctx.room_id,
+            ),
             active_model_name=active_model_name,
             active_context_window=active_context_window,
         ),

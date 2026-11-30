@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from functools import partial
 from typing import TYPE_CHECKING
 
-from mindroom.history.policy import describe_compaction_unavailability, resolve_history_preparation_inputs
+from mindroom.history.policy import (
+    describe_compaction_unavailability,
+    locked_history_settings,
+    resolve_history_preparation_inputs,
+)
 from mindroom.history.session_context import create_scope_session_storage, scope_session_database_path
 from mindroom.history.storage import new_scope_session, set_force_compaction
 from mindroom.logging_config import get_logger
+from mindroom.room_model_policy import RoomModelPolicyViolation, resolve_room_model_policy, room_model_policy_scope
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.turn_model import ModelScope, resolve_turn_model
 
@@ -18,7 +24,6 @@ if TYPE_CHECKING:
     from mindroom.history.types import HistoryPreparationInputs, HistoryScope
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.turn_model import TurnBudget
-
 
 logger = get_logger(__name__)
 
@@ -111,16 +116,32 @@ def resolve_manual_compaction_plan(
     """Resolve the model and history policy without touching session storage."""
     # An agent scope's id is its agent; an ad-hoc team has no authored settings of its own.
     entity_name = scope.scope_id if scope.kind == "agent" else config.configured_team_name(scope.scope_id)
-    model = resolve_turn_model(
-        config,
-        runtime_paths,
-        ModelScope(entity=entity_name, room_id=room_id, thread_id=thread_id, explicit=active_model_name),
-        budget,
+    scope_context = (
+        room_model_policy_scope(resolve_room_model_policy(config, runtime_paths, room_id))
+        if room_id is not None
+        else nullcontext()
     )
-    inputs = resolve_history_preparation_inputs(
-        config=config,
-        history_settings=config.resolve_scope(entity_name).history_settings,
-        active_model_name=model.model_name,
-        active_context_window=model.context_window,
-    )
+    with scope_context:
+        try:
+            model = resolve_turn_model(
+                config,
+                runtime_paths,
+                ModelScope(entity=entity_name, room_id=room_id, thread_id=thread_id, explicit=active_model_name),
+                budget,
+            )
+        except RoomModelPolicyViolation as error:
+            return str(error)
+        settings = locked_history_settings(
+            config,
+            runtime_paths,
+            config.resolve_scope(entity_name).history_settings,
+            model.model_name,
+            room_id,
+        )
+        inputs = resolve_history_preparation_inputs(
+            config=config,
+            history_settings=settings,
+            active_model_name=model.model_name,
+            active_context_window=model.context_window,
+        )
     return describe_compaction_unavailability(inputs.execution_plan) or (model.model_name, inputs)

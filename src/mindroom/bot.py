@@ -119,6 +119,7 @@ from .response_lifecycle import ResponseHookService, ResponseLifecycleCoordinato
 from .response_payload_preparation import ResponsePayloadPreparer
 from .response_runner import ResponseRunner
 from .response_shutdown_diagnostics import DeferredStopPhase
+from .room_model_policy import resolve_room_model_policy, room_model_policy_scope
 from .room_settings import THREAD_MODE, observe_room_settings_event, refresh_room_setting, refresh_room_settings
 from .steward_duties import (
     StewardDuties,
@@ -2272,7 +2273,8 @@ class AgentBot:
         mentions, commands, and routing apply to `/me asks the bot to X` as to
         the sentence typed without the `/me`.
         """
-        return await self._turn_ingress.handle_text_event(room, event)
+        with room_model_policy_scope(resolve_room_model_policy(self.config, self.runtime_paths, room.room_id)):
+            return await self._turn_ingress.handle_text_event(room, event)
 
     async def _on_redaction(self, room: nio.MatrixRoom, event: nio.RedactionEvent) -> None:  # noqa: ARG002
         """Run what the redaction's admission left for the bot.
@@ -2329,4 +2331,5 @@ class AgentBot:
         event: MatrixMediaEvent,
     ) -> TurnDispatchOutcome:
         """Delegate one inbound media event to the turn engine."""
-        return await self._turn_ingress.handle_media_event(room, event)
+        with room_model_policy_scope(resolve_room_model_policy(self.config, self.runtime_paths, room.room_id)):
+            return await self._turn_ingress.handle_media_event(room, event)

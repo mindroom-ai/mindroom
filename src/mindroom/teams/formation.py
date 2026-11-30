@@ -7,6 +7,7 @@ access; only the execution-time mode choice for an ad hoc team asks a model.
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Literal
@@ -22,6 +23,13 @@ from mindroom.judgment.evaluator import create_choice_evaluator
 from mindroom.judgment.state import ChoiceQuestion, JudgmentMessage, fit_judgment_request
 from mindroom.logging_config import get_logger
 from mindroom.providers import registry as provider_registry
+from mindroom.room_model_policy import (
+    RoomModelPolicyViolation,
+    active_lock_policy,
+    redirect_model_for_policy,
+    resolve_room_model_policy,
+    room_model_policy_scope,
+)
 from mindroom.teams.spec import TeamMode
 
 if TYPE_CHECKING:
@@ -155,11 +163,31 @@ async def select_ad_hoc_team_mode(
     config: Config,
     runtime_paths: RuntimePaths,
     *,
+    room_id: str | None = None,
     fallback_mode: TeamMode = TeamMode.COLLABORATE,
 ) -> TeamMode:
     """Refine an ad hoc team's mode at execution time, keeping the provisional mode if judgment fails."""
-    settings = router_judgment(config)
-    if settings is not None:
+    scope = (
+        room_model_policy_scope(resolve_room_model_policy(config, runtime_paths, room_id))
+        if room_id is not None
+        else nullcontext()
+    )
+    with scope:
+        return await _select_ad_hoc_team_mode(message, member_names, config, runtime_paths, room_id, fallback_mode)
+
+
+async def _select_ad_hoc_team_mode(
+    message: str,
+    member_names: Sequence[str],
+    config: Config,
+    runtime_paths: RuntimePaths,
+    room_id: str | None,
+    fallback_mode: TeamMode,
+) -> TeamMode:
+    policy = active_lock_policy()
+    if policy is not None and policy.is_fail_closed:
+        return fallback_mode
+    if (settings := router_judgment(config)) is not None:
         question = ChoiceQuestion(
             id="team_mode",
             instructions="Choose how the listed agents should work together on the user's request.",
@@ -189,6 +217,9 @@ async def select_ad_hoc_team_mode(
                 return TeamMode(result.decision.option)
         return fallback_mode
 
+    model_name = config.router.model
+    if policy is not None and not policy.allows_model(model_name):
+        model_name = redirect_model_for_policy(config, runtime_paths, room_id, policy)
     prompt = config.render_prompt(
         "TEAM_MODE_SELECTION_PROMPT_TEMPLATE",
         message=message,
@@ -197,7 +228,7 @@ async def select_ad_hoc_team_mode(
     try:
         result = await asyncio.wait_for(
             complete_prompt(
-                provider_registry.build_model_provider(config, runtime_paths, config.router.model),
+                provider_registry.build_model_provider(config, runtime_paths, model_name),
                 prompt,
                 instructions=["Determine team mode"],
                 schema=_TeamModeDecision,
@@ -205,6 +236,8 @@ async def select_ad_hoc_team_mode(
             timeout=5.0,
         )
         await record_system_usage(result.usage, runtime_paths=runtime_paths, kind="team_mode")
+    except RoomModelPolicyViolation:
+        raise
     except Exception as error:
         logger.warning("team_mode_decision_failed", error_type=type(error).__name__)
         return fallback_mode

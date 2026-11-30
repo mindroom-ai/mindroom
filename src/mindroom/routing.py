@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, Field
@@ -15,6 +16,7 @@ from mindroom.helper_usage import record_system_usage
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage, replace_visible_message
 from mindroom.providers import registry as provider_registry
+from mindroom.room_model_policy import RoomModelPolicyViolation, resolve_room_model_policy, room_model_policy_scope
 from mindroom.routing_judgment import ResponderSelection, judge_responder
 from mindroom.tool_system.events import body_without_tool_markers
 from mindroom.tool_system.plugins import config_plugins
@@ -54,9 +56,42 @@ async def suggest_responder(
     the thread whose model override takes precedence. Returns an accepted selection (``entity_name=None`` means no
     fit), or None if routing fails.
     """
+    scope = (
+        room_model_policy_scope(resolve_room_model_policy(config, runtime_paths, room_id))
+        if room_id is not None
+        else nullcontext()
+    )
+    with scope:
+        return await _suggest_responder(
+            message,
+            available_entity_names,
+            config,
+            runtime_paths,
+            thread_context,
+            room_id=room_id,
+            thread_id=thread_id,
+        )
+
+
+async def _suggest_responder(
+    message: str,
+    available_entity_names: list[str],
+    config: Config,
+    runtime_paths: RuntimePaths,
+    thread_context: Sequence[ResolvedVisibleMessage] | None,
+    *,
+    room_id: str | None,
+    thread_id: str | None,
+) -> ResponderSelection | None:
     try:
         if router_judgment(config) is not None:
-            selection = await judge_responder(message, available_entity_names, config, runtime_paths, thread_context)
+            selection = await judge_responder(
+                message,
+                available_entity_names,
+                config,
+                runtime_paths,
+                thread_context,
+            )
             if selection is not None:
                 return selection
         tools = config_plugins(config, runtime_paths).tools
@@ -111,6 +146,8 @@ async def suggest_responder(
             return None
 
         logger.info("Routing decision", entity=suggestion.entity_name, reason=suggestion.reasoning)
+    except RoomModelPolicyViolation:
+        raise
     except Exception as e:
         logger.exception("Routing failed", error=str(e))
         return None

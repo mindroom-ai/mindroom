@@ -140,13 +140,18 @@ async def _judge(
     )
     if request is None or not request.complete:
         return None, "request_incomplete"
-    evaluate = create_judgment_evaluator(
-        cold_cache_judgment(config, settings, cheap_model),
-        config,
-        runtime_paths,
-        owner=f"{runtime_paths.storage_root}:{agent_name}",
-        question_id=_COLD_CACHE_QUESTION_ID,
-        threshold=settings.threshold,
+    backend = cold_cache_judgment(config, settings, cheap_model)
+    evaluate = (
+        create_judgment_evaluator(
+            backend,
+            config,
+            runtime_paths,
+            owner=f"{runtime_paths.storage_root}:{agent_name}",
+            question_id=_COLD_CACHE_QUESTION_ID,
+            threshold=settings.threshold,
+        )
+        if backend is not None
+        else None
     )
     if evaluate is None:
         return None, "judgment_unavailable"

@@ -27,6 +27,7 @@ from mindroom.llm.provider import (
 from mindroom.logging_config import get_logger
 from mindroom.providers.pipeline.wrapped import commits_attempt
 from mindroom.redaction import redact_sensitive_text
+from mindroom.room_model_policy import RoomModelPolicyViolation, enforce_active_model_allowed
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
 if TYPE_CHECKING:
@@ -151,12 +152,15 @@ async def _sendable(
     request: ModelRequest,
     *,
     primary_structured_output: StructuredOutput,
+    allow_fallback: Callable[[str], bool] | None,
 ) -> tuple[ModelProvider, ModelRequest] | None:
     """Return a fallback's provider and compatible request, or None when it cannot take the request.
 
     A fallback that cannot be built or sized, such as one whose SDK is missing, is skipped like one the request does
     not fit, so the chain goes on and the last provider failure stays the one reported.
     """
+    if allow_fallback is not None and not allow_fallback(member.name):
+        return None
     try:
         provider = await asyncio.to_thread(member.build)
         sent = _fallback_request(request, model_name=member.name)
@@ -172,6 +176,8 @@ async def _sendable(
             to_mode=provider.capabilities.structured_output,
         )
         fits = await asyncio.to_thread(_fits, provider, sent, member.context_window)
+    except RoomModelPolicyViolation:
+        raise
     except Exception as error:
         logger.warning(
             "model_fallback_skipped",
@@ -190,11 +196,9 @@ async def _sendable(
 def _in_turn(
     primary: ChainModel,
     chain: Sequence[ChainModel],
-    *,
-    allow_fallback: Callable[[str], bool] | None,
 ) -> list[ChainModel]:
-    """Return ``primary`` and eligible ``chain`` members in order, those cooling down after the rest."""
-    members = [primary, *(member for member in chain if allow_fallback is None or allow_fallback(member.name))]
+    """Return ``primary`` and ``chain`` members in order, those cooling down after the rest."""
+    members = [primary, *chain]
     now = time.monotonic()
     cooling = [member for member in members if _COOLDOWN_UNTIL.get(member.cooldown_key, 0.0) > now]
     if cooling:
@@ -218,15 +222,22 @@ async def fallback_stream(
     immediately on retryable errors too. Fallback turns are marked so later requests never reuse foreign continuation
     or encrypted replay state.
     """
+    # Cooldown can choose a fallback before the primary provider's request guard runs.
+    enforce_active_model_allowed(model_name, subsystem="model_provider")
     primary = ChainModel(model_name, None, lambda: inner, cooldown_key)
-    members = _in_turn(primary, chain, allow_fallback=allow_fallback)
+    members = _in_turn(primary, chain)
     # A success clears only the cooldown this request saw, not one a concurrent request set since.
     seen = {member.cooldown_key: _COOLDOWN_UNTIL.get(member.cooldown_key) for member in members}
     failure: tuple[str, ProviderError] | None = None
     for member in members:
         is_fallback = member is not primary
         target = (
-            await _sendable(member, request, primary_structured_output=inner.capabilities.structured_output)
+            await _sendable(
+                member,
+                request,
+                primary_structured_output=inner.capabilities.structured_output,
+                allow_fallback=allow_fallback,
+            )
             if is_fallback
             else (inner, _primary_request(request))
         )

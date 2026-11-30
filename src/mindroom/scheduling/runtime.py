@@ -26,6 +26,8 @@ from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix.mentions import parse_mentions_in_text
 from mindroom.message_target import MessageTarget
 from mindroom.requester_identity import equivalent_requester_ids
+from mindroom.room_model_policy import resolve_origin_rooms_policy, room_model_policy_scope
+from mindroom.room_settings import refresh_allowed_models
 from mindroom.room_steward import room_steward
 from mindroom.runtime_shutdown import SYNC_SHUTDOWN_PREPARATION_TIMEOUT_SECONDS
 from mindroom.scheduling import executor as scheduling_executor
@@ -517,18 +519,23 @@ class _TaskRunner:
         occurrence: RecurringOccurrence | None = None,
     ) -> scheduling_executor.ScheduledWorkflowOutcome:
         async with self._operation() as (bot, client):
-            return await scheduling_executor.execute_scheduled_workflow(
-                client,
-                workflow,
-                self.runtime.config_provider(),
-                self.runtime.runtime_paths,
-                bot.conversation_reader,
-                self.runtime.hooks,
-                self.task_id,
-                bot.hook_context.matrix_admin(),
-                occurrence=occurrence,
-                owner_stopped=lambda: bot in self.runtime._fenced,
-            )
+            paths = self.runtime.runtime_paths
+            await refresh_allowed_models(client, paths, self.room_id)
+            config = self.runtime.config_provider()
+            policy = resolve_origin_rooms_policy(config, paths, (self.room_id,))
+            with room_model_policy_scope(policy):
+                return await scheduling_executor.execute_scheduled_workflow(
+                    client,
+                    workflow,
+                    config,
+                    paths,
+                    bot.conversation_reader,
+                    self.runtime.hooks,
+                    self.task_id,
+                    bot.hook_context.matrix_admin(),
+                    occurrence=occurrence,
+                    owner_stopped=lambda: bot in self.runtime._fenced,
+                )
 
     async def _send_failure_notice(self, target: MessageTarget, message: str) -> None:
         async with self._operation() as (bot, client):

@@ -16,6 +16,13 @@ from mindroom.helper_usage import record_system_usage
 from mindroom.llm.provider import RequestOverrides
 from mindroom.logging_config import get_logger
 from mindroom.providers import registry as provider_registry
+from mindroom.room_model_policy import (
+    RoomModelPolicy,
+    current_room_model_policy,
+    intersect_policies,
+    redirect_model_for_policy,
+    resolve_room_model_policy,
+)
 from mindroom.room_settings import ROOM_TEXT_SETTING_MAX_LENGTH, read_room_text_setting
 from mindroom.thread_summary.notices import normalize_thread_summary_text
 from mindroom.thread_tags import AUTOMATIC_THREAD_TAG_EXCLUSIONS, coerce_tag_name
@@ -174,18 +181,29 @@ def resolve_thread_summary_model_name(
     room_id: str | None,
     *,
     entity_name: str | None = None,
-) -> str:
+    room_model: str | None = None,
+) -> str | None:
     """Return the configured model name for automatic thread summaries in one room.
 
     Precedence: room-scoped override (room ID, room key, or full alias) > responding
     entity's name as a ``room_thread_summary_models`` key (covers ad-hoc
     rooms with no managed alias) > ``defaults.thread_summary_model``.
     """
-    if override := resolve_room_scoped_value(config.room_thread_summary_models, room_id, runtime_paths):
-        return override
-    if entity_name and entity_name in config.room_thread_summary_models:
-        return config.room_thread_summary_models[entity_name]
-    return config.defaults.thread_summary_model or "default"
+    name = (
+        room_model
+        or resolve_room_scoped_value(config.room_thread_summary_models, room_id, runtime_paths)
+        or (config.room_thread_summary_models.get(entity_name) if entity_name else None)
+        or config.defaults.thread_summary_model
+        or "default"
+    )
+    current = current_room_model_policy()
+    policy = intersect_policies(
+        current if isinstance(current, RoomModelPolicy) else None,
+        resolve_room_model_policy(config, runtime_paths, room_id) if room_id is not None else None,
+    )
+    if policy is None or policy.allows_model(name):
+        return name
+    return None if policy.is_fail_closed else redirect_model_for_policy(config, runtime_paths, room_id, policy)
 
 
 def _conversation_text(messages: Sequence[ResolvedVisibleMessage]) -> str:

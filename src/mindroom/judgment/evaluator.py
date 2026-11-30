@@ -21,6 +21,7 @@ from mindroom.judgment.observation import JudgmentSummary, current_judgment_obse
 from mindroom.judgment.openai_decisions import OPENAI_DECISIONS
 from mindroom.judgment.typesafe import SYSTEM_ONE
 from mindroom.logging_config import get_logger
+from mindroom.room_model_policy import RoomModelPolicyViolation, active_lock_policy, policy_allows_judgment
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -52,6 +53,8 @@ def create_judgment_evaluator(
     summary_question_id: str | None = None,
 ) -> _JudgmentEvaluator[bool] | None:
     """Bind a boolean backend without starting an inference request."""
+    if not policy_allows_judgment(settings, active_lock_policy()):
+        return None
     if isinstance(settings, LLMJudgmentConfig):
         evaluate = partial(judge_with_llm, settings=settings, config=config, runtime_paths=runtime_paths, owner=owner)
     else:
@@ -78,6 +81,8 @@ def create_choice_evaluator(
     threshold: float,
 ) -> _JudgmentEvaluator[ChoiceDecision] | None:
     """Bind a choice backend without starting an inference request."""
+    if not policy_allows_judgment(settings, active_lock_policy()):
+        return None
     if isinstance(settings, LLMJudgmentConfig):
         evaluate = partial(
             judge_choice_with_llm,
@@ -118,6 +123,8 @@ def create_batch_evaluator(
     threshold: float,
 ) -> BatchEvaluator | None:
     """Bind a probability backend's batched predicates under their own capacity."""
+    if not policy_allows_judgment(settings, active_lock_policy()):
+        return None
     client = _probability_client(settings, runtime_paths, question_id=_BATCH, threshold=threshold, capacity=capacity)
     if client is None:
         return None
@@ -142,6 +149,7 @@ def _probability_client(
     threshold: float,
     capacity: JudgmentCapacity = SHARED_CAPACITY,
 ) -> JudgmentClient | None:
+    _enforce_judgment_allowed(settings)
     credentials_service = None
     if isinstance(settings, OpenAIDecisionsJudgmentConfig):
         credentials_service = settings.credentials_service
@@ -170,6 +178,12 @@ def _probability_client(
         timeout_seconds=settings.timeout_seconds,
         capacity=capacity,
     )
+
+
+def _enforce_judgment_allowed(settings: JudgmentConfig) -> None:
+    if not policy_allows_judgment(settings, active_lock_policy()):
+        msg = f"Judgment backend {settings.provider!r} is not permitted by the room model lock"
+        raise RoomModelPolicyViolation(msg)
 
 
 def _logged_decision(decision: object) -> object:
@@ -265,6 +279,7 @@ def _logged_evaluator[T](
             logger.warning("Judgment observer failed")
 
     async def logged(request: JudgmentRequest) -> JudgmentResult[T]:
+        _enforce_judgment_allowed(settings)
         observer = current_judgment_observer()
         started = perf_counter()
         result: JudgmentResult[T] | None = None

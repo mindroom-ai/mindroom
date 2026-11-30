@@ -53,6 +53,7 @@ from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliver
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES
 from mindroom.matrix.conversation_reads import ConversationReader
+from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
@@ -61,6 +62,7 @@ from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.response_payload_preparation import DispatchPayloadInputs, ResponsePayloadPreparer
 from mindroom.response_runner import ResponseRunner
 from mindroom.response_sources import Owned, ResponseSources
+from mindroom.room_settings import observe_room_settings_event
 from mindroom.teams.formation import TeamIntent, TeamMemberStatus, TeamResolution, TeamResolutionMember
 from mindroom.teams.spec import TeamMode
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch, ResponseAction, TurnPolicy
@@ -729,11 +731,13 @@ class TestAgentBot(AgentBotTestBase):
         mock_execute.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("command", ["!help", "!room_model"])
     async def test_dispatch_text_message_command_bypasses_full_history_hydration(
         self,
         tmp_path: Path,
+        command: str,
     ) -> None:
-        """Commands should short-circuit before full thread-history hydration."""
+        """Commands bypass history and inference, including room model commands in a fail-closed room."""
         agent_user = AgentMatrixUser(
             agent_name=ROUTER_AGENT_NAME,
             user_id="@mindroom_router:localhost",
@@ -747,12 +751,18 @@ class TestAgentBot(AgentBotTestBase):
         bot.client = AsyncMock()
         room = MagicMock(spec=nio.MatrixRoom)
         room.room_id = "!test:localhost"
+        if command == "!room_model":
+            observe_room_settings_event(
+                runtime_paths_for(config),
+                room.room_id,
+                {"type": ROOM_SETTINGS_EVENT_TYPE, "state_key": "allowed_models", "content": {"value": []}},
+            )
         event = MagicMock(spec=nio.RoomMessageText)
         event.event_id = "$command"
         event.sender = "@user:localhost"
-        event.body = "!help"
+        event.body = command
         event.server_timestamp = 1234567890
-        event.source = {"content": {"body": "!help"}}
+        event.source = {"content": {"body": command}}
 
         dispatch = PreparedDispatch(
             requester_user_id="@user:localhost",
@@ -773,7 +783,7 @@ class TestAgentBot(AgentBotTestBase):
                 )
             ),
             correlation_id="corr-command-bypass",
-            envelope=_hook_envelope(body="!help", source_event_id="$command", target=dispatch_target),
+            envelope=_hook_envelope(body=command, source_event_id="$command", target=dispatch_target),
         )
 
         with (
@@ -2271,6 +2281,7 @@ class TestAgentBot(AgentBotTestBase):
             action.form_team.eligible_member_names,
             bot._turn_ingress.deps.runtime.config,
             bot._turn_ingress.deps.runtime_paths,
+            room_id=room.room_id,
             fallback_mode=action.form_team.mode,
         )
         assert mock_generate_team_response.await_count == 1

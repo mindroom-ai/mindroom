@@ -319,6 +319,7 @@ def _selective_router_recovery_runtime(
     # The owner account holds power in the rooms it created, which makes it their steward.
     room.power_levels.users[ids["router"].full_id] = 100
     router_bot.client.rooms[room_id] = room
+    router_bot.client.room_get_state_event.return_value = nio.RoomGetStateEventError("Not found", "M_NOT_FOUND")
     return router_bot, healthy_bot, stuck_bot, room
 
 

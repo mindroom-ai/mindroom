@@ -21,6 +21,12 @@ from mindroom.judgment.evaluator import create_judgment_evaluator
 from mindroom.judgment.state import JudgmentMessage, JudgmentQuestion, build_judgment_request
 from mindroom.matrix.conversation_reads import consecutive_agent_messages
 from mindroom.matrix.guarded_rooms import guarded_room
+from mindroom.room_model_policy import (
+    RoomModelPolicyViolation,
+    active_lock_policy,
+    resolve_room_model_policy,
+    room_model_policy_scope,
+)
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
 
 if TYPE_CHECKING:
@@ -97,8 +103,34 @@ async def check_contact_message(
 
     Only a message that ``adds_message`` to the conversation, unlike an edit or a reaction, counts toward the limit.
     """
+    scope = resolve_room_model_policy(context.current_config, context.runtime_paths, room_id)
+    with room_model_policy_scope(scope):
+        return await _check_contact_message(
+            context,
+            record,
+            side,
+            room_id=room_id,
+            thread_id=thread_id,
+            text=text,
+            adds_message=adds_message,
+        )
+
+
+async def _check_contact_message(  # noqa: PLR0911 - each independent gate names its refusal
+    context: ToolRuntimeContext,
+    record: ContactRecord,
+    side: SideName,
+    *,
+    room_id: str,
+    thread_id: str | None,
+    text: str,
+    adds_message: bool,
+) -> ContactVerdict:
     config = context.current_config
     sender = record.party(side)
+    judge = contacts_judgment(config, sender.id)
+    if judge is None and active_lock_policy() is not None:
+        return ContactVerdict("deny", text, "The room model lock prevents checking this contact message.")
     # Another deployment's agent writes as an agent too, though nothing here runs it.
     other = record.counterparty(side)
     remote_agents = frozenset({other.id}) if other.kind == "remote_agent" else frozenset()
@@ -124,7 +156,6 @@ async def check_contact_message(
         if not final_text.strip():
             return ContactVerdict("deny", text, _HOOK_LEFT_IT_EMPTY)
     contacts = config.agents[sender.id].contacts
-    judge = contacts_judgment(config, sender.id)
     if contacts is not None and judge is not None:
         refusal = await _judge_refusal(
             context,
@@ -252,7 +283,10 @@ async def _judge_refusal(
         if same_scope
         else context.judgment_observation(agent_name=sender.id, target=(room_id, thread_id)),
     ):
-        result = await evaluate(request)
+        try:
+            result = await evaluate(request)
+        except RoomModelPolicyViolation:
+            return "deny", _UNCHECKED
     if result.failure is not None or result.decision is None:
         return "deny", _UNCHECKED
     if result.decision:
