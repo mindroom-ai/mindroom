@@ -58,19 +58,15 @@ def sweep_generated_output(
             continue
         if not stat.S_ISREG(st.st_mode):
             continue
-        if name in active_names:
-            protected_count += 1
-            continue
         mtime = st.st_mtime
-        if mtime < age_cutoff:
+        if name in active_names or mtime >= recent_cutoff:
+            protected_count += 1
+        elif mtime < age_cutoff:
             with suppress(OSError):
                 os.unlink(name, dir_fd=dir_fd)
-        elif mtime >= recent_cutoff:
-            # Protect recently written files from another concurrent scope in the same workspace.
-            protected_count += 1
         else:
             evictable.append((mtime, name))
-    evictable.sort(key=lambda item: item[0], reverse=True)
+    evictable.sort(reverse=True)
     for _, old_name in evictable[max(0, max_files - protected_count) :]:
         with suppress(OSError):
             os.unlink(old_name, dir_fd=dir_fd)

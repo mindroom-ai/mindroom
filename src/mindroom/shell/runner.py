@@ -74,19 +74,25 @@ async def cancel_pending_tasks(*tasks: asyncio.Task[None]) -> None:
             await task
 
 
-def _launch_failure(
+async def _launch_failure(
     argv: list[str],
     env: dict[str, str],
     cwd: str | None,
     exc: Exception,
     capture: ShellOutputCapture | None,
+    spill_policy: ShellSpillPolicy | None,
 ) -> ShellRunResult | None:
     """Return a spawn error of a program that is missing or cannot be executed as Bash reports it, else None."""
     if (failure := classify_launch_failure(argv, env, cwd, exc)) is None:
         return None
     return_code, said = failure
     if capture is None:
-        return ShellRunResult(format_shell_completion("", said, return_code=return_code), return_code=return_code)
+        spill = None
+        if spill_policy is not None:
+            errors = ShellOutputBuffer()
+            errors.append(f"{said}\n")
+            spill = ShellOutputSpill(spill_policy, ShellOutputBuffer(), errors)
+        return await _inline_result(format_shell_completion("", said, return_code=return_code), spill, return_code)
     capture.stderr.append(f"{said}\n")
     capture.stdout.reached_eof = capture.stderr.reached_eof = True
     return _redirected_result(capture, return_code)
@@ -184,7 +190,7 @@ class ActiveCommand:
             try:
                 if isinstance(exc, Exception):
                     exited = (
-                        _launch_failure(argv, env, cwd, exc, capture)
+                        await _launch_failure(argv, env, cwd, exc, capture, spill_policy)
                         if launch_failure_exits and prepared is None
                         else None
                     )
@@ -315,7 +321,7 @@ class ActiveCommand:
             no_output_file=self.output_capture is not None,
         )
         if self.output_capture is None:
-            return await self._inline_result(message, timed_out=True)
+            return await _inline_result(message, self.spill, self.managed.returncode, timed_out=True)
         self.output_capture.incomplete = True
         self.output_capture.interruption = message
         try:
@@ -384,28 +390,24 @@ class ActiveCommand:
             if return_code
             else format_shell_success(self.stdout_buf, self.stderr_buf, self.tail)
         )
-        return await self._inline_result(message, allow_save=not readers_cancelled)
+        return await _inline_result(message, self.spill if not readers_cancelled else None, return_code)
 
-    async def _inline_result(
-        self,
-        message: str,
-        *,
-        timed_out: bool = False,
-        allow_save: bool = True,
-    ) -> ShellRunResult:
-        code = self.managed.returncode
-        saved = (
-            await self.spill.publish(message, return_code=code, timed_out=timed_out)
-            if self.spill and allow_save
-            else None
-        )
-        return ShellRunResult(
-            "" if saved else message,
-            return_code=code,
-            timed_out=timed_out,
-            output_file_handled=saved is not None,
-            saved_output=saved,
-        )
+
+async def _inline_result(
+    message: str,
+    spill: ShellOutputSpill | None,
+    code: int | None,
+    *,
+    timed_out: bool = False,
+) -> ShellRunResult:
+    saved = await spill.publish(message, return_code=code, timed_out=timed_out) if spill else None
+    return ShellRunResult(
+        "" if saved else message,
+        return_code=code,
+        timed_out=timed_out,
+        output_file_handled=saved is not None,
+        saved_output=saved,
+    )
 
 
 async def run_foreground(

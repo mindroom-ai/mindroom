@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import threading
 import time
 from contextvars import copy_context
@@ -1086,7 +1085,7 @@ _NEVER_SAVED = 1_000_000
         (["/etc/passwd"], 126, 32, "Stderr:\n/etc/passwd: Permission denied\n"),
     ],
 )
-async def test_a_cli_call_reads_saved_output_from_its_named_worker(
+async def test_a_cli_call_reads_saved_output_from_its_named_worker(  # noqa: PLR0915 - Capture through worker and CLI.
     runtime_paths: RuntimePaths,
     backend: _FakeBackend,
     tmp_path: Path,
@@ -1178,11 +1177,20 @@ async def test_a_cli_call_reads_saved_output_from_its_named_worker(
     if saved_path is not None:
         saved_to = outcome["mindroom_tool_output"]
         assert saved_to["path"] == saved_path
+        assert saved_to.get("exit_code") == (exit_code or None)
+        assert saved_to["preview_position"] == "tail"
         outcome = saved_to["preview"]
     header, _, body = outcome.partition("\n")
     assert header == "[worker: shard, started]"
-    assert body.startswith(f"Exit code {exit_code}\n") is bool(exit_code)
-    assert printed.strip() in body
+    exit_header = f"Exit code {exit_code}\n"
+    if saved_path is None:
+        assert body.startswith(exit_header) is bool(exit_code)
+        assert printed.strip() in body
+    else:
+        assert len(body.encode()) <= threshold
+        if exit_code and len(exit_header) <= threshold:
+            assert body.startswith(exit_header)
+        assert printed.rstrip().endswith(body.rsplit("\n", 1)[-1].lstrip())
 
 
 @pytest.mark.asyncio
@@ -1584,12 +1592,14 @@ async def test_a_named_launch_failure_saves_to_an_output_path_as_a_failed_comman
     launch_outcome = await call([_MISSING], worker="build", mindroom_output_path="launch.txt")
     assert isinstance(launch_outcome, ToolOutcome)
     assert launch_outcome.is_error
-    launch = json.loads(launch_outcome.content)
+    launch = launch_outcome.saved_output
+    assert launch is not None
     command = ["bash", "-c", f"echo '{said}' >&2; exit 127"]
     failed_outcome = await call(command, worker="build", mindroom_output_path="failed.txt")
     assert isinstance(failed_outcome, ToolOutcome)
     assert failed_outcome.is_error
-    failed = json.loads(failed_outcome.content)
+    failed = failed_outcome.saved_output
+    assert failed is not None
 
     assert launch["mindroom_tool_output"] == {**failed["mindroom_tool_output"], "path": "launch.txt"}
     assert launch["mindroom_tool_output"]["exit_code"] == 127

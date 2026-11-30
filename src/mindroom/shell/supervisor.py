@@ -159,7 +159,10 @@ async def _handle_launch(
         coro = registry.spawn_background(**bg_kwargs)
     else:
         timeout_payload = payload["timeout"]
-        response_timeout = None if timeout_payload is None else float(timeout_payload)  # ty: ignore[invalid-argument-type]
+        if timeout_payload is not None and not isinstance(timeout_payload, (int, float, str)):
+            msg = "run request 'timeout' must be a number or null"
+            raise TypeError(msg)
+        response_timeout = None if timeout_payload is None else float(timeout_payload)
         if max_runtime_seconds is not None:
             response_timeout = (
                 max_runtime_seconds if response_timeout is None else min(response_timeout, max_runtime_seconds)
@@ -525,7 +528,8 @@ def _parse_status_response(line: bytes) -> ProcessStatus:
         isinstance(exit_code, int) and not isinstance(exit_code, bool) if state == "exited" else exit_code is None
     )
     if isinstance(state, str) and state in _VALID_STATUS_STATES and isinstance(message, str) and valid_exit:
-        return ProcessStatus(cast('Literal["running", "exited", "unknown", "error"]', state), exit_code, message)
+        kind = cast('Literal["running", "exited", "unknown", "error"]', state)
+        return ProcessStatus(kind, cast("int | None", exit_code), message)
     return ProcessStatus(
         "error",
         message=_wire_error_message(message, "Error: Invalid shell supervisor response: invalid status fields."),

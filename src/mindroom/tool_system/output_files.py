@@ -528,6 +528,7 @@ def publish_output_stream(
 ) -> dict[str, object]:
     """Atomically publish bytes or stream chunks to an explicit or generated path and return the receipt."""
     auto_save = output_path is None
+    destination: _ValidatedOutputPath | str
     try:
         if output_path is None:
             destination = _auto_output_path(policy, tool_name, output_format)
@@ -606,7 +607,7 @@ def _write_auto_saved_result(
     *,
     policy: ToolOutputFilePolicy,
     tool_name: str,
-) -> object:
+) -> dict[str, object]:
     return publish_output_stream(policy, tool_name, serialized.payload, output_format=serialized.format)
 
 

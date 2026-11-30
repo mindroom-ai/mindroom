@@ -66,13 +66,6 @@ class ShellOutputBuffer:
         """Return whether the buffer has dropped output at either hard limit."""
         return self.bytes_capped or self.lines_capped
 
-    def would_cap(self, text: str) -> bool:
-        """Tell a sink whether appending text would lose data, before the buffer changes."""
-        return bool(text) and (
-            self.byte_count + len(text.encode("utf-8", errors="replace")) > self.max_bytes
-            or self.retained_newlines + text.count("\n") + (not text.endswith("\n")) > self.max_lines
-        )
-
     def append(self, text: str) -> None:
         """Append decoded output text, trimming oldest chunks to stay within byte and line bounds."""
         if not text:
@@ -139,15 +132,12 @@ class ShellOutputBuffer:
         cuts = []
         if len(shown) < printed:
             cuts.append(f"Showing the last {len(shown)} of {printed} {stream + ' ' if stream else ''}lines")
+        advice = "Pass a larger tail, or narrow the command."
         if caps:
             noun = stream or "output"
             cuts.append(f"{noun if cuts else noun.capitalize()} truncated to the last {' and '.join(caps)}")
-        advice = (
-            "Redirect command output to a file for complete results."
-            if caps
-            else "Pass a larger tail, or narrow the command."
-        )
-        return f"[{'; '.join(cuts)}.{f' {advice}' if advice else ''}]", "\n".join(shown)
+            advice = "Redirect command output to a file for complete results."
+        return f"[{'; '.join(cuts)}. {advice}]", "\n".join(shown)
 
     def __len__(self) -> int:
         """Return the number of retained lines currently held in the buffer."""

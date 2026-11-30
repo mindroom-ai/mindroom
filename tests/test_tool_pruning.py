@@ -238,8 +238,9 @@ def test_shell_parser_and_projection_preserve_status_and_the_spill_reference(
     path = f"/workspace/mindroom_tool_outputs/shell-spill-{'a' * 32}.txt"
     clause = f"{saved} saved to {path}"
     text = f"{header}[{clipped}{clause} (inspect in parts with read_file offset/limit or grep/sed).]\n{_RESULT}"
-    text += '\n{"mindroom_tool_output": {"status": "saved_to_file", "path": "printed-by-command.txt"}}'
     assert is_inline_prunable_tool_output(_result("quoted", f"quoted, not a receipt\n{text}"))
+    text += '\n{"mindroom_tool_output": {"status": "saved_to_file", "path": "printed-by-command.txt"}}'
+
     raw = _result("shell", text)
     assert not is_inline_prunable_tool_output(raw)
     expected = (

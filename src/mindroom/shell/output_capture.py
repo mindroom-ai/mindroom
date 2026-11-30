@@ -118,20 +118,10 @@ class ShellOutputCapture:
                 tools_use_workdir=self.destination.tools_use_workdir,
             ),
             SHELL_FUNCTION,
-            partial(self._write, return_code),
+            partial(_write_spill, self.spool, return_code=return_code),
             output_path=self.destination.path,
             metadata=metadata,
         )
-
-    def _write(self, return_code: int | None, target: BinaryIO) -> None:
-        if return_code:
-            target.write(f"Exit code {return_code}".encode())
-            if self.stdout.byte_count:
-                target.write(b"\nOutput:\n")
-        _copy_stream(self.stdout, target)
-        if return_code and self.stderr.byte_count:
-            target.write(b"\n" + _SPILL_STDERR_HEADER)
-            _copy_stream(self.stderr, target)
 
     def close(self) -> None:
         """Release unlinked capture files on completion, cancellation, or eviction."""
@@ -191,11 +181,10 @@ class ShellOutputSpill:
 
     def append(self, text: str, *, is_stderr: bool = False) -> None:
         """Receive a decoded chunk before it is appended to its rolling buffer."""
-        if self._closed:
+        if self._closed or not text:
             return
         if (spool := self._spool) is None:
-            buf = self._stderr_buf if is_stderr else self._stdout_buf
-            if not buf.would_cap(text) and (self._tail is not None or not self._combined_over_limit(text, is_stderr)):
+            if not self._needs_spool(text, is_stderr):
                 return
             try:
                 spool = self._spool = SpoolCapture(
@@ -211,33 +200,34 @@ class ShellOutputSpill:
             self._append_spooled(spool, self._stderr_buf.text(), is_stderr=True)
         self._append_spooled(spool, text, is_stderr=is_stderr)
 
-    def _combined_over_limit(self, text: str, is_stderr: bool) -> bool:
-        stdout, stderr = self._stdout_buf, self._stderr_buf
-        sizes = stdout.byte_count + stderr.byte_count + len(text.encode("utf-8"))
-        # Two streams count separately, plus the stderr label. A newline separating stdout from stderr
-        # costs a byte, but doesn't add another line when stdout already had an open line.
-        if is_stderr or stderr.byte_count:
-            stdout_open = stdout.open_line if is_stderr else not text.endswith("\n")
-            sizes += len(_SPILL_STDERR_HEADER) + stdout_open
-        lines = stdout.retained_newlines + stderr.retained_newlines + text.count("\n") + (not text.endswith("\n"))
-        lines += (stdout.open_line + 1) if is_stderr else (stderr.open_line + bool(stderr.byte_count))
-        return sizes > self._policy.auto_save_threshold_bytes or lines > ShellOutputBuffer.max_lines
+    def _needs_spool(self, text: str, is_stderr: bool) -> bool:
+        buf, other = (self._stderr_buf, self._stdout_buf) if is_stderr else (self._stdout_buf, self._stderr_buf)
+        size = buf.byte_count + len(text.encode())
+        lines = buf.retained_newlines + text.count("\n") + (not text.endswith("\n"))
+        if size > buf.max_bytes or lines > buf.max_lines:
+            return True
+        if self._tail is not None:
+            return False
+        has_stderr = is_stderr or bool(other.byte_count)
+        if has_stderr:
+            size += len(_SPILL_STDERR_HEADER) + (other.open_line if is_stderr else not text.endswith("\n"))
+        return (
+            size + other.byte_count > self._policy.auto_save_threshold_bytes
+            or lines + len(other) + has_stderr > ShellOutputBuffer.max_lines
+        )
 
     def _append_spooled(self, spool: SpoolCapture, text: str, *, is_stderr: bool) -> None:
         if not text or spool.stdout.truncated or spool.stderr.truncated:
             return
         stream, other = (spool.stderr, spool.stdout) if is_stderr else (spool.stdout, spool.stderr)
-        framing = 0
-        if other.byte_count:
-            framing = len(_SPILL_STDERR_HEADER)
-            if is_stderr:
-                framing += self._stdout_buf.open_line
-            elif (
-                not text.endswith("\n")
-                or spool.stdout.byte_count + other.byte_count + framing + len(text.encode()) > self._cap
-            ):
-                # A clipped stdout chunk may lose its final newline.
-                framing += 1
+        framing = len(_SPILL_STDERR_HEADER) if is_stderr or other.byte_count else 0
+        if is_stderr:
+            framing += self._stdout_buf.open_line
+        elif framing and (
+            not text.endswith("\n") or stream.byte_count + other.byte_count + framing + len(text.encode()) > self._cap
+        ):
+            # A clipped stdout chunk may lose its final newline.
+            framing += 1
         stream.append(text, other_bytes=other.byte_count + framing)
 
     def close(self) -> None:
@@ -276,14 +266,13 @@ class ShellOutputSpill:
         limit = min(8192, self._policy.auto_save_threshold_bytes)
         stdout, stderr = (buf.render_parts(tail=self._tail)[1] for buf in (self._stdout_buf, self._stderr_buf))
         # Preserve status and the stderr label even if a long diagnostic consumes the rest of the budget.
-        prefix = status.encode()[:limit].decode("utf-8", errors="ignore")
-        room = limit - len(prefix.encode()) - bool(prefix)
-        if stderr and room > len(_SPILL_STDERR_HEADER):
-            suffix = _SPILL_STDERR_HEADER.decode() + _utf8_tail(stderr, room - len(_SPILL_STDERR_HEADER))
-        else:
-            suffix = ""
-        remaining = room - len(suffix.encode()) - bool(suffix)
-        return "\n".join(part for part in (prefix, _utf8_tail(stdout, remaining), suffix) if part)
+        if len(status) > limit:
+            status = ""  # The receipt still carries the status in metadata.
+        room = limit - len(status) - bool(status)
+        label = _SPILL_STDERR_HEADER.decode() if stderr and room > len(_SPILL_STDERR_HEADER) else ""
+        suffix = label + _utf8_tail(stderr, room - len(label))
+        output = _utf8_tail(stdout, room - len(suffix.encode()) - bool(suffix))
+        return "\n".join(filter(None, (status, output, suffix)))
 
     def _publish(
         self,
@@ -340,12 +329,17 @@ def _copy_stream(stream: SpoolStream, target: BinaryIO) -> None:
 
 
 def _stderr_separator(stdout_ending: bytes, has_stderr: bool) -> bytes:
-    if not stdout_ending or not has_stderr:
+    if not has_stderr:
         return b""
-    return _SPILL_STDERR_HEADER if stdout_ending.endswith(b"\n") else b"\n" + _SPILL_STDERR_HEADER
+    return b"\n" + _SPILL_STDERR_HEADER if stdout_ending and stdout_ending != b"\n" else _SPILL_STDERR_HEADER
 
 
-def _write_spill(spool: SpoolCapture, target: BinaryIO) -> None:
+def _write_spill(spool: SpoolCapture, target: BinaryIO, *, return_code: int | None = None) -> None:
+    if return_code:
+        target.write(f"Exit code {return_code}".encode())
+        if spool.stdout.byte_count:
+            target.write(b"\nOutput:\n")
     _copy_stream(spool.stdout, target)
-    target.write(_stderr_separator(spool.stdout.tail(1), bool(spool.stderr.size)))
-    _copy_stream(spool.stderr, target)
+    if return_code != 0 and spool.stderr.size:
+        target.write(b"\n" + _SPILL_STDERR_HEADER if return_code else _stderr_separator(spool.stdout.tail(1), True))
+        _copy_stream(spool.stderr, target)

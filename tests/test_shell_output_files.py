@@ -512,7 +512,7 @@ def test_worker_subprocess_saves_supervised_capture(tmp_path: Path) -> None:
     config = sandbox_runner._runtime_config_or_empty(runtime_paths)
     workspace = tmp_path / "storage/agents/probe/workspace"
 
-    def execute(function_name: str, kwargs: dict[str, object]) -> str:
+    def execute(function_name: str, kwargs: dict[str, object]) -> object:
         response = sandbox_runner._execute_request_subprocess_sync(
             execute_call(
                 runtime_paths,
@@ -525,7 +525,6 @@ def test_worker_subprocess_saves_supervised_capture(tmp_path: Path) -> None:
             ),
         )
         assert response.ok, response.error
-        assert isinstance(response.result, str)
         return response.result
 
     status = execute(
@@ -536,7 +535,7 @@ def test_worker_subprocess_saves_supervised_capture(tmp_path: Path) -> None:
             "mindroom_output_path": "worker.txt",
         },
     )
-    assert "saved_to_file" in status
+    assert _receipt(status)["path"] == "worker.txt"
     assert (workspace / "worker.txt").read_bytes() == b"0123456789012345678\n" * 125000
 
 
@@ -830,31 +829,6 @@ async def test_failed_shell_auto_save_preserves_is_error_and_saved_output(
     assert (tmp_path / str(receipt["path"])).read_text() == "x" * 200 + "\n"
 
 
-@pytest.mark.parametrize(
-    ("chunks", "max_lines", "max_bytes"),
-    [
-        (["a\nb", "c\n", "", "d"], 2, 32),
-        (["a\nb\n", "\n"], 2, 32),
-        (["é", "🙂", "界"], 4, 6),
-        (["a", "🙂"], 4, 2),
-        (["\ud800", "é", "界"], 4, 3),
-    ],
-)
-def test_would_cap_matches_first_buffer_loss(chunks: list[str], max_lines: int, max_bytes: int) -> None:
-    """Crossing a hard limit is predicted without mutating the buffer; equality is still complete."""
-    buffer = ShellOutputBuffer(max_lines=max_lines, max_bytes=max_bytes)
-    for chunk in chunks[:-1]:
-        assert not buffer.would_cap(chunk)
-        buffer.append(chunk)
-        assert not buffer._capped
-    before = buffer.text()
-    assert buffer.would_cap(chunks[-1])
-    assert not buffer._capped
-    assert buffer.text() == before
-    buffer.append(chunks[-1])
-    assert buffer._capped
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("stdout_cap", "stderr_cap", "exit_code"),
@@ -1044,7 +1018,8 @@ async def test_status_crosses_threshold_without_a_spool(tmp_path: Path, monkeypa
     """Exit status alone can push a small payload over the inline byte budget."""
 
     def unexpected_spool(**_kwargs: object) -> BinaryIO:
-        pytest.fail("An uncapped buffer allocated a tempfile")
+        message = "An uncapped buffer allocated a tempfile"
+        raise AssertionError(message)
 
     monkeypatch.setattr("mindroom.shell.output.tempfile.TemporaryFile", unexpected_spool)
     result = await _run_with_spill(tmp_path, "import sys; print('X' * 500); sys.exit(8)")
