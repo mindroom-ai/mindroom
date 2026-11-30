@@ -644,8 +644,8 @@ class TurnDispatcher:
             return None
         structured = content.get(ROUTE_PROMPT_STRUCTURED_KEY) is True
         record = turn.handled_turn
-        if prompt_file and record.source_event_ids == (turn.event.event_id,):
-            # The physical route carries the whole prompt; its journal preview cannot be replayed as that prompt.
+        if prompt_file and record.source_event_ids == (turn.event.event_id,) and len(turn.facts.routed_event_ids) == 1:
+            # Keep the full prompt only if redacting its one original can scrub all of it.
             record = canonicalize_turn_record(record, source_event_prompts={turn.event.event_id: body})
         return replace(
             turn,
