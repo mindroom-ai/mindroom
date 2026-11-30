@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from math import isfinite
@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.ai_run_metadata import ReplyUsage, prior_usage_by_run, turn_usage
 from mindroom.budgets.pricing import format_cost_usd, model_prices, price_provider_calls, run_cost_summary
-from mindroom.constants import AI_RUN_METADATA_VERSION, LEGACY_COST_ID
+from mindroom.constants import AI_RUN_METADATA_VERSION, CONTINUED_RUNS_METADATA_KEY, LEGACY_COST_ID
 from mindroom.delegation.cost import (
     received_delegation_ids,
     received_subagent_cost_unknown,
@@ -22,7 +22,7 @@ from mindroom.llm.usage import TokenCounts, team_run_usage
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from mindroom.config.main import Config
     from mindroom.llm.runs import AnyRunRecord
@@ -63,7 +63,7 @@ async def prior_approval_provider_calls(record: AnyRunRecord, store: Conversatio
     return await prior_provider_calls(
         lambda: store,
         session_id,
-        tuple(prior_usage_by_run(record.metadata)),
+        record.metadata,
         include_members=isinstance(record, TeamRunRecord),
     )
 
@@ -71,21 +71,25 @@ async def prior_approval_provider_calls(record: AnyRunRecord, store: Conversatio
 async def prior_provider_calls(
     store: Callable[[], ConversationStore],
     session_id: str,
-    run_ids: Sequence[str],
+    metadata: Mapping[str, Any] | None,
     *,
     include_members: bool,
 ) -> tuple[ProviderCall, ...]:
-    """Read only the named attempts of a resumed or replayed turn in its own session."""
-    if not (spent := tuple(run_id for run_id in run_ids if run_id != LEGACY_COST_ID)):
+    """Read a turn's named predecessors once, in dispatch order, within its session."""
+    spent = prior_usage_by_run(metadata).keys() - {LEGACY_COST_ID}
+    if isinstance(continued := (metadata or {}).get(CONTINUED_RUNS_METADATA_KEY), list):
+        spent.update(run_id for run_id in continued if isinstance(run_id, str) and run_id != LEGACY_COST_ID)
+    if not spent:
         return ()
     try:
         # Importing hook context types must not load the session storage backend.
         from mindroom.session_storage.lanes import run_session_storage_operation  # noqa: PLC0415
 
-        return await run_session_storage_operation(
+        calls = await run_session_storage_operation(
             store,
-            lambda opened: opened.run_provider_calls(session_id, spent, include_members=include_members),
+            lambda opened: opened.run_provider_calls(session_id, tuple(spent), include_members=include_members),
         )
+        return tuple(sorted({call.provider_attempt_id: call for call in calls}.values(), key=_dispatch_order))
     except Exception:
         logger.exception("prior_provider_calls_unavailable", session_id=session_id)
         return ()
@@ -119,7 +123,7 @@ def project_run_telemetry(
     calls = {call.provider_attempt_id: call for call in earlier_calls}
     for run in (*members, record):
         calls.update((call.provider_attempt_id, call) for call in run.provider_calls)
-    provider_calls, calls_unknown = price_provider_calls(calls.values(), prices)
+    provider_calls, calls_unknown = price_provider_calls(sorted(calls.values(), key=_dispatch_order), prices)
     workflow_run_id = (record.metadata or {}).get("workflow_run_id")
     return RunTelemetry(
         run_id=record.run_id,
@@ -189,7 +193,6 @@ def _workflow_provider_calls(
 ) -> tuple[tuple[ProviderCall, ...], bool]:
     settled: dict[str, ProviderCall] = {}
     legacy: dict[str, ProviderCall] = {}
-    names: dict[str, str] = {}
     for entry in entries:
         # Entries that recorded completeness used the price table in force at settlement, even for unpriced calls.
         calls = settled if "cost_unknown" in entry else legacy
@@ -197,14 +200,15 @@ def _workflow_provider_calls(
             attempt = call.provider_attempt_id
             if attempt not in calls or call.node_name is not None:
                 calls[attempt] = call
-            if call.node_name is not None:
-                names[attempt] = call.node_name
     fallback, unknown = price_provider_calls(
         (call for key, call in legacy.items() if key not in settled),
         model_prices(config),
     )
-    calls_by_time = sorted((*settled.values(), *fallback), key=lambda call: (call.started_at, call.provider_attempt_id))
-    return tuple(replace(call, node_name=names.get(call.provider_attempt_id)) for call in calls_by_time), unknown
+    return tuple(sorted((*settled.values(), *fallback), key=_dispatch_order)), unknown
+
+
+def _dispatch_order(call: ProviderCall) -> tuple[float, str]:
+    return call.started_at, call.provider_attempt_id
 
 
 def _milliseconds(seconds: float | None) -> float | None:

@@ -18,7 +18,6 @@ from mindroom.ai_run_metadata import (
     ai_run_extra_content_from_metadata,
     build_streaming_ai_run_metadata_content,
     model_payload,
-    prior_usage_by_run,
     streaming_ai_run_content,
     with_prior_usage,
 )
@@ -2177,16 +2176,12 @@ class ResponseRunner:
             turn.runtime.budget_fallback_from,
             routing_metadata=turn.runtime.routing_metadata,
         )
-        metadata = request.matrix_run_metadata or {}
-        if continued := metadata.get(CONTINUED_RUNS_METADATA_KEY):
-            # Earlier empty answers can have only a usage row, while attempts with no usage have only a run ID.
-            spent = tuple(dict.fromkeys((*continued, *prior_usage_by_run(metadata))))
-            telemetry.earlier_calls = await prior_provider_calls(
-                partial(self.deps.state_writer.create_storage, turn.execution_identity, scope=turn.history_scope),
-                request.response_envelope.target.session_id,
-                spent,
-                include_members=turn.response_kind == "team",
-            )
+        telemetry.earlier_calls = await prior_provider_calls(
+            partial(self.deps.state_writer.create_storage, turn.execution_identity, scope=turn.history_scope),
+            request.response_envelope.target.session_id,
+            request.matrix_run_metadata,
+            include_members=turn.response_kind == "team",
+        )
         recorder = TurnRecorder(telemetry=telemetry)
         progress = TurnProgress()
         lifecycle = self.locked.build_lifecycle(request, response_kind=turn.response_kind, telemetry=telemetry)

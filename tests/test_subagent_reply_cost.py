@@ -33,6 +33,8 @@ from mindroom.delegation.recovery import interrupt_child, read_child_run
 from mindroom.delegation.state import DelegationChild
 from mindroom.event_journal import BackgroundApprovalDecision
 from mindroom.history.turn_recorder import TurnRecorder
+from mindroom.llm.messages import Message
+from mindroom.llm.provider import TurnCompleted
 from mindroom.providers.identity import model_identity
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, TurnSinks, collect_streamed_response_content
 from mindroom.run_telemetry import TurnTelemetry
@@ -62,6 +64,7 @@ from tests.delegation_helpers import (
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.identity_helpers import entity_ids
+from tests.providers.golden_support import pipeline_provider
 from tests.team_turn_helpers import collect_team_reply
 from tests.tool_job_helpers import (
     DELEGATING_REQUESTER,
@@ -341,6 +344,27 @@ async def test_partial_child_cost_reaches_the_parent_with_its_known_subtotal(con
     )
     assert received_delegation_ids(parent.metadata) == {mid.delegation_id}
     assert stored_receipts(parent.metadata) == {mid.delegation_id: 2 * _CHILD_USD}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conversation", ["native"], indirect=True)
+async def test_missing_usage_on_a_childs_empty_retry_makes_its_priced_receipt_incomplete(
+    conversation: _Conversation,
+) -> None:
+    """The first dispatch survives only in usage storage, and its missing report follows the retry's known subtotal."""
+    await conversation.open()
+    empty = [TurnCompleted(message=Message(role="assistant"), stop_reason="end")]
+    child = conversation._model("mid", [empty, answer("Retried answer", _CHILD_REQUEST)])
+    conversation.agents.models = {"mid": pipeline_provider(child)}
+    telemetry = TurnTelemetry(conversation.config, "default", None)
+    await conversation.reply(_delegate("delegate", "mid"), answer("Done", _LEADER_REQUEST), telemetry=telemetry)
+
+    assert len(child.requests) == 2
+    [saved] = conversation.saved_children()
+    assert saved.own_cost_unknown
+    assert telemetry.run is not None
+    assert telemetry.run.subagents_cost_usd == Decimal(str(_CHILD_USD))
+    assert telemetry.run.cost_unknown
 
 
 @pytest.mark.asyncio

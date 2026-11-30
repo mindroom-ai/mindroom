@@ -49,7 +49,7 @@ from mindroom.delegation.state import (
     child_execution_identity,
 )
 from mindroom.delegation.steering import format_steering_message
-from mindroom.delegation.storage import freeze_delegation_storage
+from mindroom.delegation.storage import delegation_storage_config, freeze_delegation_storage, open_child_storage
 from mindroom.delegation.workers import child_placement
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.failure_text import failure_text
@@ -60,6 +60,7 @@ from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.requester_identity import is_access_checked_requester_id
+from mindroom.run_telemetry import prior_provider_calls
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_system.progress import cap_report, report_tool_progress, structured_tool_result
@@ -91,6 +92,8 @@ if TYPE_CHECKING:
     from mindroom.event_journal import ApprovalCall
     from mindroom.llm.events import RunEvent
     from mindroom.llm.runs import AnyRunRecord
+    from mindroom.llm.usage import ProviderCall
+    from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workers.models import ScriptResourceProfileName, WorkerSandboxConfig
@@ -326,9 +329,8 @@ async def settle_child_response(
     if response.run_id != child.run_id or response.session_id != child.session_id:
         msg = "Delegation child response does not match its retained run"
         raise ValueError(msg)
-    tokens, own_usd, own_unknown = child_own_usage(response, config)
+    tokens, own_usd = await price_child(child, response, config, runtime_paths)
     _publish(child.delegation_id, lambda feed: feed.usage(tokens, own_usd))
-    price_child(child, response, own_usd, own_unknown)
     content = response.handover_content
     if stopped := reload_stopped_child_result(child, response):
         child.status, child.result = "failed", stopped
@@ -398,20 +400,39 @@ async def finish_child_turn(
     return await finish_child_record(child, config=config, runtime_paths=runtime_paths)
 
 
-def price_child(child: DelegationChild, response: RunRecord, own_usd: float | None, own_unknown: bool) -> None:
-    """Set what the child's turn cost so far: ``own_usd`` (``child_own_usage``) plus what its subagents cost.
+async def price_child(
+    child: DelegationChild,
+    response: RunRecord,
+    config: Config,
+    paths: RuntimePaths,
+) -> tuple[tuple[int, int] | None, float | None]:
+    """Set the turn's cost from its attempts and received subagents, returning its own usage for the activity feed."""
 
-    That is the larger of what the handle kept and what run ``response``'s row stores: a crash leaves either behind.
-    """
+    def storage() -> ConversationStore:
+        return open_child_storage(
+            delegation_storage_config(config, child.storage_bindings),
+            paths,
+            child_execution_identity(child),
+        )
+
+    earlier_calls = await prior_provider_calls(storage, child.session_id, response.metadata, include_members=False)
+    tokens, own_usd, own_unknown = child_own_usage(response, config, earlier_calls=earlier_calls)
+    # Keep the larger receipt subtotal: a crash can leave either the snapshot or the run row behind.
     costs = (child.subagents_cost_usd, SubagentCost(stored_receipts(response.metadata)).usd)
     child.subagents_cost_usd = max((usd for usd in costs if usd is not None), default=None)
     known = [usd for usd in (own_usd, child.subagents_cost_usd) if usd is not None]
     child.cost_usd = sum(known) if known else None
     child.own_cost_unknown = own_unknown
     child.subagents_cost_unknown |= bool(received_delegation_ids(response.metadata))
+    return tokens, own_usd
 
 
-def child_own_usage(record: RunRecord, config: Config) -> tuple[tuple[int, int] | None, float | None, bool]:
+def child_own_usage(
+    record: RunRecord,
+    config: Config,
+    *,
+    earlier_calls: Sequence[ProviderCall] = (),
+) -> tuple[tuple[int, int] | None, float | None, bool]:
     """Return the input and output tokens the turn of ``record``'s run has used, its earlier runs included, and their cost.
 
     The input tokens are whole prompts, cached tokens included, so runs on providers that count their cache
@@ -422,9 +443,9 @@ def child_own_usage(record: RunRecord, config: Config) -> tuple[tuple[int, int] 
     provider, model_id = record.model_provider, record.model
     prices = model_prices(config)
     cost, unknown = run_cost_summary(usage, model_provider=provider, model_id=model_id, prices=prices)
-    _, calls_unknown = price_provider_calls(record.provider_calls, prices)
+    calls, calls_unknown = price_provider_calls((*earlier_calls, *record.provider_calls), prices)
     unknown |= calls_unknown
-    if cost is None and record.provider_calls and not unknown:
+    if cost is None and calls and not unknown:
         cost = 0.0
     if usage is None:
         return None, cost, unknown

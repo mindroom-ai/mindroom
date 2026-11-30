@@ -19,7 +19,7 @@ from mindroom.approval.resume import ResumeDecisions, ResumeRunner, approval_dec
 from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.approval.tool_owners import required_approval_tool_names, validate_approval_tool_owners
 from mindroom.delegation.audit import record_undelivered_child_steering
-from mindroom.delegation.background import child_snapshot, delegation_job, delegation_outcome
+from mindroom.delegation.background import DELEGATION_VETOED_KEY, child_snapshot, delegation_job, delegation_outcome
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, subagent_cost_metadata
 from mindroom.delegation.hooks import after_delegation, before_delegation
 from mindroom.delegation.job_approvals import request_child_approvals
@@ -911,6 +911,8 @@ def delegation_call_job(
             runtime_paths=runtime_paths,
         )
         if hook_state.blocked_result is not None:
+            # A fresh turn ran nothing; a vetoed resume still owns its paused run's spend.
+            job.adapter[DELEGATION_VETOED_KEY] = resumed is None
             await after_delegation(hook_state, config=config, runtime_paths=runtime_paths, result=None)
             return delegation_outcome("failed", hook_state.blocked_result)
         try:

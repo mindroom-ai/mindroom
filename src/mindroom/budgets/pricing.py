@@ -108,14 +108,15 @@ def price_provider_calls(
     calls: Iterable[ProviderCall],
     prices: Mapping[tuple[str, str], PricedModel],
 ) -> tuple[tuple[ProviderCall, ...], bool]:
-    """Fill absent attempt prices and report whether any billable counters remain unpriced."""
+    """Fill absent attempt prices and report whether any spend is unknown or only partially reported."""
     priced_calls = []
     unknown = False
     for call in calls:
         tokens = call.tokens
-        if call.cost_usd is None and tokens is None:
+        unknown |= call.outcome == "interrupted"
+        if tokens is None:
             unknown |= call.outcome == "completed" or call.time_to_first_token_ms is not None
-        elif call.cost_usd is None and tokens is not None and (counts := _priced_counts(tokens)) != TokenCounts():
+        elif call.cost_usd is None and (counts := _priced_counts(tokens)) != TokenCounts():
             model_id = call.model_id
             priced = prices.get((current_provider_name(call.provider), model_id)) if model_id is not None else None
             amount = cost_usd(counts, priced) if priced is not None else None

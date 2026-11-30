@@ -30,7 +30,7 @@ from mindroom.hooks import (
     hook,
 )
 from mindroom.llm.errors import AuthenticationFailed
-from mindroom.llm.provider import ModelIdentity
+from mindroom.llm.provider import ModelIdentity, UsageReported
 from mindroom.providers.identity import model_identity
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
@@ -202,12 +202,18 @@ async def test_team_terminal_run_includes_its_members_provider_calls(
 
 
 @pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize("provisional", [False, True], ids=["no-report", "provisional-report"])
 async def test_cancelled_hook_observes_the_interrupted_provider_attempt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    provisional: bool,
 ) -> None:
     """Cancellation publishes the interrupted run even without terminal Matrix run metadata."""
     running = asyncio.Event()
+    interrupted_steps = _streams_then_blocks("Partial.", running)
+    provisional_usage = usage(8, 0)
+    if provisional:
+        interrupted_steps.insert(0, UsageReported(provisional_usage))
     turn = await _turn(
         tmp_path,
         monkeypatch,
@@ -216,7 +222,7 @@ async def test_cancelled_hook_observes_the_interrupted_provider_attempt(
         scripts={
             "default": [
                 calls(tool_call("echo", "first", text="Hi"), metrics=usage(10, 2)),
-                _streams_then_blocks("Partial.", running),
+                interrupted_steps,
             ],
         },
     )
@@ -238,9 +244,11 @@ async def test_cancelled_hook_observes_the_interrupted_provider_attempt(
     assert run is terminal
     first, interrupted = run.provider_calls
     assert first.cost_usd == 0.000014
-    assert (interrupted.outcome, interrupted.tokens) == ("interrupted", None)
+    assert interrupted.outcome == "interrupted"
+    assert interrupted.tokens == (provisional_usage.tokens if provisional else None)
+    assert interrupted.cost_usd == (0.000008 if provisional else None)
     assert interrupted.time_to_first_token_ms is not None
-    assert run.cost_usd == Decimal("0.000014")
+    assert run.cost_usd == Decimal("0.000022" if provisional else "0.000014")
     assert run.cost_unknown
 
 

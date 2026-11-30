@@ -39,7 +39,7 @@ def test_a_run_with_partly_priced_metrics_keeps_its_known_cost(detailed: bool) -
         ("completed", None, TokenCounts(reasoning_tokens=3), False),
         ("completed", 0.0, TokenCounts(), False),
         ("failed", None, None, False),
-        ("interrupted", None, None, False),
+        ("interrupted", None, None, True),
         ("interrupted", 0.0, None, True),
         ("completed", None, None, True),
     ],

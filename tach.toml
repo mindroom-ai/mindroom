@@ -3789,6 +3789,7 @@ expose = [
     "node_waits",
     "schema_failure",
     "settle_agent",
+    "unreadable_turn_usage",
     "wait_for_agent",
     "works",
 ]
@@ -12303,7 +12304,7 @@ depends_on = ["mindroom.redaction", "mindroom.tool_system.worker_routing"]
 
 [[modules]]
 path = "mindroom.delegation.storage"
-depends_on = ["mindroom.config.agent"]
+depends_on = ["mindroom.config.agent", "mindroom.history.session_context", "mindroom.history.types"]
 visibility = [
     "mindroom.custom_tools.delegate",
     "mindroom.delegation.execution",
@@ -12374,6 +12375,7 @@ visibility = [
     "mindroom.history.manual",
     "mindroom.teams",
     "mindroom.delegation.recovery",
+    "mindroom.delegation.storage",
     "mindroom.response_turn",
     "mindroom.turn_store",
 ]
@@ -12745,6 +12747,7 @@ depends_on = ["mindroom.constants"]
 [[modules]]
 path = "mindroom.delegation.lifecycle"
 depends_on = [
+    "mindroom.run_telemetry",
     "mindroom.delegation.steering",
     "mindroom.delegation.parent_updates",
     "mindroom.agent_cli.session",

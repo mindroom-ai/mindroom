@@ -246,7 +246,7 @@ async def _continued_cost(
     cost.received.update(received.received)
     if own_usd is not None:
         cost.add({child.delegation_id: own_usd})
-    if own_unknown:
+    if own_unknown or child.own_cost_unknown:
         cost.received.add(child.delegation_id)
     cost.unknown |= bool(cost.received)
     return cost

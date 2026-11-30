@@ -15,7 +15,7 @@ from mindroom.ai import run_delegated_child_response
 from mindroom.ai_run_metadata import merge_usage, prior_usage_by_run, turn_usage
 from mindroom.budgets.pricing import model_prices, price_provider_calls, run_cost_summary
 from mindroom.constants import LEGACY_COST_ID
-from mindroom.delegation.background import delegation_child
+from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
 from mindroom.delegation.cost import SubagentCost, received_delegation_ids, stored_direct_runs, stored_receipts
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.lifecycle import (
@@ -543,7 +543,7 @@ async def await_child(  # noqa: C901
         if may_have_written(None if node.handle.dispatched else False):
             return (
                 ("indeterminate", "The agent's job record is no longer retained."),
-                _unreadable_turn_usage(node),
+                unreadable_turn_usage(node),
                 None,
             )
         return ("interrupted", _INTERRUPTED), [], None
@@ -563,7 +563,7 @@ async def await_child(  # noqa: C901
         except JobAccessError as exc:
             # A read that is denied says nothing of what the turn did, so its call is not one to run again: the
             # runtime holds the job, which may have started before its handle got the mark that it was handed over.
-            return ("indeterminate", str(exc)), _unreadable_turn_usage(node), None
+            return ("indeterminate", str(exc)), unreadable_turn_usage(node), None
         job, claim = waited.job, waited.claim
         if left is not None and not waiting:
             left -= loop.time() - since
@@ -596,7 +596,7 @@ async def await_child(  # noqa: C901
     return outcome, usage, claim
 
 
-def _unreadable_turn_usage(node: WorkflowNode) -> _TurnUsage:
+def unreadable_turn_usage(node: WorkflowNode) -> _TurnUsage:
     """Keep an idempotent ledger entry for dispatched work whose outcome cannot be read."""
     return [(int(node.links.get("turn", 1)), node.attempt, {"cost_usd": None, "cost_unknown": True})]
 
@@ -617,8 +617,12 @@ async def _job_outcome(
     child = turns[-1]
     continued, turn_num = len(turns) > 1, int(node.links.get("turn", 1))
     tool_evidence: ChildToolEvidence = {}
+    vetoed = job.adapter.get(DELEGATION_VETOED_KEY) is True
     *cut_short, record = [
-        await read_child_run(turn, runtime.config, runtime.paths, tool_evidence=tool_evidence) for turn in turns
+        None
+        if turn is child and vetoed
+        else await read_child_run(turn, runtime.config, runtime.paths, tool_evidence=tool_evidence)
+        for turn in turns
     ]
     text = (
         job.result
@@ -634,7 +638,9 @@ async def _job_outcome(
         attempt = (reading.attempt if is_final else reading.attempt - 1) if continued else node.attempt
         key: int | str = turn_num if is_final else f"{_EARLIER_TURN}{turn.run_id}"
         if rec is None:
-            usage.append((key, attempt, {"cost_usd": None, "cost_unknown": True}))
+            if not (is_final and vetoed):
+                # Only the final run is the one the retained child snapshot actually describes.
+                usage.append((key, attempt, {"cost_usd": child.cost_usd if is_final else None, "cost_unknown": True}))
             continue
         prior = prior_usage_by_run(rec.metadata)
         used = turn_usage(tuple(prior.values()), rec.metrics)
@@ -959,7 +965,7 @@ async def _settle_turn(
     except Exception as exc:
         logger.exception("workflow_agent_outcome_unreadable", run_id=node.run_id, key=node.key)
         # What the turn did is unknown, so its call is not one to run again without being asked to.
-        (kind, text), usage, claim = ("indeterminate", str(exc)), _unreadable_turn_usage(node), None
+        (kind, text), usage, claim = ("indeterminate", str(exc)), unreadable_turn_usage(node), None
     # A further turn keeps whether an earlier one made a potentially mutating call.
     turn = int(node.links.get("turn", 1))
     made = bool(node.links.get("made")) or any(used.get("mutating_tool_calls") for _, _, used in usage)

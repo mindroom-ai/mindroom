@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from mindroom.delegation.state import DelegationTerminalStatus
 
 ACKNOWLEDGED_BY = "acknowledged_by_run"
+DELEGATION_VETOED_KEY = "delegation_vetoed"
 
 
 def child_snapshot(child: DelegationChild) -> dict[str, Any]:

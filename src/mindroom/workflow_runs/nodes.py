@@ -46,6 +46,7 @@ from mindroom.workflow_runs.agent_nodes import (
     node_waits,
     schema_failure,
     settle_agent,
+    unreadable_turn_usage,
     wait_for_agent,
     works,
 )
@@ -1180,7 +1181,19 @@ async def reconcile(  # noqa: C901
         # anything. A handle without the mark that its job was handed over proves nothing either, since the job
         # starts before that mark is saved.
         state, _, error = indeterminate(node)
-        await engine.settle_node(node, epoch, state=state, error=error)
+        [(key, attempt, usage)] = unreadable_turn_usage(node)
+        with suppress(SupersededAttemptError):
+            await asyncio.to_thread(
+                engine.store.add_usage,
+                node.run_id,
+                node.key,
+                node.generation,
+                key,
+                attempt,
+                usage,
+                epoch=epoch,
+            )
+            await engine.settle_node(node, epoch, state=state, error=error)
     return False
 
 

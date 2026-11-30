@@ -1216,20 +1216,34 @@ async def test_billed_empty_response_retried_before_restart_is_counted_exactly_o
     await _admit_user_message(bot, source_event_id=source)
     request = _user_request(source_event_id=source)
 
+    seen = []
+
+    @hook(EVENT_TURN_ENDED)
+    async def ended(ctx: TurnLifecycleContext) -> None:
+        seen.append(ctx.run)
+
+    _publish_hooks(bot, [ended])
     # Attempt 1: empty answer ($1.20, no run row) -> retry charges $0.50 ($1.20) + stalls ($1.20) -> restart #1.
     first = (answer("", metrics=_REQ_USAGE), _charge("c1", 0.5), _stall("s1"))
-    await _run_turn(monkeypatch, bot, runner.generate_response(request), *first, cut_short=True)
+    await _run_turn(monkeypatch, bot, runner.generate_response(request), *first, cut_short=True, track_calls=True)
     await _simulate_restart(bot, "gen-2")
 
     if restarts == 2:
         # Attempt 2: charges $0.10 ($1.20) + stalls ($1.20) -> restart #2.
         attempt = runner.generate_response(request)
-        await _run_turn(monkeypatch, bot, attempt, _charge("c2", 0.1), _stall("s2"), cut_short=True)
+        await _run_turn(monkeypatch, bot, attempt, _charge("c2", 0.1), _stall("s2"), cut_short=True, track_calls=True)
         await _simulate_restart(bot, "gen-3")
 
     # Final replay: charges $0.25 ($1.20) + answers ($1.20).
     final = (_charge("cf", 0.25), answer("Done.", metrics=_REQ_USAGE))
-    await _run_turn(monkeypatch, bot, runner.generate_response(request), *final)
+    await _run_turn(monkeypatch, bot, runner.generate_response(request), *final, track_calls=True)
+    report = seen[-1]
+    assert report is not None
+    stored = _stored_runs(runner, request.response_envelope.target.session_id)
+    [empty_call, *other_calls] = report.provider_calls
+    stored_ids = [run.run_id for run in stored]
+    assert empty_call.run_id not in stored_ids  # This dispatch was stored only in the usage ledger.
+    assert [call.run_id for call in other_calls] == [run_id for run_id in stored_ids for _ in range(2)]
 
     _, ai_run = _final_ai_run_metadata(bot)
     if restarts == 1:
