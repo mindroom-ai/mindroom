@@ -238,6 +238,10 @@ async def _continued_cost(
     cost = SubagentCost(dict(job.adapter.get(_RECEIPTS_KEY) or {}))
     cost.add_stored(job.adapter)
     if run is None:
+        # A reserved turn cut short by restart may have dispatched work before its first checkpoint.
+        if interrupted_by_restart(child) or child.own_cost_unknown:
+            cost.received.add(child.delegation_id)
+            cost.unknown = True
         return cost
     _, own_usd, own_unknown = child_own_usage(run, config)
     ran = {**dict.fromkeys(prior_usage_by_run(run.metadata)), run.run_id: run.metadata}

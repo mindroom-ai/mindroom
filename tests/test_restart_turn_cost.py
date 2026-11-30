@@ -1370,8 +1370,13 @@ async def test_a_continuation_cut_short_before_its_first_checkpoint_hands_on_wha
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A continuation killed during its first request stored no run, and the next one starts from what it started from."""
+    """An uncheckpointed request leaves spend unknown without losing the earlier subtotal."""
     restarts = []
+    seen = []
+
+    @hook(EVENT_TURN_ENDED)
+    async def ended(ctx: TurnLifecycleContext) -> None:
+        seen.append(ctx.run)
 
     async def never_answers() -> None:
         CostProbeTools.stalled.set()
@@ -1385,6 +1390,7 @@ async def test_a_continuation_cut_short_before_its_first_checkpoint_hands_on_wha
             runs = quote_identifier(store.names.log_runs)
             with store.transaction(write=True) as connection:
                 connection.execute(f"DELETE FROM {runs} WHERE seq = (SELECT MAX(seq) FROM {runs})")  # noqa: S608
+            _publish_hooks(bot, [ended])
 
     bot, done, ai_run = await _run_subagent_job_with_restarts(
         tmp_path,
@@ -1408,6 +1414,11 @@ async def test_a_continuation_cut_short_before_its_first_checkpoint_hands_on_wha
     # The first turn's two requests ($2.40) and its receipt ($0.50), and the last continuation's request ($1.20).
     assert child.cost_usd == pytest.approx(4.1)
     assert ai_run["cost"] == {"usd": "2.4", "subagents_usd": "4.1"}
+    [report] = seen
+    assert report is not None
+    assert report.subagents_cost_usd is not None
+    assert float(report.subagents_cost_usd) == pytest.approx(4.1)
+    assert report.cost_unknown
 
 
 @pytest.mark.asyncio
