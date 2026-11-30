@@ -60,6 +60,7 @@ from mindroom.matrix.client_room_admin import (
 )
 from mindroom.matrix.message_builder import build_message_content
 from mindroom.requester_identity import resolve_human_requester_alias
+from mindroom.room_model_policy import active_lock_policy
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
@@ -264,6 +265,13 @@ def _owned(book: ContactBook, contact_id: str, owner: str) -> tuple[ContactRecor
     raise ValueError(msg)
 
 
+def _require_shareable_contact_text(text: str | None) -> None:
+    """Refuse text from a locked room that would become input to another room."""
+    if text and text.strip() and active_lock_policy() is not None:
+        msg = "The room model lock prevents sharing contact requests or rules from this room."
+        raise ValueError(msg)
+
+
 def _change_side(side: ContactSide, rules: str | None, tools: list[str] | None) -> None:
     """Set the rules and checked tools given; a field left None stays, and blank rules clear."""
     if rules is not None:
@@ -355,6 +363,7 @@ async def request_contact(
     ``contacts_write(action="update", ...)`` changes them.
     """
     actor = tool_actor(context, agent_name)
+    _require_shareable_contact_text(reason)
     config, paths = actor.config, actor.runtime_paths
     own = ContactParty(kind="agent", id=agent_name, owner=actor.owner)
     target_party = remote_target(config, paths, agent_name, target) or resolve_target(config, paths, target)
@@ -809,6 +818,7 @@ async def accept_contact(
     pending, to be replaced by the next room; the room it replaces stays a removed contact's, because an agent whose
     leave failed may still be in it.
     """
+    _require_shareable_contact_text(rules)
     config, paths = actor.config, actor.runtime_paths
     record, personal = await _pending_request(actor, contact_id, "accept")
     target = record.target
@@ -1050,6 +1060,7 @@ async def update_contact(
 
     The side's agent must still have contacts, since it may be another agent than the one whose tools ask.
     """
+    _require_shareable_contact_text(rules)
     if rules is None and tools is None:
         msg = "Nothing to change: give rules, tools, or both"
         raise ValueError(msg)

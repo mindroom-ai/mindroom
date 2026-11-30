@@ -119,7 +119,7 @@ from .response_lifecycle import ResponseHookService, ResponseLifecycleCoordinato
 from .response_payload_preparation import ResponsePayloadPreparer
 from .response_runner import ResponseRunner
 from .response_shutdown_diagnostics import DeferredStopPhase
-from .room_model_policy import resolve_room_model_policy, room_model_policy_scope
+from .room_model_policy import refresh_joined_room_model_lock, resolve_room_model_policy, room_model_policy_scope
 from .room_settings import (
     ALLOWED_MODELS,
     THREAD_MODE,
@@ -1325,6 +1325,9 @@ class AgentBot:
             await refresh_room_settings(self.client, self.runtime_paths, room_id, put_state=put_state)
 
     async def _reread_room_setting(self, client: nio.AsyncClient, room_id: str, setting: RoomSetting[Any]) -> None:
+        if setting is ALLOWED_MODELS:
+            await refresh_joined_room_model_lock(self.runtime_paths, room_id, client, force=True)
+            return
         if setting is THREAD_MODE:
             # Every bot tells the room's steward, whose sync may not show the event. The steward's republish reads
             # the setting. One that returns before that read, in a room without a joined responder or whose steward

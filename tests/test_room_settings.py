@@ -29,7 +29,6 @@ from mindroom.room_settings import (
     allowed_models_state_recent,
     observe_room_settings_event,
     on_thread_mode_change,
-    refresh_allowed_models,
     refresh_room_setting,
     refresh_room_settings,
     resolve_room_setting,
@@ -37,7 +36,7 @@ from mindroom.room_settings import (
     write_room_setting,
 )
 from tests.conftest import test_runtime_paths
-from tests.room_settings_helpers import RoomStateHomeserver
+from tests.room_settings_helpers import RoomStateHomeserver, read_model_lock
 
 if TYPE_CHECKING:
     from aioresponses import aioresponses
@@ -461,13 +460,13 @@ async def test_a_failed_lock_read_makes_a_recent_unlock_unusable_for_shared_read
     """The room can keep its recent settings for a turn, but shared readers cannot use a failed unlock check."""
     runtime_paths = test_runtime_paths(tmp_path)
     client = RoomStateHomeserver().client()
-    unlocked = await refresh_allowed_models(client, runtime_paths, ROOM_ID)
+    unlocked = await read_model_lock(client, runtime_paths, ROOM_ID)
     assert allowed_models_state_recent(runtime_paths, ROOM_ID)
     assert unlocked.values is None
     assert not unlocked.read_failed_unverified
 
     client.room_get_state_event.side_effect = TimeoutError
-    assert await refresh_allowed_models(client, runtime_paths, ROOM_ID, force=True) == unlocked
+    assert await read_model_lock(client, runtime_paths, ROOM_ID, force=True) == unlocked
     assert not allowed_models_state_recent(runtime_paths, ROOM_ID)
 
 

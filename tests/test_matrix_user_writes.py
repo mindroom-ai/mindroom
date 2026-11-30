@@ -37,6 +37,7 @@ from tests.delegation_helpers import approval_calls_for, approval_executor
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.matrix_user_helpers import (
     AGENT,
+    JOINED_ROOMS_PATH,
     OWNER,
     ROOM,
     ROOM_NEEDED,
@@ -628,6 +629,7 @@ async def test_a_file_downloaded_in_a_run_is_sent_once_the_owner_approves(
     }
     homeserver.answers.update(
         {
+            JOINED_ROOMS_PATH: {"joined_rooms": [ROOM, files]},
             f"{CLIENT}/rooms/{files}/event/$file": room_event("$file", "m.room.message", content),
             "/_matrix/client/v1/media/download/example.com/abc": Answer(b"Remember the milk"),
             UPLOAD_PATH: {"content_uri": "mxc://example.com/copy"},

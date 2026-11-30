@@ -40,11 +40,20 @@ from mindroom.judgment.answers import JudgmentResult
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
-from mindroom.reactive_triggers.models import RoomCursor, TriggerEvent
+from mindroom.reactive_triggers.models import (
+    ExternalEventSourceSpec,
+    GitHubPRSourceSpec,
+    ReactiveTriggerRecord,
+    RoomCursor,
+    TriageSpec,
+    TriggerEvent,
+    TriggerTargetSpec,
+)
 from mindroom.reactive_triggers.service import ReactiveTriggerService
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.reactive_triggers.triage import TriageOutcome
 from mindroom.requester_identity import runtime_matrix_domain
+from mindroom.room_model_policy import RoomModelPolicy, room_model_policy_scope
 from mindroom.room_settings import ALLOWED_MODELS
 from mindroom.thread_tags import ThreadTagRecord, ThreadTagsError, ThreadTagsState
 from mindroom.tool_system.catalog import builtin_tool_registry, get_tool_by_name
@@ -1904,6 +1913,107 @@ async def test_history_checks_watched_room_model_lock_for_owner_and_admin(tmp_pa
             _assert_redacted(history["firings"][0], "$private", "confidential update")
         else:
             assert history["firings"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source",
+    [
+        ExternalEventSourceSpec(source_id="deployments", kind="deploy.completed"),
+        GitHubPRSourceSpec(repo="example/repo", number=42),
+    ],
+    ids=["external-event", "github-pr"],
+)
+async def test_legacy_subscription_uses_target_room_lock_for_triage_and_listing(
+    tmp_path: Path,
+    source: ExternalEventSourceSpec | GitHubPRSourceSpec,
+) -> None:
+    """An external rule with no saved provenance retains its target policy through a cross-room edit."""
+    _record_rooms(tmp_path)
+    owner = "@owner:example.org"
+    target, other = "!lobby:example.org", "!other-room:example.org"
+    config = _config(
+        event_sources={"deployments": HmacEventSourceConfig(secret_env="EVENT_SECRET", subscribers=[owner])},  # noqa: S106
+    )
+    room_locks: dict[str, list[str]] = {}
+    client = _room_state_client(room_members={target: [owner], other: [owner]}, room_locks=room_locks)
+    context = _context(tmp_path, config=config, client=client)
+    other_context = _context(tmp_path, room_id=other, agent_name="other", config=config, client=client)
+    tool, store = TriggersTools(), ReactiveTriggerStore(context.runtime_paths)
+    trigger_id, prompt, instructions = "legacy-subscription", "Private follow-up", "Private criteria"
+    now = time.time()
+    store.create_trigger(
+        ReactiveTriggerRecord(
+            trigger_id=trigger_id,
+            owner_user_id=owner,
+            origin_room_ids=(target,),
+            source=source,
+            target=TriggerTargetSpec(agent="watcher", room_id=target, prompt=prompt),
+            triage=TriageSpec(instructions=instructions),
+            created_at=now,
+            updated_at=now,
+        ),
+    )
+
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.execute(
+            "UPDATE reactive_triggers SET spec_json = json_remove(spec_json, '$.origin_room_ids') WHERE trigger_id = ?",
+            (trigger_id,),
+        )
+    rule = store.get_trigger(trigger_id)
+    assert rule is not None
+    assert rule.origin_room_ids == (target,)
+
+    with tool_runtime_context(other_context):
+        before = _payload(await tool.triggers_read(action="list"))["triggers"][0]
+        assert before["target"]["prompt"] == prompt
+        assert before["triage"]["instructions"] == instructions
+
+    room_locks[target] = ["fast"]
+    masked = {"trigger_id": trigger_id, "trigger_kind": "reactive", "enabled": True, "redacted": True}
+    with tool_runtime_context(other_context):
+        assert _payload(await tool.triggers_read(action="list"))["triggers"] == [masked]
+        updated = _payload(await tool.triggers_write(action="update", trigger_id=trigger_id, cooldown_seconds=60))
+        assert (updated["status"], updated["trigger"]) == ("ok", masked)
+        listed = _payload(await tool.triggers_read(action="list"))
+        assert listed["triggers"] == [masked]
+        with room_model_policy_scope(RoomModelPolicy(other, ("fast",))):
+            permitted = _payload(await tool.triggers_read(action="list"))["triggers"][0]
+            assert permitted["target"]["prompt"] == prompt
+            assert permitted["triage"]["instructions"] == instructions
+
+    saved = store.get_trigger(trigger_id)
+    assert saved is not None
+    assert saved.cooldown_seconds == 60
+    assert saved.origin_room_ids == (target, other)
+
+    bot = SimpleNamespace(agent_name="watcher", running=True, client=client)
+    service = ReactiveTriggerService(
+        runtime_paths=context.runtime_paths,
+        config_provider=lambda: config,
+        bots=lambda: {"watcher": bot},
+        memberships=context.require_agent_reply_memberships(),
+        store=store,
+    )
+    source_id, kind = (
+        (source.source_id, source.kind)
+        if isinstance(source, ExternalEventSourceSpec)
+        else (source.repo, "github_pr.activity")
+    )
+    event = TriggerEvent(
+        source_type=source.source_type,
+        source_id=source_id,
+        kind=kind,
+        event_id="legacy-delivery",
+        timestamp=time.time(),
+    )
+    assert store.enqueue_firing(trigger_id, event.event_id, event)
+    evaluator = AsyncMock(return_value=JudgmentResult(False, None, None, "gpt-6-astra", 1, 1, 1, 50))
+    with patch("mindroom.reactive_triggers.triage.create_judgment_evaluator", return_value=evaluator):
+        await service.drain_due_firings_once()
+    evaluator.assert_not_awaited()
+    firing = store.list_firings(trigger_id=trigger_id)[0]
+    assert (firing.status, firing.triage_reason) == ("triaged_no", "room_model_lock")
 
 
 @pytest.mark.asyncio

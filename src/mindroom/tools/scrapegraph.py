@@ -7,6 +7,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from mindroom.logging_config import get_logger
+from mindroom.room_model_policy import active_lock_policy
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import (
     ConfigField,
@@ -22,6 +23,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 logger = get_logger(__name__)
+
+_EXTRACTION_LOCK_ERROR = "Error: ScrapeGraph AI extraction is disabled by the room model lock."
 
 
 class _ScrapeGraphTools(Toolkit):
@@ -88,6 +91,8 @@ class _ScrapeGraphTools(Toolkit):
             JSON string with the extracted data, or an error message.
 
         """
+        if active_lock_policy() is not None:
+            return _EXTRACTION_LOCK_ERROR
         try:
             logger.debug("scrapegraph_smartscraper", url=url)
             response = self.client.extract(prompt=prompt, url=url, fetch_config=self._fetch_config())
@@ -168,6 +173,8 @@ class _ScrapeGraphTools(Toolkit):
             JSON string with the crawl result, or an error message.
 
         """
+        if active_lock_policy() is not None:
+            return _EXTRACTION_LOCK_ERROR
         try:
             from scrapegraph_py import JsonFormatConfig
 

@@ -35,13 +35,15 @@ from mindroom.api.dictation import DictationLimiter, close_dictation_http_client
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
-from mindroom.config.models import RouterConfig
+from mindroom.config.models import ModelConfig, RouterConfig
 from mindroom.config.voice import VoiceConfig, VoiceSTTConfig
 from mindroom.constants import ROUTER_AGENT_NAME, RuntimePaths, resolve_runtime_paths
 from mindroom.entity_resolution import current_entity_id, persist_offline_entity_accounts
+from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix_identifiers import agent_username_localpart
 from mindroom.requester_identity import runtime_matrix_domain
+from mindroom.room_settings import observe_room_settings_event
 from mindroom.voice import handler as voice_handler
 from tests.api.conftest import publish_api_config
 from tests.room_settings_helpers import RoomStateHomeserver
@@ -351,6 +353,41 @@ async def test_unauthenticated_requests_answer_401_even_when_disabled(
     assert response.headers["www-authenticate"] == "Bearer"
     assert response.headers["access-control-allow-origin"] == CHAT
     assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lock", [None, "yaml", "matrix"])
+async def test_status_in_human_dm_without_a_room_steward(
+    api: DictationHarness,
+    monkeypatch: pytest.MonkeyPatch,
+    lock: str | None,
+) -> None:
+    """With no running bot in the DM, only the operator ceiling and cached Matrix lock apply."""
+    monkeypatch.setattr(app_state(main.app), "room_bots", {})
+    room_id = "!human_dm:localhost"
+    config = _base_config()
+    config.models["default"] = ModelConfig(provider="openai", id="dictation-test-model")
+    if lock == "yaml":
+        config.room_allowed_models[room_id] = ["default"]
+    elif lock == "matrix":
+        observe_room_settings_event(
+            api.runtime_paths,
+            room_id,
+            {"type": ROOM_SETTINGS_EVENT_TYPE, "state_key": "allowed_models", "content": {"value": ["default"]}},
+        )
+    api.publish(config)
+
+    url = f"{PREFIX}/status?room_id={room_id}"
+    response = await api.client.get(url, headers=api.headers(ALICE))
+    if lock is None:
+        assert response.status_code == 200
+        assert response.json()["enabled"] is True
+    else:
+        _refusal(response, 403, "forbidden")
+        opted_in = config.model_copy(deep=True)
+        opted_in.voice.stt.allow_in_locked_rooms = True
+        api.publish(opted_in)
+        assert (await api.client.get(url, headers=api.headers(ALICE))).status_code == 200
 
 
 @pytest.mark.asyncio

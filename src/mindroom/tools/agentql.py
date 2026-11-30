@@ -373,6 +373,7 @@ class _AgentQLTools(Toolkit):
 
 @register_tool_with_metadata(
     name="agentql",
+    ai_service_tool=True,
     file_access=ToolFileAccess.NONE,
     display_name="AgentQL",
     description="AI-powered web scraping and data extraction from websites",

@@ -6,6 +6,7 @@ import json
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.logging_config import get_logger
+from mindroom.room_model_policy import active_lock_policy
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import (
     ConfigField,
@@ -69,12 +70,13 @@ class _LinkupTools(Toolkit):
             String of results related to the query.
 
         """
+        depth = depth or self.depth
+        output_type = output_type or self.output_type
+        # Standard and deep use agentic retrieval even when returning raw results.
+        if (output_type != "searchResults" or depth not in {"flash", "fast"}) and active_lock_policy() is not None:
+            return "Error: Linkup AI search and answers are disabled by the room model lock."
         try:
-            response = self.linkup.search(
-                query=query,
-                depth=depth or self.depth,
-                output_type=output_type or self.output_type,
-            )
+            response = self.linkup.search(query=query, depth=depth, output_type=output_type)
         except Exception as exc:
             return f"Error: {exc}"
         if hasattr(response, "model_dump_json"):

@@ -386,6 +386,7 @@ class _ExaTools(Toolkit):
 
 @register_tool_with_metadata(
     name="exa",
+    ai_service_tool=True,
     file_access=ToolFileAccess.NONE,
     display_name="Exa",
     description="Advanced AI-powered web search engine for research and content discovery",

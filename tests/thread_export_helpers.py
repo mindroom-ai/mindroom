@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from typing import TYPE_CHECKING
-from unittest.mock import Mock
 
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
@@ -19,15 +18,16 @@ from tests.room_settings_helpers import RoomStateHomeserver
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
+    from unittest.mock import AsyncMock
 
     from mindroom.constants import RuntimePaths
     from mindroom.thread_export import ThreadExportTarget
     from mindroom.thread_export.models import ThreadExportRoom
 
 
-def thread_export_client() -> Mock:
+def thread_export_client() -> AsyncMock:
     """Return a Matrix client double whose rooms start with no model lock."""
-    return Mock(room_get_state_event=RoomStateHomeserver().client().room_get_state_event)
+    return RoomStateHomeserver().client()
 
 
 def thread_export_config(tmp_path: Path) -> Config:

@@ -19,7 +19,7 @@ from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.matrix.state import update_matrix_state
 from tests.conftest import test_runtime_paths
-from tests.room_settings_helpers import RoomStateHomeserver
+from tests.room_settings_helpers import RoomStateHomeserver, read_model_lock
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -201,8 +201,8 @@ async def test_allowed_models_caches_distinct_states(
     client = homeserver.client()
     state = room_settings.AllowedModelsState(expected, malformed, False)
 
-    assert await room_settings.refresh_allowed_models(client, paths, ROOM) == state
-    assert await room_settings.refresh_allowed_models(client, paths, ROOM) == state
+    assert await read_model_lock(client, paths, ROOM) == state
+    assert await read_model_lock(client, paths, ROOM) == state
     assert client.room_get_state_event.await_count == 1
     assert room_settings.cached_allowed_models_state(paths, ROOM) == state
     resolved = policy.resolve_room_model_policy(_config(paths), paths, ROOM)
@@ -230,38 +230,41 @@ def test_effective_policy_retains_active_order_and_intersects_other_rooms(paths:
         assert effective.is_fail_closed
 
 
-def test_configured_lock_removal_closes_the_history_window(
-    paths: RuntimePaths,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Publishing a lock and removing it without any export still leaves a durable cutoff."""
-    locked = _config(paths, room_allowed_models={ROOM: ["local"]})
-    clock = Mock(wraps=room_settings.time)
-    clock.time_ns.side_effect = (1_000_000, 2_000_000)
-    monkeypatch.setattr(room_settings, "time", clock)
+@pytest.mark.asyncio
+async def test_room_policy_does_not_observe_through_a_departed_client(paths: RuntimePaths) -> None:
+    """A historical response cannot establish an unlocked policy in the shared cache."""
+    config = _config(paths)
+    homeserver = RoomStateHomeserver()
+    homeserver.events[STATE] = {}
+    client = homeserver.client()
+    client.rooms = {}
+    authorize = AsyncMock(return_value=True)
 
-    policy.observe_configured_room_model_locks(locked, paths)
-    assert room_settings.room_history_cutoff_ms(paths, ROOM) == 1
-    policy.observe_configured_room_model_locks(_config(paths), paths, previous=locked)
-    assert room_settings.room_history_cutoff_ms(paths, ROOM) == 2
+    lock = await policy.refresh_room_model_policy(config, paths, ROOM, client)
+    assert lock is not None
+    assert lock.is_fail_closed
+    assert await policy.authorize_room_read(config, paths, ROOM, client=client, authorize_requester=authorize) is None
+    client.room_get_state_event.assert_not_awaited()
+    authorize.assert_not_awaited()
+    assert not room_settings.allowed_models_state_recent(paths, ROOM)
 
 
 @pytest.mark.asyncio
-async def test_a_cold_state_read_closes_a_pre_restart_history_window(
-    paths: RuntimePaths,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A 404 on the successor cannot discard the historical boundary kept by the prior runtime."""
-    clock = Mock(wraps=room_settings.time)
-    clock.time_ns.side_effect = (1_000_000, 2_000_000)
-    monkeypatch.setattr(room_settings, "time", clock)
-    monkeypatch.setattr(room_settings, "_known", {})
-    _observe(paths, {"value": ["local"]})
-    assert room_settings.room_history_cutoff_ms(paths, ROOM) == 1
-    room_settings._known.clear()
+async def test_recent_unlock_is_not_verified_after_forced_read_failure(paths: RuntimePaths) -> None:
+    """A recent copy alone cannot authorize a read after its observer failed to verify the unlock."""
+    client = RoomStateHomeserver().client()
+    client.rooms = {ROOM: nio.MatrixRoom(ROOM, "@observer:localhost")}
+    assert await policy.refresh_joined_room_model_lock(paths, ROOM, client) is True
 
-    await room_settings.refresh_allowed_models(RoomStateHomeserver().client(), paths, ROOM)
-    assert room_settings.room_history_cutoff_ms(paths, ROOM) == 2
+    client.room_get_state_event.side_effect = TimeoutError
+    assert await policy.refresh_joined_room_model_lock(paths, ROOM, client, force=True) is False
+    assert await policy.refresh_joined_room_model_lock(paths, ROOM, client) is False
+    authorize = AsyncMock(return_value=True)
+    assert (
+        await policy.authorize_room_read(_config(paths), paths, ROOM, client=client, authorize_requester=authorize)
+        is None
+    )
+    authorize.assert_not_awaited()
 
 
 def _unavailable() -> nio.RoomGetStateEventError:
@@ -276,16 +279,16 @@ async def test_cold_read_failure_is_closed_but_live_lock_applies_at_once(paths: 
     client = AsyncMock()
     client.room_get_state_event.return_value = _unavailable()
     config = _config(paths)
-    assert await room_settings.refresh_allowed_models(client, paths, ROOM) == (None, False, True)
+    assert await read_model_lock(client, paths, ROOM) == (None, False, True)
     assert policy.resolve_room_model_policy(config, paths, ROOM).is_fail_closed
 
     _observe(paths, {"value": ["local"]})
     assert room_settings.cached_allowed_models_state(paths, ROOM) == (("local",), False, False)
     assert policy.resolve_room_model_policy(config, paths, ROOM).allowed_models == ("local",)
-    assert await room_settings.refresh_allowed_models(client, paths, ROOM) == (("local",), False, False)
+    assert await read_model_lock(client, paths, ROOM) == (("local",), False, False)
 
     client.room_get_state_event.return_value = nio.RoomGetStateEventResponse({}, *STATE, ROOM)
-    assert await room_settings.refresh_allowed_models(client, paths, ROOM, force=True) == (None, False, False)
+    assert await read_model_lock(client, paths, ROOM, force=True) == (None, False, False)
     assert policy.resolve_room_model_policy(config, paths, ROOM) is None
 
 
@@ -301,7 +304,7 @@ async def test_older_refresh_cannot_hide_a_live_lock(paths: RuntimePaths) -> Non
 
     client = AsyncMock()
     client.room_get_state_event.side_effect = read
-    pending = asyncio.create_task(room_settings.refresh_allowed_models(client, paths, ROOM))
+    pending = asyncio.create_task(read_model_lock(client, paths, ROOM))
     await started.wait()
     _observe(paths, {"value": ["local"]})
     release.set()
@@ -320,14 +323,14 @@ async def test_expired_state_with_failed_refresh_is_unverified(
     homeserver.events[STATE] = {} if values is None else {"value": values}
     client = homeserver.client()
     clock = Mock(return_value=0.0)
-    monkeypatch.setattr(room_settings, "time", Mock(monotonic=clock, time_ns=room_settings.time.time_ns))
+    monkeypatch.setattr(room_settings, "time", Mock(monotonic=clock))
     await room_settings.refresh_room_settings(client, paths, ROOM, put_state=None)
     assert room_settings.cached_allowed_models_state(paths, ROOM).values == (tuple(values) if values else None)
 
     client.room_get_state_event.side_effect = asyncio.TimeoutError
-    assert not (await room_settings.refresh_allowed_models(client, paths, ROOM, force=True)).read_failed_unverified
+    assert not (await read_model_lock(client, paths, ROOM, force=True)).read_failed_unverified
     clock.return_value = room_settings._REREAD_AFTER_SECONDS + 1
-    assert (await room_settings.refresh_allowed_models(client, paths, ROOM)).read_failed_unverified
+    assert (await read_model_lock(client, paths, ROOM)).read_failed_unverified
     assert policy.resolve_room_model_policy(_config(paths), paths, ROOM).is_fail_closed
 
 

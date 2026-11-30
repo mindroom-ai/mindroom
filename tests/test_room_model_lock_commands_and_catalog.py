@@ -13,7 +13,7 @@ from structlog.testing import capture_logs
 from mindroom.commands.handler import handle_command
 from mindroom.commands.parsing import command_parser
 from mindroom.config.access import ResponderAccessConfig
-from mindroom.config.agent import AgentConfig
+from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.judgment import TypeSafeJudgmentConfig
 from mindroom.config.knowledge import KnowledgeRerankerConfig
 from mindroom.config.models import ModelConfig, ReasoningConfig, ToolConfigEntry
@@ -29,14 +29,13 @@ from mindroom.model_selection import (
 )
 from mindroom.room_model_lock_status import external_tool_agents
 from mindroom.room_model_policy import resolve_room_model_policy, strict_outbound_ai_scope
-from mindroom.room_settings import refresh_allowed_models
 from mindroom.thread_models import resolve_thread_model_override, set_thread_model_override
 from tests.authorization_helpers import make_test_command_handler_context
 from tests.bot_helpers import _matrix_room, unique_room_send_responses
 from tests.conftest import drain_coalescing, install_model_providers, runtime_paths_for
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
-from tests.room_settings_helpers import ADMIN, RoomStateHomeserver
+from tests.room_settings_helpers import ADMIN, RoomStateHomeserver, read_model_lock
 from tests.test_model_catalog_receiver import receiver_setup, request
 from tests.test_model_selection_scope import ROOM, USER, joined_response, picker_setup, root_event
 from tests.test_room_models import _room_model_context, _run_room_model_command
@@ -73,19 +72,33 @@ def _services(config: Config) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("override", "configured", "expected"),
-    [("local@high", "fast", "local"), ("removed", "fast", "fast"), (None, None, "default")],
+    ("override", "configured", "authored", "expected"),
+    [
+        ("local@high", "fast", "large", "local"),
+        ("removed", "fast", "local", "fast"),
+        (None, None, "local@high", "local"),
+    ],
 )
 async def test_lock_without_arguments_selects_resolved_base_alias(
     tmp_path: Path,
     override: str | None,
     configured: str | None,
+    authored: str,
     expected: str,
 ) -> None:
-    """Prefer live Matrix default, then YAML room default, then the implicit default."""
+    """Prefer live Matrix default, then YAML room default, then the responders' shared base."""
     homeserver = RoomStateHomeserver()
     context = _room_model_context(tmp_path, homeserver.client())
     _models(context.config)
+    context.config.agents["assistant"].model = authored
+    context.config.agents["assistant"].rooms = [ROOM]
+    context.config.teams["reviewers"] = TeamConfig(
+        display_name="Reviewers",
+        role="Review replies",
+        agents=["assistant"],
+        rooms=[ROOM],
+        model="local@low",
+    )
     if override is not None:
         homeserver.events[_MODEL] = {"value": override}
     if configured is not None:
@@ -96,6 +109,52 @@ async def test_lock_without_arguments_selects_resolved_base_alias(
     assert reply.startswith("✅")
     assert homeserver.events[_LOCK] == {"value": [expected]}
     assert resolve_room_model_policy(context.config, context.runtime_paths, ROOM).allowed_models == (expected,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rooms", [[], [ROOM]], ids=["no-configured-responders", "different-authored-bases"])
+async def test_bare_lock_requires_a_single_authored_base(tmp_path: Path, rooms: list[str]) -> None:
+    """An unrelated model called default cannot stand in for a missing or ambiguous room default."""
+    homeserver = RoomStateHomeserver()
+    client = homeserver.client()
+    context = _room_model_context(tmp_path, client)
+    _models(context.config)
+    context.config.agents["assistant"].rooms = rooms
+    context.config.teams["reviewers"] = TeamConfig(
+        display_name="Reviewers",
+        role="Review replies",
+        agents=["assistant"],
+        rooms=rooms,
+        model="fast",
+    )
+
+    reply = await _run_room_model_command(context, ADMIN, "lock")
+
+    assert "Specify model aliases with `/room_model lock <model ...>`" in reply
+    client.room_put_state.assert_not_awaited()
+    assert _LOCK not in homeserver.events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", ["lock", "unlock", "status", "--unlock"])
+async def test_exact_model_alias_takes_precedence_over_room_lock_verb(tmp_path: Path, alias: str) -> None:
+    """A known alias sets only the Matrix default; explicit lock management remains available."""
+    homeserver = RoomStateHomeserver()
+    context = _room_model_context(tmp_path, homeserver.client())
+    _models(context.config)
+    context.config.models[alias] = ModelConfig(provider="openai", id="alias-model")
+    assert (await _run_room_model_command(context, ADMIN, f"lock local {alias}")).startswith("✅")
+
+    reply = await _run_room_model_command(context, ADMIN, alias)
+
+    assert f"uses `{alias}`" in reply
+    assert homeserver.events[_MODEL] == {"value": alias}
+    assert homeserver.events[_LOCK] == {"value": ["local", alias]}
+    assert "admin only" in await _run_room_model_command(context, USER, alias)
+    assert f"Matrix lock: `local`, `{alias}`" in await _run_room_model_command(context, USER, "/status")
+    assert "admin only" in await _run_room_model_command(context, USER, "/unlock")
+    assert "Matrix model lock removed" in await _run_room_model_command(context, ADMIN, "/unlock")
+    assert homeserver.events[_LOCK] == {}
 
 
 @pytest.mark.asyncio
@@ -153,6 +212,7 @@ async def test_bare_lock_does_not_switch_a_working_matrix_lock_to_the_forbidden_
     homeserver = RoomStateHomeserver()
     context = _room_model_context(tmp_path, homeserver.client())
     _models(context.config)
+    context.config.room_models[ROOM] = "default"
     assert (await _run_room_model_command(context, ADMIN, "lock local")).startswith("✅")
 
     reply = await _run_room_model_command(context, ADMIN, "lock")
@@ -177,6 +237,7 @@ async def test_unverified_matrix_lock_requires_explicit_change(tmp_path: Path) -
     read_state = client.room_get_state_event.side_effect
     context = _room_model_context(tmp_path, client)
     _models(context.config)
+    context.config.room_models[ROOM] = "default"
 
     async def read_with_unavailable_lock(room_id: str, event_type: str, state_key: str = "") -> object:
         if (event_type, state_key) == _LOCK:
@@ -188,6 +249,7 @@ async def test_unverified_matrix_lock_requires_explicit_change(tmp_path: Path) -
         reply = await _run_room_model_command(context, ADMIN, "lock")
         assert "Could not verify" in reply
         assert "Specify model aliases" in reply
+        assert "Could not verify" in await _run_room_model_command(context, ADMIN, "local")
         client.room_put_state.assert_not_awaited()
         assert homeserver.events[_LOCK] == {"value": ["local"]}
         assert (await _run_room_model_command(context, ADMIN, "lock default")).startswith("✅")
@@ -292,7 +354,7 @@ async def test_thread_model_commands_reject_an_explicit_choice_but_allow_reset(
     homeserver = RoomStateHomeserver()
     homeserver.events[_LOCK] = {"value": [] if fail_closed else ["local"]}
     client.room_get_state_event.side_effect = homeserver.client().room_get_state_event.side_effect
-    await refresh_allowed_models(client, paths, ROOM)
+    await read_model_lock(client, paths, ROOM)
     context = make_test_command_handler_context(
         client=client,
         config=config,
@@ -361,7 +423,7 @@ async def test_opening_picker_refuses_disallowed_model_before_running_a_reply(
     homeserver.events[_LOCK] = {"value": [] if fail_closed else ["local"]}
     client.room_get_state_event.side_effect = homeserver.client().room_get_state_event.side_effect
     paths = runtime_paths_for(bot.config)
-    await refresh_allowed_models(client, paths, ROOM)
+    await read_model_lock(client, paths, ROOM)
     model = ScriptedModel([answer("Unexpected inference")])
     install_model_providers(monkeypatch, dict.fromkeys(bot.config.models, model))
     opening = _conversation_event(
@@ -441,7 +503,7 @@ async def test_catalog_projects_policy_without_disclosing_endpoints_to_a_member(
     # Neither malformed content nor stale Matrix aliases should reflect a raw URL back to the requester.
     for index, value in enumerate((_URLS[0], [_URLS[0]], ["removed"])):
         homeserver.events[_LOCK] = {"value": value}
-        await refresh_allowed_models(client, paths, ROOM, force=True)
+        await read_model_lock(client, paths, ROOM, force=True)
         await callback(request(request_id=f"bad-policy-{index}"))
 
         payload = sent.call_args.kwargs["content"]
@@ -456,7 +518,7 @@ async def test_catalog_projects_policy_without_disclosing_endpoints_to_a_member(
 
     # An explicit clear does not remove its operator ceiling.
     homeserver.events[_LOCK] = {}
-    await refresh_allowed_models(client, paths, ROOM, force=True)
+    await read_model_lock(client, paths, ROOM, force=True)
     await callback(request(request_id="yaml-only"))
     policy = sent.call_args.kwargs["content"]["room_policy"]
     assert (policy["locked"], policy["matrix_allowed_models"], policy["allowed_models"]) == (

@@ -12,6 +12,8 @@ import copy
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
+from mindroom.history.session_runs import is_locked_run
+
 if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import LoopEndHook, LoopState
     from mindroom.llm.provider import ModelProvider, ModelRequest
@@ -30,6 +32,7 @@ class CapturedRequest:
     run_id: str
     request: ModelRequest
     functions: tuple[ToolFunction, ...]
+    room_model_locked: bool = False
 
 
 @dataclass
@@ -62,6 +65,7 @@ def capture_final_request(
             run_id=state.run.run_id,
             request=replace(request, messages=messages),
             functions=tuple(state.offered.functions.values()),
+            room_model_locked=is_locked_run(state.record),
         )
 
     return record

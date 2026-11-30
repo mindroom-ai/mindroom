@@ -55,7 +55,7 @@ class AutomationContext:
     workspace: Path
     state_dir: Path
     # Synchronous checks may ask the runner to refresh the lock before reading one room's workspace exports.
-    refresh_export_room: Callable[[str], None] | None = None
+    refresh_export_room: Callable[[str], bool] | None = None
 
 
 @dataclass(frozen=True)

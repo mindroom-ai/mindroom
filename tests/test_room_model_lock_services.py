@@ -304,7 +304,6 @@ async def test_dictation_checks_room_on_each_request(
     with strict_outbound_ai_scope():
         assert (await api.status(ADMIN, room_id=ROOM)).status_code == 200
         homeserver.events[ROOM_SETTINGS_EVENT_TYPE, "allowed_models"] = {"value": ["default"]}
-        _observe(api.runtime_paths, ["default"])
         assert (await api.transcribe(ADMIN, audio=_dictation_wav(), room_id=ROOM)).status_code == 403
         assert (await api.status(ADMIN, room_id=ROOM)).status_code == 403
         assert not api.stt_requests
@@ -315,10 +314,11 @@ async def test_dictation_checks_room_on_each_request(
         api.publish(opted_in)
         assert (await api.transcribe(ADMIN, audio=_dictation_wav(), room_id=ROOM)).status_code == 200
 
-        unreadable_room = "!unreadable:localhost"
-        client.rooms[unreadable_room] = nio.MatrixRoom(unreadable_room, client.user_id)
+        # A failed steward refresh is 503 even with a recent lock, whether STT opted in or not.
         client.room_get_state_event.side_effect = TimeoutError
-        assert (await api.transcribe(ADMIN, audio=_dictation_wav(), room_id=unreadable_room)).status_code == 503
+        assert (await api.transcribe(ADMIN, audio=_dictation_wav(), room_id=ROOM)).status_code == 503
+        api.publish(config)
+        assert (await api.status(ADMIN, room_id=ROOM)).status_code == 503
     assert len(api.stt_requests) == 2
 
 
@@ -390,20 +390,22 @@ async def test_locked_call_joins_only_with_two_speech_opt_ins_and_scoped_agent(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_call_network")
-async def test_locked_origin_is_not_read_and_live_call_lock_closes_bridge(
+@pytest.mark.parametrize("verified", [True, False], ids=["locked", "unverified"])
+async def test_protected_origin_is_not_read_and_live_call_lock_closes_bridge(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    verified: bool,
 ) -> None:
-    """An unlocked call cannot read from a narrower origin, or stay connected after it gets its own lock."""
+    """An unlocked call cannot read a locked or unverified origin, or stay connected after it gets its own lock."""
     config = _config()
     config.models["local"] = ModelConfig(provider="openai", id="trusted-model")
     client, bridge = _client(), FakeBridge()
     client.rooms[ORIGIN_ROOM] = _room(room_id=ORIGIN_ROOM)
-    client.room_get_state_event.return_value = nio.RoomGetStateEventResponse(
-        {"value": ["local"]},
-        ROOM_SETTINGS_EVENT_TYPE,
-        "allowed_models",
-        ORIGIN_ROOM,
+    client.room_get_state_event.return_value = (
+        nio.RoomGetStateEventResponse({"value": ["local"]}, ROOM_SETTINGS_EVENT_TYPE, "allowed_models", ORIGIN_ROOM)
+        if verified
+        else nio.RoomGetStateEventError("unavailable", "M_UNKNOWN", ORIGIN_ROOM)
     )
     client.room_get_state.return_value = _state_response(_remote_member_event(), _agent_call_state_event())
     resolver = AsyncMock()

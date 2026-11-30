@@ -72,13 +72,14 @@ MindRoom applies this policy to new and existing managed rooms on startup and on
 
 A [model lock](configuration/models.md#room-model-locks) restricts which models may process a room's content. It also limits inference services unless the operator explicitly trusts them for locked rooms. A model lock is not Matrix encryption and does not make a room private.
 
-MindRoom keeps locked-room content out of shared memory, knowledge-graph updates, skill edits, the saved workflow library, and thread exports.
-Unlocking does not backfill locked history into thread exports, Dreaming, or skill learning.
+MindRoom keeps locked-room content out of shared memory, shared knowledge-graph updates, skill learning, and thread exports.
+Unlocking does not backfill shared memory, knowledge-graph episodes, or locked turns skipped for skill learning; thread exports reflect the room's current lock state.
 Cross-room reads are allowed only when the reading turn cannot expose the source room's content to additional models. A turn from a locked room can send only to rooms whose locks permit no additional models. Ordinary Matrix membership and agent access checks still apply.
 
-**External tools are not fenced by the model lock.** A permitted model can still call tools that reach other systems, such as shell, browser, MCP, or Slack. `!room_model status` and lock activation warn when joined agents carry external tools. Remove any tools you do not trust before sharing sensitive content.
+**External tools are not fenced by the model lock.** A permitted model can still call tools that reach other systems, such as shell, browser, MCP, or Slack. `!room_model /status` and lock activation warn when joined agents carry external tools. Remove any tools you do not trust before sharing sensitive content.
 
-Room admins can set or remove the Matrix lock with `!room_model lock [model ...]` and `!room_model unlock`. Members can inspect status even if the lock is fail-closed. `!room_model unlock` preserves any operator-defined `room_allowed_models` ceiling.
+Room admins can set the Matrix lock with `!room_model lock <model ...>` or clear it with `!room_model /unlock`, which preserves any operator-defined `room_allowed_models` ceiling.
+Members can inspect the lock with `!room_model /status` even if it is fail-closed. The slash-prefixed forms avoid collisions with models named `unlock` or `status`.
 
 ## Room Management
 

@@ -10243,7 +10243,7 @@
     },
     {
       "agent_override_fields": null,
-      "ai_service_tool": false,
+      "ai_service_tool": true,
       "auth_provider": null,
       "category": "research",
       "config_fields": [
@@ -11517,7 +11517,7 @@
     },
     {
       "agent_override_fields": null,
-      "ai_service_tool": false,
+      "ai_service_tool": true,
       "auth_provider": null,
       "category": "research",
       "config_fields": [

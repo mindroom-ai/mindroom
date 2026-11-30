@@ -7,7 +7,7 @@ import json
 import os
 import socket
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from threading import Barrier
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Protocol, Self, cast
@@ -20,10 +20,14 @@ from playwright.sync_api._context_manager import PlaywrightContextManager
 
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import CredentialsManager, save_scoped_credentials
+from mindroom.room_model_policy import RoomModelPolicy, room_model_policy_scope
+from mindroom.tool_system.agent_tool_calls import AgentToolCallStep
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
+from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
 from mindroom.tools.agentql import agentql_tools
+from tests.test_agent_tool_calls import _catalog, _events
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -471,6 +475,23 @@ def test_agentql_normal_scrape_retains_text_values(
     assert set(result.split()) == {"Alpha", "Beta"}
     assert len(result.split()) == 2
     assert len(agentql_boundary.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_room_lock_blocks_agentql_before_browser_or_extraction(
+    tmp_path: Path,
+    agentql_boundary: _AgentQLBoundary,
+) -> None:
+    """Both AgentQL actions send the page tree to the service for AI extraction."""
+    tool = _tool(tmp_path, "scoped-key")
+    catalog = await _catalog(tmp_path, [replace(adapt_toolkit(tool), name="agentql")])
+    with room_model_policy_scope(RoomModelPolicy("!private:test", ("local",))):
+        for method in ("agentql_scrape_website", "agentql_custom_scrape_website"):
+            [step] = await _events(catalog, "agentql", method, {"url": _URL})
+            assert isinstance(step, AgentToolCallStep)
+            assert step.call.is_error
+            assert "room model lock" in str(step.call.result)
+    assert agentql_boundary.launches == agentql_boundary.requests == []
 
 
 @pytest.mark.parametrize("method", ["agentql_scrape_website", "agentql_custom_scrape_website"])

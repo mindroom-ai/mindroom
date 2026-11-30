@@ -309,11 +309,6 @@ class ReactiveTriggerRecord(BaseModel):
     trigger_id: str
     rule_uid: str = Field(default_factory=lambda: uuid4().hex)
     owner_user_id: str
-    # LEGACY_COMPAT: Reactive triggers without authoring room provenance.
-    # Legacy format: spec_json has no origin_room_ids field.
-    # Last legacy release: v2026.11.778 at this base; the replacement records origin_room_ids.
-    # Handling: Default to no known authoring rooms; retain any watched room's restrictions.
-    # Coverage: tests/test_reactive_triggers_store.py::test_schema_v1_migrates_to_v2_preserving_rows_and_rejects_unknown_version
     origin_room_ids: tuple[str, ...] = ()
     description: str = ""
     source: TriggerSourceSpec

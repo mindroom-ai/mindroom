@@ -26,6 +26,7 @@ from mindroom.matrix.invited_rooms_store import invited_rooms_path, remember_inv
 from mindroom.matrix.personal_room_store import personal_room_record_path
 from mindroom.matrix.sync_continuity import SyncContinuityStore
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.room_model_policy import RoomModelPolicy, room_model_policy_scope
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.conftest import TEST_PASSWORD, make_matrix_client_mock
 from tests.contacts.test_tools import (
@@ -208,6 +209,35 @@ async def test_accept_requires_target_owner(tmp_path: Path) -> None:
 
     matrix.create.assert_not_awaited()
     assert [stored.status for stored in _stored(paths)] == ["pending"]
+
+
+@pytest.mark.asyncio
+async def test_locked_room_cannot_share_contact_rules(tmp_path: Path) -> None:
+    """Accepting and updating share no private text, but existing rules can be kept or cleared."""
+    config, paths = _setup(tmp_path)
+    runtime = _runtime()
+    record = await _pending(config, paths, runtime)
+    actor = flow.tool_actor(_context(config, paths, "mind_bob", CO_OWNER, runtime), "mind_bob")
+    pending = await flow.update_contact(actor, record.id, rules="Only discuss dinner", tools=None)
+
+    with room_model_policy_scope(RoomModelPolicy(ORIGIN_ROOM, ("default",))), _matrix() as matrix:
+        with pytest.raises(ValueError, match="room model lock"):
+            await flow.accept_contact(actor, pending.id, rules="Private rules", tools=None)
+        assert _stored(paths) == [pending]
+        matrix.create.assert_not_awaited()
+        matrix.invite.assert_not_awaited()
+        runtime.sent("mind_alice").assert_not_awaited()
+
+        accepted = await flow.accept_contact(actor, pending.id, rules=None, tools=None)
+        assert accepted.status == "active"
+        assert accepted.target_side.rules == pending.target_side.rules
+        with pytest.raises(ValueError, match="room model lock"):
+            await flow.update_contact(actor, accepted.id, rules="Private rules", tools=None)
+        assert _stored(paths) == [accepted]
+
+        cleared = await flow.update_contact(actor, accepted.id, rules="  ", tools=["calculator"])
+    assert (cleared.target_side.rules, cleared.target_side.tools) == (None, ["calculator"])
+    assert _stored(paths) == [cleared]
 
 
 @pytest.mark.asyncio

@@ -32,9 +32,10 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.constants import FORK_CONTENT_KEY, TURN_INTENT_RUN_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import TURN_INTENT_RUN_METADATA_KEY, resolve_runtime_paths
 from mindroom.custom_tools.dynamic_tools import DynamicToolsToolkit
 from mindroom.custom_tools.skill_manage import SkillManageTools
+from mindroom.history.summary_message import compaction_summary_message
 from mindroom.llm.media import Audio
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
@@ -62,7 +63,7 @@ from mindroom.providers.registry import build_model_provider
 from mindroom.providers.tool_policy import disables_tools
 from mindroom.response_turn import build_matrix_run_metadata
 from mindroom.room_model_policy import RoomModelPolicy, room_model_policy_scope
-from mindroom.room_settings import ALLOWED_MODELS, room_history_cutoff_ms, write_room_setting
+from mindroom.room_settings import ALLOWED_MODELS, write_room_setting
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage import summary_rows
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -1618,132 +1619,76 @@ async def test_compaction_never_lowers_the_count_and_the_replay_sees_its_summary
 
 
 @pytest.mark.asyncio
-async def test_review_after_unlock_cannot_replay_an_older_conversation(
+@pytest.mark.parametrize("mode", ["threaded", "room", "encrypted"])
+async def test_review_after_unlock_drops_locked_runs_summaries_and_captures(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    mode: str,
 ) -> None:
-    """A new turn cannot replay a private session, whether captured verbatim or summarized; a fresh thread can learn."""
+    """Unlocking lets new turns learn without replaying a locked reply, summary, or captured prefix."""
     config, paths = _learner(tmp_path)
     room_id = ALICE.room_id
     assert room_id is not None
+    identity = replace(ALICE, thread_id=None, resolved_thread_id=None) if mode == "room" else ALICE
     client = RoomStateHomeserver().client()
+    if mode == "encrypted":
+        client.rooms.get.return_value = nio.MatrixRoom(room_id, "@mind:example.test", encrypted=True)
     runner = _runner(paths, client)
     assert await write_room_setting(ALLOWED_MODELS, client, paths, room_id, ("default",))
-    private_turn = _tool_turn("private", result="private deployment notes")
+    private = _tool_turn("private", result="private deployment notes")
     with room_model_policy_scope(RoomModelPolicy(room_id, ("default",))):
-        private_turn.metadata = build_matrix_run_metadata("$private", [], room_id=room_id)
-        _seed(config, paths, private_turn, identity=ALICE)
-    storage = create_session_storage("mind", config, paths, execution_identity=ALICE)
-    delete_runs(storage, ["private"], session_id="session")
-    assert summary_rows.append_summary(
-        storage,
-        session_id="session",
-        scope_key="agent:mind",
-        based_on=None,
-        covered=[],
-        summary="private summary",
-    )
-    assert await write_room_setting(ALLOWED_MODELS, client, paths, room_id, None)
-    cutoff_ms = room_history_cutoff_ms(paths, room_id)
-    assert cutoff_ms is not None
+        private.metadata = build_matrix_run_metadata("$private", [], room_id=room_id)
+    _seed(config, paths, private, identity=identity)
+    assert await _count(runner, config, identity=identity, run_id=private.run_id) is None
+    if mode == "room":
+        storage = create_session_storage("mind", config, paths, execution_identity=identity)
+        (logged,) = storage.logged_runs("session")
+        assert summary_rows.append_summary(
+            storage,
+            session_id="session",
+            scope_key="agent:mind",
+            based_on=None,
+            covered=[summary_rows.CoveredRun(private.run_id, logged.seq, private.status.value)],
+            summary="private summary",
+        )
 
-    client.room_get_event.side_effect = lambda _room, event_id: _review_thread_root(event_id, cutoff_ms + 1)
+    assert await write_room_setting(ALLOWED_MODELS, client, paths, room_id, None)
+    assert await _count(runner, config, identity=identity, run_id=private.run_id) is None
     model, capture = _model(), SkillReviewCapture()
-    await _answer(model, capture, (), run_id="later")
+    await _answer(model, capture, _agent_tools(config, paths, []), run_id="later")
     assert capture.latest is not None
     captured = _with_final_request_messages(
         capture.latest,
-        [Message(role="user", content="private summary"), *capture.latest.request.messages],
+        [Message(role="user", content="private captured prefix"), *capture.latest.request.messages],
     )
-    model.received.clear()
     model.requests.clear()
     install_model_providers(monkeypatch, {"default": model})
-    later = replace(_tool_turn("later", result="unlocked turn"), created_at=cutoff_ms // 1000 + 1)
-    _seed(config, paths, later, identity=ALICE)
-    task = await _count(runner, config, identity=ALICE, run_id="later", captured=captured)
+    later = _tool_turn("later", result="unlocked turn")
+    if mode == "room":
+        later.messages.insert(0, compaction_summary_message("private run-local summary", run_local=True))
+    _seed(config, paths, later, identity=identity)
+    task = await _count(runner, config, identity=identity, run_id="later", captured=captured)
     assert task is not None
     await task
-    assert not model.received
-
-    fresh_id = "fresh-session"
-    fresh = replace(ALICE, thread_id="$fresh", resolved_thread_id="$fresh", session_id=fresh_id)
-    fresh_turn = replace(later, run_id="fresh", session_id=fresh_id)
-    seed_session(storage, replace(_stored(fresh_id, fresh_turn), created_at=fresh_turn.created_at))
-    task = await _count(runner, config, fresh_id, identity=fresh, run_id="fresh")
-    assert task is not None
-    await task
-    assert len(model.received) == 1
-    assert "unlocked turn" in model.requests[0][-1]
-    assert "private" not in model.requests[0][-1]
-
-
-def _review_thread_root(event_id: str, timestamp: int, **content: object) -> nio.RoomGetEventResponse:
-    response = nio.RoomGetEventResponse.from_dict(
-        {
-            "type": "m.room.message",
-            "event_id": event_id,
-            "origin_server_ts": timestamp,
-            "sender": ALICE.requester_id,
-            "content": {"msgtype": "m.text", "body": "Start a thread", **content},
-        },
-    )
-    assert isinstance(response, nio.RoomGetEventResponse)
-    return response
+    (request,) = model.requests
+    assert "unlocked turn" in request[-1]
+    assert all("private" not in message for message in request)
+    client.room_get_event.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("private_parent", [True, False], ids=["old-parent", "new-parent"])
-@pytest.mark.parametrize("cross_room", [False, True], ids=["same-room", "cross-room-ancestor"])
-async def test_fork_after_unlock_only_reviews_public_parent_history(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    cross_room: bool,
-    private_parent: bool,
-) -> None:
-    """A fresh fork session and root do not make a captured private ancestor safe to replay."""
+async def test_a_locked_capture_is_not_forked_even_without_its_stored_run(tmp_path: Path) -> None:
+    """The capture retains the original run's lock metadata independently of the conversation store."""
     config, paths = _learner(tmp_path)
-    room_id = ALICE.room_id
-    assert room_id is not None
-    parent_room_id = "!ancestor:example.test" if cross_room else room_id
-    client = RoomStateHomeserver().client()
-    runner = _runner(paths, client)
-    assert await write_room_setting(ALLOWED_MODELS, client, paths, parent_room_id, ("default",))
-    assert await write_room_setting(ALLOWED_MODELS, client, paths, parent_room_id, None)
-    cutoff_ms = room_history_cutoff_ms(paths, parent_room_id)
-    assert cutoff_ms is not None
-
-    def fork(parent_room: str, parent: str) -> dict[str, object]:
-        return {FORK_CONTENT_KEY: {"room_id": parent_room, "thread_id": parent, "event_id": parent}}
-
-    assert ALICE.resolved_thread_id is not None
-    parent = "$middle" if cross_room else "$parent"
-    roots = {
-        (room_id, ALICE.resolved_thread_id): _review_thread_root(
-            ALICE.resolved_thread_id,
-            cutoff_ms + 2,
-            **fork(room_id, parent),
-        ),
-        (room_id, "$middle"): _review_thread_root("$middle", cutoff_ms + 1, **fork(parent_room_id, "$parent")),
-        (parent_room_id, "$parent"): _review_thread_root("$parent", cutoff_ms + (-1 if private_parent else 1)),
-    }
-    client.room_get_event.side_effect = lambda room, event: roots[room, event]
+    room_id = "!room:example.test"
+    with room_model_policy_scope(RoomModelPolicy(room_id, ("default",))):
+        metadata = build_matrix_run_metadata("$private", [], room_id=room_id)
     model, capture = _model(), SkillReviewCapture()
-    await _answer(model, capture, _agent_tools(config, paths, shell_calls=[]))
+    await _answer(model, capture, _agent_tools(config, paths, []), metadata=metadata)
     assert capture.latest is not None
-    captured = _with_final_request_messages(
-        capture.latest,
-        [Message(role="user", content="private parent history"), *capture.latest.request.messages],
-    )
     model.requests.clear()
-    install_model_providers(monkeypatch, {"default": model})
-    run = replace(_tool_turn("r1"), created_at=cutoff_ms // 1000 + 1)
-    storage = create_session_storage("mind", config, paths, execution_identity=ALICE)
-    seed_session(storage, replace(_stored("session", run), created_at=run.created_at))
-    task = await _count(runner, config, identity=ALICE, captured=captured)
-    assert task is not None
-    await task
-    assert bool(model.requests) is (not private_parent)
+    await _review(config, paths, captured=capture.latest)
+    assert not model.requests
 
 
 def test_transcript_keeps_the_compaction_summary_when_trimming() -> None:
@@ -1803,6 +1748,7 @@ async def _answer(
     model_name: str = "default",
     settings: ModelRequest = EMPTY_REQUEST,
     managed: frozenset[str] = frozenset(),
+    metadata: dict[str, Any] | None = None,
 ) -> None:
     """Run one response on the owned loop with the skill review's capture installed, as a counting response does.
 
@@ -1832,6 +1778,7 @@ async def _answer(
             hooks=hooks,
             request_template=settings,
             persist=None,
+            metadata=metadata,
         ),
     )
 

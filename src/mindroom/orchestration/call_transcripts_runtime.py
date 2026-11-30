@@ -14,8 +14,7 @@ from mindroom.call_transcripts.service import AgentCallRoom, CallTranscriptServi
 from mindroom.call_transcripts.store import CallTranscriptStore, database_path
 from mindroom.call_transcripts.transcriber import SpeechTranscriber
 from mindroom.logging_config import get_logger
-from mindroom.room_model_policy import RoomModelPolicy, resolve_room_model_policy
-from mindroom.room_settings import refresh_allowed_models
+from mindroom.room_model_policy import RoomModelPolicy, refresh_joined_room_model_lock, resolve_room_model_policy
 from mindroom.room_steward import room_poster, room_steward
 
 if TYPE_CHECKING:
@@ -139,9 +138,8 @@ class CallTranscriptsRuntimeCoordinator:
 
     async def _room_policy(self, room_id: str) -> RoomModelPolicy | None:
         client = _synced_client(room_steward(self.bots(), room_id))
-        if client is None:
-            return RoomModelPolicy(room_id, (), "Could not verify room model lock without a synced room steward")
-        await refresh_allowed_models(client, self.runtime_paths, room_id)
+        if not await refresh_joined_room_model_lock(self.runtime_paths, room_id, client):
+            return RoomModelPolicy(room_id, (), "Could not verify room model lock through a synced room steward")
         return resolve_room_model_policy(self.config_provider(), self.runtime_paths, room_id)
 
     def _ready(self, room_id: str) -> bool:

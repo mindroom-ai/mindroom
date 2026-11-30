@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from time import time_ns
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import quote
@@ -23,7 +22,7 @@ from nio.crypto.attachments import encrypt_attachment
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.main import Config
-from mindroom.constants import FORK_CONTENT_KEY, STREAM_STATUS_COMPLETED, STREAM_STATUS_KEY, STREAM_STATUS_PENDING
+from mindroom.constants import STREAM_STATUS_COMPLETED, STREAM_STATUS_KEY, STREAM_STATUS_PENDING
 from mindroom.event_journal import DepartureSource, EventClass, EventKind, HydrationPolicy, journal, views
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.principal_rows import PrincipalRows
@@ -36,7 +35,7 @@ from mindroom.matrix.conversation_hydration import (
 )
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
-from mindroom.room_settings import ALLOWED_MODELS, refresh_allowed_models, room_history_cutoff_ms, write_room_setting
+from mindroom.room_settings import ALLOWED_MODELS, write_room_setting
 from mindroom.thread_export import ThreadExportSource, ThreadExportTarget, export_threads_to_sources, projected_history
 from mindroom.thread_export.models import ThreadExportRoom
 from mindroom.thread_export.projected_history import (
@@ -948,7 +947,7 @@ async def workspace_pass(
     seed_unlocked_room(runtime_paths, ROOM)
     output_dir = tmp_path / "exports"
     source = ThreadExportSource(
-        client=homeserver,  # type: ignore[arg-type]
+        client=RoomStateHomeserver().client(),
         reader=reader_for(store, homeserver),
         rooms=(ThreadExportRoom(key="room", room_id=ROOM, alias="", name="Room"),),
         entity_name="router",
@@ -971,100 +970,69 @@ async def workspace_pass(
     return [message["body"] for message in yaml.safe_load(exported_file.read_text(encoding="utf-8"))["messages"]]
 
 
-async def test_first_export_after_unlock_does_not_backfill_private_turns(
+async def test_export_retracts_a_live_lock_and_restores_history_after_unlock(
     router: PrincipalStore,
     tmp_path: Path,
 ) -> None:
-    """The workspace pass can miss the entire locked interval and still never republish its thread messages."""
-    paths = runtime_paths_for(thread_export_config(tmp_path))
+    """An unknown lock preserves the file, a verified lock removes it, and an unlock restores all history."""
+    config = thread_export_config(tmp_path)
+    paths = runtime_paths_for(config)
     client = RoomStateHomeserver().client()
     homeserver = FakeHomeserver()
-    exported: ExportedThreads = {}
-    serve_thread(homeserver, raw(ROOT, "public before lock", ts=100), [])
-    assert await workspace_pass(router, homeserver, tmp_path, exported) == ["public before lock"]
+    room = ThreadExportRoom(key="room", room_id=ROOM, alias="", name="Room")
+    output_dir = tmp_path / "exports"
+    thread_file = output_dir / room.key / f"{quote(ROOT, safe='')}.yaml"
+    source = ThreadExportSource(
+        client=client,
+        reader=reader_for(router, homeserver),
+        rooms=(room,),
+        entity_name="router",
+        membership_index=AgentReplyMembershipIndex(),
+        exported={},
+    )
+
+    async def run_pass() -> int:
+        with patch(
+            "mindroom.thread_export.execution.enumerate_room_thread_root_ids",
+            new=AsyncMock(return_value=([ROOT], False)),
+        ):
+            (stats,) = await export_threads_to_sources(
+                config=config,
+                runtime_paths=paths,
+                sources=(source,),
+                targets=(ThreadExportTarget(output_dir=output_dir),),
+                full_pass=True,
+            )
+        return stats.failures
+
+    root = raw(ROOT, "before lock", ts=100)
+    serve_thread(homeserver, root, [])
+    assert await run_pass() == 0
+    original = thread_file.read_bytes()
+
+    assert await write_room_setting(ALLOWED_MODELS, client, paths, ROOM, None)
+    with patch.object(client, "room_get_state_event", new=AsyncMock(side_effect=TimeoutError)):
+        assert await run_pass() == 1
+    assert thread_file.read_bytes() == original
+
+    # A departed client would still receive the unlocked state from this test homeserver.
+    with patch.object(client, "rooms", {}):
+        client.room_get_state_event.reset_mock()
+        assert await run_pass() == 1
+        client.room_get_state_event.assert_not_awaited()
+        assert thread_file.read_bytes() == original
 
     assert await write_room_setting(ALLOWED_MODELS, client, paths, ROOM, ("default",))
-    private = raw("$private", "locked turn", ts=time_ns() // 1_000_000, thread_id=ROOT)
-    await admit_live(router, [private])
+    reply = raw("$private", "during lock", ts=200, thread_id=ROOT)
+    serve_thread(homeserver, root, [reply])
+    await admit_live(router, [reply])
+    assert await run_pass() == 0
+    assert not thread_file.exists()
+
     assert await write_room_setting(ALLOWED_MODELS, client, paths, ROOM, None)
-    await refresh_allowed_models(client, paths, ROOM, force=True)
-    cutoff_ms = room_history_cutoff_ms(paths, ROOM)
-    assert cutoff_ms is not None
-    assert private["origin_server_ts"] <= cutoff_ms
-    await admit_live(
-        router,
-        [
-            raw(
-                "$public",
-                "> <@alice:example.org> locked turn\n\npublic after unlock",
-                ts=cutoff_ms + 1,
-                extra_content={
-                    "m.relates_to": {
-                        "rel_type": "m.thread",
-                        "event_id": ROOT,
-                        "m.in_reply_to": {"event_id": "$private"},
-                    },
-                },
-            ),
-            raw("$private-edit", "locked turn edited after unlock", ts=cutoff_ms + 2, replaces="$private"),
-            raw("$quote", "> proposed wording\n\nPublic feedback", ts=cutoff_ms + 4, thread_id=ROOT),
-            raw(
-                "$derived-title",
-                "summarized locked turn",
-                ts=cutoff_ms + 3,
-                sender=ROUTER,
-                thread_id=ROOT,
-                extra_content={THREAD_SUMMARY_KEY: {"model": "default", "summary": "summarized locked turn"}},
-            ),
-        ],
-    )
-
-    assert await workspace_pass(router, homeserver, tmp_path, exported) == [
-        "public after unlock",
-        "> proposed wording\n\nPublic feedback",
-    ]
-
-
-@pytest.mark.parametrize("private_parent", [True, False], ids=["old-parent", "new-parent"])
-@pytest.mark.parametrize("parent_room", [ROOM, "!parent:example.org"], ids=["same-room", "cross-room"])
-async def test_export_keeps_a_forks_title_only_for_a_public_parent(
-    router: PrincipalStore,
-    tmp_path: Path,
-    parent_room: str,
-    *,
-    private_parent: bool,
-) -> None:
-    """A fresh fork can only export a copied title from a parent started after its room unlocked."""
-    paths = runtime_paths_for(thread_export_config(tmp_path))
-    client = RoomStateHomeserver().client()
-    assert await write_room_setting(ALLOWED_MODELS, client, paths, parent_room, ("default",))
-    assert await write_room_setting(ALLOWED_MODELS, client, paths, parent_room, None)
-    await refresh_allowed_models(client, paths, parent_room, force=True)
-    cutoff_ms = room_history_cutoff_ms(paths, parent_room)
-    assert cutoff_ms is not None
-    homeserver = FakeHomeserver()
-    fork = raw(
-        ROOT,
-        "fresh fork",
-        ts=cutoff_ms + 1,
-        extra_content={FORK_CONTENT_KEY: {"room_id": parent_room, "thread_id": "$parent", "event_id": "$parent"}},
-    )
-    title = "parent title (forked)"
-    homeserver.events["$parent"] = raw("$parent", "parent", ts=cutoff_ms + (-1 if private_parent else 1))
-    notice = raw(
-        "$copied-title",
-        title,
-        ts=cutoff_ms + 2,
-        sender=ROUTER,
-        thread_id=ROOT,
-        extra_content={
-            "msgtype": "m.notice",
-            THREAD_SUMMARY_KEY: {"summary": title, "model": "default", "generated_at": "2026-11-30T00:00:00+00:00"},
-        },
-    )
-    serve_thread(homeserver, fork, [notice])
-    expected = ["fresh fork"] if private_parent else ["fresh fork", title]
-    assert await workspace_pass(router, homeserver, tmp_path, {}) == expected
+    assert await run_pass() == 0
+    payload = yaml.safe_load(thread_file.read_text(encoding="utf-8"))
+    assert [message["body"] for message in payload["messages"]] == ["before lock", "during lock"]
 
 
 async def test_a_rejoin_after_a_cold_export_exports_what_changed_while_away(

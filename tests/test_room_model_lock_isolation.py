@@ -153,7 +153,8 @@ async def test_thread_export_full_pass_retracts_locks_but_retains_unverified_roo
     )
     for room in rooms:
         write_thread_payload(output, room, "$thread", {"thread": {"id": "$thread"}, "messages": []})
-    client = Mock()
+    observer_id = "@agent:example.test"
+    client = Mock(rooms={room.room_id: nio.MatrixRoom(room.room_id, observer_id) for room in rooms})
     client.room_get_state_event = AsyncMock(
         side_effect=[
             nio.RoomGetStateEventResponse({"value": []}, *LOCK_STATE_EVENT, locked.room_id),
@@ -418,6 +419,7 @@ def _lock_reader(
 ) -> RoomLockReader:
     runtime = _MultiAgentOrchestrator(config=config, runtime_paths=paths)
     client = AsyncMock()
+    client.rooms = {room: nio.MatrixRoom(room, "@bot:localhost")}
     client.room_get_state_event.side_effect = [
         item
         if isinstance(item, Exception)
@@ -732,21 +734,32 @@ async def test_detached_room_origin_requires_a_recent_observation(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_trigger_triage_checks_watched_rooms_live_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("origin_room_ids", [(), (_ROOM_B,)], ids=["legacy-watch", "authored-in-target"])
+async def test_trigger_triage_checks_watched_rooms_live_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    origin_room_ids: tuple[str, ...],
+) -> None:
     """A disallowed judge never sees the watched room's event, even when the target is unlocked."""
     config = _trigger_config(tmp_path)
-    homeserver = RoomStateHomeserver()
-    homeserver.events[STATE] = {"value": ["cheap"]}
-    client = homeserver.client()
-    bot = _bot(client=client)
+    client = RoomStateHomeserver().client()
     client.rooms = {_ROOM_A: Mock(), _ROOM_B: Mock()}
+
+    def read_state(room_id: str, event_type: str, state_key: str) -> nio.RoomGetStateEventResponse:
+        content = {"value": ["cheap"]} if room_id == _ROOM_A else {}
+        return nio.RoomGetStateEventResponse(content, event_type, state_key, room_id)
+
+    client.room_get_state_event.side_effect = read_state
+    bot = _bot(client=client)
     service = ReactiveTriggerService(
         runtime_paths=runtime_paths_for(config),
         config_provider=lambda: config,
         bots=lambda: {"research": bot},
         memberships=Mock(),
     )
-    rule = _rule(triage=TriageSpec(instructions="Review", judgment="default"))
+    rule = _rule(triage=TriageSpec(instructions="Review", judgment="default")).model_copy(
+        update={"origin_room_ids": origin_room_ids},
+    )
     store = service.store
     assert store is not None
     store.create_trigger(rule)
@@ -764,7 +777,9 @@ async def test_trigger_triage_checks_watched_rooms_live_policy(tmp_path: Path, m
     assert firing is not None
     assert firing.status == "triaged_no"
     assert firing.triage_reason == "room_model_lock"
-    client.room_get_state_event.assert_awaited_once_with(_ROOM_A, *STATE)
+    assert sorted(call.args for call in client.room_get_state_event.await_args_list) == sorted(
+        (room_id, *STATE) for room_id in (*origin_room_ids, _ROOM_A)
+    )
 
 
 @pytest.mark.asyncio

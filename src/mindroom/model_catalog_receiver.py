@@ -27,9 +27,10 @@ from mindroom.room_model_lock_status import external_tool_agents, public_matrix_
 from mindroom.room_model_policy import (
     configured_room_model_ceiling,
     redirect_model_for_policy,
+    refresh_joined_room_model_lock,
     resolve_room_model_policy,
 )
-from mindroom.room_settings import MODEL, cached_allowed_models_state, refresh_allowed_models, refresh_room_setting
+from mindroom.room_settings import MODEL, cached_allowed_models_state, refresh_room_setting
 from mindroom.thread_models import resolve_thread_model_override
 from mindroom.turn_model import resolve_inherited_model
 
@@ -300,7 +301,7 @@ class _Receiver:
         scope = await self._scope(event, request, config)
         (entries, revision), _, _ = await asyncio.gather(
             self.catalog.snapshot(config),
-            refresh_allowed_models(self.client, self.paths, request.room_id),
+            refresh_joined_room_model_lock(self.paths, request.room_id, self.client),
             refresh_room_setting(MODEL, self.client, self.paths, request.room_id, put_state=None),
         )
         selection = await asyncio.to_thread(self._selection, request, config, scope)

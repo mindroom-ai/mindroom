@@ -43,7 +43,7 @@ from mindroom.matrix.client_room_admin import get_room_members
 from mindroom.matrix.personal_room_store import personal_room_record_path, read_personal_room
 from mindroom.matrix.state import resolve_room_id
 from mindroom.requester_identity import agent_instances, is_human_requester_id, resolve_human_requester_alias
-from mindroom.room_settings import refresh_allowed_models
+from mindroom.room_model_policy import refresh_joined_room_model_lock
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.thread_summary.notices import ThreadSummaryWriteError, set_manual_thread_summary
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, set_thread_tag
@@ -52,8 +52,6 @@ from mindroom.tool_system.worker_routing import build_requester_execution_identi
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from pathlib import Path
-
-    import nio
 
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.automations.registry import AutomationDefinition
@@ -166,14 +164,17 @@ def _state_dir(runtime_paths: RuntimePaths, chain: _Chain, state_root: Path) -> 
     return primary_records_dir(state_root, runtime_paths) / "automations"
 
 
-def _export_room_refresher(client: nio.AsyncClient | None, runtime_paths: RuntimePaths) -> Callable[[str], None] | None:
-    """Let the synchronous check refresh an export room on the Matrix client's event loop."""
-    if client is None:
-        return None
+def _export_room_refresher(bot: AgentBot, runtime_paths: RuntimePaths) -> Callable[[str], bool]:
+    """Let the synchronous check verify an export room on the Matrix client's event loop."""
     loop = asyncio.get_running_loop()
 
-    def refresh(room_id: str) -> None:
-        asyncio.run_coroutine_threadsafe(refresh_allowed_models(client, runtime_paths, room_id), loop).result()
+    async def verify(room_id: str) -> bool:
+        steward = bot.orchestrator.room_steward(room_id)
+        client = steward.client if steward is not None else bot.client
+        return await refresh_joined_room_model_lock(runtime_paths, room_id, client, force=True) is True
+
+    def refresh(room_id: str) -> bool:
+        return asyncio.run_coroutine_threadsafe(verify(room_id), loop).result()
 
     return refresh
 
@@ -183,7 +184,7 @@ def _check(
     runtime_paths: RuntimePaths,
     chain: _Chain,
     definition: AutomationDefinition,
-    refresh_export_room: Callable[[str], None] | None,
+    refresh_export_room: Callable[[str], bool] | None,
 ) -> Ask | None:
     """Run one automation's check; raises ``OSError`` or ``ValueError`` when it cannot read what it checks."""
     agent_name, automation = chain.agent_name, chain.settings
@@ -383,7 +384,7 @@ class AutomationRunner:
                     self.runtime_paths,
                     chain,
                     definition,
-                    _export_room_refresher(bot.client, self.runtime_paths),
+                    _export_room_refresher(bot, self.runtime_paths),
                 )
             except (OSError, ValueError) as exc:
                 logger.warning(

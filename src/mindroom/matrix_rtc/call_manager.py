@@ -96,10 +96,11 @@ from mindroom.room_model_policy import (
     policy_allows_speech_service,
     policy_is_subset_of,
     redirect_model_for_policy,
+    refresh_joined_room_model_lock,
     resolve_room_model_policy,
     room_model_policy_scope,
 )
-from mindroom.room_settings import read_room_state_with_model_lock, refresh_allowed_models
+from mindroom.room_settings import read_room_state_with_model_lock
 from mindroom.session_ids import create_session_id
 from mindroom.timing import elapsed_ms_between
 from mindroom.token_counting.counts import count
@@ -1276,6 +1277,8 @@ class CallManager:
         Returns ``None`` when the room state could not be read, so callers can
         distinguish "the call is empty" from a transient homeserver error.
         """
+        if room_id not in self._client.rooms:
+            return None
         try:
             async with asyncio.timeout(_STATE_FETCH_TIMEOUT_S):
                 response = await read_room_state_with_model_lock(self._client, self._runtime_paths, room_id)
@@ -1780,9 +1783,11 @@ class CallManager:
         context = self._call_room_context(room_id, requester_id)
         if context is None:
             return None
-        # The origin reader itself requires the agent to be joined there. A lock may predate our sync.
-        if origin.room_id in self._client.rooms and origin.room_id != room_id:
-            await refresh_allowed_models(self._client, self._runtime_paths, origin.room_id)
+        # The origin reader checks membership before reading history. Only a joined observer can refresh its lock.
+        if origin.room_id != room_id:
+            verified = await refresh_joined_room_model_lock(self._runtime_paths, origin.room_id, self._client)
+            if verified is False:
+                return None
         call_policy = effective_room_policy(
             self._config,
             self._runtime_paths,
@@ -1888,9 +1893,12 @@ class CallManager:
                     return
                 source = effective_room_policy(self._config, self._runtime_paths, room_id, current_policy=source_policy)
                 if source is not None:
-                    if source.is_fail_closed:
+                    if source.is_fail_closed or not await refresh_joined_room_model_lock(
+                        self._runtime_paths,
+                        origin.room_id,
+                        self._client,
+                    ):
                         return
-                    await refresh_allowed_models(self._client, self._runtime_paths, origin.room_id)
                     destination = self._room_policy(origin.room_id)
                     source = effective_room_policy(self._config, self._runtime_paths, room_id, current_policy=source)
                     if (

@@ -15,13 +15,14 @@ import yaml
 
 from mindroom.agents import create_agent
 from mindroom.config.resolution import agent_policy, agent_tool_facts
-from mindroom.constants import SKIP_MENTIONS_KEY
+from mindroom.constants import SKIP_MENTIONS_KEY, tracking_dir
 from mindroom.contacts import flow
 from mindroom.contacts.store import ContactParty, ContactRecord, contact_room_ids, read_contacts, update_contacts
 from mindroom.custom_tools.contacts import ContactsTools
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
 from mindroom.message_target import MessageTarget
+from mindroom.room_model_policy import RoomModelPolicy, room_model_policy_scope
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -236,6 +237,21 @@ async def test_a_personal_agent_without_contacts_cannot_request(tmp_path: Path) 
     config, paths = _setup(tmp_path, contacts=False)
     with pytest.raises(ValueError, match=r"^contacts are not enabled for mind_alice"):
         await _request(config, paths, _runtime(), target=CAROL)
+
+
+@pytest.mark.asyncio
+async def test_a_locked_room_cannot_store_or_post_a_contact_request(tmp_path: Path) -> None:
+    """Private reason and rules stay out of both the contacts file and the target's personal room."""
+    config, paths = _setup(tmp_path)
+    with (
+        _delivered() as send,
+        room_model_policy_scope(RoomModelPolicy(ORIGIN_ROOM, ("default",))),
+        pytest.raises(ValueError, match="room model lock"),
+    ):
+        await _request(config, paths, _runtime(), reason="Private reason", rules="Private rules")
+
+    assert not (tracking_dir(paths) / "contacts.json").exists()
+    send.assert_not_awaited()
 
 
 @pytest.mark.asyncio

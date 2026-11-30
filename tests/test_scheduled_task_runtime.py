@@ -18,6 +18,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.orchestration.entity_fleet import _FleetShutdown
 from mindroom.orchestrator import _MultiAgentOrchestrator
+from mindroom.room_model_policy import active_lock_policy
 from mindroom.scheduling import runtime as scheduling_runtime
 from mindroom.scheduling.executor import ScheduledWorkflowOutcome
 from mindroom.scheduling.tasks import (
@@ -993,6 +994,27 @@ async def test_restore_skips_a_router_task_in_a_room_without_an_agent(tmp_path: 
     assert not runtime._runners
     assert room.task()["content"]["status"] == "pending"
     assert [log["task_id"] for log in logs if log["event"] == "scheduled_task_of_router_skipped"] == [TASK_ID]
+
+
+@pytest.mark.asyncio
+async def test_unverified_lock_scopes_hooks_without_suppressing_scheduled_post(tmp_path: Path) -> None:
+    """A task may post to its Matrix room even when outbound inference must fail closed."""
+    config, paths, ids = _config_and_ids(tmp_path)
+    client = make_matrix_client_mock(user_id=ids["general"])
+    client.room_get_state_event.return_value = nio.RoomGetStateEventError("unavailable", "M_UNKNOWN", ROOM_ID)
+    bot = scheduling_bot(client, agent_name="general")
+    runtime = _runtime(paths, config, {"general": bot})
+    runner = scheduling_runtime._TaskRunner(runtime, "general", ROOM_ID, TASK_ID)
+
+    async def send(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        policy = active_lock_policy()
+        assert policy is not None
+        assert policy.is_fail_closed
+        return SimpleNamespace(event_id="$trigger")
+
+    workflow = _workflow().model_copy(update={"thread_id": None})
+    with patch("mindroom.scheduling.executor.client_delivery.send_message_outcome", new=AsyncMock(side_effect=send)):
+        assert (await runner._execute(workflow)).status == "delivered"
 
 
 @pytest.mark.asyncio

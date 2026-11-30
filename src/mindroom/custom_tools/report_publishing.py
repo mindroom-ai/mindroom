@@ -19,9 +19,15 @@ from mindroom.report_publishing.store import (
     ReportPublishingError,
     ReportPublishingStore,
 )
-from mindroom.room_model_policy import RoomLockState, RoomModelPolicy, current_room_model_policy, room_lock_state
-from mindroom.room_settings import refresh_allowed_models
+from mindroom.room_model_policy import (
+    RoomLockState,
+    RoomModelPolicy,
+    current_room_model_policy,
+    refresh_joined_room_model_lock,
+    room_lock_state,
+)
 from mindroom.tool_system.authoring import Toolkit, tool
+from mindroom.tool_system.room_policy import tool_room_lock_observer
 from mindroom.workflow_runs.models import WorkflowRun, WorkflowRunState
 from mindroom.workflow_runs.store import (
     WorkflowRunNotFoundError,
@@ -227,8 +233,10 @@ async def _workflow_origins_allow_publication(context: ToolRuntimeContext, run: 
     paths, config = context.runtime_paths, context.current_config
     for room_id in dict.fromkeys((*run.origin_room_ids, run.room_id)):
         if room_id is not None and room_id.startswith("!"):
-            await refresh_allowed_models(context.client, paths, room_id)
-            if room_lock_state(config, paths, room_id, require_observed=True) is not RoomLockState.UNLOCKED:
+            client = tool_room_lock_observer(context, room_id)
+            if not await refresh_joined_room_model_lock(paths, room_id, client, force=True):
+                return False
+            if room_lock_state(config, paths, room_id) is not RoomLockState.UNLOCKED:
                 return False
     return True
 

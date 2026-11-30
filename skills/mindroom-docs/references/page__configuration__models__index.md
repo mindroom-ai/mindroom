@@ -956,10 +956,12 @@ room_allowed_models:
 A Matrix lock can narrow the YAML ceiling, never widen it. With both present, the room can use only aliases in both lists.
 A malformed lock, a lock containing only removed aliases, or an empty intersection stops inference instead of unlocking the room. If MindRoom cannot verify the Matrix lock state on a cold or expired read, it stops inference too.
 
-- `!room_model status` (or `!room_model`): show the room default, YAML ceiling, Matrix lock, effective models, and service permissions. Room members with access to the command can inspect without inference.
-- `!room_model lock`: lock to the base alias of the raw room default: the active Matrix `model` setting, the authored `room_models` entry, or the `default` model alias, in that order. This does not use an agent or team's model. If the Matrix lock cannot be verified or does not permit that default, name the new alias explicitly.
+- `!room_model /status` (or `!room_model`): show the room default, YAML ceiling, Matrix lock, effective models, and service permissions. Room members with access to the command can inspect without inference.
+- `!room_model lock`: lock to the base alias of the active Matrix `model` setting or, if absent, the `room_models` entry. If neither applies, the agents and teams configured to respond in the room must share one configured base alias. The router and reasoning levels do not count. MindRoom does not fall back to the global `default` alias. If no single base alias can be determined, the Matrix lock cannot be verified, or a valid current lock does not permit that alias, name the model explicitly.
 - `!room_model lock local local-fast`: write a Matrix lock with those aliases. Setting a new valid list can repair a fail-closed room.
-- `!room_model unlock`: clear only the Matrix lock, including a malformed one. A YAML ceiling still applies.
+- `!room_model /unlock`: clear only the Matrix lock, including a malformed one. A YAML ceiling still applies.
+
+A bare argument that matches a model alias selects that model. If `status`, `unlock`, or `lock` is also a model alias, use `!room_model /status`, `!room_model /unlock`, or `!room_model lock <model ...>` for lock management.
 
 Only Matrix room admins can change the default or lock. An explicit choice outside the lock, including a thread picker selection, is rejected. Reasoning levels of an allowed model are still selectable.
 Inherited choices outside the lock use the room default if permitted, otherwise the first allowed alias. Provider and budget fallbacks never switch to a disallowed model.

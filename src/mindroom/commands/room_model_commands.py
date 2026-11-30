@@ -9,11 +9,13 @@ import aiohttp
 from mindroom.commands.model_commands import available_models_text
 from mindroom.commands.parsing import room_model_lock_operation
 from mindroom.config.models import split_model_reference, unsupported_level_message
-from mindroom.entity_resolution import resolve_room_scoped_value
+from mindroom.config.resolution import entity_model_name
+from mindroom.entity_resolution import configured_routable_entity_names_for_room, resolve_room_scoped_value
 from mindroom.matrix.client_room_admin import get_room_members, room_admin_power_user
 from mindroom.room_model_lock_status import external_tool_agents, public_matrix_lock_aliases, room_lock_service_statuses
 from mindroom.room_model_policy import (
     configured_room_model_ceiling,
+    refresh_joined_room_model_lock,
     resolve_room_model_policy,
     room_model_selection_denial,
 )
@@ -22,7 +24,6 @@ from mindroom.room_settings import (
     MODEL,
     cached_allowed_models_state,
     classify_room_model,
-    refresh_allowed_models,
     refresh_room_setting,
     write_room_setting,
 )
@@ -39,18 +40,26 @@ if TYPE_CHECKING:
     from mindroom.room_settings import SettingRead
 
 _RESET_ARGUMENTS = frozenset({"reset", "clear"})
+_LOCK_READ_FAILURE = "❌ Could not verify the current Matrix model lock."
 
 
 def _aliases(aliases: Iterable[str], *, empty: str = "none") -> str:
     return ", ".join(f"`{name}`" for name in aliases) or empty
 
 
-def _default_model(config: Config, paths: RuntimePaths, room_id: str, model: str | None) -> str:
-    return (
-        classify_room_model(model, config.models).active
-        or resolve_room_scoped_value(config.room_models, room_id, paths)
-        or "default"
+def _default_model(config: Config, paths: RuntimePaths, room_id: str, model: str | None) -> str | None:
+    override = classify_room_model(model, config.models).active or resolve_room_scoped_value(
+        config.room_models,
+        room_id,
+        paths,
     )
+    if override is not None:
+        return override
+    bases = {
+        split_model_reference(entity_model_name(config, name))[0]
+        for name in configured_routable_entity_names_for_room(config, room_id, paths)
+    }
+    return next(iter(bases)) if len(bases) == 1 else None
 
 
 async def _service_summary(
@@ -82,6 +91,8 @@ async def _show_room_model(
     paths: RuntimePaths,
     room_id: str,
     read: SettingRead[str],
+    *,
+    lock_verified: bool,
 ) -> str:
     model = classify_room_model(read.value, config.models)
     if not read.ok:
@@ -93,16 +104,14 @@ async def _show_room_model(
         current = f"Stored room model override{' ' + label if label else ''} is unavailable and ignored."
     else:
         current = "No room model override is set; configured room or entity models define the room default."
+    default = _default_model(config, paths, room_id, read.value)
+    default_label = f"`{default}`" if default is not None else "no single configured model"
+    if not lock_verified:
+        return f"{current}\n\nRoom default: {default_label}\n{_LOCK_READ_FAILURE}"
     state = cached_allowed_models_state(paths, room_id)
     policy = resolve_room_model_policy(config, paths, room_id)
     ceiling = configured_room_model_ceiling(config, paths, room_id)
-    matrix = (
-        "malformed"
-        if state.malformed
-        else "unverified"
-        if state.read_failed_unverified
-        else _aliases(public_matrix_lock_aliases(state.values))
-    )
+    matrix = "malformed" if state.malformed else _aliases(public_matrix_lock_aliases(state.values))
     effective = "unrestricted" if policy is None else _aliases(policy.allowed_models)
     reason = (
         f"\nModel lock is fail-closed: {policy.fail_closed_reason or 'No models are permitted'}."
@@ -111,12 +120,12 @@ async def _show_room_model(
     )
     return (
         f"{current} Thread model overrides still take precedence when permitted.\n\n"
-        f"Room default: `{_default_model(config, paths, room_id, read.value)}`\n"
+        f"Room default: {default_label}\n"
         f"YAML ceiling: {_aliases(ceiling or ())}\nMatrix lock: {matrix}\nEffective models: {effective}{reason}\n"
         f"{await _service_summary(client, config, paths, room_id, policy)}\n\n"
         f"**Available models:**\n{available_models_text(config)}\n\n"
         "Use `/room_model <name>` to set a default, `/room_model reset` to clear it, "
-        "or `/room_model lock [model ...]` and `/room_model unlock` to change the Matrix model lock."
+        "or `/room_model lock <model ...>` and `/room_model /unlock` to change the Matrix model lock."
     )
 
 
@@ -140,12 +149,11 @@ async def _implicit_lock_denial(
     room_id: str,
     alias: str,
 ) -> str | None:
-    matrix = await refresh_allowed_models(client, paths, room_id, force=True)
-    if matrix.read_failed_unverified:
-        return f"❌ Could not verify the current Matrix model lock. {_IMPLICIT_LOCK_HINT}"
+    if not await refresh_joined_room_model_lock(paths, room_id, client, force=True):
+        return f"{_LOCK_READ_FAILURE} {_IMPLICIT_LOCK_HINT}"
     policy = resolve_room_model_policy(config, paths, room_id)
     if (
-        matrix.values is not None
+        cached_allowed_models_state(paths, room_id).values is not None
         and policy is not None
         and not policy.is_fail_closed
         and not policy.allows_model(alias)
@@ -168,14 +176,17 @@ async def _change_model_lock(  # noqa: PLR0911 - each validation and write outco
     values = None
     if operation == "unlock":
         if aliases:
-            return "❌ Use `/room_model unlock` without model aliases."
+            return "❌ Use `/room_model /unlock` without model aliases."
     else:
         values = aliases
         if not aliases:
             read = await refresh_room_setting(MODEL, client, paths, room_id, force=True, put_state=put_state)
             if not read.ok:
                 return f"❌ Could not read the room default. {_IMPLICIT_LOCK_HINT}"
-            values = (split_model_reference(_default_model(config, paths, room_id, read.value))[0],)
+            default = _default_model(config, paths, room_id, read.value)
+            if default is None:
+                return f"❌ No single room default could be resolved. {_IMPLICIT_LOCK_HINT}"
+            values = (split_model_reference(default)[0],)
         if error := _lock_validation(values, config, ceiling):
             return error if aliases else f"{error} {_IMPLICIT_LOCK_HINT}"
         if not aliases and (denial := await _implicit_lock_denial(client, config, paths, room_id, values[0])):
@@ -193,7 +204,7 @@ async def _change_model_lock(  # noqa: PLR0911 - each validation and write outco
     )
 
 
-async def handle_room_model_command(  # noqa: PLR0911 - one answer per command outcome
+async def handle_room_model_command(  # noqa: C901, PLR0911 - one answer per command outcome
     args_text: str,
     *,
     client: nio.AsyncClient,
@@ -233,9 +244,11 @@ async def handle_room_model_command(  # noqa: PLR0911 - one answer per command o
         force=True,
         put_state=None if inspect else put_state,
     )
-    await refresh_allowed_models(client, runtime_paths, room_id, force=True)
+    lock_verified = await refresh_joined_room_model_lock(runtime_paths, room_id, client, force=True)
     if inspect:
-        return await _show_room_model(client, config, runtime_paths, room_id, read)
+        return await _show_room_model(client, config, runtime_paths, room_id, read, lock_verified=bool(lock_verified))
+    if not lock_verified:
+        return _LOCK_READ_FAILURE
 
     model_name = requested if named_model else None
     if model_name is not None:

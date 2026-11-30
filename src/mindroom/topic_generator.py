@@ -18,10 +18,10 @@ from mindroom.providers import registry as provider_registry
 from mindroom.room_model_policy import (
     active_lock_policy,
     redirect_model_for_policy,
+    refresh_joined_room_model_lock,
     resolve_origin_rooms_policy,
     room_model_policy_scope,
 )
-from mindroom.room_settings import refresh_allowed_models
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
@@ -162,8 +162,11 @@ async def ensure_room_has_topic(
     topic = configured_room_topic(room_key, config)
     if topic is None:
         logger.info("generate_room_topic", room_id=room_id, room_key=room_key, room_name=room_name)
-        await refresh_allowed_models(client, runtime_paths, room_id)
-        topic = await generate_room_topic_ai(room_key, room_name, config, runtime_paths, room_id=room_id)
+        # Reconciliation can run before the client's first sync; its live state snapshot proves the join instead.
+        membership = snapshot.events.get(("m.room.member", client.user_id), {}) if snapshot is not None else {}
+        joined_rooms = (room_id,) if membership.get("membership") == "join" else None
+        if await refresh_joined_room_model_lock(runtime_paths, room_id, client, joined_rooms=joined_rooms):
+            topic = await generate_room_topic_ai(room_key, room_name, config, runtime_paths, room_id=room_id)
         if topic is None:
             logger.warning("generate_room_topic_failed", room_id=room_id, room_key=room_key)
             return False

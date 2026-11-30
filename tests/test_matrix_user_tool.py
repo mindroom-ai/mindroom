@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import json
 import logging
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import aiohttp
+import nio
 import pytest
 from aiohttp.client_reqrep import ConnectionKey
 from structlog.testing import capture_logs
 
+from mindroom import room_settings
 from mindroom.api.config_lifecycle import ApiSnapshot
 from mindroom.api.connection_agents import AgentToolContext, resolve_connection_agent, resolve_connection_user
 from mindroom.attachments.storage import load_attachment
@@ -29,6 +32,7 @@ from mindroom.tool_system.tool_function import ToolGate
 from tests.agent_tool_helpers import call_entrypoint, toolkit_offers
 from tests.matrix_user_helpers import (
     AGENT,
+    JOINED_ROOMS_PATH,
     OWNER,
     ROOM,
     ROOM_NEEDED,
@@ -49,6 +53,7 @@ from tests.matrix_user_helpers import (
     sync_answer,
     text_message,
 )
+from tests.room_settings_helpers import RoomStateHomeserver
 from tests.tool_approval_helpers import gated_functions
 from tests.tool_position_helpers import _SHELL, _marked
 
@@ -95,7 +100,12 @@ def gateway_agent(config: Config, paths: RuntimePaths) -> AgentToolContext:
 @pytest.fixture
 def homeserver() -> FakeHomeserver:
     """The homeserver, listing one room for Alice."""
-    return FakeHomeserver({SYNC_PATH: sync_answer(join={ROOM: joined_room("Planning", unread=2)})})
+    return FakeHomeserver(
+        {
+            SYNC_PATH: sync_answer(join={ROOM: joined_room("Planning", unread=2)}),
+            JOINED_ROOMS_PATH: {"joined_rooms": [ROOM]},
+        },
+    )
 
 
 @pytest.mark.asyncio
@@ -105,7 +115,8 @@ async def test_the_owner_reads_their_rooms(config: Config, paths: RuntimePaths, 
         result = await owner_toolkit(config, paths).matrix_user_read(action="rooms")
 
     assert json.loads(result) == ok_result("rooms", rooms=[f"{ROOM} | Planning | unread 2"], left_out=0)
-    [request] = homeserver.requests
+    request, proof = homeserver.requests
+    assert (proof.path, proof.query["user_id"]) == (JOINED_ROOMS_PATH, [OWNER])
     assert request.query["user_id"] == [OWNER]
     assert request.headers["Authorization"] == f"Bearer {TOKEN}"
     assert homeserver.closed
@@ -234,7 +245,12 @@ async def test_a_timeout_says_the_homeserver_took_too_long(
 @pytest.mark.asyncio
 async def test_results_keep_non_ascii_text_as_is(config: Config, paths: RuntimePaths) -> None:
     """Names reach the model as written, not as escapes that cost several tokens each."""
-    homeserver = FakeHomeserver({SYNC_PATH: sync_answer(join={ROOM: joined_room("Café ☕")})})
+    homeserver = FakeHomeserver(
+        {
+            SYNC_PATH: sync_answer(join={ROOM: joined_room("Café ☕")}),
+            JOINED_ROOMS_PATH: {"joined_rooms": [ROOM]},
+        },
+    )
 
     with owner_turn(config, paths), homeserver.serving_the_toolkit():
         result = await owner_toolkit(config, paths).matrix_user_read(action="rooms")
@@ -308,6 +324,7 @@ async def test_a_blank_read_argument_is_left_out(
     """A blank argument, as a model may send for one it means to leave out, asks the homeserver what leaving it out does."""
     homeserver = FakeHomeserver(
         {
+            JOINED_ROOMS_PATH: {"joined_rooms": [ROOM]},
             f"/_matrix/client/v3/rooms/{ROOM}/messages": {"chunk": []},
             "/_matrix/client/v3/search": search_answer(),
         },
@@ -320,7 +337,7 @@ async def test_a_blank_read_argument_is_left_out(
 
     assert json.loads(without)["status"] == "ok"
     assert with_blank == without
-    first, second = homeserver.requests
+    first, second = (request for request in homeserver.requests if request.path != JOINED_ROOMS_PATH)
     assert (second.method, second.url, second.body) == (first.method, first.url, first.body)
 
 
@@ -340,6 +357,7 @@ async def test_a_room_named_by_alias_is_resolved_for_reads(
     homeserver = FakeHomeserver(
         {
             DIRECTORY_PATH: {"room_id": ALIASED_ROOM, "servers": ["example.com"]},
+            JOINED_ROOMS_PATH: {"joined_rooms": [ALIASED_ROOM]},
             f"{room_path}/messages": {"chunk": [room_event("$newest", "m.room.message", {"body": "Hi"})]},
             f"{room_path}/joined_members": {"joined": {}},
         },
@@ -349,8 +367,9 @@ async def test_a_room_named_by_alias_is_resolved_for_reads(
         result = await owner_toolkit(config, paths).matrix_user_read(action=action, room_id=ALIAS)
 
     assert json.loads(result)["status"] == "ok"
-    lookup, first, *_ = homeserver.requests
+    lookup, proof, first, *_ = homeserver.requests
     assert (lookup.method, lookup.path, lookup.query["user_id"]) == ("GET", DIRECTORY_PATH, [OWNER])
+    assert proof.path == JOINED_ROOMS_PATH
     assert first.path == f"{room_path}/{first_request}"
     assert all(ALIAS not in request.path for request in homeserver.requests[1:])
 
@@ -365,6 +384,7 @@ async def test_a_search_in_a_room_named_by_alias_searches_the_room_it_names(
     homeserver = FakeHomeserver(
         {
             DIRECTORY_PATH: {"room_id": ALIASED_ROOM, "servers": ["example.com"]},
+            JOINED_ROOMS_PATH: {"joined_rooms": [ALIASED_ROOM]},
             search_path: search_answer(),
         },
     )
@@ -373,8 +393,9 @@ async def test_a_search_in_a_room_named_by_alias_searches_the_room_it_names(
         result = await owner_toolkit(config, paths).matrix_user_read(action="search", query="budget", room_id=ALIAS)
 
     assert json.loads(result)["status"] == "ok"
-    lookup, search = homeserver.requests
+    lookup, proof, search = homeserver.requests
     assert (lookup.method, lookup.path) == ("GET", DIRECTORY_PATH)
+    assert proof.path == JOINED_ROOMS_PATH
     assert (search.method, search.path) == ("POST", search_path)
     assert search.body["search_categories"]["room_events"]["filter"]["rooms"] == [ALIASED_ROOM]
 
@@ -386,6 +407,7 @@ async def test_owner_search_filters_locked_room_hits(config: Config, paths: Runt
     homeserver = FakeHomeserver(
         {
             locked: {"value": ["default"]},
+            JOINED_ROOMS_PATH: {"joined_rooms": [ROOM, ALIASED_ROOM]},
             "/_matrix/client/v3/search": search_answer(
                 text_message("$private", "private hit", room_id=ALIASED_ROOM),
                 text_message("$public", "public hit", room_id=ROOM),
@@ -398,13 +420,75 @@ async def test_owner_search_filters_locked_room_hits(config: Config, paths: Runt
     assert "public hit" in result
     assert "private hit" not in result
     assert len(homeserver.requests_to(locked)) == 1
+    assert len(homeserver.requests_to(JOINED_ROOMS_PATH)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locked", [False, True], ids=["uncached", "cached-lock"])
+async def test_departed_owner_does_not_read_or_replace_model_lock_state(
+    config: Config,
+    paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    locked: bool,
+) -> None:
+    """Even if Matrix would return their old unlocked state, a departed owner is not a lock observer."""
+    room_path = f"/_matrix/client/v3/rooms/{ALIASED_ROOM}"
+    homeserver = FakeHomeserver(
+        {
+            JOINED_ROOMS_PATH: {"joined_rooms": [ROOM]},
+            f"{room_path}/state/{ROOM_SETTINGS_EVENT_TYPE}/allowed_models": {},
+            f"{room_path}/messages": {"chunk": [text_message("$private", "private history")]},
+        },
+    )
+    if locked:
+        room_settings.observe_room_settings_event(
+            paths,
+            ALIASED_ROOM,
+            {"type": ROOM_SETTINGS_EVENT_TYPE, "state_key": "allowed_models", "content": {"value": ["default"]}},
+        )
+        monkeypatch.setattr(room_settings, "_REREAD_AFTER_SECONDS", 0)
+    state = room_settings.cached_allowed_models_state(paths, ALIASED_ROOM)
+    assert state.values == (("default",) if locked else None)
+
+    with owner_turn(config, paths), homeserver.serving_the_toolkit():
+        result = await owner_toolkit(config, paths).matrix_user_read(action="messages", room_id=ALIASED_ROOM)
+
+    assert json.loads(result) == error_result("messages", "Room model lock denies reading the target room.")
+    assert homeserver.paths() == [JOINED_ROOMS_PATH]
+    assert room_settings.cached_allowed_models_state(paths, ALIASED_ROOM) == state
+    assert not room_settings.allowed_models_state_recent(paths, ALIASED_ROOM)
+
+
+@pytest.mark.asyncio
+async def test_matrix_user_prefers_joined_mindroom_observer(config: Config, paths: RuntimePaths) -> None:
+    """A joined bot observes the lock instead of the owner, even if the owner is also joined."""
+    room_path = f"/_matrix/client/v3/rooms/{ALIASED_ROOM}"
+    homeserver = FakeHomeserver(
+        {
+            JOINED_ROOMS_PATH: {"joined_rooms": [ALIASED_ROOM]},
+            f"{room_path}/state/{ROOM_SETTINGS_EVENT_TYPE}/allowed_models": {},
+        },
+    )
+    bot_homeserver = RoomStateHomeserver()
+    bot_homeserver.events[ROOM_SETTINGS_EVENT_TYPE, "allowed_models"] = {"value": ["default"]}
+    observer = bot_homeserver.client()
+    observer.rooms = {ALIASED_ROOM: nio.MatrixRoom(ALIASED_ROOM, "@bot:example.com")}
+    orchestrator = SimpleNamespace(room_steward=lambda _room: SimpleNamespace(client=observer))
+
+    with owner_turn(config, paths, orchestrator=orchestrator), homeserver.serving_the_toolkit():
+        result = await owner_toolkit(config, paths).matrix_user_read(action="messages", room_id=ALIASED_ROOM)
+
+    assert json.loads(result) == error_result("messages", "Room model lock denies reading the target room.")
+    observer.room_get_state_event.assert_awaited_once_with(ALIASED_ROOM, ROOM_SETTINGS_EVENT_TYPE, "allowed_models")
+    assert not homeserver.requests
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("arguments", "requested"),
     [
-        ({"action": "rooms"}, [SYNC_PATH]),
+        ({"action": "rooms"}, [SYNC_PATH, JOINED_ROOMS_PATH]),
         ({"action": "people", "query": STRANGER}, [f"/_matrix/client/v3/profile/{STRANGER}"]),
     ],
     ids=["rooms", "people"],
@@ -670,6 +754,7 @@ async def test_a_downloaded_file_is_an_attachment_of_the_turn(
     }
     homeserver.answers.update(
         {
+            JOINED_ROOMS_PATH: {"joined_rooms": [ROOM, files]},
             f"/_matrix/client/v3/rooms/{files}/event/$file": room_event("$file", "m.room.message", content),
             "/_matrix/client/v1/media/download/example.com/abc": Answer(b"Remember the milk"),
         },
@@ -748,7 +833,8 @@ async def test_the_owners_mcp_gateway_call_reads_as_the_owner(
 
     assert "error" not in result
     assert json.loads(result["result"])["rooms"] == [f"{ROOM} | Planning | unread 2"]
-    [request] = homeserver.requests
+    request, proof = homeserver.requests
+    assert (proof.path, proof.query["user_id"]) == (JOINED_ROOMS_PATH, [OWNER])
     assert request.headers["Authorization"] == f"Bearer {TOKEN}"
     assert request.query["user_id"] == [OWNER]
 
@@ -786,6 +872,7 @@ async def test_the_owners_mcp_gateway_call_reads_an_agents_reply_with_its_tool_c
         message = room_event("$m", "m.room.message", content, sender=sender)
         room = f"/_matrix/client/v3/rooms/{ROOM}"
         homeserver.answers = {
+            JOINED_ROOMS_PATH: {"joined_rooms": [ROOM]},
             f"{room}/messages": {"chunk": [message]},
             f"{room}/event/$m": message,
             f"/_matrix/client/v1/rooms/{ROOM}/relations/$m/m.thread": {"chunk": []},
@@ -841,5 +928,6 @@ async def test_a_team_runs_its_members_toolkit_as_that_member(
             result = await read.entrypoint(action="rooms")
 
     assert json.loads(result)["rooms"] == [f"{ROOM} | Planning | unread 2"]
-    [request] = homeserver.requests
+    request, proof = homeserver.requests
+    assert (proof.path, proof.query["user_id"]) == (JOINED_ROOMS_PATH, [OWNER])
     assert request.query["user_id"] == [OWNER]

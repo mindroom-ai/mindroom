@@ -63,7 +63,6 @@ from mindroom.response_sources import ResponseSources
 from mindroom.room_model_policy import (
     active_lock_policy,
     effective_room_policy,
-    observe_configured_room_model_lock,
     resolve_room_model_policy,
     room_model_policy_scope,
     room_model_selection_denial,
@@ -468,7 +467,6 @@ class TurnDispatcher:
             if claim is None:
                 return False
             config, paths, room_id = self.deps.runtime.config, self.deps.runtime_paths, turn.room.room_id
-            observe_configured_room_model_lock(config, paths, room_id)
             policy = resolve_room_model_policy(config, paths, room_id)
             with room_model_policy_scope(policy):
                 await self._dispatch_claimed_text_turn(turn, claim, detach_notices=detach_notices)

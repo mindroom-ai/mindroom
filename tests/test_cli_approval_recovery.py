@@ -57,7 +57,6 @@ from mindroom.response_turn import (
     TurnResume,
     apply_exact_approval_decisions,
 )
-from mindroom.room_settings import refresh_allowed_models
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_agent_state_storage, create_session_storage
 from mindroom.session_storage.store import persist_to
@@ -100,7 +99,7 @@ from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a py
     shell_cli_owner,
 )
 from tests.response_runner_helpers import _bot, _plain_request, _target
-from tests.room_settings_helpers import RoomStateHomeserver
+from tests.room_settings_helpers import RoomStateHomeserver, read_model_lock
 from tests.test_agent_cli_authority import _runtime_context, _turn_context
 from tests.test_reply_endings_characterization import _ECHO_TOOL, _new_bot, _require_echo_approval, _turn
 from tests.test_reply_endings_characterization import echo_tool as echo_tool  # noqa: PLC0414 - pytest fixture
@@ -1658,7 +1657,7 @@ async def test_ordinary_approval_cannot_resume_under_a_narrowed_model_lock(
     room_state.events[lock_key] = {"value": ["default", "writer-model"]}
     state_read = cast("AsyncMock", client.room_get_state_event)
     state_read.side_effect = room_state.client().room_get_state_event.side_effect
-    await refresh_allowed_models(client, bot.runtime_paths, room_id)
+    await read_model_lock(client, bot.runtime_paths, room_id)
 
     if not restart:
 

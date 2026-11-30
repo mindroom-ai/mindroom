@@ -243,7 +243,7 @@ def _client() -> AsyncMock:
     client = AsyncMock(spec=nio.AsyncClient)
     client.user_id = BOT_USER
     client.device_id = BOT_DEVICE
-    client.rooms = {}
+    client.rooms = {ROOM_ID: _room()}
     devices = DeviceStore()
     for device_id in ("ALICEDEV", "ALICESECOND"):
         devices.add(OlmDevice("@alice:example.org", device_id, {"curve25519": "curve", "ed25519": "signing"}))
@@ -2905,6 +2905,20 @@ async def test_reply_revocation_drops_keys_queued_for_the_revoked_call(tmp_path:
 
 
 @pytest.mark.asyncio
+async def test_unjoined_call_room_cannot_seed_room_model_lock(tmp_path: Path) -> None:
+    """Even a queued reconciliation does not read historical room state after the room leaves the sync cache."""
+    client = _client()
+    client.rooms.clear()
+    client.room_get_state.return_value = _state_response(_remote_member_event())
+    manager = _manager(client, FakeBridge(), tmp_path)
+    try:
+        await manager._reconcile(_room())
+        client.room_get_state.assert_not_awaited()
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_manager_leaves_call_when_room_call_empties(tmp_path: Path) -> None:
     """Manager leaves call when room call empties."""
     client = _client()
@@ -3996,7 +4010,7 @@ async def test_call_stop_posts_transcript_to_validated_origin(
     client.room_get_state.return_value = _state_response(_remote_member_event(), _agent_call_state_event())
     origin_room = _room(room_id=_ORIGIN_CONTEXT.origin.room_id)
     origin_room.add_member("@alice:example.org", "Alice", None)
-    client.rooms = {origin_room.room_id: origin_room}
+    client.rooms[origin_room.room_id] = origin_room
     client.room_get_state_event.return_value = nio.RoomGetStateEventError("No state", "M_NOT_FOUND")
     bridge = FakeBridge()
     manager = _manager(client, bridge, tmp_path, tool_support=_origin_tool_support())

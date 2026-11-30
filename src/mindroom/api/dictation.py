@@ -10,7 +10,7 @@ from collections import OrderedDict, deque
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 from fastapi.routing import APIRoute
 
@@ -19,7 +19,6 @@ from mindroom.api import config_lifecycle
 from mindroom.api.app_state import app_state, ensure_app_state
 from mindroom.api.auth import is_administrator
 from mindroom.api.bounded_form import InvalidMultipartFormError, RequestBodyTooLargeError, parse_multipart_form
-from mindroom.api.room_reads import read_in_room
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_resolution import prepared_entity_names_by_user_id
@@ -30,10 +29,11 @@ from mindroom.requester_identity import is_access_checked_requester_id, resolve_
 from mindroom.room_model_policy import (
     active_lock_policy,
     policy_allows_stt,
+    refresh_joined_room_model_lock,
     resolve_room_model_policy,
     room_model_policy_scope,
 )
-from mindroom.room_settings import refresh_allowed_models
+from mindroom.room_steward import room_steward
 from mindroom.voice.handler import resolve_stt_connection, transcribe_speech
 from mindroom.voice.wav import WavError, wav_seconds
 
@@ -389,24 +389,17 @@ async def _dictation_room_policy(
     runtime_paths: RuntimePaths,
     room_id: str | None,
 ) -> RoomModelPolicy | None:
-    """Dictation has no room-event preflight; check the homeserver through the room's steward."""
+    """Check through the room's steward if present; human-only rooms use the cached and YAML policy."""
     if room_id is None:
         return None
-    message = "Could not verify the room model lock."
-    try:
-        state = await read_in_room(
-            request.app,
-            room_id,
-            lambda client: refresh_allowed_models(client, runtime_paths, room_id),
-            message,
-        )
-    except HTTPException:
-        policy = resolve_room_model_policy(config, runtime_paths, room_id)
-        if not policy_allows_stt(config, policy):
-            return policy
-        raise _DictationRefusedError(code="unavailable", message=message) from None
-    if state.read_failed_unverified:
-        raise _DictationRefusedError(code="unavailable", message=message)
+    steward = room_steward(app_state(request.app).room_bots or {}, room_id)
+    if steward is not None and not await refresh_joined_room_model_lock(
+        runtime_paths,
+        room_id,
+        steward.client,
+        force=True,
+    ):
+        raise _DictationRefusedError(code="unavailable", message="Could not verify the room model lock.")
     return resolve_room_model_policy(config, runtime_paths, room_id)
 
 

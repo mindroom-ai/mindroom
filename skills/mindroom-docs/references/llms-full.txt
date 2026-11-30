@@ -3169,10 +3169,12 @@ room_allowed_models:
 A Matrix lock can narrow the YAML ceiling, never widen it. With both present, the room can use only aliases in both lists.
 A malformed lock, a lock containing only removed aliases, or an empty intersection stops inference instead of unlocking the room. If MindRoom cannot verify the Matrix lock state on a cold or expired read, it stops inference too.
 
-- `!room_model status` (or `!room_model`): show the room default, YAML ceiling, Matrix lock, effective models, and service permissions. Room members with access to the command can inspect without inference.
-- `!room_model lock`: lock to the base alias of the raw room default: the active Matrix `model` setting, the authored `room_models` entry, or the `default` model alias, in that order. This does not use an agent or team's model. If the Matrix lock cannot be verified or does not permit that default, name the new alias explicitly.
+- `!room_model /status` (or `!room_model`): show the room default, YAML ceiling, Matrix lock, effective models, and service permissions. Room members with access to the command can inspect without inference.
+- `!room_model lock`: lock to the base alias of the active Matrix `model` setting or, if absent, the `room_models` entry. If neither applies, the agents and teams configured to respond in the room must share one configured base alias. The router and reasoning levels do not count. MindRoom does not fall back to the global `default` alias. If no single base alias can be determined, the Matrix lock cannot be verified, or a valid current lock does not permit that alias, name the model explicitly.
 - `!room_model lock local local-fast`: write a Matrix lock with those aliases. Setting a new valid list can repair a fail-closed room.
-- `!room_model unlock`: clear only the Matrix lock, including a malformed one. A YAML ceiling still applies.
+- `!room_model /unlock`: clear only the Matrix lock, including a malformed one. A YAML ceiling still applies.
+
+A bare argument that matches a model alias selects that model. If `status`, `unlock`, or `lock` is also a model alias, use `!room_model /status`, `!room_model /unlock`, or `!room_model lock <model ...>` for lock management.
 
 Only Matrix room admins can change the default or lock. An explicit choice outside the lock, including a thread picker selection, is rejected. Reasoning levels of an allowed model are still selectable.
 Inherited choices outside the lock use the room default if permitted, otherwise the first allowed alias. Provider and budget fallbacks never switch to a disallowed model.
@@ -5881,7 +5883,7 @@ This page lists every command and fully covers `/help`, `/hi`, and `/config`; th
 | `/mode <agent> minimal\|standard\|show\|reset` | Switch one agent between standard tools and a Bash-only interface | [Minimal Agent Mode](https://docs.mindroom.chat/tools/agent-cli/#mode) |
 | `/compact [agent_or_team]` | Compact context now, after any in-progress reply (bare `/compact` applies to every agent or configured team you may address that has a conversation here) | [History](https://docs.mindroom.chat/configuration/history/#manual-compaction) |
 | `/model [name\|name@level\|list\|reset]` | Show or switch the model used in the current thread | [Models](https://docs.mindroom.chat/configuration/models/#model) |
-| `/room_model [status\|name\|name@level\|reset\|lock [model ...]\|unlock]` | Show the room model default and lock (changes require a room admin) | [Models](https://docs.mindroom.chat/configuration/models/#room_model) |
+| `/room_model [status\|/status\|name\|name@level\|reset\|lock [model ...]\|unlock\|/unlock]` | Show the room model default and lock (changes require a room admin) | [Models](https://docs.mindroom.chat/configuration/models/#room_model) |
 | `/thread_mode [room\|thread\|reset\|show]` | Show or switch the thread mode used in the current room (set/reset require a room admin) | [Threads](https://docs.mindroom.chat/configuration/threads/#thread_mode) |
 | `/reply_mode [auto\|mentions\|reset\|show]` | Show or switch whether agents need a mention to start a conversation in the current room (set/reset require a room admin) | [Threads](https://docs.mindroom.chat/configuration/threads/#reply_mode) |
 | `/auto_approve [<minutes>\|<hours>h\|off]` | Run your tool calls in this thread without approval for a while, or show or end that window | [Tool Approval](https://docs.mindroom.chat/tool-approval/#auto-approve-everything) |
@@ -8465,12 +8467,14 @@ MindRoom applies this policy to new and existing managed rooms on startup and on
 
 A [model lock](https://docs.mindroom.chat/configuration/models/#room-model-locks) restricts which models may process a room's content. It also limits inference services unless the operator explicitly trusts them for locked rooms. A model lock is not Matrix encryption and does not make a room private.
 
-MindRoom keeps locked-room content out of shared memory, shared knowledge-graph updates, and thread exports. Unlocking does not backfill material that was skipped while the room was locked.
+MindRoom keeps locked-room content out of shared memory, shared knowledge-graph updates, skill learning, and thread exports.
+Unlocking does not backfill shared memory, knowledge-graph episodes, or locked turns skipped for skill learning; thread exports reflect the room's current lock state.
 Cross-room reads are allowed only when the reading turn cannot expose the source room's content to additional models. A turn from a locked room can send only to rooms whose locks permit no additional models. Ordinary Matrix membership and agent access checks still apply.
 
-**External tools are not fenced by the model lock.** A permitted model can still call tools that reach other systems, such as shell, browser, MCP, or Slack. `!room_model status` and lock activation warn when joined agents carry external tools. Remove any tools you do not trust before sharing sensitive content.
+**External tools are not fenced by the model lock.** A permitted model can still call tools that reach other systems, such as shell, browser, MCP, or Slack. `!room_model /status` and lock activation warn when joined agents carry external tools. Remove any tools you do not trust before sharing sensitive content.
 
-Room admins can set or remove the Matrix lock with `!room_model lock [model ...]` and `!room_model unlock`. Members can inspect status even if the lock is fail-closed. `!room_model unlock` preserves any operator-defined `room_allowed_models` ceiling.
+Room admins can set the Matrix lock with `!room_model lock <model ...>` or clear it with `!room_model /unlock`, which preserves any operator-defined `room_allowed_models` ceiling.
+Members can inspect the lock with `!room_model /status` even if it is fail-closed. The slash-prefixed forms avoid collisions with models named `unlock` or `status`.
 
 ## Room Management
 

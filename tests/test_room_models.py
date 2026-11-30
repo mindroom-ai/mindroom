@@ -97,6 +97,8 @@ def _room_model_event(sender: str, body: str) -> _RoomModelEvent:
         ("!room_model", ""),
         ("!room-model large", "large"),
         ("!roommodel reset", "reset"),
+        ("!room_model /unlock", "/unlock"),
+        ("/room_model /status", "/status"),
     ],
 )
 def test_room_model_command_parses_supported_spellings(message: str, expected_args: str) -> None:
@@ -691,5 +693,7 @@ async def test_room_model_command_reads_the_room_before_it_answers(tmp_path: Pat
     client.room_get_state_event.side_effect = None
     client.room_get_state_event.return_value = nio.RoomGetStateEventError("unavailable", "M_UNKNOWN")
     reply = await _run_room_model_command(context, "@user:localhost", "")
-    assert "Could not read this room's model setting" in reply
-    assert "Room default: `default`" in reply
+    assert reply.startswith("❌ Could not read this room's model setting")
+    assert "Room default: no single configured model" in reply
+    assert "Could not verify the current Matrix model lock" in reply
+    assert "Effective models:" not in reply

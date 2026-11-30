@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING
@@ -11,10 +10,11 @@ from typing import TYPE_CHECKING
 from mindroom.room_model_policy import (
     RoomModelPolicy,
     current_room_model_policy,
+    refresh_joined_room_model_lock,
     resolve_origin_rooms_policy,
     room_model_policy_scope,
 )
-from mindroom.room_settings import ALLOWED_MODELS, allowed_models_state_recent, refresh_room_setting
+from mindroom.room_settings import allowed_models_state_recent
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 if TYPE_CHECKING:
@@ -52,10 +52,9 @@ async def live_tool_room_policy(
     force_refresh = force or require_verified
 
     async def refresh(room: str) -> str | None:
-        if (client := _origin_client(context, room)) is None:
-            return room
-        read = await refresh_room_setting(ALLOWED_MODELS, client, paths, room, force=force_refresh, put_state=None)
-        return room if require_verified and not read.ok else None
+        client = tool_room_lock_observer(context, room)
+        verified = await refresh_joined_room_model_lock(paths, room, client, force=force_refresh)
+        return None if verified else room
 
     unrefreshed = await asyncio.gather(*(refresh(room) for room in origins))
     # Without verified reads, a detached attempt can use a recent observation from this primary's sync.
@@ -80,16 +79,13 @@ async def live_tool_room_policy(
         _origins.reset(token)
 
 
-def _origin_client(context: ToolRuntimeContext | None, room: str) -> nio.AsyncClient | None:
+def tool_room_lock_observer(context: ToolRuntimeContext | None, room_id: str) -> nio.AsyncClient | None:
+    """Find a joined MindRoom observer in the tool's context, if any."""
     if context is None:
         return None
-    rooms = getattr(context.client, "rooms", None)
-    # A client adapter without a room cache can only act for its bound conversation.
-    joined = room in rooms if isinstance(rooms, Mapping) else room == context.room_id
-    if joined:
+    if room_id in context.client.rooms:
         return context.client
-    # A client that left an origin may still read the state it had when it left, so use an observer there instead.
-    steward = context.orchestrator.room_steward(room) if context.orchestrator is not None else None
+    steward = context.orchestrator.room_steward(room_id) if context.orchestrator is not None else None
     return steward.client if steward is not None else None
 
 

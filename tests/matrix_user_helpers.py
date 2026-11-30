@@ -47,6 +47,7 @@ ROOM = "!room:example.com"
 TOKEN = "as-user-secret-7f3a9c"  # noqa: S105
 ROOM_NEEDED = "needs room_id, a room ID such as !abc:example.com or an alias such as #abc:example.com."
 SYNC_PATH = "/_matrix/client/v3/sync"
+JOINED_ROOMS_PATH = "/_matrix/client/v3/joined_rooms"
 # The rule a deployment sets for a card before every write.
 WRITES_NEED_APPROVAL = ApprovalRuleConfig(match="matrix_user_write", action="require_approval")
 # The time of every room event the helpers make, plus its ``minute``.

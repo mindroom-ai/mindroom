@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import AsyncMock, patch
 
+import nio
 import pytest
 from pydantic import ValidationError
 
@@ -111,7 +112,7 @@ def _make_context(
             reply_to_event_id="$event:localhost",
         ),
         requester_id="@user:localhost",
-        client=AsyncMock(),
+        client=AsyncMock(rooms={"!room:localhost": nio.MatrixRoom("!room:localhost", "@bot:localhost")}),
         config=config,
         runtime_paths=runtime_paths_for(config),
         relations=make_relation_lookup(),
@@ -1135,6 +1136,22 @@ async def test_workflow_run_title_override_and_fallback(
     store = ReportPublishingStore(context.runtime_paths.storage_root)
     loaded = store.get_public_report(published["slug"])
     assert loaded.title == (expected_title or f"Workflow Run {run_id}")
+
+
+@pytest.mark.asyncio
+async def test_workflow_report_cannot_publish_after_bot_leaves_origin(tmp_path: Path) -> None:
+    """The bot's historical unlock does not authorize publishing the workflow's result."""
+    control_root, run_id = _seed_workflow_run(tmp_path)
+    context = _make_workflow_report_context(tmp_path, control_state_root=control_root)
+    client = RoomStateHomeserver().client()
+    client.rooms = {}
+    with tool_runtime_context(replace(context, client=client)):
+        response = _tool_payload(
+            await ReportPublishingTools().publish_report("workflow_run", {"run_id": run_id}, confirm_public=True),
+        )
+    assert response["status"] == "error"
+    assert "room model lock" in response["message"]
+    client.room_get_state_event.assert_not_awaited()
 
 
 @pytest.mark.asyncio

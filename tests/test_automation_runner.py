@@ -44,6 +44,7 @@ from mindroom.entity_resolution import entity_identity_registry
 from mindroom.hooks.sender import build_hook_message_sender
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
 from mindroom.runtime_resolution import resolve_agent_runtime
+from mindroom.thread_export.policy import export_room_is_unlocked
 from mindroom.thread_tags import ThreadTagsError
 from mindroom.token_counting import families
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
@@ -51,6 +52,7 @@ from tests.access_schema_support import joined_members_response
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, delivered_matrix_side_effect
 from tests.fakes.token_counter import fake_token_counter
 from tests.identity_helpers import persist_entity_accounts
+from tests.room_settings_helpers import seed_unlocked_room
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -94,9 +96,11 @@ class _Bot:
     """The agent bot as the runner sees it, recording every hook message it sends."""
 
     sent: list[dict[str, Any]] = field(default_factory=list)
+    orchestrator: Any = field(default_factory=lambda: MagicMock(room_steward=MagicMock(return_value=None)))
     client: Any = field(
         default_factory=lambda: MagicMock(
             user_id="@mindroom_mind:example.test",
+            rooms={ROOM: nio.MatrixRoom(ROOM, "@mindroom_mind:example.test")},
             room_get_state_event=AsyncMock(
                 return_value=nio.RoomGetStateEventError("Absent", "M_NOT_FOUND", room_id=ROOM),
             ),
@@ -686,6 +690,20 @@ def test_only_an_ask_that_starts_a_thread_can_title_it() -> None:
     """A follow-up in the current thread cannot set a summary, so it never races the title the thread started with."""
     with pytest.raises(ValueError, match="new_thread=True"):
         Ask("Follow up", new_thread=False, summary="Second")
+
+
+@pytest.mark.asyncio
+async def test_export_room_checks_skip_a_departed_observer_even_with_cached_unlock(tmp_path: Path) -> None:
+    """The runner's live export check cannot use the room's cached unlock after its bot leaves."""
+    config, paths, _runner, bot = _setup(tmp_path)
+    seed_unlocked_room(paths, ROOM)
+    refresh = runner_module._export_room_refresher(cast("AgentBot", bot), paths)
+    assert await asyncio.to_thread(export_room_is_unlocked, config, paths, ROOM, refresh)
+
+    bot.client.rooms.clear()
+    bot.client.room_get_state_event.reset_mock()
+    assert not await asyncio.to_thread(export_room_is_unlocked, config, paths, ROOM, refresh)
+    bot.client.room_get_state_event.assert_not_awaited()
 
 
 @pytest.mark.asyncio

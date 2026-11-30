@@ -1652,6 +1652,13 @@ def _try_record_from_row(row: sqlite3.Row) -> ReactiveTriggerRecord | None:
 
 def _record_from_row(row: sqlite3.Row) -> ReactiveTriggerRecord:
     record = ReactiveTriggerRecord.model_validate_json(str(row["spec_json"]))
+    # LEGACY_COMPAT: External reactive triggers without authoring room provenance.
+    # Legacy format: Absent or empty origin_room_ids in spec_json.
+    # Last legacy release: v2026.11.778 at this base; new authored rules record their origins.
+    # Handling: Use the target room as the minimum origin when there is no Matrix source room.
+    # Coverage: tests/test_triggers_tool.py::test_legacy_subscription_uses_target_room_lock_for_triage_and_listing
+    if not record.origin_room_ids and record.source_room_id is None:
+        record.origin_room_ids = (record.target.room_id,)
     return record.model_copy(
         update={
             "rule_uid": str(row["rule_uid"]),

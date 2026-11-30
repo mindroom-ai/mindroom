@@ -64,7 +64,7 @@ _COMMAND_DOCS = {
     CommandType.DESKTOP: ("/desktop [setup|status|confirm|rotate|disconnect]", "Manage your Desktop target"),
     CommandType.MODEL: ("/model [name|name@level|list|reset]", "Show or switch the model used in the current thread"),
     CommandType.ROOM_MODEL: (
-        "/room_model [status|name|name@level|reset|lock [model ...]|unlock]",
+        "/room_model [status|/status|name|name@level|reset|lock [model ...]|unlock|/unlock]",
         "Show the room model default and lock (changes require a room admin)",
     ),
     CommandType.THREAD_MODE: (
@@ -166,11 +166,16 @@ def room_model_lock_operation(
 ) -> Literal["inspect", "lock", "unlock"] | None:
     """Identify the deterministic room lock commands, not the room default model setters."""
     requested = args_text.strip()
+    if requested in model_names:
+        return None
     lower = requested.lower()
+    # A slash cannot occur in a configured model name, so it makes the operation explicit.
     verb = lower.split(maxsplit=1)[0] if lower else ""
+    if verb == "/unlock":
+        return "unlock"
     if verb in ("lock", "unlock"):
         return verb
-    if lower == "status" or (lower in {"", "list", "show"} and requested not in model_names):
+    if lower in {"", "list", "show", "status", "/status"}:
         return "inspect"
     return None
 
@@ -446,11 +451,11 @@ How it works:
     if topic in {"room_model", "room-model", "roommodel"}:
         return """**Room Model Command**
 
-Usage: `/room_model [status|name|name@level|reset|lock [model ...]|unlock]`
+Usage: `/room_model [status|/status|name|name@level|reset|lock [model ...]|unlock|/unlock]`
 
 **Examples:**
 - `/room_model` or `/room_model status` - Show the room default, model lock, and service permissions
-- `/room_model lock` - Lock to the current default's base model alias
+- `/room_model lock` - Lock to the room default's base alias, or to the configured responders' shared base if there is no room default
 - `/room_model lock local local-fast` - Allow only these configured base aliases, within any YAML ceiling
 - `/room_model unlock` - Clear the Matrix model lock; a `room_allowed_models` ceiling remains in effect
 - `/room_model opus` - Make `opus` the default for every agent, team, and the router in this room
@@ -462,6 +467,8 @@ How it works:
 - It applies from the next model run and survives restarts without changing config.yaml
 - Thread overrides take precedence over this room default within the model lock
 - The override takes precedence over `room_models` in config.yaml
+- If there is no single default base alias, use `/room_model lock <model ...>`
+- A bare word matching a configured model name selects that model; use `lock <model ...>`, `/unlock`, or `/status` for lock management if the name collides
 - Only Matrix room admins can change the default or the lock
 - A model lock restricts inference, not external tools' network access"""
 

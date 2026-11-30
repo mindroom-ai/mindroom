@@ -118,7 +118,7 @@ def _may_read_path(
     config: Config,
     runtime_paths: RuntimePaths | None,
     path: str,
-    refresh: Callable[[str], None] | None = None,
+    refresh: Callable[[str], bool] | None = None,
 ) -> bool:
     root, _, relative = path.partition("/")
     if root != "thread_exports":
@@ -137,7 +137,7 @@ def _plan_curation(
     counter: TokenCounter,
     *,
     runtime_paths: RuntimePaths | None = None,
-    refresh_export_room: Callable[[str], None] | None = None,
+    refresh_export_room: Callable[[str], bool] | None = None,
 ) -> _CurationPlan | None:
     """Return the plan for a due prompt over the file memory at ``root``, or None while the files are within the limits.
 

@@ -16,14 +16,12 @@ from mindroom.room_settings import (
     ALLOWED_MODELS,
     allowed_models_state_recent,
     cached_allowed_models_state,
-    observe_room_history_lock,
-    refresh_allowed_models,
     refresh_room_setting,
     resolve_room_model_override,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Iterator, Sequence
     from pathlib import Path
 
     import nio
@@ -87,26 +85,6 @@ def configured_room_model_ceiling(config: Config, runtime_paths: RuntimePaths, r
     )
 
 
-def observe_configured_room_model_lock(config: Config, runtime_paths: RuntimePaths, room_id: str) -> bool:
-    """Record YAML lock transitions alongside Matrix transitions and return whether a ceiling exists."""
-    locked = configured_room_model_ceiling(config, runtime_paths, room_id) is not None
-    observe_room_history_lock(runtime_paths, room_id, source="configured", locked=locked)
-    return locked
-
-
-def observe_configured_room_model_locks(
-    config: Config,
-    runtime_paths: RuntimePaths,
-    *,
-    previous: Config | None = None,
-) -> None:
-    """Register known YAML locks when config becomes live, including rooms with no dispatched turns."""
-    refs = config.room_allowed_models.keys() | (previous.room_allowed_models.keys() if previous is not None else ())
-    for room_id in {canonical_room_reference(ref, runtime_paths) for ref in refs}:
-        if room_id.startswith("!"):
-            observe_configured_room_model_lock(config, runtime_paths, room_id)
-
-
 def room_lock_state(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -116,8 +94,7 @@ def room_lock_state(
 ) -> RoomLockState:
     """Classify a room for shared storage, deferring rather than discarding history on read errors."""
     state = cached_allowed_models_state(runtime_paths, room_id)
-    configured = observe_configured_room_model_lock(config, runtime_paths, room_id)
-    if configured or state.malformed:
+    if configured_room_model_ceiling(config, runtime_paths, room_id) is not None or state.malformed:
         return RoomLockState.LOCKED
     if state.read_failed_unverified:
         return RoomLockState.UNVERIFIED
@@ -214,15 +191,41 @@ def policy_is_subset_of(narrower: RoomModelPolicy | None, broader: RoomModelPoli
     return all(broader.allows_model(model) for model in narrower.allowed_models)
 
 
+async def refresh_joined_room_model_lock(
+    runtime_paths: RuntimePaths,
+    room_id: str,
+    client: nio.AsyncClient | None,
+    *,
+    joined_rooms: Collection[str] | None = None,
+    force: bool = False,
+    allow_cached: bool = False,
+) -> bool | None:
+    """Return whether the lock was verified, or None when no joined observer was available.
+
+    A departed client can get historical state. An HTTP-only client must supply its current joined room list
+    from the homeserver in place of its local sync cache. Without a joined observer, callers may
+    opt into using a recent observation. A failed live read never takes that fallback.
+    """
+    if client is None or room_id not in (client.rooms if joined_rooms is None else joined_rooms):
+        return allowed_models_state_recent(runtime_paths, room_id) if allow_cached else None
+    read = await refresh_room_setting(ALLOWED_MODELS, client, runtime_paths, room_id, force=force, put_state=None)
+    return read.ok and allowed_models_state_recent(runtime_paths, room_id)
+
+
 async def refresh_room_model_policy(
     config: Config,
     runtime_paths: RuntimePaths,
     room_id: str,
     client: nio.AsyncClient | None = None,
 ) -> RoomModelPolicy | None:
-    """Resolve a room's policy after refreshing missing or expired Matrix state when possible."""
-    if client is not None:
-        await refresh_allowed_models(client, runtime_paths, room_id)
+    """Resolve the cached policy; a supplied client must prove the lock or defer to a recent observation."""
+    if client is not None and not await refresh_joined_room_model_lock(
+        runtime_paths,
+        room_id,
+        client,
+        allow_cached=True,
+    ):
+        return RoomModelPolicy(room_id, (), "Could not verify room model lock state from homeserver")
     return resolve_room_model_policy(config, runtime_paths, room_id)
 
 
@@ -255,18 +258,7 @@ async def authorize_room_read[T](
     Every policy that can receive the result must permit the read. By default this is only the active scope.
     Return None on model-policy denial, or preserve the requester's decision and any proof it carries.
     """
-    if client is not None:
-        read = await refresh_room_setting(
-            ALLOWED_MODELS,
-            client,
-            runtime_paths,
-            target_room_id,
-            force=force,
-            put_state=None,
-        )
-        if not read.ok:
-            return None
-    elif not allowed_models_state_recent(runtime_paths, target_room_id):
+    if not await refresh_joined_room_model_lock(runtime_paths, target_room_id, client, force=force, allow_cached=True):
         return None
     policies = current_policies or (PolicyScopeState.UNSCOPED,)
     if not all(

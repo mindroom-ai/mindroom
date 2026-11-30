@@ -6,9 +6,9 @@ client that the application-service token in the primary runtime's environment a
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import replace
-from functools import partial
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
@@ -17,6 +17,7 @@ from mindroom.custom_tools.matrix_user_reads import (
     REQUEST_FAILURES,
     MatrixRequestError,
     download_file,
+    matrix_json,
     read_messages,
     read_people,
     read_room,
@@ -28,8 +29,13 @@ from mindroom.custom_tools.matrix_user_reads import (
 )
 from mindroom.custom_tools.matrix_user_writes import MatrixUserWrite, write_as_person
 from mindroom.matrix.user_masquerade import create_user_masquerade_client, user_appservice_token
-from mindroom.room_model_policy import may_read_room_under_policy, refresh_room_model_policy
+from mindroom.room_model_policy import (
+    may_read_room_under_policy,
+    refresh_joined_room_model_lock,
+    resolve_room_model_policy,
+)
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.room_policy import tool_room_lock_observer
 from mindroom.tool_system.runtime_context import (
     append_tool_runtime_attachment_id,
     get_tool_runtime_context,
@@ -90,6 +96,15 @@ def _read_problem(  # noqa: PLR0911 - one guard per action group
         return None
     # Without query: people, or the only action left, search.
     return _PEOPLE_QUERY_NEEDED if action == "people" else _SEARCH_QUERY_NEEDED
+
+
+async def _joined_owner_rooms(client: nio.AsyncClient) -> set[str]:
+    """Read the HTTP-only owner's current room joins, without trusting historical room state."""
+    try:
+        rooms = (await matrix_json(client, "GET", "/joined_rooms")).get("joined_rooms")
+    except REQUEST_FAILURES:
+        return set()
+    return {room for room in rooms if isinstance(room, str)} if isinstance(rooms, list) else set()
 
 
 class MatrixUserTools(Toolkit):
@@ -154,25 +169,24 @@ class MatrixUserTools(Toolkit):
             await client.close()
         return self._payload("ok", action=action, **fields)
 
-    async def _can_read_room(self, client: nio.AsyncClient, room_id: str) -> bool:
-        """Use the owner's client, which can see locks on rooms the agent has not joined."""
-        context = get_tool_runtime_context()
-        config = context.current_config if context is not None else self._runtime_config
-        await refresh_room_model_policy(config, self._runtime_paths, room_id, client)
-        return may_read_room_under_policy(config, self._runtime_paths, room_id)
-
     async def _download(
         self,
         client: nio.AsyncClient,
         turn: ToolRuntimeContext,
         room_id: str,
         event_id: str,
+        *,
+        verify: Callable[[str], Awaitable[bool | None]],
     ) -> dict[str, object]:
         """Fetch a message's file as an attachment of the turn's conversation, which its tools are then offered."""
         if room_id != turn.room_id:
             config = turn.current_config
-            target = await refresh_room_model_policy(config, self._runtime_paths, turn.room_id, turn.client)
-            if not may_read_room_under_policy(config, self._runtime_paths, room_id, current_policy=target):
+            if not await verify(turn.room_id) or not may_read_room_under_policy(
+                config,
+                self._runtime_paths,
+                room_id,
+                current_policy=resolve_room_model_policy(config, self._runtime_paths, turn.room_id),
+            ):
                 msg = "Room model lock denies downloading this attachment into the current room."
                 raise MatrixRequestError(msg)
         fields = await download_file(
@@ -202,17 +216,32 @@ class MatrixUserTools(Toolkit):
 
         The arguments have no ``_read_problem``.
         """
-        can_read = partial(self._can_read_room, client)
+        context = get_tool_runtime_context()
+        config = context.current_config if context is not None else self._runtime_config
+        paths = self._runtime_paths
+        owner_rooms: asyncio.Task[set[str]] | None = None
+
+        async def verify(room: str) -> bool | None:
+            nonlocal owner_rooms
+            joins = None
+            if (bot := tool_room_lock_observer(context, room)) is None:
+                # Concurrent queries share the owner's proof for this call, only if no bot can observe.
+                owner_rooms = owner_rooms or asyncio.create_task(_joined_owner_rooms(client))
+                joins = await owner_rooms
+            return await refresh_joined_room_model_lock(paths, room, bot or client, joined_rooms=joins, force=True)
+
+        async def can_read(room: str) -> bool:
+            return (await verify(room)) is True and may_read_room_under_policy(config, paths, room)
+
         if action == "rooms":
             return await read_rooms(client, query=query, limit=limit, can_read=can_read)
         if action == "people":
             return await read_people(client, str(query), limit=limit)
         # rooms and people take no room, so a stray room_id of theirs is not looked up; search may have none.
-        if room_id is not None:
-            room_id = await room_named(client, room_id, self._runtime_paths)
-            if not await can_read(room_id):
-                msg = "Room model lock denies reading the target room."
-                raise MatrixRequestError(msg)
+        room_id = await room_named(client, room_id, paths) if room_id is not None else None
+        if room_id is not None and not await can_read(room_id):
+            msg = "Room model lock denies reading the target room."
+            raise MatrixRequestError(msg)
         if action == "room":
             return await read_room(client, str(room_id), limit=limit)
         if action == "messages":
@@ -225,7 +254,13 @@ class MatrixUserTools(Toolkit):
                 limit=limit,
             )
         if action == "download":
-            return await self._download(client, require_tool_runtime_context(), str(room_id), str(event_id))
+            return await self._download(
+                client,
+                require_tool_runtime_context(),
+                str(room_id),
+                str(event_id),
+                verify=verify,
+            )
         # The only action left: search.
         return await search_messages(
             client,
@@ -262,7 +297,7 @@ class MatrixUserTools(Toolkit):
         """Read Matrix as your owner: their own rooms and DMs, including those you are not in.
 
         Actions (room_id: ID, #alias, or configured room name):
-        - rooms: Their rooms and invitations, unread first (limit: default 20). query keeps rooms whose name contains it.
+        - rooms: Rooms and invitations with verified room policy, unread first (limit: default 20). query matches names.
         - messages: room_id's newest messages (limit: default 30); page_token continues into older ones.
           With thread_id: that thread's root and newest replies. With event_id: that message and those around it.
         - search: Messages containing query, in all their rooms or in room_id; page_token continues.

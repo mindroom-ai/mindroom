@@ -26,8 +26,7 @@ from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix.mentions import parse_mentions_in_text
 from mindroom.message_target import MessageTarget
 from mindroom.requester_identity import equivalent_requester_ids
-from mindroom.room_model_policy import resolve_origin_rooms_policy, room_model_policy_scope
-from mindroom.room_settings import refresh_allowed_models
+from mindroom.room_model_policy import refresh_room_model_policy, room_model_policy_scope
 from mindroom.room_steward import room_steward
 from mindroom.runtime_shutdown import SYNC_SHUTDOWN_PREPARATION_TIMEOUT_SECONDS
 from mindroom.scheduling import executor as scheduling_executor
@@ -520,9 +519,10 @@ class _TaskRunner:
     ) -> scheduling_executor.ScheduledWorkflowOutcome:
         async with self._operation() as (bot, client):
             paths = self.runtime.runtime_paths
-            await refresh_allowed_models(client, paths, self.room_id)
             config = self.runtime.config_provider()
-            policy = resolve_origin_rooms_policy(config, paths, (self.room_id,))
+            # Unverified state constrains inference in the hooks, not the already-authorized Matrix post.
+            with self.runtime.lend_client(self.room_id, own=client) as observer:
+                policy = await refresh_room_model_policy(config, paths, self.room_id, observer or client)
             with room_model_policy_scope(policy):
                 return await scheduling_executor.execute_scheduled_workflow(
                     client,

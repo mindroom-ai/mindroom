@@ -22,21 +22,20 @@ from typing import TYPE_CHECKING, Protocol
 
 from mindroom.background_tasks import create_background_task, run_blocking_until_complete
 from mindroom.constants import SKILL_REVIEW_NOTICE_CONTENT_KEY, SKIP_MENTIONS_KEY
+from mindroom.history.session_runs import is_locked_run
 from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.llm.runs import RunRecord
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.message_builder import build_message_content
-from mindroom.matrix.thread_forks import read_thread_fork_ancestry
 from mindroom.room_model_policy import (
     RoomLockState,
     RoomModelPolicy,
     current_room_model_policy,
-    resolve_room_model_policy,
+    refresh_joined_room_model_lock,
     room_lock_state,
     room_model_policy_scope,
 )
-from mindroom.room_settings import refresh_allowed_models, room_history_cutoff_ms
 from mindroom.runtime_resolution import resolve_agent_execution, resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.skill_learning.library import archive_unused_skills
@@ -60,7 +59,6 @@ logger = get_logger(__name__)
 # Diff characters a notice carries per file and in total, so the event stays far below Matrix's 64 KiB limit.
 _NOTICE_FILE_DIFF_CHARS = 4_000
 _NOTICE_DIFF_CHARS = 12_000
-# The child plus the eight parents a Matrix fork can inherit history from.
 
 
 class _NoticeBot(Protocol):
@@ -92,9 +90,11 @@ def _response_replies(
     runtime_paths: RuntimePaths,
     scope: _ReviewScope,
     run_id: str,
-) -> tuple[int, bool]:
+) -> tuple[int, bool] | None:
     storage = create_session_storage(scope.agent, config, runtime_paths, execution_identity=scope.identity)
     run = storage.get_run(run_id)
+    if run is not None and is_locked_run(run):
+        return None
     return count_model_replies(run if isinstance(run, RunRecord) else None)
 
 
@@ -162,10 +162,12 @@ class SkillReviewRunner:
         if isinstance(current_room_model_policy(), RoomModelPolicy):
             return
         room_id = identity.room_id if identity is not None else None
-        if room_id is not None and resolve_room_model_policy(config, self.runtime_paths, room_id) is not None:
+        if room_id is not None and room_lock_state(config, self.runtime_paths, room_id) is not RoomLockState.UNLOCKED:
             return
         scope = _ReviewScope(agent_name, session_id, identity)
-        replies, restarted = await asyncio.to_thread(_response_replies, config, self.runtime_paths, scope, run_id)
+        if (counted := await asyncio.to_thread(_response_replies, config, self.runtime_paths, scope, run_id)) is None:
+            return
+        replies, restarted = counted
         key = scope.key(config, self.runtime_paths)
         replies += 0 if restarted else self._replies.get(key, 0)
         running = self._reviews.get(key)
@@ -219,12 +221,11 @@ class SkillReviewRunner:
                 or room_lock_state(config, self.runtime_paths, room_id, require_observed=True) is RoomLockState.UNLOCKED
             )
 
-        client = None
         if room_id is not None:
             bot = self.bot_provider(scope.agent)
             client = bot.client if bot is not None and bot.running else None
-            if client is not None:
-                await refresh_allowed_models(client, self.runtime_paths, room_id)
+            if not await refresh_joined_room_model_lock(self.runtime_paths, room_id, client):
+                return
         if not may_learn():
             return
         with (
@@ -232,7 +233,7 @@ class SkillReviewRunner:
             bound_log_context(**log_context),
             bind_llm_request_log_context(**log_context),
         ):
-            await self._run_review(config, scope, captured, may_learn, client=client)
+            await self._run_review(config, scope, captured, may_learn)
 
     async def _run_review(
         self,
@@ -240,37 +241,14 @@ class SkillReviewRunner:
         scope: _ReviewScope,
         captured: CapturedRequest | None,
         may_learn: Callable[[], bool],
-        *,
-        client: nio.AsyncClient | None,
     ) -> None:
         settings = config.agents[scope.agent].skill_learning
         progress = ReviewProgress()
         try:
-            identity = scope.identity
-            room_id = identity.room_id if identity is not None else None
-            thread_id = identity.resolved_thread_id if identity is not None else None
-            thread_started_at_ms = None
-            parents: tuple[tuple[str, int], ...] = ()
-            if room_id is not None and thread_id is not None:
-                if client is None:
-                    return
-                origin = await read_thread_fork_ancestry(client, room_id, thread_id)
-                if origin is None:
-                    return
-                thread_started_at_ms, parents = origin[0][1], origin[1:]
-
-            def still_allowed() -> bool:
-                # A new fork can carry old parent history in a capture, stored turns, or a summary, none of
-                # which records enough provenance to replay only the safe parts.
-                return may_learn() and all(
-                    (cutoff := room_history_cutoff_ms(self.runtime_paths, parent_room)) is None or timestamp > cutoff
-                    for parent_room, timestamp in parents
-                )
-
             skills_root = await asyncio.to_thread(_skills_root, config, self.runtime_paths, scope)
             # Archival moves whole skill directories, so a chat skill_manage call waits instead of writing into one.
             async with library_turn(skills_root):
-                if not still_allowed():
+                if not may_learn():
                     return
                 archived = await run_blocking_until_complete(
                     partial(
@@ -292,8 +270,7 @@ class SkillReviewRunner:
                     skills_root=skills_root,
                     captured=captured,
                     progress=progress,
-                    may_learn=still_allowed,
-                    thread_started_at_ms=thread_started_at_ms,
+                    may_learn=may_learn,
                 ),
                 timeout=settings.timeout_seconds,
             )

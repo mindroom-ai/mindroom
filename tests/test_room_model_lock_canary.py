@@ -7,6 +7,7 @@ import json
 from dataclasses import replace
 from itertools import count
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 from urllib.parse import quote
 
 import httpx
@@ -62,7 +63,9 @@ from mindroom.thread_export.models import ThreadExportRoom
 from mindroom.thread_export.storage import prepare_export_root
 from mindroom.tool_system.agent_tool_calls import AgentToolCallStep
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
+from mindroom.tools import exa as exa_module
 from mindroom.voice.handler import prepare_voice_message, transcribe_speech
 from tests.bot_helpers import _matrix_room, make_test_agent_bot
 from tests.conftest import (
@@ -85,7 +88,7 @@ from tests.providers.bare_adapter import completed, drain
 from tests.providers.test_model_fallbacks import EMPTY_REQUEST
 from tests.response_runner_helpers import _plain_request, _target
 from tests.room_model_lock_canary_helpers import canary_wires, locked_canary  # noqa: F401 - fixtures
-from tests.room_settings_helpers import seed_unlocked_room
+from tests.room_settings_helpers import RoomStateHomeserver, seed_unlocked_room
 from tests.scheduling_helpers import scheduled_task_runtime, scheduling_bot
 from tests.test_agent_tool_calls import _catalog, _events, _function
 from tests.test_automation_dreaming import _started, _workspace
@@ -437,6 +440,31 @@ async def test_memory_knowledge_voice_and_ai_tool(locked: Canary, tmp_path: Path
 
 
 @pytest.mark.asyncio
+async def test_exa_ai_calls_never_reach_the_client(locked: Canary, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The live tool dispatcher refuses Exa at admission, before any SDK requests."""
+    client = Mock()
+    monkeypatch.setattr(
+        exa_module,
+        "_require_exa",
+        lambda: exa_module._ExaImports(exa_cls=Mock(return_value=client), timeout_error_cls=TimeoutError),
+    )
+    tool = exa_module.exa_tools()(api_key="fake-key", enable_research=True)
+    paths = locked.paths
+    catalog = await _catalog(paths.storage_root, [adapt_toolkit(tool)])
+    with room_model_policy_scope(resolve_room_model_policy(locked.config(), paths, ROOM)):
+        for name, arguments in (
+            ("exa_lookup", {"action": "answer", "query": "Private question"}),
+            ("exa_research", {"instructions": "Private instructions"}),
+        ):
+            [step] = await _events(catalog, "exa", name, arguments)
+            assert isinstance(step, AgentToolCallStep)
+            assert step.kind == "completed"
+            assert step.call.is_error
+            assert "room model lock" in str(step.call.result)
+    assert client.mock_calls == []
+
+
+@pytest.mark.asyncio
 async def test_skill_and_graph_tools_cannot_publish_locked_room_content(locked: Canary) -> None:
     """Neither tool can carry private room text into a library shared with another room."""
     paths, config = locked.paths, locked.config()
@@ -580,11 +608,13 @@ async def test_background_processors_leave_private_workspaces_untouched(
     learner, learning_paths = _learner(tmp_path / "learner", private=True)
     learner.models.update(config.models)
     _seed_learning(learner, learning_paths, _tool_turn("r1"), identity=LEARNER)
-    runner = _runner(learning_paths)
+    homeserver = RoomStateHomeserver()
+    runner = _runner(learning_paths, homeserver.client())
     task = await _count(runner, learner, identity=LEARNER)
     assert task is not None
     assert LEARNER.room_id is not None
     # The queued review enters a fresh context and checks the state at execution, not when it was queued.
+    homeserver.events[ROOM_SETTINGS_EVENT_TYPE, "allowed_models"] = {"value": ["local"]}
     _observe(learning_paths, ["local"], LEARNER.room_id)
     await task
     assert locked.allowed.calls == []

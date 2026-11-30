@@ -316,6 +316,11 @@ def caught_up(cursor: Cursor, updated_at: int) -> None:
     cursor.update(updated_at=updated_at, failures=0, failing_since=0, retry_at=0)
 
 
+def is_locked_run(run: AnyRunRecord) -> bool:
+    """Whether the run processed content under a room model lock."""
+    return (run.metadata or {}).get(ROOM_MODEL_LOCKED_RUN_METADATA_KEY) is True
+
+
 async def unredacted(
     conversation: DueConversation,
     agent_name: str,
@@ -331,10 +336,7 @@ async def unredacted(
     # whole history when it may hold the event nor the retirement of legacy summaries when another element holds it
     # (which deletes the runs that folded mid-turn) is mirrored; the agent's next reply removes those turns from history.
     completed = [
-        turn
-        for turn in conversation.turns
-        if turn.run.status == RunStatus.completed
-        and (turn.run.metadata or {}).get(ROOM_MODEL_LOCKED_RUN_METADATA_KEY) is not True
+        turn for turn in conversation.turns if turn.run.status == RunStatus.completed and not is_locked_run(turn.run)
     ]
     candidates = conversation.redaction.candidates()
     if not conversation.turns or not candidates:

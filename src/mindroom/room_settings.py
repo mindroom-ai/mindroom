@@ -19,18 +19,14 @@ into the room's state on the first read that finds the room without the setting.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import itertools
 import json
-import os
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast, get_args
 from weakref import WeakValueDictionary
 
-from mindroom.atomic_file import atomic_write_bytes_at
 from mindroom.config.agent import RoomReplyMode
-from mindroom.file_locks import advisory_file_lock
 from mindroom.legacy_room_settings import drop_legacy_room_override, legacy_room_override
 from mindroom.logging_config import get_logger
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
@@ -185,75 +181,10 @@ def _setting_of(source: Mapping[str, object]) -> RoomSetting[Any] | None:
     return next((setting for setting in _SETTINGS if setting.key == source.get("state_key")), None)
 
 
-def _history_cutoff_path(runtime_paths: RuntimePaths, room_id: str) -> Path:
-    root = runtime_paths.control_state_root or runtime_paths.storage_root / "control_state"
-    return root / "thread_export_cutoffs" / f"{hashlib.sha256(room_id.encode()).hexdigest()}.json"
-
-
-class _RoomHistoryCutoff(NamedTuple):
-    timestamp_ms: int
-    matrix: bool
-    configured: bool
-
-
-def _read_history_cutoff(path: Path) -> _RoomHistoryCutoff:
-    try:
-        with path.open(encoding="utf-8") as file:
-            return _RoomHistoryCutoff(**json.load(file))
-    except FileNotFoundError:
-        return _RoomHistoryCutoff(0, matrix=False, configured=False)
-
-
-def room_history_cutoff_ms(runtime_paths: RuntimePaths, room_id: str) -> int | None:
-    """Return the durable exclusion boundary for a room's exports and shared learning."""
-    return _read_history_cutoff(_history_cutoff_path(runtime_paths, room_id)).timestamp_ms or None
-
-
-def observe_room_history_lock(
-    runtime_paths: RuntimePaths,
-    room_id: str,
-    *,
-    source: Literal["matrix", "configured"],
-    locked: bool,
-) -> None:
-    """Remember lock entry and exit, including unlock after a restart with no export while locked."""
-    path = _history_cutoff_path(runtime_paths, room_id)
-    held = _read_history_cutoff(path)
-    if (held.matrix if source == "matrix" else held.configured) == locked:
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with advisory_file_lock(path.with_suffix(".lock")):
-        held = _read_history_cutoff(path)
-        updated = _RoomHistoryCutoff(
-            max(held.timestamp_ms, time.time_ns() // 1_000_000),
-            matrix=locked if source == "matrix" else held.matrix,
-            configured=locked if source == "configured" else held.configured,
-        )
-        directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            atomic_write_bytes_at(
-                directory_fd,
-                path.name,
-                json.dumps(updated._asdict()).encode(),
-                temp_prefix=".cutoff.",
-            )
-        finally:
-            os.close(directory_fd)
-
-
-def _take(
-    key: _Key,
-    value: _SettingValue | _Malformed | None,
-    order: int,
-    *,
-    runtime_paths: RuntimePaths,
-    confirmed: bool,
-) -> None:
+def _take(key: _Key, value: _SettingValue | _Malformed | None, order: int, *, confirmed: bool) -> None:
     """Keep a result unless one numbered after it is kept already."""
     known = _known.get(key)
     if known is None or known.order < order:
-        if key[2] == ALLOWED_MODELS.key:
-            observe_room_history_lock(runtime_paths, key[1], source="matrix", locked=value is not None)
         _known[key] = _Copy(value, order, time.monotonic(), confirmed=confirmed)
 
 
@@ -454,7 +385,7 @@ def observe_room_settings_event(
     setting = _setting_of(source)
     if setting is not None:
         value = _value_from_content(setting, source.get("content"))
-        _take(_key(setting, runtime_paths, room_id), value, next(_order), runtime_paths=runtime_paths, confirmed=False)
+        _take(_key(setting, runtime_paths, room_id), value, next(_order), confirmed=False)
     return setting
 
 
@@ -474,7 +405,6 @@ async def read_room_state_with_model_lock(
             _key(ALLOWED_MODELS, runtime_paths, room_id),
             _value_from_content(ALLOWED_MODELS, content),
             order,
-            runtime_paths=runtime_paths,
             confirmed=True,
         )
     return response
@@ -496,7 +426,6 @@ def seed_room_settings(runtime_paths: RuntimePaths, room_id: str, events: Iterab
                 key,
                 _value_from_content(setting, source.get("content")),
                 next(_order),
-                runtime_paths=runtime_paths,
                 confirmed=True,
             )
         _drop_legacy_override(setting, runtime_paths, room_id)
@@ -577,13 +506,7 @@ async def refresh_room_setting[T: _SettingValue](  # noqa: PLR0911 - one outcome
     # An override this read could not try to move, for want of a writer, is not the room's setting: the next read
     # that has a writer moves it.
     has_writer = put_state is not None and not any(no_writer)
-    _take(
-        key,
-        value,
-        started,
-        runtime_paths=runtime_paths,
-        confirmed=content is not None or value is None or has_writer,
-    )
+    _take(key, value, started, confirmed=content is not None or value is None or has_writer)
     if content is not None:
         # The room's own event, even an empty one, decides over the override an older runtime stored.
         _drop_legacy_override(setting, runtime_paths, room_id)
@@ -606,18 +529,6 @@ def allowed_models_state_recent(runtime_paths: RuntimePaths, room_id: str) -> bo
     """Whether a recent observation is safe for shared readers, which never trust an unlock after a failed read."""
     known = _known.get(_key(ALLOWED_MODELS, runtime_paths, room_id), _NEVER_READ)
     return known.recent and not (known.read_failed and known.value is None)
-
-
-async def refresh_allowed_models(
-    client: nio.AsyncClient,
-    runtime_paths: RuntimePaths,
-    room_id: str,
-    *,
-    force: bool = False,
-) -> AllowedModelsState:
-    """Refresh the allowlist and return the current copy, including newer live events that won the race."""
-    await refresh_room_setting(ALLOWED_MODELS, client, runtime_paths, room_id, force=force, put_state=None)
-    return cached_allowed_models_state(runtime_paths, room_id)
 
 
 async def refresh_room_settings(
@@ -714,7 +625,6 @@ async def write_room_setting[T: _SettingValue](
                 key,
                 _value_from_content(setting, content),
                 next(_order),
-                runtime_paths=runtime_paths,
                 confirmed=False,
             )
         else:

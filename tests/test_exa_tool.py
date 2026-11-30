@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import Any
+from unittest.mock import Mock
 
+import pytest
 from exa_py import ExaTimeoutError
 from exa_py.agent.types import AgentError, AgentGroundingCitation, AgentGroundingEntry, AgentOutput, AgentRun
 
+from mindroom.room_model_policy import RoomModelPolicy, room_model_policy_scope
+from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
+from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tools import exa as exa_module
-
-if TYPE_CHECKING:
-    import pytest
 
 
 class _FakeAgentRuns:
@@ -36,6 +38,21 @@ class _FakeExaClient:
         self.api_key = api_key
         self.timeout = timeout
         self.agent = SimpleNamespace(runs=runs)
+
+
+@pytest.mark.asyncio
+async def test_exa_room_lock_blocks_neural_search() -> None:
+    """Search also sends queries to remote inference, not just answer and research."""
+    tool = exa_module.exa_tools()(api_key="fake-key", type="neural")
+    client = tool.exa = Mock()
+    [lookup] = adapt_toolkit(tool, key="exa").functions
+    call = ToolCallContext(run_id="run", session_id="session", user_id=None)
+    args = {"action": "search", "query": "Private question"}
+    with room_model_policy_scope(RoomModelPolicy("!private:test", ("local",))):
+        outcome = await execute_tool_call(lookup, args, call, middleware=())
+    assert outcome.is_error
+    assert "room model lock" in outcome.content
+    assert client.mock_calls == []
 
 
 def test_exa_configures_sdk_timeout_and_runs_research_via_agent_runs(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -164,8 +181,6 @@ def test_exa_research_handles_text_output_failed_and_timeout(monkeypatch: pytest
 
 def test_exa_lookup_actions_option_whitelists_and_toggle_narrowing(monkeypatch: pytest.MonkeyPatch) -> None:
     """exa_lookup dispatches search/contents/similar/answer, preserves SDK option whitelists, and narrows schema."""
-    from mindroom.tool_system.toolkits import adapt_toolkit  # noqa: PLC0415
-
     calls: list[tuple[str, dict[str, Any]]] = []
 
     class _RichExaClient(_FakeExaClient):

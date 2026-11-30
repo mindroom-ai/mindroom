@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 from typing import TYPE_CHECKING
+from urllib.parse import quote
 
 import pytest
 import tiktoken
@@ -22,12 +23,14 @@ from mindroom.config.main import Config
 from mindroom.config.models import RouterConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.llm.provider import ModelIdentity, TokenCounter
+from mindroom.room_settings import ALLOWED_MODELS, write_room_setting
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.token_counting import families
 from mindroom.token_counting.counts import count
 from mindroom.token_counting.families import counter_for_model
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.fakes.token_counter import fake_token_counter
+from tests.room_settings_helpers import RoomStateHomeserver
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -83,6 +86,31 @@ def test_the_files_are_measured_as_the_agent_s_model_estimates_them(tmp_path: Pa
 
     assert plan is not None
     assert plan.curated["MEMORY.md"] == len(MEMORY) // 2
+
+
+@pytest.mark.asyncio
+async def test_curation_ignores_context_files_in_locked_export_directories(tmp_path: Path) -> None:
+    """An export listed as a context file counts only when its room is unlocked."""
+    config, automation, root = _setup(tmp_path)
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
+    room_id = "!room:example.test"
+    export = f"thread_exports/{quote(room_id, safe='')}/thread.yaml"
+    config.agents["mind"].context_files.append(export)
+    export_path = root / export
+    export_path.parent.mkdir(parents=True)
+    export_path.write_text("messages: [conversation]\n", encoding="utf-8")
+    client = RoomStateHomeserver().client()
+    counter = fake_token_counter()
+
+    assert await write_room_setting(ALLOWED_MODELS, client, paths, room_id, ("default",))
+    plan = _plan_curation(config, root, "mind", automation, counter, runtime_paths=paths)
+    assert plan is not None
+    assert export not in plan.curated
+
+    assert await write_room_setting(ALLOWED_MODELS, client, paths, room_id, None)
+    plan = _plan_curation(config, root, "mind", automation, counter, runtime_paths=paths)
+    assert plan is not None
+    assert export in plan.curated
 
 
 def test_curation_plans_without_the_vocabulary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -9,11 +9,19 @@ import nio
 
 from mindroom import room_settings
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
-from mindroom.room_settings import MODEL, THREAD_MODE, RoomSetting, seed_room_settings
+from mindroom.room_settings import (
+    ALLOWED_MODELS,
+    MODEL,
+    THREAD_MODE,
+    RoomSetting,
+    cached_allowed_models_state,
+    refresh_room_setting,
+    seed_room_settings,
+)
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
-    from mindroom.room_settings import RoomThreadMode
+    from mindroom.room_settings import AllowedModelsState, RoomThreadMode
 
 ADMIN = "@admin:localhost"
 
@@ -61,6 +69,18 @@ def set_room_setting[T: str](
         room_id,
         [{"type": ROOM_SETTINGS_EVENT_TYPE, "state_key": setting.key, "content": content}],
     )
+
+
+async def read_model_lock(
+    client: nio.AsyncClient,
+    runtime_paths: RuntimePaths,
+    room_id: str,
+    *,
+    force: bool = False,
+) -> AllowedModelsState:
+    """Test the low-level lock cache independently of the production observer-selection guard."""
+    await refresh_room_setting(ALLOWED_MODELS, client, runtime_paths, room_id, force=force, put_state=None)
+    return cached_allowed_models_state(runtime_paths, room_id)
 
 
 def seed_unlocked_room(runtime_paths: RuntimePaths, room_id: str) -> None:

@@ -40,8 +40,12 @@ from mindroom.requester_identity import (
     is_persisted_managed_entity_id,
     managed_entity_user_ids,
 )
-from mindroom.room_model_policy import RoomModelPolicy, policy_is_subset_of, resolve_origin_rooms_policy
-from mindroom.room_settings import ALLOWED_MODELS, allowed_models_state_recent, refresh_room_setting
+from mindroom.room_model_policy import (
+    RoomModelPolicy,
+    policy_is_subset_of,
+    refresh_joined_room_model_lock,
+    resolve_origin_rooms_policy,
+)
 from mindroom.thread_tags import reopen_thread_if_resolved
 
 if TYPE_CHECKING:
@@ -79,15 +83,13 @@ async def refresh_reactive_content_policy(
 ) -> RoomModelPolicy | None:
     """Intersect live policies for the rooms whose content the operation may expose."""
     rooms = tuple(dict.fromkeys(room_ids))
-
-    async def verified(room_id: str) -> bool:
-        client = client_for_room(room_id)
-        if client is None:
-            return allowed_models_state_recent(runtime_paths, room_id)
-        state = await refresh_room_setting(ALLOWED_MODELS, client, runtime_paths, room_id, force=True, put_state=None)
-        return state.ok
-
-    for room_id, ok in zip(rooms, await asyncio.gather(*(verified(room) for room in rooms)), strict=True):
+    verified = await asyncio.gather(
+        *(
+            refresh_joined_room_model_lock(runtime_paths, room, client_for_room(room), force=True, allow_cached=True)
+            for room in rooms
+        ),
+    )
+    for room_id, ok in zip(rooms, verified, strict=True):
         if not ok:
             return RoomModelPolicy(room_id, (), "Could not verify reactive trigger room model lock state")
     return resolve_origin_rooms_policy(config, runtime_paths, rooms)

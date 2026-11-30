@@ -141,10 +141,10 @@ from mindroom.room_model_policy import (
     active_lock_policy,
     enforce_active_model_allowed,
     policy_is_subset_of,
+    refresh_joined_room_model_lock,
     resolve_room_model_policy,
     room_model_policy_scope,
 )
-from mindroom.room_settings import ALLOWED_MODELS, refresh_room_setting
 from mindroom.run_telemetry import TurnTelemetry, prior_approval_provider_calls, project_run_telemetry
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.streaming import PROGRESS_PLACEHOLDER
@@ -874,11 +874,7 @@ class ApprovalContinuationRunner:
         """Read the lock from the joined reply owner, without trusting even a recent cached value."""
         runtime, paths = self.deps.runtime, self.deps.runtime_paths
         client = runtime.client
-        if (
-            client is None
-            or room_id not in client.rooms
-            or not (await refresh_room_setting(ALLOWED_MODELS, client, paths, room_id, force=True, put_state=None)).ok
-        ):
+        if not await refresh_joined_room_model_lock(paths, room_id, client, force=True):
             msg = "Could not verify room model lock state before resuming approval"
             raise RoomModelPolicyViolation(msg)
         return resolve_room_model_policy(runtime.config, paths, room_id)

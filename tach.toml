@@ -83,7 +83,7 @@ visibility = ["mindroom.embeddings.factory"]
 [[modules]]
 path = "mindroom.embeddings.vertex_ai_embedder"
 depends_on = ["mindroom.embeddings.errors", "mindroom.providers.errors"]
-visibility = ["mindroom.embeddings.embedder_health", "mindroom.embeddings.factory"]
+visibility = ["mindroom.embeddings.factory"]
 
 [[modules]]
 path = "mindroom.embeddings.sentence_transformers_embedder"
@@ -1764,7 +1764,6 @@ depends_on = [
     "mindroom.llm",
     "mindroom.agent_cli.events",
     "mindroom.room_model_policy",
-    "mindroom.room_settings",
 ]
 visibility = ["mindroom.bot"]
 
@@ -2531,7 +2530,6 @@ depends_on = [
 path = "mindroom.custom_tools.report_publishing"
 depends_on = [
     "mindroom.room_model_policy",
-    "mindroom.room_settings",
     "mindroom.custom_tools.tool_payloads",
     "mindroom.origins",
     "mindroom.report_publishing",
@@ -2540,6 +2538,7 @@ depends_on = [
     "mindroom.workflow_runs.store",
     "mindroom.background_tasks",
     "mindroom.workspaces",
+    "mindroom.tool_system.room_policy",
 ]
 
 [[modules]]
@@ -3194,7 +3193,6 @@ depends_on = [
 visibility = [
     "mindroom.api.room_triggers",
     "mindroom.orchestration.plugin_http_runtime",
-    "mindroom.api.dictation",
 ]
 
 [[modules]]
@@ -4228,6 +4226,7 @@ depends_on = [
     "mindroom.authorization",
     "mindroom.requester_identity",
     "mindroom.room_model_policy",
+    "mindroom.tool_system.room_policy",
 ]
 
 [[modules]]
@@ -4294,6 +4293,7 @@ depends_on = [
     "mindroom.matrix.user_masquerade",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.runtime_context",
+    "mindroom.tool_system.room_policy",
 ]
 
 [[modules]]
@@ -4694,6 +4694,7 @@ visibility = [
     "mindroom.history.request_messages",
     "mindroom.history.summary_fork",
     "mindroom.participation_hook",
+    "mindroom.skill_learning.reviewer",
 ]
 
 [[modules]]
@@ -5529,7 +5530,6 @@ depends_on = [
     "mindroom.workers.runtime",
     "mindroom.config.runtime",
     "mindroom.room_model_policy",
-    "mindroom.room_settings",
 ]
 
 [[modules]]
@@ -6432,7 +6432,6 @@ depends_on = [
     "mindroom.matrix.state_failures",
     "mindroom.logging_config",
     "mindroom.room_model_policy",
-    "mindroom.room_settings",
 ]
 
 [[modules]]
@@ -7271,7 +7270,6 @@ depends_on = [
     "mindroom.constants",
 ]
 visibility = [
-    "mindroom.thread_export.execution",
     "mindroom.approval.inbound",
     "mindroom.custom_tools.matrix_user_reads",
     "mindroom.matrix.client_visible_messages",
@@ -7354,11 +7352,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.thread_export.policy"
-depends_on = [
-    "mindroom.matrix.state",
-    "mindroom.room_model_policy",
-    "mindroom.room_settings",
-]
+depends_on = ["mindroom.matrix.state", "mindroom.room_model_policy"]
 visibility = [
     "mindroom.automations.dreaming",
     "mindroom.automations.prompt_curation",
@@ -7399,9 +7393,6 @@ visibility = [
 [[modules]]
 path = "mindroom.thread_export.execution"
 depends_on = [
-    "mindroom.matrix.thread_forks",
-    "mindroom.matrix.visible_body",
-    "mindroom.constants",
     "mindroom.matrix.joined_members",
     "mindroom.matrix.room_history_reads",
     "mindroom.thread_export.models",
@@ -7412,7 +7403,6 @@ depends_on = [
     "mindroom.thread_summary.state",
     "mindroom.logging_config",
     "mindroom.room_model_policy",
-    "mindroom.room_settings",
 ]
 visibility = ["mindroom.thread_export.service"]
 
@@ -7553,13 +7543,12 @@ from = ["mindroom.room_model_policy"]
 expose = [
     "authorize_room_read",
     "effective_room_policy",
-    "observe_configured_room_model_lock",
-    "observe_configured_room_model_locks",
     "configured_room_model_ceiling",
     "room_model_selection_denial",
     "RoomLockState",
     "may_read_room_under_policy",
     "may_send_to_room_under_policy",
+    "refresh_joined_room_model_lock",
     "refresh_room_model_policy",
     "room_lock_state",
     "PolicyScopeState",
@@ -7585,9 +7574,7 @@ expose = [
 [[modules]]
 path = "mindroom.room_settings"
 depends_on = [
-    "mindroom.atomic_file",
     "mindroom.config.agent",
-    "mindroom.file_locks",
     "mindroom.hooks.types",
     "mindroom.legacy_room_settings",
     "mindroom.matrix.event_types",
@@ -7598,8 +7585,6 @@ depends_on = [
 [[interfaces]]
 from = ["mindroom.room_settings"]
 expose = [
-    "observe_room_history_lock",
-    "room_history_cutoff_ms",
     "allowed_models_state_recent",
     "ALLOWED_MODELS",
     "MODEL",
@@ -7619,7 +7604,6 @@ expose = [
     "on_thread_mode_change",
     "read_room_text_setting",
     "read_room_state_with_model_lock",
-    "refresh_allowed_models",
     "refresh_room_setting",
     "refresh_room_settings",
     "request_thread_mode_republish",
@@ -8391,6 +8375,7 @@ depends_on = [
     "mindroom.matrix.client_room_admin",
     "mindroom.room_settings",
     "mindroom.steward_duties",
+    "mindroom.config.resolution",
 ]
 visibility = ["mindroom.commands.handler"]
 
@@ -8575,7 +8560,6 @@ depends_on = [
     "mindroom.requester_identity",
     "mindroom.runtime_shutdown",
     "mindroom.room_model_policy",
-    "mindroom.room_settings",
 ]
 
 [[modules]]
@@ -14940,7 +14924,6 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.automations.runner"
 depends_on = [
-    "mindroom.room_settings",
     "mindroom.automations.steps",
     "mindroom.automations.threads",
     "mindroom.config.automations",
@@ -14958,6 +14941,7 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.logging_config",
     "mindroom.requester_identity",
+    "mindroom.room_model_policy",
 ]
 visibility = ["mindroom.orchestrator"]
 
@@ -14985,7 +14969,7 @@ visibility = ["mindroom.skill_learning.reviewer", "mindroom.skill_learning.runne
 
 [[modules]]
 path = "mindroom.skill_learning.capture"
-depends_on = []
+depends_on = ["mindroom.history.session_runs"]
 visibility = ["mindroom.loop_hooks", "mindroom.response_runner"]
 
 [[modules]]
@@ -15006,9 +14990,8 @@ visibility = [
 [[modules]]
 path = "mindroom.skill_learning.reviewer"
 depends_on = [
-    "mindroom.agent_loop",
     "mindroom.history.session_runs",
-    "mindroom.room_settings",
+    "mindroom.agent_loop",
     "mindroom.session_storage.agent_storage",
     "mindroom.helper_usage",
     "mindroom.llm",
@@ -15026,13 +15009,14 @@ depends_on = [
     "mindroom.custom_tools.skill_manage",
     "mindroom.token_counting.counts",
     "mindroom.logging_config",
+    "mindroom.history.summary_message",
 ]
 visibility = ["mindroom.skill_learning.runner"]
 
 [[modules]]
 path = "mindroom.skill_learning.runner"
 depends_on = [
-    "mindroom.matrix.thread_forks",
+    "mindroom.history.session_runs",
     "mindroom.llm",
     "mindroom.session_storage.agent_storage",
     "mindroom.constants",
@@ -15047,7 +15031,6 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.logging_config",
     "mindroom.room_model_policy",
-    "mindroom.room_settings",
 ]
 visibility = ["mindroom.orchestrator"]
 
@@ -15180,7 +15163,9 @@ visibility = [
     "mindroom.memory.auto_flush",
     "mindroom.memory.legacy_auto_flush",
     "mindroom.response_turn",
+    "mindroom.skill_learning.capture",
     "mindroom.skill_learning.reviewer",
+    "mindroom.skill_learning.runner",
 ]
 
 [[modules]]
@@ -15517,6 +15502,7 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.logging_config",
     "mindroom.requester_identity",
+    "mindroom.room_model_policy",
 ]
 
 [[modules]]
@@ -15592,8 +15578,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.requester_identity",
     "mindroom.room_model_policy",
-    "mindroom.api.room_reads",
-    "mindroom.room_settings",
+    "mindroom.room_steward",
 ]
 
 [[modules]]
@@ -15632,7 +15617,6 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.logging_config",
     "mindroom.room_model_policy",
-    "mindroom.room_settings",
 ]
 
 [[modules]]
@@ -15727,7 +15711,6 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.requester_identity",
     "mindroom.room_model_policy",
-    "mindroom.room_settings",
 ]
 
 [[modules]]
@@ -16567,6 +16550,7 @@ depends_on = [
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
     "mindroom.logging_config",
+    "mindroom.room_model_policy",
 ]
 
 [[modules]]
@@ -16930,6 +16914,7 @@ depends_on = [
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
     "mindroom.logging_config",
+    "mindroom.room_model_policy",
 ]
 
 [[modules]]

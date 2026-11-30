@@ -36,6 +36,9 @@ async def test_topic_generation_rechecks_remote_state_before_writing(
     config = membership_config(tmp_path, agent_rooms=["lobby"])
     client = AsyncMock(spec=nio.AsyncClient)
     room_id = "!lobby:example.com"
+    client.user_id = "@bot:example.com"
+    client.rooms = {} if use_snapshot else {room_id: object()}
+    snapshot = RoomStateSnapshot(room_id, {("m.room.member", client.user_id): {"membership": "join"}}, frozenset())
     current: nio.RoomGetStateEventResponse | nio.RoomGetStateEventError = nio.RoomGetStateEventResponse(
         {},
         "m.room.topic",
@@ -76,7 +79,7 @@ async def test_topic_generation_rechecks_remote_state_before_writing(
             "Lobby",
             config,
             runtime_paths_for(config),
-            snapshot=RoomStateSnapshot(room_id, {}, frozenset()) if use_snapshot else None,
+            snapshot=snapshot if use_snapshot else None,
         )
     assert result is (final_state != "forbidden")
     if final_state in {"human_topic", "forbidden"}:
@@ -87,6 +90,22 @@ async def test_topic_generation_rechecks_remote_state_before_writing(
             event_type="m.room.topic",
             content={"topic": "AI topic"},
         )
+
+
+@pytest.mark.asyncio
+async def test_unjoined_client_cannot_read_model_lock_for_topic_generation(tmp_path: Path) -> None:
+    """Historical state from a departed bot cannot establish unlocked room policy."""
+    config = membership_config(tmp_path, agent_rooms=["lobby"])
+    client = AsyncMock(spec=nio.AsyncClient)
+    client.rooms = {}
+    room_id = "!lobby:example.com"
+    client.room_get_state_event.return_value = nio.RoomGetStateEventResponse({}, "m.room.topic", "", room_id)
+
+    with patch("mindroom.topic_generator.generate_room_topic_ai", new_callable=AsyncMock) as generate:
+        assert not await ensure_room_has_topic(client, room_id, "lobby", "Lobby", config, runtime_paths_for(config))
+
+    client.room_get_state_event.assert_awaited_once_with(room_id, "m.room.topic", "")
+    generate.assert_not_awaited()
 
 
 @pytest.mark.asyncio
