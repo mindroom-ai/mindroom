@@ -7028,13 +7028,19 @@ path = "mindroom.desktop.browser_contract"
 depends_on = []
 
 [[modules]]
-path = "mindroom.desktop.native_messaging_shim"
+path = "mindroom.desktop.native_messaging_framing"
 depends_on = []
+
+[[modules]]
+path = "mindroom.desktop.native_messaging_shim"
+depends_on = [
+    "mindroom.desktop.native_messaging_framing",
+]
 
 [[modules]]
 path = "mindroom.desktop.browser_extension_hub"
 depends_on = [
-    "mindroom.desktop.native_messaging_shim",
+    "mindroom.desktop.native_messaging_framing",
     "mindroom.logging_config",
 ]
 
@@ -7058,7 +7064,7 @@ visibility = [
 [[modules]]
 path = "mindroom.desktop.browser_extension_install"
 depends_on = [
-    "mindroom.desktop.native_messaging_shim",
+    "mindroom.desktop.native_messaging_framing",
 ]
 
 [[modules]]
@@ -13256,6 +13262,7 @@ path = "mindroom.desktop.native_entry"
 depends_on = [
     "mindroom.constants",
     "mindroom.desktop.native_host",
+    "mindroom.desktop.native_messaging_framing",
     "mindroom.desktop.native_messaging_shim",
 ]
 

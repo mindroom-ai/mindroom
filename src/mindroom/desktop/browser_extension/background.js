@@ -16,7 +16,6 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const instanceId = crypto.randomUUID();
 const attachedTabs = new Set();
-const pendingAttaches = new Set();
 const chunkStreams = new Map();
 
 let port = null;
@@ -166,6 +165,15 @@ function reassembleChunk(msg) {
   try { return JSON.parse(decoder.decode(merged)); } catch { return null; }
 }
 
+function emitStateChanged() {
+  if (!port || !relayConnected) return;
+  sendMessage({
+    t: "event",
+    method: "extension.stateChanged",
+    params: [{ paused, attachedTabIds: Array.from(attachedTabs) }],
+  });
+}
+
 async function sendHello() {
   browserName = await detectBrowserName();
   sendMessage({
@@ -175,6 +183,7 @@ async function sendHello() {
     extensionVersion: chrome.runtime.getManifest().version,
     instanceId,
     paused,
+    attachedTabIds: Array.from(attachedTabs),
   });
 }
 
@@ -183,13 +192,13 @@ async function attachTabDebugger(tabId) {
     await chrome.debugger.attach({ tabId }, DEBUGGER_VERSION);
     attachedTabs.add(tabId);
     updateBadge();
+    emitStateChanged();
   }
   try {
     const info = await chrome.debugger.sendCommand({ tabId }, "Target.getTargetInfo", {});
     return info?.targetInfo || {};
   } catch (err) {
-    attachedTabs.delete(tabId);
-    updateBadge();
+    if (attachedTabs.delete(tabId)) { updateBadge(); emitStateChanged(); }
     await chrome.debugger.detach({ tabId }).catch(() => {});
     throw err;
   }
@@ -198,6 +207,7 @@ async function attachTabDebugger(tabId) {
 async function detachTabDebugger(tabId, notifyHub = false) {
   const wasAttached = attachedTabs.delete(tabId);
   updateBadge();
+  if (wasAttached) emitStateChanged();
   await chrome.debugger.detach({ tabId }).catch(() => {});
   if (notifyHub && wasAttached) {
     sendMessage({ t: "event", method: "chrome.debugger.onDetach", params: [{ tabId }, "canceled_by_user"] });
@@ -208,6 +218,7 @@ async function detachAllTabs(notifyHub = false) {
   const tabIds = Array.from(attachedTabs);
   attachedTabs.clear();
   updateBadge();
+  if (tabIds.length > 0) emitStateChanged();
   await Promise.all(tabIds.map((tabId) => chrome.debugger.detach({ tabId }).catch(() => {})));
   if (notifyHub) {
     for (const tabId of tabIds) {
@@ -232,12 +243,7 @@ async function handleRpc(method, params = {}) {
       const url = typeof params.url === "string" && params.url ? params.url : "about:blank";
       const tab = await chrome.tabs.create({ url, active: params.active !== false });
       if (typeof tab.id !== "number") throw new Error("Failed to create browser tab.");
-      pendingAttaches.add(tab.id);
-      try {
-        return { tabId: tab.id, windowId: tab.windowId, targetInfo: await attachTabDebugger(tab.id) };
-      } finally {
-        pendingAttaches.delete(tab.id);
-      }
+      return { tabId: tab.id, windowId: tab.windowId, targetInfo: await attachTabDebugger(tab.id) };
     }
     case "tabs.attach": {
       if (paused) throw new Error("MindRoom Browser Control is paused.");
@@ -253,8 +259,7 @@ async function handleRpc(method, params = {}) {
       await detachAllTabs();
       return {};
     case "tabs.remove":
-      attachedTabs.delete(params.tabId);
-      updateBadge();
+      if (attachedTabs.delete(params.tabId)) { updateBadge(); emitStateChanged(); }
       await chrome.tabs.remove(params.tabId);
       return {};
     case "tabs.activate":
@@ -351,13 +356,13 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   sendMessage({ t: "event", method: "chrome.debugger.onEvent", params: [source, method, params ?? {}] });
 });
 chrome.debugger.onDetach.addListener((source, reason) => {
-  if (typeof source.tabId === "number") { attachedTabs.delete(source.tabId); updateBadge(); }
+  if (typeof source.tabId === "number" && attachedTabs.delete(source.tabId)) { updateBadge(); emitStateChanged(); }
   sendMessage({ t: "event", method: "chrome.debugger.onDetach", params: [source, reason] });
 });
 chrome.tabs.onCreated.addListener((tab) => {
   if (typeof tab.id !== "number") return;
   sendMessage({ t: "event", method: "chrome.tabs.onCreated", params: [tabSummary(tab)] });
-  if (paused || pendingAttaches.has(tab.id) || typeof tab.openerTabId !== "number" || !attachedTabs.has(tab.openerTabId)) {
+  if (paused || typeof tab.openerTabId !== "number" || !attachedTabs.has(tab.openerTabId)) {
     return;
   }
   const url = tab.url || tab.pendingUrl || "";
@@ -373,8 +378,7 @@ chrome.tabs.onCreated.addListener((tab) => {
     .catch(() => {});
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
-  attachedTabs.delete(tabId);
-  updateBadge();
+  if (attachedTabs.delete(tabId)) { updateBadge(); emitStateChanged(); }
   sendMessage({ t: "event", method: "chrome.tabs.onRemoved", params: [tabId] });
 });
 
@@ -398,11 +402,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       case "togglePause": {
         paused = !paused;
         if (paused) await detachAllTabs(true);
-        sendMessage({
-          t: "event",
-          method: "extension.stateChanged",
-          params: [{ paused, attachedTabIds: Array.from(attachedTabs) }],
-        });
+        emitStateChanged();
         updateBadge();
         return await buildPopupStatus();
       }

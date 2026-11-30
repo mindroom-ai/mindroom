@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from mindroom.desktop.native_messaging_shim import (
+from mindroom.desktop.native_messaging_framing import (
     MINDROOM_BROWSER_EXTENSION_ID,
     NATIVE_MESSAGING_HOST_NAME,
     compute_extension_id,

@@ -10,10 +10,8 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from mindroom.desktop.native_messaging_shim import (
-    MINDROOM_BROWSER_EXTENSION_ID,
-    run_native_messaging_shim,
-)
+from mindroom.desktop.native_messaging_framing import MINDROOM_BROWSER_EXTENSION_ID
+from mindroom.desktop.native_messaging_shim import run_native_messaging_shim
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
