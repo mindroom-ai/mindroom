@@ -26,7 +26,7 @@ For single decisions, thresholds apply to probability backends (`typesafe` and `
   It runs separately for each eligible agent after the quiet window.
 - **Mid-turn coalescing** asks whether queued messages can wait for the active task to finish or need the agent to wrap up and respond sooner.
   It runs between completed tool batches and never interrupts a running tool.
-  With background tool jobs enabled, it also decides whether a queued message moves a waiting tool call to the background, where the work continues as a job; a reply that is only waiting on its background jobs is released at once without a judgment.
+  With background tool jobs enabled, it also decides whether an incoming message (in default `auto` mode) moves a waiting tool call to the background, where the work continues as a job; a reply that is only waiting on its background jobs is released at once without a judgment (explicit `queue` messages keep waiting without invoking the judge).
 - **Cold-cache switching** asks whether a cheaper model can continue the whole conversation just as well.
   It runs on eligible thread turns after the reply model's cache has gone cold, not before the agent's first reply in the thread.
 - **Contacts** asks whether an outgoing message follows the rules for that contact before the agent sends it.
