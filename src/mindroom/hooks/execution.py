@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from contextvars import Context, ContextVar
 from copy import deepcopy
@@ -45,6 +46,7 @@ from .context import (
     ToolBeforeCallContext,
     ToolEnvironmentContext,
     ToolResultTransformContext,
+    TurnLifecycleContext,
     message_envelope_for_hook_context,
 )
 from .registry import HookRegistryLifetime
@@ -54,8 +56,10 @@ from .types import (
     EVENT_MESSAGE_RECEIVED,
     EVENT_TOOL_ENVIRONMENT,
     EVENT_TOOL_RESULT_TRANSFORM,
+    EVENT_TURN_RESOLVE_PLAN,
     EnrichmentItem,
     RegisteredHook,
+    TurnPlan,
     default_timeout_ms_for_event,
 )
 
@@ -68,13 +72,14 @@ if TYPE_CHECKING:
     from mindroom.judgment.observation import JudgmentSummary
     from mindroom.runtime_protocols import OrchestratorRuntime
 
-    from .context import HookBindings, HookContextSupport
+    from .context import HookBindings, HookContextSupport, TurnPlanContext
     from .registry import HookRegistry
 
 logger = get_logger(__name__)
 
 _COLLECT_CONCURRENCY_LIMIT = 10
 _MAX_EMIT_DEPTH = 3
+_MAX_ROUTING_METADATA_BYTES = 4096
 _MAX_PENDING_JUDGMENTS = 32
 _pending_judgments: set[asyncio.Task[None]] = set()
 _dropped_judgments = count(1)
@@ -92,7 +97,7 @@ class _HookInvocationResult:
 
 def _scope_agent_name(context: HookContext) -> str | None:
     agent_name: str | None = None
-    if isinstance(context, CallHookContext | JudgmentCompletedContext):
+    if isinstance(context, CallHookContext | JudgmentCompletedContext | ReactionReceivedContext):
         agent_name = context.agent_name
     else:
         envelope = message_envelope_for_hook_context(context)
@@ -223,6 +228,8 @@ def _bind_hook_context(
         replacement_kwargs["error"] = _snapshot_tool_observer_error(context.error)
     if isinstance(context, MessageEnrichContext | SystemEnrichContext):
         replacement_kwargs["_items"] = []
+    if isinstance(context, TurnLifecycleContext):
+        replacement_kwargs["routing_metadata"] = deepcopy(context.routing_metadata)
     return replace(context, **replacement_kwargs)
 
 
@@ -346,6 +353,32 @@ async def emit(
             _merge_observer_context_changes(context, hook_context)
     finally:
         _EMIT_DEPTH.reset(token)
+
+
+async def emit_turn_plan(registry: HookRegistry, context: TurnPlanContext) -> tuple[TurnPlan, str] | None:
+    """Run the ordered planners until one returns a valid, whole proposal."""
+    depth = _EMIT_DEPTH.get()
+    if depth >= _MAX_EMIT_DEPTH:
+        logger.warning("Dropping nested turn plan after recursion limit", correlation_id=context.correlation_id)
+        return None
+    token = _EMIT_DEPTH.set(depth + 1)
+    try:
+        for hook in await _eligible_hooks(registry, EVENT_TURN_RESOLVE_PLAN, context):
+            hook_context = _bind_hook_context(registry, hook, context)
+            proposal = (await _invoke_hook(hook, hook_context)).value
+            if proposal is None:
+                continue
+            if isinstance(proposal, TurnPlan) and isinstance(proposal.routing_metadata, dict):
+                try:
+                    encoded = json.dumps(proposal.routing_metadata, allow_nan=False, separators=(",", ":"))
+                    if len(encoded) <= _MAX_ROUTING_METADATA_BYTES:
+                        return replace(proposal, routing_metadata=json.loads(encoded)), hook.plugin_name
+                except (TypeError, ValueError, RecursionError):
+                    pass
+            hook_context.logger.warning("Ignoring invalid turn plan", correlation_id=context.correlation_id)
+    finally:
+        _EMIT_DEPTH.reset(token)
+    return None
 
 
 def judgment_observation(

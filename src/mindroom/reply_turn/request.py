@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.active_runs import ActiveRunPublisher
+    from mindroom.agent_modes import AgentMode
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.config.main import Config
     from mindroom.config.participation import ParticipationConfig
@@ -148,6 +149,9 @@ class ResponseRequest:
     contact: tuple[ContactRecord, SideName] | None = None
     # When the turn was requested, before its run started; budgets date the reply's cost by it.
     requested_at: datetime = field(default_factory=lambda: datetime.now(UTC), compare=False)
+
+    rerun_of_event_id: str | None = None
+    rerun_trigger_event_id: str | None = None
 
     def __post_init__(self) -> None:
         """Require the envelope to name the source driving this response."""
@@ -278,3 +282,5 @@ class PreparedResponseRuntime:
     participation: ParticipationGate | None = None
     budget_fallback_from: str | None = None
     skill_review_capture: SkillReviewCapture | None = None
+    planned_agent_mode: AgentMode | None = None
+    routing_metadata: dict[str, Any] | None = None

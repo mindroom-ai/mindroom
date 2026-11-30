@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, cast
 from .types import (
     EVENT_AGENT_STARTED,
     EVENT_JUDGMENT_COMPLETED,
+    EVENT_TURN_RESOLVE_PLAN,
     SERVICE_SCOPE_EVENTS,
     HookCallback,
     HookScope,
@@ -58,6 +59,9 @@ def hook(
         raise ValueError(msg)
     normalized_agents = tuple(agent.strip() for agent in agents or () if agent.strip()) or None
     normalized_rooms = tuple(room.strip() for room in rooms or () if room.strip()) or None
+    if event_name == EVENT_TURN_RESOLVE_PLAN and scope != "agent":
+        msg = "turn:resolve_plan only supports scope='agent'"
+        raise ValueError(msg)
     if scope == "service" and event_name not in SERVICE_SCOPE_EVENTS:
         msg = "scope='service' is only supported for bot:ready and config:reloaded"
         raise ValueError(msg)

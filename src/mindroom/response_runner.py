@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn
 from uuid import uuid4
 
 from mindroom import reply_lifecycle as rl
-from mindroom.agent_modes import resolve_agent_mode
+from mindroom.agent_cli.minimal_mode_preflight import minimal_mode_problems
+from mindroom.agent_modes import resolve_agent_mode, resolve_agent_mode_override
 from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.ai import stream_agent_response
 from mindroom.ai_run_metadata import (
@@ -27,6 +28,7 @@ from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
 from mindroom.bot_runtime_view import RunPhase
 from mindroom.config.judgment_resolution import cold_cache
+from mindroom.config.models import unsupported_level_message
 from mindroom.config.resolution import entity_timezone, show_reasoning, show_tool_calls
 from mindroom.constants import (
     AI_RUN_METADATA_KEY,
@@ -63,8 +65,10 @@ from mindroom.history.runtime import compact_scope_now
 from mindroom.history.session_context import load_scope_session, load_scrubbed_scope_session
 from mindroom.history.storage import has_queued_force_compaction, read_scope_state
 from mindroom.history.turn_recorder import TurnRecorder
-from mindroom.hooks.execution import bot_judgment_observation
+from mindroom.hooks import EVENT_TURN_RESOLVE_PLAN, TurnPlanContext, TurnPromptCacheEstimate
+from mindroom.hooks.execution import bot_judgment_observation, emit_turn_plan
 from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_cache_model
+from mindroom.llm.prompt_cache import assess_idle_prompt_cache
 from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
 from mindroom.matrix.presence import should_use_streaming
 from mindroom.matrix.thread_forks import fork_parent_scopes
@@ -79,6 +83,7 @@ from mindroom.participation import ParticipationGate
 from mindroom.participation_judgment import create_participation_decider
 from mindroom.post_response_effects import ResponseOutcome
 from mindroom.providers import registry as provider_registry
+from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.reply_presentation import (
     AGENT_PLACEHOLDER,
     TEAM_PLACEHOLDER,
@@ -153,9 +158,10 @@ from mindroom.tool_jobs.follow_ups import (
     follow_up_key,
 )
 from mindroom.tool_jobs.runtime import get_background_runtime, saved_jobs
-from mindroom.tool_system.agent_tools import room_turn_offers
+from mindroom.tool_system.agent_tools import resolve_agent_tools, room_turn_offers
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
+from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_model import (
     ModelScope,
@@ -186,6 +192,7 @@ if TYPE_CHECKING:
 
     from mindroom.active_runs import ActiveRunPublisher
     from mindroom.agent_cli.cli_approval_waits import CliWaiters
+    from mindroom.agent_modes import AgentMode
     from mindroom.approval.continuation_runner import ApprovalContinuationRunner
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -1290,7 +1297,7 @@ class ResponseRunner:
         )
         return replace(
             shared,
-            agent_mode=resolve_agent_mode(
+            agent_mode=runtime.planned_agent_mode or resolve_agent_mode(
                 self.deps.runtime_paths,
                 state_root,
                 self.deps.agent_name,
@@ -2160,6 +2167,7 @@ class ResponseRunner:
             self.deps.runtime.config,
             turn.runtime.active_model_name,
             turn.runtime.budget_fallback_from,
+            routing_metadata=turn.runtime.routing_metadata,
         )
         recorder = TurnRecorder(telemetry=telemetry)
         progress = TurnProgress()
@@ -2225,6 +2233,7 @@ class ResponseRunner:
                     team_member_names=dispatched.team_member_names,
                     team_mode=dispatched.team_mode,
                     budget_fallback_from=dispatched.runtime.budget_fallback_from,
+                    routing_metadata=dispatched.runtime.routing_metadata,
                 ),
                 participation=dispatched.runtime.participation,
                 reply_session=ReplySession(dispatched.history_scope, dispatched.runtime.tool_context),
@@ -2519,6 +2528,7 @@ class ResponseRunner:
         *,
         show_tool_calls: bool,
         active_model_name: str | None = None,
+        planned_model_name: str | None = None,
         participation: ParticipationGate | None = None,
     ) -> PreparedResponseRuntime:
         """Resolve shared runtime context for one streaming or non-streaming response."""
@@ -2533,6 +2543,7 @@ class ResponseRunner:
                 room_id=resolved_target.room_id,
                 thread_id=resolved_target.resolved_thread_id,
                 explicit=active_model_name if active_model_name is not None else request.scheduled_model,
+                planned=planned_model_name,
             ),
             self._turn_budget(request),
         )
@@ -2652,6 +2663,76 @@ class ResponseRunner:
             return resolved_model
         return selected
 
+    async def _resolve_turn_plan(
+        self, request: ResponseRequest, runtime_model: TurnModel, execution_identity: ToolExecutionIdentity,
+    ) -> tuple[str | None, AgentMode | None, dict[str, Any] | None]:
+        """Ask agent hooks for a per-turn plan without writing any conversation settings."""
+        hooks = self.deps.tool_runtime.hook_context
+        registry = hooks.registry
+        if (
+            request.contact is not None
+            or (request.rerun_of_event_id is not None and request.scheduled_model is not None)
+            or not registry.has_hooks(EVENT_TURN_RESOLVE_PLAN)
+        ):
+            return None, None, None
+        config, paths, agent = self.deps.runtime.config, self.deps.runtime_paths, self.deps.agent_name
+        target = request.response_envelope.target
+        state_root = resolve_agent_storage(agent, config, paths, execution_identity).state_root
+        mode = resolve_agent_mode_override(paths, state_root, agent, target.session_id)
+        minimal_available = not minimal_mode_problems(config, paths, agent, execution_identity)
+        now = time.time()
+        idle = idle_seconds_before_turn(
+            request.thread_history,
+            agent_user_id=self.deps.matrix_full_id,
+            source_event_ids=request.sources.logical_source_event_ids,
+            now=now,
+        )
+        model = config.models.get(runtime_model.model_name)
+        cache = assess_idle_prompt_cache(
+            configured_prompt_cache_policy(model) if model is not None else None,
+            last_touched_at=now - idle if idle is not None else None,
+            now=now,
+        )
+        context = TurnPlanContext(
+            **hooks.base_kwargs(EVENT_TURN_RESOLVE_PLAN, correlation_id_for_request(request)),
+            turn_id=request.turn_id,
+            envelope=request.response_envelope,
+            agent_name=agent,
+            session_id=target.session_id,
+            prompt=request.prompt,
+            has_media=_request_has_media(request),
+            default_model_name=runtime_model.model_name,
+            model_source=runtime_model.source,
+            model_locked=runtime_model.overridden,
+            default_agent_mode=mode or "standard",
+            mode_locked=mode is not None,
+            available_models=tuple(config.models),
+            available_tools=resolve_agent_tools(config, agent, config_plugins(config, paths).tools).tool_names,
+            minimal_mode_available=minimal_available,
+            prompt_cache_idle_estimate=TurnPromptCacheEstimate(cache.status, cache.reason, idle),
+            is_regeneration=request.edit_regeneration,
+            is_rerun=request.rerun_of_event_id is not None,
+            rerun_of_event_id=request.rerun_of_event_id,
+        )
+        emitted = await emit_turn_plan(registry, context)
+        if emitted is None:
+            return None, None, None
+        plan, plugin = emitted
+        planned_model = None if context.model_locked else plan.model_name
+        if planned_model is not None and (not isinstance(planned_model, str) or planned_model not in config.models):
+            self.deps.logger.warning(
+                "Ignoring invalid planned model", plugin_name=plugin,
+                reason=unsupported_level_message(config.models, planned_model) or "Unknown model reference",
+            )
+            planned_model = None
+        planned_mode = None if context.mode_locked else plan.agent_mode
+        if planned_mode is not None and (
+            planned_mode not in ("standard", "minimal") or (planned_mode == "minimal" and not minimal_available)
+        ):
+            self.deps.logger.warning("Ignoring unavailable planned agent mode", plugin_name=plugin)
+            planned_mode = None
+        return planned_model, planned_mode, {plugin: plan.routing_metadata}
+
     async def _prepare_agent_turn(
         self,
         request: ResponseRequest,
@@ -2680,10 +2761,12 @@ class ResponseRunner:
             media=request.media or MediaInputs(),
         )
         session_id = request.response_envelope.target.session_id
-        active_model_name = await self._cold_cache_model(
-            request,
-            runtime_model=runtime_model,
-            thread_id=request.thread_id,
+        planned_model, planned_mode, routing_metadata = await self._resolve_turn_plan(
+            request, runtime_model, execution_identity,
+        )
+        active_model_name = (
+            await self._cold_cache_model(request, runtime_model=runtime_model, thread_id=request.thread_id)
+            if planned_model is None else None
         )
         if request.pipeline_timing is not None:
             request.pipeline_timing.mark("response_runtime_start")
@@ -2691,8 +2774,11 @@ class ResponseRunner:
             normalized_request,
             show_tool_calls=self._turn_show_tool_calls(),
             active_model_name=active_model_name,
+            planned_model_name=planned_model,
             participation=participation,
         )
+        if routing_metadata is not None:
+            runtime = replace(runtime, planned_agent_mode=planned_mode, routing_metadata=routing_metadata)
         self._set_span_reply_model(runtime.active_model_name)
         if request.pipeline_timing is not None:
             request.pipeline_timing.mark("response_runtime_ready")

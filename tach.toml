@@ -5484,6 +5484,7 @@ depends_on = [
     "mindroom.dispatch_source",
 ]
 visibility = [
+    "mindroom.turn_rerun",
     "mindroom.approval.continuation_runner",
     "mindroom.edit_regenerator",
     "mindroom.reply_turn.locked_turn",
@@ -5548,6 +5549,12 @@ expose = ["InboxResponses"]
 [[modules]]
 path = "mindroom.response_runner"
 depends_on = [
+    "mindroom.agent_cli.minimal_mode_preflight",
+    "mindroom.config.models",
+    "mindroom.hooks",
+    "mindroom.llm",
+    "mindroom.providers.prompt_cache_policy",
+    "mindroom.tool_system.plugins",
     "mindroom.bot_runtime_view",
     "mindroom.conversation_resolver",
     "mindroom.event_journal",
@@ -5628,6 +5635,7 @@ depends_on = [
 path = "mindroom.response_sources"
 depends_on = []
 visibility = [
+    "mindroom.turn_rerun",
     "mindroom.edit_regenerator",
     "mindroom.event_journal",
     "mindroom.reply_scope",
@@ -5642,6 +5650,7 @@ visibility = [
 path = "mindroom.response_admission"
 depends_on = []
 visibility = [
+    "mindroom.turn_rerun",
     "mindroom.api.external_triggers",
     "mindroom.bot_runtime_view",
     "mindroom.edit_regenerator",
@@ -7702,6 +7711,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.bot"
 depends_on = [
+    "mindroom.turn_rerun",
     "mindroom.active_runs",
     "mindroom.contacts.turns",
     "mindroom.email_invites.receiver",
@@ -9332,6 +9342,23 @@ depends_on = [
     "mindroom.matrix.mentions",
     "mindroom.dispatch_source",
 ]
+
+[[modules]]
+path = "mindroom.turn_rerun"
+depends_on = [
+    "mindroom.config.models",
+    "mindroom.contacts.turns",
+    "mindroom.hooks",
+    "mindroom.logging_config",
+    "mindroom.matrix.member_display_names",
+    "mindroom.reply_lifecycle",
+    "mindroom.reply_turn.request",
+    "mindroom.requester_identity",
+    "mindroom.response_admission",
+    "mindroom.response_sources",
+    "mindroom.turn_store",
+]
+visibility = ["mindroom.bot"]
 
 [[modules]]
 path = "mindroom.turn_store"

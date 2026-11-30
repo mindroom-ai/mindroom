@@ -42,6 +42,8 @@ from mindroom.turn_record import (
     TurnRecord,
 )
 
+from . import reply_messages, reply_spans
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
     from typing import Concatenate
@@ -578,7 +580,9 @@ def handled_among(
     )
 
 
-def turn_for_response_event(transaction: Transaction, agent_name: str, event_id: str) -> TurnRecord | None:
+def turn_for_response_event(
+    transaction: Transaction, agent_name: str, event_id: str, *, principal_id: str | None = None,
+) -> TurnRecord | None:
     """Return the sole turn whose visible response, or one of whose source echoes, is this event."""
     keys = {
         str(row["turn_key"])
@@ -597,7 +601,22 @@ def turn_for_response_event(transaction: Transaction, agent_name: str, event_id:
     if len(keys) > 1:
         msg = f"Multiple turns own visible response {event_id!r}"
         raise RuntimeError(msg)
-    return None if not keys else _record(transaction, agent_name, keys.pop())
+    if keys:
+        return _record(transaction, agent_name, keys.pop())
+    if principal_id is None or (reply := reply_messages.for_event(transaction, principal_id, event_id)) is None:
+        return None
+    # Current AI replies bind the visible event on the reply row, not on the turn row.
+    span = reply_spans.load(transaction, principal_id, reply.last_span_id)
+    if span is None or reply.entity_name != agent_name:
+        return None
+    sources = span.sources.logical_source_event_ids
+    owners = _physical_owners(transaction, agent_name, sources)
+    if len(owners) != len(sources) or len(set(owners.values())) != 1:
+        return None
+    record = _record(transaction, agent_name, next(iter(owners.values())))
+    if record is None or record.source_event_ids != sources:
+        return None
+    return replace(record, response_event_id=event_id)
 
 
 def _source_row(transaction: Transaction, agent_name: str, event_id: str) -> _Source | None:

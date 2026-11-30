@@ -38,9 +38,16 @@ def _path(runtime_paths: RuntimePaths, state_root: Path) -> Path:
 
 def resolve_agent_mode(runtime_paths: RuntimePaths, state_root: Path, agent_name: str, session_id: str) -> AgentMode:
     """Resolve only this agent/conversation, defaulting safely to standard."""
+    return resolve_agent_mode_override(runtime_paths, state_root, agent_name, session_id) or "standard"
+
+
+def resolve_agent_mode_override(
+    runtime_paths: RuntimePaths, state_root: Path, agent_name: str, session_id: str,
+) -> AgentMode | None:
+    """Return the explicit conversation pin, including a pin to standard mode."""
     path = _path(runtime_paths, state_root)
     record = load_cached_override_records(path, _valid).get(_key(agent_name, session_id))
-    return cast("AgentMode", record["mode"]) if record is not None else "standard"
+    return cast("AgentMode", record["mode"]) if record is not None else None
 
 
 def set_agent_mode(
