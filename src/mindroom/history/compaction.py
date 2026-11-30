@@ -420,8 +420,7 @@ async def _rewrite_working_session_for_compaction(
             return False
         await after_persist(chunk, len(runs) - len(remaining_after), remaining_after)
         if not remaining_after:
-            committed = report(chunk, len(runs))
-            await (committed if guard_commit is None else run_coroutine_until_complete(committed))
+            await run_coroutine_until_complete(report(chunk, len(runs)))
         return True
 
     while remaining:

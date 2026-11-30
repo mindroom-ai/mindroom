@@ -161,9 +161,11 @@ class _IdleCompactionWorker:
                 )
             key = resolve_agent_storage(name, config, self.runtime_paths, identity).state_root.relative_to(storage_root)
             scopes.append(_CompactionScope(HistoryScope("agent", name), identity, key.as_posix(), requester))
-        for name in enabled:
-            if name in config.teams:
-                scopes.append(_CompactionScope(HistoryScope("team", name), None, f"teams/{name}"))
+        scopes.extend(
+            _CompactionScope(HistoryScope("team", name), None, f"teams/{name}")
+            for name in enabled
+            if name in config.teams
+        )
         return scopes
 
     async def _run_cycle(self, config: Config) -> None:
@@ -179,11 +181,12 @@ class _IdleCompactionWorker:
         start = self._passes % len(scopes) if scopes else 0
         self._passes += 1
         # Lower bound only for index scanning. Eligibility uses the actual room/thread route, without a floor.
-        cache_ttls = [float(PROMPT_CACHE_IDLE_SECONDS)]
-        for name in config.models:
-            if (policy := resolve_idle_prompt_cache_policy(config, name)) is not None:
-                cache_ttls.append(policy.cold_ttl_seconds)
-        min_quiet = min(cache_ttls)
+        cache_ttls = [
+            policy.cold_ttl_seconds
+            for name in config.models
+            if (policy := resolve_idle_prompt_cache_policy(config, name)) is not None
+        ]
+        min_quiet = min([float(PROMPT_CACHE_IDLE_SECONDS), *cache_ttls])
         budget = settings.max_sessions_per_cycle
         for scope in scopes[start:] + scopes[:start]:
             if budget <= 0:
