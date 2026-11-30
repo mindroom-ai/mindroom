@@ -364,6 +364,27 @@ def test_website_reader_skips_discovered_redirect_to_private_url(monkeypatch: py
     assert "exc_info" not in failure
 
 
+def test_website_reader_skips_malformed_link_and_crawls_next_link(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One malformed href should not prevent following the next link or trigger an alert."""
+    start_url = "https://example.test/"
+    docs_url = f"{start_url}docs"
+    pages = {
+        start_url: '<nav><a href="http://[bad">Bad</a><a href="/docs">Docs</a></nav><main>Starting page.</main>',
+        docs_url: "<main>Documentation page content.</main>",
+    }
+    requested_urls = _serve(monkeypatch, lambda url: _page(pages[url]))
+
+    with capture_logs() as logs:
+        documents = _MindRoomWebsiteReader().read(start_url)
+
+    assert requested_urls == [start_url, docs_url]
+    assert {document.meta_data["url"]: document.content for document in documents} == {
+        start_url: "Starting page.",
+        docs_url: "Documentation page content.",
+    }
+    assert [log for log in logs if log["log_level"] != "debug"] == []
+
+
 def test_website_reader_skips_discovered_url_with_invalid_port(monkeypatch: pytest.MonkeyPatch) -> None:
     """A malformed discovered URL should not discard content that was already collected."""
     start_url = "https://example.test/docs"

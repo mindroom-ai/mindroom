@@ -213,8 +213,8 @@ class _MindRoomWebsiteReader:
                 continue
 
             href_str = str(link["href"])
-            full_url = urljoin(current_url, href_str)
             try:
+                full_url = urljoin(current_url, href_str)
                 parsed_url = urlparse(full_url)
             except ValueError:
                 continue
