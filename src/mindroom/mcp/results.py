@@ -111,4 +111,9 @@ def tool_value_from_call_result(server_id: str, result: CallToolResult) -> ToolV
     content = "\n\n".join(line for line in lines if line).strip() or "MCP tool completed successfully."
     images = _image_artifacts_from_blocks(result.content)
     audios = _audio_artifacts_from_blocks(result.content)
-    return ToolValue(content=content, images=tuple(images), audios=tuple(audios))
+    return ToolValue(
+        content=content,
+        structured_content=result.structured_content,
+        images=tuple(images),
+        audios=tuple(audios),
+    )

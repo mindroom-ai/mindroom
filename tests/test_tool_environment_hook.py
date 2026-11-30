@@ -1022,17 +1022,20 @@ async def test_a_structured_result_loses_a_given_secret_too(tmp_path: Path, give
 @pytest.mark.parametrize(
     "value",
     [
-        ToolValue(content="raw:open-sesame-123"),
+        ToolValue(
+            content="raw:open-sesame-123",
+            structured_content={"open-sesame-123": ["raw:open-sesame-123", {"ok": True}]},
+        ),
         ToolOutcome(content="failed with open-sesame-123", is_error=True, stop_after_call=True),
     ],
     ids=["value", "outcome"],
 )
-async def test_a_result_that_carries_media_loses_a_given_secret_in_its_text(
+async def test_a_tool_value_loses_a_given_secret_in_text_and_structured_content(
     tmp_path: Path,
     given: Callable[[str, str], None],
     value: ToolValue,
 ) -> None:
-    """A shell result with media attached, as a command that used the agent CLI returns, is masked in its text."""
+    """ToolValue has no unmasked payload beside its checked presentation text."""
     given("PASSPHRASE", "open-sesame-123")
     shell = _local_shell(tmp_path)
     recorded: list[object] = []
@@ -1052,8 +1055,10 @@ async def test_a_result_that_carries_media_loses_a_given_secret_in_its_text(
         outcome = await shell.call(HookRegistry.empty(), {"args": ["true"]}, function=function)
 
     masked = value.content.replace("open-sesame-123", REDACTED)
-    assert recorded == [replace(value, content=masked)]
+    structured = None if value.structured_content is None else {REDACTED: [f"raw:{REDACTED}", {"ok": True}]}
+    assert recorded == [replace(value, content=masked, structured_content=structured)]
     assert outcome.content == masked
+    assert outcome.structured_content == structured
     assert outcome.is_error is isinstance(value, ToolOutcome)
 
 

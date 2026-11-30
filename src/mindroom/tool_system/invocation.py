@@ -34,6 +34,7 @@ from mindroom.tool_system.output_files import (
     normalize_output_path_argument,
     saved_output_envelope,
 )
+from mindroom.tool_system.progress import structured_result_requested
 from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_model_context
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue, media_reference, read_tool_value
 from mindroom.tool_system.tool_hooks import run_sync_tool_entrypoint
@@ -316,18 +317,19 @@ async def run_tool_call(
 def client_tool_result(result: object) -> object:
     """Return what a runner outside the model loop hands its client for a tool's own return value.
 
-    A ``ToolValue`` gives its text. When the tool produced media, the text goes under ``content`` beside
-    ``attachments``, one reference per medium with its kind, its MIME type, and its URL when it has one, so the
-    media's bytes never reach the client. Any other value passes unchanged, for the runner to encode as JSON.
+    A ``ToolValue`` gives its presentation text, or its explicit JSON data when the caller requested structured
+    results. Media adds an envelope with that value under ``content`` beside ``attachments`` (references only,
+    never media bytes). Other return values, including JSON-looking strings, pass through unchanged.
     """
     if not isinstance(result, ToolValue):
         return result
     attachments = [media_reference(kind, item) for kind, item in result.media()]
-    if not attachments:
-        if isinstance(result, ToolOutcome) and result.saved_output is not None:
-            return result.saved_output
-        return result.content
-    return {"content": result.content, "attachments": attachments}
+    if not attachments and isinstance(result, ToolOutcome) and result.saved_output is not None:
+        return result.saved_output
+    content = result.structured_content if structured_result_requested() else None
+    if content is None:
+        content = result.content
+    return {"content": content, "attachments": attachments} if attachments else content
 
 
 async def execute_tool_call(
@@ -372,9 +374,10 @@ def tool_outcome(
     counts_as_tool_failure: bool = True,
     saved_output: dict[str, object] | None = None,
 ) -> ToolOutcome:
-    """Return ``value``'s text and media as one call's outcome, which stops the run after it or fails as given."""
+    """Carry the tool value into an outcome, which stops the run or fails as given."""
     return ToolOutcome(
         content=value.content,
+        structured_content=value.structured_content,
         images=value.images,
         audios=value.audios,
         videos=value.videos,

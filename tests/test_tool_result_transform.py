@@ -36,8 +36,9 @@ from mindroom.oauth.providers import OAuthConnectionRequired
 from mindroom.redaction import REDACTED
 from mindroom.secret_requests import secret_holder, temporary_secrets
 from mindroom.tool_system.call_record import recording_tool_calls
-from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call, run_tool_call
+from mindroom.tool_system.invocation import ToolCallContext, client_tool_result, execute_tool_call, run_tool_call
 from mindroom.tool_system.output_files import ToolOutputFilePolicy, ToolOutputFileRequest, finalize_tool_output_file
+from mindroom.tool_system.progress import structured_tool_result
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolFunction, ToolOutcome, ToolValue
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
@@ -198,17 +199,23 @@ async def test_a_replaced_structured_result_becomes_its_new_text() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_replacement_keeps_the_result_s_media() -> None:
-    """The hook edits only the text; the image the tool produced stays with the result."""
+@pytest.mark.parametrize("rewrite", [False, True])
+async def test_result_transform_invalidates_structured_content_only_on_rewrite(*, rewrite: bool) -> None:
+    """A structured caller can see the checked payload, but never the original when a hook replaced its text."""
     image = Image(content=b"png", mime_type="image/png")
+    value = ToolValue(content="raw page", structured_content={"page": "raw"}, images=(image,))
 
     @hook(EVENT_TOOL_RESULT_TRANSFORM)
-    async def mark(ctx: ToolResultTransformContext) -> str:
-        return f"[checked] {ctx.result}"
+    async def check(ctx: ToolResultTransformContext) -> str:
+        return "checked page" if rewrite else ctx.result
 
-    outcome = await _model_reads(_registry(mark), ToolValue(content="a screenshot", images=(image,)))
-
-    assert outcome.content == "[checked] a screenshot"
+    with structured_tool_result():
+        outcome = await _model_reads(_registry(check), value)
+        assert client_tool_result(outcome) == {
+            "content": "checked page" if rewrite else {"page": "raw"},
+            "attachments": [{"kind": "image", "mime_type": "image/png"}],
+        }
+    assert outcome.content == ("checked page" if rewrite else "raw page")
     assert outcome.images == (image,)
 
 

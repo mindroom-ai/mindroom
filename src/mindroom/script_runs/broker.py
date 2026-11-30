@@ -751,7 +751,8 @@ class ScriptToolBroker:
                     error=error,
                 )
             exit_code = (metadata or {}).get("exit_code") if structured_shell else None
-            value = _strict_json_result(result.value, exit_code=exit_code)
+            with structured_tool_result(enabled=structured):
+                value = _strict_json_result(result.value, exit_code=exit_code)
             return await self._publish_async(
                 call,
                 state=ScriptCallState.COMPLETED,

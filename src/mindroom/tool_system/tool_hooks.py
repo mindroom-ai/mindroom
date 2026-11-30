@@ -448,8 +448,8 @@ def _checked_results(
 ) -> Callable[..., Awaitable[_ToolHookResult]]:
     """Return ``func`` with each returned result (including failed tool outcomes) checked by result-transform hooks.
 
-    The call's record then gets only the checked result. A value with media keeps its media and flags; any other
-    value stays itself unless a hook replaced its text (clearing any stale ``saved_output`` on ``ToolOutcome``).
+    The call's record then gets only the checked result. A ``ToolValue`` keeps its media and flags; rewriting
+    its text drops any stale ``structured_content`` or ``saved_output``.
     A control result, an OAuth connection prompt or an outcome that stops the run, is read after the call, so a hook
     can keep or withhold it but not rewrite it.
     """
@@ -468,8 +468,10 @@ def _checked_results(
         if transformed == text:
             return result
         if isinstance(result, ToolOutcome):
-            return replace(result, content=transformed, saved_output=None)
-        return replace(result, content=transformed) if isinstance(result, ToolValue) else transformed
+            return replace(result, content=transformed, saved_output=None, structured_content=None)
+        if isinstance(result, ToolValue):
+            return replace(result, content=transformed, structured_content=None)
+        return transformed
 
     return checked
 
@@ -844,19 +846,27 @@ def _without_given_secrets(
     def masked_text(text: str) -> str:
         return reduce(lambda current, value: current.replace(value, REDACTED), values, text)
 
-    def masked(result: object) -> object:
+    def masked(result: object, *, mask_keys: bool = False) -> object:
         if isinstance(result, str):
             return masked_text(result)
-        if isinstance(result, ToolOutcome) and result.saved_output is not None:
-            masked_saved = cast("dict[str, object]", masked(result.saved_output))
-            return replace(result, content=masked_text(str(masked_saved)), saved_output=masked_saved)
         if isinstance(result, ToolValue):
-            # A result with media beside its text, as a shell command that used the agent CLI returns.
-            return replace(result, content=masked_text(result.content))
+            structured = masked(result.structured_content, mask_keys=True)
+            if isinstance(result, ToolOutcome) and result.saved_output is not None:
+                masked_saved = cast("dict[str, object]", masked(result.saved_output))
+                return replace(
+                    result,
+                    content=masked_text(str(masked_saved)),
+                    saved_output=masked_saved,
+                    structured_content=structured,
+                )
+            return replace(result, content=masked_text(result.content), structured_content=structured)
         if isinstance(result, dict):
-            return {key: masked(item) for key, item in result.items()}
+            return {
+                (masked_text(key) if mask_keys and isinstance(key, str) else key): masked(item, mask_keys=mask_keys)
+                for key, item in result.items()
+            }
         if isinstance(result, list):
-            return list(map(masked, result))
+            return [masked(item, mask_keys=mask_keys) for item in result]
         return result
 
     async def without_given_secrets(**arguments: Any) -> _ToolHookResult:  # noqa: ANN401 - the tool's own arguments

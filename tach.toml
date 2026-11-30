@@ -8918,6 +8918,7 @@ depends_on = ["mindroom.redaction"]
 visibility = [
     "mindroom.agent_cli.turn",
     "mindroom.tool_system.agent_tool_calls",
+    "mindroom.tool_system.invocation",
     "mindroom.agent_loop",
     "mindroom.delegation.activity",
     "mindroom.delegation.lifecycle",
@@ -9009,6 +9010,7 @@ depends_on = [
     "mindroom.tool_system.context_scope",
     "mindroom.tool_system.toolkits",
     "mindroom.tool_system.output_files",
+    "mindroom.tool_system.progress",
     "mindroom.tool_system.tool_function",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.failure_text",

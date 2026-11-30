@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import json
 
 import pytest
 from mcp.types import (
@@ -18,6 +19,8 @@ from mcp.types import (
 
 from mindroom.mcp.errors import MCPToolCallError
 from mindroom.mcp.results import tool_value_from_call_result
+from mindroom.tool_system.invocation import client_tool_result
+from mindroom.tool_system.progress import structured_tool_result
 
 
 def test_tool_value_from_call_result_converts_text_images_and_resources() -> None:
@@ -48,25 +51,48 @@ def test_tool_value_from_call_result_converts_text_images_and_resources() -> Non
             structured_content={"ok": True},
         ),
     )
-    assert result.content.startswith("hello")
-    assert "embedded text" in result.content
-    assert "structuredContent" not in result.content
-    assert '{"ok": true}' in result.content
+    assert result.content == (
+        "hello\n\nEmbedded resource file:///tmp/demo.txt: embedded text\n\n"
+        'Resource link: file:///tmp/other.txt | title=Other | description=linked resource\n\n{"ok": true}'
+    )
     assert result.images
     assert result.images[0].content == image_bytes
+    attachments = [{"kind": "image", "mime_type": "image/png"}]
+    assert client_tool_result(result) == {"content": result.content, "attachments": attachments}
+    with structured_tool_result():
+        assert client_tool_result(result) == {"content": {"ok": True}, "attachments": attachments}
+
+
+@pytest.mark.parametrize("payload", [{}, {"items": [{"name": "café", "value": None}]}])
+def test_mcp_explicit_payload_is_only_projected_for_structured_calls(payload: dict[str, object]) -> None:
+    """Keep ordinary MCP presentation text, including a repeated JSON text block, unchanged."""
+    presentation = json.dumps(payload, sort_keys=True, ensure_ascii=True)
+    blocks = [TextContent(type="text", text=presentation)]
+    result = tool_value_from_call_result("demo", CallToolResult(content=blocks, structured_content=payload))
+    text_only = tool_value_from_call_result("demo", CallToolResult(content=blocks))
+    assert result.structured_content == payload
+    assert client_tool_result(result) == client_tool_result(text_only) == presentation
+    with structured_tool_result():
+        assert client_tool_result(result) == payload
+        assert client_tool_result(text_only) == client_tool_result(presentation) == presentation
 
 
 def test_tool_value_from_call_result_raises_on_error() -> None:
-    """Raise a typed error when the MCP server reports a failed tool call."""
-    with pytest.raises(MCPToolCallError, match="tool exploded"):
+    """Do not turn an MCP failure into success even if it includes media and structured data."""
+    with structured_tool_result(), pytest.raises(MCPToolCallError) as error:
         tool_value_from_call_result(
             "demo",
             CallToolResult(
-                content=[TextContent(type="text", text="tool exploded")],
+                content=[
+                    TextContent(type="text", text="tool exploded"),
+                    ImageContent(type="image", data="aW1hZ2U=", mime_type="image/png"),
+                ],
                 is_error=True,
                 structured_content={"code": "boom"},
             ),
         )
+    assert error.value.server_id == "demo"
+    assert str(error.value) == 'tool exploded\nstructuredContent={"code": "boom"}'
 
 
 def test_tool_value_from_call_result_summarizes_binary_embedded_resources() -> None:

@@ -369,7 +369,10 @@ class WebsiteTools(Toolkit):
     def __init__(self) -> None:
         super().__init__(name="website_tools")
 
-    @tool(read_only=True)
+    @tool(
+        read_only=True,
+        returns="JSON string: list of {name, meta_data: {url, chunk, chunk_size}, content}.",
+    )
     def website_read_url(self, url: str) -> str:
         """Read a URL and return relevant documents from the website."""
         website = _MindRoomWebsiteReader()

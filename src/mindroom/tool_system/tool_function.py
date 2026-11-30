@@ -62,6 +62,7 @@ class ToolFunction:
     compactness or capability gating, so scheduled-call validation still accepts and type-checks them against the
     entrypoint without reopening parameters hidden because an action was disabled.
     ``description`` and ``strict`` are None when the tool never set them, which the wire omits.
+    ``output_schema`` and ``returns`` are discovery metadata only, not part of the provider tool definition.
     ``gate`` says why a call waits before it runs, None for a function whose calls run at once.
     ``stop_after_call`` stops the run after every call of the function, and ``may_stop_run`` marks a function whose
     call stops it only when the call's outcome says so (``ToolOutcome.stop_after_call``), as a model switch for the
@@ -87,6 +88,8 @@ class ToolFunction:
     registered_toolkit: str | None = None
     description: str | None
     parameters: Mapping[str, Any]
+    output_schema: dict[str, Any] | None = None
+    returns: str | None = None
     nullable_optional_parameters: frozenset[str] = frozenset()
     compat_parameters: frozenset[str] = frozenset()
     strict: bool | None = None
@@ -114,6 +117,15 @@ class ToolFunction:
     def definition(self) -> ToolSpec:
         """Return the model-facing definition a provider adapter formats; a field the tool never set is None."""
         return ToolSpec(name=self.name, description=self.description, parameters=self.parameters, strict=self.strict)
+
+    def output_metadata(self) -> dict[str, object]:
+        """Return the declared result shape for discovery, omitting metadata the tool did not declare."""
+        metadata: dict[str, object] = {}
+        if self.output_schema is not None:
+            metadata["output_schema"] = self.output_schema
+        if self.returns is not None:
+            metadata["returns"] = self.returns
+        return metadata
 
     def is_read_only_call(self, arguments: Mapping[str, Any] | None) -> bool:
         """Whether the tool body is read-only and the call does not explicitly request a write."""
@@ -181,9 +193,10 @@ async def close_toolkits(closes: list[ToolkitClose]) -> None:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ToolValue:
-    """A finished tool value: the text the model reads and the media the tool produced."""
+    """Presentation text, optional explicit JSON data for programmatic callers, and any media."""
 
     content: str
+    structured_content: object | None = None
     images: tuple[Image, ...] = ()
     audios: tuple[Audio, ...] = ()
     videos: tuple[Video, ...] = ()

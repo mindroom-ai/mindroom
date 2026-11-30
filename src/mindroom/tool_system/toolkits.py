@@ -216,6 +216,8 @@ def _adapt_function(
             name=name,
             description=description or (tool_description(function) if derived else None),
             parameters=tool_parameters(function) if authored is None else deepcopy(authored),
+            output_schema=None if mark is None else deepcopy(mark.output_schema),
+            returns=None if mark is None else mark.returns,
             nullable_optional_parameters=nullable_optional_parameters(function) if authored is None else frozenset(),
             offer_background_after=toolkit.offer_background_after
             if offer_background_after is None
