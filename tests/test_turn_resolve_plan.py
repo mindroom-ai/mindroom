@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Never
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -339,16 +339,14 @@ async def test_skipped_planners_do_not_load_preflight(
         user_id=request.user_id,
     )
     with patch("mindroom.turn_plan.minimal_mode_problems") as preflight:
-        assert await resolve_turn_plan(
-            runner.deps.tool_runtime,
-            request,
-            TurnModel("default", "default", None, False),
-            identity,
-        ) == (
-            None,
-            None,
-            None,
-            None,
+        assert (
+            await resolve_turn_plan(
+                runner.deps.tool_runtime,
+                request,
+                TurnModel("default", "default", None, False),
+                identity,
+            )
+            is None
         )
     preflight.assert_not_called()
 
@@ -373,23 +371,32 @@ async def test_planner_context_failures_do_not_fail_the_response(
     assert "Vanilla reply." in turn.homeserver.bodies
 
 
+class _BrokenDict(dict[str, object]):
+    def items(self) -> Never:
+        msg = "broken snapshot"
+        raise RuntimeError(msg)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bad", ["model", "mode", "unknown", "nan", "large", "cost"])
-async def test_entire_invalid_proposal_falls_through_and_args_are_snapshotted(tmp_path: Path, bad: str) -> None:
+@pytest.mark.parametrize(
+    "bad",
+    [
+        pytest.param(TurnPlan(model_name="default", workflow=WorkflowPlan(name="good")), id="model"),
+        pytest.param(TurnPlan(agent_mode="standard", workflow=WorkflowPlan(name="good")), id="mode"),
+        pytest.param(TurnPlan(workflow=WorkflowPlan(name="unknown")), id="unknown"),
+        pytest.param(TurnPlan(workflow=WorkflowPlan(name="good", args={"n": float("nan")})), id="nan"),
+        pytest.param(TurnPlan(workflow=WorkflowPlan(name="good", args={"s": "é" * 65536})), id="large"),
+        pytest.param(TurnPlan(workflow=WorkflowPlan(name="good", max_cost_usd=0)), id="cost"),
+        pytest.param(TurnPlan(routing_metadata=_BrokenDict(value=1)), id="broken-dict"),
+    ],
+)
+async def test_entire_invalid_proposal_falls_through_and_args_are_snapshotted(tmp_path: Path, bad: TurnPlan) -> None:
     """The next planner owns every field; its accepted JSON is detached from the original containers."""
-    plans = {
-        "model": TurnPlan(model_name="default", workflow=WorkflowPlan(name="good")),
-        "mode": TurnPlan(agent_mode="standard", workflow=WorkflowPlan(name="good")),
-        "unknown": TurnPlan(workflow=WorkflowPlan(name="unknown")),
-        "nan": TurnPlan(workflow=WorkflowPlan(name="good", args={"n": float("nan")})),
-        "large": TurnPlan(workflow=WorkflowPlan(name="good", args={"s": "é" * 65536})),
-        "cost": TurnPlan(workflow=WorkflowPlan(name="good", max_cost_usd=0)),
-    }
     args = {"nested": [1]}
 
     @hook(EVENT_TURN_RESOLVE_PLAN, priority=1)
     async def first(_ctx: TurnPlanContext) -> TurnPlan:
-        return plans[bad]
+        return bad
 
     @hook(EVENT_TURN_RESOLVE_PLAN, priority=2)
     async def second(_ctx: TurnPlanContext) -> TurnPlan:
@@ -402,7 +409,10 @@ async def test_entire_invalid_proposal_falls_through_and_args_are_snapshotted(tm
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("gate", ["model", "mode", "media", "edit", "rerun", "contact", "quiet", "participation"])
+@pytest.mark.parametrize(
+    "gate",
+    ["model", "mode", "media", "edit", "rerun", "contact", "quiet", "participation", "eligible"],
+)
 async def test_ineligible_turn_does_not_discover_or_accept_workflow(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -445,16 +455,19 @@ async def test_ineligible_turn_does_not_discover_or_accept_workflow(
     elif gate == "quiet":
         request = _silent_schedule(request)
     participation = ParticipationGate(instructions="Decide.") if gate == "participation" else None
-    _, _, metadata, workflow = await resolve_turn_plan(
+    plan = await resolve_turn_plan(
         runtime,
         request,
         TurnModel("default", "default", None, gate == "model"),
         identity,
-        allow_workflows=participation is None or participation.approved,
+        participation=participation,
     )
-    assert workflow is None
     if gate == "contact":
+        assert plan is None
         assert plan_contexts == []
-    else:
-        assert metadata == {"turn-events": {"normal": True}}
-        assert [ctx.available_workflows for ctx in plan_contexts] == [()]
+        return
+    assert plan is not None
+    expected = WorkflowPlan(name="report") if gate == "eligible" else None
+    assert plan.workflow == expected
+    assert [ctx.available_workflows for ctx in plan_contexts] == [("report",) if expected else ()]
+    assert plan.routing_metadata == {"turn-events": {} if expected else {"normal": True}}

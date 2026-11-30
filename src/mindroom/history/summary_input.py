@@ -8,9 +8,11 @@ from typing import TYPE_CHECKING
 
 from mindroom.constants import (
     AI_RUN_METADATA_KEY,
+    DIRECT_CHILD_RUNS_KEY,
     MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
     PRIOR_USAGE_RUN_METADATA_KEY,
+    RECEIVED_DELEGATIONS_KEY,
     SUBAGENT_COST_RUN_METADATA_KEY,
     SUBAGENT_RECEIPTS_RUN_METADATA_KEY,
 )
@@ -45,6 +47,8 @@ _SUMMARY_METADATA_OMIT_KEYS = frozenset(
         PRIOR_USAGE_BY_RUN_METADATA_KEY,
         PRIOR_USAGE_RUN_METADATA_KEY,
         SUBAGENT_COST_RUN_METADATA_KEY,
+        DIRECT_CHILD_RUNS_KEY,
+        RECEIVED_DELEGATIONS_KEY,
         SUBAGENT_RECEIPTS_RUN_METADATA_KEY,
         # LEGACY_COMPAT: Run metadata stored with the route's ``model_params``.
         # Legacy format: the metadata of every Matrix agent and team run holds ``model_params``, the route's

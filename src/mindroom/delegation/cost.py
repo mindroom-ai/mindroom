@@ -11,7 +11,13 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypedDict
 
-from mindroom.constants import LEGACY_COST_ID, SUBAGENT_COST_RUN_METADATA_KEY, SUBAGENT_RECEIPTS_RUN_METADATA_KEY
+from mindroom.constants import (
+    DIRECT_CHILD_RUNS_KEY,
+    LEGACY_COST_ID,
+    RECEIVED_DELEGATIONS_KEY,
+    SUBAGENT_COST_RUN_METADATA_KEY,
+    SUBAGENT_RECEIPTS_RUN_METADATA_KEY,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -78,10 +84,6 @@ class SubagentCost:
         self.receipts.update({key: max(usd, self.receipts.get(key, usd)) for key, usd in receipts.items()})
 
 
-RECEIVED_DELEGATIONS_KEY = "mindroom_received_delegations"
-DIRECT_CHILD_RUNS_KEY = "mindroom_direct_child_runs"
-
-
 _RECEIVING: ContextVar[SubagentCost | None] = ContextVar("received_subagent_cost", default=None)
 
 
@@ -133,6 +135,16 @@ def stored_receipts(metadata: Mapping[str, Any] | None) -> dict[str, float]:
     return receipts
 
 
+def received_delegation_ids(metadata: Mapping[str, Any] | None) -> set[str]:
+    """Return the IDs recorded for received subagents without priced receipts."""
+    return set((metadata or {}).get(RECEIVED_DELEGATIONS_KEY, ()))
+
+
+def stored_direct_runs(metadata: Mapping[str, Any] | None) -> dict[str, DirectChildRun]:
+    """Return the storage references of direct child runs."""
+    return (metadata or {}).get(DIRECT_CHILD_RUNS_KEY, {})
+
+
 def merged_stored_receipts(ran: Mapping[str, Mapping[str, Any] | None]) -> dict[str, float]:
     """Return non-legacy receipts merged across *ran*'s stored metadata."""
     merged = merge_by_key(map(stored_receipts, ran.values()), float)
@@ -160,17 +172,12 @@ def receipts_metadata(*views: Mapping[str, float]) -> dict[str, Any]:
 
 
 def subagent_cost_metadata(*stored: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Return the metadata entries a run's save stores of what its turn received so far, empty for nothing received.
-
-    They merge what each ``stored`` metadata holds, the record's and its row's, with what the turn in this context
-    received, so with nothing received here, as in recovery's saves, they keep the stored cost. A turn that resumes
-    the run after a pause goes on from it (``stored_receipts``).
-    """
+    """Merge retained and newly received cost and evidence into the run's stored metadata."""
     cost = _RECEIVING.get()
     metadata = receipts_metadata(*map(stored_receipts, stored), cost.receipts if cost is not None else {})
-    received = {key for record in stored for key in (record or {}).get(RECEIVED_DELEGATIONS_KEY, ())}
+    received = set().union(*map(received_delegation_ids, stored))
     received.update(cost.received if cost is not None else ())
-    direct = {key: ref for record in stored for key, ref in (record or {}).get(DIRECT_CHILD_RUNS_KEY, {}).items()}
+    direct = {key: ref for record in stored for key, ref in stored_direct_runs(record).items()}
     if direct := direct | (cost.direct if cost is not None else {}):
         metadata[DIRECT_CHILD_RUNS_KEY] = direct
     if received:

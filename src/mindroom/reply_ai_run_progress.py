@@ -12,7 +12,7 @@ from mindroom.ai_run_metadata import (
     prior_usage_by_run,
 )
 from mindroom.budgets.pricing import format_cost_usd, model_prices
-from mindroom.constants import AI_RUN_METADATA_KEY
+from mindroom.constants import AI_RUN_METADATA_KEY, AI_RUN_METADATA_VERSION
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -24,8 +24,6 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import RunMetrics
-
-_AI_RUN_METADATA_VERSION = 1
 
 
 def _copy_provisional_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -54,7 +52,7 @@ def build_provisional_ai_run_content(
     note writers run outside ``receiving_subagent_cost``.
     """
     payload: dict[str, Any] = {
-        "version": _AI_RUN_METADATA_VERSION,
+        "version": AI_RUN_METADATA_VERSION,
         **ai_run_metrics_fields(
             config=config,
             model_name=model_name,
@@ -107,7 +105,7 @@ class ReplyAiRunProgress:
 
     def set_workflow_progress(self, payload: dict[str, Any]) -> None:
         """Keep a no-model workflow summary for a reply's terminal note, including on Stop."""
-        self._store_payload({key: value for key, value in payload.items() if key != "status"})
+        self._store_payload(payload)
 
     def bind_subagent_cost(self, cost: SubagentCost | None) -> None:
         """Bind the live subagent cost collector whose settled receipts merge into ``cost.subagents_usd``."""
@@ -210,7 +208,7 @@ class ReplyAiRunProgress:
             model = self._model if self._model is not None else fallback_model
             if model is None and subagents_usd is None:
                 return None
-            result = {"version": _AI_RUN_METADATA_VERSION}
+            result = {"version": AI_RUN_METADATA_VERSION}
             if model is not None:
                 result["model"] = dict(model)
         if subagents_usd is not None:

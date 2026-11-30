@@ -8,6 +8,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.ai_run_metadata import prior_usage_by_run
+from mindroom.constants import LEGACY_COST_ID
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.hooks import after_delegation
@@ -118,12 +119,15 @@ def _child_storage(config: Config, paths: RuntimePaths, identity: ToolExecutionI
     )
 
 
-def _with_child_evidence(storage: ConversationStore, run: RunRecord, tools: ChildToolEvidence) -> RunRecord:
+def _with_child_evidence(
+    storage: ConversationStore,
+    run: RunRecord,
+    session_id: str,
+    tools: ChildToolEvidence,
+) -> RunRecord:
     """Keep predecessor tools in their own run, even when providers repeat a call ID."""
-    session_id = run.session_id
-    assert session_id is not None
     tools[run.run_id] = run.tools or []
-    prior = tuple(prior_usage_by_run(run.metadata))
+    prior = tuple(key for key in prior_usage_by_run(run.metadata) if key != LEGACY_COST_ID)
     for run_id in prior:
         if (
             run_id not in tools
@@ -162,7 +166,7 @@ async def read_child_run(
         if not response.run_id or response.session_id != session_id or response.user_id != identity.requester_id:
             msg = "Delegation session contains an outcome outside its requester identity"
             raise RuntimeError(msg)
-        return response if tool_evidence is None else _with_child_evidence(storage, response, tool_evidence)
+        return response if tool_evidence is None else _with_child_evidence(storage, response, session_id, tool_evidence)
 
     return await run_session_storage_operation(storage, read)
 

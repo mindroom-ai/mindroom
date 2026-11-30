@@ -63,7 +63,6 @@ from mindroom.history.runtime import compact_scope_now
 from mindroom.history.session_context import load_scope_session, load_scrubbed_scope_session
 from mindroom.history.storage import has_queued_force_compaction, read_scope_state
 from mindroom.history.turn_recorder import TurnRecorder
-from mindroom.hooks import EVENT_TURN_RESOLVE_PLAN
 from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_cache_model
 from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
@@ -168,7 +167,7 @@ from mindroom.turn_model import (
     resolve_turn_model,
 )
 from mindroom.turn_origin import SenderKind, TurnIntent
-from mindroom.turn_plan import resolve_turn_plan
+from mindroom.turn_plan import has_turn_planners, resolve_turn_plan
 from mindroom.turn_record import RevisionSnapshotChangedError
 
 from .delivery_gateway import (
@@ -443,7 +442,7 @@ class _LockedTurn:
     post_response_deps: Callable[[], PostResponseEffectsDeps]
     team_member_names: tuple[str, ...] = ()
     team_mode: str | None = None
-    workflow: Callable[[ToolRuntimeContext, TurnSinks], AsyncIterator[StreamInputChunk]] | None = None
+    collect_only: bool = False
 
 
 def _requested_by_a_person(origin: TurnOrigin) -> bool:
@@ -530,6 +529,8 @@ class ResponseRunner:
         An interactive selection's acknowledgement is that placeholder, which the answer then edits instead of
         sending its own; it names the model the answer's turn resolves for ``requester_id``.
         """
+        if has_turn_planners(self.deps.tool_runtime):
+            return {}
         model_name = self._agent_placeholder_model_name(target, requester_id=requester_id, explicit=None)
         return build_streaming_ai_run_metadata_content(self.deps.runtime.config, model_name)
 
@@ -1905,7 +1906,7 @@ class ResponseRunner:
         # A planner (or resumed workflow) may answer without a model.
         handle = current_span()
         replay = handle is not None and handle.span.kind is rl.SpanKind.REPLAY
-        has_planner = self.deps.tool_runtime.hook_context.registry.has_hooks(EVENT_TURN_RESOLVE_PLAN)
+        has_planner = has_turn_planners(self.deps.tool_runtime)
         self._set_span_reply_model(
             placeholder_model_name if team is not None or not (has_planner or replay) else None,
         )
@@ -2143,7 +2144,7 @@ class ResponseRunner:
         """Generate a prepared turn's reply, streamed or delivered whole, and settle its lifecycle once."""
         request = turn.request
         # A quiet turn never streams. Otherwise a resumed reply streams below what its stopped attempt showed.
-        if turn.workflow is not None:
+        if turn.collect_only:
             use_streaming = False
         elif request.quiet or _resumed_reply() is not None:
             use_streaming = not request.quiet
@@ -2303,8 +2304,6 @@ class ResponseRunner:
         )
 
         def response_stream() -> AsyncIterator[StreamInputChunk]:
-            if turn.workflow is not None:
-                return turn.workflow(turn.runtime.tool_context, sinks)
             return turn.stream(turn.runtime, active_event_ids, compaction_lifecycle, sinks)
 
         def final_extra_content() -> dict[str, Any] | None:
@@ -2701,22 +2700,15 @@ class ResponseRunner:
         assert handle is not None
         origin = f"turn:{handle.reply_id}:{handle.span.delivery_id}"
         replay = handle.span.kind is rl.SpanKind.REPLAY
-        orchestrator = self.deps.runtime.orchestrator
-        saved = await asyncio.to_thread(orchestrator.workflow_engine.store.run_at_origin, origin) if replay else None
-        planned_model = planned_mode = routing_metadata = workflow = None
-        if saved is None:
-            planned_model, planned_mode, routing_metadata, workflow = await resolve_turn_plan(
-                self.deps.tool_runtime,
-                request,
-                runtime_model,
-                execution_identity,
-                allow_workflows=not replay and (participation is None or participation.approved),
-            )
-        workflow_selection = saved or workflow
+        store = self.deps.runtime.orchestrator.workflow_engine.store if replay else None
+        saved = await asyncio.to_thread(store.run_at_origin, origin) if store is not None else None
+        resolve = partial(resolve_turn_plan, participation=participation, replay=replay)
+        plan = None if saved else await resolve(self.deps.tool_runtime, request, runtime_model, execution_identity)
+        selection = saved or (plan.workflow if plan else None)
         active_model_name = (
-            await self._cold_cache_model(request, runtime_model=runtime_model, thread_id=request.thread_id)
-            if planned_model is None and workflow_selection is None
-            else None
+            None
+            if selection or (plan and plan.model_name)
+            else await self._cold_cache_model(request, runtime_model=runtime_model, thread_id=request.thread_id)
         )
         if request.pipeline_timing is not None:
             request.pipeline_timing.mark("response_runtime_start")
@@ -2724,12 +2716,12 @@ class ResponseRunner:
             normalized_request,
             show_tool_calls=self._turn_show_tool_calls(),
             active_model_name=active_model_name,
-            planned_model_name=planned_model,
+            planned_model_name=plan.model_name if plan else None,
             participation=participation,
         )
-        if routing_metadata is not None:
-            runtime = replace(runtime, planned_agent_mode=planned_mode, routing_metadata=routing_metadata)
-        self._set_span_reply_model(runtime.active_model_name if workflow_selection is None else None)
+        if plan is not None:
+            runtime = replace(runtime, planned_agent_mode=plan.agent_mode, routing_metadata=plan.routing_metadata)
+        self._set_span_reply_model(runtime.active_model_name if selection is None else None)
         if request.pipeline_timing is not None:
             request.pipeline_timing.mark("response_runtime_ready")
         # The other side drives a contact turn, so it writes no long-term memory.
@@ -2758,7 +2750,7 @@ class ResponseRunner:
             scope=history_scope,
             execution_identity=execution_identity,
         )
-        run_id = str(uuid5(NAMESPACE_URL, origin)) if workflow_selection is not None else str(uuid4())
+        run_id = str(uuid5(NAMESPACE_URL, origin)) if selection is not None else str(uuid4())
 
         async def stream(
             runtime: PreparedResponseRuntime,
@@ -2812,19 +2804,19 @@ class ResponseRunner:
             runtime=runtime,
             run_id=run_id,
             streaming_cls=StreamingResponse,
-            stream=stream,
-            workflow=None
-            if workflow_selection is None
+            stream=stream
+            if selection is None
             else partial(
                 stream_workflow_reply,
                 request=normalized_request,
                 origin=origin,
                 run_id=run_id,
-                selection=workflow_selection,
+                selection=selection,
                 history_scope=history_scope,
-                storage=partial(self.deps.state_writer.create_storage, execution_identity, scope=history_scope),
                 matrix_metadata=_turn_run_metadata(request),
+                storage=partial(self.deps.state_writer.create_storage, execution_identity, scope=history_scope),
             ),
+            collect_only=selection is not None,
             post_response_deps=lambda: self.locked.post_response_deps(
                 request,
                 queue_memory_persistence=queue_memory_persistence,

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import hashlib
+from contextlib import nullcontext, suppress
 from dataclasses import fields, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -63,24 +65,45 @@ async def authorize_direct_start(
     if needs_approval:
         msg = "Starting this workflow requires tool approval."
         raise WorkflowRunStoreError(msg)
-    dispatch = partial(
-        dispatch_external_tool_hooks,
-        execution_identity=context.execution_identity,
-        config=config,
-        runtime_paths=paths,
-        tool_name="workflow_write",
-        arguments=call,
-    )
+    return await start_workflow_hooks(context, call, hidden=True)
+
+
+async def start_workflow_hooks(
+    context: ToolRuntimeContext,
+    arguments: dict[str, Any],
+    *,
+    hidden: bool = False,
+) -> Callable[..., Awaitable[str | None]]:
+    """Return the after hook, or close the hook pair before rejecting the call."""
 
     async def hooks(**kwargs: Any) -> str | None:  # noqa: ANN401 - forward the phase's hook arguments
-        with tool_runtime_context(replace(context, tool_calls_shown=False)):
-            return await dispatch(**kwargs)
+        with tool_runtime_context(replace(context, tool_calls_shown=False)) if hidden else nullcontext():
+            return await dispatch_external_tool_hooks(
+                execution_identity=context.execution_identity,
+                config=context.current_config if hidden else context.config,
+                runtime_paths=context.runtime_paths,
+                tool_name="workflow_write",
+                arguments=arguments,
+                **kwargs,
+            )
 
     after = partial(hooks, before=False)
-    if (declined := await hooks(before=True, registered_toolkit="workflow")) is not None:
+    try:
+        declined = await hooks(before=True, registered_toolkit="workflow")
+    except (Exception, asyncio.CancelledError) as error:
+        with suppress(Exception, asyncio.CancelledError):
+            await after(error=error)
+        raise
+    if declined is not None:
         await after(result=declined, blocked=True)
         raise WorkflowRunStoreError(declined)
     return after
+
+
+def require_workflow_placement(config: Config, paths: RuntimePaths) -> None:
+    """Refuse admission where no workflow runner is available."""
+    if (placement := workflow_placement(config, paths)) not in ("worker", "local"):
+        raise WorkflowRunStoreError(placement)
 
 
 async def reserve_workflow(
@@ -93,11 +116,9 @@ async def reserve_workflow(
     outer: tuple[str, str, int] | None = None,
     source: bytes | None = None,
 ) -> WorkflowRun:
-    """Check one start and write its intent, or return the run *origin* reserved before; a refusal raises.
+    """Reserve a checked start, or return the intent already saved for this origin.
 
-    *job_id* names the job the run is reserved for, which no call that waits for its run itself has. *outer* is
-    the call of a run that this start is made in: the new run is a run inside that one, under that call, and
-    *source* is its script as its key was made from.
+    Nested starts carry their outer call and its resolved source. Inline starts have no job ID.
     """
     title = arguments.get("title")
     raw_max_concurrent = arguments.get("max_concurrent")
@@ -108,9 +129,7 @@ async def reserve_workflow(
     if max_concurrent.bit_length() > 63:  # SQLite stores signed 64-bit integers.
         msg = "max_concurrent is too large for the workflow store."
         raise WorkflowRunStoreError(msg)
-    placement = workflow_placement(context.config, context.runtime_paths)
-    if placement not in ("worker", "local"):
-        raise WorkflowRunStoreError(placement)
+    require_workflow_placement(context.config, context.runtime_paths)
     raw = await resolve_source(engine, context, arguments) if source is None else source
     text = preflight_source(raw)
     hours = limits.max_runtime_hours

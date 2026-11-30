@@ -294,36 +294,26 @@ def alice(journal_store: EventJournalStore) -> PrincipalStore:
     return journal_store.principal("agent@alice")
 
 
-@pytest.mark.parametrize("replace_delivery", [False, True], ids=["stop", "regenerate"])
-async def test_reply_delivery_open(
-    journal_store: EventJournalStore,
-    alice: PrincipalStore,
-    replace_delivery: bool,
-) -> None:
-    """Only the live delivery of the named entity can be reclaimed; old spans and pending Stops cannot."""
-    old = "$original:example.org"
-    if replace_delivery:
-        saved = await seed_finished_reply(
-            alice,
-            old,
-            sources=ResponseSources(pending_event_ids=(old,), logical_source_event_ids=(old,)),
-            room_id=ROOM,
-            thread_id=None,
-        )
-        assert not await journal_store.reply_delivery_open("agent", saved.reply_id, old)
-        new = "$edit:example.org"
-        async with reply_span(alice, source_event_id=new, room_id=ROOM, regenerated_event_id=old) as edit_span:
-            assert edit_span.reply_id == saved.reply_id
-            assert await journal_store.reply_delivery_open("agent", saved.reply_id, new)
-            assert not await journal_store.reply_delivery_open("agent", saved.reply_id, old)
-    else:
-        async with reply_span(alice, source_event_id=old, room_id=ROOM) as span:
-            assert await journal_store.reply_delivery_open("agent", span.reply_id, old)
-            assert not await journal_store.reply_delivery_open("other-agent", span.reply_id, old)
-            stop = await alice.replies.stop(span.reply_id, receipt_order=1, now_ns=time.time_ns())
-            assert stop is not None
-            assert stop.transition.reply.unapplied_stop
-            assert not await journal_store.reply_delivery_open("agent", span.reply_id, old)
+async def test_reply_delivery_open(journal_store: EventJournalStore, alice: PrincipalStore) -> None:
+    """Only the current, unstopped delivery of the named entity can be reclaimed."""
+    old, new = "$original:example.org", "$edit:example.org"
+    saved = await seed_finished_reply(
+        alice,
+        old,
+        sources=ResponseSources(pending_event_ids=(old,), logical_source_event_ids=(old,)),
+        room_id=ROOM,
+        thread_id=None,
+    )
+    assert not await journal_store.reply_delivery_open("agent", saved.reply_id, old)
+    async with reply_span(alice, source_event_id=new, room_id=ROOM, regenerated_event_id=old) as span:
+        assert span.reply_id == saved.reply_id
+        assert await journal_store.reply_delivery_open("agent", span.reply_id, new)
+        assert not await journal_store.reply_delivery_open("other-agent", span.reply_id, new)
+        assert not await journal_store.reply_delivery_open("agent", span.reply_id, old)
+        stop = await alice.replies.stop(span.reply_id, receipt_order=1, now_ns=time.time_ns())
+        assert stop is not None
+        assert stop.transition.reply.unapplied_stop
+        assert not await journal_store.reply_delivery_open("agent", span.reply_id, new)
 
 
 def text(body: str) -> dict[str, object]:

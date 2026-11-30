@@ -15,8 +15,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.constants import AI_RUN_METADATA_KEY
-from mindroom.delegation.cost import RECEIVED_DELEGATIONS_KEY
+from mindroom.constants import AI_RUN_METADATA_KEY, RECEIVED_DELEGATIONS_KEY
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_execution_identity
 from mindroom.event_journal import approval_arguments_digest
 from mindroom.llm.provider import TurnCompleted

@@ -467,7 +467,6 @@ async def test_response_runner_and_approval_continuation_stamp_resolved_in_turn(
         run_id="r1",
         streaming_cls=StreamingResponse,
         stream=MagicMock(side_effect=lambda *_a: resolving_stream()),
-        workflow=None,
         request=MagicMock(
             room_id=ROOM,
             existing_event_id=None,

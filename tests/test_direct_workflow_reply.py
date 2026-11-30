@@ -23,9 +23,11 @@ from mindroom.hooks import (
     EVENT_REACTION_RECEIVED,
     EVENT_TOOL_AFTER_CALL,
     EVENT_TOOL_BEFORE_CALL,
+    EVENT_TOOL_ENVIRONMENT,
     EVENT_TURN_ENDED,
     ToolAfterCallContext,
     ToolBeforeCallContext,
+    ToolEnvironmentContext,
     TurnOutcome,
     hook,
 )
@@ -41,20 +43,17 @@ from mindroom.tool_jobs.instances import tool_job_instance
 from mindroom.workflow_runs import start as workflow_start
 from mindroom.workflow_runs.answers import answer_question
 from mindroom.workflow_runs.models import WorkflowRunState
-from mindroom.workflow_runs.recovery import recover_runs
 from mindroom.workflow_runs.saved import save_source
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 from mindroom.workflow_runs.view import RunViews
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
-from tests.delegation_helpers import ScriptedAgents
-from tests.fakes.scripted_model import Await, answer, usage
+from tests.conftest import SETTLE_TIMEOUT_SECONDS, install_model_providers
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, usage
 from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _plain_request, _target
 from tests.test_reply_endings_characterization import _stop, _turn
 from tests.test_turn_rerun import _emit, _original
 from tests.test_workflow_direct_accounting import _SOURCE, _payload, _planner, _start, _wire, direct  # noqa: F401
 from tests.test_workflow_local_integration import local_stack  # noqa: F401 - pytest fixture
-from tests.test_workflow_nested import _settled
 from tests.usage_helpers import usage_rows
 
 if TYPE_CHECKING:
@@ -258,45 +257,68 @@ async def test_start_boundary_never_runs_a_refused_workflow(
         assert events == []
 
 
+async def test_stop_pairs_start_hooks_when_environment_is_waiting(
+    direct: tuple[_Turn, WorkflowStack],  # noqa: F811 - pytest fixture
+) -> None:
+    """Stop during environment collection pairs the hidden call without reserving a workflow."""
+    turn, stack = direct
+    collecting = asyncio.Event()
+    events: list[ToolBeforeCallContext | ToolAfterCallContext] = []
+
+    @hook(EVENT_TOOL_ENVIRONMENT)
+    async def environment(_ctx: ToolEnvironmentContext) -> None:
+        collecting.set()
+        await asyncio.Future()
+
+    _planner(turn, environment, *_tool_hooks(events))
+    task = asyncio.create_task(turn.runner.generate_response(_plain_request(_target())))
+    await asyncio.wait_for(collecting.wait(), SETTLE_TIMEOUT_SECONDS)
+    assert await _stop(turn)
+    await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
+    assert isinstance(_after_start(events).error, asyncio.CancelledError)
+    assert stack.store.list_runs() == []
+
+
+async def test_selection_placeholder_only_advertises_model_without_planners(
+    direct: tuple[_Turn, WorkflowStack],  # noqa: F811 - pytest fixture
+) -> None:
+    """An acknowledgement cannot predict the planner's choice to run without a lead model."""
+    turn, _ = direct
+    target = _target()
+    assert turn.runner.placeholder_ai_run_content(target, requester_id="@user:localhost")
+    _planner(turn)
+    assert turn.runner.placeholder_ai_run_content(target, requester_id="@user:localhost") == {}
+
+
 async def test_waiting_question_stays_inside_the_cancellable_reply(
     direct: tuple[_Turn, WorkflowStack],  # noqa: F811 - pytest fixture
 ) -> None:
     """A workflow question can be answered without first releasing the agent's reply lock."""
     turn, stack = direct
     _, ended = _planner(turn)
-    views = RunViews(
-        stack.engine,
-        client=lambda _: turn.bot.client,
-        homeserver_url="http://localhost",
-        live_frames=lambda: False,
-    )
-    views.start()
-    try:
-        task = await _start(turn, stack)
-        receipt = await stack.submit("@0", "ask", {"text": "Proceed?", "options": ["Yes", "No"]})
-        assert receipt.state == "waiting"
-        assert not task.done()
-        node = stack.store.node_by_id(stack.run_id, receipt.id)
-        assert node is not None
-        run = stack.store.get_run(stack.run_id)
-        assert (
-            await answer_question(
-                stack.engine,
-                run_id=run.run_id,
-                node_id=receipt.id,
-                sender=stack.context.requester_id,
-                room_id=run.room_id,
-                thread_id=run.thread_root_event_id,
-                card_event_id=node.links["event_id"],
-                option="Yes",
-                text=None,
-            )
-            == "accepted"
+    task = await _start(turn, stack)
+    receipt = await stack.submit("@0", "ask", {"text": "Proceed?", "options": ["Yes", "No"]})
+    assert receipt.state == "waiting"
+    assert not task.done()
+    node = stack.store.node_by_id(stack.run_id, receipt.id)
+    assert node is not None
+    run = stack.store.get_run(stack.run_id)
+    assert (
+        await answer_question(
+            stack.engine,
+            run_id=run.run_id,
+            node_id=receipt.id,
+            sender=stack.context.requester_id,
+            room_id=run.room_id,
+            thread_id=run.thread_root_event_id,
+            card_event_id=node.links["event_id"],
+            option="Yes",
+            text=None,
         )
-        await stack.finish_attempt((await _settled(stack, receipt)).result)
-        await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
-    finally:
-        await views.close()
+        == "accepted"
+    )
+    await stack.finish_attempt((await stack.settled(receipt)).result)
+    await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
     assert [ctx.event_name for ctx in ended] == [EVENT_TURN_ENDED]
     assert "Yes" in turn.homeserver.bodies
 
@@ -327,11 +349,10 @@ async def test_workflow_partial_spend_survives_stop_or_cost_failure(
     _, ended = _planner(turn, *_tool_hooks(events), cap=None if needs_stop else 0.00001)
     turn.bot.config.models["default"].pricing = ModelPricing(input=1, output=2)
     child = stack.child_script(answer("Child.", usage(11, 3)), [Await(asyncio.Event().wait)], agent="general")
-    stack.script_agents(monkeypatch)
-    ScriptedAgents({"general": pipeline_provider(child)}).install(monkeypatch)
+    stack.script_agents(monkeypatch, provider=pipeline_provider)
     task = await _start(turn, stack)
     receipt = await stack.submit("@0", "agent", {"prompt": "Work."})
-    done = await _settled(stack, receipt)
+    done = await stack.settled(receipt)
     assert done.result == "Child.", done
     if needs_stop:
         await stack.until(lambda: stack.store.usage_summary(stack.run_id).totals["input_tokens"] == 11)
@@ -395,18 +416,17 @@ async def test_replay_joins_saved_run_before_plugins_and_never_reads_changed_fil
 
 async def test_rerun_of_workflow_reply_uses_only_the_requested_model(
     direct: tuple[_Turn, WorkflowStack],  # noqa: F811 - pytest fixture
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An authorized reaction rerun runs one model, not the completed workflow a second time."""
     turn, stack = direct
     turn.bot.config.models["other"] = ModelConfig(provider="openai", id="another-model")
-    turn.models["default"].turns.append(answer("Model reply."))
-    turn.models["other"] = turn.models["default"]
-    rerun = asyncio.Event()
+    other = turn.models["other"] = ScriptedModel([answer("Model reply.")])
+    install_model_providers(monkeypatch, turn.models)
 
     @hook(EVENT_REACTION_RECEIVED)
     async def react(ctx: ReactionReceivedContext) -> None:
         assert (await ctx.request_rerun(model_name="other")).accepted
-        rerun.set()
 
     plans, _ = _planner(turn, react)
     original = asyncio.create_task(_original(turn))
@@ -414,9 +434,9 @@ async def test_rerun_of_workflow_reply_uses_only_the_requested_model(
     stack.run_id = stack.store.list_runs()[0].run_id
     await stack.finish_attempt("Saved answer")
     await _emit(turn.bot, await original)
-    await asyncio.wait_for(rerun.wait(), SETTLE_TIMEOUT_SECONDS)
     await stack.until(lambda: "Model reply." in turn.homeserver.bodies)
-    assert len(plans) == len(stack.scripts.launched) == len(turn.models["other"].requests) == 1
+    assert len(plans) == len(stack.scripts.launched) == len(other.requests) == 1
+    assert turn.models["default"].requests == []
 
 
 async def test_observation_failures_do_not_mask_stop(
@@ -503,15 +523,7 @@ async def test_shutdown_during_workflow_leaves_history_empty_until_replay(
     _wire(turn, stack)
     assert run.script_run_id is not None
     assert stack.script_store.get_run(run.script_run_id).cancellation_reason == RUNTIME_SHUTDOWN
-    assert (
-        await recover_runs(
-            stack.engine,
-            lambda _: "absent",
-            lambda _: asyncio.Lock(),
-            reply_open=turn.bot.orchestrator._workflow_runtime.reply_open,
-        )
-        == []
-    )
+    assert await stack.maintain(reply_open=turn.bot.orchestrator._workflow_runtime.reply_open) == []
     assert stack.scripts.launched == []
     assert stack.store.get_run(run.run_id).state is (
         WorkflowRunState.INTERRUPTED if stopped else WorkflowRunState.STARTING

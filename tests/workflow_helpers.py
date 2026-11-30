@@ -113,6 +113,7 @@ if TYPE_CHECKING:
     import pytest
 
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
+    from mindroom.llm.provider import ModelProvider
     from mindroom.script_runs.manager import ScriptRunLimits
     from mindroom.script_runs.models import ScriptToolGrant
     from mindroom.tool_jobs.runtime import BackgroundJob, JobGrant
@@ -800,9 +801,15 @@ class WorkflowStack:
         """Answer as the live runtime does: the job runtime once `open_jobs` started it, with the owner's config."""
         return AgentRuntime(self.jobs, self.context.config, self.context.runtime_paths) if self.has_jobs else None
 
-    def script_agents(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def script_agents(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        provider: Callable[[ScriptedModel], ModelProvider] | None = None,
+    ) -> None:
         """Run the agents of a run as real delegation jobs whose models take the turns `child_script` gives them."""
-        ScriptedAgents(self.models).install(monkeypatch)
+        models = self.models if provider is None else {name: provider(model) for name, model in self.models.items()}
+        ScriptedAgents(models).install(monkeypatch)
         entity_ids(self.context.config, self.context.runtime_paths)
 
     def child_script(self, *turns: Any, agent: str = "watcher") -> ScriptedModel:  # noqa: ANN401 - scripted steps.
@@ -907,17 +914,16 @@ class WorkflowStack:
         meta: dict[str, object] | None = None,
     ) -> object:
         """Submit one node, wait until it settles, and return its result or raise `NodeFailed`."""
-        receipt = await self.submit(key, kind, args, meta)
-        while receipt.state not in _SETTLED_STATES:
-            receipt = await nodes_module.node_receipt(
-                self.engine,
-                self.attempt,
-                receipt.id,
-                wait=SETTLE_TIMEOUT_SECONDS,
-            )
+        receipt = await self.settled(await self.submit(key, kind, args, meta))
         if receipt.state != "completed":
             raise NodeFailed(receipt)
         return receipt.result
+
+    async def settled(self, receipt: NodeReceipt, *, wait: float = SETTLE_TIMEOUT_SECONDS) -> NodeReceipt:
+        """Wait for the submitted call's terminal receipt."""
+        while receipt.state not in _SETTLED_STATES:
+            receipt = await nodes_module.node_receipt(self.engine, self.attempt, receipt.id, wait=wait)
+        return receipt
 
     async def leave_indeterminate(self, key: str, args: dict[str, object]) -> WorkflowNode:
         """Leave the call at *key* as a primary that stopped mid-call does, and end the attempt as failed.
@@ -1147,10 +1153,15 @@ class WorkflowStack:
 
         await self.until(moved_on)
 
-    async def maintain(self) -> list[str]:
+    async def maintain(self, *, reply_open: Callable[[str, str, str], Awaitable[bool]] | None = None) -> list[str]:
         """Run the workflow pass that follows each pass of the script runtime."""
         standing = partial(workflow_job_standing, self.context.runtime_paths)
-        return await recover_runs(self.engine, standing, partial(workflow_job_admission, self.context.runtime_paths))
+        return await recover_runs(
+            self.engine,
+            standing,
+            partial(workflow_job_admission, self.context.runtime_paths),
+            reply_open=reply_open,
+        )
 
     async def continue_jobs(self, context: ToolRuntimeContext | None = None) -> None:
         """Run the job coordinator's pass that continues the jobs a restart stopped, with the owner's access granted.

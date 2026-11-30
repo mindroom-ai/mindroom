@@ -194,9 +194,7 @@ class WorkflowRunStore:
 
     def run_at_origin(self, origin: str) -> WorkflowRun | None:
         """Read the reservation for a durable invocation without checking its source or arguments again."""
-        with self.read_connection() as connection:
-            row = connection.execute("SELECT * FROM workflow_runs WHERE origin_job_id = ?", (origin,)).fetchone()
-        return None if row is None else _run_from_row(row)
+        return next(iter(self._select_runs("origin_job_id = ?", (origin,), limit=1)), None)
 
     def update_run(
         self,

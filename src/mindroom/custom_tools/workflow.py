@@ -28,7 +28,6 @@ from mindroom.tool_jobs.runtime import (
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.invocation import current_tool_call
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, get_tool_runtime_context, tool_runtime_context
-from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
 from mindroom.tools.native_helpers import validate_action_params
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 from mindroom.workflow_runs.answers import handle_workflow_answer
@@ -48,6 +47,7 @@ from mindroom.workflow_runs.saved import list_saved, save_source
 from mindroom.workflow_runs.start import (
     preflight_source,
     reserve_workflow,
+    start_workflow_hooks,
     workflow_jobs_enabled,
     workflow_limits,
 )
@@ -485,19 +485,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
                 {k: v for k, v in arguments.items() if k != "action"},
             )
             engine, context = _runtime()
-            # The plugins' hooks of a call, which the job's own task does not run for it: a decline reserves nothing.
-            hooks = partial(
-                dispatch_external_tool_hooks,
-                execution_identity=context.execution_identity,
-                config=context.config,
-                runtime_paths=context.runtime_paths,
-                tool_name=function_name,
-                arguments=arguments,
-            )
-            if (declined := await hooks(before=True, registered_toolkit="workflow")) is not None:
-                await hooks(before=False, result=declined, blocked=True)
-                return declined
-            after = partial(hooks, before=False)
+            after = await start_workflow_hooks(context, arguments)
             if action == "resume":
                 return await _resume_job(engine, context, arguments, self.limits, job_id, runtime, after=after)
             run = await reserve_workflow(self.limits, engine, context, job_id, arguments, job_id=job_id)

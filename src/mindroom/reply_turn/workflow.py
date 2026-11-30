@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
-from functools import partial
 from time import perf_counter
 from typing import TYPE_CHECKING
 
@@ -31,15 +30,14 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
     from typing import Any
 
-    from mindroom.history.turn_recorder import TurnRecorder
-    from mindroom.history.types import HistoryScope
+    from mindroom.history.types import CompactionLifecycle, HistoryScope
     from mindroom.hooks.types import WorkflowPlan
-    from mindroom.reply_turn.request import ResponseRequest
+    from mindroom.reply_turn.request import PreparedResponseRuntime, ResponseRequest
     from mindroom.response_turn import TurnSinks
-    from mindroom.run_telemetry import RunTelemetry
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.workflow_runs.engine import WorkflowEngine
+    from mindroom.workflow_runs.store import WorkflowRunStore
 
 
 @contextmanager
@@ -85,12 +83,14 @@ def _workflow_text(run: WorkflowRun) -> str:
 
 async def _settle_reply(
     sinks: TurnSinks,
-    recorder: TurnRecorder,
     storage: Callable[[], ConversationStore],
     session: ConversationSession,
     record: RunRecord,
-    summary: Callable[[], tuple[RunTelemetry, dict[str, Any]]],
+    workflows: WorkflowRunStore,
+    owner: str | None,
 ) -> None:
+    recorder = sinks.turn_recorder
+    assert recorder is not None
     run_id, status = record.run_id, record.status
     if status != RunStatus.completed and not current_task_is_process_shutdown():
         with _observing(run_id, status, "history"):
@@ -99,23 +99,34 @@ async def _settle_reply(
                 run_metadata=record.metadata,
                 assistant_text=record.content or "",
                 original_status=status,
+                completed_tools=(),
+                interrupted_tools=(),
             )
             if sinks.persist_interrupted:
                 event_id = sinks.response_event_id() if sinks.response_event_id is not None else None
                 snapshot = recorder.interrupted_snapshot(response_event_id=event_id)
-                persist = partial(
-                    persist_interrupted_replay_snapshot,
-                    session=session,
-                    run_id=run_id,
-                    snapshot=snapshot,
-                )
-                await run_session_storage_operation(storage, lambda store: persist(storage=store))
+
+                def save(store: ConversationStore) -> None:
+                    persist_interrupted_replay_snapshot(
+                        storage=store,
+                        session=session,
+                        run_id=run_id,
+                        snapshot=snapshot,
+                    )
+
+                await run_session_storage_operation(storage, save)
     assert recorder.telemetry is not None
     assert sinks.run_metadata_collector is not None
     with _observing(run_id, status, "summary"):
-        telemetry, payload = await asyncio.to_thread(summary)
+        telemetry, payload = await asyncio.to_thread(
+            workflow_reply_summary,
+            workflows,
+            owner,
+            run_id,
+            session.session_id,
+        )
         recorder.telemetry.run = telemetry
-        sinks.run_metadata_collector[AI_RUN_METADATA_KEY] = payload
+        sinks.run_metadata_collector[AI_RUN_METADATA_KEY] = {**payload, "status": status.name}
         if sinks.live_ai_run is not None:
             sinks.live_ai_run.set_workflow_progress(payload)
 
@@ -129,7 +140,9 @@ def _failed_reply(error: Exception, run_id: str) -> FailedReply:
 
 
 async def stream_workflow_reply(
-    context: ToolRuntimeContext,
+    runtime: PreparedResponseRuntime,
+    _active_event_ids: set[str],
+    _compaction: CompactionLifecycle | None,
     sinks: TurnSinks,
     *,
     request: ResponseRequest,
@@ -141,6 +154,7 @@ async def stream_workflow_reply(
     matrix_metadata: dict[str, Any],
 ) -> AsyncIterator[str | FailedReply]:
     """Join or start the owned run, then report its outcome through the ordinary collected reply."""
+    context = runtime.tool_context
     assert context.orchestrator is not None
     engine = context.orchestrator.workflow_engine
     target = context.target
@@ -179,17 +193,17 @@ async def stream_workflow_reply(
         metadata=metadata,
         status=RunStatus.error,
     )
-    after = call_error = None
+    after = call_error = failure = None
     started_at = perf_counter()
     try:
         arguments = _start_arguments(selection, context, engine, origin)
         after = await authorize_direct_start(context, arguments)
         limits = await asyncio.to_thread(workflow_limits, context, context.agent_name)
 
-        reserve_saved = partial(reserve_workflow, limits, engine, context, origin, arguments)
-
         async def reserve() -> WorkflowRun:
-            run = selection if isinstance(selection, WorkflowRun) else await reserve_saved()
+            run = selection
+            if not isinstance(run, WorkflowRun):
+                run = await reserve_workflow(limits, engine, context, origin, arguments)
             metadata["workflow_run_id"] = run.run_id
             return run
 
@@ -198,24 +212,21 @@ async def stream_workflow_reply(
         record.messages = [Message(role="user", content=recorder.user_message), Message(role="assistant", content=text)]
         await run_session_storage_operation(storage, lambda store: store.save_run(session, record, record_usage=False))
         recorder.record_completed(run_id=run_id, run_metadata=metadata, assistant_text=text, completed_tools=())
-        result = text
     except asyncio.CancelledError as error:
         record.status, record.content, call_error = RunStatus.cancelled, None, error
         raise
     except Exception as error:
         call_error = error
-        result = _failed_reply(error, run_id)
-        record.status, record.content = RunStatus.error, result.text
+        failure = _failed_reply(error, run_id)
+        record.status, record.content = RunStatus.error, failure.text
     finally:
         status = record.status
         duration_ms = (perf_counter() - started_at) * 1000
-        owner = origin if after is not None else None
-        summary = partial(workflow_reply_summary, engine.store, owner, run_id, session.session_id, status)
         try:
-            await _settle_reply(sinks, recorder, storage, session, record, summary)
+            await _settle_reply(sinks, storage, session, record, engine.store, origin if after is not None else None)
         finally:
             if after is not None:
                 with _observing(run_id, status, "after_call"):
-                    output = result if status == RunStatus.completed else None
+                    output = record.content if status == RunStatus.completed else None
                     await after(result=output, error=call_error, duration_ms=duration_ms)
-    yield result
+    yield failure if failure is not None else (record.content or "")

@@ -580,6 +580,8 @@ def test_build_summary_input_normal_run_omits_non_summary_metadata() -> None:
         "matrix_event_id": "$request",
         "started_at": "2026-07-17T20:00:00Z",
         "durable_outcome": {"state": "delivered"},
+        "mindroom_received_delegations": ["not-for-summary"],
+        "mindroom_direct_child_runs": {"child": {"execution_identity": {}, "storage_bindings": {}}},
         "model_params": {"temperature": 0.2},
         PRIOR_USAGE_RUN_METADATA_KEY: {"input_tokens": 100, "output_tokens": 5},
     }
@@ -595,6 +597,9 @@ def test_build_summary_input_normal_run_omits_non_summary_metadata() -> None:
 
     assert included_runs == [run]
     assert run.metadata == metadata
+    assert "mindroom_received_delegations" not in summary_input
+    assert "mindroom_direct_child_runs" not in summary_input
+    assert "storage_bindings" not in summary_input
     assert "model_params" not in summary_input
     assert PRIOR_USAGE_RUN_METADATA_KEY not in summary_input
     assert AI_RUN_METADATA_KEY not in summary_input

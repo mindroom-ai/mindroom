@@ -4048,7 +4048,6 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.invocation",
     "mindroom.tool_system.runtime_context",
-    "mindroom.tool_system.tool_hooks",
     "mindroom.tools.native_helpers",
     "mindroom.workflow_runs.answers",
     "mindroom.workflow_runs.limits",
@@ -5084,7 +5083,6 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.judgment.observation",
     "mindroom.matrix.guarded_rooms",
-    "mindroom.workflow_runs.saved",
     "mindroom.script_runs.launch_contract",
     "mindroom.workflow_runs.limits",
 ]
@@ -5714,7 +5712,6 @@ depends_on = [
     "mindroom.run_telemetry",
     "mindroom.turn_plan",
     "mindroom.reply_turn.workflow",
-    "mindroom.hooks",
 ]
 
 [[modules]]
@@ -9444,7 +9441,6 @@ depends_on = [
     "mindroom.tool_system.plugins",
     "mindroom.workflow_runs.saved",
     "mindroom.workflow_runs.start",
-    "mindroom.script_runs.manager",
 ]
 visibility = ["mindroom.response_runner"]
 
@@ -12820,6 +12816,7 @@ visibility = [
 [[modules]]
 path = "mindroom.delegation.recovery"
 depends_on = [
+    "mindroom.constants",
     "mindroom.delegation.cost",
     "mindroom.tool_jobs.control",
     "mindroom.tool_jobs.runtime",

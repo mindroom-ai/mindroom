@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.ai_run_metadata import ReplyUsage, prior_usage_by_run, turn_usage
 from mindroom.budgets.pricing import format_cost_usd, model_prices, run_cost_usd
-from mindroom.constants import LEGACY_COST_ID
+from mindroom.constants import AI_RUN_METADATA_VERSION, LEGACY_COST_ID
 from mindroom.delegation.cost import received_subagent_cost_usd, stored_receipts
 from mindroom.llm.runs import TeamRunRecord, provider_calls_from_dicts, run_tool_executions
 from mindroom.llm.usage import TokenCounts, team_run_usage
@@ -18,7 +18,7 @@ from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
-    from mindroom.llm.runs import AnyRunRecord, RunStatus
+    from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import ProviderCall
     from mindroom.session_storage.store import ConversationStore
     from mindroom.workflow_runs.store import WorkflowRunStore
@@ -123,10 +123,9 @@ def workflow_reply_summary(
     origin: str | None,
     run_id: str,
     session_id: str,
-    status: RunStatus,
 ) -> tuple[RunTelemetry, dict[str, Any]]:
     """Project one no-model reply; the child usage ledger, not this reply, owns the spend."""
-    payload: dict[str, Any] = {"version": 1, "run_id": run_id, "session_id": session_id, "status": status.name}
+    payload: dict[str, Any] = {"version": AI_RUN_METADATA_VERSION, "run_id": run_id, "session_id": session_id}
     if origin is None or (run := store.run_at_origin(origin)) is None or run.owner != origin:
         return RunTelemetry(run_id=run_id), payload
     entries = store.tree_usage_entries(run.run_id)

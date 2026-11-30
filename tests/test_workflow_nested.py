@@ -28,7 +28,6 @@ from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.limits import WorkflowLimits, run_usage
 from mindroom.workflow_runs.models import LIVE_RUN_STATES, WorkflowNodeState, WorkflowRunState
-from mindroom.workflow_runs.recovery import recover_runs
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.workflow_helpers import NodeFailed, WorkflowStack, tool_args, workflow_stack
 
@@ -36,7 +35,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
-    from mindroom.workflow_runs.models import NodeReceipt, WorkflowNode, WorkflowRun
+    from mindroom.workflow_runs.models import WorkflowNode, WorkflowRun
 
 _PROMPT = {"prompt": "Run the nested workflow."}
 _SOURCE = "def main(args):\n    return 'nested'\n"
@@ -89,12 +88,6 @@ async def _report(stack: WorkflowStack, run_id: str, result: object, *, error: s
         stack.run_id = parent
 
 
-async def _settled(stack: WorkflowStack, receipt: NodeReceipt) -> NodeReceipt:
-    while receipt.state not in ("completed", "failed", "cancelled", "indeterminate"):
-        receipt = await nodes_module.node_receipt(stack.engine, stack.attempt, receipt.id, wait=5)
-    return receipt
-
-
 def _group(stack: WorkflowStack, child: WorkflowRun) -> WorkflowNode:
     """Return the node that shows the nested run *child* under the call that started it."""
     node = stack.store.get_node(str(child.parent_run_id), f"{child.parent_node_key}/{child.run_id}")
@@ -133,7 +126,7 @@ async def test_agent_starts_a_nested_run_inline_and_gets_its_report(stack: Workf
     active = json.loads(await stack.call("workflow_read", action="get", run_id=parent, nodes="active"))
     assert [node["links"]["child_run_id"] for node in active["nodes"] if node["kind"] == "group"] == [child.run_id]
     await _report(stack, child.run_id, None if error else "the nested report", error=error)
-    assert (await _settled(stack, receipt)).result == "done"
+    assert (await stack.settled(receipt)).result == "done"
     assert (error or "the nested report") in str(model.requests[1].messages[-1].content)
     assert _group(stack, child).state is (WorkflowNodeState.FAILED if error else _COMPLETED)
     await stack.finish_attempt("the outer report")
@@ -270,7 +263,7 @@ async def test_recovery_does_not_launch_a_nested_run_of_an_unattended_reply(
         return open_reply
 
     await stack.restart()
-    assert await recover_runs(stack.engine, lambda _: "absent", lambda _: asyncio.Lock(), reply_open=reply_open) == []
+    assert await stack.maintain(reply_open=reply_open) == []
     assert stack.scripts.launched == []
     nested = stack.store.get_run(child.run_id)
     parent = stack.store.get_run(root.run_id)
@@ -289,7 +282,7 @@ async def test_maintenance_leaves_a_nested_run_resumed_as_a_separate_job(stack: 
     call = await stack.submit("@0", "tool", tool_args("workflow", "workflow_write", action="start", source=_SOURCE))
     child = await _nested(stack, root.run_id)
     await _report(stack, child.run_id, None, error="Nested script failed.")
-    await _settled(stack, call)
+    await stack.settled(call)
     assert stack.store.get_run(child.run_id).state is WorkflowRunState.FAILED
     await stack.finish_attempt("Reply finished.")
     assert stack.store.get_run(root.run_id).state is WorkflowRunState.COMPLETED
@@ -317,7 +310,7 @@ async def test_nested_run_cost_is_in_the_parent_total_once(stack: WorkflowStack)
     assert await stack.result("@0", "agent", {"prompt": "Work inside."}) == "inside"
     stack.run_id = parent
     await _report(stack, child.run_id, "the nested report")
-    assert (await _settled(stack, receipt)).result == "done"
+    assert (await stack.settled(receipt)).result == "done"
 
     inner, outer = run_usage(stack.store, child.run_id), run_usage(stack.store, parent)
 
@@ -423,7 +416,7 @@ async def test_repeated_call_of_the_same_agent_finds_the_same_nested_run(stack: 
     assert [run.run_id for run in stack.store.child_runs(parent)] == [child.run_id]
     assert "the nested report" in str(model.requests[2].messages[-1].content)
     gate.set()
-    assert (await _settled(stack, receipt)).result == "done"
+    assert (await stack.settled(receipt)).result == "done"
 
 
 @pytest.mark.asyncio
@@ -447,13 +440,13 @@ async def test_other_arguments_and_a_rerun_of_the_call_start_runs_of_their_own(s
     receipt = await stack.submit("@0", "agent", _PROMPT)
     await report_the_next(1)
     await report_the_next(2)
-    assert (await _settled(stack, receipt)).result == "done"
+    assert (await stack.settled(receipt)).result == "done"
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(parent, rerun=["n1"])
     receipt = await stack.submit("@0", "agent", _PROMPT)
     await report_the_next(3)
 
-    assert (await _settled(stack, receipt)).result == "again"
+    assert (await stack.settled(receipt)).result == "again"
     assert len({run.origin_job_id for run in stack.store.child_runs(parent)}) == 3
 
 
@@ -519,7 +512,7 @@ async def test_denied_or_approval_required_script_tool_delegate_launches_nothing
         0,
     )
     gated.resolver.hold_approvals.set()
-    ended = await _settled(gated, receipt)
+    ended = await gated.settled(receipt)
     if approved:
         assert (ended.result, _agent_jobs(gated)) == ("helped", 1)
     else:
@@ -546,7 +539,7 @@ async def test_script_tool_start_workflow_passes_the_same_gate(gated: WorkflowSt
     assert (child.parent_run_id, child.parent_node_key, child.depth) == (parent, "@0", 1)
     assert _group(gated, child).lane == "@0"
     await _report(gated, child.run_id, "the nested report")
-    assert (await _settled(gated, receipt)).result == "the nested report"
+    assert (await gated.settled(receipt)).result == "the nested report"
     assert _group(gated, child).state is _COMPLETED
 
 
@@ -732,7 +725,7 @@ async def test_script_tool_delegate_above_the_rate_limit_waits_and_then_runs(
         records.execute("UPDATE script_calls SET created_at = '2000-01-01T00:00:00+00:00'")
         records.commit()
 
-    assert (await _settled(stack, receipt)).result == "helped"
+    assert (await stack.settled(receipt)).result == "helped"
 
 
 @pytest.mark.asyncio

@@ -23,7 +23,6 @@ from mindroom.script_runs.launch_contract import MAX_SCRIPT_TOOL_REQUEST_BYTES
 from mindroom.timing import elapsed_ms_since
 from mindroom.tool_system.tool_environment import ToolEnvironment
 from mindroom.workflow_runs.limits import validate_max_cost_usd
-from mindroom.workflow_runs.saved import validate_workflow_name
 
 from .context import (
     AgentLifecycleContext,
@@ -359,10 +358,11 @@ async def emit(
         _EMIT_DEPTH.reset(token)
 
 
-def _json_snapshot(value: dict[str, Any], max_bytes: int) -> dict[str, Any]:
-    encoded = json.dumps(value, allow_nan=False, separators=(",", ":"))
-    if len(encoded) <= max_bytes and (snapshot := json.loads(encoded)) == value:
-        return snapshot
+def _json_snapshot(value: object, max_bytes: int) -> dict[str, Any]:
+    if isinstance(value, dict):
+        encoded = json.dumps(value, allow_nan=False, separators=(",", ":"))
+        if len(encoded) <= max_bytes and (snapshot := json.loads(encoded)) == value:
+            return snapshot
     msg = "Turn plan data must round-trip within its JSON size limit"
     raise ValueError(msg)
 
@@ -374,8 +374,8 @@ def _snapshot_workflow(plan: TurnPlan, context: TurnPlanContext) -> WorkflowPlan
         plan.model_name is not None
         or plan.agent_mode is not None
         or not isinstance(workflow, WorkflowPlan)
-        or not isinstance(workflow.args, dict)
-        or validate_workflow_name(workflow.name) not in context.available_workflows
+        or not isinstance(workflow.name, str)
+        or workflow.name not in context.available_workflows
     ):
         msg = "Invalid workflow proposal"
         raise ValueError(msg)
@@ -398,7 +398,6 @@ async def emit_turn_plan(registry: HookRegistry, context: TurnPlanContext) -> tu
                 continue
             if (
                 isinstance(proposal, TurnPlan)
-                and isinstance(proposal.routing_metadata, dict)
                 and (
                     proposal.model_name is None
                     or (isinstance(proposal.model_name, str) and proposal.model_name in context.config.models)
@@ -409,8 +408,8 @@ async def emit_turn_plan(registry: HookRegistry, context: TurnPlanContext) -> tu
                     snapshot = _json_snapshot(proposal.routing_metadata, _MAX_ROUTING_METADATA_BYTES)
                     workflow = _snapshot_workflow(proposal, context)
                     return replace(proposal, routing_metadata=snapshot, workflow=workflow), hook.plugin_name
-                except (TypeError, ValueError, RecursionError):
-                    pass
+                except Exception:
+                    hook_context.logger.debug("Turn plan snapshot failed", exc_info=True)
             hook_context.logger.warning("Ignoring invalid turn plan", correlation_id=context.correlation_id)
     finally:
         _EMIT_DEPTH.reset(token)
