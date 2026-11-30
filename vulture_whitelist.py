@@ -131,6 +131,8 @@ added_entities  # config:reloaded context field plugin hooks read (src/mindroom/
 process_state  # PluginLifecycle field plugin lifespans read (src/mindroom/plugin_lifecycle.py)
 counterparty_id  # contact:before_send context field plugin hooks read (src/mindroom/hooks/context.py)
 counterparty_name  # contact:before_send context field plugin hooks read (src/mindroom/hooks/context.py)
+arguments_preview  # approval:requested context field plugin hooks read (src/mindroom/hooks/context.py)
+created_timed_grant  # approval:decided context field plugin hooks read (src/mindroom/hooks/context.py)
 batch_answered  # judgment:completed plugin-facing field (src/mindroom/judgment/observation.py)
 batch_abstained  # judgment:completed plugin-facing field (src/mindroom/judgment/observation.py)
 fallback_from  # terminal run telemetry plugin-facing field (src/mindroom/run_telemetry.py)

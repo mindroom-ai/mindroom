@@ -26,6 +26,8 @@ from mindroom.workflow_runs.limits import validate_max_cost_usd
 
 from .context import (
     AgentLifecycleContext,
+    ApprovalDecidedContext,
+    ApprovalRequestedContext,
     BeforeResponseContext,
     CallHookContext,
     CompactionHookContext,
@@ -100,7 +102,14 @@ class _HookInvocationResult:
 
 def _scope_agent_name(context: HookContext) -> str | None:
     agent_name: str | None = None
-    if isinstance(context, CallHookContext | JudgmentCompletedContext | ReactionReceivedContext):
+    if isinstance(
+        context,
+        CallHookContext
+        | JudgmentCompletedContext
+        | ReactionReceivedContext
+        | ApprovalRequestedContext
+        | ApprovalDecidedContext,
+    ):
         agent_name = context.agent_name
     else:
         envelope = message_envelope_for_hook_context(context)
@@ -117,7 +126,10 @@ def _scope_agent_name(context: HookContext) -> str | None:
 
 
 def _scope_room_ids(context: HookContext) -> tuple[str, ...]:
-    if isinstance(context, CallHookContext | JudgmentCompletedContext):
+    if isinstance(
+        context,
+        CallHookContext | JudgmentCompletedContext | ApprovalRequestedContext | ApprovalDecidedContext,
+    ):
         return (context.room_id,) if context.room_id else ()
     envelope = message_envelope_for_hook_context(context)
     if envelope is not None:

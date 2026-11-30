@@ -434,7 +434,21 @@ def resolve_call(
     approval_signals.decided(
         transaction,
         call,
-        None if card is None else approval_signals.DecidedCard(card.delivery_id, card_event_id, card.room_id),
+        None
+        if card is None
+        else approval_signals.DecidedCard(
+            card.delivery_id,
+            card_event_id,
+            card.room_id,
+            status=decision,
+            reason=decision_reason,
+            resolved_by=decided_by,
+            created_grant=decision == "approved"
+            and decided_by is not None
+            and metadata is not None
+            and metadata.auto_approval is not None,
+            payload=approval_cards.decode_object_payload(card.payload_json, description="approval card"),
+        ),
     )
     if owner_kind != "reply":
         return approval_cards.RecordedApprovalDecision(

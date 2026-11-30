@@ -2185,6 +2185,40 @@ The `__Host-` prefix keeps a page on another host from setting the cookie, and `
 Safari keeps no `Secure` cookie on `http://localhost`, so try such a gate in Safari only over HTTPS.
 A plugin that uses `origin_module`, `plugin_origin_url`, or `client_origins` states `"mindroom_plugin_api": "1.23"` in its manifest, and `"1.25"` when a tool calls `plugin_origin_url`.
 
+## Deciding approvals from a plugin
+
+A plugin can offer a tool call's requester another place to answer its [approval card](https://docs.mindroom.chat/tool-approval/), such as a chat message with buttons, by calling `decide_tool_approval` from `mindroom.plugin_api` with the `approval_id` that [`approval:requested`](https://docs.mindroom.chat/hooks/#event-notes) reported:
+
+```python
+# plugin.py
+from mindroom.plugin_api import ApprovalRequestedContext, decide_tool_approval, hook
+
+
+@hook("approval:requested")
+async def offer_buttons(ctx: ApprovalRequestedContext) -> None:
+    # Show ctx.approval.tool_name and ctx.approval.arguments_preview to ctx.approval.requester_id,
+    # with one button per minute value in ctx.approval.auto_approve_minutes.
+    ...
+
+
+async def on_button(approval_id: str, user_id: str, choice: str) -> None:
+    # user_id is the Matrix ID of the person who pressed the button, as the plugin verified it.
+    if choice == "deny":
+        await decide_tool_approval(approval_id, acting_user_id=user_id, approve=False, reason="Denied from Slack")
+    elif choice == "once":
+        await decide_tool_approval(approval_id, acting_user_id=user_id, approve=True)
+    else:
+        await decide_tool_approval(approval_id, acting_user_id=user_id, approve=True, auto_approve_minutes=int(choice))
+```
+
+`await decide_tool_approval(approval_id, *, acting_user_id, approve, auto_approve_minutes=None, reason=None)` decides exactly as the requester's ✅ or reply on the card would: it records the decision, edits the card, and resumes the paused reply or the background job.
+`auto_approve_minutes` (5, 10, or 30) approves with [auto-approval for that long](https://docs.mindroom.chat/tool-approval/#auto-approval-for-a-few-minutes), and `reason` is recorded with a denial.
+It returns a `ToolApprovalDecisionResult` whose `status` is `"decided"`, `"already_decided"` when the approval was decided or expired before, which changes nothing, or `"not_found"` for an unknown ID.
+It raises `ToolApprovalDecisionRefusedError` and changes nothing unless `acting_user_id` is the approval's requester and may still use its agent in that room, or when `auto_approve_minutes` is given for a card that does not offer auto-approval.
+It raises `RuntimeError` before MindRoom has started, while the agent that posted the card is not running in its room, and when called during a tool call, so an agent's tools cannot decide approvals.
+MindRoom trusts the `acting_user_id` it is given, so the plugin must verify who answered, such as by mapping a Slack user to the Matrix ID they linked, before deciding for them.
+A plugin that uses it declares `"mindroom_plugin_api": "1.46"` in its manifest.
+
 ## People, agents, and administrators
 
 These functions in `mindroom.plugin_api` tell people from MindRoom's own accounts and check administrators.

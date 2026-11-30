@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, cast
 from mindroom.constants import DURABLE_DELIVERY_ID_KEY
 from mindroom.interactive_models import INTERACTIVE_PROMPT_KEY
 
+from . import approval_signals
 from .identity import decode_thread_id, delivery_transaction_id, encode_thread_id, matrix_user_of_principal
 from .membership_state import claim_membership_epoch
 from .models import DeliveryStage, MatrixDelivery, ReplyRowFacts, UnreadableMatrixDelivery
@@ -481,6 +482,7 @@ def acknowledge(
             """,
             (event_id, principal_id, delivery_id),
         )
+        _signal_shown_request_card(transaction, principal_id, delivery_id=delivery_id, event_id=event_id)
         # A reply row takes its edit target from its reply when it is claimed.
         transaction.execute(
             """
@@ -494,6 +496,31 @@ def acknowledge(
             (event_id, principal_id, delivery_id, DeliveryStage.FINAL.value),
         )
     return bound is not None
+
+
+def _signal_shown_request_card(transaction: Transaction, principal_id: str, *, delivery_id: str, event_id: str) -> None:
+    """Signal the first showing of the request card this delivery carries, while its call is undecided."""
+    card = transaction.fetchone(
+        """
+        SELECT cards.room_id
+        FROM approval_cards AS cards
+        JOIN approval_calls AS calls
+          ON calls.owner_id = cards.owner_id
+         AND calls.generation = cards.generation
+         AND calls.tool_call_id = cards.tool_call_id
+        WHERE cards.principal_id = ? AND cards.delivery_id = ? AND cards.kind = 'request' AND calls.decision IS NULL
+        """,
+        (principal_id, delivery_id),
+    )
+    delivery = (
+        None if card is None else load(transaction, principal_id, delivery_id=delivery_id, stage=DeliveryStage.INITIAL)
+    )
+    if card is None or delivery is None:
+        return
+    approval_signals.shown(
+        transaction,
+        approval_signals.ShownCard(delivery_id, event_id, str(card["room_id"]), dict(delivery.payload)),
+    )
 
 
 def record_permanent_failure(

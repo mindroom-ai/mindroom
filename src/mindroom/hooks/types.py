@@ -37,6 +37,8 @@ EVENT_TURN_STARTED = "turn:started"
 EVENT_TURN_PAUSED = "turn:paused"
 EVENT_TURN_RESUMED = "turn:resumed"
 EVENT_TURN_ENDED = "turn:ended"
+EVENT_APPROVAL_REQUESTED = "approval:requested"
+EVENT_APPROVAL_DECIDED = "approval:decided"
 
 BUILTIN_EVENT_NAMES = frozenset(
     {
@@ -69,6 +71,8 @@ BUILTIN_EVENT_NAMES = frozenset(
         EVENT_TURN_PAUSED,
         EVENT_TURN_RESUMED,
         EVENT_TURN_ENDED,
+        EVENT_APPROVAL_REQUESTED,
+        EVENT_APPROVAL_DECIDED,
     },
 )
 type HookScope = Literal["agent", "room", "service"] | None
@@ -90,6 +94,7 @@ _RESERVED_EVENT_NAMESPACES = frozenset(
         "contact",
         "judgment",
         "turn",
+        "approval",
     },
 )
 _EVENT_NAME_PATTERN = re.compile(r"^[a-z0-9_.-]+(:[a-z0-9_.-]+)+$")
@@ -123,6 +128,8 @@ _DEFAULT_EVENT_TIMEOUT_MS: dict[str, int] = {
     EVENT_TURN_PAUSED: 3000,
     EVENT_TURN_RESUMED: 2000,
     EVENT_TURN_ENDED: 3000,
+    EVENT_APPROVAL_REQUESTED: 3000,
+    EVENT_APPROVAL_DECIDED: 3000,
 }
 _DEFAULT_CUSTOM_EVENT_TIMEOUT_MS = 1000
 
@@ -183,6 +190,15 @@ class BoundTurnRerunner(Protocol):
 
     def __call__(self, *, model_name: str | None = None) -> Awaitable[TurnRerunResult]:
         """Request the bound rerun, optionally with a configured model reference."""
+
+
+class ApprovalOutcome(StrEnum):
+    """How a tool approval ended, as ``approval:decided`` reports it."""
+
+    APPROVED = "approved"
+    DENIED = "denied"
+    EXPIRED = "expired"
+    CANCELLED = "cancelled"
 
 
 class TurnOutcome(StrEnum):

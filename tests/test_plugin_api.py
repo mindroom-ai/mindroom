@@ -39,6 +39,8 @@ _EXPORTS = [
     "ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND",
     "EVENT_AGENT_STARTED",
     "EVENT_AGENT_STOPPED",
+    "EVENT_APPROVAL_DECIDED",
+    "EVENT_APPROVAL_REQUESTED",
     "EVENT_BOT_READY",
     "EVENT_COMPACTION_AFTER",
     "EVENT_COMPACTION_BEFORE",
@@ -73,6 +75,11 @@ _EXPORTS = [
     "AfterResponseContext",
     "AgentLifecycleContext",
     "ApprovalAlias",
+    "ApprovalDecidedContext",
+    "ApprovalDecisionInfo",
+    "ApprovalOutcome",
+    "ApprovalRequestInfo",
+    "ApprovalRequestedContext",
     "Ask",
     "AtlassianConnectionConfig",
     "Audio",
@@ -140,6 +147,9 @@ _EXPORTS = [
     "SystemEnrichContext",
     "TokenCounts",
     "ToolAfterCallContext",
+    "ToolApprovalDecisionRefusedError",
+    "ToolApprovalDecisionResult",
+    "ToolApprovalDecisionStatus",
     "ToolBeforeCallContext",
     "ToolCategory",
     "ToolEnvironmentContext",
@@ -180,6 +190,7 @@ _EXPORTS = [
     "current_call",
     "current_execution_identity",
     "current_plugin_context",
+    "decide_tool_approval",
     "dump_worker_target",
     "emit_custom_event",
     "ensure_worker_service",
@@ -232,6 +243,14 @@ _SIGNATURES = {
         f"({_HOOK}, entity_name, entity_type, rooms, matrix_user_id, joined_room_ids, stop_reason, *, {_HOOK_HELPERS})"
     ),
     "ApprovalAlias": "(judged_as, judge, allow_non_resumable_passthrough)",
+    "ApprovalDecidedContext": f"({_HOOK}, *, {_HOOK_HELPERS}, decision, agent_name, room_id, thread_id)",
+    "ApprovalDecisionInfo": (
+        "(*, approval_id, card_event_id, tool_name, outcome, reason, decided_by, created_timed_grant)"
+    ),
+    "ApprovalRequestInfo": (
+        "(*, approval_id, card_event_id, tool_name, requester_id, arguments_preview, auto_approve_minutes, expires_at)"
+    ),
+    "ApprovalRequestedContext": f"({_HOOK}, *, {_HOOK_HELPERS}, approval, agent_name, room_id, thread_id)",
     "Ask": "(text, new_thread, then, summary)",
     "AutomationContext": (
         "(agent_name, config, runtime_paths, entry, options, settings, requester_id, execution_identity, workspace, "
@@ -407,7 +426,9 @@ _SIGNATURES = {
     "config_plugins": "(config, runtime_paths)",
     "current_call": "()",
     "current_execution_identity": "()",
+    "ToolApprovalDecisionResult": "(status)",
     "current_plugin_context": "(plugin_name)",
+    "decide_tool_approval": "(approval_id, *, acting_user_id, approve, auto_approve_minutes, reason)",
     "dump_worker_target": "(target)",
     "emit_custom_event": "(plugin_name, event_name, payload)",
     "ensure_worker_service": "(context, service, target)",
@@ -464,6 +485,7 @@ _ANNOTATION_TYPES = [
     "OAuthConnectionRequired",
     "OAuthProviderError",
     "RuntimePaths",
+    "ToolApprovalDecisionRefusedError",
     "ToolTraceEntry",
     "WorkerServiceError",
 ]
@@ -514,6 +536,7 @@ _ENUM_MEMBERS = {
         "JOB_FOLLOW_UP",
     ],
     "TurnOutcome": ["COMPLETED", "CANCELLED", "FAILED"],
+    "ApprovalOutcome": ["APPROVED", "DENIED", "EXPIRED", "CANCELLED"],
     "TurnTrust": ["EXTERNAL", "TRUSTED_INTERNAL", "TRUSTED_USER_RELAY"],
 }
 
@@ -667,6 +690,8 @@ _CONSTANTS = {
     "EVENT_AGENT_STARTED": "agent:started",
     "EVENT_AGENT_STOPPED": "agent:stopped",
     "EVENT_BOT_READY": "bot:ready",
+    "EVENT_APPROVAL_DECIDED": "approval:decided",
+    "EVENT_APPROVAL_REQUESTED": "approval:requested",
     "EVENT_COMPACTION_AFTER": "compaction:after",
     "EVENT_COMPACTION_BEFORE": "compaction:before",
     "EVENT_CONFIG_RELOADED": "config:reloaded",
@@ -781,7 +806,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 45), "558807b43a56d5ea59cdabdf70ef0a312bc81fd228c047f6292ead61267133e7")
+_PINNED_VERSION = ((1, 46), "292275abc47dbb6deeccd53965882cb5f5fc3a5c2c01bd22b457cae2eec33b07")
 
 
 def _is_enum(obj: object) -> bool:

@@ -21,7 +21,9 @@ from mindroom.agent_reply_membership_sync import AgentReplyMembershipSync
 from mindroom.agents import ensure_default_agent_workspaces
 from mindroom.api.app_state import EmbeddedRuntime
 from mindroom.api.startup_probes import serve_startup_probes
+from mindroom.approval.hook_events import ApprovalHookEvents
 from mindroom.approval.manager import approval_card_store, initialize_approval_store
+from mindroom.approval.plugin_decisions import bind_tool_approval_decisions
 from mindroom.approval.recovery import ApprovalRecovery
 from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.approval.transport import ApprovalMatrixTransport
@@ -541,6 +543,7 @@ class _MultiAgentOrchestrator:
             after_reload=self._rooms.publish_room_state,
             config_update_lock=self._config_update_lock,
         )
+        self._approval_hook_events = ApprovalHookEvents(self)
         self._approval_transport = ApprovalMatrixTransport(
             bots=lambda: self.agent_bots,
             room_poster=self.room_poster,
@@ -764,13 +767,16 @@ class _MultiAgentOrchestrator:
 
     def _configure_approval_store_transport(self) -> None:
         """Bind approval transport hooks to the current shared runtime services."""
-        initialize_approval_store(
+        manager = initialize_approval_store(
             self.runtime_paths,
             transport=self._approval_transport,
             cards=self._approval_cards(),
             recovery=self._approval_recovery,
             config_getter=lambda: self.config,
         )
+        if manager.cards is not None:
+            self._approval_hook_events.follow(manager.cards.approvals.signals)
+        bind_tool_approval_decisions(self)
 
     def _running_bots_for_entities(self, entity_names: Iterable[str]) -> list[AgentBot]:
         """Return running bots for the given entity names."""
@@ -1624,6 +1630,8 @@ class _MultiAgentOrchestrator:
             logger.exception("Background tool job runtime shutdown failed")
         else:
             await run_shutdown_step("workflow_store", self._workflow_runtime.close_store())
+        bind_tool_approval_decisions(None)
+        await run_shutdown_step("approval_hook_events", self._approval_hook_events.close())
         await run_shutdown_step("approval_runtime", shutdown_approval_runtime())
         await run_shutdown_step("config_reload", self.config_reload.cancel())
         owner = self._mcp_catalog_change_task_owner
