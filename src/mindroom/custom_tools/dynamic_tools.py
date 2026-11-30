@@ -314,11 +314,10 @@ def _index_functions(deferred_toolkits: Sequence[DeferredToolkit]) -> list[_Inde
         namespace_terms = frozenset(tokenize_search_text(deferred.deferral.description))
         for definition in _function_definitions(deferred):
             name_terms = frozenset(tokenize_search_text(definition["name"]))
-            detail_tokens = tokenize_search_text(definition["description"])
+            detail_counts = Counter(tokenize_search_text(definition["description"]))
             for parameter_name in definition["parameters"].get("properties", {}):
-                detail_tokens.extend(tokenize_search_text(parameter_name))
-            detail_counts = Counter(detail_tokens)
-            all_terms = name_terms | domain_terms | frozenset(detail_counts) | namespace_terms
+                detail_counts.update(tokenize_search_text(parameter_name))
+            all_terms = name_terms.union(domain_terms, detail_counts, namespace_terms)
             docs.append(
                 _IndexedFunction(
                     deferred,
@@ -326,7 +325,7 @@ def _index_functions(deferred_toolkits: Sequence[DeferredToolkit]) -> list[_Inde
                     name_terms,
                     domain_terms,
                     detail_counts,
-                    len(detail_tokens),
+                    detail_counts.total(),
                     namespace_terms,
                     all_terms,
                 ),

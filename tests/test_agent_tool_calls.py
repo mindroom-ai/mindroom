@@ -1499,10 +1499,7 @@ async def test_cli_tool_call_allows_explicit_null_only_for_derived_nullable_opti
 async def test_invalid_shell_call_keeps_named_worker_refusal(tmp_path: Path) -> None:
     """The shell's named-worker refusal takes precedence over generic validation and marks the call as refused."""
 
-    @passthrough_tool(
-        name="run_shell_command",
-        parameters={"properties": {"command": {"type": "string"}}, "additionalProperties": False},
-    )
+    @passthrough_tool(parameters={"properties": {"command": {"type": "string"}}, "additionalProperties": False})
     def run_shell_command(command: str) -> str:
         pytest.fail(f"Refused command must not run: {command}")
 

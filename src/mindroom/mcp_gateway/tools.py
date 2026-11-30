@@ -18,7 +18,6 @@ from mindroom.mcp_gateway.types import (
     GatewayErrorCode,
     GatewayErrorDetail,
     GatewayErrorResponse,
-    GatewaySuccessResponse,
     InvocationResponse,
     InvocationResult,
     SearchItem,
@@ -162,7 +161,7 @@ async def _selected_operation[T](
         return await run_toolkit_operation(context, entry, manager, authorized, require_current_access)
 
 
-async def _guard[T: GatewaySuccessResponse | list[SearchItem]](
+async def _guard[T](
     context: AgentToolContext,
     operation: Awaitable[T],
 ) -> T | GatewayErrorResponse:
@@ -191,11 +190,10 @@ async def _toolkit_metadata(
             continue
         metadata = context.plugins.tools.get(name)
         server_id = metadata.mcp_server_id if metadata is not None else None
-        description = (
-            (context.config.mcp_servers[server_id].description or "Remote tools")
-            if server_id is not None
-            else (metadata.description if metadata else name)
-        )
+        if server_id is not None:
+            description = context.config.mcp_servers[server_id].description or "Remote tools"
+        else:
+            description = metadata.description if metadata else name
         items.append(
             {
                 "agent": context.agent_name,

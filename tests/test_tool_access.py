@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import replace
 from typing import Optional
 
@@ -12,6 +11,7 @@ from mindroom.llm.provider import ToolSpec
 from mindroom.tool_system.authoring import passthrough_tool
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.tool_access import (
+    InvalidToolArgumentsError,
     search_tool_metadata,
     tool_definition,
     validate_tool_arguments,
@@ -90,47 +90,33 @@ def test_search_tool_metadata_ranks_gmail_first_for_search_mail() -> None:
     assert matches[0]["toolkit"] == "gmail"
 
 
-def test_search_tool_metadata_ranks_two_token_matches_above_single_word_and_substrings() -> None:
-    """Covering both words with tokens beats a single token or two substring-only hits."""
-    single_word = {"toolkit": "outbox", "description": "Send"}
-    substrings = {"toolkit": "drafts", "description": "Resend from emailboxes"}
-    both_words = {"toolkit": "inbox", "description": "Send an email"}
-
-    assert search_tool_metadata([single_word, substrings, both_words], "send email", 5) == [
-        both_words,
-        single_word,
-        substrings,
-    ]
+_PARTIAL_NAME_CATALOG = [("email", ""), ("gmail", ""), ("calendar", "")]
 
 
-def test_search_tool_metadata_recalls_partial_toolkit_names() -> None:
-    """Equal substring-only matches keep catalog order."""
-    items = [{"toolkit": "email"}, {"toolkit": "gmail"}, {"toolkit": "calendar"}]
+@pytest.mark.parametrize(
+    ("query", "catalog", "order"),
+    [
+        (
+            "send email",
+            [("outbox", "Send"), ("drafts", "Resend from emailboxes"), ("inbox", "Send an email")],
+            [2, 0, 1],
+        ),
+        ("mail", _PARTIAL_NAME_CATALOG, [0, 1]),
+        ("calend", _PARTIAL_NAME_CATALOG, [2]),
+        ("mail", [("gmail", ""), ("inbox", "mail"), ("mail", "Manage private message relays and accounts")], [2, 1, 0]),
+        ("mail address", [("email", ""), ("gmail", "Addressbook"), ("inbox", "Read mail")], [2, 1, 0]),
+    ],
+    ids=["two-tokens", "partial-tie", "partial-prefix", "exact-and-token-boosts", "substring-coverage"],
+)
+def test_search_tool_metadata_orders_token_and_substring_matches(
+    query: str,
+    catalog: list[tuple[str, str]],
+    order: list[int],
+) -> None:
+    """Check exact, token, and substring ranking, including coverage and catalog-order ties."""
+    items = [{"toolkit": name, "description": description} for name, description in catalog]
 
-    assert search_tool_metadata(items, "mail", 5) == items[:2]
-    assert search_tool_metadata(items, "calend", 5) == items[2:]
-
-
-def test_search_tool_metadata_ranks_substrings_below_exact_and_token_matches() -> None:
-    """Partial names cannot outrank a whole token or exact identity."""
-    substring = {"toolkit": "gmail"}
-    token = {"toolkit": "inbox", "description": "mail"}
-    exact = {"toolkit": "mail", "description": "Manage private message relays and accounts"}
-
-    assert search_tool_metadata([substring, token, exact], "mail", 5) == [exact, token, substring]
-
-
-def test_search_tool_metadata_ranks_substrings_by_coverage_after_token_matches() -> None:
-    """A token match wins even over two substrings, but either partial term can find a tool."""
-    one_substring = {"toolkit": "email"}
-    two_substrings = {"toolkit": "gmail", "description": "Addressbook"}
-    token = {"toolkit": "inbox", "description": "Read mail"}
-
-    assert search_tool_metadata([one_substring, two_substrings, token], "mail address", 5) == [
-        token,
-        two_substrings,
-        one_substring,
-    ]
+    assert search_tool_metadata(items, query, 5) == [items[index] for index in order]
 
 
 @pytest.mark.parametrize(
@@ -185,8 +171,9 @@ def test_search_tool_metadata_boosts_exact_identities(query: str) -> None:
 )
 def test_validate_tool_arguments_reports_safe_field_details(schema: dict, arguments: dict, detail: str) -> None:
     """Only safe, structured information (not raw validator output) reaches the caller."""
-    with pytest.raises(ValueError, match=f"^{re.escape(f'Invalid tool arguments: {detail}')}$"):
+    with pytest.raises(InvalidToolArgumentsError) as exc:
         validate_tool_arguments(schema, arguments)
+    assert str(exc.value) == f"Invalid tool arguments: {detail}"
 
 
 def test_validate_tool_arguments_does_not_echo_large_values_or_keys() -> None:

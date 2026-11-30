@@ -1553,8 +1553,15 @@ async def test_admission_closes_at_quiescence_and_rejects_later_submission(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "toolkit"),
+    [("Metadata", "tool12"), ("TOOL12 unrelated", None)],
+    ids=["toolkit-filter", "ranked"],
+)
 async def test_cursor_discovery_and_deferred_describe_require_window(
     tmp_path: Path,
+    query: str,
+    toolkit: str | None,
 ) -> None:
 
     loaded = []
@@ -1600,14 +1607,9 @@ async def test_cursor_discovery_and_deferred_describe_require_window(
     assert loaded == []
     search = await owner.operation(
         window=None,
-        operation=ToolSearchOperation(operation="tools.search", query="Metadata", toolkit="tool12", limit=1),
+        operation=ToolSearchOperation(operation="tools.search", query=query, toolkit=toolkit, limit=1),
     )
     assert [item["toolkit"] for item in search["items"]] == ["tool12"]
-    ranked = await owner.operation(
-        window=None,
-        operation=ToolSearchOperation(operation="tools.search", query="TOOL12 unrelated", limit=1),
-    )
-    assert [item["toolkit"] for item in ranked["items"]] == ["tool12"]
     operation = ToolDescribeOperation(operation="tools.describe", toolkit="tool12", function="selected")
     with pytest.raises(CliBashWindowRequiredError, match="Bash call has ended"):
         await owner.operation(window="describe-bash", operation=operation)

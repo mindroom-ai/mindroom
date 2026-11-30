@@ -9,12 +9,11 @@ from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from difflib import get_close_matches
-from typing import TYPE_CHECKING, Any, Never
+from typing import TYPE_CHECKING, Any
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
 from referencing import Registry
-from referencing.exceptions import NoSuchResource
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Sequence
@@ -53,10 +52,6 @@ class ToolKey:
 def tool_definition(tool: ToolSpec) -> dict[str, object]:
     """Return the name, description, and input schema the model is shown for one tool definition."""
     return {"name": tool.name, "description": tool.description or "", "parameters": dict(tool.parameters)}
-
-
-def _no_remote_schema(uri: str) -> Never:
-    raise NoSuchResource(ref=uri)
 
 
 def _with_nullable_optional_properties(
@@ -168,22 +163,16 @@ def validate_tool_arguments(
         nullable = nullable_optional_parameters
     else:
         raw_schema = schema.parameters
-        nullable = (
-            (*schema.nullable_optional_parameters, *nullable_optional_parameters)
-            if nullable_optional_parameters
-            else schema.nullable_optional_parameters
-        )
+        nullable = (*schema.nullable_optional_parameters, *nullable_optional_parameters)
     validation_schema = _with_nullable_optional_properties(raw_schema, arguments, nullable)
     try:
-        Draft202012Validator(validation_schema, registry=Registry(retrieve=_no_remote_schema)).validate(arguments)
+        Draft202012Validator(validation_schema, registry=Registry()).validate(arguments)
     except ValidationError as exc:
         raise InvalidToolArgumentsError(_validation_detail(exc)) from None
     except Exception:  # Malformed schemas and blocked references must remain opaque.
         raise InvalidToolArgumentsError from None
 
 
-_ASCII_WORD_RE = re.compile(r"[A-Za-z0-9]+")
-_UNICODE_WORD_RE = re.compile(r"[^\W_]+")
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
 _CAMEL_UPPER_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _STOP_WORDS = frozenset(
@@ -215,9 +204,13 @@ _BM25_K1 = 1.2
 _BM25_B = 0.75
 
 
-def _camel_parts(chunk: str) -> list[str]:
+def _words(text: str, unicode_words: bool) -> list[str]:
+    return re.findall(r"[^\W_]+", text, 0 if unicode_words else re.ASCII)
+
+
+def _chunk_parts(chunk: str) -> tuple[str, list[str]]:
     split = _CAMEL_UPPER_RE.sub(r"\1 \2", _CAMEL_BOUNDARY_RE.sub(r"\1 \2", chunk))
-    return split.lower().split()
+    return chunk.lower(), split.lower().split()
 
 
 def _stem(word: str) -> str:
@@ -233,53 +226,44 @@ def _stem(word: str) -> str:
 def tokenize_search_text(text: str, *, unicode_words: bool = False) -> list[str]:
     """Split identifiers and prose into stemmed search terms, retaining whole camelCase words."""
     tokens: list[str] = []
-    word_pattern = _UNICODE_WORD_RE if unicode_words else _ASCII_WORD_RE
-    for chunk in word_pattern.findall(text):
-        parts = _camel_parts(chunk)
+    for whole, parts in map(_chunk_parts, _words(text, unicode_words)):
         tokens.extend(_stem(part) for part in parts if part not in _STOP_WORDS)
-        if len(parts) > 1 and (whole := chunk.lower()) not in _STOP_WORDS:
+        if len(parts) > 1 and whole not in _STOP_WORDS:
             tokens.append(_stem(whole))
     return tokens
 
 
 def _chunk_query_groups(
-    chunk: str,
-    aliases: Callable[[str, str], set[str]] | None,
+    chunk: tuple[str, list[str]],
+    aliases: Callable[[str, str], set[str]],
     *,
     drop_stop_words: bool,
 ) -> list[frozenset[str]]:
-    parts = _camel_parts(chunk)
+    word, parts = chunk
     selected = [part for part in parts if part not in _STOP_WORDS] if drop_stop_words else parts
-    whole_raw = chunk.lower()
-    whole = _stem(whole_raw)
-    whole_terms = {whole} if len(parts) > 1 else set()
-    if whole_terms and aliases is not None:
-        whole_terms.update(aliases(whole_raw, whole))
+    whole = _stem(word)
+    whole_terms = {whole, *aliases(word, whole)} if len(parts) > 1 else set()
     if not selected:
-        if len(parts) > 1 and whole_raw not in _STOP_WORDS:
-            return [frozenset(whole_terms)]
-        return []
+        return [frozenset(whole_terms)] if whole_terms and word not in _STOP_WORDS else []
     groups: list[frozenset[str]] = []
     for part in selected:
         stemmed = _stem(part)
-        terms = {stemmed, *whole_terms}
-        if aliases is not None:
-            terms.update(aliases(part, stemmed))
-        groups.append(frozenset(terms))
+        groups.append(frozenset({stemmed, *whole_terms, *aliases(part, stemmed)}))
     return groups
+
+
+def _no_aliases(*_terms: str) -> set[str]:
+    return set()
 
 
 def bm25_query_groups(
     query: str,
     *,
-    aliases: Callable[[str, str], set[str]] | None = None,
+    aliases: Callable[[str, str], set[str]] = _no_aliases,
     unicode_words: bool = False,
 ) -> list[frozenset[str]]:
     """Build groups of alternative terms per query word, optionally expanding toolkit aliases."""
-    word_pattern = _UNICODE_WORD_RE if unicode_words else _ASCII_WORD_RE
-    chunks = word_pattern.findall(query)
-    if not chunks:
-        return []
+    chunks = list(map(_chunk_parts, _words(query, unicode_words)))
     raw_groups = [group for chunk in chunks for group in _chunk_query_groups(chunk, aliases, drop_stop_words=True)]
     if not raw_groups:
         raw_groups = [group for chunk in chunks for group in _chunk_query_groups(chunk, aliases, drop_stop_words=False)]
@@ -299,7 +283,7 @@ def bm25_corpus_stats(
         doc_freq.update(terms)
     query_terms = {term for group in query_groups for term in group}
     idfs = {term: math.log(1.0 + (doc_count - doc_freq[term] + 0.5) / (doc_freq[term] + 0.5)) for term in query_terms}
-    return idfs, (total_length / doc_count if doc_count else 0.0) or 1.0
+    return idfs, total_length / doc_count if total_length else 1.0
 
 
 def bm25_term_score(
@@ -311,10 +295,9 @@ def bm25_term_score(
     field_weight: float = 0.0,
 ) -> float:
     """Score a term with BM25 length normalization and optional exact field membership weight."""
-    tf = term_frequency
-    if tf:
-        denom = tf + _BM25_K1 * (1.0 - _BM25_B + _BM25_B * (document_length / average_length))
-        field_weight += (tf * (_BM25_K1 + 1.0)) / denom
+    if term_frequency:
+        denom = term_frequency + _BM25_K1 * (1.0 - _BM25_B + _BM25_B * (document_length / average_length))
+        field_weight += (term_frequency * (_BM25_K1 + 1.0)) / denom
     return idf * field_weight
 
 
@@ -328,10 +311,10 @@ def _metadata_exact_match(item: Mapping[str, object], query: str) -> int:
     return int(query in (toolkit, function))
 
 
-def _metadata_search_document(item: Mapping[str, object]) -> tuple[tuple[str, ...], Counter[str], int]:
-    fields = tuple(value for key, value in item.items() if key != "next" and isinstance(value, str))
-    counts = Counter(term for value in fields for term in tokenize_search_text(value, unicode_words=True))
-    return fields, counts, counts.total()
+def _metadata_search_document(item: Mapping[str, object]) -> tuple[str, Counter[str]]:
+    text = " ".join(value for key, value in item.items() if key != "next" and isinstance(value, str))
+    counts = Counter(tokenize_search_text(text, unicode_words=True))
+    return text.lower(), counts
 
 
 def search_tool_metadata[T: Mapping[str, object]](
@@ -345,21 +328,21 @@ def search_tool_metadata[T: Mapping[str, object]](
         return list(items[:limit])
     query_groups = bm25_query_groups(query, unicode_words=True)
     tokens_by_word: dict[str, set[str]] = {}
-    for word in _UNICODE_WORD_RE.findall(query):
+    for word in _words(query, unicode_words=True):
         tokens_by_word.setdefault(word.lower(), set()).update(tokenize_search_text(word, unicode_words=True))
     content_words = tokens_by_word.keys() - _STOP_WORDS or tokens_by_word.keys()
     documents = [_metadata_search_document(item) for item in items]
-    idfs, average_length = bm25_corpus_stats(((counts.keys(), length) for _, counts, length in documents), query_groups)
+    idfs, average_length = bm25_corpus_stats(((counts.keys(), counts.total()) for _, counts in documents), query_groups)
 
     matches: list[tuple[int, float, int, T]] = []
-    for item, (fields, counts, length) in zip(items, documents, strict=True):
+    for item, (searchable, counts) in zip(items, documents, strict=True):
+        length = counts.total()
         exact = _metadata_exact_match(item, raw_query)
         score = sum(
             max(bm25_term_score(counts[term], length, average_length, idfs[term]) for term in group)
             for group in query_groups
         )
         # Count each word once, even if it matches both a token and a substring.
-        searchable = " ".join(fields).lower()
         covered = sum(
             word in searchable or any(term in counts for term in tokens_by_word[word]) for word in content_words
         )
