@@ -150,7 +150,7 @@ class FakeAccessibilityBackend:
     attached_sheets: tuple[AttachedSheetCapture, ...] = ()
     allow_xpc_panel: bool = False
     menu_shortcut_result: bool = False
-    menu_shortcut_xpc_flags: list[bool | None] = field(default_factory=list)
+    menu_shortcut_xpc_flags: list[bool] = field(default_factory=list)
     element_bounds: DesktopRect | None = None
     calls: list[tuple[str, object]] = field(default_factory=list)
     keyboard_focus_checks_left: int | None = None
@@ -337,7 +337,7 @@ class FakeAccessibilityBackend:
         keys: tuple[str, ...],
         *,
         target: KeyboardTarget | None = None,
-        is_xpc_panel: bool | None = None,
+        is_xpc_panel: bool = False,
     ) -> bool:
         """Record menu shortcut dispatch and optionally run the target guard."""
         self.calls.append(("perform_menu_shortcut", (app_id, state_id, tuple(keys))))
@@ -1948,6 +1948,24 @@ def test_macos_in_process_host_sheet_including_overhang_routes_to_host(
     provider.type_text(app_id="com.example.Editor", state_id="state-1", text="overhang")
     provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["return"])
     assert events == [("type", 42, 100), ("key", 42, 100)]
+
+    # If the base window itself is XPC-owned (base_owner_pid=778), a host-owned input_window_id preserves (778, 81441)
+    # rather than pairing host_pid=42 with the XPC base_window_id.
+    events.clear()
+    windows[:] = [
+        {"pid": 778, "layer": 3, "bounds": sheet_rect, "number": 81441},
+        {"pid": 42, "layer": 3, "bounds": sheet_rect, "number": 81440},
+    ]
+    _install_xpc_panel_quartz_and_appkit(
+        monkeypatch,
+        windows,
+        {778: "com.apple.appkit.xpc.openAndSavePanelService"},
+    )
+    accessibility.window = sheet_rect
+    accessibility.window_id = 81441
+    accessibility.input_window_id = 81440
+    provider.type_text(app_id="com.example.Editor", state_id="state-1", text="xpc-base")
+    assert events == [("type", 778, 81441)]
 
 
 def test_macos_multichunk_xpc_type_text_guards_each_chunk(

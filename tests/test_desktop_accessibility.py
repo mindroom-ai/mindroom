@@ -3580,25 +3580,25 @@ def test_mac_axsheet_enables_xpc_panel_and_skips_host_menubar_for_shortcuts(
     kb = backend.prepare_keyboard(state.app_id, state.state_id)
     assert (kb.window_id, kb.input_window_id, kb.allow_xpc_panel) == (81440, 81441, True)
 
-    created_app_pids.clear()
-    set_calls.clear()
-    assert backend.perform_menu_shortcut(state.app_id, state.state_id, ("command", "s"), target=kb) is False
-    assert services.performed_actions == []
+    def assert_skips_host_menus(sid: str, target_kb: KeyboardTarget, *, is_xpc: bool) -> None:
+        created_app_pids.clear()
+        set_calls.clear()
+        assert (
+            backend.perform_menu_shortcut(state.app_id, sid, ("command", "s"), target=target_kb, is_xpc_panel=is_xpc)
+            is False
+        )
+        assert (
+            backend.perform_menu_shortcut(state.app_id, sid, ("command", "a"), target=target_kb, is_xpc_panel=is_xpc)
+            is True
+        )
+        assert services.performed_actions == []
+        assert set(created_app_pids) == {42}
+        assert set_calls == [("filename", "AXSelectedTextRange", ("ax-range", 4, (0, 10)))]
 
-    assert backend.perform_menu_shortcut(state.app_id, state.state_id, ("command", "a"), target=kb) is True
-    assert services.performed_actions == []
-    assert created_app_pids == [42, 42]
-    assert set_calls == [("filename", "AXSelectedTextRange", ("ax-range", 4, (0, 10)))]
+    # 1. AXSheet skips host menus even when is_xpc_panel=False (additive), keeping host-PID Cmd+A selection.
+    assert_skips_host_menus(state.state_id, kb, is_xpc=False)
 
-    # Explicit is_xpc_panel=False (e.g. host-owned in-process sheet) still dispatches host AXMenuBar shortcuts.
-    assert (
-        backend.perform_menu_shortcut(state.app_id, state.state_id, ("command", "s"), target=kb, is_xpc_panel=False)
-        is True
-    )
-    assert services.performed_actions[-1] == ("save-item", "AXPress")
-    services.performed_actions.clear()
-
-    # Explicit is_xpc_panel=True skips host menus even on a non-sheet AXWindow with allow_xpc_panel=False.
+    # 2. Standalone non-sheet AXWindow (allow_xpc_panel=False) skips host menus when is_xpc_panel=True.
     backend._states[state.state_id] = replace(backend._states[state.state_id], allow_xpc_panel=False)
     xpc_target = KeyboardTarget(
         guard=lambda: None,
@@ -3608,29 +3608,26 @@ def test_mac_axsheet_enables_xpc_panel_and_skips_host_menubar_for_shortcuts(
         input_window_id=81441,
         allow_xpc_panel=False,
     )
-    set_calls.clear()
-    assert (
-        backend.perform_menu_shortcut(
-            state.app_id,
-            state.state_id,
-            ("command", "s"),
-            target=xpc_target,
-            is_xpc_panel=True,
-        )
-        is False
+    assert_skips_host_menus(state.state_id, xpc_target, is_xpc=True)
+
+    # 3. Parent AXWindow with an attached sheet (allow_xpc_panel=True) still skips host menus even when routed to host.
+    window_ids.update({"window-1": 100, "attached-sheet": 200})
+    services.attributes["window-1"].update(
+        role="AXWindow",
+        children=UserList(["attached-sheet"]),
+        sheets=UserList(["attached-sheet"]),
     )
-    assert (
-        backend.perform_menu_shortcut(
-            state.app_id,
-            state.state_id,
-            ("command", "a"),
-            target=xpc_target,
-            is_xpc_panel=True,
-        )
-        is True
-    )
-    assert services.performed_actions == []
-    assert set_calls == [("filename", "AXSelectedTextRange", ("ax-range", 4, (0, 10)))]
+    services.attributes["attached-sheet"] = {
+        "role": "AXSheet",
+        "title": "Save",
+        "position": SimpleNamespace(x=100, y=100),
+        "size": SimpleNamespace(width=500, height=350),
+        "children": UserList(["filename"]),
+    }
+    parent_state = backend.get_app_state("com.example.Editor")
+    parent_kb = backend.prepare_keyboard(parent_state.app_id, parent_state.state_id)
+    assert parent_kb.allow_xpc_panel is True
+    assert_skips_host_menus(parent_state.state_id, parent_kb, is_xpc=False)
 
 
 def test_mac_xpc_sheet_propagates_input_window_id_and_allow_xpc_panel_across_targets(
@@ -3801,6 +3798,14 @@ def test_mac_ax_derived_child_window_id_on_sheet_full_screenshot_and_cached(
     assert (full_kb.window_id, full_kb.input_window_id, full_kb.allow_xpc_panel) == (81440, 81441, True)
     assert child_wid_lookups[0] == 1
 
+    # 1b. A confirmed host-owned focused accessory control (ax_window_id == base wid 81440) is NOT overridden to XPC 81441.
+    window_ids["accessory"] = 81440
+    services.attributes["accessory"] = {"role": "AXTextField", "title": "Format", "AXWindow": "window-1"}
+    services.focused_element = "accessory"
+    accessory_kb = backend.prepare_keyboard(full_state.app_id, full_state.state_id)
+    assert (accessory_kb.window_id, accessory_kb.input_window_id) == (81440, 81440)
+    services.focused_element = None
+
     # 2. Screenshot-only (tree_captured=False) AXSheet derives input_window_id from direct AXChildren without _flatten_tree.
     child_wid_lookups[0] = 0
     shot_state = backend.get_app_state("com.example.Editor", include_elements=False)
@@ -3825,13 +3830,44 @@ def test_mac_ax_derived_child_window_id_on_sheet_full_screenshot_and_cached(
     assert (inproc_fb.window_id, inproc_fb.input_window_id) == (81440, None)
     assert (inproc_kb.window_id, inproc_kb.input_window_id) == (81440, None)
 
-    # 4. Parent AXWindow with an attached sheet does NOT leak the sheet's window_id onto prepare_fallback.
-    window_ids.update({"window-1": 100, "save-sheet": 81440, "filename": 81441})
-    services.attributes["window-1"].update(
-        role="AXWindow",
-        children=UserList(["save-sheet"]),
-        sheets=UserList(["save-sheet"]),
-    )
+
+def test_mac_non_panel_and_parent_windows_skip_child_window_id_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ordinary AXWindows pay zero child-window IPCs and parent windows with sheets do not leak sheet IDs to fallback."""
+    backend, services, _ = _fake_mac_backend()
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    window_ids: dict[object, int] = {"window-1": 100, "save-sheet": 81440, "filename": 81441}
+    child_wid_lookups = [0]
+
+    def fake_ax_window_id(ref: object) -> int | None:
+        if ref == "filename":
+            child_wid_lookups[0] += 1
+        return window_ids.get(ref)
+
+    monkeypatch.setattr("mindroom.desktop.accessibility.macos_skylight.ax_window_id", fake_ax_window_id)
+    services.AXUIElementGetPid = lambda _ref, _unused: (0, 42)  # type: ignore[attr-defined]
+    services.attributes["filename"] = {
+        "role": "AXTextField",
+        "title": "Save As:",
+        "enabled": True,
+        "settable": True,
+        "position": SimpleNamespace(x=100, y=100),
+        "size": SimpleNamespace(width=200, height=30),
+    }
+    services.focused_element = None
+
+    # 1. Ordinary non-panel AXWindow (allow_xpc_panel=False) skips child window ID scanning completely (0 child IPCs).
+    services.attributes["window-1"].update(role="AXWindow", children=UserList(["filename"]), sheets=UserList())
+    normal_state = backend.get_app_state("com.example.Editor")
+    normal_fb = backend.prepare_fallback(normal_state.app_id, normal_state.state_id)
+    normal_kb = backend.prepare_keyboard(normal_state.app_id, normal_state.state_id)
+    assert (normal_fb.window_id, normal_fb.input_window_id, normal_fb.allow_xpc_panel) == (100, None, False)
+    assert (normal_kb.window_id, normal_kb.input_window_id, normal_kb.allow_xpc_panel) == (100, None, False)
+    assert child_wid_lookups[0] == 0
+
+    # 2. Parent AXWindow with an attached sheet does NOT leak the sheet's window_id onto prepare_fallback.
+    services.attributes["window-1"].update(children=UserList(["save-sheet"]), sheets=UserList(["save-sheet"]))
     services.attributes["save-sheet"] = {
         "role": "AXSheet",
         "title": "Save",
@@ -3842,3 +3878,4 @@ def test_mac_ax_derived_child_window_id_on_sheet_full_screenshot_and_cached(
     parent_state = backend.get_app_state("com.example.Editor")
     parent_fb = backend.prepare_fallback(parent_state.app_id, parent_state.state_id)
     assert (parent_fb.window_id, parent_fb.input_window_id, parent_fb.allow_xpc_panel) == (100, None, True)
+    assert child_wid_lookups[0] == 0

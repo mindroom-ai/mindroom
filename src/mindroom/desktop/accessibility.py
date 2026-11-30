@@ -599,7 +599,7 @@ class AccessibilityBackend(Protocol):
         keys: Sequence[str],
         *,
         target: KeyboardTarget | None = None,
-        is_xpc_panel: bool | None = None,
+        is_xpc_panel: bool = False,
     ) -> bool:
         """Invoke a matching enabled macOS menu item for a Command chord, returning whether it ran."""
         ...
@@ -1578,7 +1578,7 @@ class MacAccessibilityBackend:
         keys: Sequence[str],
         *,
         target: KeyboardTarget | None = None,
-        is_xpc_panel: bool | None = None,
+        is_xpc_panel: bool = False,
     ) -> bool:
         """Invoke a matching enabled AXMenuItem for a Command chord without stealing focus."""
         shortcut = _expected_menu_shortcut(keys)
@@ -1592,11 +1592,7 @@ class MacAccessibilityBackend:
         )
         if pid is None:
             return False
-        skip_host_menubar = (
-            is_xpc_panel
-            if is_xpc_panel is not None
-            else (stored.allow_xpc_panel or (target is not None and target.allow_xpc_panel))
-        )
+        skip_host_menubar = is_xpc_panel or stored.allow_xpc_panel or (target is not None and target.allow_xpc_panel)
         if skip_host_menubar:
             if shortcut != ("A", 0):
                 return False
@@ -2690,7 +2686,6 @@ class MacAccessibilityBackend:
         """Resolve the target window's own focused or embedded child window ID without leaking sibling host windows."""
         app_element = self._services.AXUIElementCreateApplication(expected_pid)
         focused = self._copy_attribute(app_element, self._services.kAXFocusedUIElementAttribute)
-        input_window_id: int | None = None
         if focused is not None:
             focused_window = self._copy_attribute(focused, getattr(self._services, "kAXWindowAttribute", "AXWindow"))
             in_attached_sheet = focused_window is not None and any(
@@ -2702,11 +2697,9 @@ class MacAccessibilityBackend:
                 or (focused_window is None and stored.allow_xpc_panel)
             ):
                 input_window_id = macos_skylight.ax_window_id(focused)
-        if input_window_id is None or input_window_id == stored.window_id:
-            child_window_id = self._discover_child_window_id(stored)
-            if child_window_id is not None:
-                return child_window_id
-        return input_window_id
+                if input_window_id is not None:
+                    return input_window_id
+        return self._discover_child_window_id(stored)
 
     def _child_window_candidates(self, stored: _StoredMacState) -> list[tuple[object, DesktopRect | None]]:
         if len(stored.references) > 1:
@@ -2719,19 +2712,14 @@ class MacAccessibilityBackend:
         return [(child, self._element_rect(child)) for child in raw_children]
 
     def _discover_child_window_id(self, stored: _StoredMacState) -> int | None:
-        """Discover and cache one unique embedded child window ID strictly from the host window's own AX tree."""
+        """Discover and cache one unique embedded child window ID strictly from an XPC-eligible panel's AX tree."""
         base_window_id = stored.window_id
-        if base_window_id is None or stored.attached_sheets:
+        if not stored.allow_xpc_panel or base_window_id is None or stored.attached_sheets:
             return None
         cached = self._states.get(stored.public.state_id)
-        if (
-            cached is not None
-            and cached.window_id == base_window_id
-            and not isinstance(cached.child_window_id, _UnsetType)
-        ):
-            return cached.child_window_id
-        if not isinstance(stored.child_window_id, _UnsetType):
-            return stored.child_window_id
+        cache_state = cached if cached is not None and cached.window_id == base_window_id else stored
+        if not isinstance(cache_state.child_window_id, _UnsetType):
+            return cache_state.child_window_id
         child_window_ids: set[int] = set()
         for reference, bounds in self._child_window_candidates(stored):
             if bounds is not None and not rect_inside(bounds, stored.public.window):
@@ -2742,9 +2730,7 @@ class MacAccessibilityBackend:
                 if len(child_window_ids) > 1:
                     break
         result = next(iter(child_window_ids)) if len(child_window_ids) == 1 else None
-        stored.child_window_id = result
-        if cached is not None and cached.window_id == base_window_id:
-            cached.child_window_id = result
+        cache_state.child_window_id = result
         return result
 
     def _allow_xpc_panel(
@@ -3045,7 +3031,7 @@ class ScreenshotOnlyAccessibilityBackend:
         keys: Sequence[str],
         *,
         target: KeyboardTarget | None = None,
-        is_xpc_panel: bool | None = None,
+        is_xpc_panel: bool = False,
     ) -> bool:
         """Report no native menu bar shortcut on screenshot-only backends."""
         del app_id, state_id, keys, target, is_xpc_panel

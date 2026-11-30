@@ -1389,7 +1389,7 @@ def test_provider_paste_enforces_focus_guard_and_sends_background_cmd_v(
         keys: tuple[str, ...],
         *,
         target: KeyboardTarget,
-        is_xpc_panel: bool | None = None,
+        is_xpc_panel: bool = False,
     ) -> bool:
         del is_xpc_panel
         menu_calls.append((app_id, state_id, tuple(keys)))

@@ -1489,10 +1489,11 @@ def _match_input_window(
     quartz: Any,  # noqa: ANN401
     window_infos: Sequence[Any],
     host_process_id: int,
-    base_window_id: int,
+    base_target: tuple[int, int],
     region: DesktopRect,
     input_window_id: int,
 ) -> tuple[int, int, DesktopRect]:
+    base_owner_pid, base_window_id = base_target
     matches: list[tuple[int, int, DesktopRect]] = []
     for info in window_infos:
         window_number = int(info.get(quartz.kCGWindowNumber, -1))
@@ -1500,7 +1501,7 @@ def _match_input_window(
             continue
         owner_pid = int(info.get(quartz.kCGWindowOwnerPID, -1))
         if owner_pid == host_process_id:
-            matches.append((host_process_id, base_window_id, region))
+            matches.append((base_owner_pid, base_window_id, region))
             continue
         if not _is_xpc_panel_pid(owner_pid):
             continue
@@ -1559,7 +1560,14 @@ def _macos_input_target(
         allow_xpc_panel=allow_xpc_panel,
     )
     if input_window_id is not None and input_window_id != base_window_id:
-        return _match_input_window(quartz, window_infos, process_id, base_window_id, region, input_window_id)
+        return _match_input_window(
+            quartz,
+            window_infos,
+            process_id,
+            (base_owner_pid, base_window_id),
+            region,
+            input_window_id,
+        )
     return base_owner_pid, base_window_id, region
 
 
