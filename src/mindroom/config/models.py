@@ -215,7 +215,7 @@ class DebugConfig(BaseModel):
         description="Directory for LLM request logs; defaults to mindroom_data/logs/llm_requests",
     )
     llm_request_log_retention_days: int = Field(
-        default=7,
+        default=14,
         ge=0,
         strict=True,
         description=(

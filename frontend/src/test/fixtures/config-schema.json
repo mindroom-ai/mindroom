@@ -1729,7 +1729,7 @@
           "title": "Llm Request Log Dir"
         },
         "llm_request_log_retention_days": {
-          "default": 7,
+          "default": 14,
           "description": "Days of closed daily LLM request logs to keep; past days are gzip-compressed and files older than this many days are deleted (0 keeps compressed closed days indefinitely)",
           "minimum": 0,
           "title": "Llm Request Log Retention Days",
@@ -7048,7 +7048,7 @@
       "default": {
         "log_llm_requests": false,
         "llm_request_log_dir": null,
-        "llm_request_log_retention_days": 7
+        "llm_request_log_retention_days": 14
       },
       "description": "Debug and diagnostic settings"
     },

@@ -23,17 +23,17 @@ def test_debug_config_parses() -> None:
             "debug": {
                 "log_llm_requests": True,
                 "llm_request_log_dir": "custom-logs",
-                "llm_request_log_retention_days": 14,
+                "llm_request_log_retention_days": 30,
             },
         },
     )
     same_settings = DebugConfig(
         log_llm_requests=True,
         llm_request_log_dir="custom-logs",
-        llm_request_log_retention_days=14,
+        llm_request_log_retention_days=30,
     )
     assert config.debug == same_settings
-    assert DebugConfig().llm_request_log_retention_days == 7
+    assert DebugConfig().llm_request_log_retention_days == 14
     assert DebugConfig(llm_request_log_retention_days=0).llm_request_log_retention_days == 0
     assert (
         Config.model_validate({"models": {"default": {"provider": "openai", "id": "test-model"}}}).debug
