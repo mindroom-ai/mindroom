@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -26,6 +27,9 @@ if TYPE_CHECKING:
 
 # Budget encoded JSON: control characters can expand sixfold on the wire.
 _INLINE_BUDGET = 16 * 1024
+_TAIL_HEADER = re.compile(
+    r"(?:\[worker: [^\n]{1,256}\]\n)?(?:(?:Exit code -?[0-9]+|Stopped after [0-9.e+-]+s\.)\n)?(?:Stderr:\n)?",
+)
 
 
 def _encoded_size(value: object) -> int:
@@ -74,12 +78,9 @@ def _bound_saved_preview(result: object) -> object:
     if not isinstance(preview, str) or _encoded_size(result) <= _INLINE_BUDGET:
         return result
     tail = receipt.get("preview_position") == "tail"
-    header = ""
-    if tail:
-        for prefix in ("[worker: ", ("Exit code ", "Stopped after "), "Stderr:\n"):
-            if preview.startswith(prefix):
-                line, sep, preview = preview.partition("\n")
-                header += line + sep
+    match = _TAIL_HEADER.match(preview) if tail else None
+    header = match[0] if match else ""
+    preview = preview[len(header) :]
     notice = "[Preview shortened for CLI. Full tool output was saved to file.]"
     while _encoded_size(result) > _INLINE_BUDGET:
         half = len(preview) // 2

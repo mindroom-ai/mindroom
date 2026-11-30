@@ -958,6 +958,24 @@ async def test_cli_shortens_a_published_shell_spill_without_saving_another_file(
     assert saved.read_text() == text + "\n"
 
 
+def test_cli_shortens_shell_preview_text_that_only_resembles_a_status(tmp_path: Path) -> None:
+    """A long line beginning with status-like words is still output and must fit the JSON budget."""
+    result = project_cli_result(
+        {
+            "mindroom_tool_output": {
+                "status": "saved_to_file",
+                "path": "out.txt",
+                "preview_position": "tail",
+                "preview": "Exit code " + "\x01" * 8192 + "last",
+            },
+        },
+        ToolOutputFilePolicy(tmp_path),
+        "run_shell_command",
+    )
+    assert len(json.dumps(result, ensure_ascii=False).encode()) <= _INLINE_BUDGET
+    assert str(_receipt(result)["preview"]).endswith("\x01last")
+
+
 def test_cli_auto_saves_unspilled_output_with_a_spill_notice_in_its_body(tmp_path: Path) -> None:
     """A copied spill notice inside command output is data, not a receipt for the current call."""
     path = f"mindroom_tool_outputs/shell-spill-{'a' * 32}.txt"
@@ -1033,7 +1051,7 @@ async def test_status_crosses_threshold_without_a_spool(tmp_path: Path, monkeypa
 @pytest.mark.asyncio
 async def test_explicit_tail_spills_only_when_the_requested_lines_do_not_fit(tmp_path: Path) -> None:
     """Dropping an earlier line does not justify a receipt, but losing part of a requested line does."""
-    short_tail = await _run_with_spill(tmp_path, "print('x' * 52000); print('last')", tail=1)
+    short_tail = await _run_with_spill(tmp_path, "print('x' * 52000); print('last')", tail=1, threshold=64)
     assert not short_tail.output_file_handled
     assert short_tail.message.splitlines()[-1] == "last"
     long_line = await _run_with_spill(tmp_path, tail=1)

@@ -247,6 +247,16 @@ class ShellOutputSpill:
         """Publish over-limit output, transferring spool ownership to the thread even on cancellation."""
         if self._closed:
             return None
+        status = message.partition("\n")[0] if timed_out or return_code else ""
+        if self._tail is not None:
+            # Omission notices describe earlier lines, not the selected tail's size.
+            stdout, stderr = (buf.render_parts(tail=self._tail)[1] for buf in (self._stdout_buf, self._stderr_buf))
+            parts = [status] if status else []
+            if stdout:
+                parts.extend(("Output:", stdout) if status else (stdout,))
+            if self._tail and self._stderr_buf:
+                parts.extend(("Stderr:", stderr))
+            message = "\n".join(parts)
         over_budget = len(message.encode("utf-8")) > self._policy.auto_save_threshold_bytes
         if not over_budget and (
             self._spool is None
@@ -258,13 +268,13 @@ class ShellOutputSpill:
             return None
         self._closed = True
         spool, self._spool = self._spool, None
-        status = message.partition("\n")[0] if timed_out or return_code else ""
-        preview = self._preview(status)
+        if self._tail is None:
+            stdout, stderr = (buf.text().rstrip("\n") for buf in (self._stdout_buf, self._stderr_buf))
+        preview = self._preview(status, stdout, stderr)
         return await asyncio.shield(asyncio.to_thread(self._publish, spool, preview, return_code, timed_out))
 
-    def _preview(self, status: str) -> str:
+    def _preview(self, status: str, stdout: str, stderr: str) -> str:
         limit = min(8192, self._policy.auto_save_threshold_bytes)
-        stdout, stderr = (buf.render_parts(tail=self._tail)[1] for buf in (self._stdout_buf, self._stderr_buf))
         # Preserve status and the stderr label even if a long diagnostic consumes the rest of the budget.
         if len(status) > limit:
             status = ""  # The receipt still carries the status in metadata.
