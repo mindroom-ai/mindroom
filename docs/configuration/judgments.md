@@ -29,9 +29,9 @@ For single decisions, thresholds apply to probability backends (`typesafe` and `
 - **Adaptive participation** asks whether an agent should reply to an untagged message in a multi-human thread it has already answered in.
   It runs separately for each eligible agent after the quiet window.
 - **Mid-turn coalescing** asks whether queued messages can wait for the active task to finish or need the agent to wrap up and respond sooner.
-  It runs between completed tool batches, not during a tool call.
+  It runs between completed tool batches, and when a message arrives while a tool call is waiting on a managed job to decide whether to keep waiting or release the wait without cancelling the job.
 - **Cold-cache switching** asks whether a cheaper model can continue the whole conversation just as well.
-  It runs on eligible thread turns after the reply model's cache has gone cold, not on a thread's first turn.
+  It runs on eligible thread turns after the reply model's cache has gone cold, not before the agent's first reply in the thread.
 - **Contacts** asks whether an outgoing message follows the rules for that contact before the agent sends it.
   If the judge does not approve, nothing is sent.
 - **Trigger triage** asks whether a matching event meets the operator's or trigger author's instructions before waking an agent.
@@ -144,7 +144,7 @@ The agent editor previews inherited defaults before you override them.
 
 ## Concurrency, Redaction, Logging & Hooks
 
-- **Concurrency:** At most eight judgments run at once per MindRoom process, with at most one per agent and one routing judgment at a time.
+- **Concurrency:** At most eight judgments run at once per MindRoom process, with at most one per owner (each agent, trigger, responder-selection router, or ad hoc team-mode decision).
   A judgment that hits a limit fails immediately rather than queueing.
   Reranking uses a separate pool of eight slots.
 - **Inputs:** Single-question requests are capped at 16 KB (16,000 bytes); rerank batches are capped at 128 KB (128,000 bytes).

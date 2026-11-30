@@ -111,7 +111,7 @@ Long recent messages are shortened to their start and end, and the oldest drop o
 
 The multi-agent thread judge instead reads up to six recent conversation messages labeled by participant, excluding relay messages and runtime notices.
 Routing prompt overrides apply only to ordinary LLM routing, not to the judgment backend.
-Routing judgments share the [process-wide limit and logging](judgments.md#concurrency-redaction-logging-hooks), with at most one routing judgment at a time.
+Routing judgments share the [process-wide limit and logging](judgments.md#concurrency-redaction-logging-hooks), with at most one responder-selection judgment at a time (ad hoc team-mode decisions use their own slot).
 
 ## Welcome Messages
 
