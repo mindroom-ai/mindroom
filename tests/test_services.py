@@ -15,6 +15,7 @@ from mindroom.api.auth import dashboard_requires_credential
 from mindroom.cli.main import app
 from mindroom.cli.service import _confirm_action, require_login_service, start_login_service
 from mindroom.constants import PROVIDER_ENV_KEYS, RuntimePaths, resolve_primary_runtime_paths
+from mindroom.providers.github_copilot.token import COPILOT_GITHUB_TOKEN_ENV
 from mindroom.services.config import (
     InstallResult,
     ServiceActionResult,
@@ -1219,7 +1220,7 @@ def test_service_install_leaves_env_alone_when_it_already_holds_the_shell_keys(
         assert start_login_service(runtime_paths, manager) is True
         output = capsys.readouterr().out
     else:
-        for env_key in PROVIDER_ENV_KEYS.values():
+        for env_key in (*PROVIDER_ENV_KEYS.values(), COPILOT_GITHUB_TOKEN_ENV):
             monkeypatch.delenv(env_key, raising=False)
             monkeypatch.delenv(f"{env_key}_FILE", raising=False)
         monkeypatch.setenv("MINDROOM_CONFIG_PATH", str(runtime_paths.config_path))

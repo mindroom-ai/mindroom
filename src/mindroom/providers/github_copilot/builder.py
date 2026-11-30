@@ -11,6 +11,7 @@ from mindroom.llm.provider import Capabilities
 from mindroom.providers.credentials import own_api_key
 from mindroom.providers.extra_kwargs import settings_from_extra_kwargs
 from mindroom.providers.github_copilot.settings import GitHubCopilotSettings
+from mindroom.providers.github_copilot.token import configured_copilot_token
 from mindroom.providers.identity import model_identity
 from mindroom.providers.prompt_cache_key import derive_session_routing_key
 from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment
@@ -23,9 +24,6 @@ if TYPE_CHECKING:
 
 __all__ = ["build_provider"]
 
-_VALUE_ENV = "COPILOT_GITHUB_TOKEN"
-_FILE_ENV = f"{_VALUE_ENV}_FILE"
-
 
 def _cli_path(authored: str | None, runtime_paths: RuntimePaths) -> str | None:
     path = authored or runtime_paths.env_value("COPILOT_CLI_PATH")
@@ -35,20 +33,6 @@ def _cli_path(authored: str | None, runtime_paths: RuntimePaths) -> str | None:
     if "/" not in path and "\\" not in path:
         return str(Path(found).absolute()) if (found := shutil.which(path)) else path
     return str(Path(path).expanduser().absolute())
-
-
-def _configured_token(runtime_paths: RuntimePaths) -> tuple[str | None, str | None]:
-    """Return the resolved token or the name of a configured source that couldn't supply one."""
-    try:
-        if (configured := runtime_paths.first_env_value((_VALUE_ENV,))) is not None:
-            return configured[0], None
-    except (OSError, RuntimeError, ValueError):
-        # Path expansion/resolution can fail before the runtime helper tries to read the file.
-        return None, _FILE_ENV
-    for name in (_FILE_ENV, _VALUE_ENV):
-        if name in runtime_paths.process_env or name in runtime_paths.env_file_values:
-            return None, name
-    return None, None
 
 
 def build_provider(
@@ -67,7 +51,7 @@ def build_provider(
     api_key = own_api_key(model_config)
     invalid_token_source = None
     if not api_key:
-        api_key, invalid_token_source = _configured_token(runtime_paths)
+        api_key, invalid_token_source = configured_copilot_token(runtime_paths)
 
     ensure_optional_deps(["microsoft-copilot-sdk"], "github_copilot", runtime_paths, auto_install=auto_install)
     with optional_dependency_environment():

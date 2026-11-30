@@ -15,6 +15,11 @@ from rich.console import Console
 from rich.panel import Panel
 
 from mindroom.constants import PROVIDER_ENV_KEYS, resolve_primary_runtime_paths
+from mindroom.providers.github_copilot.token import (
+    COPILOT_GITHUB_TOKEN_ENV,
+    COPILOT_GITHUB_TOKEN_FILE_ENV,
+    configured_copilot_token,
+)
 from mindroom.runtime_env_policy import is_unset_env_value
 
 from .config import (
@@ -225,22 +230,33 @@ def _install_service_runtime(manager: ServiceManager) -> None:
 
 
 def _shell_service_keys(runtime_paths: RuntimePaths) -> dict[str, str]:
-    """Return `MINDROOM_API_KEY` and provider keys, `NAME` or `NAME_FILE`, with a usable shell value `.env` does not hold.
+    """Return shell credentials (`NAME` or `NAME_FILE`) that `.env` does not already hold.
 
+    Preserve a blank Copilot source only when `.env` has no Copilot assignment to block host login.
     A dashboard key that protected terminal runs must also protect the service, which listens on every interface.
     """
+    provider_keys = (*PROVIDER_ENV_KEYS.values(), COPILOT_GITHUB_TOKEN_ENV)
     candidates = [("MINDROOM_API_KEY", "MINDROOM_API_KEY")] + [
-        (env_key, name) for env_key in PROVIDER_ENV_KEYS.values() for name in (env_key, f"{env_key}_FILE")
+        (env_key, name) for env_key in provider_keys for name in (env_key, f"{env_key}_FILE")
     ]
     # `${NAME}` in `.env` expands from this shell's variables here but not in the service, so compare lines as written.
     written_env_values = dotenv_values(runtime_paths.env_path, interpolate=False, encoding="utf-8-sig")
-    return {
+    keys = {
         name: value
         for env_key, name in candidates
         if (value := runtime_paths.process_env.get(name))
         and not is_unset_env_value(env_key, value)
         and written_env_values.get(name) != value
     }
+    _, invalid_copilot_source = configured_copilot_token(runtime_paths)
+    if (
+        invalid_copilot_source is not None
+        and invalid_copilot_source in runtime_paths.process_env
+        and COPILOT_GITHUB_TOKEN_ENV not in written_env_values
+        and COPILOT_GITHUB_TOKEN_FILE_ENV not in written_env_values
+    ):
+        keys[invalid_copilot_source] = runtime_paths.process_env[invalid_copilot_source]
+    return keys
 
 
 def _ask_for_login_service() -> ServiceManager | None:

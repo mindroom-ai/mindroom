@@ -1622,7 +1622,7 @@ def _ollama_env_template(*, uses_detected_models: bool, ollama_host: str | None)
     )
 
 
-def _provider_env_template(  # noqa: C901, PLR0911
+def _provider_env_template(  # noqa: C901, PLR0911, PLR0912
     provider_preset: _ProviderPreset,
     provider_api_key: str | None,
     *,
@@ -1654,6 +1654,15 @@ def _provider_env_template(  # noqa: C901, PLR0911
         # Claude subscription through Claude Code
         # Run `claude auth login` as the user that runs MindRoom before starting it.
         # Claude Code keeps the sign-in; MindRoom needs no key and reads no Claude credential.
+        """).rstrip()
+
+    if provider_preset == "github_copilot":
+        return textwrap.dedent("""\
+        # GitHub Copilot authentication
+        # Run `copilot login` as the user that runs MindRoom before starting it,
+        # or set COPILOT_GITHUB_TOKEN below (a signed-in `gh` CLI with Copilot access also works).
+        # MindRoom installs `mindroom[github_copilot]` automatically on first use when auto-install is enabled.
+        # COPILOT_GITHUB_TOKEN=
         """).rstrip()
 
     if provider_preset == "kimi":

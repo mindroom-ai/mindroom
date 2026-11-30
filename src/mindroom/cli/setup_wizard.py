@@ -50,6 +50,7 @@ ProviderPreset = Literal[
     "azure",
     "claude_code",
     "codex",
+    "github_copilot",
     "kimi",
     "llama_cpp",
     "ollama",
@@ -153,6 +154,19 @@ PROVIDER_PRESETS: dict[ProviderPreset, PresetInfo] = {
         "Claude subscription",
         "Claude sign-in through `claude auth login`",
         setup=_login_hints("`claude auth login`"),
+    ),
+    "github_copilot": PresetInfo(
+        "GitHub Copilot",
+        "GitHub Copilot sign-in through `copilot login`",
+        aliases=("copilot", "github-copilot"),
+        setup=SetupHints(
+            first_run="Run `copilot login` in another terminal, or set `COPILOT_GITHUB_TOKEN` in {env_path} "
+            "and restart `mindroom run`",
+            hosted="Run `copilot login` or set `COPILOT_GITHUB_TOKEN` before starting MindRoom "
+            "(Matrix homeserver is prefilled)",
+            self_hosted="Set your Matrix homeserver and run `copilot login` or set `COPILOT_GITHUB_TOKEN` "
+            "before starting MindRoom",
+        ),
     ),
     "kimi": PresetInfo(
         "Kimi Code",
@@ -451,7 +465,7 @@ def _maybe_run_inline_cli_login(
     *,
     io: WizardIO,
 ) -> DetectedProvider | None:
-    """Offer to run `codex login` or `claude auth login` inline when the CLI is installed but signed out."""
+    """Offer `codex login`, `claude auth login`, or `copilot login` when the CLI is installed but signed out."""
     from mindroom.cli.setup_detection import (  # noqa: PLC0415
         detect_single_provider,
         inline_cli_login_command,
@@ -478,6 +492,13 @@ def _maybe_run_inline_cli_login(
     return detected
 
 
+def _warn_unusable_copilot_token(detected: DetectedProvider | None, *, io: WizardIO) -> None:
+    if detected is not None and not detected.ready and detected.cli_path is None:
+        io.console.print(
+            f"[yellow]{escape(detected.status_detail)}; fix or unset it before starting MindRoom.[/yellow]",
+        )
+
+
 def resolve_interactive_setup(
     runtime_paths: RuntimePaths,
     *,
@@ -489,6 +510,12 @@ def resolve_interactive_setup(
     """Run provider detection, menu selection, inline login/Ollama pick/key verification, and build starter models."""
     if not interactive:
         preset = explicit_preset or "openai"
+        if preset == "github_copilot":
+            from mindroom.cli.setup_detection import detect_single_provider  # noqa: PLC0415
+
+            detected = detect_single_provider(preset, runtime_paths)
+            _warn_unusable_copilot_token(detected, io=io)
+            return default_model_selection(preset, ready=bool(detected and detected.ready)), None
         api_key, key_ready = _prompt_provider_key(
             preset,
             runtime_paths,
@@ -544,8 +571,10 @@ def _finalize_interactive_choice(
             None,
         )
 
-    if choice in {"codex", "claude_code"}:
+    if choice in {"codex", "claude_code", "github_copilot"}:
         detected = _maybe_run_inline_cli_login(choice, snapshot.get(choice), runtime_paths, io=io)
+        if choice == "github_copilot":
+            _warn_unusable_copilot_token(detected, io=io)
         claude_cli_path = detected.cli_path if choice == "claude_code" and detected else None
         return (
             default_model_selection(choice, claude_cli_path=claude_cli_path, ready=bool(detected and detected.ready)),
