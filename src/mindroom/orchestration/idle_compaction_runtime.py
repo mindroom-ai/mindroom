@@ -305,7 +305,7 @@ class _IdleCompactionWorker:
             result = await self._attempt(config, scope, session_id, updated_at, now)
             if result is False:
                 return 0
-            if result is None or isinstance(result, float):
+            if result is None or isinstance(result, (int, float)):
                 deadline, spent = result, 0
             elif result.runs_after:
                 log.warning("Idle compaction stopped early", runs_after=result.runs_after)
