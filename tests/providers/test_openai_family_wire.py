@@ -60,7 +60,7 @@ from mindroom.llm.provider import (
     complete,
 )
 from mindroom.llm.usage import MessageMetrics, TokenCounts
-from mindroom.native_compaction import native_compaction_route
+from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, checkpoint_items, native_compaction_route
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers.openai import build as openai_build
 from mindroom.providers.openai.build import ProviderRuntime, accepted_extra_kwargs, build_provider
@@ -2600,6 +2600,51 @@ def _encrypted_history(native: NativeCompactionReplay) -> list[Message]:
         Message(role="tool", tool_call_id="fc_lookup", content="Sunny, 20C"),
         Message(role="user", content="Next question after provider change"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_openrouter_responses_on_demand_appends_only_a_trigger_and_replays_or_strips_after_checkpoint(
+    tmp_path: Path,
+) -> None:
+    """The native idle call changes no warm prefix fields; sticky recovery still sends canonical history."""
+    item = {"type": "compaction", "id": "cmp_after", "encrypted_content": "opaque-content"}
+    finished = _responses_reply(*_text_events("Done"), _completed())
+    adapter, provider, native, sent = _openrouter_route(
+        tmp_path,
+        finished,
+        _responses_reply(_completed([{**item, "created_by": "server"}])),
+        _json_reply(_STICKY_400_BODY, status=400),
+        finished,
+    )
+    base = ModelRequest(
+        messages=[
+            Message(role="system", content="Keep the system instructions."),
+            _user(),
+            Message(role="assistant", content="Preserve the original answer."),
+        ],
+        tools=[ToolSpec(name="lookup", description="Lookup", parameters={"type": "object"}, strict=None)],
+        native_compaction=native,
+    )
+    compact = replace(base, compact_on_demand=True)
+    assert adapter.capabilities.native_compaction_on_demand
+    assert not adapter.capabilities.native_compaction_client_triggered
+    assert adapter.context_key(compact) == adapter.context_key(base)
+    await complete(provider, base)
+    turn = await complete(provider, compact)
+    first, second = (json.loads(request.content) for request in sent)
+    assert second == {**first, "input": [*first["input"], {"type": "compaction_trigger"}]}
+    assert checkpoint_items(turn.message, native.route) == [item]
+
+    anchor = replace(
+        base.messages[-1],
+        provider_data={AFTER_CHECKPOINT_KEY: {"route": native.route, "basis": "verified-basis", "items": [item]}},
+    )
+    await complete(provider, replace(base, messages=[*base.messages[:-1], anchor, _user("Follow-up")]))
+    replayed, recovered = (json.loads(request.content)["input"] for request in sent[2:])
+    assert item in replayed
+    assert "Preserve the original answer." not in json.dumps(replayed)
+    assert {"role": "assistant", "content": "Preserve the original answer."} in recovered
+    assert not any(entry.get("type") == "compaction" for entry in recovered)
 
 
 @pytest.mark.asyncio

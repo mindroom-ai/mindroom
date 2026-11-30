@@ -200,10 +200,13 @@ def _after_native_checkpoint(previous_summary: str | None, runs: Sequence[AnyRun
     removes the summary too.
     """
     basis_by_index: dict[int, str] = {}
-    for index, position, recorded_basis, summary in iter_readable_checkpoints(runs):
-        if (expected := basis_by_index.get(index)) is None:
-            expected = basis_by_index[index] = replay_basis(previous_summary, runs[:index])
+    for index, position, after, recorded_basis, summary in iter_readable_checkpoints(runs):
+        covered = index + after
+        if (expected := basis_by_index.get(covered)) is None:
+            expected = basis_by_index[covered] = replay_basis(previous_summary, runs[:covered])
         if recorded_basis == expected:
+            if after:
+                return _SummarySource(list(runs[:covered]), summary, list(runs[covered:]))
             tail = replace(runs[index], messages=checkpoint_tail(runs[index].messages, position))
             return _SummarySource(list(runs[:index]), summary, [tail, *runs[index + 1 :]])
     return None
@@ -330,7 +333,7 @@ async def _build_from_sources(
             max_input_tokens=max_tokens,
             token_estimator=est,
         )
-        if built:
+        if built or (not src.runs and src.unread_runs and await asyncio.to_thread(est, text) <= max_tokens):
             return text, built, src
     return "", [], sources[-1]
 
@@ -386,7 +389,7 @@ async def _summarize_xml_chunk(  # noqa: PLR0915
     build = partial(_build_from_sources, sources, settings)
 
     budget = summary_model.input_budget_tokens
-    if st.shrunk_budget_tokens is not None:
+    if st.shrunk_budget_tokens is not None and sources[0].runs:
         first_tokens = await asyncio.to_thread(
             whole_run_input_tokens,
             previous_summary=sources[0].previous_summary,
@@ -396,17 +399,21 @@ async def _summarize_xml_chunk(  # noqa: PLR0915
         )
         budget = min(budget, max(st.shrunk_budget_tokens, first_tokens))
     summary_input, included_runs, source = await build(budget, estimator)
-    if not included_runs:
+    if not summary_input:
         return None
     retry = replace(
         DEFAULT_SUMMARY_RETRY_POLICY,
         max_attempts=st.xml_max_attempts or DEFAULT_SUMMARY_RETRY_POLICY.max_attempts,
     )
-    min_tokens = await asyncio.to_thread(
-        minimum_summary_input_tokens,
-        previous_summary=source.previous_summary,
-        first_run=source.runs[0],
-        token_estimator=estimator,
+    min_tokens = (
+        await asyncio.to_thread(
+            minimum_summary_input_tokens,
+            previous_summary=source.previous_summary,
+            first_run=source.runs[0],
+            token_estimator=estimator,
+        )
+        if source.runs
+        else await asyncio.to_thread(estimator, summary_input)
     )
     attempt = 1
     while True:

@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from mindroom.providers.anthropic.settings import ClaudeRouteKind, ClaudeSettings
 
 COMPACTION_BETA = "compact-2026-01-12"
+ON_DEMAND_COMPACTION_BETA = "compact-2026-09-04"
 _COMPACTION_EDIT_TYPE = "compact_20260112"
 # Claude requires at least this many input tokens before it compacts.
 MIN_COMPACTION_THRESHOLD = 50_000
@@ -82,6 +83,31 @@ def native_compaction_supported(
         and "context_management" not in extra_body
         and (route == "vertexai_claude" or endpoint in {ANTHROPIC_BASE_URL_DEFAULT, ANTHROPIC_OPENROUTER_BASE_URL})
     )
+
+
+def on_demand_native_compaction_supported(
+    *,
+    route: ClaudeRouteKind,
+    model_id: str,
+    settings: ClaudeSettings,
+    endpoint: str | None,
+) -> bool:
+    """Only the direct Anthropic Messages API supports signed on-demand compaction."""
+    return (
+        route == "anthropic"
+        and endpoint == ANTHROPIC_BASE_URL_DEFAULT
+        and native_compaction_supported(
+            route=route,
+            model_id=model_id,
+            settings=settings,
+            endpoint=endpoint,
+        )
+    )
+
+
+def on_demand_compaction() -> dict[str, str]:
+    """Ask Claude to return a signed compaction block instead of an answer."""
+    return {"type": "summarize", "instructions": _COMPACTION_INSTRUCTIONS}
 
 
 def compaction_context_management(threshold: int) -> dict[str, Any]:
@@ -172,6 +198,7 @@ def record_native_checkpoint_on(
     replay: NativeCompactionReplay | None,
     *,
     checkpoint_prefix: bool,
+    on_demand: bool = False,
 ) -> None:
     """Record ``meta.native_compaction`` on one completed assistant message, from its response blocks."""
     provider_data = message.provider_data or {}
@@ -183,17 +210,25 @@ def record_native_checkpoint_on(
     ]
     message.meta = replace(
         message.meta,
-        native_compaction=native_checkpoint_state(items, replay, checkpoint_prefix=checkpoint_prefix),
+        native_compaction=native_checkpoint_state(
+            items,
+            replay,
+            checkpoint_prefix=checkpoint_prefix,
+            on_demand=on_demand,
+        ),
     )
 
 
 __all__ = [
     "COMPACTION_BETA",
     "MIN_COMPACTION_THRESHOLD",
+    "ON_DEMAND_COMPACTION_BETA",
     "authored_native_compaction_supported",
     "compaction_context_management",
     "native_compaction_supported",
     "native_replay_messages_for_route",
+    "on_demand_compaction",
+    "on_demand_native_compaction_supported",
     "record_native_checkpoint_on",
     "uses_compaction_edit",
 ]

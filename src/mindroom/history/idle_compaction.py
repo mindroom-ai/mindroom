@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindroom.constants import AI_RUN_METADATA_KEY
-from mindroom.history.compaction import compact_scope_history, scope_usage_recorder
+from mindroom.history.compaction import compact_native_scope, compact_scope_history, scope_usage_recorder
 from mindroom.history.replay import estimate_prompt_visible_history_tokens, estimate_summary_tokens, scope_visible_runs
 from mindroom.history.runtime import scope_fork_from_warm_frame, summary_cap_for_runs
 from mindroom.history.storage import read_scope_state
@@ -20,7 +21,7 @@ from mindroom.llm.provider import answering_identity
 from mindroom.llm.runs import RunStatus
 from mindroom.logging_config import get_logger
 from mindroom.model_usage import message_context_tokens
-from mindroom.native_compaction import native_checkpoint_id
+from mindroom.native_compaction import native_checkpoint_id, native_replay
 from mindroom.providers.identity import model_identity
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 
@@ -205,7 +206,7 @@ def _idle_replay_budget(
     *,
     now: float,
     timing: tuple[float | None, float | None],
-) -> tuple[int, int] | None:
+) -> tuple[int, int, int] | None:
     size = fork.sizer.size(fork.request, now=now)
     if size.tokens < threshold:
         return None
@@ -218,10 +219,20 @@ def _idle_replay_budget(
             history_settings=inputs.history_settings,
             model=model,
         )
-        if before - estimate_summary_tokens(session, model) >= tier1_min_headroom(threshold):
+        summary_tokens = estimate_summary_tokens(session, model)
+        if (native := fork.request.native_compaction) is not None:
+            base = fork.request
+            static = tuple(message for message in base.messages if message.role == "system")
+            static_tokens = model.request_tokens(replace(base, messages=static))
+            before = min(before, max(0, size.tokens - static_tokens))
+            replay = native_replay(base.messages, native.route)
+            if replay.boundary >= 0:
+                checkpoint_only = replace(base, messages=(*static, base.messages[replay.boundary]))
+                summary_tokens = model.request_tokens(checkpoint_only) - static_tokens
+        if before - summary_tokens >= tier1_min_headroom(threshold):
             limit = inputs.execution_plan.limit_tokens
             cap = before - 1 if limit is None else min(before - 1, summary_cap_for_runs(runs, limit, model.identity))
-            return before, cap
+            return before, cap, size.tokens
         reason = "insufficient_headroom"
     idle_elapsed_s, cache_age_s = timing
     logger.info(
@@ -276,7 +287,7 @@ async def compact_idle_scope(
     )
     if budget is None:
         return None
-    before, cap = budget
+    before, cap, request_tokens = budget
     record_usage = scope_usage_recorder(storage, session.session_id)
     last_usage: MessageMetrics | None = None
 
@@ -292,37 +303,65 @@ async def compact_idle_scope(
             last_usage = usage
         await record_usage(identity, usage, provider_calls=provider_calls)
 
-    summarizer = Summarizer(
-        model=SummaryModel(fork.sizer.model, plan.active_model_name, fork.input_limit_tokens),
-        fallback=None,
-        prompt=config.get_prompt("COMPACTION_SUMMARY_PROMPT"),
-        timeout_seconds=plan.compaction_timeout_seconds,
-        history_settings=inputs.history_settings,
-        session_id=session.session_id,
-        scope=owner_scope(session),
-        on_usage=on_usage,
-        before_request=before_request,
-        clock=clock,
-    )
-    outcome = await compact_scope_history(
-        storage=storage,
-        session=session,
-        mode="auto",
-        kind="idle",
-        summarizer=summarizer,
-        available_history_budget=cap,
-        max_summary_tokens=cap,
-        before_tokens=before,
-        replay_window_tokens=plan.replay_window_tokens,
-        threshold_tokens=idle_threshold,
-        progress=None,
-        complete=_identity_complete,
-        model=fork.sizer.model,
-        fork=fork,
-        fork_only=True,
-        require_unmodified_tail=True,
-        guard_commit=guard_commit,
-    )
+    native = fork.request.native_compaction is not None and model.capabilities.native_compaction_on_demand
+    if native:
+        outcome = await compact_native_scope(
+            context,
+            plan,
+            fork,
+            runs,
+            before_tokens=request_tokens,
+            threshold_tokens=idle_threshold,
+            warm_clock=clock,
+            guard_commit=guard_commit,
+            before_request=before_request,
+            on_usage=on_usage,
+        )
+        if outcome is None:
+            logger.info(
+                "Idle compaction skipped",
+                kind="idle",
+                mode="native",
+                reason="native_checkpoint_unavailable",
+                scope=context.scope.key,
+                session_id=session.session_id,
+                request_tokens=request_tokens,
+                threshold_tokens=idle_threshold,
+                idle_elapsed_s=idle_elapsed_s,
+                cache_age_s=cache_age_s,
+            )
+    else:
+        summarizer = Summarizer(
+            model=SummaryModel(fork.sizer.model, plan.active_model_name, fork.input_limit_tokens),
+            fallback=None,
+            prompt=config.get_prompt("COMPACTION_SUMMARY_PROMPT"),
+            timeout_seconds=plan.compaction_timeout_seconds,
+            history_settings=inputs.history_settings,
+            session_id=session.session_id,
+            scope=owner_scope(session),
+            on_usage=on_usage,
+            before_request=before_request,
+            clock=clock,
+        )
+        outcome = await compact_scope_history(
+            storage=storage,
+            session=session,
+            mode="auto",
+            kind="idle",
+            summarizer=summarizer,
+            available_history_budget=cap,
+            max_summary_tokens=cap,
+            before_tokens=before,
+            replay_window_tokens=plan.replay_window_tokens,
+            threshold_tokens=idle_threshold,
+            progress=None,
+            complete=_identity_complete,
+            model=fork.sizer.model,
+            fork=fork,
+            fork_only=True,
+            require_unmodified_tail=True,
+            guard_commit=guard_commit,
+        )
     if outcome is not None:
         tok = last_usage.tokens if last_usage is not None else None
         logger.info(
@@ -333,7 +372,8 @@ async def compact_idle_scope(
             model_name=outcome.summary_model,
             before_tokens=outcome.before_tokens,
             after_tokens=outcome.after_tokens,
-            runs_compacted=outcome.compacted_run_count,
+            mode="native" if native else "text",
+            runs_compacted=None if native else outcome.compacted_run_count,
             input_tokens=tok.input_tokens if tok is not None else None,
             cache_read_tokens=tok.cache_read_tokens if tok is not None else None,
             idle_elapsed_s=idle_elapsed_s,

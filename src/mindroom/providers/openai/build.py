@@ -544,19 +544,21 @@ def _build_responses(
     identity = model_identity(model_config, endpoint=endpoint)
     model_id = identity.id
     # Both keyed providers use the OpenAI Responses wire; only the actual OpenRouter endpoint needs sticky replay.
-    wire_route = "codex" if route_key == "codex" else "openai"
+    wire_route: Literal["openai", "codex"] = "codex" if route_key == "codex" else "openai"
     openrouter = wire_route == "openai" and endpoint == OPENROUTER_BASE_URL_DEFAULT
     if openrouter and store is None:
         # OpenRouter's Responses endpoint stores no response and rejects ``store: true``, which an unset one sends.
         store = False
     # Only OpenRouter binds encrypted replay state to the upstream that created it, so only this route resets it.
     reset_scope = f"{identity.provider}:{model_id}:{endpoint}" if openrouter else None
+    native_compaction = _native_compaction_supported(model_id, endpoint, store, settings, openrouter=openrouter)
     capabilities = Capabilities(
         structured_output="native",
         omitted_media=frozenset({"audio"}) if openrouter else frozenset({"audio", "video"}),
         url_media=frozenset({"file", "image"}),
         native_tool_search=openai_native_tool_search_supported(wire_route, model_id, base_url=base_url),
-        native_compaction=_native_compaction_supported(model_id, endpoint, store, settings, openrouter=openrouter),
+        native_compaction=native_compaction,
+        native_compaction_on_demand=native_compaction and wire_route == "openai",
         provider_default_sampling=_provider_default_sampling(model_id),
         replay_reset_scope=reset_scope,
         prompt_cache=configured_prompt_cache_policy(model_config),

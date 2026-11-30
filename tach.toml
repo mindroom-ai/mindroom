@@ -1439,6 +1439,7 @@ visibility = [
 path = "mindroom.history.run_visibility"
 depends_on = ["mindroom.llm"]
 visibility = [
+    "mindroom.session_storage.summary_rows",
     "mindroom.session_storage.schema",
     "mindroom.history.replay",
     "mindroom.history.storage",
@@ -4699,6 +4700,8 @@ visibility = [
 [[modules]]
 path = "mindroom.history.compaction"
 depends_on = [
+    "mindroom.history.summary_fork",
+    "mindroom.native_compaction",
     "mindroom.session_storage.lanes",
     "mindroom.history.conversation_text",
     "mindroom.history.replay",
@@ -4761,6 +4764,7 @@ depends_on = [
     "mindroom.llm",
 ]
 visibility = [
+    "mindroom.history.compaction",
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.runtime",
     "mindroom.history.summarizer",
@@ -4770,6 +4774,7 @@ visibility = [
 [[modules]]
 path = "mindroom.history.summary_call"
 depends_on = [
+    "mindroom.native_compaction",
     "mindroom.cancellation",
     "mindroom.history.types",
     "mindroom.llm",
@@ -4808,6 +4813,9 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.history.compaction",
+    "mindroom.history.summary_call",
+    "mindroom.session_storage.summary_rows",
     "mindroom.history.idle_compaction",
     "mindroom.providers.anthropic.messages",
     "mindroom.providers.anthropic.native_compaction",
@@ -4942,6 +4950,9 @@ depends_on = [
 [[modules]]
 path = "mindroom.session_storage.summary_rows"
 depends_on = [
+    "mindroom.history.run_visibility",
+    "mindroom.history.types",
+    "mindroom.native_compaction",
     "mindroom.session_storage.schema",
     "mindroom.session_storage.store",
 ]
@@ -10324,6 +10335,7 @@ expose = [
     "generate_compaction_summary",
     "is_summary_timeout",
     "request_compaction_summary",
+    "request_native_compaction",
 ]
 from = ["mindroom.history.summary_call"]
 

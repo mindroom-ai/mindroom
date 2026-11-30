@@ -7,6 +7,7 @@ import json
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
+from unittest.mock import AsyncMock
 
 import anthropic
 import boto3.session
@@ -48,6 +49,7 @@ from mindroom.llm.provider import (
 )
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.loop_hooks import _prune_in_turn_tool_images_hook
+from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, native_compaction_route
 from mindroom.providers.anthropic import messages as claude_messages
 from mindroom.providers.anthropic.messages import build_provider
 from mindroom.providers.anthropic.settings import parse_claude_settings
@@ -1496,19 +1498,7 @@ async def test_claude_native_tools_cannot_execute_during_decision(tmp_path: Path
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("base_url", "host", "path"),
-    [
-        ("https://api.anthropic.com", "api.anthropic.com", "/v1/messages"),
-        ("https://openrouter.ai/api", "openrouter.ai", "/api/v1/messages"),
-    ],
-)
-async def test_native_compaction_sends_the_edit_and_replays_the_recorded_checkpoint(
-    tmp_path: Path,
-    base_url: str,
-    host: str,
-    path: str,
-) -> None:
+async def test_native_compaction_sends_the_edit_and_replays_the_recorded_checkpoint(tmp_path: Path) -> None:
     """The request asks Claude to compact; the checkpoint it returns replaces the earlier prefix next time."""
     checkpoint = {"type": "compaction", "content": "Summary so far.", "encrypted_content": "opaque"}
     usage = {
@@ -1535,7 +1525,7 @@ async def test_native_compaction_sends_the_edit_and_replays_the_recorded_checkpo
         sse_reply([checkpoint, {"type": "text", "text": "Done."}], usage=usage),
         sse_reply([{"type": "text", "text": "Next."}]),
     )
-    provider = route_provider("anthropic", tmp_path, wire, extra_kwargs={"base_url": base_url})
+    provider = route_provider("anthropic", tmp_path, wire, extra_kwargs={"base_url": "https://openrouter.ai/api"})
     replay = native_settings(provider, history_generation="gen-1")
     assert replay is not None
     assert replay.threshold == 60000
@@ -1550,7 +1540,7 @@ async def test_native_compaction_sends_the_edit_and_replays_the_recorded_checkpo
         ),
     )
     request = wire.requests[0]
-    assert (request.url.host, request.url.path) == (host, path)
+    assert (request.url.host, request.url.path) == ("openrouter.ai", "/api/v1/messages")
     assert request.headers["anthropic-beta"] == f"compact-2026-01-12,{_THINKING_BINDING_BETA}"
     edit = wire.body(0)["context_management"]["edits"][0]
     assert (edit["type"], edit["trigger"], edit["pause_after_compaction"]) == (
@@ -1583,6 +1573,101 @@ async def test_native_compaction_sends_the_edit_and_replays_the_recorded_checkpo
     # The canonical history is untouched: the stored message still starts with its compaction block.
     assert (first.message.provider_data or {})["claude_blocks"][0]["type"] == "compaction"
     assert messages[0].content == "Be brief."
+
+
+@pytest.mark.asyncio
+async def test_direct_claude_compacts_without_streaming_or_reshaping_the_cached_prefix(tmp_path: Path) -> None:
+    """Direct compaction keeps the warm envelope and returns the signed block and its billed iteration."""
+    signed = {
+        "type": "compaction",
+        "content": "Earlier decisions.",
+        "signature": "signed",
+        "encrypted_content": "opaque",
+        "tool_changes": [],
+    }
+    usage = {
+        **dict.fromkeys(CLAUDE_USAGE, 0),
+        "iterations": [
+            {
+                "type": "compaction",
+                "input_tokens": 3,
+                "output_tokens": 12,
+                "cache_read_input_tokens": 8_000,
+                "cache_creation_input_tokens": 0,
+            },
+        ],
+    }
+    wire = Wire(
+        sse_reply([{"type": "text", "text": "Normal."}]),
+        httpx.Response(200, json=claude_message([signed], stop_reason="compaction", usage=usage)),
+        sse_reply([{"type": "text", "text": "Next."}]),
+    )
+    provider = route_provider(
+        "anthropic",
+        tmp_path,
+        wire,
+        extra_kwargs={
+            "max_tokens": 128_000,
+            "stop_sequences": ["END"],
+            "thinking": {"type": "adaptive"},
+            "request_params": {"extra_body": {"tool_choice": {"type": "any"}}},
+        },
+    )
+    native = native_settings(provider, threshold=8_000)
+    assert native is not None
+    assert native.threshold == 8_000
+    assert provider.capabilities.native_compaction_client_triggered
+    assert provider.capabilities.native_compaction_on_demand
+    assert native.route != native_compaction_route(
+        provider=provider.identity.provider,
+        model_id=provider.identity.id,
+        endpoint="https://api.anthropic.com",
+        history_generation="",
+    )
+    answer = Message(role="assistant", content="The original answer.")
+    shows = AsyncMock()
+    request = ModelRequest(
+        messages=[*_user(), answer],
+        native_compaction=native,
+        output_schema=_Answer,
+        tools=(ToolSpec(name="lookup", description="Look up a fact", parameters={"type": "object"}, strict=None),),
+    )
+    await claude_turn(provider, request)
+    compacted = await claude_turn(provider, replace(request, compact_on_demand=True, on_send=shows))
+    normal, compact = wire.body(0), wire.body(1)
+    assert wire.requests[1].headers["anthropic-beta"].split(",").count("compact-2026-09-04") == 1
+    assert wire.requests[1].extensions["timeout"]["read"] == 600.0
+    assert compact.get("stream") is not True
+    assert compact["compaction"]["type"] == "summarize"
+    assert not {"tool_choice", "context_management", "stop_sequences", "output_config"}.intersection(compact)
+    assert "context_management" not in normal
+    assert normal["output_config"]["format"]["type"] == "json_schema"
+    assert "compaction" not in normal
+    assert normal["tool_choice"] == {"type": "any"}
+    assert {k: compact[k] for k in ("model", "system", "tools", "thinking")} == {
+        k: normal[k] for k in ("model", "system", "tools", "thinking")
+    }
+    assert compact["messages"] == normal["messages"][:-1]
+    assert compact["messages"][-1]["role"] == "assistant"
+    assert shows.await_args is not None
+    assert shows.await_args.args[0]["compaction"] == compact["compaction"]
+    state = compacted.message.meta.native_compaction
+    assert isinstance(state, dict)
+    assert state["items"] == [signed]
+    assert compacted.stop_reason == "compaction"
+    assert compacted.message.metrics.tokens == TokenCounts(
+        input_tokens=3,
+        output_tokens=12,
+        cache_read_tokens=8_000,
+        total_tokens=15,
+    )
+    anchor = replace(
+        answer,
+        provider_data={AFTER_CHECKPOINT_KEY: {"route": native.route, "basis": "verified-basis", "items": [signed]}},
+    )
+    await claude_turn(provider, replace(request, messages=(*_user(), anchor, Message(role="user", content="Next"))))
+    assert wire.body()["messages"][0] == {"role": "assistant", "content": [signed]}
+    assert answer.provider_data is None
 
 
 def test_native_compaction_checkpoints_are_bound_to_the_endpoint(tmp_path: Path) -> None:
@@ -1671,7 +1756,7 @@ async def test_openrouter_model_fallbacks_are_sent_without_managed_compaction(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["anthropic", "vertexai_claude"])
 async def test_anthropic_and_vertex_fallbacks_keep_managed_compaction(tmp_path: Path, route: str) -> None:
-    """Sonnet 4.6 needs the managed edit to select the beta SDK method, which accepts `fallbacks`."""
+    """Both managed compaction protocols select a beta SDK method that accepts `fallbacks`."""
     wire = Wire(sse_reply([{"type": "text", "text": "Ok."}]))
     fallbacks = [{"model": "claude-opus-4-6"}]
     provider = route_provider(
@@ -1683,7 +1768,11 @@ async def test_anthropic_and_vertex_fallbacks_keep_managed_compaction(tmp_path: 
     )
     await claude_turn(provider, ModelRequest(messages=_user(), native_compaction=native_settings(provider)))
     assert wire.body()["fallbacks"] == fallbacks
-    assert wire.body()["context_management"]["edits"][0]["type"] == "compact_20260112"
+    if route == "anthropic":
+        assert "context_management" not in wire.body()
+        assert "compact-2026-09-04" in wire.requests[-1].headers["anthropic-beta"]
+    else:
+        assert wire.body()["context_management"]["edits"][0]["type"] == "compact_20260112"
 
 
 @pytest.mark.asyncio

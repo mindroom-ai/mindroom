@@ -78,7 +78,7 @@ def recover_sticky_replay(
     # ``request_params.extra_body`` replaces the settings' ``extra_body`` (``responses_request_kwargs``).
     extra_body = params.get("extra_body", settings.extra_body) or {}
     sticky = error.code == ENCRYPTED_REPLAY_REJECTED or isinstance(error, RateLimited)
-    if not sticky or "input" in params or "input" in extra_body:
+    if request.overrides.warm_cache_only or not sticky or "input" in params or "input" in extra_body:
         return None
     if not replays_encrypted_state(request_replay(wire, request)):
         return None
@@ -162,7 +162,7 @@ class ResponsesAdapter:
         # Each message replays as its own items, so the answer at ``start`` and what follows it render alone, and only
         # a whole request counts the instructions, tools, and settings (``static``).
         chained = request_replay(self.wire, request).previous_response_id is not None
-        rendered = replace(request, portable_replay=True)
+        rendered = replace(request, portable_replay=True, compact_on_demand=False)
         if start:
             rendered = replace(rendered, messages=request.messages[start:])
         body = sdk_request_body(self._request_kwargs(rendered), SDK_OPTION_KEYS)
@@ -220,6 +220,9 @@ class ResponsesAdapter:
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Send one Responses request and yield its deltas, usage, and finished turn."""
+        if request.compact_on_demand and not self.capabilities.native_compaction_on_demand:
+            msg = "This Responses route does not support on-demand compaction."
+            raise ValueError(msg)
         timer = TurnTimer()
         kwargs = with_request_headers(await asyncio.to_thread(self._request_kwargs, request))
         accumulator = ResponsesStream(
@@ -227,6 +230,7 @@ class ResponsesAdapter:
             store=request_store(self.wire, request),
             portable_replay=request.portable_replay,
             native_compaction=request.native_compaction,
+            compact_on_demand=request.compact_on_demand,
             conversation_digest=await asyncio.to_thread(conversation_digest, request.messages),
             encrypted_replay_reset=self.wire.reset_scope if request.strip_encrypted_replay else None,
         )

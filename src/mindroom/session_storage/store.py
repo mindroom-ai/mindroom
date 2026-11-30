@@ -225,7 +225,7 @@ class ConversationStore:
         those, in ``seq`` order, each in its replay view.
         """
         with self.transaction(write=False) as connection:
-            loaded = self._read_load(connection, session_id)
+            loaded = self.read_log(connection, session_id)
         if loaded is None:
             return None
         session_state, metadata, created_at, updated_at = loaded.row
@@ -243,7 +243,7 @@ class ConversationStore:
             updated_at=updated_at,
         )
 
-    def _read_load(self, connection: sqlite3.Connection, session_id: str) -> _Load | None:
+    def read_log(self, connection: sqlite3.Connection, session_id: str) -> _Load | None:
         """Read what a load of session ``session_id`` returns, in the caller's transaction."""
         names = self.names
         row = connection.execute(
@@ -280,14 +280,14 @@ class ConversationStore:
         """
         with self.transaction(write=True) as connection:
             yield connection
-            loaded = self._read_load(connection, session_id) if session is not None else None
+            loaded = self.read_log(connection, session_id) if session is not None else None
         if session is not None:
             _adopt_log(session, loaded)
 
     def reload_log(self, session: ConversationSession) -> None:
         """Make ``session``'s runs and summary what a load returns now, after another writer changed its log."""
         with self.transaction(write=False) as connection:
-            loaded = self._read_load(connection, session.session_id)
+            loaded = self.read_log(connection, session.session_id)
         _adopt_log(session, loaded)
 
     def save_run(

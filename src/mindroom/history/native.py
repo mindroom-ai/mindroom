@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
     from mindroom.history.types import ResolvedHistoryExecutionPlan, ResolvedHistorySettings
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import ModelProvider, ModelRequest
+    from mindroom.llm.provider import ModelProvider, ModelRequest, NativeCompactionReplay
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.types import ConversationSession
 
@@ -64,6 +64,7 @@ def configure_native_history(
 
 
 def _has_projected_tool_outputs(session: ConversationSession | None, runs: Sequence[AnyRunRecord]) -> bool:
+    """Return whether replay substitutes a placeholder for any covered tool result."""
     if session is None:
         return False
     pruned = history_scope_state_from_metadata(session.metadata).pruned_tool_output_map()
@@ -149,19 +150,46 @@ def native_history_route(native: NativeHistory | None) -> str | None:
     return native.native_compaction.route if native is not None and native.native_compaction is not None else None
 
 
-def latest_answer_used_native_compaction(runs: Sequence[AnyRunRecord]) -> bool:
-    """Return whether the newest stored assistant message in ``runs`` ran with native compaction active."""
+def latest_native_settings(runs: Sequence[AnyRunRecord]) -> NativeCompactionReplay | None:
+    """Read the newest replayed assistant answer's native policy, if it had one."""
     for run in reversed(runs):
         for message in reversed(run.messages):
-            if message.role == "assistant":
-                return recorded_native_settings(message) is not None
-    return False
+            if message.role == "assistant" and not message.from_history:
+                return recorded_native_settings(message)
+    return None
+
+
+def warm_native_basis(
+    model: ModelProvider,
+    native: NativeCompactionReplay,
+    session: ConversationSession,
+    runs: Sequence[AnyRunRecord],
+) -> str | None:
+    """Prove a warm frame replays the whole scope with its answer's exact managed provider policy."""
+    history_route = model.native_history_route
+    recorded = latest_native_settings(runs)
+    if (
+        native.threshold is None
+        or history_route is None
+        or recorded is None
+        or _has_projected_tool_outputs(session, runs)
+    ):
+        return None
+    expected = history_route.native_compaction_settings(
+        threshold=native.threshold,
+        history_generation=_history_generation(session),
+        allow_authored=False,
+    )
+    if expected != replace(native, basis=None) or replace(recorded, basis=None) != expected:
+        return None
+    return request_replay_basis(current_summary_text(session), runs, native.route, require_known_basis=True) or None
 
 
 __all__ = [
     "configure_native_history",
-    "latest_answer_used_native_compaction",
+    "latest_native_settings",
     "native_history_route",
     "restore_native_history",
+    "warm_native_basis",
     "with_native_history",
 ]

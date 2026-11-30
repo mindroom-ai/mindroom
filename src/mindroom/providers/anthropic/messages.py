@@ -60,10 +60,13 @@ from mindroom.native_compaction import native_compaction_route
 from mindroom.providers.anthropic.native_compaction import (
     COMPACTION_BETA,
     MIN_COMPACTION_THRESHOLD,
+    ON_DEMAND_COMPACTION_BETA,
     authored_native_compaction_supported,
     compaction_context_management,
     native_compaction_supported,
     native_replay_messages_for_route,
+    on_demand_compaction,
+    on_demand_native_compaction_supported,
     record_native_checkpoint_on,
     uses_compaction_edit,
 )
@@ -278,7 +281,8 @@ class ClaudeProvider:
         to the authored provider policy when ``allow_authored`` and the model authored a compaction edit;
         otherwise the request runs without native compaction.
         """
-        if threshold is not None and threshold < MIN_COMPACTION_THRESHOLD:
+        client_triggered = self.capabilities.native_compaction_client_triggered
+        if not client_triggered and threshold is not None and threshold < MIN_COMPACTION_THRESHOLD:
             threshold = None
         if threshold is None or not self.capabilities.native_compaction:
             if not allow_authored or not authored_native_compaction_supported(route=self.route, settings=self.settings):
@@ -291,6 +295,7 @@ class ClaudeProvider:
             model_id=self.identity.id,
             endpoint=self.identity.endpoint,
             history_generation=history_generation,
+            protocol=ON_DEMAND_COMPACTION_BETA if client_triggered else None,
         )
         return NativeCompactionReplay(route=route, threshold=threshold)
 
@@ -305,6 +310,15 @@ class ClaudeProvider:
         kwargs = with_request_headers(body.kwargs)
         try:
             await request.on_send(sdk_request_body(kwargs, _SDK_OPTION_KEYS))
+            if request.compact_on_demand:
+                # The SDK's streamed accumulator drops signature_delta on compaction blocks. An explicit
+                # timeout also bypasses the SDK's high-max_tokens check for non-streaming requests.
+                assert isinstance(client, AsyncAnthropic)
+                kwargs["timeout"] = self.settings.timeout or 600.0
+                response = await client.beta.messages.create(**kwargs)
+                for ending in self._finished_turn(response, request, body, timer):
+                    yield ending
+                return
             manager = client.beta.messages.stream(**kwargs) if body.beta else client.messages.stream(**kwargs)
             async with manager as events:
                 async for event in events:
@@ -338,7 +352,12 @@ class ClaudeProvider:
             record_context_management=self.settings.context_management is not None,
         )
         stamp_finished_turn(message, self.identity, timer)
-        record_native_checkpoint_on(message, request.native_compaction, checkpoint_prefix=body.checkpoint_prefix)
+        record_native_checkpoint_on(
+            message,
+            request.native_compaction,
+            checkpoint_prefix=body.checkpoint_prefix,
+            on_demand=request.compact_on_demand,
+        )
         raw_stop_reason = response.stop_reason
         stop_reason = stop_reason_of(raw_stop_reason)
         if stop_reason == "output_limit":
@@ -397,7 +416,11 @@ class ClaudeProvider:
         if settings.context_management is not None:
             params["context_management"] = dict(settings.context_management)
         replay = request.native_compaction
-        if replay is not None and replay.threshold is not None:
+        if (
+            replay is not None
+            and replay.threshold is not None
+            and not self.capabilities.native_compaction_client_triggered
+        ):
             params["context_management"] = compaction_context_management(replay.threshold)
         # The raw request overrides merge last, as the SDK merges a raw body.
         params.update(_raw_request_params(settings, omit_thinking_setting=overrides.omit_thinking_setting))
@@ -475,7 +498,11 @@ class ClaudeProvider:
         ]
         if output_format is not None or (strict_tools and self.route == "anthropic"):
             betas.append(_STRUCTURED_OUTPUTS_BETA)
-        if request.native_compaction is not None or compaction_edit:
+        if request.compact_on_demand or (
+            request.native_compaction is not None and self.capabilities.native_compaction_client_triggered
+        ):
+            betas.append(ON_DEMAND_COMPACTION_BETA)
+        elif request.native_compaction is not None or compaction_edit:
             betas.append(COMPACTION_BETA)
         # The API rejects a binding without its beta, so an authored one gets it on every route.
         if _sends_thinking_binding(params):
@@ -523,6 +550,9 @@ class ClaudeProvider:
     def _request_body(self, request: ModelRequest) -> _RequestBody:
         """Build the wire body of one request, without its client."""
         settings, overrides = self.settings, request.overrides
+        if request.compact_on_demand and not self.capabilities.native_compaction_on_demand:
+            msg = "This Claude route does not support on-demand compaction."
+            raise ValueError(msg)
         replay = request.native_compaction
         route = replay.route if replay is not None else None
         manual_thinking = (settings.effective_thinking() or {}).get("type") == "enabled"
@@ -539,7 +569,7 @@ class ClaudeProvider:
         strict_tools = strict_allowed and any(tool.strict for tool in request.tools)
         params = self._request_params(request, output_format, strict_tools=strict_tools)
         authors_thinking = settings.authors_thinking() and not overrides.omit_thinking_setting
-        trailing_user = not supports_prefill(self.identity.id) or authors_thinking
+        trailing_user = not request.compact_on_demand and (not supports_prefill(self.identity.id) or authors_thinking)
         earlier_thinking = self._replays_earlier_thinking(params)
         conversation = format_claude_messages(
             projected,
@@ -562,6 +592,8 @@ class ClaudeProvider:
         )
         if output_tool:
             body = {**body, "tool_choice": {"type": "tool", "name": STRUCTURED_OUTPUT_TOOL}}
+        if request.compact_on_demand:
+            body = _with_on_demand_compaction(body)
         return _RequestBody(
             kwargs=body,
             messages=projected,
@@ -914,6 +946,23 @@ def _structured_output(route: ClaudeRouteKind, model_id: str, settings: ClaudeSe
     return "forced_tool" if supports_forced_tool_use(model_id, manual_thinking=manual_thinking) else "json_mode"
 
 
+def _with_on_demand_compaction(body: dict[str, Any]) -> dict[str, Any]:
+    """Drop reply-shaping parameters, including raw overrides, without rebuilding the cache ladder."""
+    extra = dict(body["extra_body"]) if body.get("extra_body") else {}
+    for params in (body, extra):
+        for key in ("context_management", "stop_sequences", "stream"):
+            params.pop(key, None)
+        output = params.pop("output_config", None) or {}
+        if shaping := {key: value for key, value in output.items() if key != "format"}:
+            params["output_config"] = shaping
+        if (params.get("tool_choice") or {}).get("type") in {"any", "tool"}:
+            params.pop("tool_choice")
+    if "extra_body" in body:
+        extra.pop("compaction", None)
+        body["extra_body"] = extra
+    return {**body, "compaction": on_demand_compaction()}
+
+
 def _claude_capabilities(
     route: ClaudeRouteKind,
     model_config: ModelConfig,
@@ -922,16 +971,25 @@ def _claude_capabilities(
 ) -> Capabilities:
     """Return what one Claude route offers for this model."""
     model_id = model_config.id
+    sent_model = _sent_model_id(model_id, settings)
+    on_demand = on_demand_native_compaction_supported(
+        route=route,
+        model_id=sent_model,
+        settings=settings,
+        endpoint=endpoint,
+    )
     return Capabilities(
         structured_output=_structured_output(route, model_id, settings),
         omitted_media=frozenset({"audio", "video"}),
         native_tool_search=native_tool_search_supported(route, model_id),
         native_compaction=native_compaction_supported(
             route=route,
-            model_id=_sent_model_id(model_id, settings),
+            model_id=sent_model,
             settings=settings,
             endpoint=endpoint,
         ),
+        native_compaction_on_demand=on_demand,
+        native_compaction_client_triggered=on_demand,
         # Only a model that keeps API version 2023-06-01 sends sampling controls (``_SAMPLING_CONTROL_NAMES``).
         provider_default_sampling=not _keeps_legacy_api_version(route, model_id, settings),
         prompt_cache=configured_prompt_cache_policy(model_config),

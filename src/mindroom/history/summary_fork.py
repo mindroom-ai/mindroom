@@ -47,6 +47,7 @@ class SummaryFork:
     context_window: int
     reserve_tokens: int
     mid_turn: bool
+    native_basis: str | None = None
 
     @property
     def input_limit_tokens(self) -> int:
@@ -121,6 +122,7 @@ def build_scope_fork(
     summary: ScopeSummary | None,
     runs: Sequence[AnyRunRecord],
     pruned_tool_outputs: Mapping[str, int] | None = None,
+    native_basis: str | None = None,
 ) -> SummaryFork:
     """Build a turn-less whole-history fork candidate covering ``summary`` and ``runs``."""
     history = scope_history_messages(
@@ -138,6 +140,7 @@ def build_scope_fork(
         context_window=context_window,
         reserve_tokens=reserve_tokens,
         mid_turn=False,
+        native_basis=native_basis,
     )
 
 
@@ -205,13 +208,17 @@ def build_fork_compaction_prompt(summary_prompt: str, *, mid_turn: bool) -> str:
     )
 
 
-def _static_skip_reason(fork: SummaryFork, summary_model_identity: ModelIdentity) -> str | None:
+def _static_skip_reason(fork: SummaryFork, summary_model_identity: ModelIdentity, *, fork_only: bool) -> str | None:
     model = fork.sizer.model
     base = fork.request
+    replay = base.native_compaction
+    managed_idle = (
+        fork_only and not fork.mid_turn and fork.native_basis and replay is not None and replay.threshold is not None
+    )
     checks = (
         (model.identity != summary_model_identity, "different_model"),
         (model.capabilities.prompt_cache is None, "prompt_cache_disabled"),
-        (base.native_compaction is not None, "native_compaction_active"),
+        (replay is not None and not managed_idle, "native_compaction_active"),
         (base.output_schema is not None, "output_schema_set"),
         (base.tool_choice is not None, "tool_choice_set"),
     )
@@ -228,7 +235,7 @@ def prepare_fork_request(
     clock: Callable[[], float] = time.time,
 ) -> tuple[ModelRequest | None, str | None]:
     """Return ``(fork_request, None)`` when ``fork`` is eligible to reuse a warm cache, else ``(None, skip_reason)``."""
-    if (reason := _static_skip_reason(fork, summary_model_identity)) is not None:
+    if (reason := _static_skip_reason(fork, summary_model_identity, fork_only=fork_only)) is not None:
         return None, reason
 
     base = fork.request
@@ -236,21 +243,9 @@ def prepare_fork_request(
         role="user",
         content=render_transient_context([build_fork_compaction_prompt(summary_prompt, mid_turn=fork.mid_turn)]),
     )
-    hold_pin = (
-        (list(base.prompt_hold_pin) if base.prompt_hold_pin is not None else [])
-        if base.prompt_hold is not None
-        else None
-    )
-    fork_request = replace(
-        base,
-        messages=(*base.messages, prompt_message),
-        overrides=replace(
-            base.overrides,
-            transient_retries="caller",
-            warm_cache_only=base.overrides.warm_cache_only or fork_only,
-        ),
-        prompt_hold_pin=hold_pin,
-        retry_budget=None,
+    fork_request = compaction_fork_request(
+        replace(base, messages=(*base.messages, prompt_message)),
+        warm_only=fork_only,
     )
 
     size = fork.sizer.size(fork_request, now=clock() if now is None else now)
@@ -258,10 +253,30 @@ def prepare_fork_request(
         return None, _cache_skip_reason(fork, size.cache.reason)
     if fork.context_window <= 0 or size.tokens > fork.input_limit_tokens:
         return None, "exceeds_context_window"
-    return _pin_warm_dispatch(fork, fork_request, clock) if fork_only else (fork_request, None)
+    if (native := base.native_compaction) is not None:
+        # The directive and a conservative sizing cushion must both fit before the server-side trigger.
+        assert native.threshold is not None
+        if size.tokens + 4_096 >= native.threshold:
+            return None, "near_native_trigger"
+    return pin_warm_dispatch(fork, fork_request, clock) if fork_only else (fork_request, None)
 
 
-def _pin_warm_dispatch(
+def compaction_fork_request(base: ModelRequest, *, warm_only: bool) -> ModelRequest:
+    """Keep the frame's replay and cache routing, with no retries or writes to the prompt hold."""
+    hold_pin = list(base.prompt_hold_pin or ()) if base.prompt_hold is not None else None
+    return replace(
+        base,
+        overrides=replace(
+            base.overrides,
+            transient_retries="caller",
+            warm_cache_only=base.overrides.warm_cache_only or warm_only,
+        ),
+        prompt_hold_pin=hold_pin,
+        retry_budget=None,
+    )
+
+
+def pin_warm_dispatch(
     fork: SummaryFork,
     request: ModelRequest,
     clock: Callable[[], float],
@@ -281,8 +296,13 @@ def _pin_warm_dispatch(
     assert activity is not None
     earliest, latest = activity
     expires = earliest + policy.warm_ttl_seconds
+    dispatched = False
 
     async def on_send(body: Mapping[str, object]) -> None:
+        nonlocal dispatched
+        if dispatched:
+            reason = "warm_fork_already_dispatched"
+            raise WarmCacheUnavailableError(reason)
         if not latest <= clock() < expires:
             reason = "cache_cold"
             raise WarmCacheUnavailableError(reason)
@@ -297,6 +317,7 @@ def _pin_warm_dispatch(
             reason = "model_not_pinned"
             raise WarmCacheUnavailableError(reason)
         await request.on_send(body)
+        dispatched = True
 
     return replace(request, on_send=on_send), None
 
@@ -327,9 +348,11 @@ __all__ = [
     "build_fork_compaction_prompt",
     "build_scope_fork",
     "clear_fork_frames",
+    "compaction_fork_request",
     "has_fork_frame",
     "holds_fold_basis",
     "lookup_fork_frame",
+    "pin_warm_dispatch",
     "prepare_fork_request",
     "remember_fork_frame",
     "warm_frame_key",

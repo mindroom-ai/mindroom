@@ -1,6 +1,6 @@
 """Non-destructive provider checkpoint selection shared by replay and history budgeting.
 
-The checkpoint lives on the assistant message which produced it. Canonical messages
+A checkpoint lives on the assistant message which produced it or which it consumed. Canonical messages
 remain available for another model and for the portable text compactor.
 """
 
@@ -24,9 +24,22 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
-def native_compaction_route(*, provider: str, model_id: str, endpoint: str, history_generation: str) -> str:
-    """Return the replay route one model, endpoint, and history generation share."""
-    return hashlib.sha256(json.dumps([provider, model_id, endpoint, history_generation]).encode()).hexdigest()
+AFTER_CHECKPOINT_KEY = "mindroom_native_after_checkpoint"
+
+
+def native_compaction_route(
+    *,
+    provider: str,
+    model_id: str,
+    endpoint: str,
+    history_generation: str,
+    protocol: str | None = None,
+) -> str:
+    """Return the replay route one model, endpoint, history generation, and protocol share."""
+    parts = [provider, model_id, endpoint, history_generation]
+    if protocol is not None:
+        parts.append(protocol)
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
 
 def native_checkpoint_state(
@@ -34,6 +47,7 @@ def native_checkpoint_state(
     settings: NativeCompactionReplay | None,
     *,
     checkpoint_prefix: bool = False,
+    on_demand: bool = False,
 ) -> dict[str, Any] | None:
     """Return the native-compaction metadata a completed response stores: its settings and latest checkpoint.
 
@@ -47,10 +61,10 @@ def native_checkpoint_state(
     state: dict[str, Any] = {"route": settings.route, "threshold": settings.threshold}
     if settings.basis is not None:
         state["basis"] = settings.basis
-    last = next(
-        (index for index in range(len(items) - 1, -1, -1) if _is_checkpoint(items[index])),
-        None,
-    )
+    if on_demand:
+        blocks = [item for item in items if item.get("type") == "compaction"]
+        items = blocks if on_demand_checkpoint_item(blocks) is not None else []
+    last = next((index for index in range(len(items) - 1, -1, -1) if _is_checkpoint(items[index])), None)
     state["checkpoint_prefix"] = checkpoint_prefix or last is not None
     if last is not None:
         state["items"] = list(items[last:])
@@ -96,20 +110,48 @@ def _is_checkpoint(item: dict[str, Any]) -> bool:
     # Claude's explicit null summary is a no-op, even when other fields exist.
     if "content" in item:
         return isinstance(item["content"], str) and bool(item["content"].strip())
-    return isinstance(item.get("encrypted_content"), str) and bool(item["encrypted_content"])
+    return isinstance(ciphertext := item.get("encrypted_content"), str) and bool(ciphertext.strip())
 
 
-def checkpoint_items(message: Message, route: str | None) -> list[dict[str, Any]]:
-    """Read compatible, structurally valid checkpoint data from persisted input."""
-    if route is None or message.role != "assistant":
-        return []
-    checkpoint = message.meta.native_compaction
-    if not isinstance(checkpoint, dict) or checkpoint.get("route") != route:
+def on_demand_checkpoint_item(items: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
+    """Accept exactly one compaction item: signed Claude text or opaque Responses state."""
+    if len(items) != 1 or not _is_checkpoint(item := items[0]):
+        return None
+    if "content" in item and not (isinstance(signature := item.get("signature"), str) and signature.strip()):
+        return None
+    return item
+
+
+def _after_state(message: Message) -> object:
+    return (message.provider_data or {}).get(AFTER_CHECKPOINT_KEY)
+
+
+def _checkpoint_items(message: Message, route: str | None, checkpoint: object) -> list[dict[str, Any]]:
+    if (
+        route is None
+        or message.role != "assistant"
+        or not isinstance(checkpoint, dict)
+        or checkpoint.get("route") != route
+    ):
         return []
     items = checkpoint.get("items")
     if not isinstance(items, list) or not items or not all(isinstance(item, dict) for item in items):
         return []
     return items if _is_checkpoint(items[0]) else []
+
+
+def after_checkpoint_items(message: Message, route: str | None) -> list[dict[str, Any]]:
+    """Read the post-answer checkpoint on its own replay route."""
+    state = _after_state(message)
+    if not isinstance(state, dict) or not isinstance(basis := state.get("basis"), str) or not basis:
+        return []
+    items = _checkpoint_items(message, route, state)
+    return items if on_demand_checkpoint_item(items) is not None else []
+
+
+def checkpoint_items(message: Message, route: str | None) -> list[dict[str, Any]]:
+    """Prefer the checkpoint that consumed this answer over the one that produced it."""
+    return after_checkpoint_items(message, route) or _checkpoint_items(message, route, message.meta.native_compaction)
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,7 +169,7 @@ def extract_native_checkpoint(message: Message) -> NativeCheckpoint | None:
     state = message.meta.native_compaction
     if not isinstance(state, dict) or not isinstance(route := state.get("route"), str) or not route:
         return None
-    items = checkpoint_items(message, route)
+    items = _checkpoint_items(message, route, state)
     if not items:
         return None
     content = items[0].get("content")
@@ -138,6 +180,9 @@ def extract_native_checkpoint(message: Message) -> NativeCheckpoint | None:
 
 def native_checkpoint_id(message: Message) -> str | None:
     """Return the message's id when the provider compacted on it, whatever its route, else None."""
+    state = _after_state(message)
+    if message.id and isinstance(state, dict) and after_checkpoint_items(message, state.get("route")):
+        return f"{message.id}:after"
     checkpoint = extract_native_checkpoint(message)
     return checkpoint.message_id if checkpoint is not None else None
 
@@ -147,40 +192,56 @@ def replay_basis(summary: str | None, runs: Sequence[AnyRunRecord]) -> str:
     return hashlib.sha256(json.dumps([summary, [run.run_id for run in runs]]).encode()).hexdigest()
 
 
-def request_replay_basis(summary: str | None, runs: Sequence[AnyRunRecord], route: str) -> str:
-    """Return the basis a native request on ``route`` records; empty when its replay leaves out some of ``runs``.
+def _checkpoint_states(message: Message, route: str | None = None) -> Iterator[tuple[bool, dict[str, Any]]]:
+    for after, state in ((True, _after_state(message)), (False, message.meta.native_compaction)):
+        if isinstance(state, dict):
+            match_route = state.get("route") if route is None else route
+            valid = (
+                after_checkpoint_items(message, match_route)
+                if after
+                else _checkpoint_items(message, match_route, state)
+            )
+            if valid:
+                yield after, state
 
-    The request replays from the latest checkpoint on its route, which covers only what its own request replayed:
-    a run that checkpointed before waiting for approval sorts after the turns it waited for. A checkpoint whose
-    history is unknown, such as one recorded before bases existed, counts as covering, as native replay assumes.
+
+def request_replay_basis(
+    summary: str | None,
+    runs: Sequence[AnyRunRecord],
+    route: str,
+    *,
+    require_known_basis: bool = False,
+) -> str:
+    """Return the replay basis, or empty if a checkpoint cannot cover the requested history.
+
+    Normal replay accepts a legacy checkpoint with a missing basis. A whole-scope compaction requires proof,
+    including for older checkpoints on the route that the newest checkpoint could have built on.
     """
     for index in range(len(runs) - 1, -1, -1):
         for message in reversed(runs[index].messages):
-            if checkpoint_items(message, route):
-                assert isinstance(message.meta.native_compaction, dict)
-                recorded = message.meta.native_compaction.get("basis")
-                covering = recorded is None or recorded == replay_basis(summary, runs[:index])
-                return replay_basis(summary, runs) if covering else ""
+            for after, checkpoint in _checkpoint_states(message, route):
+                recorded = checkpoint.get("basis")
+                if recorded != replay_basis(summary, runs[: index + after]) and (
+                    require_known_basis or recorded is not None
+                ):
+                    return ""
+                if not require_known_basis:
+                    return replay_basis(summary, runs)
     return replay_basis(summary, runs)
 
 
-def _readable_checkpoint_summary(message: Message) -> tuple[str, str] | None:
-    """Return ``(basis, summary_text)`` when ``message`` carries a readable checkpoint with a recorded basis."""
-    state = message.meta.native_compaction
-    if not isinstance(state, dict) or not isinstance(basis := state.get("basis"), str):
-        return None
-    items = checkpoint_items(message, state.get("route"))
-    content = items[0].get("content") if items else None
-    return (basis, content) if isinstance(content, str) else None
-
-
-def iter_readable_checkpoints(runs: Sequence[AnyRunRecord]) -> Iterator[tuple[int, int, str, str]]:
-    """Yield ``(run_index, message_position, recorded_basis, summary_text)`` newest-first for readable checkpoints."""
+def iter_readable_checkpoints(runs: Sequence[AnyRunRecord]) -> Iterator[tuple[int, int, bool, str, str]]:
+    """Yield (run, position, after_answer, basis, summary) newest-first for readable checkpoints."""
     for index in range(len(runs) - 1, -1, -1):
         messages = runs[index].messages
         for position in range(len(messages) - 1, -1, -1):
-            if (checkpoint := _readable_checkpoint_summary(messages[position])) is not None:
-                yield index, position, checkpoint[0], checkpoint[1]
+            for after, checkpoint in _checkpoint_states(messages[position]):
+                item = checkpoint["items"][0]
+                if isinstance(basis := checkpoint.get("basis"), str) and isinstance(
+                    content := item.get("content"),
+                    str,
+                ):
+                    yield index, position, after, basis, content
 
 
 def checkpoint_tail(messages: Sequence[Message], checkpoint: int) -> list[Message]:

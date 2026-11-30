@@ -13,13 +13,15 @@ from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.failure_text import failure_text
 from mindroom.history.compaction import (
     ConversationChangedError,
+    compact_native_scope,
     compact_scope_history,
     scope_usage_recorder,
 )
 from mindroom.history.native import (
     configure_native_history,
-    latest_answer_used_native_compaction,
+    latest_native_settings,
     native_history_route,
+    warm_native_basis,
     with_native_history,
 )
 from mindroom.history.policy import (
@@ -45,6 +47,7 @@ from mindroom.history.storage import (
 from mindroom.history.summarizer import load_summarizer
 from mindroom.history.summary_call import is_summary_timeout
 from mindroom.history.summary_fork import (
+    SummaryFork,
     build_scope_fork,
     lookup_fork_frame,
     remember_fork_frame,
@@ -87,7 +90,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.history.request_size import RequestFrame, RequestSizer
     from mindroom.history.session_context import ScopeSessionContext
-    from mindroom.history.summary_fork import SummaryFork
     from mindroom.history.types import CompactionLifecycle, CompactionOutcome, NativeHistory
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelIdentity, ModelProvider, ModelRequest
@@ -127,7 +129,10 @@ async def _build_scope_fork(
 ) -> SummaryFork | None:
     if not runs or plan.compaction_context_window is None:
         return None
-    if template.native_compaction is not None or latest_answer_used_native_compaction(runs):
+    native_basis = None
+    if fork_only and (native := template.native_compaction) is not None:
+        native_basis = warm_native_basis(sizer.model, native, session, runs)
+    if native_basis is None and (template.native_compaction is not None or latest_native_settings(runs) is not None):
         logger.info(
             "Compaction fork skipped",
             session_id=session.session_id,
@@ -149,6 +154,7 @@ async def _build_scope_fork(
         summary=session.summary,
         runs=runs,
         pruned_tool_outputs=read_scope_state(session).pruned_tool_output_map(),
+        native_basis=native_basis,
     )
 
 
@@ -343,8 +349,9 @@ async def _size_scope_replay(
         plan=execution_plan,
         force_compact_before_next_run=state.force_compact_before_next_run,
         summary_request_tokens=static_tokens + summary_tokens,
-        # Only an active native route compacts between the trigger and the limit; without one, text compaction must.
-        allow_native_compaction=native_route is not None,
+        # Client-triggered routes must compact explicitly before the reply, never on the server during it.
+        allow_native_compaction=native_route is not None
+        and not sizer.model.capabilities.native_compaction_client_triggered,
     )
     request_size, compaction_decision = await _sized_without_held_updates(
         sizer,
@@ -382,6 +389,39 @@ async def _size_scope_replay(
             )
             return _SizedScopeReplay(trial_request, trial_native, sized, compaction_decision)
     return _SizedScopeReplay(probe_request, native_history, request_size, compaction_decision)
+
+
+async def _compact_native_before_reply(
+    context: ScopeSessionContext,
+    sizer: RequestSizer,
+    frame: RequestFrame,
+    plan: ResolvedHistoryExecutionPlan,
+    runs: Sequence[AnyRunRecord],
+    sized: _SizedScopeReplay,
+) -> bool:
+    """Compact the durable prefix on a client-triggered route; report whether the reply must re-size it."""
+    trigger = plan.trigger_tokens
+    if (
+        not sizer.model.capabilities.native_compaction_client_triggered
+        or sized.request.native_compaction is None
+        or trigger is None
+        or sized.size.tokens <= trigger
+    ):
+        return False
+    prefix = replace(sized.request, messages=sized.request.messages[: -len(frame.turn.in_request_order())])
+    fork = SummaryFork(sizer, prefix, plan.replay_window_tokens or 0, plan.reserve_tokens, mid_turn=False)
+    try:
+        outcome = await compact_native_scope(
+            context,
+            plan,
+            fork,
+            runs,
+            before_tokens=sized.size.tokens,
+            threshold_tokens=trigger,
+        )
+    except ConversationChangedError:
+        return True  # The durable log was reloaded; the previous size and basis no longer apply.
+    return outcome is not None
 
 
 @timed("system_prompt_assembly.history_prepare.scope_history")
@@ -439,21 +479,27 @@ async def prepare_scope_history(
         partial(_prepare_scope_state_for_run, session=session, execution_plan=execution_plan),
     )
     visible_runs = scope_visible_runs(session)
+    configure_native = partial(
+        configure_native,
+        allowed=allow_native_compaction and not state.force_compact_before_next_run,
+    )
     native_history = configure_native(session=session, runs=visible_runs)
-    if state.force_compact_before_next_run and native_history is not None:
-        native_history = native_history.without_native_compaction()
-    sized = await _size_scope_replay(
+    size_replay = partial(
+        _size_scope_replay,
         sizer,
         frame,
         scope_context=scope_context,
         state=state,
-        visible_runs=visible_runs,
         resolved_inputs=resolved_inputs,
-        native_history=native_history,
         static_tokens=static_tokens,
         allow_tool_output_pruning=allow_tool_output_pruning,
         pruned_tool_output_version=pruned_tool_output_version,
     )
+    sized = await size_replay(visible_runs=visible_runs, native_history=native_history)
+    if await _compact_native_before_reply(scope_context, sizer, frame, execution_plan, visible_runs, sized):
+        visible_runs = scope_visible_runs(session)
+        native_history = configure_native(session=session, runs=visible_runs)
+        sized = await size_replay(visible_runs=visible_runs, native_history=native_history)
     native_history, request_size, compaction_decision = sized.native_history, sized.size, sized.decision
     compaction_reply_outcome: CompactionReplyOutcome = "none"
     _remember_scope_frame(scope_context, frame, native_history)

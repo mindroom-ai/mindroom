@@ -28,6 +28,15 @@ def recorded_output(message: Message) -> list[dict[str, Any]] | None:
     return items if isinstance(items, list) else None
 
 
+def replay_safe_compaction(item: dict[str, Any]) -> dict[str, Any]:
+    """Keep only the compaction fields the input API accepts, including for previously stored output."""
+    return (
+        {key: item[key] for key in ("type", "id", "encrypted_content") if key in item}
+        if item.get("type") == "compaction"
+        else item
+    )
+
+
 def assistant_replay_items(
     message: Message,
     native_route: str | None,
@@ -42,7 +51,7 @@ def assistant_replay_items(
     """
     encrypted = encrypted and message.meta.fallback_model is None
     if encrypted and (checkpoint := checkpoint_items(message, native_route)):
-        return checkpoint
+        return [replay_safe_compaction(item) for item in checkpoint]
     calls = _function_call_items(message)
     output = recorded_output(message)
     if output is None:
