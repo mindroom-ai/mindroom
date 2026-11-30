@@ -13637,7 +13637,7 @@ Call `browser_read(action="help")` or `browser_read(action="actions")` to list t
 `batch` runs up to 10 pre-validated steps (`click`, `fill`, `type`, `press`, `select`, `wait`, `hover`) in one tool call and stops on the first error with partial progress and a fresh snapshot.
 Pass `observation="snapshot"` on `act` or `navigate` (or inside `request` for `act`) to settle the page and receive `snapshot`, `refCount`, `url`, and `title` in the same tool response.
 When a ref-based `act` fails because a ref is stale, missing, or detached, MindRoom refreshes the page snapshot and attaches the current refs directly to the error so the agent can recover on the next call.
-Form interactions automatically handle controlled inputs, `contenteditable` editors, visually hidden checkboxes and radios via their associated `<label>`, open `<select>` menus, and non-blocking pointer overlays.
+Form interactions automatically handle controlled inputs, `contenteditable` editors, visually hidden checkboxes and radios, and open `<select>` menus.
 A host-target call that has not finished after 120 seconds fails with an error and the reply continues, but work it already sent to the page, such as a running script or a pending upload, may keep going.
 After such a failure, check the tab with `tabs()`: close it with `close()` if it is marked unresponsive, and otherwise take a new `snapshot()` before acting on it again.
 In desktop extension mode without stable targeting, only `browser_read` actions and `start`, `stop`, and `open` are supported, and `targetId` and host-only options such as `profile`, snapshot format hints, `inputRef`, and `timeoutMs` are rejected.

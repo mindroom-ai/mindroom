@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, cast
 
+from mindroom.browser.browser_settle import browser_settle_scope
 from mindroom.browser.page_act_schema import (
     BrowserRefError,
     best_effort_snapshot,
@@ -22,13 +23,11 @@ from mindroom.browser.page_snapshot import (
     is_playwright_error,
     resolve_selector,
 )
-from mindroom.desktop.browser_settle import browser_settle_scope
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
 _SETTLING_ACT_KINDS = frozenset({"click", "fill", "type", "press", "select", "drag", "hover"})
-_SNAPSHOT_REF_ATTACH_TIMEOUT_MS = 2_500
 
 
 async def evaluate_script(tab: BrowserTabState, fn: str, selector: str | None) -> Any:  # noqa: ANN401 - JS value
@@ -43,17 +42,6 @@ async def evaluate_script(tab: BrowserTabState, fn: str, selector: str | None) -
             )
             raise ValueError(msg) from exc
         raise
-
-
-def _attach_timeout(tab: BrowserTabState, raw_ref: str | None) -> int | None:
-    return _SNAPSHOT_REF_ATTACH_TIMEOUT_MS if raw_ref is not None and raw_ref in tab.refs else None
-
-
-async def _wait_ref_attached(tab: BrowserTabState, raw_ref: str | None, selector: str) -> None:
-    locator = tab.page.locator(selector).first
-    wait_for = getattr(locator, "wait_for", None)
-    if callable(wait_for) and (timeout := _attach_timeout(tab, raw_ref)) is not None:
-        await wait_for(state="attached", timeout=timeout)
 
 
 async def _execute_single_act(
@@ -93,25 +81,14 @@ async def _dispatch_single_act(  # noqa: C901, PLR0911, PLR0912, PLR0915
             click_kwargs["button"] = button
         if isinstance(modifiers := request.get("modifiers"), list):
             click_kwargs["modifiers"] = [str(m) for m in modifiers]
-        await resilient_click(
-            tab.page,
-            selector,
-            click_kwargs=click_kwargs,
-            attach_timeout_ms=_attach_timeout(tab, raw_ref),
-        )
+        await resilient_click(tab.page, selector, click_kwargs=click_kwargs)
         return {}
     if kind == "type":
         raw_ref = clean_str(request.get("ref"))
         selector = resolve_selector(tab, raw_ref)
         assert selector is not None
         text = str(request.get("text", ""))
-        await resilient_fill(
-            tab.page,
-            selector,
-            text,
-            slowly=request.get("slowly") is True,
-            attach_timeout_ms=_attach_timeout(tab, raw_ref),
-        )
+        await resilient_fill(tab.page, selector, text, slowly=request.get("slowly") is True)
         if request.get("submit") is True:
             await tab.page.locator(selector).first.press("Enter")
         return {"text": text}
@@ -124,7 +101,6 @@ async def _dispatch_single_act(  # noqa: C901, PLR0911, PLR0912, PLR0915
         raw_ref = clean_str(request.get("ref"))
         selector = resolve_selector(tab, raw_ref)
         assert selector is not None
-        await _wait_ref_attached(tab, raw_ref, selector)
         await tab.page.locator(selector).first.hover()
         return {}
     if kind == "drag":
@@ -132,8 +108,6 @@ async def _dispatch_single_act(  # noqa: C901, PLR0911, PLR0912, PLR0915
         start_sel, end_sel = resolve_selector(tab, start_ref), resolve_selector(tab, end_ref)
         assert start_sel is not None
         assert end_sel is not None
-        await _wait_ref_attached(tab, start_ref, start_sel)
-        await _wait_ref_attached(tab, end_ref, end_sel)
         await tab.page.drag_and_drop(start_sel, end_sel)
         return {}
     if kind == "select":
@@ -142,12 +116,7 @@ async def _dispatch_single_act(  # noqa: C901, PLR0911, PLR0912, PLR0915
         values = request.get("values")
         assert selector is not None
         assert isinstance(values, list)
-        await resilient_select(
-            tab.page,
-            selector,
-            [str(v) for v in values],
-            attach_timeout_ms=_attach_timeout(tab, raw_ref),
-        )
+        await resilient_select(tab.page, selector, [str(v) for v in values])
         return {"values": values}
     if kind == "fill":
         fields = request.get("fields")
@@ -161,7 +130,7 @@ async def _dispatch_single_act(  # noqa: C901, PLR0911, PLR0912, PLR0915
             if selector is None:
                 continue
             value = str(item.get("value", ""))
-            await resilient_fill(tab.page, selector, value, attach_timeout_ms=_attach_timeout(tab, raw_ref))
+            await resilient_fill(tab.page, selector, value)
             updated.append({"selector": selector, "value": value})
         return {"fields": updated}
     if kind == "resize":

@@ -6,6 +6,7 @@ import re
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Literal
 
+from mindroom.browser.browser_settle import normalize_settle_ms
 from mindroom.browser.page_snapshot import (
     BrowserTabState,
     capture_snapshot,
@@ -14,7 +15,6 @@ from mindroom.browser.page_snapshot import (
     resolve_selector,
     within_seconds,
 )
-from mindroom.desktop.browser_settle import normalize_settle_ms
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -37,16 +37,23 @@ BATCH_STEP_KINDS = ("click", "fill", "type", "press", "select", "wait", "hover")
 MAX_BATCH_STEPS = 10
 _SNAPSHOT_REF_RE = re.compile(r"^e[1-9]\d*$")
 _STALE_REF_SNAPSHOT_TIMEOUT_SECONDS = 3.0
-_STALE_REF_ERROR_MARKERS = (
+_DETACHED_REF_ERROR_MARKERS = (
     "not attached",
     "detached",
-    "waiting for locator",
-    "waiting for selector",
     "resolved to 0 elements",
     "no element matches selector",
     "no node found for selector",
     "failed to find element matching selector",
     "element is not attached",
+)
+_WAITING_FOR_TARGET_MARKERS = ("waiting for locator", "waiting for selector")
+_RESOLVED_ELEMENT_MARKERS = (
+    "locator resolved to",
+    "element is not enabled",
+    "element is not editable",
+    "element is not visible",
+    "element is outside of the viewport",
+    "intercepts pointer events",
 )
 
 
@@ -120,11 +127,15 @@ def resolve_act_options(
 
 
 def is_stale_ref_error(exc: BaseException) -> bool:
-    """Return whether ``exc`` is a Playwright stale, detached, or missing-element error."""
+    """Return whether ``exc`` is a Playwright detached or unresolved missing-element error."""
     if not is_playwright_error(exc):
         return False
     lower = str(exc).lower()
-    return any(marker in lower for marker in _STALE_REF_ERROR_MARKERS)
+    if any(marker in lower for marker in _DETACHED_REF_ERROR_MARKERS):
+        return True
+    return any(marker in lower for marker in _WAITING_FOR_TARGET_MARKERS) and not any(
+        marker in lower for marker in _RESOLVED_ELEMENT_MARKERS
+    )
 
 
 async def capture_observation_snapshot(

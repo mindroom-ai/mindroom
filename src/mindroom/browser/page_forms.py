@@ -10,60 +10,53 @@ if TYPE_CHECKING:
 
     from playwright.async_api import Page
 
-_INTERCEPT_MARKERS = ("intercepts pointer events", "not visible", "outside of the viewport")
-_DEFAULT_ACTION_TIMEOUT_MS = 3_000
+_HIDDEN_TOGGLE_PROBE_TIMEOUT_MS = 1_000
 
-_INSPECT_CLICK_JS = """(el) => {
+_IS_HIDDEN_TOGGLE_JS = """(el) => {
   const tag = el.tagName.toLowerCase();
   const type = (el.getAttribute("type") || "").toLowerCase();
+  if (tag !== "input" || (type !== "checkbox" && type !== "radio")) return false;
+  if (!el.isConnected || el.disabled || el.getAttribute("aria-disabled") === "true") return false;
   const style = window.getComputedStyle(el);
   const rect = el.getBoundingClientRect();
-  const disabled = Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true";
-  const srHidden = style.display === "none" || style.visibility === "hidden"
+  return style.display === "none" || style.visibility === "hidden"
     || Number.parseFloat(style.opacity) === 0 || rect.width <= 1 || rect.height <= 1
     || style.clip === "rect(0px, 0px, 0px, 0px)" || style.clipPath === "inset(50%)";
-  if (tag === "input" && (type === "checkbox" || type === "radio") && srHidden && !disabled) {
-    const label = (el.labels && el.labels[0])
-      || (el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`) : null)
-      || el.closest("label");
-    if (label) {
-      label.scrollIntoView({ block: "center", inline: "center" });
-      const lr = label.getBoundingClientRect();
-      if (lr.width > 0 && lr.height > 0) {
-        return {
-          mode: "label",
-          inputType: type,
-          x: lr.left + lr.width / 2,
-          y: lr.top + lr.height / 2,
-          checked: Boolean(el.checked),
-        };
-      }
-    }
-  }
-  return { mode: "native" };
 }"""
 
-_PROGRAMMATIC_CLICK_JS = """(el, isDouble) => {
+_ACTIVATE_HIDDEN_TOGGLE_JS = """(el) => {
+  const tag = el.tagName.toLowerCase();
+  const type = (el.getAttribute("type") || "").toLowerCase();
+  if (tag !== "input" || (type !== "checkbox" && type !== "radio")) return false;
   if (!el.isConnected || el.disabled || el.getAttribute("aria-disabled") === "true") return false;
-  el.scrollIntoView({ block: "center", inline: "center" });
-  const style = window.getComputedStyle(el);
-  const rect = el.getBoundingClientRect();
-  if (style.display === "none" || style.visibility === "hidden"
-    || Number.parseFloat(style.opacity) === 0 || rect.width <= 0 || rect.height <= 0) return false;
-  const topEl = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
-  if (topEl && topEl !== el && !el.contains(topEl)
-    && topEl.closest('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]')) return false;
+  const label = (el.labels && el.labels[0])
+    || (el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`) : null)
+    || el.closest("label");
+  if (label && !label.querySelector("a, button")) {
+    const wasChecked = Boolean(el.checked);
+    label.click();
+    if ((type === "checkbox" && Boolean(el.checked) === wasChecked) || (type === "radio" && !wasChecked && !el.checked)) {
+      el.click();
+    }
+    return true;
+  }
   el.click();
-  if (isDouble) el.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
   return true;
 }"""
 
 _INSPECT_FILL_JS = """(el) => ({
   contenteditable: Boolean(el.isContentEditable) || el.hasAttribute("contenteditable"),
   isInput: el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement,
+  readOnly: Boolean(el.readOnly),
+  disabled: Boolean(el.disabled),
+  maxLength: typeof el.maxLength === "number" ? el.maxLength : -1,
+  beforeValue: (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)
+    ? el.value
+    : (el.innerText ?? el.textContent ?? ""),
 })"""
 
-_CONTENTEDITABLE_JS = """(el, nextValue) => {
+_CONTENTEDITABLE_FALLBACK_JS = """(el, nextValue) => {
+  if (!el.isConnected || el.getAttribute("aria-disabled") === "true") return false;
   el.focus();
   const sel = window.getSelection();
   const range = document.createRange();
@@ -76,9 +69,7 @@ _CONTENTEDITABLE_JS = """(el, nextValue) => {
     inputType: "insertText", data: nextValue, bubbles: true, cancelable: true, composed: true,
   });
   if (el.dispatchEvent(beforeEv)) {
-    let ok = false;
-    try { ok = document.execCommand("insertText", false, nextValue); } catch {}
-    if (!ok || (el.textContent ?? "") !== nextValue) el.textContent = nextValue;
+    try { document.execCommand("insertText", false, nextValue); } catch {}
   }
   el.removeEventListener("input", onInput);
   if (!inputFired) {
@@ -86,21 +77,22 @@ _CONTENTEDITABLE_JS = """(el, nextValue) => {
       inputType: "insertText", data: nextValue, bubbles: true, composed: true,
     }));
   }
-  const current = el.textContent ?? "";
-  return { ok: current === nextValue, value: current };
+  return true;
 }"""
 
 _NATIVE_SETTER_JS = """(el, nextValue) => {
+  if (el.readOnly || el.disabled) return false;
   const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype
     : el instanceof HTMLInputElement ? HTMLInputElement.prototype : null;
-  if (!proto) return { ok: false };
+  if (!proto) return false;
   const desc = Object.getOwnPropertyDescriptor(proto, "value");
-  if (!desc || typeof desc.set !== "function") return { ok: false };
+  if (!desc || typeof desc.set !== "function") return false;
+  const capped = typeof el.maxLength === "number" && el.maxLength >= 0 ? nextValue.slice(0, el.maxLength) : nextValue;
   el.focus();
-  desc.set.call(el, nextValue);
+  desc.set.call(el, capped);
   el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
   el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
-  return { ok: el.value === nextValue, value: el.value };
+  return true;
 }"""
 
 _BLUR_OPEN_SELECT_JS = """() => {
@@ -117,63 +109,58 @@ async def resilient_click(
     selector: str,
     *,
     click_kwargs: Mapping[str, Any] | None = None,
-    attach_timeout_ms: int | None = None,
 ) -> None:
-    """Click ``selector`` with ``<label>`` fallback for hidden checkboxes/radios and overlay fallback."""
+    """Click ``selector``, falling back safely only for visually hidden enabled checkboxes/radios."""
     locator = page.locator(selector).first
     kwargs = dict(click_kwargs or {})
     if not callable(getattr(locator, "evaluate", None)):
         await locator.click(**kwargs)
         return
-    timeout = attach_timeout_ms if attach_timeout_ms is not None else _DEFAULT_ACTION_TIMEOUT_MS
-    info = await locator.evaluate(_INSPECT_CLICK_JS, timeout=timeout)
-    if isinstance(info, dict) and info.get("mode") == "label":
-        mouse_kwargs = {k: v for k, v in kwargs.items() if k in {"button", "click_count"}}
-        await page.mouse.click(float(info["x"]), float(info["y"]), **mouse_kwargs)
-        expects_change = info.get("inputType") == "checkbox" or not info.get("checked")
-        if expects_change and await locator.evaluate("el => Boolean(el.checked)") == info.get("checked"):
-            await locator.evaluate("el => { el.click(); }")
+    is_hidden_toggle = False
+    if callable(getattr(locator, "count", None)) and await locator.count() > 0:
+        with suppress(Exception):
+            is_hidden_toggle = bool(
+                await locator.evaluate(_IS_HIDDEN_TOGGLE_JS, timeout=_HIDDEN_TOGGLE_PROBE_TIMEOUT_MS),
+            )
+    if not is_hidden_toggle:
+        await locator.click(**kwargs)
         return
     try:
-        await locator.click(**kwargs, timeout=_DEFAULT_ACTION_TIMEOUT_MS)
-    except Exception as exc:
-        can_programmatic = kwargs.get("button", "left") == "left" and not kwargs.get("modifiers")
-        if not can_programmatic or not any(marker in str(exc).lower() for marker in _INTERCEPT_MARKERS):
-            raise
-        if await locator.evaluate(_PROGRAMMATIC_CLICK_JS, kwargs.get("click_count") == 2) is True:
+        await locator.click(**kwargs, timeout=_HIDDEN_TOGGLE_PROBE_TIMEOUT_MS)
+    except Exception:
+        if await locator.evaluate(_ACTIVATE_HIDDEN_TOGGLE_JS, timeout=_HIDDEN_TOGGLE_PROBE_TIMEOUT_MS) is True:
             return
         raise
 
 
-async def _fill_input_with_native_fallback(
+async def _fill_contenteditable(locator: Any, value: str, *, before_value: str) -> None:  # noqa: ANN401 - Playwright Locator
+    try:
+        await locator.fill(value)
+    except Exception as exc:
+        if "is not an <input>, <textarea> or [contenteditable]" not in str(exc):
+            raise
+        await locator.evaluate(_CONTENTEDITABLE_FALLBACK_JS, value)
+        return
+    after_value = await locator.evaluate("el => el.innerText ?? el.textContent ?? ''")
+    if after_value == before_value and before_value != value:
+        await locator.evaluate(_CONTENTEDITABLE_FALLBACK_JS, value)
+
+
+async def _fallback_controlled_input(
     locator: Any,  # noqa: ANN401 - Playwright Locator
-    selector: str,
     value: str,
     *,
-    slowly: bool,
-    is_input: bool,
+    probe: Mapping[str, Any],
 ) -> None:
-    fill_err: Exception | None = None
-    try:
-        if slowly:
-            await locator.type(value, delay=75, timeout=max(_DEFAULT_ACTION_TIMEOUT_MS, len(value) * 100 + 2_000))
-        else:
-            await locator.fill(value, timeout=_DEFAULT_ACTION_TIMEOUT_MS)
-    except Exception as exc:
-        if not is_input:
-            raise
-        fill_err = exc
-    if not is_input:
+    if not probe.get("isInput") or probe.get("readOnly") or probe.get("disabled"):
         return
-    if fill_err is None and await locator.evaluate("(el, expected) => el.value === expected", value) is True:
+    before_value = str(probe.get("beforeValue", ""))
+    max_len = probe.get("maxLength")
+    effective_value = value[:max_len] if isinstance(max_len, int) and max_len >= 0 else value
+    after_value = await locator.evaluate("el => el.value")
+    if after_value != before_value or before_value == effective_value:
         return
-    res = await locator.evaluate(_NATIVE_SETTER_JS, value)
-    if isinstance(res, dict) and res.get("ok") is True:
-        return
-    if fill_err is not None:
-        raise fill_err
-    msg = f"Controlled input {selector!r} did not retain filled value."
-    raise ValueError(msg)
+    await locator.evaluate(_NATIVE_SETTER_JS, effective_value)
 
 
 async def resilient_fill(
@@ -182,49 +169,40 @@ async def resilient_fill(
     value: str,
     *,
     slowly: bool = False,
-    attach_timeout_ms: int | None = None,
 ) -> None:
-    """Fill or type ``value`` into ``selector``, supporting ``contenteditable`` and controlled inputs."""
+    """Fill or type ``value`` into ``selector``, preserving formatting, line breaks, and immutability."""
     locator = page.locator(selector).first
+    if slowly:
+        await locator.type(value, delay=75)
+        return
     if not callable(getattr(locator, "evaluate", None)):
-        await (locator.type(value, delay=75) if slowly else locator.fill(value))
+        await locator.fill(value)
         return
-    timeout = attach_timeout_ms if attach_timeout_ms is not None else _DEFAULT_ACTION_TIMEOUT_MS
-    probe = await locator.evaluate(_INSPECT_FILL_JS, timeout=timeout)
-    if isinstance(probe, dict) and probe.get("contenteditable"):
-        res = await locator.evaluate(_CONTENTEDITABLE_JS, value)
-        if isinstance(res, dict) and not res.get("ok"):
-            msg = f"Failed to retain contenteditable text on {selector!r}."
-            raise ValueError(msg)
+    probe: dict[str, Any] | None = None
+    if callable(getattr(locator, "count", None)) and await locator.count() > 0:
+        with suppress(Exception):
+            raw_probe = await locator.evaluate(_INSPECT_FILL_JS, timeout=_HIDDEN_TOGGLE_PROBE_TIMEOUT_MS)
+            if isinstance(raw_probe, dict):
+                probe = raw_probe
+    if probe is not None and probe.get("contenteditable"):
+        await _fill_contenteditable(locator, value, before_value=str(probe.get("beforeValue", "")))
         return
-    await _fill_input_with_native_fallback(
-        locator,
-        selector,
-        value,
-        slowly=slowly,
-        is_input=isinstance(probe, dict) and bool(probe.get("isInput")),
-    )
+    await locator.fill(value)
+    if probe is not None:
+        await _fallback_controlled_input(locator, value, probe=probe)
 
 
 async def resilient_select(
     page: Page,
     selector: str,
     values: list[str],
-    *,
-    attach_timeout_ms: int | None = None,
 ) -> None:
     """Blur any ``:open`` ``<select>`` before selecting ``values`` on ``selector``."""
     locator = page.locator(selector).first
-    if not callable(getattr(locator, "evaluate", None)):
-        await page.select_option(selector, values)
-        return
-    with suppress(Exception):
-        await page.evaluate(_BLUR_OPEN_SELECT_JS)
-    await locator.wait_for(
-        state="attached",
-        timeout=attach_timeout_ms if attach_timeout_ms is not None else _DEFAULT_ACTION_TIMEOUT_MS,
-    )
-    await page.select_option(selector, values, timeout=_DEFAULT_ACTION_TIMEOUT_MS)
+    if callable(getattr(locator, "evaluate", None)):
+        with suppress(Exception):
+            await page.evaluate(_BLUR_OPEN_SELECT_JS)
+    await page.select_option(selector, values)
 
 
 __all__ = [

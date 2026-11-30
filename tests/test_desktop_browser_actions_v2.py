@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import os
 import shutil
 import time
@@ -14,17 +15,23 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from aiohttp import web
 from PIL import Image as PILImage
+from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import async_playwright
 
 from mindroom.browser import page_controller as pc
-from mindroom.desktop.browser_settle import (
+from mindroom.browser.browser_settle import (
     DEFAULT_SETTLE_MAX_WAIT_MS,
     MAX_SETTLE_MS,
+    browser_settle_scope,
     normalize_settle_ms,
     wait_for_browser_settle,
 )
+from mindroom.browser.page_act_schema import is_stale_ref_error
+from mindroom.constants import resolve_primary_runtime_paths
+from mindroom.custom_tools.browser import BrowserTools
 from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
 from mindroom.desktop.playwright_mcp import PlaywrightBrowserError
+from mindroom.tool_system.tool_function import ToolValue
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -91,6 +98,11 @@ def _ref_for_name(snapshot_text: str, name_fragment: str) -> str:
     raise AssertionError(msg)
 
 
+def _set_tab_timeout(provider: LocalPlaywrightDesktopBrowser, target_id: str, timeout_ms: int) -> None:
+    tab = provider.registry.tabs[target_id]
+    tab.page.set_default_timeout(timeout_ms)
+
+
 @pytest.mark.asyncio
 async def test_batch_form_with_observation_snapshot_and_partial_failure_recovery(tmp_path: Path) -> None:
     """act(kind='batch', observation='snapshot') finishes multi-step forms in 1 call and recovers on failure."""
@@ -123,6 +135,7 @@ async def test_batch_form_with_observation_snapshot_and_partial_failure_recovery
     async with _loopback_app({"/": html}) as base_url, _local_browser(tmp_path) as provider:
         opened = await provider.execute("open", {"targetUrl": f"{base_url}/"})
         target_id = str(opened.payload["targetId"])
+        _set_tab_timeout(provider, target_id, 1_500)
 
         # navigate with observation="snapshot" returns snapshot, refCount, url, title in 1 call.
         nav = await provider.execute(
@@ -184,7 +197,6 @@ async def test_batch_form_with_observation_snapshot_and_partial_failure_recovery
                     },
                 },
             )
-        # Verify step 0 never ran (button #vanish is still present in DOM).
         still_there = await provider.execute(
             "act",
             {
@@ -223,175 +235,264 @@ async def test_batch_form_with_observation_snapshot_and_partial_failure_recovery
 
 
 @pytest.mark.asyncio
-async def test_resilient_form_helpers_in_real_chromium(tmp_path: Path) -> None:
-    """Hidden sr-only checkboxes, contenteditable, controlled inputs, :open select, and overlays all work."""
-    html = """<!doctype html><html><head><title>Resilient Forms</title><style>
-      .sr-only {
-        position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
-        overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
-      }
-      .zero-radio { opacity: 0; width: 0; height: 0; position: absolute; }
-      #overlay-wrap { position: relative; display: inline-block; margin-top: 12px; }
-      #cover { position: absolute; inset: 0; background: rgba(0, 0, 0, 0.01); z-index: 10; }
-      dialog::backdrop { background: rgba(0, 0, 0, 0.3); }
-    </style></head><body>
-      <input id="agree" type="checkbox" class="sr-only" aria-label="Agree Terms" />
-      <label for="agree" style="display:inline-block;padding:8px 14px;border:1px solid #333;">Agree Terms</label>
-
-      <label style="display:inline-block;padding:8px 14px;border:1px solid #333;">
-        <input id="plan-pro" name="plan" type="radio" class="zero-radio" value="pro" />
-        Pro Plan
-      </label>
-
-      <div id="editor" contenteditable="true" role="textbox" aria-label="Rich Editor"
-           style="min-height:30px;border:1px solid #333;">Old text</div>
-
+async def test_resilient_fill_formatted_readonly_disabled_maxlength_and_controlled(tmp_path: Path) -> None:
+    """resilient_fill preserves formatted/maxlength inputs, rejects readonly/disabled, and handles controlled inputs."""
+    html = """<!doctype html><html><head><title>Fill Regressions</title></head><body>
+      <input id="phone" type="text" aria-label="Phone" />
+      <input id="coupon" type="text" aria-label="Coupon" />
+      <input id="readonly-in" type="text" readonly value="keep-ro" />
+      <input id="disabled-in" type="text" disabled value="keep-dis" />
+      <input id="maxlen-native" type="text" maxlength="5" />
+      <input id="maxlen-ctrl" type="text" maxlength="5" />
       <input id="controlled" type="text" aria-label="Controlled Field" />
-      <input id="readonly-ctrl" type="text" aria-label="Rejecting Field" />
-
-      <select id="color" aria-label="Favorite Color">
-        <option value="red">Red</option>
-        <option value="blue">Blue</option>
-        <option value="green">Green</option>
-      </select>
-
-      <div id="overlay-wrap">
-        <button id="covered-btn" type="button" style="padding:10px 20px;">Covered Button</button>
-        <div id="cover"></div>
-      </div>
-
-      <button id="behind-modal" type="button" style="padding:10px 20px;">Behind Modal</button>
-      <dialog id="blocking-modal" style="position:fixed;inset:0;width:100vw;height:100vh;">Modal Active</dialog>
-
+      <input id="slow-in" type="text" value="Hello " />
+      <div id="ed-multi" contenteditable="true" style="min-height:40px;border:1px solid #333;">Old</div>
+      <div id="ed-slow" contenteditable="true" style="min-height:40px;border:1px solid #333;">Prefix </div>
       <script>
-        window.__events = { beforeinput: 0, input: 0, ctrlInput: 0, ctrlChange: 0, coveredClicks: 0, modalBtnClicks: 0 };
+        window.__events = { ctrlInput: 0, ctrlChange: 0 };
 
-        const editor = document.getElementById("editor");
-        editor.addEventListener("beforeinput", (e) => {
-          if (e instanceof InputEvent) window.__events.beforeinput += 1;
-        });
-        editor.addEventListener("input", (e) => {
-          if (e instanceof InputEvent) window.__events.input += 1;
-        });
-
-        // Controlled input that ignores Playwright's trusted fill and commits via native prototype setter + input/change.
-        const ctrl = document.getElementById("controlled");
-        const nativeDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
-        let committed = "";
-        Object.defineProperty(ctrl, "value", {
-          configurable: true,
-          get() { return committed; },
-          set() { /* ignore direct instance writes */ },
-        });
-        ctrl.addEventListener("input", (ev) => {
-          if (ev.isTrusted) {
-            nativeDesc.set.call(ctrl, "");
-            committed = "";
-            return;
+        // Formatted phone mask: "5551234567" -> "(555) 123-4567"
+        const phone = document.getElementById("phone");
+        phone.addEventListener("input", () => {
+          const digits = phone.value.replace(/\\D/g, "").slice(0, 10);
+          if (digits.length === 10) {
+            phone.value = `(${digits.slice(0, 3)}) ${digits.slice(3, 6)}-${digits.slice(6)}`;
           }
-          window.__events.ctrlInput += 1;
-          committed = nativeDesc.get.call(ctrl);
-        });
-        ctrl.addEventListener("change", () => {
-          window.__events.ctrlChange += 1;
         });
 
-        // Rejecting controlled input that never retains a value (verifies retention check raises).
-        const rej = document.getElementById("readonly-ctrl");
-        Object.defineProperty(rej, "value", {
-          configurable: true,
-          get() { return "locked"; },
-          set() {},
-        });
+        // Uppercase coupon input
+        const coupon = document.getElementById("coupon");
+        coupon.addEventListener("input", () => { coupon.value = coupon.value.toUpperCase(); });
 
-        document.getElementById("covered-btn").addEventListener("click", () => {
-          window.__events.coveredClicks += 1;
-        });
-        document.getElementById("behind-modal").addEventListener("click", () => {
-          window.__events.modalBtnClicks += 1;
-        });
+        // Controlled input that ignores Playwright's trusted fill and commits via native setter + input/change.
+        const nativeDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+        const wireControlled = (el, trackEvents) => {
+          let committed = "";
+          Object.defineProperty(el, "value", {
+            configurable: true,
+            get() { return committed; },
+            set() {},
+          });
+          el.addEventListener("input", (ev) => {
+            if (ev.isTrusted) {
+              nativeDesc.set.call(el, "");
+              committed = "";
+              return;
+            }
+            if (trackEvents) window.__events.ctrlInput += 1;
+            committed = nativeDesc.get.call(el);
+          });
+          el.addEventListener("change", () => {
+            if (trackEvents) window.__events.ctrlChange += 1;
+          });
+        };
+        wireControlled(document.getElementById("controlled"), true);
+        wireControlled(document.getElementById("maxlen-ctrl"), false);
       </script>
     </body></html>"""
 
     async with _loopback_app({"/": html}) as base_url, _local_browser(tmp_path) as provider:
         opened = await provider.execute("open", {"targetUrl": f"{base_url}/"})
         target_id = str(opened.payload["targetId"])
+        _set_tab_timeout(provider, target_id, 1_500)
 
-        # 1. Hidden sr-only checkbox clicked via associated <label for="agree">.
-        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": "#agree"}})
-        checked = await provider.execute(
-            "act",
-            {"targetId": target_id, "request": {"kind": "evaluate", "fn": "document.getElementById('agree').checked"}},
-        )
-        assert checked.payload["result"] is True
-
-        # 2. Zero-sized radio inside wrapping <label>.
-        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": "#plan-pro"}})
-        radio_checked = await provider.execute(
+        # (a) Formatted phone mask & uppercase coupon succeed (including repeated fill on already-formatted input).
+        await provider.execute(
             "act",
             {
                 "targetId": target_id,
-                "request": {"kind": "evaluate", "fn": "document.getElementById('plan-pro').checked"},
+                "request": {
+                    "kind": "fill",
+                    "fields": [
+                        {"selector": "#phone", "value": "5551234567"},
+                        {"selector": "#coupon", "value": "save20"},
+                    ],
+                },
             },
         )
-        assert radio_checked.payload["result"] is True
-
-        # 3. contenteditable editor updated cleanly with InputEvent('beforeinput') + InputEvent('input').
         await provider.execute(
             "act",
-            {"targetId": target_id, "request": {"kind": "type", "ref": "#editor", "text": "Updated rich text"}},
+            {
+                "targetId": target_id,
+                "request": {"kind": "fill", "fields": [{"selector": "#phone", "value": "5551234567"}]},
+            },
         )
-        editor_state = await provider.execute(
+        formatted = await provider.execute(
             "act",
             {
                 "targetId": target_id,
                 "request": {
                     "kind": "evaluate",
-                    "fn": "() => ({ text: document.getElementById('editor').textContent, ev: window.__events })",
+                    "fn": "() => ({ phone: document.getElementById('phone').value, coupon: document.getElementById('coupon').value })",
                 },
             },
         )
-        result_map = editor_state.payload["result"]
-        assert isinstance(result_map, dict)
-        assert result_map["text"] == "Updated rich text"
-        assert result_map["ev"]["beforeinput"] >= 1
-        assert result_map["ev"]["input"] >= 1
+        assert formatted.payload["result"] == {"phone": "(555) 123-4567", "coupon": "SAVE20"}
 
-        # 4. Controlled input with custom setter updated cleanly via native prototype setter fallback.
-        await provider.execute(
-            "act",
-            {
-                "targetId": target_id,
-                "request": {"kind": "fill", "fields": [{"selector": "#controlled", "value": "react-value"}]},
-            },
-        )
-        ctrl_state = await provider.execute(
-            "act",
-            {
-                "targetId": target_id,
-                "request": {
-                    "kind": "evaluate",
-                    "fn": "() => ({ val: document.getElementById('controlled').value, ev: window.__events })",
-                },
-            },
-        )
-        ctrl_map = ctrl_state.payload["result"]
-        assert isinstance(ctrl_map, dict)
-        assert ctrl_map["val"] == "react-value"
-        assert ctrl_map["ev"]["ctrlInput"] >= 1
-        assert ctrl_map["ev"]["ctrlChange"] >= 1
-
-        # Retention validation rejects a controlled input that refuses to keep the value.
-        with pytest.raises(PlaywrightBrowserError, match="did not retain filled value"):
-            await provider.execute(
+        # (b) readonly and disabled inputs fail cleanly (NOT mislabeled as stale ref) and stay unmodified!
+        for sel, expected in (("#readonly-in", "keep-ro"), ("#disabled-in", "keep-dis")):
+            with pytest.raises(PlaywrightBrowserError) as exc_info:
+                await provider.execute(
+                    "act",
+                    {
+                        "targetId": target_id,
+                        "request": {"kind": "fill", "fields": [{"selector": sel, "value": "hacked"}]},
+                    },
+                )
+            assert "Fresh page snapshot" not in str(exc_info.value)
+            kept = await provider.execute(
                 "act",
                 {
                     "targetId": target_id,
-                    "request": {"kind": "fill", "fields": [{"selector": "#readonly-ctrl", "value": "ignored"}]},
+                    "request": {"kind": "evaluate", "fn": f"document.querySelector({sel!r}).value"},
                 },
             )
+            assert kept.payload["result"] == expected
 
-        # 5. :open <select> blurred cleanly before selection.
+        # (c) maxlength is respected on both native and controlled-fallback inputs.
+        await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "request": {
+                    "kind": "fill",
+                    "fields": [
+                        {"selector": "#maxlen-native", "value": "abcdefgh"},
+                        {"selector": "#maxlen-ctrl", "value": "abcdefgh"},
+                        {"selector": "#controlled", "value": "react-value"},
+                    ],
+                },
+            },
+        )
+        ctrl_vals = await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "request": {
+                    "kind": "evaluate",
+                    "fn": "() => ({ nat: document.getElementById('maxlen-native').value, "
+                    "ctrlMax: document.getElementById('maxlen-ctrl').value, "
+                    "ctrl: document.getElementById('controlled').value, ev: window.__events })",
+                },
+            },
+        )
+        assert ctrl_vals.payload["result"] == {
+            "nat": "abcde",
+            "ctrlMax": "abcde",
+            "ctrl": "react-value",
+            "ev": {"ctrlInput": 1, "ctrlChange": 1},
+        }
+
+        # (d) Multi-line contenteditable preserves line breaks, and slowly=True preserves existing text.
+        await provider.execute(
+            "act",
+            {"targetId": target_id, "request": {"kind": "type", "ref": "#ed-multi", "text": "Line 1\nLine 2\nLine 3"}},
+        )
+        await provider.execute(
+            "act",
+            {"targetId": target_id, "request": {"kind": "type", "ref": "#ed-slow", "text": "Added", "slowly": True}},
+        )
+        await provider.execute(
+            "act",
+            {"targetId": target_id, "request": {"kind": "type", "ref": "#slow-in", "text": "World", "slowly": True}},
+        )
+        ed_res = await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "request": {
+                    "kind": "evaluate",
+                    "fn": "() => ({ multi: document.getElementById('ed-multi').innerText, "
+                    "multiHtml: document.getElementById('ed-multi').innerHTML, "
+                    "edSlow: document.getElementById('ed-slow').innerText, "
+                    "inSlow: document.getElementById('slow-in').value })",
+                },
+            },
+        )
+        ed_map = ed_res.payload["result"]
+        assert isinstance(ed_map, dict)
+        assert ed_map["multi"] == "Line 1\nLine 2\nLine 3"
+        assert "<div>" in ed_map["multiHtml"] or "<br" in ed_map["multiHtml"]
+        assert "Prefix" in ed_map["edSlow"]
+        assert "Added" in ed_map["edSlow"]
+        assert "Hello" in ed_map["inSlow"]
+        assert "World" in ed_map["inSlow"]
+
+
+@pytest.mark.asyncio
+async def test_hidden_checkbox_safety_overlay_blocking_and_open_select(tmp_path: Path) -> None:
+    """Hidden checkboxes toggle safely without clicking label links; full-viewport overlays still block clicks."""
+    html = """<!doctype html><html><head><title>Click Safety</title><style>
+      .sr-only {
+        position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+        overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+      }
+      .zero-radio { opacity: 0; width: 0; height: 0; position: absolute; }
+      #overlay { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.25); z-index: 999; display: none; }
+    </style></head><body>
+      <label style="display:inline-block;padding:12px;">
+        <input id="terms-cb" type="checkbox" class="sr-only" />
+        I agree to <a id="terms-link" href="/terms" style="display:inline-block;padding:8px 40px;">Terms</a>
+      </label>
+
+      <input id="plain-cb" type="checkbox" class="sr-only" />
+      <label for="plain-cb" style="display:inline-block;padding:8px;">Plain Agree</label>
+
+      <label style="display:inline-block;padding:8px;">
+        <input id="plan-pro" name="plan" type="radio" class="zero-radio" value="pro" />
+        Pro Plan
+      </label>
+
+      <select id="color" aria-label="Favorite Color">
+        <option value="red">Red</option>
+        <option value="green">Green</option>
+      </select>
+
+      <button id="covered-btn" type="button" style="padding:10px 20px;">Covered Button</button>
+      <div id="overlay">Consent Gate</div>
+
+      <script>
+        window.__coveredClicks = 0;
+        document.getElementById("covered-btn").addEventListener("click", () => { window.__coveredClicks += 1; });
+      </script>
+    </body></html>"""
+    terms_html = "<!doctype html><html><head><title>Terms Page</title></head><body>Navigated to Terms!</body></html>"
+
+    async with _loopback_app({"/": html, "/terms": terms_html}) as base_url, _local_browser(tmp_path) as provider:
+        opened = await provider.execute("open", {"targetUrl": f"{base_url}/"})
+        target_id = str(opened.payload["targetId"])
+        _set_tab_timeout(provider, target_id, 1_500)
+
+        # (a) Hidden checkbox inside <label>I agree to <a href="/terms">Terms</a></label> checks WITHOUT navigating!
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": "#terms-cb"}})
+        state = await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "request": {
+                    "kind": "evaluate",
+                    "fn": "() => ({ checked: document.getElementById('terms-cb').checked, path: location.pathname })",
+                },
+            },
+        )
+        assert state.payload["result"] == {"checked": True, "path": "/"}
+
+        # Plain associated <label> checkbox and wrapping-<label> zero-sized radio also check cleanly.
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": "#plain-cb"}})
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": "#plan-pro"}})
+        toggles = await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "request": {
+                    "kind": "evaluate",
+                    "fn": "() => ({ cb: document.getElementById('plain-cb').checked, radio: document.getElementById('plan-pro').checked })",
+                },
+            },
+        )
+        assert toggles.payload["result"] == {"cb": True, "radio": True}
+
+        # :open <select> blurs cleanly before selection.
         await provider.execute(
             "act",
             {
@@ -412,34 +513,48 @@ async def test_resilient_form_helpers_in_real_chromium(tmp_path: Path) -> None:
         )
         assert selected.payload["result"] == "green"
 
-        # 6. Transparent non-blocking overlay falls back to programmatic .click().
-        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": "#covered-btn"}})
-        covered_clicks = await provider.execute(
-            "act",
-            {"targetId": target_id, "request": {"kind": "evaluate", "fn": "window.__events.coveredClicks"}},
-        )
-        assert covered_clicks.payload["result"] == 1
-
-        # 7. Real open <dialog open> modal still blocks programmatic click fallback.
+        # (b) Fixed full-viewport <div> overlay STILL blocks clicks on covered buttons (and is NOT mislabeled stale).
         await provider.execute(
             "act",
             {
                 "targetId": target_id,
-                "request": {"kind": "evaluate", "fn": "() => document.getElementById('blocking-modal').showModal()"},
+                "request": {
+                    "kind": "evaluate",
+                    "fn": "() => { document.getElementById('overlay').style.display = 'block'; }",
+                },
             },
         )
-        with pytest.raises(PlaywrightBrowserError):
-            await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": "#behind-modal"}})
-        modal_clicks = await provider.execute(
+        with pytest.raises(PlaywrightBrowserError) as overlay_exc:
+            await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": "#covered-btn"}})
+        assert "Fresh page snapshot" not in str(overlay_exc.value)
+        covered_clicks = await provider.execute(
             "act",
-            {"targetId": target_id, "request": {"kind": "evaluate", "fn": "window.__events.modalBtnClicks"}},
+            {"targetId": target_id, "request": {"kind": "evaluate", "fn": "window.__coveredClicks"}},
         )
-        assert modal_clicks.payload["result"] == 0
+        assert covered_clicks.payload["result"] == 0
 
 
 @pytest.mark.asyncio
 async def test_stale_and_removed_ref_error_attaches_fresh_snapshot_and_updates_refs(tmp_path: Path) -> None:
-    """Unknown snapshot ref and detached DOM element both attach a fresh snapshot and refresh live tab.refs."""
+    """Unknown snapshot ref and detached DOM element attach a fresh snapshot; ordinary timeouts do not."""
+    # Narrow stale-ref detection unit checks.
+    assert is_stale_ref_error(
+        PlaywrightError("Locator.click: Timeout 30000ms exceeded.\nCall log:\n  - waiting for locator('#gone').first"),
+    )
+    assert is_stale_ref_error(PlaywrightError("Element is not attached to the DOM"))
+    assert not is_stale_ref_error(
+        PlaywrightError(
+            "Locator.click: Timeout 1500ms exceeded.\nCall log:\n  - waiting for locator('#btn').first\n"
+            "    - locator resolved to <button id='btn' disabled>Go</button>\n    - element is not enabled",
+        ),
+    )
+    assert not is_stale_ref_error(
+        PlaywrightError(
+            "Locator.click: Timeout 1500ms exceeded.\nCall log:\n  - waiting for locator('#btn').first\n"
+            "    - locator resolved to <button id='btn'>Go</button>\n    - <div></div> intercepts pointer events",
+        ),
+    )
+
     html = """<!doctype html><html><head><title>Stale Refs</title></head><body>
       <button id="old-btn" type="button">Old Button</button>
       <div id="status">waiting</div>
@@ -458,6 +573,7 @@ async def test_stale_and_removed_ref_error_attaches_fresh_snapshot_and_updates_r
     async with _loopback_app({"/": html}) as base_url, _local_browser(tmp_path) as provider:
         opened = await provider.execute("open", {"targetUrl": f"{base_url}/"})
         target_id = str(opened.payload["targetId"])
+        _set_tab_timeout(provider, target_id, 1_500)
         snap = await provider.execute("snapshot", {"targetId": target_id})
         old_ref = _ref_for_name(str(snap.payload["snapshot"]), "Old Button")
 
@@ -495,27 +611,24 @@ async def test_stale_and_removed_ref_error_attaches_fresh_snapshot_and_updates_r
 
 @pytest.mark.asyncio
 async def test_screenshot_downscales_retina_and_large_viewports_cleanly(tmp_path: Path) -> None:
-    """Large/Retina screenshots downscale to <= 1568px (PNG & JPEG), while <= 1568px non-full-page stays untouched."""
+    """Model-visible screenshots downscale to <= 1568px while saved host artifacts preserve full resolution."""
     html = "<!doctype html><html><body style='background:linear-gradient(90deg,#123,#def);height:1600px;'><h1>HiDPI</h1></body></html>"
 
     async with _loopback_app({"/": html}) as base_url, _local_browser(tmp_path) as provider:
         opened = await provider.execute("open", {"targetUrl": f"{base_url}/"})
         target_id = str(opened.payload["targetId"])
 
-        # Default 1280x720 non-full-page stays exact 1280x720.
         normal = await provider.execute("screenshot", {"targetId": target_id, "type": "png"})
         assert normal.image is not None
         with PILImage.open(io.BytesIO(normal.image.content)) as img:
             assert img.size == (1280, 720)
             assert img.format == "PNG"
 
-        # Explicit max_width=800 scales cleanly.
         custom = await provider.execute("screenshot", {"targetId": target_id, "type": "png", "max_width": 800})
         assert custom.image is not None
         with PILImage.open(io.BytesIO(custom.image.content)) as img:
             assert img.size == (800, 450)
 
-        # Resize to 2200x1400 -> default 1568 downscales PNG & JPEG cleanly.
         await provider.execute(
             "act",
             {"targetId": target_id, "request": {"kind": "resize", "width": 2200, "height": 1400}},
@@ -534,7 +647,35 @@ async def test_screenshot_downscales_retina_and_large_viewports_cleanly(tmp_path
             assert img.height <= 1568
             assert img.format == "JPEG"
 
-    # Also verify a real 2x Retina device_scale_factor context (1280x720 CSS -> 2560x1440 px) downscales to 1568x882!
+
+@pytest.mark.asyncio
+async def test_host_screenshot_preserves_full_resolution_artifact_on_disk(tmp_path: Path) -> None:
+    """Host screenshot saves the full 2200x1400 PNG to disk while returning a <=1568px image to the model."""
+    html = "<!doctype html><html><body style='background:linear-gradient(90deg,#123,#def);height:1600px;'><h1>HiDPI</h1></body></html>"
+    runtime_paths = resolve_primary_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "host-state",
+        process_env={"BROWSER_EXECUTABLE_PATH": str(_chromium_executable())},
+    )
+    host_tool = BrowserTools(runtime_paths, output_dir=tmp_path / "host-out", allow_private_networks=True)
+    try:
+        async with _loopback_app({"/": html}) as base_url:
+            await host_tool.browser_control(action="open", targetUrl=f"{base_url}/")
+            await host_tool.browser_control(action="act", request={"kind": "resize", "width": 2200, "height": 1400})
+            shot = await host_tool.browser_read(action="screenshot", type="png")
+            assert isinstance(shot, ToolValue)
+            assert len(shot.images) == 1
+            receipt = json.loads(shot.content)
+            saved_path = Path(receipt["path"])
+            with PILImage.open(saved_path) as saved_img:
+                assert saved_img.size == (2200, 1400)
+            with PILImage.open(io.BytesIO(shot.images[0].content)) as model_img:
+                assert model_img.width == 1568
+                assert model_img.height == 998
+    finally:
+        await host_tool.aclose()
+
+    # Also verify a real 2x Retina device_scale_factor context (2560x1440 px) downscales to 1568x882!
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(headless=True, executable_path=str(_chromium_executable()))
         try:
@@ -552,7 +693,7 @@ async def test_screenshot_downscales_retina_and_large_viewports_cleanly(tmp_path
 
 @pytest.mark.asyncio
 async def test_act_settle_waits_for_delayed_spa_dom_mutation_and_keeps_static_clicks_fast(tmp_path: Path) -> None:
-    """Post-action CDP + DOM settle waits for ~150ms SPA fetch DOM updates before returning observation='snapshot'."""
+    """Post-action settle waits for ~150ms SPA fetch and chained DOM updates before returning observation='snapshot'."""
 
     async def delayed_api(_request: web.Request) -> web.Response:
         await asyncio.sleep(0.15)
@@ -599,7 +740,6 @@ async def test_act_settle_waits_for_delayed_spa_dom_mutation_and_keeps_static_cl
         load_ref = _ref_for_name(str(snap.payload["snapshot"]), "Load Async")
         static_ref = _ref_for_name(str(snap.payload["snapshot"]), "Static Ping")
 
-        # Click triggers ~150ms async fetch -> DOM mutation; observation="snapshot" sees the new button!
         res = await provider.execute(
             "act",
             {
@@ -611,7 +751,6 @@ async def test_act_settle_waits_for_delayed_spa_dom_mutation_and_keeps_static_cl
         assert "SPA Loaded After 150ms" in str(res.payload["snapshot"])
         assert int(str(res.payload["refCount"])) >= 4
 
-        # Click triggers chained ~130ms DOM mutations; MutationObserver extends quiet window until final render!
         chain_ref = _ref_for_name(str(res.payload["snapshot"]), "Chain Mutate")
         chain_res = await provider.execute(
             "act",
@@ -623,71 +762,15 @@ async def test_act_settle_waits_for_delayed_spa_dom_mutation_and_keeps_static_cl
         )
         assert "Chained DOM Ready" in str(chain_res.payload["snapshot"])
 
-        # Fast static click settles cleanly well below the 750ms cap.
         t0 = time.monotonic()
         await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": static_ref}})
         elapsed_ms = (time.monotonic() - t0) * 1000
         assert elapsed_ms < 500
 
 
-class _FakeCDPSession:
-    def __init__(self) -> None:
-        self.handlers: dict[str, Any] = {}
-        self.sent: list[str] = []
-        self.detached = False
-
-    async def send(self, method: str, _params: object = None) -> None:
-        self.sent.append(method)
-
-    def on(self, event: str, handler: Any) -> None:  # noqa: ANN401
-        self.handlers[event] = handler
-
-    async def detach(self) -> None:
-        self.detached = True
-
-    def emit(self, event: str, payload: object = None) -> None:
-        if event in self.handlers:
-            self.handlers[event](payload)
-
-
 @pytest.mark.asyncio
-async def test_wait_for_browser_settle_cdp_lifecycle_events() -> None:
-    """wait_for_browser_settle observes CDP navigation/paint/idle events and detaches cleanly."""
-    cdp = _FakeCDPSession()
-
-    class _FakeContext:
-        async def new_cdp_session(self, _page: object) -> _FakeCDPSession:
-            return cdp
-
-    class _FakeCDPPage:
-        context = _FakeContext()
-
-        def is_closed(self) -> bool:
-            return False
-
-    page: Any = _FakeCDPPage()
-
-    async def drive_events() -> None:
-        await asyncio.sleep(0.02)
-        cdp.emit("Page.frameNavigated", {"frame": {"id": "main"}})
-        await asyncio.sleep(0.04)
-        cdp.emit("Page.lifecycleEvent", {"name": "firstContentfulPaint"})
-        cdp.emit("Page.loadEventFired", {})
-        cdp.emit("Page.lifecycleEvent", {"name": "networkAlmostIdle"})
-
-    driver = asyncio.create_task(drive_events())
-    t0 = time.monotonic()
-    await wait_for_browser_settle(page, quiet_ms=60, max_wait_ms=500)
-    await driver
-    elapsed_ms = (time.monotonic() - t0) * 1000
-    assert 90 <= elapsed_ms < 450
-    assert cdp.detached is True
-    assert "Page.setLifecycleEventsEnabled" in cdp.sent
-
-
-@pytest.mark.asyncio
-async def test_settle_ms_capping_and_non_cdp_fallback() -> None:
-    """normalize_settle_ms caps at 0..2000 and wait_for_browser_settle falls back on non-CDP pages."""
+async def test_browser_settle_tracks_requests_cleans_up_listeners_and_caps_settle_ms() -> None:
+    """browser_settle_scope tracks in-flight page requests, removes listeners cleanly, and caps settle_ms."""
     assert normalize_settle_ms(None) == DEFAULT_SETTLE_MAX_WAIT_MS
     assert normalize_settle_ms(0) == 0
     assert normalize_settle_ms(5_000) == MAX_SETTLE_MS
@@ -696,15 +779,46 @@ async def test_settle_ms_capping_and_non_cdp_fallback() -> None:
     with pytest.raises(ValueError, match="non-negative integer"):
         normalize_settle_ms(True)
 
-    calls: list[str] = []
+    class _FakeLoadPage:
+        def __init__(self) -> None:
+            self.listeners: dict[str, list[Any]] = {}
+            self.load_calls: list[str] = []
 
-    class _NonCDPPage:
         def is_closed(self) -> bool:
             return False
 
-        async def wait_for_load_state(self, state: str, *, timeout: int) -> None:  # noqa: ASYNC109
-            calls.append(f"{state}:{timeout}")
+        def on(self, event: str, handler: Any) -> None:  # noqa: ANN401
+            self.listeners.setdefault(event, []).append(handler)
 
-    non_cdp: Any = _NonCDPPage()
-    await wait_for_browser_settle(non_cdp, quiet_ms=20, max_wait_ms=100)
-    assert calls == ["domcontentloaded:100"]
+        def remove_listener(self, event: str, handler: Any) -> None:  # noqa: ANN401
+            if event in self.listeners and handler in self.listeners[event]:
+                self.listeners[event].remove(handler)
+
+        def emit(self, event: str, payload: object) -> None:
+            for handler in list(self.listeners.get(event, ())):
+                handler(payload)
+
+        async def wait_for_load_state(self, state: str, *, timeout: int) -> None:  # noqa: ASYNC109
+            self.load_calls.append(f"{state}:{timeout}")
+
+    fake = _FakeLoadPage()
+    page: Any = fake
+    req = object()
+
+    async def finish_later() -> None:
+        await asyncio.sleep(0.06)
+        fake.emit("requestfinished", req)
+
+    t0 = time.monotonic()
+    async with browser_settle_scope(page, quiet_ms=20, max_wait_ms=400):
+        fake.emit("request", req)
+        finisher = asyncio.create_task(finish_later())
+    await finisher
+    elapsed_ms = (time.monotonic() - t0) * 1000
+    assert 50 <= elapsed_ms < 350
+    assert fake.load_calls
+    assert all(not handlers for handlers in fake.listeners.values())
+
+    # Standalone wait_for_browser_settle also runs and cleans up listeners.
+    await wait_for_browser_settle(page, quiet_ms=20, max_wait_ms=100)
+    assert all(not handlers for handlers in fake.listeners.values())

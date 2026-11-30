@@ -7,6 +7,12 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 
+from mindroom.browser.browser_settle import (
+    DEFAULT_SETTLE_MAX_WAIT_MS,
+    browser_settle_scope,
+    normalize_settle_ms,
+    wait_for_browser_settle,
+)
 from mindroom.browser.page_act import evaluate_script, execute_act
 from mindroom.browser.page_act_schema import (
     ACT_REQUEST_KINDS,
@@ -43,12 +49,6 @@ from mindroom.browser.page_snapshot import (
     resolve_snapshot_max_chars,
     stage_upload_files,
     within_seconds,
-)
-from mindroom.desktop.browser_settle import (
-    DEFAULT_SETTLE_MAX_WAIT_MS,
-    browser_settle_scope,
-    normalize_settle_ms,
-    wait_for_browser_settle,
 )
 
 if TYPE_CHECKING:

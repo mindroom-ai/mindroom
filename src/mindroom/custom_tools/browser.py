@@ -1783,10 +1783,21 @@ class BrowserTools(Toolkit):
             ref=ref,
             element=element,
             image_type=image_type,
-            max_width=None if save_only else pc.DEFAULT_SCREENSHOT_MAX_WIDTH,
+            max_width=None,
         )
         output_path = self._next_output_path("jpg" if resolved_type == "jpeg" else "png")
         await run_blocking_until_complete(self._publish_browser_artifact, output_path, image_bytes)
+        model_image_bytes = (
+            image_bytes
+            if save_only
+            else await asyncio.to_thread(
+                pc.downscale_screenshot,
+                image_bytes,
+                image_type=resolved_type,
+                max_width=pc.DEFAULT_SCREENSHOT_MAX_WIDTH,
+                full_page=full_page,
+            )
+        )
         return (
             {
                 "action": "screenshot",
@@ -1798,7 +1809,7 @@ class BrowserTools(Toolkit):
                 "targetId": resolved_target_id,
                 "type": resolved_type,
             },
-            image_bytes,
+            model_image_bytes,
         )
 
     async def _snapshot(
