@@ -27,6 +27,7 @@ class CliApprovalCall:
     requirements: tuple[RunRequirement, ...]
     delegation_depth: int
     delegation_pause_id: str | None = None
+    defer_media: bool = False
 
     @property
     def external_requirement(self) -> RunRequirement | None:
@@ -55,6 +56,7 @@ class CliApprovalCall:
             "pending_calls": [item.tool_execution.to_dict() for item in self.requirements],
             "delegation_depth": self.delegation_depth,
             "delegation_pause_id": self.delegation_pause_id,
+            **({"defer_media": True} if self.defer_media else {}),
         }
 
     @classmethod
@@ -73,6 +75,11 @@ class CliApprovalCall:
             msg = "CLI approval requires a nonnegative delegation_depth"
             raise ValueError(msg)
         arguments = payload.get("arguments")
+        # The flag is opt-in on the wire: earlier snapshots and eager calls omit it.
+        defer_media = payload.get("defer_media", False)
+        if not isinstance(defer_media, bool):
+            msg = "CLI approval requires boolean defer_media"
+            raise ValueError(msg)  # noqa: TRY004 - Malformed snapshots share the payload ValueError contract.
         pending, pause_id = _pending_calls(payload)
         if (
             not isinstance(arguments, dict)
@@ -93,6 +100,7 @@ class CliApprovalCall:
             ),
             delegation_depth=depth,
             delegation_pause_id=pause_id,
+            defer_media=defer_media,
         )
 
 

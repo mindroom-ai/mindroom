@@ -2094,7 +2094,7 @@ async def test_admitted_describe_waiter_settles_when_its_task_is_cancelled(
 async def test_bash_waits_for_exact_native_approval_without_holding_catalog(tmp_path: Path, approved: bool) -> None:
 
     effects = []
-    waiting = asyncio.Event()
+    waiting: asyncio.Future[object] = asyncio.get_running_loop().create_future()
     decide = asyncio.Event()
 
     async def run_shell_command(args: str) -> str:
@@ -2107,6 +2107,7 @@ async def test_bash_waits_for_exact_native_approval_without_holding_catalog(tmp_
                 toolkit="actions",
                 function="action",
                 arguments={"value": "exact\nvalue"},
+                defer_media=True,
             ),
         )
         receipt = await settled_receipt(owner, receipt["call_id"])
@@ -2130,7 +2131,7 @@ async def test_bash_waits_for_exact_native_approval_without_holding_catalog(tmp_
         assert paused.tool_trace[0].parent_bash_call_id == "outer"
         assert paused.tool_trace[0].toolkit_name == "actions"
         assert stored_session_state(catalog.store, "session")["before_pause"] is True
-        waiting.set()
+        waiting.set_result(paused.cli_call.get("defer_media"))
         await decide.wait()
         requirement = paused.requirements[0]
         if approved:
@@ -2159,7 +2160,7 @@ async def test_bash_waits_for_exact_native_approval_without_holding_catalog(tmp_
         )
         try:
             async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-                await waiting.wait()
+                assert await waiting is True
                 assert not task.done()
                 assert effects == []
                 decide.set()

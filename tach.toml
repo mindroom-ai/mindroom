@@ -907,6 +907,7 @@ depends_on = [
     "mindroom.run_storage",
     "mindroom.tool_jobs.notices",
     "mindroom.tool_jobs.settings",
+    "mindroom.tool_system.agent_tool_calls",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.events",
     "mindroom.tool_system.runtime_context",

@@ -512,6 +512,54 @@ async def test_subagent_shell_gets_its_own_cli_and_closes_with_its_run(
 
 
 @pytest.mark.asyncio
+async def test_minimal_subagent_can_delegate_to_a_standard_grandchild_with_its_own_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """The minimal child delegates directly, not through native approval, and the grandchild still gets a grant."""
+    runtime = replace(
+        _helper_runtime(tmp_path, running_api),
+        orchestrator=SimpleNamespace(agent_cli_registry=running_api, budgets=None),
+    )
+    runtime.config.agents["helper"].tools = ["shell"]
+    runtime.config.agents["helper"].delegate_to = ["middle"]
+    runtime.config.agents["middle"] = AgentConfig(display_name="Middle", tools=["shell"], delegate_to=["code"])
+    runtime.config.agents["code"] = AgentConfig(display_name="Code", tools=["shell", "calculator"])
+    for name in ("middle", "code"):
+        with_responder_access(runtime.config, name, users=[runtime.requester_id])
+    persist_entity_accounts(runtime.config, runtime.runtime_paths)
+    start_middle = {"agent_name": "middle", "title": "Delegate through Bash", "task": "work", "minimal": True}
+    root = ScriptedProvider(steps=[[("run_subagent", start_middle)], "root done"])
+    delegate = _call_and_wait(
+        "00000000-0000-4000-8000-000000000030",
+        "delegate",
+        "run_subagent",
+        {"agent_name": "code", "title": "Calculate through Bash", "task": "work"},
+    )
+    middle = ScriptedProvider(steps=[[("bash", {"command": delegate})], "middle done"])
+    calculate = _call_and_wait(
+        "00000000-0000-4000-8000-000000000031",
+        "calculator",
+        "calculate",
+        {"action": "add", "a": 17, "b": 20},
+    )
+    grandchild = ScriptedProvider(steps=[[("run_shell_command", {"args": calculate})], "grandchild done"])
+    ScriptedAgents({"helper": root, "middle": middle, "code": grandchild}).install(monkeypatch)
+
+    async with asyncio.timeout(20):
+        assert "root done" in await _respond(runtime)
+    assert "middle done" in _tool_output(root)
+    assert "grandchild done" in _tool_output(middle)
+    output = _tool_output(grandchild)
+    receipts = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+    assert receipts, output
+    assert receipts[-1].get("status") == "completed", output
+    assert "37" in str(receipts[-1]["outcome"]), output
+    assert not running_api._owners
+
+
+@pytest.mark.asyncio
 async def test_cli_calls_share_state_with_the_run_a_subagent_result_continues(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

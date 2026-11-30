@@ -53,7 +53,6 @@ from mindroom.tool_system.agent_tool_calls import (
     AgentToolCallMedia,
     AgentToolCallStep,
     AgentToolCallWaiting,
-    cli_dispatch_scope,
     execute_agent_shell_call,
     execute_agent_tool_call,
     structured_result_preview,
@@ -957,6 +956,7 @@ class LiveTurnTools(TurnToolBridge):
                 preview_limits=self.catalog.config.defaults.tool_trace_preview.to_limits(),
             )
             presentation.start_tool(waiting.tool_execution.call, origin=ToolCallOrigin(parent, binding.key.toolkit))
+            call = self._calls.get(call_id)
             resolved = await self._approved(
                 call_id,
                 handler,
@@ -978,6 +978,7 @@ class LiveTurnTools(TurnToolBridge):
                         parent_bash_call_id=parent,
                         requirements=(waiting,),
                         delegation_depth=self._delegation_depth,
+                        defer_media=call is not None and call.defer_media,
                     ).to_dict(),
                 ),
             )
@@ -1038,8 +1039,8 @@ class LiveTurnTools(TurnToolBridge):
                 if not started:
                     started = True
                     yield AgentToolCallStep("started", binding.key, requirement.tool_execution.call)
-                # The child owns its response and native shell windows, not the parent's dispatch and progress.
-                with cli_dispatch_scope(active=False), call_progress_sink_scope(None):
+                # The child's worker progress and refusals belong to its own calls, not to this call's receipt.
+                with call_progress_sink_scope(None):
                     result = await advance_cli_delegation(
                         binding,
                         requirement,

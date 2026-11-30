@@ -117,6 +117,7 @@ from mindroom.run_storage import (
 from mindroom.timing import DispatchPipelineTiming, emit_timing_event, timed, timed_block, timing_scope
 from mindroom.tool_jobs.notices import append_turn_start_job_note
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
+from mindroom.tool_system.agent_tool_calls import cli_dispatch_scope
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import (
     CollectedStreamPresentation,
@@ -1281,8 +1282,11 @@ async def run_delegated_child_response(
         # The child's settlement adds what its subagents cost to its own.
         subagent_cost=None if observation is None else observation.subagent_cost,
     )
-    # The child's tools run as the child, whichever adapter runs it; its caller's identity stays with the caller.
-    with tool_runtime_context(child_context) if child_context is not None else detached_tool_scope(identity):
+    # A child owns its own response and shell windows, even when called through the parent's CLI dispatch.
+    with (
+        cli_dispatch_scope(active=False),
+        tool_runtime_context(child_context) if child_context is not None else detached_tool_scope(identity),
+    ):
         result = await ai_response(
             turn,
             runtime_paths,
