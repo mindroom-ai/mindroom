@@ -608,6 +608,9 @@ async def test_search_describes_each_function_as_its_schema_does(
         ("add", "Add two numbers."),
         ("negate", "Negate a number."),
     ]
+    ranked = await gateway.search_tools(context, toolkit="calculator", query="Calculator.Negate", limit=1)
+    assert "results" in ranked
+    assert ranked["results"] == [result["results"][1]]
     for item in result["results"]:
         schema = await gateway.get_tool(context, toolkit="calculator", function=item["function"])
         assert "error" not in schema

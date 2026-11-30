@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from typing import Optional
 
@@ -49,16 +50,80 @@ def test_a_tool_definition_shows_the_model_its_name_description_and_schema_only(
     assert definition["parameters"] is not parameters
 
 
-def test_search_tool_metadata_preserves_catalog_order_and_requires_all_words() -> None:
-    """Keyword matching is stable and searches every public metadata value."""
+def test_search_tool_metadata_recalls_either_word_and_ranks_relevance() -> None:
+    """Shorter matching records win, and genuine ties keep their original positions."""
     items = [
-        {"toolkit": "calendar", "function": "list", "description": "List calendar events"},
-        {"toolkit": "files", "function": "list", "description": "List shared files"},
-        {"toolkit": "files", "function": "read", "description": "Read a file"},
+        {"toolkit": "notes", "description": "File entries for private and shared workspaces"},
+        {"toolkit": "drive", "description": "File entries"},
+        {"toolkit": "disk", "description": "File entries"},
+        {"toolkit": "schedule", "owner": "calendar"},
+        {"toolkit": "ignore", "metadata": {"description": "file calendar"}},
     ]
 
-    assert search_tool_metadata(items, "files list", 5) == [items[1]]
-    assert search_tool_metadata(items, "", 2) == items[:2]
+    matches = search_tool_metadata(items, "files calendar", 5)
+    assert matches == [items[3], items[1], items[2], items[0]]
+    assert search_tool_metadata(items, "files calendar", 2) == matches[:2]
+    assert search_tool_metadata(items, "", 2) == search_tool_metadata(items, " \t", 2) == items[:2]
+    assert search_tool_metadata(items, "socks", 5) == []
+
+
+@pytest.mark.parametrize("query", [" ARCHIVE.MoveFile ", "movefile", "archive"])
+def test_search_tool_metadata_boosts_exact_identities(query: str) -> None:
+    """An exact toolkit, qualified function, or bare function beats matching prose."""
+    items = [
+        {"toolkit": "docs", "function": "guide", "description": "archive archive MoveFile MoveFile"},
+        {"toolkit": "archive", "name": "MoveFile", "description": "Persist resource"},
+    ]
+
+    assert search_tool_metadata(items, query, 1) == [items[1]]
+
+
+@pytest.mark.parametrize(
+    ("schema", "arguments", "detail"),
+    [
+        ({"required": ["path"]}, {}, 'Missing required property "path" at $'),
+        (
+            {
+                "properties": {"destination": {}},
+                "patternProperties": {"^x-": {}},
+                "additionalProperties": False,
+            },
+            {"x-label": "allowed", "destinaton": "not reported"},
+            'Unexpected property "destinaton" at $; did you mean "destination"?',
+        ),
+        (
+            {"properties": {"rows": {"items": {"properties": {"count": {"type": ["integer", "null"]}}}}}},
+            {"rows": [{"count": "wrong"}]},
+            "$.rows[0].count: expected integer or null",
+        ),
+        (
+            {"properties": {"mode": {"enum": ["summary", "full"]}}},
+            {"mode": "wrong"},
+            "$.mode: expected an allowed enum value",
+        ),
+    ],
+    ids=["required", "typo", "nested-type", "enum"],
+)
+def test_validate_tool_arguments_reports_safe_field_details(schema: dict, arguments: dict, detail: str) -> None:
+    """Only safe, structured information (not raw validator output) reaches the caller."""
+    with pytest.raises(ValueError, match=f"^{re.escape(f'Invalid tool arguments: {detail}')}$"):
+        validate_tool_arguments(schema, arguments)
+
+
+def test_validate_tool_arguments_does_not_echo_large_values_or_keys() -> None:
+    """Property names may be truncated, but submitted values must never appear in diagnostics."""
+    secret = "private-value" * 10_000
+    key = "misspelled\n" * 10_000
+
+    with pytest.raises(ValueError, match=r'^Invalid tool arguments: Unexpected property "misspelled') as exc:
+        validate_tool_arguments({"additionalProperties": False}, {key: secret})
+    message = str(exc.value)
+    assert len(message) <= 256
+    assert "\n" not in message
+    assert "private-value" not in message
+
+    with pytest.raises(ValueError, match=r"^Invalid tool arguments: \$\.notes: expected integer$"):
+        validate_tool_arguments({"properties": {"notes": {"type": "integer"}}}, {"notes": secret})
 
 
 def test_validate_tool_arguments_rejects_malformed_and_remote_schemas() -> None:
@@ -73,7 +138,7 @@ def test_validate_tool_arguments_rejects_malformed_and_remote_schemas() -> None:
     validate_tool_arguments(schema, {"path": "/documents"})
     with pytest.raises(ValueError, match="Invalid tool arguments"):
         validate_tool_arguments(schema, {"path": 42})
-    with pytest.raises(ValueError, match="Invalid tool arguments"):
+    with pytest.raises(ValueError, match=r"^Invalid tool arguments$"):
         validate_tool_arguments({"$ref": "https://schema.example.org/remote.json"}, {})
 
 

@@ -30,7 +30,12 @@ from mindroom.tool_system.runtime_context import (
     note_call_refusal,
     tool_runtime_context,
 )
-from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, validate_tool_arguments
+from mindroom.tool_system.tool_access import (
+    InvalidToolArgumentsError,
+    ToolKey,
+    UnknownToolError,
+    validate_tool_arguments,
+)
 from mindroom.tool_system.tool_function import (
     EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
     POLICY_CONFIRMATION_APPROVAL_TYPE,
@@ -478,7 +483,10 @@ def _failure(
     return AgentToolCallStep("completed", binding.key, call)
 
 
-def _invalid_arguments_reason(binding: PreparedAgentToolBinding, arguments: dict[str, object]) -> str:
+def _invalid_arguments_reason(
+    binding: PreparedAgentToolBinding,
+    arguments: dict[str, object],
+) -> str | None:
     """Explain an explicitly requested but unavailable named worker without opening the shell's schema."""
     if (
         binding.key == ToolKey("shell", SHELL_FUNCTION)
@@ -490,7 +498,7 @@ def _invalid_arguments_reason(binding: PreparedAgentToolBinding, arguments: dict
         # A CLI call reports this as a named-worker refusal, as it does one its shell raises.
         note_call_refusal()
         return reason or "Named workers need a shell that runs in a worker."
-    return "Invalid tool arguments"
+    return None
 
 
 def _check_resolves(
@@ -581,8 +589,8 @@ def _admit_call(
             return _failure(binding, call_id, arguments, requirement.denial_note)
     try:
         validate_tool_arguments(binding.function, arguments)
-    except ValueError:
-        return _failure(binding, call_id, arguments, _invalid_arguments_reason(binding, arguments))
+    except InvalidToolArgumentsError as exc:
+        return _failure(binding, call_id, arguments, _invalid_arguments_reason(binding, arguments) or str(exc))
     limit = catalog.max_tool_calls_per_turn
     if limit is not None and catalog._call_count >= limit:
         return _failure(binding, call_id, arguments, "Tool call limit reached")
