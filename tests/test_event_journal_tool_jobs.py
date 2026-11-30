@@ -7,6 +7,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -23,6 +24,7 @@ from mindroom.event_journal import (
 )
 from mindroom.event_journal import tool_jobs as event_journal_tool_jobs
 from mindroom.event_journal.schema import TOOL_JOB_METADATA_COLUMNS
+from mindroom.tool_jobs.runtime import ToolJobRuntime
 from tests.approval_card_helpers import pending_card, terminal_edit
 from tests.journal_helpers import PlanRecorder, sqlite_plan_database
 
@@ -231,6 +233,13 @@ def _legacy_row(job_id: str, **overrides: object) -> tuple[str, str]:
     return job_id, json.dumps(payload)
 
 
+def _create_legacy_tool_jobs_table(tx: Transaction) -> None:
+    tx.execute("DROP TABLE tool_jobs")
+    tx.execute(
+        "CREATE TABLE tool_jobs (job_id TEXT NOT NULL PRIMARY KEY, job_json TEXT NOT NULL, result_payload_json TEXT)",
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("has_metadata", [False, True], ids=["legacy", "metadata"])
 async def test_legacy_tool_jobs_table_upgrades_and_backfills_metadata(
@@ -293,10 +302,7 @@ async def test_legacy_tool_jobs_table_upgrades_and_backfills_metadata(
     )
 
     def seed(tx: Transaction) -> None:
-        tx.execute("DROP TABLE tool_jobs")
-        tx.execute(
-            "CREATE TABLE tool_jobs (job_id TEXT NOT NULL PRIMARY KEY, job_json TEXT NOT NULL, result_payload_json TEXT)",
-        )
+        _create_legacy_tool_jobs_table(tx)
         if has_metadata:
             for name, ddl in TOOL_JOB_METADATA_COLUMNS:
                 if name != "session_id":
@@ -323,7 +329,6 @@ async def test_legacy_tool_jobs_table_upgrades_and_backfills_metadata(
             "00000002unconsumed",
             "wf000001main",
             "wf000002node",
-            "zzzzbadsession",
             "zzzzcorrupt",
             "zzzzliststatus",
             "zzzzmissingowner",
@@ -357,11 +362,12 @@ async def test_legacy_tool_jobs_table_upgrades_and_backfills_metadata(
                 inline_before=now - timedelta(days=1),
                 ended_before=now - timedelta(days=30),
             )
-        } == {"abcdef01coldinline", "abcdef01coldlist"}
+        } == {"abcdef01coldinline", "abcdef01coldlist", "zzzzbadsession"}
         assert [row.job_id for row in await jobs.load_by_delegation_ids(("deleg-cold-1", "missing"))] == [
             "abcdef02deleg",
         ]
         assert await jobs.load_by_id("abcdef01coldinline", cold_only=True) is not None
+        assert await jobs.load_by_id("zzzzbadsession", cold_only=True) is not None
         assert await jobs.load_by_id("00000001active", cold_only=True) is None
         assert await jobs.load_by_id("00000001active") is not None
         assert await jobs.load_by_prefix("a\U0010ffff") == ()
@@ -377,6 +383,38 @@ async def test_legacy_tool_jobs_table_upgrades_and_backfills_metadata(
     assert event_journal_tool_jobs._extract_metadata(bad_recipient)[:4] == (False, False, 0, None)
     assert event_journal_tool_jobs._extract_metadata(bad_deleg)[0] is False
     assert event_journal_tool_jobs._extract_metadata(bad_deleg)[5] is None
+
+
+@pytest.mark.asyncio
+async def test_recover_ignores_cold_legacy_job_with_non_string_session(
+    journal_database: Callable[[], EventJournalStore],
+) -> None:
+    """An unindexable session ID must not make an already consumed job block startup after upgrade."""
+    row = _legacy_row(
+        "legacy-job",
+        owner={"channel": "matrix", "agent_name": "code", "room_id": "!hot:test", "session_id": 1},
+        tool_name="search",
+        depth=0,
+    )
+
+    def seed(tx: Transaction) -> None:
+        _create_legacy_tool_jobs_table(tx)
+        tx.execute("INSERT INTO tool_jobs (job_id, job_json) VALUES (?, ?)", row)
+
+    seed_store = journal_database()
+    await seed_store.backend.write(seed)
+    await seed_store.close()
+
+    upgraded = journal_database()
+    jobs = upgraded.tool_jobs("runtime")
+    await jobs.take_ownership()
+    runtime = ToolJobRuntime(jobs, grant=lambda _: "allowed", authorize_execution=lambda *_: None, cancel=AsyncMock())
+    await runtime.recover()
+    assert runtime.retained_jobs() == ()
+    assert await jobs.load_by_id("legacy-job", cold_only=True) is not None
+    metadata = await upgraded.backend.read(lambda tx: tx.fetchone("SELECT session_id FROM tool_jobs"))
+    assert metadata is not None
+    assert metadata["session_id"] is None
 
 
 @pytest.mark.asyncio

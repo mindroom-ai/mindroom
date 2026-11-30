@@ -30,7 +30,9 @@ _BACKFILL_NEXT_PAGE_SQL = "SELECT job_id, job_json FROM tool_jobs WHERE job_id >
 # Last legacy release: v2026.11.671 for the three-column schema; the six metadata columns shipped in v2026.11.689
 # and are replaced by the session-indexed schema in this unreleased upgrade. Recovery is schema-based.
 # Handling: add missing columns, drop the old index, and backfill in bounded batches, tolerating malformed JSON.
-# Coverage: tests/test_event_journal_tool_jobs.py::test_legacy_tool_jobs_table_upgrades_and_backfills_metadata.
+# Non-string session IDs are indexed as NULL without sending already consumed jobs through recovery.
+# Coverage: tests/test_event_journal_tool_jobs.py::test_legacy_tool_jobs_table_upgrades_and_backfills_metadata,
+# tests/test_event_journal_tool_jobs.py::test_recover_ignores_cold_legacy_job_with_non_string_session.
 _METADATA_COLUMN_NAMES = tuple(name for name, _ddl in TOOL_JOB_METADATA_COLUMNS)
 _METADATA_COLUMNS = frozenset(_METADATA_COLUMN_NAMES)
 _METADATA_SET_SQL = ", ".join(f"{name} = ?" for name in _METADATA_COLUMN_NAMES)
@@ -149,7 +151,6 @@ def _extract_metadata(job_json: str) -> tuple[object, ...]:
         and ok_recipient
         and ok_room
         and ok_session
-        and (raw_session_id is None or session_id is not None)
         and ok_deleg
         and isinstance(status, str)
         and status in TERMINAL_STATUSES

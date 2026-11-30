@@ -1480,14 +1480,17 @@ class ToolJobRuntime:
         depth: int,
         hot_ids: set[str],
         needed: int,
+        *,
+        cutoff: tuple[int, str] | None,
     ) -> list[tuple[int, BackgroundJob]]:
-        """Read only enough cold rows to fill the requested terminal window, without the runtime lock."""
+        """Read cold rows until the terminal window is full or remaining rows cannot improve it."""
         assert owner.session_id
         batch_size = min(max(needed, 20), 100)
         after_updated_at_us: int | None = None
         after_job_id: str | None = None
         cold: dict[str, tuple[int, BackgroundJob]] = {}
         while len(cold) < needed:
+            self._ensure_open()
             rows = await self._store.load_listable(
                 recipient=owner.recipient,
                 room_id=owner.room_id,
@@ -1506,6 +1509,8 @@ class ToolJobRuntime:
             if len(rows) < batch_size:
                 break
             after_updated_at_us, after_job_id = rows[-1].updated_at_us, rows[-1].job_id
+            if cutoff is not None and (-after_updated_at_us, after_job_id) >= cutoff:
+                break
         return list(cold.values())
 
     async def list_jobs(
@@ -1534,15 +1539,27 @@ class ToolJobRuntime:
                 job = entry.job
                 ended = job.status in TERMINAL_STATUSES
                 progress = entry.progress if not ended and entry.progress is not None else job.progress
-                # Running tools can patch their adapter in place. Freeze it at the same time as progress.
+                # Adapter patches replace top-level keys; copy those now and deep-copy only the final page.
                 snapshot = replace(job, adapter=job.adapter.copy(), progress=progress)
                 (hot_terminal if ended else hot_active).append(snapshot)
         end = offset + limit
         hot_active.sort(key=lambda job: (-tool_job_updated_at_us(job.updated_at), job.job_id))
         ordered = hot_active
         if len(hot_active) < end:
-            terminal = await self._list_cold_jobs(owner, depth, hot_ids, end - len(hot_active))
-            terminal.extend((tool_job_updated_at_us(job.updated_at), job) for job in hot_terminal)
+            needed = end - len(hot_active)
+            terminal = [(tool_job_updated_at_us(job.updated_at), job) for job in hot_terminal]
+            cutoff = None
+            if len(terminal) >= needed:
+                terminal.sort(key=lambda item: (-item[0], item[1].job_id))
+                # A saved row after the last hot job in the window cannot make the page.
+                updated_at_us, job = terminal[needed - 1]
+                cutoff = (-updated_at_us, job.job_id)
+            try:
+                terminal.extend(await self._list_cold_jobs(owner, depth, hot_ids, needed, cutoff=cutoff))
+            except RuntimeError:
+                self._ensure_open()  # Shutdown can close the journal while an unlocked read waits.
+                raise
+            self._ensure_open()
             terminal.sort(key=lambda item: (-item[0], item[1].job_id))
             ordered = [*hot_active, *(job for _, job in terminal)]
         page = ordered[offset:end]
