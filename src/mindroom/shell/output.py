@@ -88,7 +88,7 @@ class ShellOutputBuffer:
             self.byte_count = 0
             self.retained_newlines = 0
             cut = len(encoded) - self.max_bytes
-            self.partial_head = encoded[cut - 1] != 10
+            self.partial_head = encoded[cut - 1 : cut] != b"\n"
             text = encoded[cut:].decode("utf-8", errors="ignore")
             encoded = text.encode("utf-8", errors="replace")
             newline_count = text.count("\n")
@@ -172,7 +172,7 @@ class ShellOutputBuffer:
             self.byte_count -= head.byte_len
             self.retained_newlines -= head.newlines
             encoded = head.text.encode("utf-8", errors="replace")
-            self.partial_head = encoded[excess - 1] != 10
+            self.partial_head = encoded[excess - 1 : excess] != b"\n"
             tail = encoded[excess:].decode("utf-8", errors="ignore")
             if tail:
                 tail_bytes = len(tail.encode("utf-8", errors="replace"))

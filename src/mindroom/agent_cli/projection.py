@@ -76,7 +76,7 @@ def _bound_saved_preview(result: object) -> object:
     tail = receipt.get("preview_position") == "tail"
     header = ""
     if tail:
-        for prefix in ("[worker: ", ("Exit code ", "Stopped after ")):
+        for prefix in ("[worker: ", ("Exit code ", "Stopped after "), "Stderr:\n"):
             if preview.startswith(prefix):
                 line, sep, preview = preview.partition("\n")
                 header += line + sep

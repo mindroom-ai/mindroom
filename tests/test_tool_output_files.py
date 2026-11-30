@@ -1031,6 +1031,29 @@ def test_explicit_output_path_takes_precedence_over_auto_save_threshold(tmp_path
     assert (tmp_path / "explicit.txt").read_text(encoding="utf-8") == "x" * 200
 
 
+def test_only_generated_publication_can_claim_names_subject_to_sweeping(tmp_path: Path) -> None:
+    """Explicit redirects do not sweep and cannot select an auto-save filename."""
+    policy = ToolOutputFilePolicy(tmp_path, auto_save_threshold_bytes=10, tools_use_workdir=True)
+    toolkit = _EchoToolkit(result="long output")
+    configure_toolkit_functions(toolkit, output_files=policy)
+    function = _first_function(toolkit)
+    output_dir = policy.saved_output_dir
+    output_dir.mkdir()
+    old_file = output_dir / f"shell-spill-{0:032x}.txt"
+    old_file.write_text("old spill")
+    os.utime(old_file, (1, 1))
+
+    manual = _execute(function, {"text": "hi", OUTPUT_PATH_ARGUMENT: "manual.txt"})
+    assert _receipt(manual.result)["status"] == "saved_to_file"
+    assert old_file.read_text() == "old spill"
+    rejected = _execute(function, {"text": "hi", OUTPUT_PATH_ARGUMENT: old_file.name})
+    assert "reserved auto-save filename" in str(_receipt(rejected.result)["error"])
+    saved = _execute(function, {"text": "hi"})
+    assert _receipt(saved.result)["status"] == "saved_to_file"
+    assert not old_file.exists()
+    assert (output_dir / "manual.txt").read_text() == "long output"
+
+
 def test_large_result_over_auto_save_limit_returns_compact_error(tmp_path: Path) -> None:
     marker = "ISSUE200_TOO_LARGE"
     policy = ToolOutputFilePolicy(workspace_root=tmp_path, max_bytes=100, auto_save_threshold_bytes=10)

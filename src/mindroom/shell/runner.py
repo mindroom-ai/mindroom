@@ -314,20 +314,12 @@ class ActiveCommand:
             timeout=timeout,
             no_output_file=self.output_capture is not None,
         )
-        return_code = self.managed.returncode
         if self.output_capture is None:
-            saved = await self.spill.publish(message, return_code=return_code, timed_out=True) if self.spill else None
-            return ShellRunResult(
-                message if saved is None else "",
-                output_file_handled=saved is not None,
-                return_code=return_code,
-                timed_out=True,
-                saved_output=saved,
-            )
+            return await self._inline_result(message, timed_out=True)
         self.output_capture.incomplete = True
         self.output_capture.interruption = message
         try:
-            return _redirected_result(self.output_capture, return_code, timed_out=True)
+            return _redirected_result(self.output_capture, self.managed.returncode, timed_out=True)
         finally:
             self.output_capture.close()
 
@@ -392,15 +384,26 @@ class ActiveCommand:
             if return_code
             else format_shell_success(self.stdout_buf, self.stderr_buf, self.tail)
         )
+        return await self._inline_result(message, allow_save=not readers_cancelled)
+
+    async def _inline_result(
+        self,
+        message: str,
+        *,
+        timed_out: bool = False,
+        allow_save: bool = True,
+    ) -> ShellRunResult:
+        code = self.managed.returncode
         saved = (
-            await self.spill.publish(message, return_code=return_code)
-            if self.spill is not None and not readers_cancelled
+            await self.spill.publish(message, return_code=code, timed_out=timed_out)
+            if self.spill and allow_save
             else None
         )
         return ShellRunResult(
-            message if saved is None else "",
+            "" if saved else message,
+            return_code=code,
+            timed_out=timed_out,
             output_file_handled=saved is not None,
-            return_code=return_code,
             saved_output=saved,
         )
 

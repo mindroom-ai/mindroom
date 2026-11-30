@@ -84,7 +84,7 @@
               },
               "tail": {
                 "type": "integer",
-                "description": "The number of output lines to return."
+                "description": "Last lines of each stream to return, or null for the default inline limits."
               }
             },
             "required": [

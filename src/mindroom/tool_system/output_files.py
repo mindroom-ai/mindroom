@@ -247,13 +247,9 @@ def saved_output_envelope(result: object) -> dict[str, object] | None:
     return None
 
 
-def _error_receipt(error: str) -> dict[str, object]:
-    return {
-        "mindroom_tool_output": {
-            "status": "error",
-            "error": error,
-        },
-    }
+def output_error_receipt(error: str, metadata: Mapping[str, object] | None = None) -> dict[str, object]:
+    """Return the canonical envelope for a refused or unsuccessful publication."""
+    return {"mindroom_tool_output": {**(metadata or {}), "status": "error", "error": error}}
 
 
 def _with_optional_output_path(parameters: Mapping[str, Any], *, tools_use_workdir: bool = False) -> dict[str, Any]:
@@ -313,8 +309,6 @@ def _validate_raw_output_path(raw_path: object) -> tuple[str, Path] | str:
 def _validate_output_path(  # noqa: PLR0911 - Keep each invalid path diagnostic distinct.
     policy: ToolOutputFilePolicy,
     raw_path: object,
-    *,
-    generated: bool = False,
 ) -> _ValidatedOutputPath | str:
     raw_validation = _validate_raw_output_path(raw_path)
     if isinstance(raw_validation, str):
@@ -323,11 +317,8 @@ def _validate_output_path(  # noqa: PLR0911 - Keep each invalid path diagnostic 
     requested_path, relative_path = raw_validation
     if policy.tools_use_workdir:
         relative_path = Path(_AUTO_SAVE_ROOT, relative_path)
-    if (
-        not generated
-        and relative_path.parent == Path(_AUTO_SAVE_ROOT)
-        and _AUTO_SAVE_NAME.fullmatch(relative_path.name)
-    ):
+    # The sweeper identifies generated files by name alone; explicit redirects cannot claim that namespace.
+    if relative_path.parent == Path(_AUTO_SAVE_ROOT) and _AUTO_SAVE_NAME.fullmatch(relative_path.name):
         return "mindroom_output_path must not use a reserved auto-save filename."
     try:
         candidate = resolve_relative_path_within_root_preserving_leaf(
@@ -440,19 +431,19 @@ def _safe_tool_name(tool_name: str) -> str:
     return safe[:80] or "tool"
 
 
-def _auto_output_relative_path(
+def _auto_output_path(
     policy: ToolOutputFilePolicy,
     tool_name: str,
     output_format: Literal["text", "json", "binary"],
-) -> str:
+) -> _ValidatedOutputPath:
     suffix = {"text": "txt", "json": "json", "binary": "bin"}[output_format]
-    name = f"{_safe_tool_name(tool_name)}-{uuid.uuid4().hex}.{suffix}"
-    return name if policy.tools_use_workdir else f"{_AUTO_SAVE_ROOT}/{name}"
-
-
-def _receipt_path(policy: ToolOutputFilePolicy, validated_path: _ValidatedOutputPath) -> str:
-    """Name a saved file as the agent's tools can open it: from their workdir only by its absolute path."""
-    return str(validated_path.absolute_path) if policy.tools_use_workdir else validated_path.requested_path
+    relative = Path(_AUTO_SAVE_ROOT, f"{_safe_tool_name(tool_name)}-{uuid.uuid4().hex}.{suffix}")
+    return _ValidatedOutputPath(
+        str(relative),
+        relative,
+        policy.workspace_root.expanduser().absolute() / relative,
+        False,
+    )
 
 
 def _output_size_error(size: int, maximum: int, *, auto_save: bool) -> str:
@@ -461,14 +452,19 @@ def _output_size_error(size: int, maximum: int, *, auto_save: bool) -> str:
     return f"{kind} is {size} bytes, which exceeds the {maximum} {limit}."
 
 
+type _OutputSource = bytes | Callable[[BinaryIO], object]
+
+
 def _write_atomic(
-    write: Callable[[BinaryIO], object],
+    source: _OutputSource,
     policy: ToolOutputFilePolicy,
     relative_path: Path,
     *,
     file_mode: int | None = None,
     auto_save: bool = False,
 ) -> int | str:
+    if isinstance(source, bytes) and len(source) > policy.max_bytes:
+        return _output_size_error(len(source), policy.max_bytes, auto_save=auto_save)
     note_tool_output_write()
     try:
         # Open the workspace as spelled so a workspace replaced by a link is refused, not followed.
@@ -479,7 +475,10 @@ def _write_atomic(
         ) as dir_fd:
             name = relative_path.name
             with atomic_write_file_at(dir_fd, name, file_mode=file_mode, replace=not auto_save) as target:
-                write(target)
+                if isinstance(source, bytes):
+                    target.write(source)
+                else:
+                    source(target)
                 byte_count = target.tell()
                 if byte_count > policy.max_bytes:
                     raise _OutputTooLargeError(  # noqa: TRY301 - Abort the enclosing atomic transaction.
@@ -511,76 +510,62 @@ def write_bytes_to_output_path(
     if isinstance(validated_path, str):
         return validated_path
 
-    byte_count = len(payload)
-    if byte_count > policy.max_bytes:
-        return f"Redirected tool output is {byte_count} bytes, which exceeds the {policy.max_bytes} byte limit."
-
-    written = _write_atomic(
-        lambda target: target.write(payload),
-        policy,
-        validated_path.relative_path,
-        file_mode=file_mode,
-    )
+    written = _write_atomic(payload, policy, validated_path.relative_path, file_mode=file_mode)
     if isinstance(written, str):
         return written
     return _ToolOutputWriteResult(validated_path.absolute_path, written, validated_path.overwritten)
 
 
 def publish_output_stream(
-    request: ToolOutputFileRequest,
-    write: Callable[[BinaryIO], object],
+    policy: ToolOutputFilePolicy,
+    tool_name: str,
+    source: _OutputSource,
     *,
+    output_path: str | _ValidatedOutputPath | None = None,
     output_format: Literal["text", "json", "binary"] = "text",
     preview: str | None = None,
     metadata: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
-    """Atomically publish caller-owned chunks to an explicit or generated path, returning a canonical receipt."""
-    policy, validated_path = request.policy, request.path
-    auto_save = validated_path is None
+    """Atomically publish bytes or stream chunks to an explicit or generated path and return the receipt."""
+    auto_save = output_path is None
     try:
-        if validated_path is None:
-            relative_path = _auto_output_relative_path(policy, request.tool_name, output_format)
-            validated_path = _validate_output_path(policy, relative_path, generated=True)
-            if isinstance(validated_path, str):
-                return _error_receipt(validated_path)
-        written = _write_atomic(write, policy, validated_path.relative_path, auto_save=auto_save)
-    except (OSError, ValueError):
-        return _error_receipt("Failed to write redirected tool output.")
+        if output_path is None:
+            destination = _auto_output_path(policy, tool_name, output_format)
+        else:
+            destination = _validate_output_path(policy, output_path) if isinstance(output_path, str) else output_path
+            if isinstance(destination, str):
+                return output_error_receipt(destination, metadata)
+        written = _write_atomic(source, policy, destination.relative_path, auto_save=auto_save)
+    except (OSError, ValueError, RuntimeError):
+        return output_error_receipt("Failed to write redirected tool output.", metadata)
     if isinstance(written, str):
-        return _error_receipt(written)
+        return output_error_receipt(written, metadata)
     receipt = saved_tool_output_receipt(
-        path=_receipt_path(policy, validated_path),
+        path=str(destination.absolute_path) if policy.tools_use_workdir else destination.requested_path,
         byte_count=written,
         output_format=output_format,
-        overwritten=not auto_save and validated_path.overwritten,
+        overwritten=destination.overwritten,
     )
     if auto_save:
         receipt.update(auto_saved=True, threshold_bytes=policy.auto_save_threshold_bytes, hint=_AUTO_SAVE_READ_HINT)
+        if preview is None and isinstance(source, bytes):
+            preview = _preview_payload(source)
     if preview is not None:
         receipt["preview"] = preview
     return {"mindroom_tool_output": {**(metadata or {}), **receipt}}
 
 
-def _publish_serialized(
-    serialized: _SerializedToolOutput,
-    request: ToolOutputFileRequest,
-) -> dict[str, object]:
-    size, maximum = len(serialized.payload), request.policy.max_bytes
-    if size > maximum:
-        return _error_receipt(_output_size_error(size, maximum, auto_save=request.path is None))
-    return publish_output_stream(
-        request,
-        lambda target: target.write(serialized.payload),
-        output_format=serialized.format,
-        preview=_preview_payload(serialized.payload) if request.path is None else None,
-    )
-
-
 def _redirect_result_to_file(result: object, request: ToolOutputFileRequest) -> dict[str, object]:
     serialized = _serialize_tool_output(result)
     if isinstance(serialized, str):
-        return _error_receipt(serialized)
-    return _publish_serialized(serialized, request)
+        return output_error_receipt(serialized)
+    return publish_output_stream(
+        request.policy,
+        request.tool_name,
+        serialized.payload,
+        output_path=request.path,
+        output_format=serialized.format,
+    )
 
 
 def _serialized_auto_save_payload(
@@ -622,7 +607,7 @@ def _write_auto_saved_result(
     policy: ToolOutputFilePolicy,
     tool_name: str,
 ) -> object:
-    return _publish_serialized(serialized, ToolOutputFileRequest(policy, tool_name, None))
+    return publish_output_stream(policy, tool_name, serialized.payload, output_format=serialized.format)
 
 
 def prepare_tool_output_file(
@@ -635,7 +620,7 @@ def prepare_tool_output_file(
     normalized = normalize_output_path_argument(output_path)
     validated = _validate_output_path(policy, normalized) if normalized is not None else None
     if isinstance(validated, str):
-        return _error_receipt(validated)
+        return output_error_receipt(validated)
     return ToolOutputFileRequest(policy=policy, tool_name=tool_name, path=validated)
 
 

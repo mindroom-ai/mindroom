@@ -86,7 +86,7 @@ class ShellOutputCapture:
         # Keep the supervisor's ordinary startup independent of tool-output imports.
         from mindroom.tool_system.output_files import (  # noqa: PLC0415
             ToolOutputFilePolicy,
-            prepare_tool_output_file,
+            output_error_receipt,
             publish_output_stream,
         )
 
@@ -109,29 +109,19 @@ class ShellOutputCapture:
                 self.interruption
                 or "Shell command or output capture was interrupted; no complete output file was saved."
             )
-        if error is None:
-            try:
-                request = prepare_tool_output_file(
-                    ToolOutputFilePolicy(
-                        workspace_root=Path(self.destination.workspace_root),
-                        max_bytes=self.destination.max_bytes,
-                        tools_use_workdir=self.destination.tools_use_workdir,
-                    ),
-                    tool_name=SHELL_FUNCTION,
-                    output_path=self.destination.path,
-                )
-            except OSError:
-                error = "Failed to publish complete shell output."
-            else:
-                if not isinstance(request, dict):
-                    receipt = publish_output_stream(request, partial(self._write, return_code))
-                else:
-                    receipt = request
-                inner = receipt["mindroom_tool_output"]
-                assert isinstance(inner, dict)
-                inner.update(metadata)
-                return receipt
-        return {"mindroom_tool_output": {"status": "error", "error": error, **metadata}}
+        if error is not None:
+            return output_error_receipt(error, metadata)
+        return publish_output_stream(
+            ToolOutputFilePolicy(
+                workspace_root=Path(self.destination.workspace_root),
+                max_bytes=self.destination.max_bytes,
+                tools_use_workdir=self.destination.tools_use_workdir,
+            ),
+            SHELL_FUNCTION,
+            partial(self._write, return_code),
+            output_path=self.destination.path,
+            metadata=metadata,
+        )
 
     def _write(self, return_code: int | None, target: BinaryIO) -> None:
         if return_code:
@@ -233,14 +223,21 @@ class ShellOutputSpill:
         lines += (stdout.open_line + 1) if is_stderr else (stderr.open_line + bool(stderr.byte_count))
         return sizes > self._policy.auto_save_threshold_bytes or lines > ShellOutputBuffer.max_lines
 
-    @staticmethod
-    def _append_spooled(spool: SpoolCapture, text: str, *, is_stderr: bool) -> None:
+    def _append_spooled(self, spool: SpoolCapture, text: str, *, is_stderr: bool) -> None:
         if not text or spool.stdout.truncated or spool.stderr.truncated:
             return
         stream, other = (spool.stderr, spool.stdout) if is_stderr else (spool.stdout, spool.stderr)
-        # A combined file needs a stderr label and potentially a newline before it. Reserve those bytes up front,
-        # even if stdout is still growing and we do not know whether it will end with its own newline.
-        framing = len(_SPILL_STDERR_HEADER) + 1 if other.byte_count else 0
+        framing = 0
+        if other.byte_count:
+            framing = len(_SPILL_STDERR_HEADER)
+            if is_stderr:
+                framing += self._stdout_buf.open_line
+            elif (
+                not text.endswith("\n")
+                or spool.stdout.byte_count + other.byte_count + framing + len(text.encode()) > self._cap
+            ):
+                # A clipped stdout chunk may lose its final newline.
+                framing += 1
         stream.append(text, other_bytes=other.byte_count + framing)
 
     def close(self) -> None:
@@ -297,7 +294,6 @@ class ShellOutputSpill:
     ) -> dict[str, object] | None:
         from mindroom.tool_system.output_files import (  # noqa: PLC0415
             ToolOutputFilePolicy,
-            ToolOutputFileRequest,
             publish_output_stream,
             saved_output_envelope,
         )
@@ -311,17 +307,13 @@ class ShellOutputSpill:
             if spool is not None:
                 if spool.stdout.error or spool.stderr.error:
                     return None
-                write: Callable[[BinaryIO], object] = partial(_write_spill, spool)
+                source: bytes | Callable[[BinaryIO], object] = partial(_write_spill, spool)
                 clipped = spool.stdout.truncated or spool.stderr.truncated
             else:
                 stdout, stderr = self._stdout_buf.text(), self._stderr_buf.text()
                 data = stdout.encode() + _stderr_separator(stdout[-1:].encode(), bool(stderr)) + stderr.encode()
                 clipped = len(data) > self._cap
-                payload = data[: self._cap].decode("utf-8", errors="ignore").encode() if clipped else data
-
-                def write(target: BinaryIO) -> int:
-                    return target.write(payload)
-
+                source = data[: self._cap].decode("utf-8", errors="ignore").encode() if clipped else data
             if clipped:
                 metadata["truncated_at_bytes"] = self._cap
             policy = ToolOutputFilePolicy(
@@ -331,12 +323,7 @@ class ShellOutputSpill:
                 self._policy.tools_use_workdir,
             )
             return saved_output_envelope(
-                publish_output_stream(
-                    ToolOutputFileRequest(policy, SHELL_FUNCTION, None),
-                    write,
-                    preview=preview,
-                    metadata=metadata,
-                ),
+                publish_output_stream(policy, SHELL_FUNCTION, source, preview=preview, metadata=metadata),
             )
         finally:
             if spool is not None:
