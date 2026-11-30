@@ -852,6 +852,7 @@ def test_thread_tag_state_event_parses_as_unknown_event() -> None:
 async def test_decrypted_thread_tag_event_is_ignored() -> None:
     """Only clear state events count: a decrypted look-alike or a non-state event is not a snooze."""
     bot = MagicMock()
+    bot.orchestrator.reactive_triggers.observe_state_event = AsyncMock()
     room = nio.MatrixRoom(ROOM, "@mindroom_router:localhost")
     observe = bot.orchestrator.thread_snooze.observe_state_event
 
@@ -869,6 +870,7 @@ async def test_decrypted_thread_tag_event_is_ignored() -> None:
 async def test_thread_tag_callback_never_raises_into_nio() -> None:
     """A failure while indexing a live tag event is logged, never raised into nio's callback loop."""
     bot = MagicMock()
+    bot.orchestrator.reactive_triggers.observe_state_event = AsyncMock()
     bot.orchestrator.thread_snooze.observe_state_event.side_effect = RuntimeError("boom")
 
     room = nio.MatrixRoom(ROOM, "@mindroom_router:localhost")

@@ -149,6 +149,11 @@ class DesktopObservations:
             if step_action == "wait":
                 resolved_steps.append(ResolvedBatchStep(action="wait", parameters={"ms": step["ms"]}))
                 continue
+            if step_action == "wait_for":
+                has_non_wait_step = True
+                wait_for_body = {key: value for key, value in step.items() if key != "action"}
+                resolved_steps.append(ResolvedBatchStep(action="wait_for", parameters=wait_for_body))
+                continue
             has_non_wait_step = True
             step_state_id = step.get("state_id", batch_state_id)
             observed = self._observed_state(command, step_state_id, controller_key=controller_key)
@@ -384,15 +389,21 @@ def _resolve_target_parameters(
 def _redact_element(element: AccessibilityElement) -> AccessibilityElement:
     name = redact_sensitive_text(element.name) if element.name is not None else None
     description = redact_sensitive_text(element.description) if element.description is not None else None
+    placeholder = redact_sensitive_text(element.placeholder) if element.placeholder is not None else None
     value = element.value
     if isinstance(value, str):
         # Preserve AXSecureTextField masking (already None or bullet glyphs) while still scrubbing any leaked secrets.
         is_secure = element.role == "AXSecureTextField" or element.subrole == "AXSecureTextField"
         if not (is_secure and value and set(value) <= {"•", "*", "●"}):
             value = redact_sensitive_text(value)
-    if name == element.name and value == element.value and description == element.description:
+    if (
+        name == element.name
+        and value == element.value
+        and description == element.description
+        and placeholder == element.placeholder
+    ):
         return element
-    return replace(element, name=name, value=value, description=description)
+    return replace(element, name=name, value=value, description=description, placeholder=placeholder)
 
 
 def _redact_window(window: DesktopWindowInfo) -> DesktopWindowInfo:

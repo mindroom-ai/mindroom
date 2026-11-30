@@ -7,14 +7,16 @@ import contextlib
 import json
 import sqlite3
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Literal
+from weakref import WeakValueDictionary
 
 import nio
 from pydantic import ValidationError
 
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_agent_reply_in_room
-from mindroom.background_tasks import SupervisedLoop
+from mindroom.background_tasks import SupervisedLoop, run_blocking_until_complete
 from mindroom.event_journal import ConversationCursor
 from mindroom.event_sources import EventSourceRegistry
 from mindroom.hooks.execution import judgment_observation
@@ -78,6 +80,7 @@ _REFETCH_WAIT_SECONDS = 600.0
 _ROOM_MEMBER_CACHE_TTL_SECONDS = 30.0
 _MAX_MESSAGES_PER_POLL = 50
 _MAX_FIRINGS_PER_DRAIN = 50
+_MAX_OBSERVED_STATE_EVENTS = 2048
 _STORE_PERSIST_ERRORS = (ReactiveTriggerStoreError, sqlite3.Error)
 
 _MessageDecision = Literal["allow", "skip", "hold"]
@@ -235,6 +238,8 @@ class ReactiveTriggerService:
             )
         )
         self._live_during_restore: dict[str, set[tuple[str, str]]] = {}
+        self._tag_observe_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._observed_state_events: OrderedDict[tuple[str, str, str, str, bool], None] = OrderedDict()
 
         self._unfinished_waits: dict[str, tuple[str, float]] = {}
         self._refetch_waits: dict[str, tuple[str, float]] = {}
@@ -309,6 +314,7 @@ class ReactiveTriggerService:
         self._refetch_waits.clear()
         self._unfinished_waits.clear()
         self._room_member_cache.clear()
+        self._observed_state_events.clear()
 
     def notify_work(self, *, poll_github_prs: bool = True, poll_script_checks: bool = True) -> None:
         """Wake the delivery loop immediately when new reactive trigger work is enqueued."""
@@ -537,7 +543,7 @@ class ReactiveTriggerService:
             return 0
         return await asyncio.to_thread(self._store.prune_old_firings)
 
-    def observe_state_event(self, room_id: str, source: Mapping[str, object]) -> None:
+    async def observe_state_event(self, room_id: str, source: Mapping[str, object]) -> None:
         """Observe one live raw Matrix thread tag state event for enabled thread_tag rules."""
         if self._store is None:
             return
@@ -547,46 +553,51 @@ class ReactiveTriggerService:
         observed = _extract_thread_tag_observation(source)
         if observed is None:
             return
-        thread_root_id, tag, tag_present, state_event_id, actor = observed
-        live_keys = self._live_during_restore.get(room_id)
-        if live_keys is not None:
+        thread_root_id, tag, tag_present, state_event_id, _ = observed
+        dedupe_key = (room_id, state_event_id, thread_root_id, tag, tag_present) if state_event_id is not None else None
+        if self._seen_state_event(dedupe_key):
+            return
+        if (live_keys := self._live_during_restore.get(room_id)) is not None:
             live_keys.add((thread_root_id, tag))
-        self._handle_thread_tag_observation(
-            room_id=room_id,
-            thread_root_id=thread_root_id,
-            tag=tag,
-            tag_present=tag_present,
-            state_event_id=state_event_id,
-            actor=actor,
-            config=config,
-        )
+
+        async with self._tag_observe_lock(room_id):
+            if self._seen_state_event(dedupe_key):
+                return
+            enqueued = await run_blocking_until_complete(self._handle_thread_tag_observation, room_id, observed, config)
+            if dedupe_key is not None:
+                self._observed_state_events[dedupe_key] = None
+                while len(self._observed_state_events) > _MAX_OBSERVED_STATE_EVENTS:
+                    self._observed_state_events.popitem(last=False)
+            if enqueued:
+                self.notify_work()
+
+    def _tag_observe_lock(self, room_id: str) -> asyncio.Lock:
+        lock = self._tag_observe_locks.get(room_id)
+        if lock is None:
+            self._tag_observe_locks[room_id] = lock = asyncio.Lock()
+        return lock
+
+    def _seen_state_event(self, dedupe_key: tuple[str, str, str, str, bool] | None) -> bool:
+        if dedupe_key is None or dedupe_key not in self._observed_state_events:
+            return False
+        self._observed_state_events.move_to_end(dedupe_key)
+        return True
 
     def _handle_thread_tag_observation(
         self,
-        *,
         room_id: str,
-        thread_root_id: str,
-        tag: str,
-        tag_present: bool,
-        state_event_id: str | None,
-        actor: str | None,
+        observed: tuple[str, str, bool, str | None, str | None],
         config: Config,
-    ) -> None:
-        """Reconcile one thread tag state observation against enabled thread_tag rules."""
-        if self._store is None:
-            return
+    ) -> bool:
+        """Reconcile a tag observation, returning whether any enabled rule enqueued a firing."""
+        thread_root_id, tag, tag_present, state_event_id, actor = observed
         now = time.time()
-        rules = self._store.list_triggers(
-            include_disabled=False,
-            source_type="thread_tag",
-            source_room_id=room_id,
-        )
-        for rule in rules:
-            if not isinstance(rule.source, ThreadTagSourceSpec) or _is_rule_expired(rule, now):
-                continue
+        enqueued = False
+        for rule in self._enabled_thread_tag_rules_for_room_sync(room_id, now=now):
+            assert isinstance(rule.source, ThreadTagSourceSpec)
             if rule.source.thread_id != thread_root_id or rule.source.tag.lower() != tag:
                 continue
-            self._handle_thread_tag_observation_for_rule(
+            enqueued |= self._handle_thread_tag_observation_for_rule(
                 rule=rule,
                 room_id=room_id,
                 thread_root_id=thread_root_id,
@@ -597,6 +608,7 @@ class ReactiveTriggerService:
                 now=now,
                 allow_enqueue=is_human_requester_id(rule.owner_user_id, config, self.runtime_paths),
             )
+        return enqueued
 
     def _handle_thread_tag_observation_for_rule(
         self,
@@ -610,8 +622,8 @@ class ReactiveTriggerService:
         actor: str | None,
         now: float,
         allow_enqueue: bool = True,
-    ) -> None:
-        """Apply transition logic for one thread_tag rule and atomically update checkpoint + optional firing."""
+    ) -> bool:
+        """Apply transition logic for one rule, returning whether its checkpoint update enqueued a firing."""
         assert self._store is not None
         assert isinstance(rule.source, ThreadTagSourceSpec)
 
@@ -621,7 +633,7 @@ class ReactiveTriggerService:
             and checkpoint.tag_present == tag_present
             and state_event_id == checkpoint.state_event_id
         ):
-            return
+            return False
 
         matches_transition = (
             allow_enqueue
@@ -632,45 +644,34 @@ class ReactiveTriggerService:
                 or (rule.source.transition == "removed" and not tag_present)
             )
         )
-        if not matches_transition:
-            self._store.update_thread_checkpoint_and_enqueue(
-                rule.trigger_id,
-                tag_present=tag_present,
-                state_event_id=state_event_id,
-                expected_rule_uid=rule.rule_uid,
+        event: TriggerEvent | None = None
+        if matches_transition:
+            event = TriggerEvent(
+                source_type="thread_tag",
+                source_id=room_id,
+                kind=f"thread_tag.{rule.source.transition}",
+                event_id=state_event_id
+                or f"tag:{room_id}:{thread_root_id}:{tag}:{rule.source.transition}:{int(now * 1000)}",
+                timestamp=now,
+                room_id=room_id,
+                thread_id=thread_root_id,
+                actor=actor,
+                data={
+                    "room_id": room_id,
+                    "thread_id": thread_root_id,
+                    "tag": tag,
+                    "transition": rule.source.transition,
+                    "state_event_id": state_event_id,
+                },
             )
-            return
-
-        dedupe_key = state_event_id or (
-            f"tag:{room_id}:{thread_root_id}:{tag}:{rule.source.transition}:{int(now * 1000)}"
-        )
-        event = TriggerEvent(
-            source_type="thread_tag",
-            source_id=room_id,
-            kind=f"thread_tag.{rule.source.transition}",
-            event_id=dedupe_key,
-            timestamp=now,
-            room_id=room_id,
-            thread_id=thread_root_id,
-            actor=actor,
-            data={
-                "room_id": room_id,
-                "thread_id": thread_root_id,
-                "tag": tag,
-                "transition": rule.source.transition,
-                "state_event_id": state_event_id,
-            },
-        )
-        enqueued = self._store.update_thread_checkpoint_and_enqueue(
+        return self._store.update_thread_checkpoint_and_enqueue(
             rule.trigger_id,
             tag_present=tag_present,
             state_event_id=state_event_id,
-            firing_dedupe_key=dedupe_key,
+            firing_dedupe_key=None if event is None else event.event_id,
             event=event,
             expected_rule_uid=rule.rule_uid,
         )
-        if enqueued:
-            self.notify_work()
 
     async def restore_room(self, bot: AgentBot, room_id: str) -> None:
         """Reconcile thread_tag rules against room state on startup/join without reading rooms lacking rules."""
@@ -706,7 +707,21 @@ class ReactiveTriggerService:
                 logger.warning("reactive_triggers_room_state_unread", room_id=room_id, error=str(response))
                 self._retry_restore_later(room_id)
                 return
-            self._reconcile_room_state_snapshot(room_id, rules, response.events, live_keys)
+            async with self._tag_observe_lock(room_id):
+                joined_members = _joined_members_from_raw_events(response.events)
+                self._room_member_cache[room_id] = (joined_members, time.monotonic())
+                config = self.config_provider()
+                enqueued = await run_blocking_until_complete(
+                    self._reconcile_room_state_snapshot,
+                    room_id,
+                    rules,
+                    response.events,
+                    frozenset(live_keys),
+                    joined_members,
+                    config,
+                )
+                if enqueued:
+                    self.notify_work()
             self._restored_rooms.add(room_id)
         except asyncio.CancelledError:
             raise
@@ -721,14 +736,14 @@ class ReactiveTriggerService:
         room_id: str,
         rules: Sequence[ReactiveTriggerRecord],
         events: Sequence[object],
-        live_keys: set[tuple[str, str]],
-    ) -> None:
-        """Apply a room state snapshot to every enabled thread_tag rule not superseded by live events."""
-        config = self.config_provider()
+        live_keys: frozenset[tuple[str, str]],
+        joined_members: frozenset[str],
+        config: Config,
+    ) -> bool:
+        """Reconcile rules not superseded by live events, returning whether any enqueued a firing."""
         snapshot_tags = _snapshot_thread_tags(events)
-        joined_members = _joined_members_from_raw_events(events)
-        self._room_member_cache[room_id] = (joined_members, time.monotonic())
         reconcile_now = time.time()
+        enqueued = False
         for rule in rules:
             if not isinstance(rule.source, ThreadTagSourceSpec):
                 continue
@@ -746,7 +761,7 @@ class ReactiveTriggerService:
                 config,
                 self.runtime_paths,
             )
-            self._handle_thread_tag_observation_for_rule(
+            enqueued |= self._handle_thread_tag_observation_for_rule(
                 rule=rule,
                 room_id=room_id,
                 thread_root_id=rule.source.thread_id,
@@ -757,12 +772,15 @@ class ReactiveTriggerService:
                 now=reconcile_now,
                 allow_enqueue=allow_enqueue,
             )
+        return enqueued
 
     async def _enabled_thread_tag_rules_for_room(self, room_id: str, *, now: float) -> list[ReactiveTriggerRecord]:
+        return await asyncio.to_thread(self._enabled_thread_tag_rules_for_room_sync, room_id, now=now)
+
+    def _enabled_thread_tag_rules_for_room_sync(self, room_id: str, *, now: float) -> list[ReactiveTriggerRecord]:
         """Return enabled, unexpired thread_tag rules watching room_id."""
         assert self._store is not None
-        rules = await asyncio.to_thread(
-            self._store.list_triggers,
+        rules = self._store.list_triggers(
             include_disabled=False,
             source_type="thread_tag",
             source_room_id=room_id,

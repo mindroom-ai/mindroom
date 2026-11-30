@@ -1001,6 +1001,10 @@
               "type": "boolean",
               "description": "Compact snapshot output (desktop requires stable targeting)."
             },
+            "diff": {
+              "type": "boolean",
+              "description": "Return compact incremental snapshot diff against previous snapshot (default False; desktop requires stable targeting)."
+            },
             "depth": {
               "type": "integer",
               "description": "Snapshot depth."
@@ -3847,11 +3851,13 @@
                 "set_value",
                 "scroll_element",
                 "perform_action",
+                "select_text",
                 "click",
                 "double_click",
                 "hover",
                 "drag",
                 "type_text",
+                "paste",
                 "scroll",
                 "keypress",
                 "batch"
@@ -3903,6 +3909,27 @@
               ],
               "default": "left"
             },
+            "click_count": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3,
+              "default": 1,
+              "description": "Optional click count (1-3) for click or click_element."
+            },
+            "modifiers": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "alt",
+                  "cmd",
+                  "ctrl",
+                  "shift"
+                ]
+              },
+              "maxItems": 4,
+              "description": "Optional modifier keys (cmd, shift, alt, ctrl) held during click or click_element."
+            },
             "start_x": {
               "type": "integer",
               "minimum": 0,
@@ -3933,7 +3960,27 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 2000,
-              "description": "Text for type_text (without element_ref/element_index, no newlines/tabs/control chars; use keypress for Enter/Tab)."
+              "description": "Text for type_text (without element_ref/element_index, no newlines/tabs/control chars; use keypress for Enter/Tab), paste (supports multiline text/md/html), or select_text substring match."
+            },
+            "format": {
+              "type": "string",
+              "enum": [
+                "html",
+                "md",
+                "text"
+              ],
+              "default": "text",
+              "description": "Paste format: text (default), md (Markdown->HTML), or html."
+            },
+            "start": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "0-based inclusive start character index for select_text."
+            },
+            "end": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "0-based exclusive end character index for select_text."
             },
             "direction": {
               "type": "string",
@@ -3958,6 +4005,7 @@
                   "a",
                   "backspace",
                   "c",
+                  "cmd",
                   "command",
                   "ctrl",
                   "delete",
@@ -3968,12 +4016,16 @@
                   "escape",
                   "f",
                   "home",
+                  "k",
+                  "l",
                   "left",
                   "pagedown",
                   "pageup",
                   "return",
                   "right",
+                  "s",
                   "shift",
+                  "space",
                   "tab",
                   "up",
                   "v",
@@ -3983,7 +4035,7 @@
               },
               "minItems": 1,
               "maxItems": 3,
-              "description": "Navigation, shift+nav, command/ctrl+a/c/x/v/z/f, or command/ctrl+shift+z (no global shortcuts; optional element_ref/element_index targets a specific focusable element)."
+              "description": "Navigation (including space), shift+nav/return, command/ctrl+a/c/x/v/z/f/s/l/k/enter, or command/ctrl+shift+z/f (no OS shortcuts; optional element_ref/element_index targets one element)."
             },
             "steps": {
               "type": "array",
@@ -3998,14 +4050,17 @@
                       "set_value",
                       "scroll_element",
                       "perform_action",
+                      "select_text",
                       "click",
                       "double_click",
                       "hover",
                       "drag",
                       "type_text",
+                      "paste",
                       "scroll",
                       "keypress",
-                      "wait"
+                      "wait",
+                      "wait_for"
                     ]
                   },
                   "state_id": {
@@ -4044,6 +4099,24 @@
                       "right"
                     ]
                   },
+                  "click_count": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 3
+                  },
+                  "modifiers": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "alt",
+                        "cmd",
+                        "ctrl",
+                        "shift"
+                      ]
+                    },
+                    "maxItems": 4
+                  },
                   "start_x": {
                     "type": "integer",
                     "minimum": 0,
@@ -4074,6 +4147,22 @@
                     "minLength": 1,
                     "maxLength": 2000
                   },
+                  "format": {
+                    "type": "string",
+                    "enum": [
+                      "html",
+                      "md",
+                      "text"
+                    ]
+                  },
+                  "start": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "end": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
                   "direction": {
                     "type": "string",
                     "enum": [
@@ -4096,6 +4185,7 @@
                         "a",
                         "backspace",
                         "c",
+                        "cmd",
                         "command",
                         "ctrl",
                         "delete",
@@ -4106,12 +4196,16 @@
                         "escape",
                         "f",
                         "home",
+                        "k",
+                        "l",
                         "left",
                         "pagedown",
                         "pageup",
                         "return",
                         "right",
+                        "s",
                         "shift",
+                        "space",
                         "tab",
                         "up",
                         "v",
@@ -4127,6 +4221,27 @@
                     "minimum": 1,
                     "maximum": 2000,
                     "description": "Milliseconds to wait (wait step only)."
+                  },
+                  "role": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256
+                  },
+                  "state": {
+                    "type": "string",
+                    "enum": [
+                      "present",
+                      "absent"
+                    ]
+                  },
+                  "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 2000
+                  },
+                  "window_id": {
+                    "type": "integer",
+                    "minimum": 1
                   }
                 },
                 "required": [

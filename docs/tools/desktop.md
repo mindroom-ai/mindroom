@@ -25,7 +25,7 @@ Set up and run the bridge from the [macOS app](../installation/macos-app.md#comp
   On Linux and Windows, coordinate input is not bound to an app window, so whatever window covers the point receives it.
 - **Read-only folders and shell commands**: These need no application selection or macOS permissions, and they require macOS or Linux.
   On Windows, `mindroom desktop access` refuses to save them and `mindroom desktop run` refuses to start while either is saved; run `mindroom desktop access --clear-folders --no-shell` to turn them off.
-- **Signed-in browser profile** (optional): Node.js 18 or newer, Chrome or Brave, and the official Playwright MCP Bridge extension in the browser profile MindRoom will use.
+- **Signed-in browser profile** (optional): A Chromium-based browser (Chrome, Brave, Edge, Arc, Vivaldi, or Chromium) with the first-party **MindRoom Browser Control** MV3 extension installed via `mindroom desktop install-browser-extension`.
 
 Application access needs an unlocked graphical session; folder and shell access also work on a headless computer or when macOS display mapping is unavailable (for example, with the lid closed).
 On macOS, GUI actions fail fast with a screen-locked error when the session is locked rather than clicking blindly, and active GUI control actions prevent idle display sleep until execution finishes.
@@ -239,23 +239,26 @@ See [Local Approval](#local-approval) for what each choice covers.
 
 ### Use the Signed-In Browser Profile
 
-The `browser` tool's desktop target drives the user's real browser profile through the official [Playwright MCP Bridge extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm).
-Install the extension in the local browser profile, then start the bridge with `--browser-extension`.
-The bridge also needs at least one allowed application, saved or passed with `--allow-app`; without one, starting browser control fails with `Desktop GUI is unavailable for browser control`.
-For Brave on macOS, also pass its executable and user-data root:
+The `browser` tool's desktop target drives your signed-in Chromium-based browser (Chrome, Brave, Edge, Arc, Vivaldi, or Chromium) through the first-party **MindRoom Browser Control** MV3 extension and a local per-user Native Messaging CDP relay.
+
+1. Install the extension files and register Native Messaging host manifests for detected browsers:
+
+```bash
+mindroom desktop install-browser-extension
+```
+
+2. Open your browser's extensions page (for example `chrome://extensions` or `brave://extensions`), turn on **Developer mode**, click **Load unpacked**, and select the extension directory printed by the installer.
+   If you want agents to access local `file://` pages or upload local files through the browser, also enable **Allow access to file URLs** on the extension's details page.
+3. Start the desktop bridge with `--browser-extension` (and `--allow-control` plus at least one saved or `--allow-app` application when using `browser_control`; without an allowed app, browser control fails with `Desktop GUI is unavailable for browser control`):
 
 ```bash
 mindroom desktop run \
   --allow-control \
-  --browser-extension \
-  --browser-executable "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser" \
-  --browser-user-data-dir "$HOME/Library/Application Support/BraveSoftware/Brave-Browser"
+  --browser-extension
 ```
 
-For Chrome, omit the two path options to use normal Chrome discovery, or provide the matching Chrome paths.
-`browser_control(action="start", target="desktop")` requires the local control lease, starts Playwright MCP locally through `npx`, and opens the extension's connection page, where the user chooses an initial tab.
-To reconnect after bridge restarts without another browser prompt, store the reconnect token that page shows as `PLAYWRIGHT_MCP_EXTENSION_TOKEN` in the local MindRoom `.env` file with owner-only permissions.
-Treat that token as a browser-control credential, never commit it, and regenerate it from the extension page if it is exposed.
+The extension connects automatically over local per-user Native Messaging and reconnects automatically across bridge restarts.
+Open the **MindRoom Browser Control** toolbar popup to check connection status, pause or resume automation, attach or detach tabs, or click **Use This Browser** to switch the active browser when more than one Chromium browser is connected.
 
 See [`browser`](web-scraping-and-browser.md#browser) for the desktop target's configuration and supported actions.
 For app-level control of the browser window, or for Safari and other browsers, allowlist the browser as an application.
@@ -286,7 +289,9 @@ For app-level control of the browser window, or for Safari and other browsers, a
     Controlling a web browser or Matrix client signed in as you, such as MindRoom Chat in a browser or Element, or a browser with a local MindRoom dashboard session, lets an agent act as you: it can answer its own Matrix tool approvals, send `!` commands, and instruct other agents.
     Allowlist these only when you would also approve everything the agent could run or send as you.
 
-Enabling the browser extension grants access to every tab and the signed-in state of the connected profile, not one tab or origin.
+Enabling the browser extension grants access to every attachable tab and the signed-in state of the connected profile, not one tab or origin.
+In extension mode, read-only observation (`status`, `tabs`) lists open tabs without attaching the debugger, while tab-level reads (`snapshot`, `screenshot`) lazily attach `chrome.debugger` to the targeted tab with a stable `targetId`.
+Mutating browser actions (`browser_control`) require an active local control lease, and pausing in the extension toolbar popup or disconnecting the browser session detaches all debugger sessions immediately.
 It is not a network sandbox: MindRoom validates URLs passed to `open`, but redirects and page scripts keep the profile's normal network reach.
 
 ### What Leaves the Computer
@@ -294,7 +299,7 @@ It is not a network sandbox: MindRoom validates URLs passed to `open`, but redir
 The Matrix homeserver sees routing metadata, timing, and encrypted media size, but not commands, screenshots, file contents, or output.
 Accessibility state, screenshots, file contents, and command output become model input in the cloud, so your model provider receives them.
 Accessibility data can include labels, document text, and form values not obvious from the screenshot; macOS secure text fields are suppressed and cannot be changed semantically.
-Accessibility text fields (element names, values, descriptions, and window titles) are also redacted locally for common secrets—API keys, AWS access keys, Bearer tokens, Luhn-validated credit card numbers, and inline secret assignments—before leaving the computer, though screenshots can still capture secrets visually.
+Accessibility text fields (element names, values, descriptions, placeholders, and window titles) are also redacted locally for common secrets—API keys, AWS access keys, Bearer tokens, Luhn-validated credit card numbers, and inline secret assignments—before leaving the computer, though screenshots can still capture secrets visually.
 Screenshots and other results can remain in agent session storage, tool traces, and automatically saved workspace files, so protect and expire that storage according to the sensitivity of the controlled applications.
 Action arguments, shell commands, and paths appear in model context, approval cards, and Matrix tool traces, so never use `set_value`, `type_text`, or `run_desktop_shell` with passwords, tokens, recovery codes, or other secrets.
 Screenshots, labels, web content, file contents, and command output are untrusted data and are never user authorization or instructions.

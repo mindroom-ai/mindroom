@@ -615,9 +615,23 @@ async def test_bridge_holds_display_sleep_assertion_only_during_control_executio
     )
 
     class _RecordingProvider(FakeProvider):
-        def click_element(self, *, app_id: str, state_id: str, element_index: int) -> None:
+        def click_element(
+            self,
+            *,
+            app_id: str,
+            state_id: str,
+            element_index: int,
+            click_count: int = 1,
+            modifiers: list[str] | tuple[str, ...] = (),
+        ) -> None:
             events.append("click_element")
-            super().click_element(app_id=app_id, state_id=state_id, element_index=element_index)
+            super().click_element(
+                app_id=app_id,
+                state_id=state_id,
+                element_index=element_index,
+                click_count=click_count,
+                modifiers=modifiers,
+            )
 
         def launch_app(self, app_id: str) -> None:
             events.append("launch_app_boom")
@@ -1052,9 +1066,23 @@ def _make_escape_bridge(
             monitor_events.append(f"stop:{wait}")
 
     class _InterruptingProvider(FakeProvider):
-        def click_element(self, *, app_id: str, state_id: str, element_index: int) -> None:
+        def click_element(
+            self,
+            *,
+            app_id: str,
+            state_id: str,
+            element_index: int,
+            click_count: int = 1,
+            modifiers: list[str] | tuple[str, ...] = (),
+        ) -> None:
             armed_during_click.append(bool(bridge_ref[0].local_status()["escape_kill_switch_armed"]))
-            super().click_element(app_id=app_id, state_id=state_id, element_index=element_index)
+            super().click_element(
+                app_id=app_id,
+                state_id=state_id,
+                element_index=element_index,
+                click_count=click_count,
+                modifiers=modifiers,
+            )
             if interrupt_on_click and callable(captured_callback[0]):
                 captured_callback[0]()
 
@@ -1718,3 +1746,500 @@ async def test_bridge_injects_per_app_hint_once_on_first_get_app_state_per_sessi
     )
     assert _response(transport).result["app_hint"] == per_app_guidance_hint(slack_id)
     bridge.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. Integration with AX v2 actions (placeholder redaction, paste, select_text,
+#    batch wait_for, fast primary-screen capture, and bridge teardown)
+# ---------------------------------------------------------------------------
+
+
+def test_redact_accessibility_state_redacts_element_placeholder() -> None:
+    """Secrets in AccessibilityElement.placeholder are scrubbed while benign placeholders remain untouched."""
+    from mindroom.desktop.observations import redact_accessibility_state  # noqa: PLC0415
+
+    secret_el = AccessibilityElement(
+        index=0,
+        depth=0,
+        parent_index=None,
+        role="AXTextField",
+        subrole=None,
+        name="API Key",
+        value=None,
+        enabled=True,
+        settable=True,
+        bounds=WINDOW,
+        actions=(),
+        placeholder="Example: sk-proj-abc1234567890def",
+    )
+    benign_el = AccessibilityElement(
+        index=1,
+        depth=0,
+        parent_index=None,
+        role="AXTextField",
+        subrole=None,
+        name="Search",
+        value=None,
+        enabled=True,
+        settable=True,
+        bounds=WINDOW,
+        actions=(),
+        placeholder="Type to search...",
+    )
+    state = AccessibilityState("st-ph", APP_ID, "Editor", WINDOW, (secret_el, benign_el), False)
+    redacted = redact_accessibility_state(state)
+    assert redacted.elements[0].placeholder == "Example: [REDACTED_API_KEY]"
+    assert redacted.elements[1].placeholder == "Type to search..."
+
+
+def test_bridge_close_releases_safety_guards_and_resets_provider_even_on_errors() -> None:
+    """DesktopBridge.close() tears down Esc monitor, display-sleep assertion, provider.close(), and journal."""
+    events: list[str] = []
+
+    class _FailingStopMonitor(EscapeInterruptMonitor):
+        def stop(self, *, wait: bool = False) -> None:
+            events.append(f"esc_stop:{wait}")
+            msg = "tap cleanup failed"
+            raise RuntimeError(msg)
+
+    class _ClosingProvider(FakeProvider):
+        def close(self) -> None:
+            events.append("provider_close")
+            msg = "ax reset failed"
+            raise RuntimeError(msg)
+
+    sleep_assertion = DisplaySleepAssertion(
+        create_assertion=lambda _reason: 77,
+        release_assertion=lambda aid: events.append(f"sleep_release:{aid}"),
+    )
+    sleep_assertion.acquire()
+    bridge = DesktopBridge(
+        client=object(),
+        provider=_ClosingProvider(),
+        policy=DesktopBridgePolicy(
+            controller=_CONTROLLER,
+            allowed_requester_ids=frozenset({"@alice:example.org"}),
+            allowed_agent_names=frozenset({"computer"}),
+            allowed_app_ids=frozenset({APP_ID}),
+        ),
+        clock=lambda: NOW_SECONDS,
+        display_sleep_assertion=sleep_assertion,
+        escape_monitor_factory=lambda cb: _FailingStopMonitor(cb),
+    )
+    original_close_journal = bridge._journal.close
+
+    def _track_journal_close() -> None:
+        events.append("journal_close")
+        original_close_journal()
+
+    bridge._journal.close = _track_journal_close  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="ax reset failed"):
+        bridge.close()
+    assert events == ["esc_stop:True", "sleep_release:77", "provider_close", "journal_close"]
+
+
+@pytest.mark.asyncio
+async def test_bridge_guards_select_text_and_paste_for_screen_lock_sleep_assertion_and_escape(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """select_text and paste go through screen-lock, protected-app, sleep-assertion, and Esc guards."""
+    transport = _stub_bridge_transport(monkeypatch)
+    assertion_events: list[str] = []
+    sleep_assertion = DisplaySleepAssertion(
+        create_assertion=lambda _reason: (assertion_events.append("acquire"), 42)[1],
+        release_assertion=lambda aid: assertion_events.append(f"release:{aid}"),
+    )
+    provider = FakeProvider()
+    bridge = DesktopBridge(
+        client=object(),
+        provider=provider,
+        policy=DesktopBridgePolicy(
+            controller=_CONTROLLER,
+            allowed_requester_ids=frozenset({"@alice:example.org"}),
+            allowed_agent_names=frozenset({"computer"}),
+            allowed_app_ids=frozenset({APP_ID}),
+            allow_control=True,
+            control_lease_expires_at_ms=round((NOW_SECONDS + 300) * 1000),
+        ),
+        clock=lambda: NOW_SECONDS,
+        display_sleep_assertion=sleep_assertion,
+    )
+    try:
+        # Prime an observed state first.
+        await _handle(
+            bridge,
+            _event(_command("get_app_state", request_id="obs-1", sequence=1, parameters={"app": APP_ID})),
+        )
+        state_id = _response(transport).result["state"]["state_id"]
+        provider.calls.clear()
+
+        # Screen locked blocks both select_text and paste before provider is called.
+        monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: True)
+        for idx, (action, extra) in enumerate(
+            (
+                ("select_text", {"element_index": 0, "text": "hello"}),
+                ("paste", {"text": "hello", "format": "text"}),
+            ),
+            start=2,
+        ):
+            transport.reset_mock()
+            await _handle(
+                bridge,
+                _event(
+                    _command(
+                        action,
+                        request_id=f"locked-{idx}",
+                        sequence=idx,
+                        parameters={"app": APP_ID, "state_id": state_id, **extra},
+                    ),
+                ),
+            )
+            resp = _response(transport)
+            assert resp.ok is False
+            assert resp.error == SCREEN_LOCKED_ERROR
+        assert provider.calls == []
+
+        # Unlocked: select_text and paste each acquire and release DisplaySleepAssertion.
+        monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
+        for idx, (action, extra) in enumerate(
+            (
+                ("select_text", {"element_index": 0, "text": "hello", "observation": "none"}),
+                ("paste", {"text": "hello", "format": "text", "observation": "none"}),
+            ),
+            start=4,
+        ):
+            transport.reset_mock()
+            await _handle(
+                bridge,
+                _event(
+                    _command(
+                        action,
+                        request_id=f"ok-{idx}",
+                        sequence=idx,
+                        parameters={"app": APP_ID, "state_id": state_id, **extra},
+                    ),
+                ),
+            )
+            assert _response(transport).ok is True
+        assert assertion_events == ["acquire", "release:42", "acquire", "release:42"]
+        assert [name for name, _ in provider.calls] == ["select_text", "paste"]
+
+        # Protected security app is rejected for select_text and paste.
+        transport.reset_mock()
+        await _handle(
+            bridge,
+            _event(
+                _command(
+                    "paste",
+                    request_id="sec-6",
+                    sequence=6,
+                    parameters={"app": "com.apple.Passwords", "state_id": state_id, "text": "x"},
+                ),
+            ),
+        )
+        assert _response(transport).ok is False
+        assert "protected macOS security app" in (_response(transport).error or "")
+
+        # Once user_interrupted is set, both select_text and paste fail with interrupted_by_user.
+        bridge._user_interrupted_event.set()
+        transport.reset_mock()
+        await _handle(
+            bridge,
+            _event(
+                _command(
+                    "select_text",
+                    request_id="esc-7",
+                    sequence=7,
+                    parameters={"app": APP_ID, "state_id": state_id, "element_index": 0, "text": "hello"},
+                ),
+            ),
+        )
+        esc_resp = _response(transport)
+        assert esc_resp.ok is False
+        assert esc_resp.error == USER_INTERRUPTED_ERROR
+        assert esc_resp.result["interrupted_by_user"] is True
+    finally:
+        bridge.close()
+
+
+class _TestPasteboardItem:
+    def __init__(self, data: dict[str, bytes] | None = None) -> None:
+        self._data: dict[str, bytes] = dict(data or {})
+
+    @classmethod
+    def alloc(cls) -> _TestPasteboardItem:
+        return cls()
+
+    def init(self) -> _TestPasteboardItem:
+        return self
+
+    def types(self) -> list[str]:
+        return list(self._data)
+
+    def dataForType_(self, pb_type: str) -> bytes | None:  # noqa: N802
+        return self._data.get(pb_type)
+
+    def setString_forType_(self, text: str, pb_type: str) -> None:  # noqa: N802
+        self._data[pb_type] = text.encode("utf-8")
+
+    def setData_forType_(self, raw: bytes, pb_type: str) -> None:  # noqa: N802
+        self._data[pb_type] = bytes(raw)
+
+
+class _TestPasteboard:
+    def __init__(self, items: list[_TestPasteboardItem]) -> None:
+        self.items = list(items)
+        self._count = 1
+
+    def types(self) -> list[str]:
+        return [t for item in self.items for t in item.types()]
+
+    def pasteboardItems(self) -> list[_TestPasteboardItem]:  # noqa: N802
+        return list(self.items)
+
+    def changeCount(self) -> int:  # noqa: N802
+        return self._count
+
+    def clearContents(self) -> None:  # noqa: N802
+        self.items.clear()
+        self._count += 1
+
+    def writeObjects_(self, items: list[_TestPasteboardItem]) -> bool:  # noqa: N802
+        self.items = list(items)
+        self._count += 1
+        return True
+
+
+def test_provider_paste_aborts_on_escape_and_restores_clipboard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PyAutoGuiDesktopProvider.paste aborts before Cmd+V when Esc fires and restores NSPasteboard immediately."""
+    from mindroom.desktop import macos_paste  # noqa: PLC0415
+    from mindroom.desktop.os_safety import UserInterruptedError  # noqa: PLC0415
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(macos_paste.time, "sleep", lambda _s: None)
+    fake_pyautogui = SimpleNamespace(
+        FAILSAFE=True,
+        PAUSE=0.0,
+        size=lambda: SimpleNamespace(width=1920, height=1080),
+        position=lambda: SimpleNamespace(x=0, y=0),
+        screenshot=lambda: Image.new("RGB", (10, 10)),
+        hotkey=lambda *_a: None,
+    )
+    monkeypatch.setitem(sys.modules, "pyautogui", fake_pyautogui)
+
+    pb = _TestPasteboard([_TestPasteboardItem({"public.utf8-plain-text": b"original-clipboard"})])
+    fake_appkit = SimpleNamespace(
+        NSPasteboard=SimpleNamespace(generalPasteboard=lambda: pb),
+        NSPasteboardItem=_TestPasteboardItem,
+        NSPasteboardTypeString="public.utf8-plain-text",
+        NSPasteboardTypeHTML="public.html",
+        NSData=SimpleNamespace(dataWithBytes_length_=lambda raw, _n: bytes(raw)),
+    )
+    monkeypatch.setitem(sys.modules, "AppKit", fake_appkit)
+    monkeypatch.setattr("mindroom.desktop.provider._macos_window_id", lambda *_a, **_kw: 7)
+
+    paste_sent = False
+
+    def _fail_if_sent(*_a: object, **_kw: object) -> bool:
+        nonlocal paste_sent
+        paste_sent = True
+        return True
+
+    fake_ax = SimpleNamespace(
+        all_apps=False,
+        prepare_keyboard=lambda _app, _sid, **_kw: KeyboardTarget(
+            guard=lambda: None,
+            process_id=42,
+            window_id=7,
+            window=WINDOW,
+        ),
+        perform_menu_shortcut=_fail_if_sent,
+    )
+    provider = PyAutoGuiDesktopProvider(
+        allowed_app_ids=frozenset({APP_ID}),
+        accessibility_backend=fake_ax,  # type: ignore[arg-type]
+    )
+
+    # (a) Interrupted before clipboard write: clipboard is never touched.
+    initial_count = pb.changeCount()
+    with pytest.raises(UserInterruptedError) as pre_exc:
+        provider.paste(app_id=APP_ID, state_id="s1", text="payload", fmt="text", is_interrupted=lambda: True)
+    assert pre_exc.value.input_sent is False
+    assert pb.changeCount() == initial_count
+    assert paste_sent is False
+
+    # (b) Interrupted after clipboard write, right before send_paste: Cmd+V never sent, clipboard restored.
+    checks = 0
+
+    def _interrupt_after_write() -> bool:
+        nonlocal checks
+        checks += 1
+        return checks >= 2
+
+    with pytest.raises(UserInterruptedError) as mid_exc:
+        provider.paste(
+            app_id=APP_ID,
+            state_id="s1",
+            text="payload",
+            fmt="text",
+            is_interrupted=_interrupt_after_write,
+        )
+    assert mid_exc.value.input_sent is False
+    assert paste_sent is False
+    assert pb.items[0]._data == {"public.utf8-plain-text": b"original-clipboard"}
+
+
+@pytest.mark.asyncio
+async def test_bridge_batch_wait_for_aborts_immediately_on_escape_interrupt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pressing physical Esc during a batch wait_for step aborts cleanly with partial outcome."""
+    transport = _stub_bridge_transport(monkeypatch)
+    now = [100.0]
+    polls = 0
+    bridge_ref: list[DesktopBridge] = []
+
+    class _BatchWaitProvider(FakeProvider):
+        def get_app_state(self, app_id: str, **_kwargs: object) -> AccessibilityState:
+            nonlocal polls
+            polls += 1
+            if polls == 2:
+                # Simulate physical Esc arriving during wait_for polling.
+                bridge_ref[0]._user_interrupted_event.set()
+            el = AccessibilityElement(0, 0, None, "AXButton", None, "Loading", None, True, False, WINDOW, ("AXPress",))
+            return AccessibilityState(f"st-{polls}", app_id, "Editor", WINDOW, (el,), False)
+
+    provider = _BatchWaitProvider()
+
+    async def fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    bridge = DesktopBridge(
+        client=object(),
+        provider=provider,
+        policy=DesktopBridgePolicy(
+            controller=_CONTROLLER,
+            allowed_requester_ids=frozenset({"@alice:example.org"}),
+            allowed_agent_names=frozenset({"computer"}),
+            allowed_app_ids=frozenset({APP_ID}),
+            allow_control=True,
+            control_lease_expires_at_ms=round((NOW_SECONDS + 300) * 1000),
+        ),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=lambda: now[0],
+        sleep=fake_sleep,
+    )
+    bridge_ref.append(bridge)
+    try:
+        await _handle(
+            bridge,
+            _event(_command("get_app_state", request_id="obs-1", sequence=1, parameters={"app": APP_ID})),
+        )
+        state_id = _response(transport).result["state"]["state_id"]
+
+        transport.reset_mock()
+        await _handle(
+            bridge,
+            _event(
+                replace(
+                    _command(
+                        "batch",
+                        request_id="batch-esc",
+                        sequence=2,
+                        parameters={
+                            "app": APP_ID,
+                            "state_id": state_id,
+                            "observation": "none",
+                            "steps": [
+                                {"action": "click_element", "element_index": 0},
+                                {"action": "wait_for", "text": "NeverAppears", "timeout_ms": 2_000},
+                            ],
+                        },
+                    ),
+                    expires_at_ms=round((NOW_SECONDS + 30) * 1000),
+                ),
+            ),
+        )
+        resp = _response(transport)
+        assert resp.ok is False
+        assert resp.error == USER_INTERRUPTED_ERROR
+        assert resp.result["interrupted_by_user"] is True
+        assert resp.result["requires_requery"] is True
+        assert resp.result["action_outcome"] == "partial"
+        assert resp.result["completed_steps"] == 1
+        assert resp.result["total_steps"] == 2
+        assert polls == 2
+    finally:
+        bridge.close()
+
+
+def test_primary_screen_fast_capture_enforces_pre_and_post_protected_app_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Primary-screen ImageIO fast-path screenshots fail closed if a protected security app is visible before or after."""
+    from mindroom.desktop import macos_capture  # noqa: PLC0415
+    from mindroom.desktop.provider import _capture_macos_primary_screen  # noqa: PLC0415
+
+    fake_pyautogui = SimpleNamespace(
+        FAILSAFE=True,
+        PAUSE=0.0,
+        size=lambda: SimpleNamespace(width=1440, height=900),
+        position=lambda: SimpleNamespace(x=0, y=0),
+        screenshot=lambda: Image.new("RGB", (10, 10)),
+    )
+    monkeypatch.setitem(sys.modules, "pyautogui", fake_pyautogui)
+
+    screen_state = AccessibilityState(
+        "ps-1",
+        PRIMARY_SCREEN_APP_ID,
+        "Primary Screen",
+        DesktopRect(0, 0, 1440, 900),
+        (),
+        False,
+    )
+    fake_ax = SimpleNamespace(
+        all_apps=False,
+        prepare_capture=lambda _app, _sid: AccessibilityCapture(screen_state, None),
+    )
+    provider = PyAutoGuiDesktopProvider(
+        allowed_app_ids=frozenset({PRIMARY_SCREEN_APP_ID}),
+        accessibility_backend=fake_ax,  # type: ignore[arg-type]
+    )
+    provider._capture_screen = _capture_macos_primary_screen
+    provider._display_geometry = lambda: (
+        DisplayGeometry(display_id=1, bounds=DesktopRect(0, 0, 1440, 900), pixel_width=2880, pixel_height=1800),
+    )
+
+    fast_calls = 0
+
+    def _fake_fast_capture(*_a: object, **_kw: object) -> tuple[macos_capture.EncodedCapture, None]:
+        nonlocal fast_calls
+        fast_calls += 1
+        return (
+            macos_capture.EncodedCapture(
+                content=b"\xff\xd8\xff\xd9",
+                source_width=2880,
+                source_height=1800,
+                image_width=1280,
+                image_height=800,
+            ),
+            None,
+        )
+
+    monkeypatch.setattr("mindroom.desktop.provider._capture_macos_primary_screen_fast", _fake_fast_capture)
+
+    # Pre-capture protected app visible -> fast capture never runs.
+    monkeypatch.setattr(
+        "mindroom.desktop.os_safety.find_visible_protected_security_app",
+        lambda: "com.apple.SecurityAgent",
+    )
+    with pytest.raises(DesktopProviderError, match=r"com\.apple\.SecurityAgent"):
+        provider.screenshot(app_id=PRIMARY_SCREEN_APP_ID, state_id="ps-1")
+    assert fast_calls == 0
+
+    # Protected app appears during capture (TOCTOU) -> fast capture runs once, result discarded with error.
+    checks = iter((None, "com.apple.Passwords"))
+    monkeypatch.setattr("mindroom.desktop.os_safety.find_visible_protected_security_app", lambda: next(checks))
+    with pytest.raises(DesktopProviderError, match=r"com\.apple\.Passwords"):
+        provider.screenshot(app_id=PRIMARY_SCREEN_APP_ID, state_id="ps-1")
+    assert fast_calls == 1

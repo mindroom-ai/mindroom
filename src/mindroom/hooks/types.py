@@ -144,6 +144,15 @@ type TurnRerunStatus = Literal[
 ]
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class WorkflowPlan:
+    """Run one saved workflow directly to produce this turn's reply."""
+
+    name: str
+    args: dict[str, Any] = field(default_factory=dict)
+    max_cost_usd: float | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class TurnPlan:
     """A proposal for this turn only; routing metadata is opaque to the model and Matrix."""
@@ -151,6 +160,7 @@ class TurnPlan:
     model_name: str | None = None
     agent_mode: TurnAgentMode | None = None
     routing_metadata: dict[str, Any] = field(default_factory=dict)
+    workflow: WorkflowPlan | None = None
 
 
 @dataclass(frozen=True, slots=True)

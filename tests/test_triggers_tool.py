@@ -38,6 +38,7 @@ from mindroom.custom_tools.triggers import TriggersTools
 from mindroom.event_journal import ConversationCursor
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
+from mindroom.reactive_triggers import store as trigger_store_module
 from mindroom.reactive_triggers.models import RoomCursor, TriggerEvent
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.reactive_triggers.triage import TriageOutcome
@@ -51,6 +52,7 @@ from mindroom.tools import triggers_tools
 from mindroom.tools.triggers import triggers_tools as module_triggers_tools
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
+    loop_runs_while_blocked,
     make_conversation_reader_mock,
     make_relation_lookup,
     make_thread_reply_lookup,
@@ -507,6 +509,36 @@ async def test_watch_room_rejects_disabled_policy_and_cross_store_id_collision(t
 
 
 @pytest.mark.asyncio
+async def test_trigger_tool_sqlite_work_does_not_block_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Watching, creating, editing and reading history open every reactive DB connection off-loop."""
+    _record_rooms(tmp_path)
+    tool = TriggersTools()
+    loop = asyncio.get_running_loop()
+    connect = trigger_store_module._connect
+
+    def _connect_off_loop(path: Path) -> sqlite3.Connection:
+        assert loop_runs_while_blocked(loop)
+        return connect(path)
+
+    monkeypatch.setattr(trigger_store_module, "_connect", _connect_off_loop)
+    monkeypatch.setattr("mindroom.reactive_triggers.management.get_thread_tags", AsyncMock(return_value=None))
+    with tool_runtime_context(_context(tmp_path)):
+        watched = _payload(
+            await tool.triggers_write(action="watch_thread", trigger_id="watch-sqlite", prompt="Wake me"),
+        )
+        direct = _payload(
+            await tool.triggers_write(action="create", trigger_id="direct-sqlite", public_key=_PUBLIC_KEY),
+        )
+        updated = _payload(await tool.triggers_write(action="update", trigger_id="watch-sqlite", description="Edited"))
+        history = _payload(await tool.triggers_read(action="history", trigger_id="watch-sqlite"))
+
+    for result in (watched, direct, updated, history):
+        assert result["status"] == "ok", result
+    assert updated["trigger"]["description"] == "Edited"
+    assert history["firings"] == []
+
+
+@pytest.mark.asyncio
 async def test_watch_thread_initializes_checkpoint_and_reports_already_in_state(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -706,6 +738,7 @@ async def test_unified_list_disable_delete_and_rotate(tmp_path: Path) -> None:
         assert {item["trigger_id"] for item in listed["triggers"]} == {"direct-1", "reactive-1"}
         assert [item["trigger_id"] for item in listed["external_triggers"]] == ["direct-1"]
         assert listed["external_triggers"][0]["trigger_kind"] == "direct"
+        assert listed["external_triggers"][0]["expires_at"] is None
         assert [item["trigger_id"] for item in listed["reactive_triggers"]] == ["reactive-1"]
         assert listed["reactive_triggers"][0]["trigger_kind"] == "reactive"
 
@@ -1236,6 +1269,142 @@ async def test_reenabling_thread_tag_trigger_refreshes_checkpoint_from_live_room
     cp2 = store.get_thread_checkpoint("rearm-tag")
     assert cp2 is not None
     assert cp2.tag_present is True
+    assert store.list_due_firings() == []
+
+
+@pytest.mark.asyncio
+async def test_expired_watch_requires_extending_expiry_to_reenable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An expired watch is inactive, and rejected re-enables leave its checkpoint untouched."""
+    _record_rooms(tmp_path)
+    tool = TriggersTools()
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    trigger_id = "expiring-watch"
+    error = "Expired trigger cannot be re-enabled; extend its expiry first."
+    now = time.time()
+    monkeypatch.setattr("mindroom.custom_tools.triggers.time", SimpleNamespace(time=lambda: now))
+    get_tags = AsyncMock(return_value=None)
+    monkeypatch.setattr("mindroom.reactive_triggers.management.get_thread_tags", get_tags)
+
+    with tool_runtime_context(_context(tmp_path)):
+        created = _payload(
+            await tool.triggers_write(
+                action="watch_thread",
+                trigger_id=trigger_id,
+                prompt="Follow up on review",
+                expires_in_hours=1,
+            ),
+        )
+        assert created["status"] == "ok", created
+        initial = store.get_thread_checkpoint(trigger_id)
+        assert initial is not None
+        get_tags.reset_mock()
+        now = created["trigger"]["expires_at"]
+
+        active = _payload(await tool.triggers_read(action="list", include_disabled=False))
+        assert active["reactive_triggers"] == []
+        listed = _payload(await tool.triggers_read(action="list", include_disabled=True))
+        [watch] = listed["reactive_triggers"]
+        assert (watch["trigger_id"], watch["enabled"], watch["disabled_reason"]) == (trigger_id, False, "expired")
+        dry_run = _payload(
+            await tool.triggers_read(action="test", trigger_id=trigger_id, sample_data={"tag": "resolved"}),
+        )
+        assert dry_run["would_fire"] is False
+        assert "currently expired" in dry_run["note"]
+
+        unchanged = store.get_trigger(trigger_id)
+        denied = _payload(await tool.triggers_write(action="set_enabled", trigger_id=trigger_id, enabled=True))
+        assert (denied["status"], denied["message"]) == ("error", error)
+        assert store.get_trigger(trigger_id) == unchanged
+        disabled = _payload(await tool.triggers_write(action="set_enabled", trigger_id=trigger_id, enabled=False))
+        assert (disabled["status"], disabled["trigger"]["disabled_reason"]) == ("ok", "manual")
+
+        for action in ("set_enabled", "update"):
+            denied = _payload(await tool.triggers_write(action=action, trigger_id=trigger_id, enabled=True))
+            assert (denied["status"], denied["message"]) == ("error", error)
+        get_tags.assert_not_awaited()
+        assert store.get_thread_checkpoint(trigger_id) == initial
+
+        renewed = _payload(
+            await tool.triggers_write(
+                action="update",
+                trigger_id=trigger_id,
+                enabled=True,
+                expires_in_hours=24,
+            ),
+        )
+        assert renewed["status"] == "ok", renewed
+        assert renewed["trigger"]["expires_at"] == now + 86400
+        assert (renewed["trigger"]["enabled"], renewed["trigger"]["disabled_reason"]) == (True, None)
+        get_tags.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_renewing_expired_room_watch_advances_cursor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Renewing a naturally expired room watch skips messages sent while it was inactive."""
+    _record_rooms(tmp_path)
+    tool = TriggersTools()
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    trigger_id = "expiring-room-watch"
+    now = time.time()
+    monkeypatch.setattr("mindroom.custom_tools.triggers.time", SimpleNamespace(time=lambda: now))
+
+    with tool_runtime_context(_context(tmp_path)):
+        created = _payload(
+            await tool.triggers_write(action="watch_room", trigger_id=trigger_id, prompt="Watch", expires_in_hours=1),
+        )
+        assert created["status"] == "ok", created
+        assert store.get_room_cursor(trigger_id) == RoomCursor(created_ts=int(now * 1000), logical_event_id="")
+        now = created["trigger"]["expires_at"] + 60
+
+        renewed = _payload(await tool.triggers_write(action="update", trigger_id=trigger_id, expires_in_hours=24))
+
+    assert renewed["status"] == "ok", renewed
+    assert renewed["trigger"]["enabled"] is True
+    assert store.get_room_cursor(trigger_id) == RoomCursor(created_ts=int(now * 1000), logical_event_id="")
+
+
+@pytest.mark.asyncio
+async def test_renewing_expired_thread_watch_refreshes_checkpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Renewing a naturally expired thread watch starts from the current tag state without firing."""
+    _record_rooms(tmp_path)
+    tool = TriggersTools()
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    trigger_id = "expiring-thread-watch"
+    now = time.time()
+    monkeypatch.setattr("mindroom.custom_tools.triggers.time", SimpleNamespace(time=lambda: now))
+    get_tags = AsyncMock(return_value=None)
+    monkeypatch.setattr("mindroom.reactive_triggers.management.get_thread_tags", get_tags)
+
+    with tool_runtime_context(_context(tmp_path)):
+        created = _payload(
+            await tool.triggers_write(action="watch_thread", trigger_id=trigger_id, prompt="Watch", expires_in_hours=1),
+        )
+        assert created["status"] == "ok", created
+        initial = store.get_thread_checkpoint(trigger_id)
+        assert initial is not None
+        assert initial.tag_present is False
+        now = created["trigger"]["expires_at"] + 60
+        get_tags.reset_mock()
+        get_tags.return_value = ThreadTagsState(
+            room_id="!lobby:example.org",
+            thread_root_id="$thread_root:example.org",
+            tags={"resolved": ThreadTagRecord(set_by="@owner:example.org", set_at=datetime.fromtimestamp(now, UTC))},
+        )
+
+        renewed = _payload(await tool.triggers_write(action="update", trigger_id=trigger_id, expires_in_hours=24))
+
+    assert renewed["status"] == "ok", renewed
+    assert renewed["trigger"]["enabled"] is True
+    get_tags.assert_awaited_once()
+    refreshed = store.get_thread_checkpoint(trigger_id)
+    assert refreshed is not None
+    assert refreshed.tag_present is True
     assert store.list_due_firings() == []
 
 

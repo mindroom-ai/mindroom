@@ -688,7 +688,12 @@ def test_mac_routine_operations_never_activate_background_app(monkeypatch: pytes
     assert (typing.process_id, typing.window_id, typing.window) == (42, 321, state.window)
     typing()
     action_target = backend.element_for_action(state.app_id, state.state_id, 1)
-    assert action_target == ElementActionTarget(state.elements[1], 42, window_id=321, window=state.window)
+    assert action_target == ElementActionTarget(
+        replace(state.elements[1], focused=True),
+        42,
+        window_id=321,
+        window=state.window,
+    )
     backend.click_element(state.app_id, state.state_id, 1)
     backend.perform_action(state.app_id, state.state_id, 1, "AXPress")
     backend.set_value(state.app_id, state.state_id, 1, "updated")
@@ -1296,6 +1301,7 @@ def test_mac_flatten_avoids_duplicate_label_and_action_ipcs() -> None:
         action_calls[reference] = action_calls.get(reference, 0) + 1
         return orig_actions(reference, unused)
 
+    services.app_attribute_errors["AXManualAccessibility"] = -25205
     services.AXUIElementCopyAttributeValue = counting_attr  # type: ignore[method-assign]
     services.AXUIElementCopyActionNames = counting_actions  # type: ignore[method-assign]
 

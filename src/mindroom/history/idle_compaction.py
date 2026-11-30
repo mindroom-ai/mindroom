@@ -18,6 +18,7 @@ from mindroom.history.types import owner_scope
 from mindroom.llm.prompt_cache import prompt_activity_window
 from mindroom.llm.provider import answering_identity
 from mindroom.llm.runs import RunStatus
+from mindroom.logging_config import get_logger
 from mindroom.model_usage import message_context_tokens
 from mindroom.native_compaction import native_checkpoint_id
 from mindroom.providers.identity import model_identity
@@ -36,9 +37,11 @@ if TYPE_CHECKING:
     from mindroom.llm.prompt_cache import PromptCachePolicy
     from mindroom.llm.provider import ModelIdentity, ModelProvider
     from mindroom.llm.runs import AnyRunRecord
+    from mindroom.llm.usage import MessageMetrics, ProviderCall
     from mindroom.session_storage.types import ConversationSession
 
 
+logger = get_logger(__name__)
 _PLAIN_ANSWER_WRAPPER_BYTES = 128  # Heuristic allowance for the serialized reply envelope.
 
 
@@ -70,17 +73,7 @@ def resolve_idle_prompt_cache_policy(config: Config, model_name: str) -> PromptC
     return configured_prompt_cache_policy(model_config) if model_config is not None else None
 
 
-def idle_compaction_window(
-    updated_at: float,
-    visible_runs: Sequence[AnyRunRecord],
-    *,
-    policy: PromptCachePolicy | None,
-    idle_seconds_override: int | None,
-    now: float,
-) -> tuple[float, float] | None:
-    """Return the planned fire time and conservative cache expiry, if there is room for a warm attempt."""
-    if policy is None:
-        return None
+def _latest_answer_window(visible_runs: Sequence[AnyRunRecord]) -> tuple[float, float] | None:
     answer = next(
         (
             message
@@ -90,7 +83,38 @@ def idle_compaction_window(
         ),
         None,
     )
-    if answer is None or (window := prompt_activity_window(answer)) is None:
+    return prompt_activity_window(answer) if answer is not None else None
+
+
+def _idle_timing(
+    updated_at: float,
+    visible_runs: Sequence[AnyRunRecord],
+    now: float,
+) -> tuple[float | None, float | None]:
+    if (window := _latest_answer_window(visible_runs)) is None:
+        return None, None
+    earliest, latest = window
+    return round(max(0.0, now - max(float(updated_at), latest)), 1), round(max(0.0, now - earliest), 1)
+
+
+def idle_policy_eligible(policy: PromptCachePolicy | None, idle_seconds_override: int | None) -> bool:
+    """Allow automatic idle timing only for fixed TTLs, or an explicit opt-in for elastic caches."""
+    return policy is not None and (policy.fixed_ttl or idle_seconds_override is not None)
+
+
+def idle_compaction_window(
+    updated_at: float,
+    visible_runs: Sequence[AnyRunRecord],
+    *,
+    policy: PromptCachePolicy | None,
+    idle_seconds_override: int | None,
+    now: float,
+) -> tuple[float, float] | None:
+    """Return the planned fire time and conservative cache expiry, if there is room for a warm attempt."""
+    if not idle_policy_eligible(policy, idle_seconds_override):
+        return None
+    assert policy is not None
+    if (window := _latest_answer_window(visible_runs)) is None:
         return None
     earliest, latest = window
     ttl = policy.warm_ttl_seconds
@@ -180,23 +204,39 @@ def _idle_replay_budget(
     threshold: int,
     *,
     now: float,
+    timing: tuple[float | None, float | None],
 ) -> tuple[int, int] | None:
     size = fork.sizer.size(fork.request, now=now)
-    if not size.cache.is_warm or size.tokens < threshold:
+    if size.tokens < threshold:
         return None
-    model = fork.sizer.model
-    before = estimate_prompt_visible_history_tokens(
-        session=session,
-        history_settings=inputs.history_settings,
-        model=model,
+    if not size.cache.is_warm:
+        reason = "cache_not_warm"
+    else:
+        model = fork.sizer.model
+        before = estimate_prompt_visible_history_tokens(
+            session=session,
+            history_settings=inputs.history_settings,
+            model=model,
+        )
+        if before - estimate_summary_tokens(session, model) >= tier1_min_headroom(threshold):
+            limit = inputs.execution_plan.limit_tokens
+            cap = before - 1 if limit is None else min(before - 1, summary_cap_for_runs(runs, limit, model.identity))
+            return before, cap
+        reason = "insufficient_headroom"
+    idle_elapsed_s, cache_age_s = timing
+    logger.info(
+        "Idle compaction skipped",
+        kind="idle",
+        reason=reason,
+        scope=owner_scope(session).key,
+        session_id=session.session_id,
+        request_tokens=size.tokens,
+        threshold_tokens=threshold,
+        cache_reason=size.cache.reason,
+        idle_elapsed_s=idle_elapsed_s,
+        cache_age_s=cache_age_s,
     )
-    if before - estimate_summary_tokens(session, model) < tier1_min_headroom(threshold):
-        return None
-    limit = inputs.execution_plan.limit_tokens
-    cap = before - 1
-    if limit is not None:
-        cap = min(cap, summary_cap_for_runs(runs, limit, model.identity))
-    return before, cap
+    return None
 
 
 async def _identity_complete(outcome: CompactionOutcome) -> CompactionOutcome:
@@ -218,13 +258,40 @@ async def compact_idle_scope(
     storage, session, plan = context.storage, context.session, inputs.execution_plan
     if session is None or idle_session_blocked(session) or not (runs := scope_visible_runs(session)):
         return None
+    started_wall, started_mono = clock(), time.monotonic()
+    timing = _idle_timing(session.updated_at, runs, started_wall)
+    idle_elapsed_s, cache_age_s = timing
     fork = await scope_fork_from_warm_frame(context, plan, model=model, config=config, runs=runs, fork_only=True)
     if fork is None:
         return None
-    budget = await asyncio.to_thread(_idle_replay_budget, fork, session, runs, inputs, idle_threshold, now=clock())
+    budget = await asyncio.to_thread(
+        _idle_replay_budget,
+        fork,
+        session,
+        runs,
+        inputs,
+        idle_threshold,
+        now=clock(),
+        timing=timing,
+    )
     if budget is None:
         return None
     before, cap = budget
+    record_usage = scope_usage_recorder(storage, session.session_id)
+    last_usage: MessageMetrics | None = None
+
+    async def on_usage(
+        identity: ModelIdentity,
+        usage: MessageMetrics,
+        /,
+        *,
+        provider_calls: tuple[ProviderCall, ...] = (),
+    ) -> None:
+        nonlocal last_usage
+        if usage.reported:
+            last_usage = usage
+        await record_usage(identity, usage, provider_calls=provider_calls)
+
     summarizer = Summarizer(
         model=SummaryModel(fork.sizer.model, plan.active_model_name, fork.input_limit_tokens),
         fallback=None,
@@ -233,11 +300,11 @@ async def compact_idle_scope(
         history_settings=inputs.history_settings,
         session_id=session.session_id,
         scope=owner_scope(session),
-        on_usage=scope_usage_recorder(storage, session.session_id),
+        on_usage=on_usage,
         before_request=before_request,
         clock=clock,
     )
-    return await compact_scope_history(
+    outcome = await compact_scope_history(
         storage=storage,
         session=session,
         mode="auto",
@@ -256,3 +323,21 @@ async def compact_idle_scope(
         require_unmodified_tail=True,
         guard_commit=guard_commit,
     )
+    if outcome is not None:
+        tok = last_usage.tokens if last_usage is not None else None
+        logger.info(
+            "Idle compaction completed",
+            kind="idle",
+            scope=outcome.scope,
+            session_id=outcome.session_id,
+            model_name=outcome.summary_model,
+            before_tokens=outcome.before_tokens,
+            after_tokens=outcome.after_tokens,
+            runs_compacted=outcome.compacted_run_count,
+            input_tokens=tok.input_tokens if tok is not None else None,
+            cache_read_tokens=tok.cache_read_tokens if tok is not None else None,
+            idle_elapsed_s=idle_elapsed_s,
+            cache_age_s=cache_age_s,
+            duration_ms=int((time.monotonic() - started_mono) * 1000),
+        )
+    return outcome

@@ -976,6 +976,7 @@ visibility = [
     "mindroom.reply_turn.locked_turn",
     "mindroom.listening.turn",
     "mindroom.headless",
+    "mindroom.reply_turn.workflow",
 ]
 
 [[modules]]
@@ -1829,6 +1830,7 @@ visibility = [
     "mindroom.scheduling.scheduled_tool_calls",
     "mindroom.script_runs.broker",
     "mindroom._headless_workflow",
+    "mindroom.workflow_runs.start",
 ]
 
 [[modules]]
@@ -3746,6 +3748,7 @@ path = "mindroom.workflow_runs.agent_nodes"
 depends_on = [
     "mindroom.ai",
     "mindroom.ai_run_metadata",
+    "mindroom.constants",
     "mindroom.delegation.background",
     "mindroom.delegation.cost",
     "mindroom.delegation.execution",
@@ -3841,6 +3844,7 @@ expose = [
     "limit_reached",
     "run_usage",
     "usd",
+    "validate_max_cost_usd",
 ]
 
 [[modules]]
@@ -3916,6 +3920,7 @@ expose = [
 [[modules]]
 path = "mindroom.workflow_runs.engine"
 depends_on = [
+    "mindroom.cancellation",
     "mindroom.delegation.personas",
     "mindroom.tool_jobs.resources",
     "mindroom.workflow_runs.agent_nodes",
@@ -4041,11 +4046,9 @@ depends_on = [
     "mindroom.tool_jobs.control",
     "mindroom.tool_jobs.results",
     "mindroom.tool_jobs.runtime",
-    "mindroom.tool_jobs.settings",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.invocation",
     "mindroom.tool_system.runtime_context",
-    "mindroom.tool_system.tool_hooks",
     "mindroom.tools.native_helpers",
     "mindroom.workflow_runs.answers",
     "mindroom.workflow_runs.limits",
@@ -4723,6 +4726,7 @@ depends_on = [
     "mindroom.history.tool_pruning",
     "mindroom.history.types",
     "mindroom.llm",
+    "mindroom.logging_config",
     "mindroom.model_usage",
     "mindroom.native_compaction",
     "mindroom.providers.identity",
@@ -4987,6 +4991,7 @@ visibility = [
     "mindroom.history.turn_recorder",
     "mindroom.matrix_rtc.call_tools",
     "mindroom.reply_turn.enrichment",
+    "mindroom.reply_turn.workflow",
     "mindroom.teams",
     "mindroom.history.conversation_text",
     "mindroom.response_turn",
@@ -5078,6 +5083,8 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.judgment.observation",
     "mindroom.matrix.guarded_rooms",
+    "mindroom.script_runs.launch_contract",
+    "mindroom.workflow_runs.limits",
 ]
 
 [[modules]]
@@ -5256,6 +5263,7 @@ depends_on = [
     "mindroom.history.storage",
     "mindroom.history.summary_fork",
     "mindroom.history.types",
+    "mindroom.llm",
     "mindroom.logging_config",
     "mindroom.providers.registry",
     "mindroom.thread_tags",
@@ -5521,6 +5529,29 @@ expose = [
 ]
 
 [[modules]]
+path = "mindroom.reply_turn.workflow"
+depends_on = [
+    "mindroom.config.resolution",
+    "mindroom.execution_preparation",
+    "mindroom.llm",
+    "mindroom.logging_config",
+    "mindroom.workflow_runs.start",
+    "mindroom.tool_system.events",
+    "mindroom.session_storage.types",
+    "mindroom.run_telemetry",
+    "mindroom.redaction",
+    "mindroom.tool_system.worker_routing",
+    "mindroom.response_turn",
+    "mindroom.workflow_runs.store",
+    "mindroom.session_storage.lanes",
+    "mindroom.workflow_runs.models",
+    "mindroom.constants",
+    "mindroom.cancellation",
+    "mindroom.history.interrupted_replay",
+]
+visibility = ["mindroom.response_runner"]
+
+[[modules]]
 path = "mindroom.reply_turn.request"
 depends_on = [
     "mindroom.constants",
@@ -5672,6 +5703,7 @@ depends_on = [
     "mindroom.hooks.execution",
     "mindroom.run_telemetry",
     "mindroom.turn_plan",
+    "mindroom.reply_turn.workflow",
 ]
 
 [[modules]]
@@ -6842,6 +6874,7 @@ visibility = ["mindroom.cli.desktop"]
 path = "mindroom.desktop.bridge_session"
 depends_on = [
     "mindroom.desktop.bridge",
+    "mindroom.desktop.browser_extension_hub",
     "mindroom.desktop.command_journal",
     "mindroom.desktop.filesystem",
     "mindroom.desktop.login_environment",
@@ -7005,9 +7038,21 @@ depends_on = []
 visibility = ["mindroom.desktop.accessibility"]
 
 [[modules]]
+path = "mindroom.desktop.macos_ax_activation"
+depends_on = []
+visibility = ["mindroom.desktop.accessibility"]
+
+[[modules]]
+path = "mindroom.desktop.macos_ax_helpers"
+depends_on = []
+visibility = ["mindroom.desktop.accessibility"]
+
+[[modules]]
 path = "mindroom.desktop.accessibility"
 depends_on = [
     "mindroom.desktop.input",
+    "mindroom.desktop.macos_ax_activation",
+    "mindroom.desktop.macos_ax_helpers",
     "mindroom.desktop.macos_skylight",
     "mindroom.desktop.os_safety",
     "mindroom.desktop.state_diff",
@@ -7021,13 +7066,54 @@ depends_on = [
     "mindroom.desktop.input",
     "mindroom.desktop.macos_input",
     "mindroom.desktop.macos_capture",
+    "mindroom.desktop.macos_paste",
     "mindroom.desktop.native_config",
     "mindroom.desktop.os_safety",
 ]
 
 [[modules]]
-path = "mindroom.desktop.playwright_mcp"
-depends_on = ["mindroom.browser.playwright_mcp_session"]
+path = "mindroom.desktop.browser_contract"
+depends_on = []
+
+[[modules]]
+path = "mindroom.desktop.native_messaging_framing"
+depends_on = []
+
+[[modules]]
+path = "mindroom.desktop.native_messaging_shim"
+depends_on = [
+    "mindroom.desktop.native_messaging_framing",
+]
+
+[[modules]]
+path = "mindroom.desktop.browser_extension_hub"
+depends_on = [
+    "mindroom.desktop.native_messaging_framing",
+    "mindroom.logging_config",
+]
+
+[[modules]]
+path = "mindroom.desktop.extension_cdp_relay"
+depends_on = [
+    "mindroom.desktop.browser_extension_hub",
+]
+
+[[modules]]
+path = "mindroom.desktop.local_browser_extension"
+depends_on = [
+    "mindroom.desktop.browser_contract",
+    "mindroom.desktop.browser_extension_hub",
+    "mindroom.desktop.extension_cdp_relay",
+]
+visibility = [
+    "mindroom.desktop.local_browser",
+]
+
+[[modules]]
+path = "mindroom.desktop.browser_extension_install"
+depends_on = [
+    "mindroom.desktop.native_messaging_framing",
+]
 
 [[modules]]
 path = "mindroom.desktop.local_browser_runtime"
@@ -7035,7 +7121,7 @@ depends_on = [
     "mindroom.atomic_file",
     "mindroom.browser.fetch_guard",
     "mindroom.desktop.native_config",
-    "mindroom.desktop.playwright_mcp",
+    "mindroom.desktop.browser_contract",
     "mindroom.path_confinement",
     "mindroom.server_fetch_url",
 ]
@@ -7052,7 +7138,7 @@ depends_on = [
     "mindroom.browser.page_controller",
     "mindroom.desktop.filesystem",
     "mindroom.desktop.local_browser_runtime",
-    "mindroom.desktop.playwright_mcp",
+    "mindroom.desktop.browser_contract",
 ]
 visibility = [
     "mindroom.desktop.local_browser",
@@ -7065,10 +7151,11 @@ depends_on = [
     "mindroom.browser.fetch_guard",
     "mindroom.browser.page_controller",
     "mindroom.browser.profile_locks",
+    "mindroom.desktop.browser_contract",
     "mindroom.desktop.local_browser_actions",
+    "mindroom.desktop.local_browser_extension",
     "mindroom.desktop.local_browser_runtime",
     "mindroom.desktop.native_config",
-    "mindroom.desktop.playwright_mcp",
 ]
 visibility = [
     "mindroom.desktop.bridge_session",
@@ -7131,8 +7218,10 @@ visibility = ["mindroom.desktop.bridge"]
 [[modules]]
 path = "mindroom.desktop.gui_actions"
 depends_on = [
+    "mindroom.desktop.accessibility",
     "mindroom.desktop.command_parameters",
     "mindroom.desktop.input",
+    "mindroom.desktop.os_safety",
     "mindroom.desktop.protocol",
 ]
 visibility = ["mindroom.desktop.bridge"]
@@ -7160,7 +7249,7 @@ depends_on = [
     "mindroom.desktop.file_actions",
     "mindroom.desktop.gui_actions",
     "mindroom.desktop.media",
-    "mindroom.desktop.playwright_mcp",
+    "mindroom.desktop.browser_contract",
     "mindroom.desktop.protocol",
     "mindroom.desktop.filesystem",
     "mindroom.desktop.shell",
@@ -8028,6 +8117,7 @@ depends_on = [
 path = "mindroom.cli.desktop"
 depends_on = [
     "mindroom.cli.config",
+    "mindroom.desktop.browser_extension_install",
     "mindroom.cli.help_format",
     "mindroom.constants",
     "mindroom.desktop.bridge_session",
@@ -9407,6 +9497,8 @@ depends_on = [
     "mindroom.runtime_resolution",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.plugins",
+    "mindroom.workflow_runs.saved",
+    "mindroom.workflow_runs.start",
 ]
 visibility = ["mindroom.response_runner"]
 
@@ -11028,6 +11120,7 @@ expose = [
     "ModelSelectionSource",
     "TurnAgentMode",
     "TurnPlan",
+    "WorkflowPlan",
     "TurnPlanContext",
     "TurnPromptCacheEstimate",
     "TurnRerunStatus",
@@ -12781,6 +12874,7 @@ visibility = [
 [[modules]]
 path = "mindroom.delegation.recovery"
 depends_on = [
+    "mindroom.constants",
     "mindroom.delegation.cost",
     "mindroom.tool_jobs.control",
     "mindroom.tool_jobs.runtime",
@@ -12796,6 +12890,8 @@ depends_on = [
     "mindroom.llm",
     "mindroom.history.storage",
     "mindroom.session_storage.lanes",
+    "mindroom.ai_run_metadata",
+    "mindroom.tool_system.worker_routing",
 ]
 visibility = [
     "mindroom.orchestration.tool_job_runtime",
@@ -13256,8 +13352,18 @@ path = "mindroom.desktop.macos_input"
 depends_on = ["mindroom.desktop.macos_skylight", "mindroom.desktop.os_safety"]
 
 [[modules]]
+path = "mindroom.desktop.macos_imageio"
+depends_on = []
+visibility = ["mindroom.desktop.macos_capture"]
+
+[[modules]]
+path = "mindroom.desktop.macos_paste"
+depends_on = ["mindroom.desktop.input"]
+visibility = ["mindroom.desktop.provider"]
+
+[[modules]]
 path = "mindroom.desktop.macos_capture"
-depends_on = ["mindroom.desktop.accessibility", "mindroom.desktop.macos_skylight"]
+depends_on = ["mindroom.desktop.accessibility", "mindroom.desktop.macos_imageio", "mindroom.desktop.macos_skylight"]
 
 [[modules]]
 path = "mindroom.desktop.native_config"
@@ -13270,12 +13376,18 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.desktop.native_entry"
-depends_on = ["mindroom.constants", "mindroom.desktop.native_host"]
+depends_on = [
+    "mindroom.constants",
+    "mindroom.desktop.native_host",
+    "mindroom.desktop.native_messaging_framing",
+    "mindroom.desktop.native_messaging_shim",
+]
 
 [[modules]]
 path = "mindroom.desktop.native_host"
 depends_on = [
     "mindroom.desktop.bridge_session",
+    "mindroom.desktop.browser_extension_hub",
     "mindroom.desktop.command_journal",
     "mindroom.desktop.local_browser_runtime",
     "mindroom.desktop.local_dashboard",
@@ -14852,7 +14964,6 @@ visibility = ["mindroom.cli.config"]
 path = "mindroom.tool_jobs.settings"
 depends_on = ["mindroom.tool_jobs.instances"]
 visibility = [
-    "mindroom.custom_tools.workflow",
     "mindroom.agents",
     "mindroom.ai",
     "mindroom.api.config_lifecycle",
@@ -14862,6 +14973,7 @@ visibility = [
     "mindroom.orchestration.config_lifecycle",
     "mindroom.teams",
     "mindroom.tool_jobs.execution",
+    "mindroom.workflow_runs.start",
 ]
 
 # Knowledge graph: one store per runtime, fed by background ingestion and read by the knowledge_graph tool.
@@ -15453,6 +15565,7 @@ depends_on = [
     "mindroom.reactive_triggers.models",
     "mindroom.file_locks",
     "mindroom.logging_config",
+    "mindroom.sqlite_utils",
 ]
 
 [[modules]]
@@ -17092,7 +17205,7 @@ depends_on = [
     "mindroom.desktop.client",
     "mindroom.desktop.configuration",
     "mindroom.desktop.media",
-    "mindroom.desktop.playwright_mcp",
+    "mindroom.desktop.browser_contract",
     "mindroom.desktop.protocol",
     "mindroom.file_access",
     "mindroom.matrix.olm_to_device",
@@ -18203,15 +18316,66 @@ visibility = [
 ]
 
 [[modules]]
-path = "mindroom.browser.page_snapshot"
+path = "mindroom.browser.browser_snapshot_models"
 depends_on = []
+visibility = [
+    "mindroom.browser.browser_ax_snapshot",
+    "mindroom.browser.browser_state_diff",
+    "mindroom.browser.page_snapshot",
+]
+
+[[modules]]
+path = "mindroom.browser.browser_dom_snapshot"
+depends_on = []
+visibility = [
+    "mindroom.browser.browser_ax_snapshot",
+    "mindroom.browser.page_snapshot",
+]
+
+[[modules]]
+path = "mindroom.browser.browser_ax_snapshot"
+depends_on = [
+    "mindroom.browser.browser_dom_snapshot",
+    "mindroom.browser.browser_snapshot_models",
+]
+visibility = [
+    "mindroom.browser.page_snapshot",
+]
+
+[[modules]]
+path = "mindroom.browser.browser_state_diff"
+depends_on = ["mindroom.browser.browser_snapshot_models"]
+visibility = [
+    "mindroom.browser.page_snapshot",
+]
+
+[[modules]]
+path = "mindroom.browser.cdp_targeting"
+depends_on = []
+visibility = [
+    "mindroom.browser.page_controller",
+    "mindroom.browser.page_snapshot",
+]
+
+[[modules]]
+path = "mindroom.browser.page_snapshot"
+depends_on = [
+    "mindroom.browser.browser_ax_snapshot",
+    "mindroom.browser.browser_dom_snapshot",
+    "mindroom.browser.browser_snapshot_models",
+    "mindroom.browser.browser_state_diff",
+    "mindroom.browser.cdp_targeting",
+]
 visibility = [
     "mindroom.browser.page_controller",
 ]
 
 [[modules]]
 path = "mindroom.browser.page_controller"
-depends_on = ["mindroom.browser.page_snapshot"]
+depends_on = [
+    "mindroom.browser.cdp_targeting",
+    "mindroom.browser.page_snapshot",
+]
 visibility = [
     "mindroom.custom_tools.browser",
     "mindroom.desktop.local_browser",
@@ -18914,11 +19078,23 @@ depends_on = [
     "mindroom.delegation.lifecycle",
     "mindroom.script_runs.manager",
     "mindroom.tool_system.plugins",
+    "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.settings",
     "mindroom.tool_system.worker_routing",
     "mindroom.workflow_runs.limits",
     "mindroom.workflow_runs.models",
     "mindroom.workflow_runs.nodes",
     "mindroom.workflow_runs.store",
+    "mindroom.tool_jobs.settings",
+    "mindroom.approval.tool_approval",
+    "mindroom.tool_system.tool_hooks",
+    "mindroom.tool_system.agent_tools",
+    "mindroom.delegation.personas",
 ]
-visibility = ["mindroom._headless_workflow", "mindroom.custom_tools.workflow", "mindroom.orchestration.workflow_runtime"]
+visibility = [
+    "mindroom._headless_workflow",
+    "mindroom.custom_tools.workflow",
+    "mindroom.orchestration.workflow_runtime",
+    "mindroom.reply_turn.workflow",
+    "mindroom.turn_plan",
+]

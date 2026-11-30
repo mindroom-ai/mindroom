@@ -361,6 +361,34 @@ def _messages_with_capped_context(
     return newest_from(high)
 
 
+def render_current_prompt(
+    prompt: str,
+    *,
+    config: Config,
+    timezone: str,
+    sender_id: str | None,
+    timestamp_ms: float | None,
+    event_id: str | None,
+    structured: bool,
+    member_display_names: Mapping[str, str],
+) -> str:
+    """Render the current user message with the same attribution for live requests and saved workflow replies."""
+    if sender_id is None:
+        return prompt
+    block = (
+        prompt
+        if structured
+        else render_msg_tag(
+            sender=sender_id,
+            body=prompt,
+            event_id=event_id,
+            ts=format_timestamp_ms(timestamp_ms, timezone=timezone),
+            display_name=member_display_names.get(sender_id),
+        )
+    )
+    return f"{config.get_prompt('CURRENT_MESSAGE_PROMPT_INTRO')}{block}"
+
+
 def _messages_with_current_prompt(
     prompt: str,
     *,
@@ -375,20 +403,16 @@ def _messages_with_current_prompt(
     member_display_names: Mapping[str, str] = _NO_MEMBER_DISPLAY_NAMES,
 ) -> TurnMessages:
     """Return the canonical live turn: its context messages, the current user prompt, and its transient context."""
-    current_prompt = prompt
-    if current_sender_id is not None:
-        current_block = (
-            prompt
-            if current_prompt_is_structured
-            else render_msg_tag(
-                sender=current_sender_id,
-                body=prompt,
-                event_id=current_event_id,
-                ts=format_timestamp_ms(current_timestamp_ms, timezone=timezone),
-                display_name=member_display_names.get(current_sender_id),
-            )
-        )
-        current_prompt = f"{config.get_prompt('CURRENT_MESSAGE_PROMPT_INTRO')}{current_block}"
+    current_prompt = render_current_prompt(
+        prompt,
+        config=config,
+        timezone=timezone,
+        sender_id=current_sender_id,
+        timestamp_ms=current_timestamp_ms,
+        event_id=current_event_id,
+        structured=current_prompt_is_structured,
+        member_display_names=member_display_names,
+    )
     return TurnMessages(
         prompt=Message(role="user", content=current_prompt),
         context=tuple(deepcopy(message) for message in context_messages),

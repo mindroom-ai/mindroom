@@ -281,9 +281,20 @@ class FakeProvider:
             raise DesktopProviderError(msg)
         return SCREENSHOT
 
-    def click_element(self, *, app_id: str, state_id: str, element_index: int) -> None:
+    def click_element(
+        self,
+        *,
+        app_id: str,
+        state_id: str,
+        element_index: int,
+        click_count: int = 1,
+        modifiers: list[str] | tuple[str, ...] = (),
+    ) -> None:
         """Record one semantic press."""
-        self.calls.append(("click_element", (app_id, state_id, element_index)))
+        if click_count != 1 or modifiers:
+            self.calls.append(("click_element", (app_id, state_id, element_index, click_count, list(modifiers))))
+        else:
+            self.calls.append(("click_element", (app_id, state_id, element_index)))
 
     def set_value(self, *, app_id: str, state_id: str, element_index: int, value: str) -> None:
         """Record one semantic value change."""
@@ -312,6 +323,35 @@ class FakeProvider:
         """Record one advertised accessibility action."""
         self.calls.append(("perform_action", (app_id, state_id, element_index, action_name)))
 
+    def select_text(
+        self,
+        *,
+        app_id: str,
+        state_id: str,
+        element_index: int,
+        text: str | None = None,
+        start: int | None = None,
+        end: int | None = None,
+    ) -> None:
+        """Record one semantic text selection."""
+        self.calls.append(("select_text", (app_id, state_id, element_index, text, start, end)))
+
+    def paste(
+        self,
+        *,
+        app_id: str,
+        state_id: str,
+        text: str,
+        fmt: str = "text",
+        element_index: int | None = None,
+        allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
+    ) -> None:
+        """Record one rich paste action."""
+        del is_interrupted
+        self.calls.append(("paste", (app_id, state_id, text, fmt, element_index)))
+        self.window_fallback_calls.append(("paste", allow_window_fallback))
+
     def click(
         self,
         *,
@@ -320,10 +360,15 @@ class FakeProvider:
         x: int,
         y: int,
         button: str,
+        click_count: int = 1,
+        modifiers: list[str] | tuple[str, ...] = (),
         allow_window_fallback: bool = False,
     ) -> None:
         """Record one normalized fallback click."""
-        self.calls.append(("click", (app_id, state_id, x, y, button)))
+        if click_count != 1 or modifiers:
+            self.calls.append(("click", (app_id, state_id, x, y, button, click_count, list(modifiers))))
+        else:
+            self.calls.append(("click", (app_id, state_id, x, y, button)))
         self.window_fallback_calls.append(("click", allow_window_fallback))
         if self.stale_state:
             msg = "Accessibility state is stale; request get_app_state again before acting."
@@ -352,14 +397,18 @@ class FakeProvider:
         *,
         app_id: str,
         state_id: str,
-        direction: str,
-        pages: int,
-        x: int | None,
-        y: int | None,
+        direction: str | None = None,
+        pages: int = 1,
+        x: int | None = None,
+        y: int | None = None,
+        element_index: int | None = None,
         allow_window_fallback: bool = False,
     ) -> None:
-        """Record fallback scroll."""
-        self.calls.append(("scroll", (app_id, state_id, direction, pages, x, y)))
+        """Record fallback or element-targeted scroll."""
+        if element_index is not None:
+            self.calls.append(("scroll", (app_id, state_id, direction, pages, element_index)))
+        else:
+            self.calls.append(("scroll", (app_id, state_id, direction, pages, x, y)))
         self.window_fallback_calls.append(("scroll", allow_window_fallback))
 
     def keypress(

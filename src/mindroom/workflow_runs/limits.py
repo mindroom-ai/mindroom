@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass, replace
+from sys import float_info
 from typing import TYPE_CHECKING, Any
 
 from mindroom.delegation.state import SubagentPersona
@@ -115,6 +116,16 @@ def run_usage(
             elif child.state is not WorkflowRunState.STARTING:
                 used["attempt_cost_usd"] += inner["attempt_cost_usd"]
     return used
+
+
+def validate_max_cost_usd(value: object) -> float | None:
+    """Return *value* as a positive finite USD amount, None when omitted, or raise."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= float_info.max:
+        msg = "max_cost_usd must be a positive amount in USD."
+        raise WorkflowRunStoreError(msg)
+    return float(value)
 
 
 def budget_exceeded(store: WorkflowRunStore, run: WorkflowRun) -> str | None:

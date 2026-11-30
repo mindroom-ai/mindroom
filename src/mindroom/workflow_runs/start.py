@@ -3,29 +3,107 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import hashlib
-from dataclasses import fields
+from contextlib import nullcontext, suppress
+from dataclasses import fields, replace
 from functools import partial
-from sys import float_info
 from typing import TYPE_CHECKING, Any
 
+from mindroom.approval.tool_approval import ToolApprovalScriptError, evaluate_tool_approval
 from mindroom.background_tasks import run_blocking_or_compensate
 from mindroom.config.resolution import authored_tool_entries
 from mindroom.delegation.lifecycle import running_child_run
+from mindroom.delegation.personas import persona_allows
 from mindroom.script_runs.manager import workflow_placement
+from mindroom.tool_jobs.settings import background_tool_jobs_enabled, toolkit_is_background_excluded
+from mindroom.tool_system.agent_tools import room_turn_offers
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.settings import resolve_tool_settings
+from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
 from mindroom.tool_system.worker_routing import durable_conversation_scope, serialize_tool_execution_identity
-from mindroom.workflow_runs.limits import WorkflowLimits, ceiling
+from mindroom.workflow_runs.limits import WorkflowLimits, ceiling, validate_max_cost_usd
 from mindroom.workflow_runs.models import WorkflowRun, new_workflow_run_id
 from mindroom.workflow_runs.nodes import resolve_source
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Awaitable, Callable, Mapping
 
-    from mindroom.tool_system.runtime_context import ToolExecutionContext
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
+    from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
     from mindroom.workflow_runs.engine import WorkflowEngine
+
+
+def workflow_jobs_enabled(config: Config, paths: RuntimePaths) -> bool:
+    """Whether a top-level workflow call may start background work."""
+    return background_tool_jobs_enabled(config, paths) and not toolkit_is_background_excluded("workflow", config, paths)
+
+
+async def authorize_direct_start(
+    context: ToolRuntimeContext,
+    arguments: dict[str, Any],
+) -> Callable[..., Awaitable[str | None]]:
+    """Apply the tool boundary for a direct start and return its terminal observer."""
+    config, paths, agent = context.current_config, context.runtime_paths, context.agent_name
+    ceiling(context)  # A run cannot retain a turn's function filter.
+    kept = context.persona.tools if context.persona is not None else None
+    if (
+        not workflow_jobs_enabled(config, paths)
+        or not room_turn_offers(config, agent, "workflow")
+        or (kept is not None and not persona_allows(kept, "workflow", "workflow_write"))
+    ):
+        msg = "This turn cannot start workflows."
+        raise WorkflowRunStoreError(msg)
+    call = {"action": "start", **arguments}
+    try:
+        needs_approval, _ = await evaluate_tool_approval(config, paths, "workflow_write", call, agent, None)
+    except ToolApprovalScriptError:
+        needs_approval = True
+    if needs_approval:
+        msg = "Starting this workflow requires tool approval."
+        raise WorkflowRunStoreError(msg)
+    return await start_workflow_hooks(context, call, hidden=True)
+
+
+async def start_workflow_hooks(
+    context: ToolRuntimeContext,
+    arguments: dict[str, Any],
+    *,
+    hidden: bool = False,
+) -> Callable[..., Awaitable[str | None]]:
+    """Return the after hook, or close the hook pair before rejecting the call."""
+
+    async def hooks(**kwargs: Any) -> str | None:  # noqa: ANN401 - forward the phase's hook arguments
+        with tool_runtime_context(replace(context, tool_calls_shown=False)) if hidden else nullcontext():
+            return await dispatch_external_tool_hooks(
+                execution_identity=context.execution_identity,
+                config=context.current_config if hidden else context.config,
+                runtime_paths=context.runtime_paths,
+                tool_name="workflow_write",
+                arguments=arguments,
+                **kwargs,
+            )
+
+    after = partial(hooks, before=False)
+    try:
+        declined = await hooks(before=True, registered_toolkit="workflow")
+    except (Exception, asyncio.CancelledError) as error:
+        with suppress(Exception, asyncio.CancelledError):
+            await after(error=error)
+        raise
+    if declined is not None:
+        await after(result=declined, blocked=True)
+        raise WorkflowRunStoreError(declined)
+    return after
+
+
+def require_workflow_placement(config: Config, paths: RuntimePaths) -> None:
+    """Refuse admission where no workflow runner is available."""
+    if (placement := workflow_placement(config, paths)) not in ("worker", "local"):
+        raise WorkflowRunStoreError(placement)
 
 
 async def reserve_workflow(
@@ -38,11 +116,9 @@ async def reserve_workflow(
     outer: tuple[str, str, int] | None = None,
     source: bytes | None = None,
 ) -> WorkflowRun:
-    """Check one start and write its intent, or return the run *origin* reserved before; a refusal raises.
+    """Reserve a checked start, or return the intent already saved for this origin.
 
-    *job_id* names the job the run is reserved for, which no call that waits for its run itself has. *outer* is
-    the call of a run that this start is made in: the new run is a run inside that one, under that call, and
-    *source* is its script as its key was made from.
+    Nested starts carry their outer call and its resolved source. Inline starts have no job ID.
     """
     title = arguments.get("title")
     raw_max_concurrent = arguments.get("max_concurrent")
@@ -53,9 +129,7 @@ async def reserve_workflow(
     if max_concurrent.bit_length() > 63:  # SQLite stores signed 64-bit integers.
         msg = "max_concurrent is too large for the workflow store."
         raise WorkflowRunStoreError(msg)
-    placement = workflow_placement(context.config, context.runtime_paths)
-    if placement not in ("worker", "local"):
-        raise WorkflowRunStoreError(placement)
+    require_workflow_placement(context.config, context.runtime_paths)
     raw = await resolve_source(engine, context, arguments) if source is None else source
     text = preflight_source(raw)
     hours = limits.max_runtime_hours
@@ -146,16 +220,6 @@ def validate_max_concurrent(value: object) -> int:
         msg = "max_concurrent must be a whole number of at least 1."
         raise WorkflowRunStoreError(msg)
     return value
-
-
-def validate_max_cost_usd(value: object) -> float | None:
-    """Return *value* as a positive finite USD amount, None when omitted, or raise."""
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= float_info.max:
-        msg = "max_cost_usd must be a positive amount in USD."
-        raise WorkflowRunStoreError(msg)
-    return float(value)
 
 
 def workflow_limits(context: ToolExecutionContext, agent_name: str) -> WorkflowLimits:

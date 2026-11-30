@@ -9,7 +9,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
-from mindroom.desktop import macos_capture, macos_input, os_safety
+from mindroom.desktop import macos_capture, macos_input, macos_paste, os_safety
 from mindroom.desktop.accessibility import (
     AccessibilityActionOutcomeUnknownError,
     AccessibilityBackend,
@@ -24,12 +24,17 @@ from mindroom.desktop.accessibility import (
     rect_inside,
 )
 from mindroom.desktop.displays import DisplayGeometry, DisplayMappingError, display_for_region, macos_displays
-from mindroom.desktop.input import DESKTOP_SCROLL_DIRECTIONS, normalize_key_chord
+from mindroom.desktop.input import (
+    DESKTOP_SCROLL_DIRECTIONS,
+    PASTE_FORMATS,
+    normalize_click_modifiers,
+    normalize_key_chord,
+)
 from mindroom.desktop.native_config import MAX_JPEG_QUALITY, MIN_JPEG_QUALITY
 from mindroom.desktop.os_safety import UserInterruptedError, protected_security_app_error, tag_macos_synthetic_event
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from PIL.Image import Image as PillowImage
 
@@ -146,8 +151,16 @@ class DesktopProvider(Protocol):
         """Revalidate and capture one app's logical desktop region."""
         ...
 
-    def click_element(self, *, app_id: str, state_id: str, element_index: int) -> None:
-        """Press one state-scoped semantic element."""
+    def click_element(
+        self,
+        *,
+        app_id: str,
+        state_id: str,
+        element_index: int,
+        click_count: int = 1,
+        modifiers: Sequence[str] = (),
+    ) -> None:
+        """Press one state-scoped semantic element, with optional click count and modifier keys."""
         ...
 
     def set_value(self, *, app_id: str, state_id: str, element_index: int, value: str) -> None:
@@ -185,6 +198,8 @@ class DesktopProvider(Protocol):
         x: int,
         y: int,
         button: str,
+        click_count: int = 1,
+        modifiers: Sequence[str] = (),
         allow_window_fallback: bool = False,
     ) -> None:
         """Click normalized app coordinates after revalidating state."""
@@ -241,13 +256,41 @@ class DesktopProvider(Protocol):
         *,
         app_id: str,
         state_id: str,
-        direction: str,
-        pages: int,
-        x: int | None,
-        y: int | None,
+        direction: str | None = None,
+        pages: int = 1,
+        x: int | None = None,
+        y: int | None = None,
+        element_index: int | None = None,
         allow_window_fallback: bool = False,
     ) -> None:
-        """Scroll at normalized app coordinates after revalidating state."""
+        """Scroll natively on an AX element or at normalized app coordinates after revalidating state."""
+        ...
+
+    def select_text(
+        self,
+        *,
+        app_id: str,
+        state_id: str,
+        element_index: int,
+        text: str | None = None,
+        start: int | None = None,
+        end: int | None = None,
+    ) -> None:
+        """Select text inside a state-scoped text element via ``AXSelectedTextRange``."""
+        ...
+
+    def paste(
+        self,
+        *,
+        app_id: str,
+        state_id: str,
+        text: str,
+        fmt: str = "text",
+        element_index: int | None = None,
+        allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
+    ) -> None:
+        """Paste plain, Markdown, or HTML content into a validated app or focused text element."""
         ...
 
     def keypress(
@@ -327,6 +370,15 @@ class PyAutoGuiDesktopProvider:
         """Follow the bridge's live control scope: every app but MindRoom's own, or only the saved ones."""
         self._accessibility.all_apps = enabled
 
+    def reset_ax_enablements(self) -> int:
+        """Restore any per-app macOS AX enablement attributes flipped during this session."""
+        reset = getattr(self._accessibility, "reset_ax_enablements", None)
+        return int(reset()) if callable(reset) else 0
+
+    def close(self) -> None:
+        """Release provider-level macOS accessibility enablement state on bridge teardown."""
+        self.reset_ax_enablements()
+
     def list_apps(self) -> list[DesktopApp]:
         """List only applications explicitly allowed on this machine."""
         return self._accessibility.list_apps()
@@ -365,41 +417,126 @@ class PyAutoGuiDesktopProvider:
             replace_state_id=replace_state_id,
         )
 
-    def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
-        """Revalidate, capture, and downscale one allowed app as JPEG."""
-        target = self._accessibility.prepare_capture(app_id, state_id)
-        state = target.state
-        region = state.window
-        screen_width, screen_height = self._screen_size()
-        display = self._mapped_display(region)
-        if target.process_id is None:
-            _validate_region(region, screen_width=screen_width, screen_height=screen_height)
-        if target.process_id is None:
-            if (blocked := os_safety.find_visible_protected_security_app()) is not None:
-                raise DesktopProviderError(protected_security_app_error(blocked, via_primary_screen=True))
+    def _screen_capture_from_encoded(
+        self,
+        encoded: macos_capture.EncodedCapture,
+        *,
+        region: DesktopRect,
+        screen_width: int,
+        screen_height: int,
+        display: DisplayGeometry,
+    ) -> ScreenCapture:
+        capture_scale = encoded.source_width / region.width
+        if not math.isclose(capture_scale, encoded.source_height / region.height, rel_tol=0.02):
+            msg = "Capture pixels do not match the logical window; request fresh app state."
+            raise DesktopProviderError(msg)
+        return ScreenCapture(
+            content=encoded.content,
+            mime_type="image/jpeg",
+            screen_width=screen_width,
+            screen_height=screen_height,
+            image_width=encoded.image_width,
+            image_height=encoded.image_height,
+            capture_x=region.x,
+            capture_y=region.y,
+            capture_width=region.width,
+            capture_height=region.height,
+            coordinates={
+                "display": display.to_result(),
+                "logical_bounds": region.to_result(),
+                "source_pixels": {"width": encoded.source_width, "height": encoded.source_height},
+                "capture_scale": capture_scale,
+            },
+        )
+
+    def _capture_primary_screen_region(
+        self,
+        region: DesktopRect,
+        *,
+        screen_width: int,
+        screen_height: int,
+    ) -> tuple[macos_capture.EncodedCapture | None, PillowImage | None]:
+        _validate_region(region, screen_width=screen_width, screen_height=screen_height)
+        if (blocked := os_safety.find_visible_protected_security_app()) is not None:
+            raise DesktopProviderError(protected_security_app_error(blocked, via_primary_screen=True))
+        encoded: macos_capture.EncodedCapture | None = None
+        image: PillowImage | None = None
+        if self._capture_screen is _capture_macos_primary_screen:
+            encoded, image = _capture_macos_primary_screen_fast(
+                region,
+                screen_width=screen_width,
+                screen_height=screen_height,
+                max_width=self._max_screenshot_width,
+                jpeg_quality=self._jpeg_quality,
+            )
+        else:
             image = self._capture_screen()
-            if (blocked := os_safety.find_visible_protected_security_app()) is not None:
-                raise DesktopProviderError(protected_security_app_error(blocked, via_primary_screen=True))
             source_width, source_height = image.size
             left = round(region.x * source_width / screen_width)
             top = round(region.y * source_height / screen_height)
             right = round((region.x + region.width) * source_width / screen_width)
             bottom = round((region.y + region.height) * source_height / screen_height)
             image = image.crop((left, top, right, bottom))
-        else:
-            if self._capture_app_window is None:
-                msg = "Window-bound capture is unavailable for this accessibility backend."
-                raise DesktopProviderError(msg)
-            image = self._capture_app_window(
+        if (blocked := os_safety.find_visible_protected_security_app()) is not None:
+            raise DesktopProviderError(protected_security_app_error(blocked, via_primary_screen=True))
+        return encoded, image
+
+    def _capture_target_window_region(
+        self,
+        target: AccessibilityCapture,
+        region: DesktopRect,
+    ) -> tuple[macos_capture.EncodedCapture | None, PillowImage | None]:
+        assert target.process_id is not None
+        if self._capture_app_window is None:
+            msg = "Window-bound capture is unavailable for this accessibility backend."
+            raise DesktopProviderError(msg)
+        if self._capture_app_window is _capture_macos_window:
+            return _capture_macos_window_fast(
                 target.process_id,
                 region,
                 target.window_id,
                 attached_sheets=target.attached_sheets,
                 allow_xpc_panel=target.allow_xpc_panel,
+                max_width=self._max_screenshot_width,
+                jpeg_quality=self._jpeg_quality,
             )
+        return (
+            None,
+            self._capture_app_window(
+                target.process_id,
+                region,
+                target.window_id,
+                attached_sheets=target.attached_sheets,
+                allow_xpc_panel=target.allow_xpc_panel,
+            ),
+        )
+
+    def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
+        """Revalidate, capture, and downscale one allowed app as JPEG."""
+        target = self._accessibility.prepare_capture(app_id, state_id)
+        region = target.state.window
+        screen_width, screen_height = self._screen_size()
+        display = self._mapped_display(region)
+        if target.process_id is None:
+            encoded, image = self._capture_primary_screen_region(
+                region,
+                screen_width=screen_width,
+                screen_height=screen_height,
+            )
+        else:
+            encoded, image = self._capture_target_window_region(target, region)
         if self._mapped_display(region) != display:
             msg = "The display changed during capture; request fresh app state."
             raise DesktopProviderError(msg)
+        if encoded is not None:
+            return self._screen_capture_from_encoded(
+                encoded,
+                region=region,
+                screen_width=screen_width,
+                screen_height=screen_height,
+                display=display,
+            )
+        assert image is not None
         source_width, source_height = image.size
         capture_scale = source_width / region.width
         if not math.isclose(capture_scale, source_height / region.height, rel_tol=0.02):
@@ -431,9 +568,28 @@ class PyAutoGuiDesktopProvider:
             },
         )
 
-    def click_element(self, *, app_id: str, state_id: str, element_index: int) -> None:
+    def click_element(
+        self,
+        *,
+        app_id: str,
+        state_id: str,
+        element_index: int,
+        click_count: int = 1,
+        modifiers: Sequence[str] = (),
+    ) -> None:
         """Invoke the element's semantic press action, falling back to a validated background center click."""
-        fallback_target = self._accessibility.click_element(app_id, state_id, element_index)
+        count = _validated_click_count(click_count)
+        normalized_modifiers = _validated_click_modifiers(modifiers)
+        require_fallback = count > 1 or bool(normalized_modifiers)
+        if require_fallback:
+            fallback_target = self._accessibility.click_element(
+                app_id,
+                state_id,
+                element_index,
+                require_fallback=True,
+            )
+        else:
+            fallback_target = self._accessibility.click_element(app_id, state_id, element_index)
         if fallback_target is None:
             return
         if fallback_target.process_id is None:
@@ -449,7 +605,8 @@ class PyAutoGuiDesktopProvider:
             x,
             y,
             button="left",
-            count=1,
+            count=count,
+            modifiers=normalized_modifiers,
             process_id=fallback_target.process_id,
             window_rect=fallback_target.window,
             window_id=fallback_target.window_id,
@@ -471,12 +628,18 @@ class PyAutoGuiDesktopProvider:
         direction: str,
         pages: int,
     ) -> None:
-        """Scroll at the center of one current semantic element."""
-        target = self._accessibility.element_for_action(app_id, state_id, element_index)
+        """Try native AX page scrolling first, falling back to wheel input at the element's center."""
+        clicks = _scroll_clicks(direction, pages)
+        native_scroll = getattr(self._accessibility, "scroll_element", None)
+        if callable(native_scroll):
+            target = native_scroll(app_id, state_id, element_index, direction, pages)
+            if target is None:
+                return
+        else:
+            target = self._accessibility.element_for_action(app_id, state_id, element_index)
         if target.element.bounds is None:
             msg = f"Accessibility element {element_index} has no scrollable screen bounds."
             raise DesktopProviderError(msg)
-        clicks = _scroll_clicks(direction, pages)
         x, y = _rect_center(target.element.bounds)
         self._mapped_display(DesktopRect(x, y, 1, 1))
         self._scroll_input(
@@ -508,12 +671,16 @@ class PyAutoGuiDesktopProvider:
         x: int,
         y: int,
         button: str,
+        click_count: int = 1,
+        modifiers: Sequence[str] = (),
         allow_window_fallback: bool = False,
     ) -> None:
         """Click normalized coordinates within a freshly validated app window."""
         if button not in {"left", "middle", "right"}:
             msg = "button must be left, middle, or right."
             raise DesktopProviderError(msg)
+        count = _validated_click_count(click_count)
+        normalized_modifiers = _validated_click_modifiers(modifiers)
         point, target = self._fallback_target(
             app_id,
             state_id,
@@ -521,7 +688,7 @@ class PyAutoGuiDesktopProvider:
             y,
             allow_window_fallback=allow_window_fallback,
         )
-        self._click_input(*point, button=button, count=1, target=target)
+        self._click_input(*point, button=button, count=count, modifiers=normalized_modifiers, target=target)
 
     def type_text(
         self,
@@ -580,13 +747,35 @@ class PyAutoGuiDesktopProvider:
         *,
         app_id: str,
         state_id: str,
-        direction: str,
-        pages: int,
-        x: int | None,
-        y: int | None,
+        direction: str | None = None,
+        pages: int = 1,
+        x: int | None = None,
+        y: int | None = None,
+        element_index: int | None = None,
         allow_window_fallback: bool = False,
     ) -> None:
-        """Scroll a bounded amount at an optional normalized app coordinate."""
+        """Scroll natively on an AX element or a bounded amount at normalized app coordinates."""
+        if element_index is not None:
+            if x is not None or y is not None:
+                msg = "scroll cannot combine element_index with x or y coordinates."
+                raise DesktopProviderError(msg)
+            if type(element_index) is not int or element_index < 0:
+                msg = "element_index must be a nonnegative integer."
+                raise DesktopProviderError(msg)
+            if direction is None:
+                self._accessibility.scroll_to_visible(app_id, state_id, element_index)
+                return
+            self.scroll_element(
+                app_id=app_id,
+                state_id=state_id,
+                element_index=element_index,
+                direction=direction,
+                pages=pages,
+            )
+            return
+        if direction is None:
+            msg = "direction must be up, down, left, or right."
+            raise DesktopProviderError(msg)
         if (x is None) != (y is None):
             msg = "x and y must either both be provided or both be omitted."
             raise DesktopProviderError(msg)
@@ -606,6 +795,96 @@ class PyAutoGuiDesktopProvider:
             process_id=target.process_id,
             window_id=target.window_id,
             window_rect=window,
+        )
+
+    def select_text(
+        self,
+        *,
+        app_id: str,
+        state_id: str,
+        element_index: int,
+        text: str | None = None,
+        start: int | None = None,
+        end: int | None = None,
+    ) -> None:
+        """Select text inside a state-scoped text element via ``AXSelectedTextRange``."""
+        if type(element_index) is not int or element_index < 0:
+            msg = "element_index must be a nonnegative integer."
+            raise DesktopProviderError(msg)
+        if text is not None and len(text) > 2000:
+            msg = "text must not exceed 2000 characters."
+            raise DesktopProviderError(msg)
+        self._accessibility.select_text(app_id, state_id, element_index, text=text, start=start, end=end)
+
+    def _paste_callbacks(
+        self,
+        *,
+        app_id: str,
+        state_id: str,
+        target: KeyboardTarget | Callable[[], None],
+    ) -> tuple[Callable[[], None] | None, Callable[[], None]]:
+        if isinstance(target, KeyboardTarget) and target.process_id is not None:
+            if target.window is None:
+                msg = "macOS could not bind the accessibility target to one exact application window."
+                raise DesktopProviderError(msg)
+            process_id = target.process_id
+            resolved_window_id = _macos_window_id(
+                process_id,
+                target.window,
+                expected_window_id=target.window_id,
+            )
+
+            def send_paste() -> None:
+                if self._accessibility.perform_menu_shortcut(
+                    app_id,
+                    state_id,
+                    ("command", "v"),
+                    target=target,
+                ):
+                    return
+                target()
+                macos_input.keypress_background(process_id, resolved_window_id, ("command", "v"))
+
+            return None, send_paste
+
+        def send_foreground_paste() -> None:
+            self._pyautogui.hotkey("command", "v")
+
+        return target, send_foreground_paste
+
+    def paste(
+        self,
+        *,
+        app_id: str,
+        state_id: str,
+        text: str,
+        fmt: str = "text",
+        element_index: int | None = None,
+        allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
+    ) -> None:
+        """Paste plain, Markdown, or HTML content via saved/restored ``NSPasteboard`` and background Cmd+V."""
+        _validate_paste_request(text, fmt)
+        if element_index is not None and (type(element_index) is not int or element_index < 0):
+            msg = "element_index must be a nonnegative integer."
+            raise DesktopProviderError(msg)
+        if is_interrupted is not None and is_interrupted():
+            raise UserInterruptedError(input_sent=False)
+        target = (
+            self._accessibility.prepare_keyboard(
+                app_id,
+                state_id,
+                allow_window_fallback=allow_window_fallback,
+            )
+            if element_index is None
+            else self._accessibility.prepare_typing(app_id, state_id, element_index)
+        )
+        base_before_paste, send_paste = self._paste_callbacks(app_id=app_id, state_id=state_id, target=target)
+        macos_paste.paste_with_clipboard(
+            text=text,
+            fmt=fmt,
+            before_paste=_interruptible_paste_guard(base_before_paste, is_interrupted),
+            send_paste=send_paste,
         )
 
     def keypress(
@@ -844,12 +1123,22 @@ class PyAutoGuiDesktopProvider:
 
         return check
 
-    def _click_input(self, x: int, y: int, *, button: str, count: int, target: AccessibilityCapture) -> None:
+    def _click_input(
+        self,
+        x: int,
+        y: int,
+        *,
+        button: str,
+        count: int,
+        target: AccessibilityCapture,
+        modifiers: tuple[str, ...] = (),
+    ) -> None:
         self._click_point(
             x,
             y,
             button=button,
             count=count,
+            modifiers=modifiers,
             process_id=target.process_id,
             window_rect=target.state.window,
             window_id=target.window_id,
@@ -865,8 +1154,10 @@ class PyAutoGuiDesktopProvider:
         process_id: int | None,
         window_rect: DesktopRect,
         window_id: int | None = None,
+        modifiers: tuple[str, ...] = (),
     ) -> None:
         if sys.platform == "darwin":
+            modifier_kwargs: dict[str, object] = {"modifiers": modifiers} if modifiers else {}
             if process_id is not None:
                 resolved_window_id = _macos_window_id(
                     process_id,
@@ -886,13 +1177,27 @@ class PyAutoGuiDesktopProvider:
                         resolved_window_id,
                         window_rect,
                     ),
+                    **modifier_kwargs,  # ty: ignore[invalid-argument-type]
                 )
             else:
-                macos_input.click(x, y, button=button, count=count)
-        elif count == 1:
-            self._pyautogui.click(x=x, y=y, button=button)
-        else:
-            self._pyautogui.doubleClick(x=x, y=y, button=button, interval=0.1)
+                macos_input.click(x, y, button=button, count=count, **modifier_kwargs)  # ty: ignore[invalid-argument-type]
+            return
+        held: list[str] = []
+        pyautogui_modifiers = {"cmd": "command", "ctrl": "ctrl", "alt": "alt", "shift": "shift"}
+        try:
+            for modifier in modifiers:
+                key_name = pyautogui_modifiers[modifier]
+                self._pyautogui.keyDown(key_name)
+                held.append(key_name)
+            if count == 1:
+                self._pyautogui.click(x=x, y=y, button=button)
+            elif count == 2:
+                self._pyautogui.doubleClick(x=x, y=y, button=button, interval=0.1)
+            else:
+                self._pyautogui.click(x=x, y=y, clicks=count, interval=0.1, button=button)
+        finally:
+            for key_name in reversed(held):
+                self._pyautogui.keyUp(key_name)
 
     def _scroll_input(
         self,
@@ -952,29 +1257,75 @@ def _validate_region(region: DesktopRect, *, screen_width: int, screen_height: i
         raise DesktopProviderError(msg)
 
 
-def _capture_macos_primary_screen() -> PillowImage:
-    """Capture the primary macOS display without spawning an unbounded child process."""
+def _capture_macos_primary_screen_cgimage() -> object:
+    """Capture the primary macOS display as a raw ``CGImage``."""
     import Quartz  # noqa: PLC0415
 
     if not Quartz.CGPreflightScreenCaptureAccess():  # ty: ignore[missing-attribute]
         msg = "macOS Screen Recording permission is required for desktop screenshots."
         raise DesktopProviderError(msg)
     try:
-        cg_image = macos_capture.capture_display(int(Quartz.CGMainDisplayID()))  # ty: ignore[missing-attribute]
+        return macos_capture.capture_display(int(Quartz.CGMainDisplayID()))  # ty: ignore[missing-attribute]
     except macos_capture.MacOSCaptureError as exc:
         raise DesktopProviderError(str(exc)) from exc
-    return _pillow_image_from_macos_capture(cg_image)
 
 
-def _capture_macos_window(
+def _capture_macos_primary_screen() -> PillowImage:
+    """Capture the primary macOS display without spawning an unbounded child process."""
+    return _pillow_image_from_macos_capture(_capture_macos_primary_screen_cgimage())
+
+
+def _capture_macos_primary_screen_fast(
+    region: DesktopRect,
+    *,
+    screen_width: int,
+    screen_height: int,
+    max_width: int,
+    jpeg_quality: int,
+) -> tuple[macos_capture.EncodedCapture | None, PillowImage | None]:
+    """Use native CoreGraphics crop + ImageIO JPEG fast-path, falling back to Pillow."""
+    cg_image = _capture_macos_primary_screen_cgimage()
+    target_cg: object | None = cg_image
+    needs_crop = not (
+        region.x == 0 and region.y == 0 and region.width == screen_width and region.height == screen_height
+    )
+    if needs_crop:
+        import Quartz  # noqa: PLC0415
+
+        get_w = getattr(Quartz, "CGImageGetWidth", None)
+        get_h = getattr(Quartz, "CGImageGetHeight", None)
+        if callable(get_w) and callable(get_h):
+            src_w = int(get_w(cg_image))
+            src_h = int(get_h(cg_image))
+            left = round(region.x * src_w / screen_width)
+            top = round(region.y * src_h / screen_height)
+            right = round((region.x + region.width) * src_w / screen_width)
+            bottom = round((region.y + region.height) * src_h / screen_height)
+            target_cg = macos_capture.crop_cgimage(cg_image, x=left, y=top, width=right - left, height=bottom - top)
+        else:
+            target_cg = None
+    if target_cg is not None:
+        encoded = macos_capture.encode_cgimage_to_jpeg(target_cg, max_width=max_width, jpeg_quality=jpeg_quality)
+        if encoded is not None:
+            return encoded, None
+    image = _pillow_image_from_macos_capture(cg_image)
+    source_width, source_height = image.size
+    left = round(region.x * source_width / screen_width)
+    top = round(region.y * source_height / screen_height)
+    right = round((region.x + region.width) * source_width / screen_width)
+    bottom = round((region.y + region.height) * source_height / screen_height)
+    return None, image.crop((left, top, right, bottom))
+
+
+def _capture_macos_window_cgimage(
     process_id: int,
     region: DesktopRect,
     window_id: int | None = None,
     *,
     attached_sheets: tuple[AttachedSheetCapture, ...] = (),
     allow_xpc_panel: bool = False,
-) -> PillowImage:
-    """Capture the one Core Graphics window matching the revalidated AX target."""
+) -> object:
+    """Capture the one Core Graphics window matching the revalidated AX target as a raw ``CGImage``."""
     import Quartz  # noqa: PLC0415
 
     if not Quartz.CGPreflightScreenCaptureAccess():  # ty: ignore[missing-attribute]
@@ -1008,7 +1359,50 @@ def _capture_macos_window(
     ):
         msg = "The application window changed during capture; request fresh app state."
         raise DesktopProviderError(msg)
+    return cg_image
+
+
+def _capture_macos_window(
+    process_id: int,
+    region: DesktopRect,
+    window_id: int | None = None,
+    *,
+    attached_sheets: tuple[AttachedSheetCapture, ...] = (),
+    allow_xpc_panel: bool = False,
+) -> PillowImage:
+    """Capture the one Core Graphics window matching the revalidated AX target."""
+    cg_image = _capture_macos_window_cgimage(
+        process_id,
+        region,
+        window_id,
+        attached_sheets=attached_sheets,
+        allow_xpc_panel=allow_xpc_panel,
+    )
     return _pillow_image_from_macos_capture(cg_image)
+
+
+def _capture_macos_window_fast(
+    process_id: int,
+    region: DesktopRect,
+    window_id: int | None = None,
+    *,
+    attached_sheets: tuple[AttachedSheetCapture, ...] = (),
+    allow_xpc_panel: bool = False,
+    max_width: int,
+    jpeg_quality: int,
+) -> tuple[macos_capture.EncodedCapture | None, PillowImage | None]:
+    """Encode a captured macOS window ``CGImage`` directly via ImageIO, falling back to Pillow."""
+    cg_image = _capture_macos_window_cgimage(
+        process_id,
+        region,
+        window_id,
+        attached_sheets=attached_sheets,
+        allow_xpc_panel=allow_xpc_panel,
+    )
+    encoded = macos_capture.encode_cgimage_to_jpeg(cg_image, max_width=max_width, jpeg_quality=jpeg_quality)
+    if encoded is not None:
+        return encoded, None
+    return None, _pillow_image_from_macos_capture(cg_image)
 
 
 def _is_xpc_panel_pid(owner_pid: int) -> bool:
@@ -1102,6 +1496,24 @@ def _interruptible_chunk_guard(
     return checked
 
 
+def _interruptible_paste_guard(
+    guard: Callable[[], None] | None,
+    is_interrupted: Callable[[], bool] | None,
+) -> Callable[[], None] | None:
+    if is_interrupted is None:
+        return guard
+
+    def checked() -> None:
+        if is_interrupted():
+            raise UserInterruptedError(input_sent=False)
+        if guard is not None:
+            guard()
+        if is_interrupted():
+            raise UserInterruptedError(input_sent=False)
+
+    return checked
+
+
 def _interruptible_pointer_check(
     is_interrupted: Callable[[], bool] | None,
 ) -> Callable[[tuple[int, int]], None] | None:
@@ -1157,6 +1569,35 @@ def _scroll_clicks(direction: str, pages: int) -> int:
         raise DesktopProviderError(msg)
     clicks = pages * 3
     return clicks if direction in {"up", "right"} else -clicks
+
+
+def _validate_paste_request(text: str, fmt: str) -> None:
+    if not text or len(text) > 2000:
+        msg = "text must contain between 1 and 2000 characters."
+        raise DesktopProviderError(msg)
+    if any(unicodedata.category(ch) == "Cc" and ch not in {"\n", "\r", "\t"} for ch in text):
+        msg = "paste text must not contain non-whitespace control characters."
+        raise DesktopProviderError(msg)
+    if fmt not in PASTE_FORMATS:
+        msg = "format must be text, md, or html."
+        raise DesktopProviderError(msg)
+    if sys.platform != "darwin":
+        msg = "Rich clipboard paste is currently supported only on macOS."
+        raise DesktopProviderError(msg)
+
+
+def _validated_click_count(click_count: int) -> int:
+    if type(click_count) is not int or not 1 <= click_count <= 3:
+        msg = "click_count must be an integer between 1 and 3."
+        raise DesktopProviderError(msg)
+    return click_count
+
+
+def _validated_click_modifiers(modifiers: Sequence[str]) -> tuple[str, ...]:
+    try:
+        return normalize_click_modifiers(modifiers)
+    except ValueError as exc:
+        raise DesktopProviderError(str(exc)) from exc
 
 
 def _rect_center(rect: DesktopRect) -> tuple[int, int]:

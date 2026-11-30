@@ -644,6 +644,7 @@ class TurnPlanContext(HookContext):
     is_regeneration: bool = False
     is_rerun: bool = False
     rerun_of_event_id: str | None = None
+    available_workflows: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)

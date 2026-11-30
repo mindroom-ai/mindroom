@@ -9,12 +9,20 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
-from mindroom.constants import LEGACY_COST_ID, SUBAGENT_COST_RUN_METADATA_KEY, SUBAGENT_RECEIPTS_RUN_METADATA_KEY
+from mindroom.constants import (
+    DIRECT_CHILD_RUNS_KEY,
+    LEGACY_COST_ID,
+    RECEIVED_DELEGATIONS_KEY,
+    SUBAGENT_COST_RUN_METADATA_KEY,
+    SUBAGENT_RECEIPTS_RUN_METADATA_KEY,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping
+
+    from mindroom.delegation.state import DelegationChild
 
 
 def merge_by_key[T](views: Iterable[Mapping[str, T]], size: Callable[[T], float]) -> dict[str, T]:
@@ -46,6 +54,14 @@ def stored_by_id(metadata: Mapping[str, Any] | None, key: str, sum_key: str) -> 
     return {} if metadata.get(sum_key) is None else {LEGACY_COST_ID: metadata[sum_key]}
 
 
+class DirectChildRun(TypedDict):
+    """A retained direct child's read-only storage address, not a delegation grant."""
+
+    run_id: str
+    execution_identity: dict[str, object]
+    storage_bindings: dict[str, dict[str, object]]
+
+
 @dataclass
 class SubagentCost:
     """The priced cost of the subagent turns one turn received, by delegation id, so a receipt it holds twice counts once.
@@ -55,6 +71,8 @@ class SubagentCost:
 
     receipts: dict[str, float] = field(default_factory=dict)
     unknown: bool = False
+    received: set[str] = field(default_factory=set)
+    direct: dict[str, DirectChildRun] = field(default_factory=dict)
 
     @property
     def usd(self) -> float | None:
@@ -79,13 +97,21 @@ def receiving_subagent_cost(cost: SubagentCost) -> Iterator[None]:
         _RECEIVING.reset(token)
 
 
-def receive_subagent_cost(delegation_id: str, usd: float | None) -> None:
-    """Add settled child turn ``delegation_id``'s cost to the turn receiving its result; an unknown cost adds nothing."""
+def receive_subagent_cost(delegation_id: str, usd: float | None, *, direct: DelegationChild | None = None) -> None:
+    """Record a received child's known cost and, for a direct child, where to read its evidence."""
     cost = _RECEIVING.get()
-    if cost is not None and usd is not None:
-        cost.add({delegation_id: usd})
-    elif cost is not None:
-        cost.unknown = True
+    if cost is not None:
+        if direct is not None:
+            cost.direct[direct.run_id] = DirectChildRun(
+                run_id=direct.run_id,
+                execution_identity=direct.execution_identity,
+                storage_bindings=direct.storage_bindings,
+            )
+        if usd is not None:
+            cost.add({delegation_id: usd})
+        else:
+            cost.unknown = True
+            cost.received.add(delegation_id)
 
 
 def received_subagent_cost_usd() -> float | None:
@@ -107,6 +133,16 @@ def stored_receipts(metadata: Mapping[str, Any] | None) -> dict[str, float]:
     ):
         receipts[LEGACY_COST_ID] = receipts.get(LEGACY_COST_ID, 0.0) + unkeyed
     return receipts
+
+
+def received_delegation_ids(metadata: Mapping[str, Any] | None) -> set[str]:
+    """Return the IDs recorded for received subagents without priced receipts."""
+    return set((metadata or {}).get(RECEIVED_DELEGATIONS_KEY, ()))
+
+
+def stored_direct_runs(metadata: Mapping[str, Any] | None) -> dict[str, DirectChildRun]:
+    """Return the storage references of direct child runs."""
+    return (metadata or {}).get(DIRECT_CHILD_RUNS_KEY, {})
 
 
 def merged_stored_receipts(ran: Mapping[str, Mapping[str, Any] | None]) -> dict[str, float]:
@@ -136,11 +172,14 @@ def receipts_metadata(*views: Mapping[str, float]) -> dict[str, Any]:
 
 
 def subagent_cost_metadata(*stored: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Return the metadata entries a run's save stores of what its turn received so far, empty for nothing received.
-
-    They merge what each ``stored`` metadata holds, the record's and its row's, with what the turn in this context
-    received, so with nothing received here, as in recovery's saves, they keep the stored cost. A turn that resumes
-    the run after a pause goes on from it (``stored_receipts``).
-    """
+    """Merge retained and newly received cost and evidence into the run's stored metadata."""
     cost = _RECEIVING.get()
-    return receipts_metadata(*map(stored_receipts, stored), cost.receipts if cost is not None else {})
+    metadata = receipts_metadata(*map(stored_receipts, stored), cost.receipts if cost is not None else {})
+    received = set().union(*map(received_delegation_ids, stored))
+    received.update(cost.received if cost is not None else ())
+    direct = {key: ref for record in stored for key, ref in stored_direct_runs(record).items()}
+    if direct := direct | (cost.direct if cost is not None else {}):
+        metadata[DIRECT_CHILD_RUNS_KEY] = direct
+    if received:
+        metadata[RECEIVED_DELEGATIONS_KEY] = sorted(received)
+    return metadata

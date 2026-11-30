@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.constants import AI_RUN_METADATA_KEY
+from mindroom.constants import AI_RUN_METADATA_KEY, RECEIVED_DELEGATIONS_KEY
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_execution_identity
 from mindroom.event_journal import approval_arguments_digest
 from mindroom.llm.provider import TurnCompleted
@@ -180,10 +180,10 @@ async def test_a_paused_delegation_resumes_its_child_and_then_the_parent(
         pending_child_id=None,
         pending_agent_name=None,
     )
-    assert _without_published_metadata(stored, DELEGATION_STATE_KEY) == _without_published_metadata(
-        run.paused,
-        DELEGATION_STATE_KEY,
-    )
+    assert stored.metadata is not None
+    assert stored.metadata[RECEIVED_DELEGATIONS_KEY] == [child.delegation_id]
+    changed = (DELEGATION_STATE_KEY, RECEIVED_DELEGATIONS_KEY)
+    assert _without_published_metadata(stored, *changed) == _without_published_metadata(run.paused, *changed)
     # The parent reads the child's answer where it read the pause, on its own stored request, then the receipt.
     assert [message.role for message in request.messages] == ["system", "user", "assistant", "tool", "user"]
     assert request.messages[-2].tool_call_id == "call-delegate-approved"

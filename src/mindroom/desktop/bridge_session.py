@@ -28,8 +28,9 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.constants import RuntimePaths
+    from mindroom.desktop.browser_contract import BrowserProvider
+    from mindroom.desktop.browser_extension_hub import BrowserExtensionHub
     from mindroom.desktop.native_config import NativeDesktopConfig
-    from mindroom.desktop.playwright_mcp import BrowserProvider
     from mindroom.desktop.session import DesktopMatrixSession, DesktopOwnedSession
     from mindroom.matrix.device_identity import PinnedMatrixDevice
 
@@ -137,6 +138,7 @@ async def start_desktop_bridge_session(
     http_headers: Mapping[str, str] | None,
     control_lease_seconds: int | None = None,
     shell_auto_approve_seconds: int | None = None,
+    extension_hub: BrowserExtensionHub | None = None,
     deps: DesktopBridgeSessionDeps | None = None,
 ) -> DesktopBridgeSession:
     """Open Matrix, build exactly the saved capabilities, admit commands, verify the controller, then start the workers.
@@ -162,6 +164,7 @@ async def start_desktop_bridge_session(
             runtime_paths=runtime_paths,
             resources=resources,
             control_lease_expires_at_ms=lease_expires_at_ms,
+            extension_hub=extension_hub,
         )
         if shell_auto_approve_seconds is not None:
             for entry in config.controllers:
@@ -196,6 +199,7 @@ async def _build_bridge(
     runtime_paths: RuntimePaths,
     resources: AsyncExitStack,
     control_lease_expires_at_ms: int | None,
+    extension_hub: BrowserExtensionHub | None = None,
 ) -> tuple[DesktopBridge, BrowserProvider | None]:
     """Build the saved capabilities and their bridge, registering each provider's release on `resources`.
 
@@ -212,10 +216,29 @@ async def _build_bridge(
     if config.browser.enabled:
         from mindroom.desktop.local_browser import build_desktop_browser_provider  # noqa: PLC0415
 
+        resolved_hub = extension_hub
+        if config.browser.mode == "extension" and resolved_hub is None:
+            from pathlib import Path  # noqa: PLC0415
+
+            from mindroom.desktop.browser_extension_hub import BrowserExtensionHub  # noqa: PLC0415
+
+            raw_socket = runtime_paths.env_value("MINDROOM_BROWSER_RELAY_SOCKET")
+            resolved_hub = BrowserExtensionHub(
+                socket_path=Path(raw_socket).expanduser() if raw_socket else None,
+            )
+            try:
+                await resolved_hub.start()
+            except (OSError, RuntimeError) as exc:
+                logger.warning(
+                    "desktop_browser_extension_hub_start_failed",
+                    socket_path=str(resolved_hub.socket_path),
+                    error=str(exc),
+                )
+            resources.push_async_callback(resolved_hub.stop)
         browser = build_desktop_browser_provider(
             config.browser,
             output_dir=runtime_paths.storage_root / "desktop-browser",
-            extension_token=runtime_paths.env_value("PLAYWRIGHT_MCP_EXTENSION_TOKEN"),
+            extension_hub=resolved_hub,
             filesystem=filesystem,
         )
         resources.push_async_callback(browser.close)

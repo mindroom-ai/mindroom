@@ -10,7 +10,7 @@ Every `agent()`, `tool()` and `shell()` call of the script is saved with its res
 
 A run that stopped or failed can be resumed: its saved calls are reused, and only what changed or failed runs again.
 A run that a MindRoom restart interrupts is resumed the same way on its own.
-Use the [Python automation chooser](background-scripts.md#choose-the-right-tool) if you need a live process, scheduled check, or quick inline tool batch instead.
+See [Choose The Right Python Mode](code-mode.md#choose-the-right-python-mode) if you need a live process, scheduled check, sandboxed computation, or inline tool batch instead.
 
 Treat `workflow` as trusted arbitrary code with authority comparable to `shell`.
 The script is ordinary Python, so nothing restricts its imports, file access, subprocesses, or network clients.
@@ -120,6 +120,8 @@ from mindroom.workflow import (
     run,
     send,
     shell,
+    sleep,
+    sleep_until,
     spawn,
     state,
     tool,
@@ -140,11 +142,14 @@ def main(args):
 - `send(to, text)`, `inbox(wait_seconds=0)`, `state.get(key, default=None)` and `state.set(key, value)` exchange messages and shared state with the run's agents; see [Peer Messages And Shared State](#peer-messages-and-shared-state).
 - `shell(command)` runs a command with the agent's `shell` tool and returns `.ok`, `.exit_code`, and `.output`.
   Pass `workdir` to change the command's starting directory without changing the workspace.
-  It returns at most the last 50 KiB of output; redirect to a file and read it for more.
+  The default inline limit is 50 KiB per stream (stdout and stderr separately); redirect to a file and read it for more.
 - `tool(toolkit, function, **arguments)` calls any other tool of the agent and returns its result.
   Name the toolkit as it is registered: another name of it, such as `file` for `filesystem`, is refused as a tool the run does not have.
   `tool("delegate", "run_subagent", ...)` and `tool("workflow", "workflow_write", action="start", ...)` start an agent and a run; see [Runs Inside Runs](#runs-inside-runs).
 - `foreach(items, fn)` and `parallel([fn1, fn2])` run calls in parallel; see [Fan-Out](#fan-out).
+- `sleep(seconds)` pauses only the calling branch for a finite, nonnegative duration in seconds and preserves its deadline across restarts.
+- `sleep_until(when)` pauses only the calling branch until a timezone-aware `datetime` or an ISO 8601 timestamp with a timezone.
+  Use a fixed timestamp or derive it from workflow `now()` so the deadline does not move on replay.
 - `phase(title)` groups the calls that follow, and `log(text)` adds a progress line to the run.
 - `run(name, args=None)` executes the saved workflow `workflows/<name>.py` inline inside the current run and returns what its `main(args)` returns; see [Saved Workflows](#saved-workflows).
 - `now()` returns the current UTC time and `random()` a float in `[0, 1)`; both are saved, so a resumed run gets the same values again.
