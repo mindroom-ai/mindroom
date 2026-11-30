@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import importlib.util
 import json
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,8 +22,11 @@ from structlog.testing import capture_logs
 
 from mindroom import timing
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.coalescing.batch import PreparedTurn
+from mindroom.config.agent import AgentConfig, RoomConfig
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig
+from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.constants import (
     COMPACTION_NOTICE_CONTENT_KEY,
     FORK_CONTENT_KEY,
@@ -33,8 +37,12 @@ from mindroom.constants import (
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
     resolve_runtime_paths,
 )
-from mindroom.entity_resolution import current_internal_sender_ids
+from mindroom.conversation_resolver import MessageContext
+from mindroom.dispatch_handoff import DispatchPayloadMetadata, PreparedIngress
+from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
+from mindroom.entity_resolution import current_internal_sender_ids, entity_identity_registry
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome
+from mindroom.hooks import MessageEnvelope
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.provider import Capabilities, RequestOverrides
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -84,6 +92,10 @@ from mindroom.thread_summary.state import THREAD_SUMMARY_MAX_LENGTH, SummaryStat
 from mindroom.thread_tag_vocabulary import claim_vocabulary_check, load_tag_vocabulary_snapshot
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
+from mindroom.turn_policy import DispatchPlan, PreparedDispatch
+from mindroom.turn_record import TurnRecord
+from mindroom.turns.dispatch import TurnDispatchDeps, TurnDispatcher, _PreparedTextDispatch
+from mindroom.turns.facts import IngressFacts
 from tests.conftest import (
     fresh_thread_summary_baselines,
     install_model_providers,
@@ -166,7 +178,7 @@ async def _summary_pass(
     *,
     room_id: str = _ROOM,
     thread_id: str = _THREAD,
-    delivered_response: DeliveredResponse = _DELIVERED_AND_ECHOED,
+    delivered_response: DeliveredResponse | None = _DELIVERED_AND_ECHOED,
     retitle: bool = False,
 ) -> None:
     """Run one automatic summary pass as the router."""
@@ -998,6 +1010,7 @@ class TestMaybeGenerateThreadSummary:
         client: AsyncMock | None = None,
         thread_id: str = _THREAD,
         retitle: bool = False,
+        delivered_response: DeliveredResponse | None = _DELIVERED_AND_ECHOED,
     ) -> None:
         """Run the production helper through the explicit access seam."""
         await _summary_pass(
@@ -1007,10 +1020,157 @@ class TestMaybeGenerateThreadSummary:
             self.conversation_reader,
             thread_id=thread_id,
             retitle=retitle,
+            delivered_response=delivered_response,
         )
 
     def _count(self) -> int:
         return self.baselines.count(_ROOM, _THREAD)
+
+    async def test_passive_title_requires_two_countable_messages(self) -> None:
+        """At a threshold of one, a missing or uncountable thread reply does not create a thread."""
+        model = self._summarizer(_title("Trip plan"))
+        self._history(_make_thread_history(1))
+
+        await self._maybe_generate(Config(), delivered_response=None)
+
+        assert not model.requests
+        assert not _sent_summaries(self.client)
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "ignored",
+            "empty-route",
+            "handed-off",
+            "room-mode",
+            "default-off",
+            "not-steward",
+            "old",
+            "standalone",
+            "room-reply",
+            "mentions-agent",
+            "auto-with-agent",
+            "mentions-with-agent",
+            "agent-in-thread",
+            "below-queue-threshold",
+        ],
+    )
+    async def test_passive_title_for_unanswered_native_thread_replies(self, case: str) -> None:
+        """The steward titles the real thread only if no responder owns the turn."""
+        config = Config(
+            defaults=DefaultsConfig(
+                thread_summary_first_threshold=5 if case in {"room-mode", "below-queue-threshold"} else 1,
+                **({} if case == "default-off" else {"thread_summary_passive": True}),
+            ),
+            agents={"helper": AgentConfig(display_name="Helper", role="Help plan trips")},
+            rooms={
+                _ROOM: RoomConfig(
+                    reply_mode="mentions" if case in {"mentions-with-agent", "agent-in-thread"} else "auto",
+                ),
+            },
+        )
+        persist_entity_accounts(config, self.rp)
+        agent = entity_identity_registry(config, self.rp).current_id("helper")
+        human = "@alice:example.org"
+        content = {"m.relates_to": {"rel_type": "m.thread", "event_id": _THREAD}}
+        if case == "standalone":
+            content = {}
+        elif case == "room-reply":
+            content = {"m.relates_to": {"m.in_reply_to": {"event_id": _THREAD}}}
+        event = PreparedIngress(
+            sender=human,
+            event_id="$reply",
+            body="The train is faster",
+            source={"type": "m.room.message", "content": content},
+            server_timestamp=None
+            if case == "room-mode"
+            else int(time.time() * 1000) - (3_601_000 if case == "old" else 0),
+        )
+        history = [
+            ResolvedVisibleMessage.synthetic(
+                sender=agent.full_id if case == "agent-in-thread" else "@bob:example.org",
+                body="How should we get there?",
+                event_id=_THREAD,
+                timestamp=0,
+            ),
+            ResolvedVisibleMessage.synthetic(sender=human, body=event.body, event_id=event.event_id, timestamp=1),
+        ]
+        if case == "room-mode":
+            history[1:1] = _make_thread_history(3)
+        if case in {"room-mode", "below-queue-threshold"}:
+            # Vocabulary upkeep can queue a pass regardless of the count; use a room where it isn't due.
+            assert claim_vocabulary_check(_ROOM, config, self.rp, now=datetime.now(UTC))
+        self._history(history)
+        source_thread_id = None if case == "room-mode" else _THREAD
+        target = MessageTarget(_ROOM, source_thread_id, source_thread_id, event.event_id, "test")
+        facts = IngressFacts(physical_sender=human, lane_requester_id=human, source_kind=MESSAGE_SOURCE_KIND)
+        record = TurnRecord.create([event.event_id])
+        prepared = _PreparedTextDispatch(
+            turn=MagicMock(
+                spec=PreparedTurn,
+                room=nio.MatrixRoom(_ROOM, self.client.user_id),
+                event=event,
+                command=None,
+                facts=facts,
+                payload=DispatchPayloadMetadata(),
+                media_events=(),
+            ),
+            handled_turn=record,
+            dispatch=PreparedDispatch(
+                requester_user_id=human,
+                context=MessageContext(
+                    am_i_mentioned=False,
+                    is_thread=source_thread_id is not None,
+                    thread_id=source_thread_id,
+                    thread_history=history if source_thread_id else (),
+                    mentioned_agents=[agent] if case == "mentions-agent" else [],
+                    has_non_agent_mentions=False,
+                ),
+                target=target,
+                correlation_id=event.event_id,
+                envelope=MessageEnvelope(event.event_id, target, event.body, (), (), "router", origin=facts.origin),
+            ),
+            dispatch_started_at=0,
+        )
+        deps = MagicMock(
+            spec=TurnDispatchDeps,
+            runtime_paths=self.rp,
+            agent_name="router",
+            runtime=MagicMock(config=config, client=self.client, agent_reply_memberships=AgentReplyMembershipIndex()),
+            resolver=MagicMock(),
+            turn_policy=MagicMock(),
+            turn_store=MagicMock(),
+            visible_responses=MagicMock(),
+        )
+        deps.resolver.deps.conversation_reader = self.conversation_reader
+        deps.turn_policy.is_room_steward.return_value = case != "not-steward"
+        deps.turn_policy.responder_candidates_for_room = AsyncMock(
+            return_value=[agent] if case in {"auto-with-agent", "mentions-with-agent", "agent-in-thread"} else [],
+        )
+        deps.turn_store.handled_among = AsyncMock(return_value={event.event_id} if case == "handed-off" else set())
+        deps.visible_responses.settle_source_events_ignored = AsyncMock()
+        dispatcher = TurnDispatcher(deps)
+        model = self._summarizer(_title("🚆 Travel by train"))
+
+        # Both relay outcomes return None. A successful handoff has a handled source even if its responder left.
+        with patch.object(dispatcher, "_execute_route_plan", new=AsyncMock(return_value=None)):
+            await dispatcher._apply_turn_plan(
+                prepared,
+                DispatchPlan(kind="route" if case in {"empty-route", "handed-off"} else "ignore"),
+                take_claim=MagicMock(),
+                detach_notices=MagicMock(),
+            )
+        assert await wait_for_background_tasks(owner=deps.runtime)
+
+        if case in {"ignored", "empty-route", "room-mode", "mentions-with-agent"}:
+            (notice,) = _sent_summaries(self.client)
+            assert notice["message_count"] == len(history)
+            assert event.body in _prompt(model.requests[0])
+            assert self.client.room_send.await_args.kwargs["content"]["m.relates_to"]["event_id"] == _THREAD
+        else:
+            self.conversation_reader.read_strict.assert_not_awaited()  # type: ignore[attr-defined]
+            assert not model.requests
+            assert not _sent_summaries(self.client)
 
     async def _provisional(
         self,
@@ -2039,7 +2199,11 @@ class TestMaybeGenerateThreadSummary:
         """Start a fresh process: no in-memory baselines."""
         self.baselines = fresh_thread_summary_baselines(self.monkeypatch)
 
-    async def test_pass1_generates_fresh_without_keep_current_and_pass2_at_plus_4_stops_forever(self) -> None:
+    @pytest.mark.parametrize("delivered_response", [_DELIVERED_AND_ECHOED, None], ids=["after-reply", "passive"])
+    async def test_pass1_generates_fresh_without_keep_current_and_pass2_at_plus_4_stops_forever(
+        self,
+        delivered_response: DeliveredResponse | None,
+    ) -> None:
         """Pass 1 ignores provisional titles; Pass 2 runs at +4 by default, applies tags, and stops forever."""
         config = Config()
         model = self._summarizer(
@@ -2055,7 +2219,7 @@ class TestMaybeGenerateThreadSummary:
 
         # Pass 1 replaces Pass 0 without offering <current_title> or keep_current instructions.
         self._history([*_make_thread_history(2), provisional])
-        await self._maybe_generate(config)
+        await self._maybe_generate(config, delivered_response=delivered_response)
 
         assert len(model.requests) == 1
         assert model.requests[0].output_schema is _ThreadSummary
@@ -2076,12 +2240,12 @@ class TestMaybeGenerateThreadSummary:
 
         # At +3 messages (5 total), Pass 2 is not due yet (default interval is 4).
         self._history([*_make_thread_history(5), provisional, pass1_notice])
-        await self._maybe_generate(config)
+        await self._maybe_generate(config, delivered_response=delivered_response)
         assert len(model.requests) == 1
 
         # At +4 messages (6 total), Pass 2 sees <current_title>, keeps it, applies tags, and finalizes.
         self._history([*_make_thread_history(6), provisional, pass1_notice])
-        await self._maybe_generate(config)
+        await self._maybe_generate(config, delivered_response=delivered_response)
 
         assert len(model.requests) == 2
         assert model.requests[1].output_schema is _ThreadEnrichment
@@ -2105,14 +2269,14 @@ class TestMaybeGenerateThreadSummary:
         for total in (10, 26, 56):
             assert not should_queue_thread_summary(_ROOM, _THREAD, config, self.rp, message_count_hint=total)
             self._history([*_make_thread_history(total), provisional, pass1_notice, pass2_notice])
-            await self._maybe_generate(config)
+            await self._maybe_generate(config, delivered_response=delivered_response)
         assert len(model.requests) == 2
         assert len(_sent_summaries(self.client)) == 2
 
         # After a restart, history restores finalized state without calling the model.
         self._restart()
         self._history([*_make_thread_history(56), provisional, pass1_notice, pass2_notice])
-        await self._maybe_generate(config)
+        await self._maybe_generate(config, delivered_response=delivered_response)
         assert len(model.requests) == 2
         assert len(_sent_summaries(self.client)) == 2
         assert self.baselines.is_finalized(_ROOM, _THREAD)

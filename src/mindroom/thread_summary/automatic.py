@@ -680,15 +680,16 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
     runtime_paths: RuntimePaths,
     *,
     conversation_reader: ConversationReader,
-    delivered_response: DeliveredResponse,
+    delivered_response: DeliveredResponse | None = None,
     entity_name: str,
     membership_index: AgentReplyMembershipIndex,
     retitle: bool = False,
 ) -> None:
     """Generate an early summary, then one final title check with one-shot initial tags, then stop.
 
-    ``retitle`` summarizes now, whatever the thread's count, for a message that changes what the thread is about,
-    such as a call's notes. A pinned or resolved thread keeps its title all the same.
+    A passive pass counts only projected messages and needs at least two. With a delivered response, ``retitle``
+    summarizes regardless of count for a message that changes the subject, such as a call's notes. A pinned or
+    resolved thread keeps its title all the same.
     """
     refreshed_tag_vocabulary = await _refresh_tag_vocabulary(client, room_id, config, runtime_paths)
     baselines = schedule.THREAD_SUMMARY_BASELINES
@@ -700,17 +701,12 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
         projected = await _countable_thread_history(conversation_reader, room_id, thread_id)
         if projected is None:
             return
-        # This pass starts at delivery time, so the projection cannot hold the
-        # answer that queued it until sync echoes that event back. Counting and
-        # titling the thread without it writes a number one short of the thread
-        # into the summary notice, where it becomes the durable baseline every
-        # later threshold is measured from, and titles the thread from a
-        # question whose answer is missing.
-        thread_history = with_delivered_response(
-            projected,
-            delivered_response,
-            thread_id=thread_id,
-            sender=client.user_id,
+        # When queued at delivery time, sync may not have echoed the answer yet. Include it in the title's context
+        # and durable message count. Passive passes have no delivery to fold in.
+        thread_history = (
+            with_delivered_response(projected, delivered_response, thread_id=thread_id, sender=client.user_id)
+            if delivered_response is not None
+            else projected
         )
         trusted_sender_ids = current_internal_sender_ids(config, runtime_paths)
         authorize_human = human_summary_authorizer(
@@ -746,7 +742,11 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
         if not retitle and state.initial_enrichment_complete:
             baselines.mark_finalized(room_id, thread_id)
             return
-        if not retitle and message_count < baselines.next_threshold(room_id, thread_id, config):
+        threshold = max(
+            schedule.PASSIVE_THREAD_SUMMARY_MIN_MESSAGES if delivered_response is None else 0,
+            baselines.next_threshold(room_id, thread_id, config),
+        )
+        if (not retitle or delivered_response is None) and message_count < threshold:
             return
         if await _thread_is_resolved(client, room_id, thread_id):
             logger.debug(
@@ -764,7 +764,7 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
             tag_vocabulary = refreshed_tag_vocabulary or format_tag_vocabulary_with_counts(
                 load_tag_vocabulary_snapshot(runtime_paths, room_id),
             )
-        # Pass 1 (last_summary_count == 0) writes fresh from prompt + full reply without keeping a provisional title.
+        # Pass 1 (last_summary_count == 0) titles the conversation without keeping a provisional title.
         # Pass 2 offers the current title to keep unless it exceeds the short-title rule or this is a retitle.
         current_title = _keepable_title(state.summary, retitle=retitle) if state.last_summary_count > 0 else None
         try:

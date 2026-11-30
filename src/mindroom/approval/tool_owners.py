@@ -250,7 +250,7 @@ def _catalog_authority(config: Config, agent_name: str) -> dict[str, Any] | None
             "scheduler_catch_up_grace_seconds": True,
             "personal_agents": True,
             "tool_approval": True,
-            "defaults": {"thread_summary_model"},
+            "defaults": {"thread_summary_model", "thread_summary_passive"},
             "router": {"model"},
         },
     )
