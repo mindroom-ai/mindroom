@@ -547,13 +547,10 @@ class _MultiAgentOrchestrator:
         self._poisoned_recovery = PoisonedEntityRecovery(
             fleet=self.fleet,
             config_reload=self.config_reload,
-            rooms=self._rooms,
             is_running=lambda: self.running,
             is_ready=self._runtime_ready_event.is_set,
-            is_configured=lambda name: name in configured_entity_names(self.config),
             pause_maintenance=self._paused_startup_maintenance,
-            running_bots=self._running_bots_for_entities,
-            set_up_rooms_then_bind=lambda bots: self._set_up_rooms_then_bind(bots),
+            setup_rooms_after_retry=self._setup_rooms_after_retry,
             bind_trigger_runtimes=lambda: self._bind_trigger_runtimes(),
         )
         self._approval_transport = ApprovalMatrixTransport(
@@ -896,6 +893,7 @@ class _MultiAgentOrchestrator:
 
     async def _entities_changing(self, entity_names: set[str]) -> None:
         """Withdraw capabilities bound to these entities before any of them stops."""
+        self._poisoned_recovery.cancel_room_setup(entity_names)
         self._external_trigger_runtime.unbind()
         self._computer_runtime.unbind()
         self._call_transcripts_runtime.unbind()
@@ -924,6 +922,8 @@ class _MultiAgentOrchestrator:
 
     async def _setup_rooms_after_retry(self, entity_name: str) -> None:
         """Reconcile rooms after a background retry started one entity, and every bot's rooms after the owner started."""
+        if not self.running or not self._runtime_ready_event.is_set():
+            return
         if self._startup_maintenance.resume_if_deferred(
             self._running_bots_for_entities(self.agent_bots),
             self.config,

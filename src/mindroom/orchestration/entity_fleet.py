@@ -118,6 +118,7 @@ class EntityFleet:
     def __init__(self, hooks: EntityFleetHooks) -> None:
         self._hooks = hooks
         self._slots: dict[str, _EntitySlot] = {}
+        self._shutting_down = False
         self.bots: Mapping[str, AgentBot] = _BotsView(self._slots)
 
     @property
@@ -176,10 +177,12 @@ class EntityFleet:
         return results
 
     async def replace(self, entity_names: Iterable[str]) -> EntityStartResults:
-        """Stop entities, then rebuild and start them on the published config."""
+        """Build replacements on the published config, stop the old generations, then start the replacements."""
         names = set(entity_names)
+        replacements = await self._hooks.create_bots(names) if names else {}
         await self.stop(names)
-        await self.create(names)
+        for entity_name, bot in replacements.items():
+            self.add(entity_name, bot)
         return await self.start(names)
 
     def start_sync(self, bots: Iterable[AgentBot]) -> None:
@@ -194,6 +197,8 @@ class EntityFleet:
 
     def schedule_retries(self, entity_names: Iterable[str]) -> None:
         """Retry each entity's start in the background unless a retry already runs."""
+        if self._shutting_down:
+            return
         for entity_name in entity_names:
             slot = self._slots.get(entity_name)
             if slot is None or (slot.retry_task is not None and not slot.retry_task.done()):
@@ -222,7 +227,11 @@ class EntityFleet:
                     retry_in_seconds=retry_in_seconds,
                 )
                 await asyncio.sleep(retry_in_seconds)
+                if self._shutting_down:
+                    return
                 results = await self.try_start([entity_name])
+                if self._shutting_down:
+                    return
                 if results.retryable_entities:
                     continue
                 if results.started_bots:
@@ -324,7 +333,8 @@ class EntityFleet:
         return unresolved
 
     def begin_process_shutdown(self) -> None:
-        """Close response and callback admission on every bot before shutdown teardown yields."""
+        """Fence retries and close every bot's response and callback admission before shutdown yields."""
+        self._shutting_down = True
         for slot in self._slots.values():
             slot.bot.begin_process_shutdown()
 
